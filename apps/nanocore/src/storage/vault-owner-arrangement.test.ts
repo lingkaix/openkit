@@ -18,6 +18,7 @@ import {
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
+import { vaultStorageBundles } from '../storage-operations/vault.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
 import { checkVaultGrantCommandIntentAsync } from '../vault/vault-grant-requests.js';
@@ -29,6 +30,7 @@ import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
   getVaultReferenceOffMain,
+  inspectServerConnectorGrant,
   listVaultGrantsOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
@@ -37,6 +39,10 @@ import {
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  prepareRegisteredStorageRequest,
+} from './core-write-operation-table.js';
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
@@ -166,6 +172,196 @@ async function setupVaultFixture(): Promise<{
 }
 
 describe('Vault rows only the storage owner can arrange', () => {
+  it('registers connector inspection only as a Core read with a bound Core subject', () => {
+    const registry = createStorageOperationRegistry(vaultStorageBundles);
+    const op = 'vault.grant.inspect-server-connector';
+    const input = {
+      grantId: allocateEntityId('grant'),
+      targetCapabilityId: `server-connector:${'a'.repeat(64)}`,
+      destination: 'https://orders.example.test',
+    };
+    const read = (scope: 'core' | 'workspace' | 'user', key: string) =>
+      prepareRegisteredStorageRequest(registry, 'read', op, scope, key, input);
+    expect(read('core', 'core').kind).toBe('read');
+    expect(() => read('workspace', 'core')).toThrow();
+    expect(() => read('user', 'core')).toThrow();
+    expect(() => read('core', 'workspace:other')).toThrow();
+    expect(() =>
+      prepareRegisteredStorageRequest(registry, 'write', op, 'core', 'core', input)
+    ).toThrow();
+    expect(() =>
+      prepareRegisteredStorageRequest(registry, 'read', op, 'core', 'core', {
+        ...input,
+        ownerScope: 'workspace',
+      })
+    ).toThrow();
+  });
+
+  it('orders connector issuance and replacement at commit and ends every grant on item expiry (A-VLT-12/32/33)', async () => {
+    const { dataRoot, coreDb, localActor, context, unlockState, workspaceId } =
+      await setupVaultFixture();
+    const ops = createServerMcpVaultOperationImplementations({
+      dataRoot,
+      vaultUnlockState: unlockState,
+      hasServerConnectorVersion: async () => true,
+    });
+    await withWorkerWorkspaceMembership(
+      { dataRoot },
+      { mode: 'all', actor: localActor },
+      async () => {
+        const { referenceId, currentVersion } = await ops['vault.server-mcp-secret-create'](
+          { requestId: randomUUID(), material: randomUUID() },
+          context
+        );
+        const destination = 'https://orders.example.test';
+        const target = {
+          slot: 'secret',
+          entryId: 'orders',
+          versionDigest: `sha256:${'a'.repeat(64)}`,
+          audience: 'people',
+          authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
+          connection: {
+            kind: 'http-openapi',
+            connectionId: 'orders-east',
+            endpoint: destination,
+            accountId: 'east',
+            workspaceIds: [workspaceId] as string[],
+            connectionValues: {},
+          },
+        } as const;
+        const grant = async (expectedVersion: number, recheckAdmission?: () => Promise<void>) =>
+          ops['vault.server-mcp-grant-create'](
+            {
+              requestId: randomUUID(),
+              referenceId,
+              connectorTarget: { ...target, expectedVersion },
+            },
+            recheckAdmission ? { ...context, recheckAdmission } : context
+          );
+        const rotate = async (expectedVersion: number, recheckAdmission?: () => Promise<void>) =>
+          ops['vault.server-mcp-secret-rotate'](
+            {
+              requestId: randomUUID(),
+              referenceId,
+              expectedVersion,
+              material: randomUUID(),
+              expiresAt: null,
+            },
+            recheckAdmission ? { ...context, recheckAdmission } : context
+          );
+
+        // Force each competing write between the other operation's preparation and commit.
+        const once = <T>(operation: () => Promise<T>) => {
+          let result: Promise<T> | undefined;
+          return {
+            recheck: async () => {
+              result ??= operation();
+              await result;
+            },
+            result: () => result,
+          };
+        };
+        const owner = { ownerScope: 'server' } as const;
+        const issueFirst = once(() => grant(currentVersion));
+        const second = await rotate(currentVersion, issueFirst.recheck);
+        const firstGrant = await issueFirst.result();
+        if (!firstGrant) throw new Error('The intervening grant did not run.');
+        expect(second.endedConnectorGrantIds).toEqual([firstGrant.grantId]);
+        const thirdVersion = second.currentVersion + 1;
+        const replaceFirst = once(() => rotate(second.currentVersion));
+        const refused = grant(second.currentVersion, replaceFirst.recheck);
+        await expect(refused).rejects.toMatchObject({
+          status: 409,
+          code: 'vault_version_conflict',
+          details: { currentVersion: thirdVersion, endedConnectorGrantIds: [] },
+        });
+        await expect(replaceFirst.result()).resolves.toMatchObject({
+          currentVersion: thirdVersion,
+          endedConnectorGrantIds: [],
+        });
+        expect((await getVaultReferenceOffMain(dataRoot, owner, referenceId))?.currentVersion).toBe(
+          thirdVersion
+        );
+        expect(await listVaultGrantsOffMain(dataRoot, owner)).toMatchObject([
+          { grantId: firstGrant.grantId, status: 'revoked' },
+        ]);
+        const fresh = await grant(thirdVersion);
+        const unrelated = await ops['vault.server-mcp-grant-create'](
+          { requestId: randomUUID(), referenceId, destination },
+          context
+        );
+        if (!fresh.targetCapabilityId) throw new Error('Missing connector target.');
+        const check = {
+          grantId: fresh.grantId,
+          targetCapabilityId: fresh.targetCapabilityId,
+          destination,
+        };
+        expect(await inspectServerConnectorGrant(dataRoot, check)).toMatchObject({
+          referenceId,
+          secretVersion: thirdVersion,
+        });
+        expect(
+          await inspectServerConnectorGrant(dataRoot, {
+            ...check,
+            destination: 'https://other.example.test',
+          })
+        ).toBeNull();
+        coreDb.sqlite
+          .prepare('UPDATE vault_references SET expires_at=? WHERE reference_id=?')
+          .run(new Date(0).toISOString(), referenceId);
+        expect(await inspectServerConnectorGrant(dataRoot, check)).toBeNull();
+        const renewed = await rotate(thirdVersion);
+        expect(renewed.endedConnectorGrantIds).toEqual([fresh.grantId]);
+        expect(await inspectServerConnectorGrant(dataRoot, check)).toBeNull();
+        const grants = await listVaultGrantsOffMain(dataRoot, owner);
+        for (const grantId of [fresh.grantId, unrelated.grantId]) {
+          expect(grants.find((entry) => entry.grantId === grantId)).toMatchObject({
+            status: 'revoked',
+            endedReason: 'replaced-after-expiry',
+          });
+        }
+        // A different request can also replace the item after the first version check.
+        const latest = renewed.currentVersion + 1;
+        const competitor = once(() => rotate(renewed.currentVersion));
+        await expect(rotate(renewed.currentVersion, competitor.recheck)).rejects.toMatchObject({
+          status: 409,
+          code: 'vault_version_conflict',
+          details: { currentVersion: latest, endedConnectorGrantIds: [] },
+        });
+        await expect(competitor.result()).resolves.toMatchObject({
+          currentVersion: latest,
+          endedConnectorGrantIds: [],
+        });
+        expect((await getVaultReferenceOffMain(dataRoot, owner, referenceId))?.currentVersion).toBe(
+          latest
+        );
+
+        // A grant can lose its reviewed version between the metadata read and the value check.
+        const backend = unlockState.backend();
+        const checkValue = backend.check.bind(backend);
+        const beforeCheck = once(() => rotate(latest));
+        const spy = vi.spyOn(backend, 'check').mockImplementationOnce(async (input) => {
+          await beforeCheck.recheck();
+          return checkValue(input);
+        });
+        try {
+          await expect(grant(latest)).rejects.toMatchObject({
+            status: 409,
+            code: 'vault_version_conflict',
+            details: { currentVersion: latest + 1, endedConnectorGrantIds: [] },
+          });
+          await expect(beforeCheck.result()).resolves.toMatchObject({
+            currentVersion: latest + 1,
+            endedConnectorGrantIds: [],
+          });
+          expect(await listVaultGrantsOffMain(dataRoot, owner)).toEqual(grants);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    );
+  });
+
   it('revokes run-bound tokens by grant and by Workspace lineage when sealing the Vault (RG-B5)', async () => {
     const { dataRoot, coreDb, workspaceId, ownerUserId } = await setupVaultFixture();
     const referenceId = allocateEntityId('vault');

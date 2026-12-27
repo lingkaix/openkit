@@ -30,6 +30,7 @@ import {
   serverConnectorCapability,
 } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
+import { VaultBackendError } from './vault-backend.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
 import { prepareCreateVaultFields, prepareRotateVaultFields } from './vault-material.js';
 import {
@@ -197,6 +198,13 @@ export function createServerMcpVaultOperationImplementations(
     resource: `vault-reference:${referenceId}`,
   });
 
+  // The backend checks the base again before sealing, and storage checks it at commit.
+  const staleVersion = (error: unknown) =>
+    (error instanceof VaultBackendError && error.code === 'version-expired') ||
+    (error instanceof OperationError &&
+      error.code === 'vault_reference_conflict' &&
+      error.storageCheck === 'reviewed-version');
+
   /** Records a change that is not made, or whose end is unknown. A change that is made holds its record. */
   const recordFailure = <T>(
     event: ReturnType<typeof auditEventOf>,
@@ -217,7 +225,7 @@ export function createServerMcpVaultOperationImplementations(
               : `The Server MCP credential was not ${done}. Nothing changed.`,
         });
       },
-      { isUnrecorded: isVaultRefusal }
+      { isUnrecorded: (error) => isVaultRefusal(error) || staleVersion(error) }
     );
 
   const requireReference = async (id: string) => {
@@ -240,11 +248,7 @@ export function createServerMcpVaultOperationImplementations(
     id: string,
     context: { readonly recheckAdmission?: () => Promise<void> }
   ): Promise<never> => {
-    if (
-      error instanceof StorageOperationRefusalError &&
-      error.code === 'vault_reference_conflict' &&
-      error.diagnostic?.check === 'reviewed-version'
-    ) {
+    if (staleVersion(error)) {
       const current = await requireReference(id);
       await context.recheckAdmission?.();
       throw versionConflict(current.currentVersion, error);
@@ -665,7 +669,17 @@ export function createServerMcpVaultOperationImplementations(
           await context.recheckAdmission?.();
           throw versionConflict(value.currentVersion);
         }
-        if (!(await isUsableSecret(vault, value))) throw requiresInspection();
+        if (!(await isUsableSecret(vault, value))) {
+          // A replacement can win between the metadata read and the exact-version value check.
+          if (target?.slot === 'secret') {
+            const current = await requireReference(input.referenceId);
+            if (current.currentVersion !== target.expectedVersion) {
+              await context.recheckAdmission?.();
+              throw versionConflict(current.currentVersion);
+            }
+          }
+          throw requiresInspection();
+        }
         const verifiedLimits = validateGrantFieldAndDestination({
           reference: value,
           injectionPath: 'gateway-only',
