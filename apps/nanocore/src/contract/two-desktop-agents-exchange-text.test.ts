@@ -676,6 +676,39 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     ok(await close());
   }, 120_000);
 
+  it('keeps a claimed page unsettled through an archived acknowledgement and deletes it only after reopening (A-COM-8)', async () => {
+    const core = await start();
+    const { owner, member, administrator, workspaceId } = team;
+    const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
+    const a = await issueToken(core, administrator, owner, scope);
+    const b = await issueToken(core, administrator, member, scope);
+    const pair = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 3);
+    const channelId = pair.id;
+    const first = await connectAgent(core, a.token);
+    const second = await connectAgent(core, b.token);
+    const sent = await first.use('channel_send', {
+      channelId,
+      requestId: randomUUID(),
+      text: 'Keep until receipt',
+    });
+    const page = await second.use('channel_receive', { channelId });
+    expect(page.answer.messages[0].messageId).toBe(sent.answer.messageId);
+    const ack = () =>
+      second.use('channel_receive', { channelId, ackCursor: page.answer.cursor, limit: 0 });
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const before = await readFile(join(channelDir(core), 'messages.jsonl'));
+    expect((await ack()).refused).toBe(true);
+    expect(await readFile(join(channelDir(core), 'messages.jsonl'))).toEqual(before);
+    expect(ok(await core.call('channel.pair-list', {}, owner.session)).pairs[0].uncertain).toBe(1);
+    expect(
+      (await core.call('channel.pair-close', { id: channelId }, owner.session)).body.code
+    ).toBe('channel_text_archived');
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
+    expect((await ack()).answer.acknowledged).toEqual([sent.answer.messageId]);
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    ok(await core.call('channel.pair-close', { id: channelId }, member.session));
+  });
+
   it('counts deliveries accepted after the offer and keeps the binding until both agents finish collecting', async () => {
     const core = await start();
     const { administrator, owner, member, workspaceId } = team;

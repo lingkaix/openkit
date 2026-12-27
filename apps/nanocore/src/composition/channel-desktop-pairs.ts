@@ -503,12 +503,31 @@ export function createDesktopPairOperations({
     return null;
   }
 
+  async function removeSettledText(pair: DesktopPair, ids: string[]) {
+    try {
+      await deleteChannelMessageSources(dataRoot, {
+        workspaceId: pair.ends[0].workspace,
+        channelId: pair.id,
+        bindingId: pair.binding,
+        sourceIds: ids,
+      });
+    } catch (cause) {
+      throw new OperationError(
+        'channel_text_removal_unknown',
+        'The delivery outcome was recorded. It is not known whether all remaining message text was removed.',
+        503,
+        { cause }
+      );
+    }
+  }
+
   async function refuseMessages(
     pair: DesktopPair,
     sender: DesktopDirection,
     ids: string[],
     page?: string
   ): Promise<void> {
+    await workspaceTarget(dataRoot, pair.ends[0].workspace, { access: 'write' });
     // A missing reply cannot authorize deleting the only copy of an unsettled message.
     unwrapDesktop(
       await ask('message-refuse', {
@@ -519,12 +538,7 @@ export function createDesktopPairOperations({
         page,
       })
     );
-    await deleteChannelMessageSources(dataRoot, {
-      workspaceId: pair.ends[0].workspace,
-      channelId: pair.id,
-      bindingId: pair.binding,
-      sourceIds: ids,
-    });
+    await removeSettledText(pair, ids);
   }
 
   async function refusePendingWaiting(
@@ -978,6 +992,12 @@ export function createDesktopPairOperations({
             recipient: liveBound.end.user,
             cursor: input.ackCursor,
           })}`;
+          // A known freeze must not make the receipt terminal while the only copy remains.
+          const writable = await workspaceTarget(dataRoot, workspaceId, {
+            access: 'write',
+            signal: context.signal,
+          });
+          if (writable.generation !== auth.generation) throw changed();
           const acked = unwrapDesktop(
             await ask('message-received', {
               id: pair.id,
@@ -987,16 +1007,7 @@ export function createDesktopPairOperations({
             })
           );
           acknowledged = acked.messages;
-          await deleteChannelMessageSources(
-            dataRoot,
-            {
-              workspaceId,
-              channelId: pair.id,
-              bindingId: pair.binding,
-              sourceIds: acknowledged,
-            },
-            context.signal
-          );
+          await removeSettledText(pair, acknowledged);
         }
 
         const wantedLimit = input.limit ?? 10;
