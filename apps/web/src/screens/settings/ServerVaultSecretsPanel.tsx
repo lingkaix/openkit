@@ -36,10 +36,11 @@ export function ServerVaultSecretsPanel() {
   const [rotating, setRotating] = useState<{
     referenceId: string;
     expectedVersion: number;
+    activeGrantCount: number;
     connections: AccountConfirmation[];
   } | null>(null);
   const [confirmed, setConfirmed] = useState<string[]>([]);
-  const [rotationBusy, setRotationBusy] = useState(false);
+  const [rotationPhase, setRotationPhase] = useState<'review' | 'save' | null>(null);
   const [uncertainRequest, setUncertainRequest] = useState<string | null>(null);
   const [ended, setEnded] = useState<string[] | null | undefined>();
   const [agentId, setAgentId] = useState('');
@@ -209,11 +210,7 @@ export function ServerVaultSecretsPanel() {
   ].join(' · ');
   const choices = referenceChoices(inventory.data?.references ?? []);
   const current = choices.find((choice) => choice.id === rotating?.referenceId);
-  const count =
-    inventory.data?.grants.filter(
-      (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating?.referenceId
-    ).length ?? 0;
-  const busy = inventory.isFetching || mutation.isPending || rotationBusy;
+  const busy = inventory.isFetching || mutation.isPending || rotationPhase !== null;
   const disabled =
     Boolean(uncertainRequest) ||
     !inventory.isFetchedAfterMount ||
@@ -227,26 +224,41 @@ export function ServerVaultSecretsPanel() {
       (item) => item.referenceId === referenceId && item.status === 'active'
     );
     if (disabled || !reference || !inventory.data) return;
-    const active = inventory.data.grants.filter(
-      (grant) => grant.vaultReferenceId === referenceId && grant.status === 'active'
-    );
-    setRotationBusy(true);
+    setRotationPhase('review');
     setConfirmed([]);
     setMaterial('');
     setNotice(null);
     setEnded(undefined);
     try {
+      // Grants can change without a material version change. Keep the version the person selected.
+      const fresh = await inventory.refetch();
+      if (!fresh.isSuccess) throw fresh.error;
+      const active = fresh.data.grants.filter(
+        (grant) => grant.vaultReferenceId === referenceId && grant.status === 'active'
+      );
+      const present = fresh.data.references.find(
+        (item) => item.referenceId === referenceId && item.status === 'active'
+      );
+      if (!present || present.currentVersion !== reference.currentVersion) {
+        setNotice('This secret changed. Review the current inventory and choose the secret again.');
+        return;
+      }
       const connections = await serverSecretConnections(
         client,
         new Set(active.map((grant) => grant.grantId))
       );
-      setRotating({ referenceId, expectedVersion: reference.currentVersion, connections });
+      setRotating({
+        referenceId,
+        expectedVersion: reference.currentVersion,
+        activeGrantCount: active.length,
+        connections,
+      });
     } catch {
       setNotice(
         'Could not check which connections use this secret. Refresh shared MCP secrets and review again.'
       );
     } finally {
-      setRotationBusy(false);
+      setRotationPhase(null);
     }
   }
 
@@ -264,16 +276,18 @@ export function ServerVaultSecretsPanel() {
     setMaterial('');
     setRotating(null);
     setConfirmed([]);
-    setRotationBusy(true);
+    setRotationPhase('save');
     try {
       // Do not put the value or the response in query or mutation state.
       const result: { currentVersion: number; endedConnectorGrantIds?: unknown } =
         await client.operations['vault.server-mcp-secret-rotate'](input);
       const ids = result.endedConnectorGrantIds;
       setNotice(`Secret replaced. Saved version ${result.currentVersion}.`);
-      setEnded(null);
       const refreshed = await inventory.refetch();
-      if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === 'string')) return;
+      if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === 'string')) {
+        setEnded(null);
+        return;
+      }
       const related = refreshed.isSuccess
         ? refreshed.data.grants.filter(
             (grant) => grant.vaultReferenceId === referenceId && ids.includes(grant.grantId)
@@ -302,7 +316,7 @@ export function ServerVaultSecretsPanel() {
         await inventory.refetch();
       }
     } finally {
-      setRotationBusy(false);
+      setRotationPhase(null);
     }
   }
   /** Refresh never repeats a material or grant mutation. */
@@ -339,6 +353,11 @@ export function ServerVaultSecretsPanel() {
       {inventory.isLoading ? <Skeleton lines={3} /> : null}
       {inventory.isError || mutation.isError ? (
         <InlineAlert message="Shared MCP Vault request failed. Refresh inventory before another action." />
+      ) : null}
+      {rotationPhase && !notice ? (
+        <p role="status">
+          {rotationPhase === 'review' ? 'Checking connections…' : 'Replacing secret…'}
+        </p>
       ) : null}
       {notice ? <p role="status">{notice}</p> : null}
       {uncertainRequest ? (
@@ -456,8 +475,9 @@ export function ServerVaultSecretsPanel() {
           >
             {rotating ? (
               <p>
-                Replace version {rotating.expectedVersion} of {rotating.referenceId}? {count} active
-                grants refer to this credential. Confirmed accounts:{' '}
+                Replace version {rotating.expectedVersion} of {rotating.referenceId}?{' '}
+                {rotating.activeGrantCount} active grants refer to this credential. Confirmed
+                accounts:{' '}
                 {rotating.connections
                   .filter(({ grantId }) => confirmed.includes(grantId))
                   .map(
