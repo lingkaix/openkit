@@ -610,7 +610,11 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
   };
 }
 
-async function runCliJson<T>(args: string[], stdinPayload: unknown): Promise<T> {
+async function runCliJson<T>(
+  args: string[],
+  stdinPayload: unknown,
+  check?: { material: readonly string[]; exit: number }
+): Promise<T> {
   return await new Promise<T>((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [cliScript, ...args], {
       env: {
@@ -629,7 +633,11 @@ async function runCliJson<T>(args: string[], stdinPayload: unknown): Promise<T> 
     });
     child.on('error', rejectPromise);
     child.on('close', (code) => {
-      if (code !== 0) {
+      if (check?.material.some((value) => stdout.includes(value) || stderr.includes(value))) {
+        rejectPromise(new Error('CLI disclosed submitted material.'));
+        return;
+      }
+      if (code !== (check?.exit ?? 0)) {
         rejectPromise(new Error(`openkit CLI exited ${code}: ${stdout}\n${stderr}`));
         return;
       }
@@ -1019,6 +1027,132 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await phonePage.context().close();
 });
 
+// A-VLT-12, A-VLT-32, A-MED-8. A replacement retains only the accounts reviewed for this version.
+test('replacing a Server secret by command keeps confirmed accounts and unrelated grants', async () => {
+  test.setTimeout(120_000);
+  recordedCalls.length = 0;
+  stack = await startInProcessCoreAndWeb();
+  const {
+    client: { operations: ops },
+    primaryWorkspaceId: workspaceId,
+  } = stack;
+  const original = randomUUID();
+  const replacement = randomUUID();
+  const stale = randomUUID();
+  const separate = randomUUID();
+  const material = [original, replacement, stale, separate];
+  const command = <T>(operation: string, input: unknown, exit = 0) =>
+    runCliJson<T>(['ops', 'call', operation, '--input', '-'], input, { material, exit });
+  const { data: initial } = await command<{
+    data: { referenceId: string; currentVersion: number };
+  }>('vault.server-mcp-secret-create', { material: original });
+  expect(initial.currentVersion).toBe(1);
+  const { referenceId } = initial;
+  const unrelated = await ops['vault.secret-create']({
+    workspaceId,
+    secretKind: 'api-key',
+    material: separate,
+    requestId: randomUUID(),
+  });
+  const workspaceInventory = () => ops['vault.reference-list']({ workspaceId });
+  const before = await workspaceInventory();
+  expect(before.items).toContainEqual(
+    expect.objectContaining({ referenceId: unrelated.referenceId, currentVersion: 1 })
+  );
+  const gateway = await ops['vault.server-mcp-grant-create']({
+    requestId: randomUUID(),
+    referenceId,
+    destination: 'https://tool.example.test',
+  });
+  async function grant(entryId: string, accountId: string) {
+    const proposal = makeSecretProposal(entryId);
+    const checked = await ops['action.connector-check']({ workspaceId, ...proposal });
+    const staged = await ops['administration.connector-stage']({
+      entryId,
+      catalogScope: { kind: 'server' },
+      expectedRevision: checked.catalogRevision!,
+      expectedProposalDigest: checked.proposalDigest,
+      expectedPolicyWrites: checked.policyWrites!,
+      proposedEndpoint: proposal.endpoint,
+      declaration: proposal.declaration,
+      requestId: randomUUID(),
+    });
+    const connectorTarget = {
+      entryId,
+      versionDigest: staged.versionDigest,
+      slot: 'secret',
+      audience: 'people',
+      authentication: proposal.declaration.authentication,
+      connection: {
+        kind: 'http-openapi',
+        connectionId: `${entryId}-main`,
+        accountId,
+        endpoint: proposal.endpoint,
+        connectionValues: { tenant: 'north' },
+        workspaceIds: [workspaceId],
+      },
+    };
+    const result = await command<{ data: { grantId: string } }>('vault.server-mcp-grant-create', {
+      referenceId,
+      connectorTarget: { ...connectorTarget, expectedVersion: initial.currentVersion },
+    });
+    return { grantId: result.data.grantId, connectorTarget };
+  }
+  const keep = await grant('confirmed-tracker', 'team');
+  const end = await grant('other-tracker', 'accounts');
+  const grants = () => ops['vault.server-mcp-grant-list']({});
+  const active = await grants();
+  expect(
+    active.items
+      .filter((g) => g.status === 'active')
+      .map((g) => g.grantId)
+      .sort()
+  ).toEqual([keep.grantId, end.grantId, gateway.grantId].sort());
+  const rotate = 'vault.server-mcp-secret-rotate';
+  const result = await command(rotate, {
+    referenceId,
+    material: replacement,
+    expectedVersion: 1,
+    confirmedAccounts: [keep],
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    data: { referenceId, currentVersion: 2, endedConnectorGrantIds: [end.grantId] },
+  });
+  const after = await grants();
+  expect(after.items.find((g) => g.grantId === end.grantId)?.status).toBe('revoked');
+  for (const id of [keep.grantId, gateway.grantId]) {
+    expect(after.items.find((g) => g.grantId === id)).toEqual(
+      active.items.find((g) => g.grantId === id)
+    );
+  }
+  const conflict = await command(rotate, { referenceId, material: stale, expectedVersion: 1 }, 4);
+  expect(conflict).toMatchObject({
+    ok: false,
+    error: {
+      code: 'vault_version_conflict',
+      details: { currentVersion: 2, endedConnectorGrantIds: [] },
+    },
+  });
+  const current = await ops['vault.server-mcp-reference-list']({});
+  expect(current.items).toMatchObject([{ referenceId, currentVersion: 2, status: 'active' }]);
+  expect(await grants()).toEqual(after);
+  const stillSeparate = await workspaceInventory();
+  expect(stillSeparate).toEqual(before);
+  const visible = JSON.stringify([
+    unrelated,
+    before,
+    active,
+    result,
+    after,
+    conflict,
+    current,
+    stillSeparate,
+  ]);
+  expect(material.some((value) => visible.includes(value))).toBe(false);
+  expect(recordedCalls).toHaveLength(0);
+});
+
 // A-PRT-101–106. Only the result of the original command identifies its effect.
 const writes = [
   'administration.connector-stage',
@@ -1184,6 +1318,108 @@ test.describe('Review and current state', () => {
     await expect(page.getByText(/tk_101/)).toBeVisible();
     expect(recordedCalls).toHaveLength(1);
     expect(recordedCalls[0]?.url).toBe('https://api.example.test/projects/proj-live/tickets');
+  }
+
+  // A-PRT-103–106. The present version cannot settle the outcome of a missing reply.
+  for (const lost of [false, true]) {
+    test(
+      lost
+        ? 'replacing a Server secret keeps a lost reply unknown after refresh'
+        : 'replacing a Server secret refuses the second administrator without overwriting',
+      async ({ page }) => {
+        const entryId = 'rotation-tracker';
+        await activateForPeople(page, entryId);
+        const first = await readEffects(entryId);
+        expect(first.references).toHaveLength(1);
+        expect(first.grants).toHaveLength(1);
+        const { referenceId, currentVersion } = first.references[0]!;
+        const { grantId } = first.grants[0]!;
+        const winner = randomUUID();
+        const pending = randomUUID();
+        const name = 'vault.server-mcp-secret-rotate';
+        const endpoint = `**/api/app/operations/${name}`;
+        const attempts: string[] = [];
+        const visible: string[] = [];
+        await openLoadedView(page, `${stack!.webUrl}/settings/vault-admin`);
+        await page.getByRole('button', { name: 'Rotate', exact: true }).click();
+        const account = page.getByRole('switch', {
+          name: /account team for rotation-tracker \(people\)/i,
+        });
+        await expect(account).not.toBeChecked();
+        const field = page.getByLabel('Shared MCP secret value');
+        await field.fill(pending);
+        await page.getByRole('button', { name: 'Save replacement' }).click();
+        const dialog = page.getByRole('dialog');
+        await expect(dialog).toBeVisible();
+        expect((await dialog.textContent())?.includes(pending)).toBe(false);
+        if (!lost) {
+          const input = {
+            referenceId,
+            expectedVersion: currentVersion,
+            requestId: randomUUID(),
+            material: winner,
+          };
+          const saved = await stack!.client.operations[name](input);
+          visible.push(JSON.stringify(saved));
+          expect(saved).toMatchObject({
+            referenceId,
+            currentVersion: currentVersion + 1,
+            endedConnectorGrantIds: [grantId],
+          });
+        }
+        await page.route(endpoint, async (route) => {
+          const request = route.request();
+          const id = request.headers()['x-openkit-request-id'];
+          expect(id).toBeTruthy();
+          attempts.push(id!);
+          expect(request.postDataJSON().expectedVersion).toBe(currentVersion);
+          const response = await route.fetch();
+          expect(response.status()).toBe(lost ? 200 : 409);
+          const body = await response.json();
+          visible.push(JSON.stringify(body));
+          if (lost) {
+            expect(body).toMatchObject({
+              referenceId,
+              currentVersion: currentVersion + 1,
+              endedConnectorGrantIds: [grantId],
+            });
+            return route.abort('failed');
+          }
+          expect(body).toMatchObject({
+            code: 'vault_version_conflict',
+            details: { currentVersion: currentVersion + 1, endedConnectorGrantIds: [] },
+          });
+          return route.fulfill({ response });
+        });
+        await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+        if (lost) {
+          await expect(
+            page.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)
+          ).toBeVisible();
+          await expect(page.locator('body')).toContainText(attempts[0]!);
+          await page.getByRole('button', { name: 'Refresh shared MCP secrets' }).click();
+        } else {
+          await expect(page.getByText(/Someone else replaced this secret\./)).toBeVisible();
+        }
+        await expect(page.getByText(/version 2.*active/i).first()).toBeVisible();
+        if (lost) await expect(page.locator('body')).toContainText(attempts[0]!);
+        await expect(page.locator('body')).not.toContainText(
+          /no permissions (?:were )?ended|nothing ended|permissions ended:\s*(?:none|0)/i
+        );
+        await expect(field).toHaveValue('');
+        expect(attempts).toHaveLength(1);
+        const ops = stack!.client.operations;
+        const references = await ops['vault.server-mcp-reference-list']({});
+        const grants = await ops['vault.server-mcp-grant-list']({});
+        visible.push(JSON.stringify([references, grants]), await page.content());
+        expect(visible.some((text) => text.includes(winner) || text.includes(pending))).toBe(false);
+        expect(references.items).toMatchObject([
+          { referenceId, currentVersion: currentVersion + 1, status: 'active' },
+        ]);
+        expect(grants.items).toMatchObject([{ grantId, status: 'revoked' }]);
+        expect(recordedCalls).toHaveLength(0);
+      }
+    );
   }
 
   test('reuses an active permission and selects its replacement before the next read', async ({
