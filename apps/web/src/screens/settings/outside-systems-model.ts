@@ -183,6 +183,11 @@ export interface ActivationRunState {
   readonly secretReferenceId: string | null;
   readonly peopleGrantId: string | null;
   readonly staleReason: string | null;
+  readonly inspection: {
+    readonly selection: ProjectedCurrentSelection | null;
+    readonly selectionMatches: boolean;
+    readonly staged: boolean;
+  } | null;
   readonly steps: Readonly<Record<ActivationStepKey, ActivationStepRecord>>;
 }
 
@@ -788,6 +793,7 @@ export function createInitialActivationState(
   return {
     proposalDigest: preview.proposalDigest,
     declarationDigest: preview.declarationDigest,
+    inspection: null,
     observedCatalogRevision: reviewedCatalogRevision,
     observedPolicyWrites: preview.policyWrites,
     stagedVersionDigest: alreadyStaged ? preview.declarationDigest : null,
@@ -811,7 +817,9 @@ export function classifyActivationError(
 ): 'denied' | 'stale' | 'invalid' | 'unknown' {
   if (error instanceof ApiCallError) {
     if (error.status === 401 || error.status === 403) return 'denied';
-    if (error.status === 409) return 'stale';
+    if (error.code === 'conflict') return 'stale';
+    if (error.code === 'recovery_required' || error.code === 'idempotency_key_conflict')
+      return 'unknown';
     if (error.status === 400 || error.status === 422 || error.status === 404) return 'invalid';
     return 'unknown';
   }
@@ -840,18 +848,7 @@ export function isActivationComplete(state: ActivationRunState | null): boolean 
   );
 }
 
-/**
- * Reconciles an interrupted activation against freshly read live Core state without repeating any write.
- *
- * Safety invariants:
- * - A failed or missing inspection read NEVER clears an `unknown` step to `pending`.
- * - Selection confirmation requires exact equality of version, connectionId, endpoint, accountId,
- *   connectionValues, workspaceIds, people-only audience (`people: true, workers: false`), and grant.
- * - Checked catalog/Policy baselines stay fixed across repeated reads; stale reasons stay sticky
- *   until a fresh review and reconfirmation.
- * - Grants are matched only against the exact reviewed secret reference and checked connection;
- *   an unrelated grant never clears an unknown secret creation.
- */
+/** Inspection describes the current Server. Only the original command can settle a step or advance the reviewed revision. */
 export function reconcileActivationFromLiveState(
   state: ActivationRunState,
   input: {
@@ -867,10 +864,9 @@ export function reconcileActivationFromLiveState(
   }
 ): ActivationRunState {
   const { preview, inspect, inspectStatus, serverCatalogRevision } = input;
-  const latestRevision =
-    inspectStatus === 'found' && inspect
-      ? inspect.revision
-      : (preview.catalogRevision ?? serverCatalogRevision);
+  const revision = inspect?.revision ?? serverCatalogRevision;
+  const coherent =
+    inspectStatus !== 'failed' && revision !== null && revision === preview.catalogRevision;
 
   const alreadyStaged =
     (inspectStatus === 'found' &&
@@ -897,131 +893,52 @@ export function reconcileActivationFromLiveState(
     equalStringRecord(inspectedSelection.connectionValues, input.expectedConnectionValues) &&
     grantMatches;
 
-  const stageNewlyCommitted = state.steps.stage.status !== 'saved' && alreadyStaged;
-  const selectNewlyCommitted = state.steps.select.status !== 'saved' && selectionMatches;
-
+  // One publication could be the outstanding request. It still needs an answer and blocks all dependent writes.
+  const awaitingPublication =
+    coherent &&
+    state.observedCatalogRevision !== null &&
+    revision === state.observedCatalogRevision + 1 &&
+    ((state.steps.stage.status === 'unknown' && alreadyStaged) ||
+      (state.steps.select.status === 'unknown' && selectionMatches));
   let computedStaleReason: string | null = null;
-  if (preview.selectionHeld) {
+  if (
+    preview.proposalDigest !== state.proposalDigest ||
+    preview.declarationDigest !== state.declarationDigest
+  ) {
+    computedStaleReason = 'The checked definition changed. Check the proposal again.';
+  } else if (preview.selectionHeld) {
     computedStaleReason =
       'Policy restrictions now hold this change. Review the holding rules before trying again.';
-  } else if (
-    state.observedPolicyWrites !== null &&
-    preview.policyWrites !== null &&
-    preview.policyWrites !== state.observedPolicyWrites
-  ) {
+  } else if (preview.policyWrites !== state.observedPolicyWrites || preview.policyWrites === null) {
     computedStaleReason =
       'Policy changed since this proposal was checked. Run Check proposal again before turning it on.';
   } else if (
-    state.observedCatalogRevision !== null &&
-    latestRevision !== null &&
-    latestRevision !== state.observedCatalogRevision &&
-    !stageNewlyCommitted &&
-    !selectNewlyCommitted
+    !awaitingPublication &&
+    (preview.catalogRevision !== state.observedCatalogRevision ||
+      (revision !== null && revision !== state.observedCatalogRevision))
   ) {
     computedStaleReason =
       'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.';
   }
 
-  // Sticky stale reason: repeated checks never erase a detected conflict until fresh review.
-  const staleReason = state.staleReason ?? computedStaleReason;
-  const catalogRevisionUnchanged =
-    state.observedCatalogRevision !== null &&
-    latestRevision !== null &&
-    latestRevision === state.observedCatalogRevision;
-
-  const nextSteps: Record<ActivationStepKey, ActivationStepRecord> = {
-    stage: { ...state.steps.stage },
-    secret: { ...state.steps.secret },
-    grant: { ...state.steps.grant },
-    select: { ...state.steps.select },
-  };
-
-  if (alreadyStaged) {
-    nextSteps.stage = {
-      ...nextSteps.stage,
-      status: 'saved',
-      detail: 'Confirmed saved on the Server.',
-    };
-  } else if (nextSteps.stage.status === 'unknown') {
-    if (
-      (inspectStatus === 'not-found' || (inspectStatus === 'found' && inspect !== null)) &&
-      staleReason === null &&
-      catalogRevisionUnchanged
-    ) {
-      nextSteps.stage = {
-        ...nextSteps.stage,
-        status: 'pending',
-        detail: 'Confirmed not saved yet. You can run this step again with the same request ID.',
-      };
-    } else {
-      nextSteps.stage = {
-        ...nextSteps.stage,
-        status: 'unknown',
-        detail:
-          'OpenKit could not prove whether the definition saved. Check current state again before continuing.',
-      };
-    }
+  if (
+    !computedStaleReason &&
+    state.peopleGrantId &&
+    !matchingPeopleGrant(preview, {
+      connectionCheckedByCore: input.connectionCheckedByCore,
+      expectedSecretReferenceId: state.secretReferenceId,
+      expectedGrantId: state.peopleGrantId,
+    })
+  ) {
+    computedStaleReason =
+      'OpenKit could not confirm the permission for this secret. Review it in Vault administration.';
   }
-
-  if (selectionMatches) {
-    nextSteps.select = {
-      ...nextSteps.select,
-      status: 'saved',
-      detail: 'Confirmed active on the Server for the chosen Workspaces.',
-    };
-  } else if (nextSteps.select.status === 'unknown') {
-    if (
-      inspectStatus === 'found' &&
-      inspect !== null &&
-      staleReason === null &&
-      catalogRevisionUnchanged
-    ) {
-      nextSteps.select = {
-        ...nextSteps.select,
-        status: 'pending',
-        detail:
-          'Confirmed not active yet. The previous connection was not changed; you can finish turning it on.',
-      };
-    } else {
-      nextSteps.select = {
-        ...nextSteps.select,
-        status: 'unknown',
-        detail:
-          'OpenKit could not prove whether turning on finished. Check current state again before continuing.',
-      };
-    }
-  }
-
-  // Only bind grant confirmation to the exact reviewed reference and checked connection;
-  // never treat a grant as proof that an unknown secret creation finished.
-  const matchedGrant = matchingPeopleGrant(preview, {
-    connectionCheckedByCore: input.connectionCheckedByCore,
-    expectedSecretReferenceId: state.secretReferenceId,
-    expectedGrantId: state.peopleGrantId,
-  });
-  if (matchedGrant?.grantId && nextSteps.secret.status === 'saved') {
-    nextSteps.grant = {
-      ...nextSteps.grant,
-      status: 'saved',
-      detail: 'Confirmed active Server Vault grant matches this version, address, and secret.',
-    };
-  }
-
-  // Advance observedCatalogRevision ONLY when our own step newly committed without a conflict.
-  const nextCatalogRevision =
-    staleReason === null && (stageNewlyCommitted || selectNewlyCommitted) && latestRevision !== null
-      ? latestRevision
-      : state.observedCatalogRevision;
-
   return {
     ...state,
-    observedCatalogRevision: nextCatalogRevision,
-    observedPolicyWrites: state.observedPolicyWrites,
-    stagedVersionDigest: alreadyStaged ? state.declarationDigest : state.stagedVersionDigest,
-    secretReferenceId: state.secretReferenceId,
-    peopleGrantId: state.peopleGrantId ?? matchedGrant?.grantId ?? null,
-    staleReason,
-    steps: nextSteps,
+    inspection: coherent
+      ? { selection: inspectedSelection, selectionMatches, staged: alreadyStaged }
+      : null,
+    staleReason: state.staleReason ?? computedStaleReason,
   };
 }
 
@@ -1068,7 +985,7 @@ export function activationBlocker(input: {
     return 'An activation step is currently running.';
   }
   if (isActivationComplete(input.activation)) {
-    return 'This reviewed version is already turned on.';
+    return 'This review is complete.';
   }
   if (!input.confirmedAddress) {
     return 'Confirm that you compared the address against an independent vendor source.';

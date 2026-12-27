@@ -1,0 +1,209 @@
+import { ApiCallError } from '@openkit/core-client';
+import { act, fireEvent, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { expect, it, vi } from 'vitest';
+import {
+  DECLARATION_DIGEST,
+  pasteAndCheck,
+  samplePreview,
+  sampleProposal,
+  setup,
+  WORKSPACE_A,
+} from './outside-systems-test-support';
+
+function pendingReply() {
+  let resolve!: (value: unknown) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<unknown>((accept, refuse) => {
+    resolve = accept;
+    reject = refuse;
+  });
+  return { promise, resolve, reject };
+}
+
+const button = (name: string) => screen.getByRole('button', { name });
+const publicPreview = () =>
+  samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] });
+
+async function review() {
+  await pasteAndCheck(sampleProposal('none'));
+  await userEvent.click(screen.getByRole('switch', { name: /compared https:/i }));
+  await userEvent.click(screen.getByRole('switch', { name: /confirmed each Action marked read/i }));
+  await userEvent.type(screen.getByLabelText('Account label'), 'team');
+  expect(button('Turn on outside system')).toBeEnabled();
+}
+
+it('keeps the reviewed inputs with a pending save and its outcome', async () => {
+  const stage = pendingReply();
+  setup({
+    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+    'administration.connector-stage': vi.fn().mockReturnValue(stage.promise),
+  });
+  await review();
+  await userEvent.click(button('Turn on outside system'));
+  expect(button('Check proposal')).toBeDisabled();
+  expect(button('Check current state')).toBeDisabled();
+  expect(screen.getByLabelText('Proposal JSON')).toBeDisabled();
+  await act(async () => stage.reject(new TypeError('Disconnected')));
+  expect(screen.getByText('Outcome unknown')).toBeVisible();
+  expect(button('Check proposal')).toBeDisabled();
+});
+
+it('ends an unanswered save with its original ID when the second delivery is refused', async () => {
+  const stage = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError('Disconnected'))
+    .mockRejectedValueOnce(new ApiCallError(403, 'Not authorized', { code: 'forbidden' }));
+  const { operations } = setup({
+    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+    'administration.connector-stage': stage,
+  });
+  await review();
+  await userEvent.click(button('Turn on outside system'));
+  const original = structuredClone(stage.mock.calls[0]![0]);
+  await userEvent.click(button('Check current state'));
+  await userEvent.click(await screen.findByRole('button', { name: 'Send the same request again' }));
+  expect(stage.mock.calls).toEqual([[original], [original]]);
+  expect(screen.getByText('Outcome unknown')).toBeVisible();
+  expect(screen.getByText(new RegExp(original.requestId))).toBeVisible();
+  expect(
+    screen.queryByRole('button', { name: 'Send the same request again' })
+  ).not.toBeInTheDocument();
+  await userEvent.click(button('Stop with outcome unknown'));
+  expect(button('Check proposal')).toBeEnabled();
+  expect(button('Turn on outside system')).toBeDisabled();
+  expect(operations['administration.connector-select']).not.toHaveBeenCalled();
+});
+
+it.each(['recovery_required', 'idempotency_key_conflict', 'different version'])(
+  'withholds selection without proof of the reviewed save (%s)',
+  async (code) => {
+    const stage =
+      code === 'different version'
+        ? vi.fn().mockResolvedValue({ revision: 3, versionDigest: `sha256:${'c'.repeat(64)}` })
+        : vi.fn().mockRejectedValue(new ApiCallError(409, 'Cannot confirm', { code }));
+    const { operations } = setup({
+      'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+      'administration.connector-stage': stage,
+    });
+    await review();
+    await userEvent.click(button('Turn on outside system'));
+    await userEvent.click(button('Check current state'));
+    expect(screen.getByText('Outcome unknown')).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: 'Send the same request again' })
+    ).not.toBeInTheDocument();
+    expect(button('Stop with outcome unknown')).toBeEnabled();
+    expect(operations['administration.connector-select']).not.toHaveBeenCalled();
+  }
+);
+
+it('waits for a new review before accepting another confirmation', async () => {
+  const check = pendingReply();
+  const { operations } = setup({
+    'action.connector-check': vi
+      .fn()
+      .mockResolvedValueOnce(publicPreview())
+      .mockReturnValue(check.promise),
+  });
+  await review();
+  await userEvent.click(button('Check proposal'));
+  expect(button('Turn on outside system')).toBeDisabled();
+  expect(button('Check current state')).toBeDisabled();
+  await act(async () => check.resolve(publicPreview()));
+  expect(screen.getByRole('switch', { name: /compared https:/i })).not.toBeChecked();
+  expect(operations['administration.connector-stage']).not.toHaveBeenCalled();
+});
+
+it('allows a new check when an Artifact replaces an unfinished proposal check', async () => {
+  const artifact = pendingReply();
+  const check = pendingReply();
+  setup(
+    {
+      'artifact.version-read': vi.fn().mockReturnValue(artifact.promise),
+      'action.connector-check': vi
+        .fn()
+        .mockReturnValueOnce(check.promise)
+        .mockResolvedValue(publicPreview()),
+    },
+    `/settings/outside-systems?workspaceId=${WORKSPACE_A.id}&artifactId=source&version=2`
+  );
+  fireEvent.change(await screen.findByLabelText('Proposal JSON'), {
+    target: { value: JSON.stringify(sampleProposal()) },
+  });
+  await userEvent.click(button('Check proposal'));
+  await act(async () =>
+    artifact.resolve({ artifact: { content: JSON.stringify(sampleProposal('none')) } })
+  );
+  await act(async () => check.resolve(samplePreview({ entryId: 'earlier' })));
+  expect(screen.queryByText(/What earlier/)).not.toBeInTheDocument();
+  expect(button('Check proposal')).toBeEnabled();
+  await userEvent.click(button('Check proposal'));
+  expect(await screen.findByText(/What issue-tracker/)).toBeVisible();
+});
+
+it('discards a read from the earlier Workspace when selection finishes', async () => {
+  const delayed = pendingReply();
+  setup({
+    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+    'action.read': vi.fn().mockReturnValue(delayed.promise),
+  });
+  await review();
+  await userEvent.click(screen.getByRole('switch', { name: 'Finance' }));
+  await userEvent.click(screen.getByRole('switch', { name: 'Operations' }));
+  await userEvent.click(button('Find read Actions'));
+  await userEvent.click(button('Run read'));
+  await userEvent.click(button('Turn on outside system'));
+  await screen.findByText('Outside system turned on');
+  await act(async () => delayed.resolve({ result: { value: 'earlier result' } }));
+  expect(screen.queryByText(/earlier result/)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Run read' })).not.toBeInTheDocument();
+  expect(button('Find read Actions')).toBeEnabled();
+});
+
+it.each(['search', 'result', 'denial'])('keeps a late %s out of another proposal', async (kind) => {
+  const delayed = pendingReply();
+  const check = vi
+    .fn()
+    .mockResolvedValueOnce(publicPreview())
+    .mockResolvedValue(samplePreview({ entryId: 'second' }));
+  const { operations } = setup({
+    'action.connector-check': check,
+    [kind === 'search' ? 'action.search' : 'action.read']: vi.fn().mockReturnValue(delayed.promise),
+  });
+  await pasteAndCheck(sampleProposal('none'));
+  await userEvent.click(button('Find read Actions'));
+  if (kind !== 'search') {
+    await userEvent.click(button('Run read'));
+    expect(operations['action.read']).toHaveBeenCalledOnce();
+    expect.soft(button('Find read Actions')).toBeDisabled();
+  }
+  fireEvent.change(screen.getByLabelText('Proposal JSON'), {
+    target: { value: JSON.stringify({ ...sampleProposal(), entryId: 'second' }) },
+  });
+  await userEvent.click(button('Check proposal'));
+  await screen.findByText(/What second can read/);
+  await act(async () => {
+    if (kind === 'denial') delayed.reject(new ApiCallError(403, 'Earlier read denied.'));
+    else if (kind === 'result') delayed.resolve({ result: { value: 'earlier result' } });
+    else
+      delayed.resolve({
+        items: [
+          {
+            key: {
+              origin: 'connector',
+              scope: { kind: 'server' },
+              entryId: 'issue-tracker',
+              actionId: 'first',
+            },
+            version: DECLARATION_DIGEST,
+            bindingRevision: 1,
+            effect: 'read',
+          },
+        ],
+      });
+  });
+  expect(screen.queryByText(/Earlier read denied|earlier result/i)).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Run read' })).not.toBeInTheDocument();
+  expect(button('Find read Actions')).toBeEnabled();
+});

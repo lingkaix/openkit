@@ -47,7 +47,7 @@ import {
   shortDigest,
   uniqueConfirmedVersionHeaders,
 } from './outside-systems-model';
-import { redactSecretShapedText } from './secret-safe';
+import { projectSafeValue, redactSecretShapedText } from './secret-safe';
 
 type ActionSearchItem = OperationOutput<'action.search'>['items'][number];
 type ConnectorSearchItem = ActionSearchItem & {
@@ -186,6 +186,13 @@ export function OutsideSystemsScreen() {
   // Monotonic sequence counters discard late responses from earlier reviews/reconciliations.
   const checkSeqRef = useRef(0);
   const reconcileSeqRef = useRef(0);
+  const readSeqRef = useRef(0);
+  const sourceSeqRef = useRef(0);
+  const writingRef = useRef(false);
+  const [writing, setWriting] = useState(false);
+  const [resent, setResent] = useState(false);
+  const [stopped, setStopped] = useState(false);
+  const [needsInspection, setNeedsInspection] = useState(false);
 
   // Step-by-step activation state.
   const [activation, setActivation] = useState<ActivationRunState | null>(null);
@@ -262,7 +269,17 @@ export function OutsideSystemsScreen() {
     },
   });
 
-  const unknownStepActive = hasUnknownActivationStep(activation);
+  const unknownStep =
+    activation && STEP_ORDER.find((key) => activation.steps[key].status === 'unknown');
+  const unknownStepActive = Boolean(unknownStep) && !stopped;
+  const canResend =
+    unknownStepActive &&
+    unknownStep !== 'secret' &&
+    !resent &&
+    Boolean(activation?.inspection) &&
+    (!activation?.staleReason || unknownStep !== 'grant');
+  const reviewBusy = checking || verifyingState || writing;
+  const sourceLocked = connection.failed || reviewBusy || unknownStepActive;
   const unknownStepActiveRef = useRef(unknownStepActive);
   unknownStepActiveRef.current = unknownStepActive;
 
@@ -272,7 +289,15 @@ export function OutsideSystemsScreen() {
   }, []);
 
   // Clear secret material on unmount, disconnection, or access denial.
-  useEffect(() => clearSecretField, [clearSecretField]);
+  useEffect(
+    () => () => {
+      writingRef.current = false;
+      checkSeqRef.current += 1;
+      reconcileSeqRef.current += 1;
+      clearSecretField();
+    },
+    [clearSecretField]
+  );
   useEffect(() => {
     if (connection.failed || accessDenied) clearSecretField();
   }, [connection.failed, accessDenied, clearSecretField]);
@@ -289,6 +314,9 @@ export function OutsideSystemsScreen() {
   }, [currentWorkspaceId, workspaceChoices, checkWorkspaceId, readWorkspaceId]);
 
   const resetReadVerification = useCallback(() => {
+    readSeqRef.current += 1;
+    setReadSearchBusy(false);
+    setReadRunBusy(false);
     setReadActions([]);
     setSelectedReadKey('');
     setReadArgsText('{}');
@@ -301,17 +329,14 @@ export function OutsideSystemsScreen() {
   const deepWs = searchParams.get('workspaceId')?.trim() ?? '';
   const deepArtifactId = searchParams.get('artifactId')?.trim() ?? '';
   const deepVersionRaw = searchParams.get('version')?.trim() ?? '';
-  const loadedDeepKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!deepWs || !deepArtifactId || !deepVersionRaw) return;
-    if (unknownStepActiveRef.current) return;
+    if (unknownStepActiveRef.current || writingRef.current) return;
     const artifactVersion = Number.parseInt(deepVersionRaw, 10);
     if (!Number.isSafeInteger(artifactVersion) || artifactVersion < 1) return;
-    const key = `${deepWs}:${deepArtifactId}:${artifactVersion}`;
-    if (loadedDeepKeyRef.current === key) return;
-    loadedDeepKeyRef.current = key;
 
+    const sourceSeq = ++sourceSeqRef.current;
     let cancelled = false;
     setSourceNotice('Loading proposal from Workspace Artifact…');
     setParseError(null);
@@ -332,10 +357,22 @@ export function OutsideSystemsScreen() {
           });
           text = decodeBase64Utf8(fileRead.contentBase64);
         }
-        if (cancelled || unknownStepActiveRef.current) return;
+        if (
+          cancelled ||
+          sourceSeq !== sourceSeqRef.current ||
+          unknownStepActiveRef.current ||
+          writingRef.current
+        )
+          return;
         // Invalidate any prior checked preview, confirmations, and secrets when loading a new Artifact.
         checkSeqRef.current += 1;
         reconcileSeqRef.current += 1;
+        setChecking(false);
+        setVerifyingState(false);
+        setAccountId('');
+        setConnectionId('');
+        setConnectionValues({});
+        setSelectedWorkspaceIds([]);
         clearSecretField();
         setSelectedSecretRefId('');
         setPreview(null);
@@ -350,16 +387,14 @@ export function OutsideSystemsScreen() {
         setCheckWorkspaceId(deepWs);
         setProposalText(text);
         const parsed = parseProposalText(text, '', '');
-        if (parsed.ok) {
-          setEntryId(parsed.entryId);
-          setEndpoint(parsed.endpoint);
-          setParseError(null);
-        }
+        setEntryId(parsed.ok ? parsed.entryId : '');
+        setEndpoint(parsed.ok ? parsed.endpoint : '');
+        setParseError(null);
         setSourceNotice(`Loaded Artifact version ${artifactVersion}.`);
         setCheckError(null);
         setActivationError(null);
       } catch (error) {
-        if (cancelled) return;
+        if (cancelled || sourceSeq !== sourceSeqRef.current) return;
         if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
           setSourceNotice(null);
           setParseError(
@@ -385,10 +420,11 @@ export function OutsideSystemsScreen() {
     setActivation((prev) => {
       if (!prev || prev.steps.select.status === 'saved') return prev;
       if (hasUnknownActivationStep(prev)) return prev;
-      if (prev.steps.grant.status === 'not-needed') return prev;
+      if (prev.steps.grant.status === 'not-needed') return { ...prev, inspection: null };
       return {
         ...prev,
         peopleGrantId: null,
+        inspection: null,
         steps: {
           ...prev.steps,
           grant: {
@@ -414,6 +450,7 @@ export function OutsideSystemsScreen() {
       return {
         ...prev,
         secretReferenceId: referenceId || null,
+        inspection: null,
         peopleGrantId: null,
         steps: {
           ...prev.steps,
@@ -445,6 +482,7 @@ export function OutsideSystemsScreen() {
   function markInputsChanged() {
     if (unknownStepActive) return;
     if (preview) setDirtySinceCheck(true);
+    resetReadVerification();
     setParseError(null);
     setCheckError(null);
     setActivationError(null);
@@ -520,7 +558,7 @@ export function OutsideSystemsScreen() {
   }
 
   async function handleCheckProposal() {
-    if (checking || verifyingState || unknownStepActive) return;
+    if (sourceLocked || writingRef.current) return;
     setParseError(null);
     setCheckError(null);
     setActivationError(null);
@@ -544,6 +582,10 @@ export function OutsideSystemsScreen() {
     setEntryId(parsed.entryId);
     setEndpoint(parsed.endpoint);
     setChecking(true);
+    setConfirmedAddress(false);
+    setConfirmedReads(false);
+    setConfirmedVersionHeaders(false);
+    resetReadVerification();
     try {
       const switchedTarget =
         preview !== null &&
@@ -583,12 +625,18 @@ export function OutsideSystemsScreen() {
         if (seq !== checkSeqRef.current) return;
         if (live.status === 'found') inspect = live.inspect;
         if (serverRevision === null) serverRevision = live.serverRevision;
+        if (live.serverRevision !== null && serverRevision !== live.serverRevision) {
+          setDirtySinceCheck(true);
+          setCheckError('The Server changed during the check. Check the proposal again.');
+          return;
+        }
       } catch (error) {
         if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
           inspect = null;
         }
       }
 
+      if (seq !== checkSeqRef.current) return;
       const projected = projectConnectorPreview(rawPreview, {
         catalogRevision: serverRevision,
         currentSelection: currentSelectionFromInspect(inspect),
@@ -597,18 +645,16 @@ export function OutsideSystemsScreen() {
         clearSecretField();
         setSelectedSecretRefId('');
       }
-      if (switchedTarget) {
-        setConnectionValues({});
-        resetReadVerification();
-      }
+      if (switchedTarget) setConnectionValues({});
+      resetReadVerification();
       setCheckedDeclaration(parsed.declaration);
       setRequiredConnectionFields(parsed.declarationFields);
       setPreview(projected);
       setShowTechnicalDetails(false);
       setDirtySinceCheck(false);
-      setConfirmedAddress(false);
-      setConfirmedReads(false);
-      setConfirmedVersionHeaders(false);
+      setResent(false);
+      setStopped(false);
+      setNeedsInspection(false);
       setSelectedWorkspaceIds(nextWorkspaces);
       setConnectionId((prev) =>
         switchedTarget
@@ -630,6 +676,7 @@ export function OutsideSystemsScreen() {
       );
     } catch (error) {
       if (seq !== checkSeqRef.current) return;
+      setDirtySinceCheck(true);
       if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
         setAccessDenied(true);
         setPreview(null);
@@ -651,19 +698,18 @@ export function OutsideSystemsScreen() {
    * Read-only state reconciliation after a lost reply or error.
    * Calls ONLY read operations — never repeats a write blindly.
    */
-  async function handleCheckCurrentState() {
-    if (!preview || !activation || !checkedDeclaration || verifyingState || checking) return;
+  async function handleCheckCurrentState(review = activation) {
+    if (!preview || !review || !checkedDeclaration || verifyingState || checking || writing) return;
     const targetWorkspaceId =
       checkWorkspaceId || selectedWorkspaceIds[0] || currentWorkspaceId || '';
     if (!targetWorkspaceId) return;
 
     const seq = ++reconcileSeqRef.current;
-    const reviewDigest = preview.proposalDigest;
     const connValues = collectConnectionValues(requiredConnectionFields, connectionValues);
     const checkConnection = buildCheckConnectionPayload(
       preview.endpoint,
       preview.authentication.kind,
-      activation.peopleGrantId,
+      review.peopleGrantId,
       connectionId,
       accountId,
       selectedWorkspaceIds,
@@ -688,66 +734,63 @@ export function OutsideSystemsScreen() {
         catalogRevision: rawPreview.catalogRevision ?? live.serverRevision,
         currentSelection: currentSelectionFromInspect(live.inspect),
       });
-      setPreview((prev) => (prev && prev.proposalDigest === reviewDigest ? freshPreview : prev));
-      setActivation((prev) => {
-        if (!prev || prev.proposalDigest !== reviewDigest) return prev;
-        return reconcileActivationFromLiveState(prev, {
-          preview: freshPreview,
-          inspect: live.inspect,
-          inspectStatus: live.status,
-          serverCatalogRevision: live.serverRevision,
-          expectedWorkspaceIds: selectedWorkspaceIds,
-          expectedAccountId: accountId.trim(),
-          expectedConnectionId: connectionId.trim(),
-          expectedConnectionValues: connValues,
-          connectionCheckedByCore: Boolean(checkConnection),
-        });
+      const checked = reconcileActivationFromLiveState(review, {
+        preview: freshPreview,
+        inspect: live.inspect,
+        inspectStatus: live.status,
+        serverCatalogRevision: live.serverRevision,
+        expectedWorkspaceIds: selectedWorkspaceIds,
+        expectedAccountId: accountId.trim(),
+        expectedConnectionId: connectionId.trim(),
+        expectedConnectionValues: connValues,
+        connectionCheckedByCore: Boolean(checkConnection),
       });
+      setActivation(checked);
+      if (checked.staleReason) {
+        setConfirmedAddress(false);
+        setConfirmedReads(false);
+        setConfirmedVersionHeaders(false);
+        clearSecretField();
+      }
+      setNeedsInspection(!checked.inspection);
+      if (!checked.inspection)
+        setActivationError(
+          'OpenKit could not verify the current Server settings. Check current state again.'
+        );
       await Promise.all([serverSecrets.refetch(), installedConnectors.refetch()]);
     } catch (error) {
       if (seq !== reconcileSeqRef.current) return;
-      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
-        setAccessDenied(true);
-        setPreview(null);
-        setActivation(null);
-      } else {
-        setActivationError(
-          safeOperationMessage(
-            error,
-            'Could not read current Server state. Wait and check current state again before retrying any step.'
-          )
-        );
-      }
+      setActivation({ ...review, inspection: null });
+      setNeedsInspection(true);
+      setActivationError(
+        error instanceof ApiCallError && [401, 403].includes(error.status)
+          ? 'Ask a Server administrator to inspect the current settings.'
+          : 'OpenKit could not verify the current Server settings. Check current state again.'
+      );
     } finally {
       if (seq === reconcileSeqRef.current) setVerifyingState(false);
     }
   }
 
-  async function handleActivate() {
-    if (!preview || !activation || !checkedDeclaration) return;
-    const blocker = activationBlocker({
-      preview,
-      activation,
-      dirtySinceCheck,
-      disconnected: connection.failed,
-      confirmedAddress,
-      confirmedReads,
-      confirmedVersionHeaders,
-      selectedWorkspaceIds,
-      accountId,
-      connectionId,
-      requiredConnectionFields: requiredConnectionFields
-        .filter((f) => f.required)
-        .map((f) => f.name),
-      connectionValues,
-      hasSecretInput,
-      selectedSecretRefId,
-    });
-    if (blocker) {
-      setActivationError(blocker);
-      return;
+  async function handleActivate(replay = false) {
+    if (writingRef.current || reviewBusy || connection.failed || needsInspection || stopped) return;
+    if (replay ? !canResend : Boolean(blocker)) return;
+    writingRef.current = true;
+    sourceSeqRef.current += 1;
+    setWriting(true);
+    setSourceNotice(null);
+    setResent(replay);
+    try {
+      await sendReviewedSteps(replay);
+    } finally {
+      writingRef.current = false;
+      setWriting(false);
     }
+  }
 
+  // During recovery the entire form and checked preview stay fixed. Send only the unanswered step.
+  async function sendReviewedSteps(replay: boolean) {
+    if (!preview || !activation || !checkedDeclaration) return;
     setActivationError(null);
     let current = activation;
     const updateStep = (
@@ -757,6 +800,7 @@ export function OutsideSystemsScreen() {
     ) => {
       current = {
         ...current,
+        inspection: null,
         ...extra,
         steps: {
           ...current.steps,
@@ -769,9 +813,6 @@ export function OutsideSystemsScreen() {
       setActivation(current);
     };
 
-    const rawSecret = secretInputRef.current?.value ?? '';
-    clearSecretField();
-
     const filteredConnValues = collectConnectionValues(requiredConnectionFields, connectionValues);
 
     const handleStepFailure = (
@@ -779,46 +820,32 @@ export function OutsideSystemsScreen() {
       error: unknown,
       fallbackMessage: string
     ) => {
+      clearSecretField();
       const kind = classifyActivationError(error);
-      if (kind === 'denied') {
-        const message = safeOperationMessage(
-          error,
-          'Only a Server administrator can turn on an outside system.'
-        );
-        if (error instanceof ApiCallError && error.status === 403 && /restriction/i.test(message)) {
-          updateStep(step, { status: 'failed', detail: message }, { staleReason: message });
-          setActivationError(message);
-          return;
-        }
-        setAccessDenied(true);
-        setPreview(null);
-        setActivation(null);
+      if (replay || kind === 'unknown') {
+        // A refusal of the second delivery does not decide the first one.
+        if (
+          error instanceof ApiCallError &&
+          ['recovery_required', 'idempotency_key_conflict'].includes(error.code ?? '')
+        )
+          setResent(true);
+        updateStep(step, {
+          status: 'unknown',
+          detail: 'OpenKit cannot confirm whether this step finished.',
+        });
         return;
       }
-      if (kind === 'stale') {
-        const message = safeOperationMessage(
-          error,
-          'The Server catalog or Policy changed since this proposal was checked. Check the proposal again.'
-        );
-        updateStep(step, { status: 'failed', detail: message }, { staleReason: message });
-        setActivationError(message);
-        return;
-      }
-      if (kind === 'invalid') {
-        const message = safeOperationMessage(error, fallbackMessage);
-        updateStep(step, { status: 'failed', detail: message });
-        setActivationError(message);
-        return;
-      }
-      // Lost reply / transport failure / 5xx: mark ONLY this step unknown and never repeat blindly.
-      const unknownDetail =
-        'Reply lost. OpenKit cannot confirm whether this step finished. Check current state before continuing.';
-      updateStep(step, { status: 'unknown', detail: unknownDetail });
-      setActivationError(unknownDetail);
+      const message =
+        kind === 'denied'
+          ? 'OpenKit refused this change. Ask a Server administrator to check your access and Policy restrictions.'
+          : kind === 'stale'
+            ? 'The Server catalog or Policy changed. Check the proposal again.'
+            : `${fallbackMessage} Check the proposal again.`;
+      updateStep(step, { status: 'failed', detail: message }, { staleReason: message });
     };
 
     // Step 1: Stage definition version (never changes the serving version).
-    if (current.steps.stage.status === 'pending' || current.steps.stage.status === 'failed') {
+    if (replay ? unknownStep === 'stage' : current.steps.stage.status === 'pending') {
       const stageRequestId = current.steps.stage.requestId ?? createRequestId();
       const expectedRevision = current.observedCatalogRevision;
       const expectedPolicyWrites = current.observedPolicyWrites;
@@ -844,6 +871,19 @@ export function OutsideSystemsScreen() {
           requestId: stageRequestId,
           declaration: checkedDeclaration,
         });
+        if (!writingRef.current) return;
+        if (
+          staged.versionDigest !== preview.declarationDigest ||
+          staged.revision !== expectedRevision + 1
+        ) {
+          setResent(true);
+          updateStep('stage', {
+            status: 'unknown',
+            detail: 'The Server result does not match the reviewed definition.',
+          });
+          clearSecretField();
+          return;
+        }
         updateStep(
           'stage',
           {
@@ -856,6 +896,7 @@ export function OutsideSystemsScreen() {
             stagedVersionDigest: staged.versionDigest,
           }
         );
+        if (replay) return handleCheckCurrentState(current);
       } catch (error) {
         handleStepFailure('stage', error, 'Could not save the definition version.');
         return;
@@ -865,7 +906,8 @@ export function OutsideSystemsScreen() {
     // Step 2: Store secret in Server Vault (only when authentication uses a header secret).
     if (
       preview.authentication.kind !== 'none' &&
-      (current.steps.secret.status === 'pending' || current.steps.secret.status === 'failed')
+      !replay &&
+      current.steps.secret.status === 'pending'
     ) {
       if (selectedSecretRefId) {
         updateStep(
@@ -874,9 +916,11 @@ export function OutsideSystemsScreen() {
           { secretReferenceId: selectedSecretRefId }
         );
       } else {
+        const rawSecret = secretInputRef.current?.value ?? '';
+        clearSecretField();
         if (!rawSecret) {
           updateStep('secret', {
-            status: 'failed',
+            status: 'pending',
             detail: 'Enter the secret value again to store it in the Server Vault.',
           });
           setActivationError('Enter the secret value to store it in the Server Vault.');
@@ -895,16 +939,18 @@ export function OutsideSystemsScreen() {
             material: rawSecret,
             destinations: [origin],
           });
+          if (!writingRef.current) return;
+          setSelectedSecretRefId(created.referenceId);
           updateStep(
             'secret',
             {
               status: 'saved',
               requestId: secretRequestId,
-              detail: `Secret stored in Server Vault (${shortDigest(created.referenceId)}).`,
+              detail: 'Secret stored in Server Vault.',
             },
             { secretReferenceId: created.referenceId }
           );
-          await serverSecrets.refetch();
+          void serverSecrets.refetch();
         } catch (error) {
           handleStepFailure('secret', error, 'Could not store the secret in the Server Vault.');
           return;
@@ -915,7 +961,7 @@ export function OutsideSystemsScreen() {
     // Step 3: Create destination-, version-, and audience-bound Vault grant (people audience only in step 1).
     if (
       preview.authentication.kind === 'header' &&
-      (current.steps.grant.status === 'pending' || current.steps.grant.status === 'failed')
+      (replay ? unknownStep === 'grant' : current.steps.grant.status === 'pending')
     ) {
       const referenceId = current.secretReferenceId || selectedSecretRefId;
       if (!referenceId) {
@@ -953,15 +999,17 @@ export function OutsideSystemsScreen() {
             },
           },
         });
+        if (!writingRef.current) return;
         updateStep(
           'grant',
           {
             status: 'saved',
             requestId: grantRequestId,
-            detail: `Grant ${shortDigest(createdGrant.grantId)} created for this version and address.`,
+            detail: `Permission ${createdGrant.grantId} was saved for this version and address.`,
           },
           { peopleGrantId: createdGrant.grantId }
         );
+        if (replay) return handleCheckCurrentState(current);
       } catch (error) {
         handleStepFailure(
           'grant',
@@ -973,7 +1021,7 @@ export function OutsideSystemsScreen() {
     }
 
     // Step 4: Turn on the reviewed version and connection together (people audience only in step 1).
-    if (current.steps.select.status === 'pending' || current.steps.select.status === 'failed') {
+    if (replay ? unknownStep === 'select' : current.steps.select.status === 'pending') {
       const selectRequestId = current.steps.select.requestId ?? createRequestId();
       const expectedRevision = current.observedCatalogRevision;
       const expectedPolicyWrites = current.observedPolicyWrites;
@@ -1013,21 +1061,21 @@ export function OutsideSystemsScreen() {
                 : {},
           },
         });
+        if (!writingRef.current) return;
         updateStep(
           'select',
           {
             status: 'saved',
             requestId: selectRequestId,
-            detail: `Active at catalog revision ${selected.revision}. Policy still decides each call.`,
+            detail: `Turned on at catalog revision ${selected.revision}. Policy still decides each call.`,
           },
           { observedCatalogRevision: selected.revision }
         );
         setInspectEntryId(preview.entryId);
-        if (selectedWorkspaceIds[0]) {
-          if (readWorkspaceId !== selectedWorkspaceIds[0]) resetReadVerification();
-          setReadWorkspaceId(selectedWorkspaceIds[0]);
-        }
-        await installedConnectors.refetch();
+        resetReadVerification();
+        if (selectedWorkspaceIds[0]) setReadWorkspaceId(selectedWorkspaceIds[0]);
+        if (replay) return handleCheckCurrentState(current);
+        void installedConnectors.refetch();
       } catch (error) {
         handleStepFailure('select', error, 'Could not turn on this outside system.');
       }
@@ -1040,7 +1088,10 @@ export function OutsideSystemsScreen() {
       setInspectError('Enter the entry ID of an installed outside system.');
       return;
     }
-    if (overrideEntryId) setInspectEntryId(target);
+    if (overrideEntryId) {
+      if (!preview && target !== inspectEntryId) resetReadVerification();
+      setInspectEntryId(target);
+    }
     setInspectBusy(true);
     setInspectError(null);
     setDisableNotice(null);
@@ -1061,11 +1112,11 @@ export function OutsideSystemsScreen() {
       }
     } catch (error) {
       setInspected(null);
-      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
-        setAccessDenied(true);
-      } else {
-        setInspectError(safeOperationMessage(error, 'Could not inspect that outside system.'));
-      }
+      setInspectError(
+        error instanceof ApiCallError && [401, 403].includes(error.status)
+          ? 'Ask a Server administrator to inspect the current settings.'
+          : safeOperationMessage(error, 'Could not inspect that outside system.')
+      );
     } finally {
       setInspectBusy(false);
     }
@@ -1104,7 +1155,7 @@ export function OutsideSystemsScreen() {
     } catch (error) {
       const kind = classifyActivationError(error);
       if (kind === 'denied') {
-        setAccessDenied(true);
+        setInspectError('Ask a Server administrator to turn off this system.');
       } else if (kind === 'unknown') {
         setDisableUnknown(true);
         setInspectError(
@@ -1144,16 +1195,16 @@ export function OutsideSystemsScreen() {
       return;
     }
     const targetEntryId = preview?.entryId ?? inspectEntryId.trim();
+    resetReadVerification();
+    const seq = readSeqRef.current;
     setReadSearchBusy(true);
-    setReadSearchError(null);
-    setReadRunError(null);
-    setReadResult(null);
     try {
       const found = await client.operations['action.search']({
         workspaceId: targetWs,
         query: targetEntryId,
         limit: 50,
       });
+      if (seq !== readSeqRef.current) return;
       const connectorReads = found.items.filter(
         (item): item is ConnectorSearchItem =>
           item.key.origin === 'connector' &&
@@ -1165,10 +1216,10 @@ export function OutsideSystemsScreen() {
       const first = connectorReads[0];
       setSelectedReadKey(first ? readActionPinId(first) : '');
     } catch (error) {
-      resetReadVerification();
+      if (seq !== readSeqRef.current) return;
       setReadSearchError(safeOperationMessage(error, 'Could not list read Actions.'));
     } finally {
-      setReadSearchBusy(false);
+      if (seq === readSeqRef.current) setReadSearchBusy(false);
     }
   }
 
@@ -1191,6 +1242,7 @@ export function OutsideSystemsScreen() {
       return;
     }
 
+    const seq = ++readSeqRef.current;
     setReadRunBusy(true);
     setReadRunError(null);
     setReadResult(null);
@@ -1202,17 +1254,18 @@ export function OutsideSystemsScreen() {
         bindingRevision: chosen.bindingRevision,
         arguments: parsedArgs as OperationInput<'action.read'>['arguments'],
       });
+      if (seq !== readSeqRef.current) return;
       setReadResult({
         value: JSON.stringify(response.result, null, 2),
         incomplete: response.incomplete === true,
       });
     } catch (error) {
-      if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
+      if (seq !== readSeqRef.current) return;
+      if (error instanceof ApiCallError && [401, 403].includes(error.status))
         resetReadVerification();
-      }
       setReadRunError(safeOperationMessage(error, 'The read Action did not complete.'));
     } finally {
-      setReadRunBusy(false);
+      if (seq === readSeqRef.current) setReadRunBusy(false);
     }
   }
 
@@ -1237,10 +1290,19 @@ export function OutsideSystemsScreen() {
   const runningStep = Boolean(
     activation && STEP_ORDER.some((key) => activation.steps[key].status === 'running')
   );
-  const inputsLocked = runningStep || completedActivation || unknownStepActive || verifyingState;
+  const inputsLocked =
+    reviewBusy || completedActivation || Boolean(unknownStep) || Boolean(activation?.staleReason);
+  const choicesLocked =
+    inputsLocked ||
+    Boolean(
+      activation &&
+        STEP_ORDER.some(
+          (key) => activation.steps[key].status === 'saved' && activation.steps[key].requestId
+        )
+    );
   const activePrimaryAction: 'check' | 'verify' | 'activate' | 'none' = unknownStepActive
     ? 'verify'
-    : !preview || dirtySinceCheck
+    : !preview || dirtySinceCheck || stopped || activation?.staleReason
       ? 'check'
       : !completedActivation
         ? 'activate'
@@ -1290,7 +1352,7 @@ export function OutsideSystemsScreen() {
                   markInputsChanged();
                 }}
                 placeholder="issue-tracker"
-                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
+                isDisabled={sourceLocked}
               />
               <TextField
                 label="HTTPS address"
@@ -1300,7 +1362,7 @@ export function OutsideSystemsScreen() {
                   markInputsChanged();
                 }}
                 placeholder="https://api.example.com"
-                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
+                isDisabled={sourceLocked}
               />
             </div>
 
@@ -1309,10 +1371,13 @@ export function OutsideSystemsScreen() {
                 label="Workspace for check"
                 selectedKey={checkWorkspaceId}
                 onSelectionChange={(key) => {
-                  if (key !== null && !unknownStepActive) setCheckWorkspaceId(String(key));
+                  if (key !== null && String(key) !== checkWorkspaceId) {
+                    setCheckWorkspaceId(String(key));
+                    markInputsChanged();
+                  }
                 }}
                 items={workspaceChoices}
-                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
+                isDisabled={sourceLocked}
               />
             ) : null}
 
@@ -1332,7 +1397,7 @@ export function OutsideSystemsScreen() {
                   markInputsChanged();
                 }}
                 placeholder='{"entryId":"issue-tracker","endpoint":"https://api.example.com","declaration":{"kind":"http-openapi",...}}'
-                disabled={connection.failed || checking || unknownStepActive || verifyingState}
+                disabled={sourceLocked}
                 className="w-full resize-y rounded-ok border border-border bg-card px-3 py-2 font-mono text-xs text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
               />
               <p className="text-xs text-fg-muted">
@@ -1347,13 +1412,25 @@ export function OutsideSystemsScreen() {
               accept=".json,application/json"
               className="sr-only"
               aria-label="Upload proposal JSON file"
+              disabled={sourceLocked}
               onChange={(event) => {
                 const file = event.currentTarget.files?.[0];
                 event.currentTarget.value = '';
-                if (!file || unknownStepActive) return;
+                if (!file || sourceLocked) return;
+                const seq = ++sourceSeqRef.current;
                 void file.text().then(
-                  (text) => applyLoadedProposalText(text, `Loaded file ${file.name}.`),
-                  () => setParseError('Could not read that proposal file.')
+                  (text) => {
+                    if (seq !== sourceSeqRef.current) return;
+                    checkSeqRef.current += 1;
+                    reconcileSeqRef.current += 1;
+                    setChecking(false);
+                    setVerifyingState(false);
+                    applyLoadedProposalText(text, `Loaded file ${file.name}.`);
+                  },
+                  () => {
+                    if (seq === sourceSeqRef.current)
+                      setParseError('Could not read that proposal file.');
+                  }
                 );
               }}
             />
@@ -1361,20 +1438,14 @@ export function OutsideSystemsScreen() {
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant={activePrimaryAction === 'check' ? 'accent' : 'secondary'}
-                isDisabled={
-                  connection.failed ||
-                  checking ||
-                  unknownStepActive ||
-                  verifyingState ||
-                  !proposalText.trim()
-                }
+                isDisabled={sourceLocked || !proposalText.trim()}
                 onPress={() => void handleCheckProposal()}
               >
                 {checking ? 'Checking proposal…' : 'Check proposal'}
               </Button>
               <Button
                 variant="secondary"
-                isDisabled={connection.failed || checking || unknownStepActive || verifyingState}
+                isDisabled={sourceLocked}
                 onPress={() => fileInputRef.current?.click()}
               >
                 Upload proposal file
@@ -1609,8 +1680,12 @@ export function OutsideSystemsScreen() {
               <div className="flex flex-col gap-1">
                 <h2 className="text-lg font-heading text-fg-strong">Turn on step by step</h2>
                 <p className="text-sm text-fg-muted">
-                  Each step is saved separately. An active earlier version stays untouched until
-                  step 4 finishes.
+                  Each step is saved separately. Only step 4 changes the active connection. If you
+                  closed this page, check the Server and{' '}
+                  <Link to="/settings/vault-admin" className="text-accent underline">
+                    Vault administration
+                  </Link>{' '}
+                  before starting a new review. The page does not keep earlier requests.
                 </p>
               </div>
 
@@ -1658,7 +1733,7 @@ export function OutsideSystemsScreen() {
                     }}
                     placeholder="team-account"
                     description="Identifies which vendor account this connection reaches."
-                    isDisabled={inputsLocked}
+                    isDisabled={choicesLocked}
                   />
                   <TextField
                     label="Connection ID"
@@ -1669,7 +1744,7 @@ export function OutsideSystemsScreen() {
                     }}
                     placeholder="issue-tracker-main"
                     description="Lowercase letters, numbers, and hyphens."
-                    isDisabled={inputsLocked}
+                    isDisabled={choicesLocked}
                   />
                 </div>
 
@@ -1689,7 +1764,7 @@ export function OutsideSystemsScreen() {
                           setConnectionValues((prev) => ({ ...prev, [field.name]: value }));
                           invalidateUnsavedGrant();
                         }}
-                        isDisabled={inputsLocked}
+                        isDisabled={choicesLocked}
                       />
                     ))}
                   </div>
@@ -1707,7 +1782,7 @@ export function OutsideSystemsScreen() {
                           <Switch
                             key={ws.id}
                             isSelected={checked}
-                            isDisabled={inputsLocked}
+                            isDisabled={choicesLocked}
                             onChange={(next) => {
                               setSelectedWorkspaceIds((prev) =>
                                 next
@@ -1774,10 +1849,7 @@ export function OutsideSystemsScreen() {
                             label: `${item.referenceId} (v${item.currentVersion})`,
                           })),
                         ]}
-                        isDisabled={
-                          inputsLocked ||
-                          (activation.steps.secret.status === 'saved' && !selectedSecretRefId)
-                        }
+                        isDisabled={choicesLocked}
                       />
                     ) : null}
                   </div>
@@ -1801,18 +1873,100 @@ export function OutsideSystemsScreen() {
                         ) : null}
                       </div>
                       <StatusLight tone={stepTone(record.status)} size="sm">
-                        {stepLabel(record.status)}
+                        {record.status === 'saved' && !record.requestId
+                          ? 'Already present'
+                          : stepLabel(record.status)}
                       </StatusLight>
                     </ListRow>
                   );
                 })}
               </section>
 
-              {unknownStepActive ? (
+              {activation.secretReferenceId ? (
+                <p className="break-all text-xs text-fg-muted">
+                  Server Vault secret: {activation.secretReferenceId}
+                </p>
+              ) : null}
+              {activation.inspection ? (
+                <div role="status" className="flex flex-col gap-1 text-sm text-fg">
+                  <strong>Current Server settings</strong>
+                  <p>
+                    {activation.inspection.staged
+                      ? 'This definition is on the Server.'
+                      : 'This definition is not on the Server.'}
+                  </p>
+                  <p className="break-all">
+                    {activation.inspection.selectionMatches
+                      ? 'The reviewed connection is on.'
+                      : activation.inspection.selection?.enabled
+                        ? `A different connection is on: ${activation.inspection.selection.endpoint} · Account ${redactSecretShapedText(activation.inspection.selection.accountId)}.`
+                        : 'This outside system is off.'}
+                  </p>
+                </div>
+              ) : null}
+              {unknownStep ? (
                 <InlineAlert
                   variant="notice"
-                  title="Reply lost — check current state first"
-                  message="OpenKit cannot confirm whether the interrupted step saved. Check current state to see what is saved on the Server before continuing. No completed or uncertain step is repeated automatically."
+                  title={
+                    stopped
+                      ? 'Stopped with outcome unknown'
+                      : 'Reply lost — check current state first'
+                  }
+                  message={
+                    <div className="flex flex-col gap-2">
+                      <p className="break-all">
+                        Request ID: {activation.steps[unknownStep].requestId}
+                      </p>
+                      <p>
+                        Keep this ID. Current settings do not prove what happened to this request.
+                        Stopping does not cancel it or undo earlier steps.
+                      </p>
+                      {unknownStep === 'secret' ||
+                      resent ||
+                      stopped ||
+                      (unknownStep === 'grant' && activation.staleReason) ? (
+                        <p>
+                          Do not send another request. Ask a Server administrator to check this ID
+                          in Audit and inspect the system. In{' '}
+                          <Link className="text-accent underline" to="/settings/vault-admin">
+                            Vault administration
+                          </Link>
+                          , check for an unused secret or permission and revoke it if appropriate.
+                        </p>
+                      ) : canResend ? (
+                        <p>
+                          OpenKit may return the original result or apply the change now. No later
+                          step will run automatically.
+                        </p>
+                      ) : null}
+                      {!stopped ? (
+                        <div className="flex flex-wrap gap-2">
+                          {canResend ? (
+                            <Button
+                              variant="secondary"
+                              isDisabled={reviewBusy || connection.failed}
+                              onPress={() => void handleActivate(true)}
+                            >
+                              Send the same request again
+                            </Button>
+                          ) : null}
+                          <Button
+                            variant="secondary"
+                            isDisabled={reviewBusy}
+                            onPress={() => {
+                              setStopped(true);
+                              setConfirmedAddress(false);
+                              setConfirmedReads(false);
+                              setConfirmedVersionHeaders(false);
+                              clearSecretField();
+                            }}
+                          >
+                            Stop with outcome unknown
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  }
                 />
               ) : null}
 
@@ -1824,17 +1978,15 @@ export function OutsideSystemsScreen() {
                 />
               ) : null}
 
-              {activationError &&
-              !unknownStepActive &&
-              activationError !== activation.staleReason ? (
+              {activationError && activationError !== activation.staleReason ? (
                 <InlineAlert message={activationError} />
               ) : null}
 
-              {completedActivation ? (
+              {completedActivation && activation.steps.select.requestId ? (
                 <InlineAlert
                   variant="positive"
                   title="Outside system turned on"
-                  message="The system is connected for the chosen Workspaces."
+                  message="OpenKit confirmed your request. Check current state to see which connection is on now."
                 />
               ) : null}
 
@@ -1846,14 +1998,14 @@ export function OutsideSystemsScreen() {
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant={activePrimaryAction === 'activate' ? 'accent' : 'secondary'}
-                  isDisabled={Boolean(blocker) || runningStep || verifyingState}
+                  isDisabled={Boolean(blocker) || reviewBusy || needsInspection || stopped}
                   onPress={() => void handleActivate()}
                 >
                   {runningStep ? 'Turning on…' : 'Turn on outside system'}
                 </Button>
                 <Button
                   variant={activePrimaryAction === 'verify' ? 'accent' : 'secondary'}
-                  isDisabled={connection.failed || runningStep || verifyingState}
+                  isDisabled={connection.failed || reviewBusy || dirtySinceCheck || stopped}
                   onPress={() => void handleCheckCurrentState()}
                 >
                   {verifyingState ? 'Checking current state…' : 'Check current state'}
@@ -1888,7 +2040,7 @@ export function OutsideSystemsScreen() {
                         <dd className="break-all font-mono text-fg">{preview.declarationDigest}</dd>
                       </div>
                       <div>
-                        <dt className="text-fg-muted">Server catalog revision</dt>
+                        <dt className="text-fg-muted">Server catalog revision at review</dt>
                         <dd className="text-fg">{preview.catalogRevision ?? 'Not reported'}</dd>
                       </div>
                       <div>
@@ -1896,9 +2048,15 @@ export function OutsideSystemsScreen() {
                         <dd className="text-fg">{preview.policyWrites ?? 'Not reported'}</dd>
                       </div>
                     </dl>
-                    {preview.currentSelection ? (
+                    {preview.currentSelection?.enabled ? (
                       <div className="rounded-ok border border-border bg-sunken p-3 text-xs text-fg">
-                        <p className="font-bold text-fg-strong">Currently serving version</p>
+                        <p className="font-bold text-fg-strong">
+                          {activation.staleReason ||
+                          activation.inspection ||
+                          activation.steps.select.requestId
+                            ? 'Connection at review'
+                            : 'Currently serving version'}
+                        </p>
                         <p className="mt-1 break-all text-fg-muted">
                           Version {shortDigest(preview.currentSelection.versionDigest)} · Binding
                           revision {preview.currentSelection.bindingRevision} ·{' '}
@@ -1906,6 +2064,16 @@ export function OutsideSystemsScreen() {
                           {redactSecretShapedText(preview.currentSelection.accountId)}
                         </p>
                       </div>
+                    ) : null}
+                    {activation.inspection?.selection?.enabled ? (
+                      <CodeView
+                        label="Current version and connection"
+                        value={JSON.stringify(
+                          projectSafeValue(activation.inspection.selection),
+                          null,
+                          2
+                        )}
+                      />
                     ) : null}
                     {preview.actions.map((action) => (
                       <div key={action.id} className="grid gap-3 lg:grid-cols-2">
@@ -1959,7 +2127,7 @@ export function OutsideSystemsScreen() {
               ) : null}
               <Button
                 variant="secondary"
-                isDisabled={connection.failed || readSearchBusy || !readWorkspaceId}
+                isDisabled={connection.failed || readSearchBusy || readRunBusy || !readWorkspaceId}
                 onPress={() => void handleFindReads()}
               >
                 {readSearchBusy ? 'Searching read Actions…' : 'Find read Actions'}
@@ -1975,7 +2143,9 @@ export function OutsideSystemsScreen() {
                   selectedKey={selectedReadKey}
                   onSelectionChange={(key) => {
                     if (key !== null) {
+                      readSeqRef.current += 1;
                       setSelectedReadKey(String(key));
+                      setReadArgsText('{}');
                       setReadResult(null);
                       setReadRunError(null);
                     }
@@ -2083,7 +2253,10 @@ export function OutsideSystemsScreen() {
               <TextField
                 label="Installed entry ID"
                 value={inspectEntryId}
-                onChange={setInspectEntryId}
+                onChange={(value) => {
+                  if (!preview) resetReadVerification();
+                  setInspectEntryId(value);
+                }}
                 placeholder="issue-tracker"
                 isDisabled={connection.failed || inspectBusy}
               />

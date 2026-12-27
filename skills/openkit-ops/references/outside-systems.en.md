@@ -239,19 +239,29 @@ Deployment administrators open **Settings → Administration → Outside systems
    2. Store secret in Server Vault (`vault.server-mcp-secret-create`) — skipped when authentication is `none` or an existing secret is chosen.
    3. Create destination-bound grant (`vault.server-mcp-grant-create`) — skipped when authentication is `none`.
    4. Turn on connection (`administration.connector-select`) — enables the reviewed version for signed-in people and their connected agents in the chosen Workspaces. Turning on connects the system; Policy still decides each call.
-5. If a reply is lost during activation, the interrupted step is marked **Outcome unknown** and earlier saved steps stay **Saved**. Select **Check current state** first to read live Server state without repeating any completed or uncertain write blindly, then finish only steps confirmed missing.
+5. If a reply is lost, keep the **Request ID** beside **Outcome unknown**. Earlier confirmed steps stay **Saved**. Select **Check current state**. This only reads the Server. It cannot tell you who saved a matching definition or turned on a connection. Follow [After an interruption](#after-an-interruption).
 6. After turning on the system, use **Test one read Action** to find a read Action (`action.search`) and run one read (`action.read`) as your signed-in account. Use **Inspect an installed system** (`administration.connector-inspect` / `administration.connector-disable`) to inspect an active version or turn it off for later calls.
 
 ## Review And Turn On By Command
 
-Use the administrator CLI (`openkit`) with one JSON object on stdin and a unique `requestId` for each mutation (the CLI sends `requestId` in `x-openkit-request-id`; direct HTTP callers must send the same `requestId` as `x-openkit-request-id`). Keep secret material out of command arguments, shell history, files, and logs.
+Use the administrator CLI (`openkit`) with one JSON object on standard input. The CLI sends `requestId` in `x-openkit-request-id`. An error message can hide the ID, so keep the one printed before sending. Run one step at a time. Do not paste the whole example. Stop on a missing or unexpected answer. For each new write, create and keep a separate request ID before sending. Keep the Server, administrator, operation and exact non-secret input with it. Do not put a secret in arguments, shell history, files, logs or agent messages.
+
+The example uses Bash, Node.js and `jq`. Prepare each input file without `requestId`. Use `openkit ops describe <operation> --schema` for the exact fields. Run `new_id` only for a new request. It prints the ID before `send` uses it. Reuse the saved ID and unchanged input for a repeat, not the output of another `new_id`.
 
 ```bash
+new_id() {
+  request_id=$(node -p 'crypto.randomUUID()') || return 1
+  printf 'Request ID: %s\n' "$request_id"
+}
+send() {
+  jq --arg id "$2" '.requestId = $id' | openkit ops call "$1" --input -
+}
+
 # 1. Zero-contact check (ordinary Workspace caller or administrator)
 openkit ops describe action.connector-check
 openkit ops call action.connector-check --input - < proposal-check-input.json
 
-# 2. List installed Server outside systems or inspect one entry for its current catalog revision
+# 2. Compare the installed version and connection with the proposal. If revisions differ, review again.
 openkit ops call administration.connector-list --input - <<'EOF'
 {}
 EOF
@@ -261,16 +271,25 @@ EOF
 
 # 3. Stage the checked definition (pass expectedRevision, expectedProposalDigest, proposedEndpoint, expectedPolicyWrites)
 openkit ops describe administration.connector-stage
-openkit ops call administration.connector-stage --input - < stage-input.json
+new_id && send administration.connector-stage "$request_id" < stage-input.json
 
 # 4. When authentication uses a header secret, store the secret via hidden stdin and create a Server Vault grant
 #    Pass connectorTarget with slot "secret", audience "people", authentication as staged, and connection without grants or audiences (omit destination).
 openkit ops describe vault.server-mcp-secret-create
+# Use the reviewed HTTPS origin. Run in a private terminal with tracing off.
+new_id && (
+  set +x
+  IFS= read -rs -p 'Secret: ' material || exit 1
+  printf '\n' >&2
+  printf '%s' "$material" | jq -Rs '{material: ., destinations: ["https://api.example.test"]}' | send vault.server-mcp-secret-create "$request_id"
+)
+# Use the returned or explicitly chosen referenceId in grant-input.json.
 openkit ops describe vault.server-mcp-grant-create
+new_id && send vault.server-mcp-grant-create "$request_id" < grant-input.json
 
 # 5. Select the reviewed version and connection (pass expectedRevision, expectedProposalDigest, expectedPolicyWrites, confirmedVersionHeaders)
 openkit ops describe administration.connector-select
-openkit ops call administration.connector-select --input - < select-input.json
+new_id && send administration.connector-select "$request_id" < select-input.json
 
 # 6. Verify visibility and run one read as a person in a chosen Workspace
 openkit ops call action.search --input - <<'EOF'
@@ -279,4 +298,14 @@ EOF
 openkit ops call action.read --input - < read-input.json
 ```
 
-After a lost CLI reply, run `administration.connector-inspect` and `action.connector-check` first to verify what saved before re-sending any uncompleted step with its original `requestId`. Never repeat a write with a new `requestId` while the earlier outcome is unknown.
+Use the catalog revision, proposal digest and Policy write count from the review. If the definition is already present, keep that revision. Otherwise check that staging returned the reviewed declaration digest and use only the revision from that answer for selection. Saving a secret or permission does not advance the catalog revision. Select the exact connection, Workspaces and version you reviewed, with the grant ID returned for that secret. A later inspection never supplies a replacement revision for this review.
+
+## After An Interruption
+
+A lost reply does not mean the write failed. In the CLI, use `administration.connector-inspect` and `action.connector-check` for current settings. In Web, use **Check current state**. Neither proves the outcome of a request. A confirmed change may already have been replaced.
+
+- **Save definition, limit secret use or turn on:** If offered, choose **Send the same request again** once. In the CLI, repeat only the corresponding `send` command with the saved ID and identical input, including the original revisions. The Server can return the original result or make the change now. Never repeat a permission request against a changed review. If the reply confirms the step, check current settings again before continuing. Verify the exact secret reference and active permission for this connection. Do not repeat a confirmed step.
+- **Save secret:** Do not send it again. Keep the ID and stop. Have a Server administrator inspect `audit.server-list` for the request ID, actor, operation and resource, then check **Settings → Administration → Vault administration**. A missing event is not proof that the write did not happen. The CLI lists references with `vault.server-mcp-reference-list` and permissions with `vault.server-mcp-grant-list`, each with `{}` as input. A matching name does not prove which request created an item.
+- **Changed settings:** Keep the confirmed results. Review the version now in use, the proposed version, address, account, connection fields, secret, permission and Workspaces again. Select **Check proposal** and confirm the new comparison before any further change. Do not replace the current selection on the strength of an earlier review.
+- **No conclusive answer:** A refusal of a repeat does not prove the first request failed. If you cannot reproduce the input, the Server cannot confirm the result or the reply is lost again, choose **Stop with outcome unknown** or end the CLI procedure. Keep the ID for authorized inspection. Do not start a replacement write with a new ID. Stopping neither cancels a request in flight nor undoes saved steps.
+- **Page closed:** Reopening shows current settings only. It does not resume or repeat a request. Inspect the installed system and Vault administration. Check the identity and use of any remaining permission or secret before revoking it there. Do not revoke an item another connection needs. Begin a fresh review only after you have accounted for any outstanding effects.
