@@ -2,7 +2,7 @@ import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
@@ -57,10 +57,10 @@ type ConnectorSearchItem = ActionSearchItem & {
 const CONNECTION_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
 const STEP_LABELS: Readonly<Record<ActivationStepKey, string>> = {
-  stage: '1. Save definition version',
-  secret: '2. Store secret in Server Vault',
-  grant: '3. Create destination-bound grant',
-  select: '4. Turn on connection',
+  stage: '1. Save this definition',
+  secret: '2. Save secret in Server Vault',
+  grant: '3. Limit secret to this address and these Workspaces',
+  select: '4. Turn on for chosen Workspaces',
 };
 
 function stepTone(
@@ -167,7 +167,7 @@ export function OutsideSystemsScreen() {
     }[]
   >([]);
   const [preview, setPreview] = useState<ProjectedConnectorPreview | null>(null);
-  const [expandedSchemas, setExpandedSchemas] = useState<Readonly<Record<string, boolean>>>({});
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
 
   // Administrator review confirmations & activation choices.
   const [confirmedAddress, setConfirmedAddress] = useState(false);
@@ -604,7 +604,7 @@ export function OutsideSystemsScreen() {
       setCheckedDeclaration(parsed.declaration);
       setRequiredConnectionFields(parsed.declarationFields);
       setPreview(projected);
-      setExpandedSchemas({});
+      setShowTechnicalDetails(false);
       setDirtySinceCheck(false);
       setConfirmedAddress(false);
       setConfirmedReads(false);
@@ -635,11 +635,11 @@ export function OutsideSystemsScreen() {
         setPreview(null);
         setActivation(null);
       } else {
+        const detail = safeOperationMessage(error, '');
         setCheckError(
-          safeOperationMessage(
-            error,
-            'Could not check this proposal. Fix any validation errors and try again.'
-          )
+          detail
+            ? `${detail} Fix this issue in the proposal or ask the proposal author for a corrected JSON file, then select Check proposal again.`
+            : 'OpenKit could not validate this proposal. Ask the proposal author to verify the JSON document, then select Check proposal again.'
         );
       }
     } finally {
@@ -1251,12 +1251,12 @@ export function OutsideSystemsScreen() {
       <PageHeader
         eyebrow="Administration"
         title="Outside systems"
-        subtitle="Check a proposed outside system without contacting it, review what OpenKit compiled, and turn it on step by step for chosen Workspaces."
+        subtitle="Check what a proposed outside system can read and change without contacting it, then turn it on step by step for chosen Workspaces."
       />
 
       {connection.failed ? (
         <InlineAlert
-          message="Disconnected. Current Server configuration is unavailable."
+          message="Disconnected from OpenKit. Wait for the connection to return or select Retry before changing Server settings."
           onRetry={connection.retry}
         />
       ) : null}
@@ -1265,7 +1265,7 @@ export function OutsideSystemsScreen() {
         <EmptyState
           icon="key"
           title="Outside systems access denied"
-          hint="Only a Server administrator can turn on an outside system."
+          hint="Only a Server administrator can turn on an outside system. Ask a Server administrator to review and turn on this proposal."
         />
       ) : workspacesQuery.isLoading ? (
         <Skeleton lines={6} />
@@ -1276,8 +1276,8 @@ export function OutsideSystemsScreen() {
             <div className="flex flex-col gap-1">
               <h2 className="text-lg font-heading text-fg-strong">Review a proposed system</h2>
               <p className="text-sm text-fg-muted">
-                Checking compiles the definition inside OpenKit without saving it, contacting the
-                outside system, or granting access.
+                Checking inspects the definition inside OpenKit without saving it, contacting the
+                outside system, or giving anyone access.
               </p>
             </div>
 
@@ -1390,13 +1390,13 @@ export function OutsideSystemsScreen() {
             {checkError ? <InlineAlert message={checkError} /> : null}
           </Card>
 
-          {/* 2. Core's checked review */}
+          {/* 2. What this outside system can read and change */}
           {preview ? (
             <Card className="flex flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-lg font-heading text-fg-strong">
-                    What OpenKit compiled for {redactSecretShapedText(preview.entryId)}
+                    What {redactSecretShapedText(preview.entryId)} can read and change
                   </h2>
                   <p className="text-sm text-fg-muted">
                     {preview.writeCount} write {preview.writeCount === 1 ? 'Action' : 'Actions'}
@@ -1415,30 +1415,60 @@ export function OutsideSystemsScreen() {
                 <InlineAlert
                   variant="notice"
                   title="Proposal changed after check"
-                  message="The entry ID, address, or definition changed since this review. Run Check proposal again before turning anything on."
+                  message="The entry ID, address, or definition changed after you checked it. Select Check proposal again to review the exact version before turning anything on."
                 />
               ) : null}
 
               {preview.selectionHeld ? (
                 <InlineAlert
                   variant="negative"
-                  title="Activation held by Policy restrictions"
+                  title="Held by Policy restrictions"
                   message={
                     <div className="flex flex-col gap-2">
-                      <p>
-                        This version cannot be turned on because an existing Policy restriction
-                        would lose its effect or needs review by the Policy owner first.
-                      </p>
-                      <ul className="list-disc pl-5 text-xs">
-                        {preview.affectedRestrictions.map((restriction) => (
-                          <li
-                            key={`${restriction.statementId}:${restriction.workspaceId}:${restriction.actionId ?? 'all'}`}
-                          >
-                            <strong>{restriction.statementId}</strong> ({restriction.workspaceId}):{' '}
-                            {restriction.detail}
-                          </li>
-                        ))}
-                      </ul>
+                      {preview.affectedRestrictions.length > 0 ? (
+                        <>
+                          <p>
+                            This version cannot be turned on because an existing Policy restriction
+                            would lose its effect. Ask a Server or Workspace Policy administrator to
+                            review these restrictions first:
+                          </p>
+                          <ul className="list-disc pl-5 text-xs">
+                            {preview.affectedRestrictions.map((restriction) => {
+                              const wsLabel =
+                                workspaceChoices.find((ws) => ws.id === restriction.workspaceId)
+                                  ?.label ?? restriction.workspaceId;
+                              return (
+                                <li
+                                  key={`${restriction.statementId}:${restriction.workspaceId}:${restriction.actionId ?? 'all'}`}
+                                >
+                                  <strong>{restriction.statementId}</strong> ({wsLabel}):{' '}
+                                  {restriction.detail}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </>
+                      ) : (
+                        <p>
+                          A Policy restriction you cannot view holds this change. Ask a Server or
+                          Workspace Policy administrator to review it before turning this version
+                          on.
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-3 text-xs">
+                        <Link
+                          to="/settings/configuration"
+                          className="font-bold text-accent underline underline-offset-2"
+                        >
+                          Open Server configuration
+                        </Link>
+                        <Link
+                          to="/settings/general"
+                          className="font-bold text-accent underline underline-offset-2"
+                        >
+                          Open Workspace settings
+                        </Link>
+                      </div>
                     </div>
                   }
                 />
@@ -1466,7 +1496,7 @@ export function OutsideSystemsScreen() {
               <InlineAlert
                 variant="informative"
                 title="Verify the address independently"
-                message={`Compare ${preview.endpoint} against an independent vendor source before entering a secret. Turning on a system connects it for the chosen Workspaces; Policy still decides which calls may run.`}
+                message={`Compare ${preview.endpoint} against an independent vendor source before entering a secret.`}
               />
 
               <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
@@ -1484,29 +1514,7 @@ export function OutsideSystemsScreen() {
                         : `Secret in ${preview.authentication.headerName}`}
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-xs text-fg-muted">Proposal digest</dt>
-                  <dd className="break-all font-mono text-xs text-fg">{preview.proposalDigest}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-fg-muted">Observed revisions</dt>
-                  <dd className="text-fg">
-                    Catalog {preview.catalogRevision ?? 'not reported'} · Policy{' '}
-                    {preview.policyWrites ?? 'not reported'}
-                  </dd>
-                </div>
               </dl>
-
-              {preview.currentSelection ? (
-                <div className="rounded-ok border border-border bg-sunken p-3 text-xs text-fg">
-                  <p className="font-bold text-fg-strong">Currently serving version</p>
-                  <p className="mt-1 break-all text-fg-muted">
-                    Version {shortDigest(preview.currentSelection.versionDigest)} · Binding revision{' '}
-                    {preview.currentSelection.bindingRevision} · {preview.currentSelection.endpoint}{' '}
-                    · Account {redactSecretShapedText(preview.currentSelection.accountId)}
-                  </p>
-                </div>
-              ) : null}
 
               {preview.diff.length > 0 ? (
                 <section
@@ -1570,24 +1578,12 @@ export function OutsideSystemsScreen() {
               ) : null}
 
               <section
-                aria-label="Compiled Actions"
+                aria-label="Actions"
                 className="flex flex-col gap-3 border-t border-separator pt-3"
               >
-                <h3 className="text-base font-heading text-fg-strong">
-                  Compiled Actions (writes first)
-                </h3>
+                <h3 className="text-base font-heading text-fg-strong">Actions (changes first)</h3>
                 {preview.actions.map((action) => (
-                  <ActionReviewItem
-                    key={action.id}
-                    action={action}
-                    expanded={Boolean(expandedSchemas[action.id])}
-                    onToggle={() =>
-                      setExpandedSchemas((prev) => ({
-                        ...prev,
-                        [action.id]: !prev[action.id],
-                      }))
-                    }
-                  />
+                  <ActionReviewItem key={action.id} action={action} />
                 ))}
               </section>
 
@@ -1614,8 +1610,7 @@ export function OutsideSystemsScreen() {
                 <h2 className="text-lg font-heading text-fg-strong">Turn on step by step</h2>
                 <p className="text-sm text-fg-muted">
                   Each step is saved separately. An active earlier version stays untouched until
-                  step 4 completes. This page connects the system for signed-in people and their
-                  connected agents in the chosen Workspaces; Workers are not turned on here yet.
+                  step 4 finishes.
                 </p>
               </div>
 
@@ -1839,9 +1834,14 @@ export function OutsideSystemsScreen() {
                 <InlineAlert
                   variant="positive"
                   title="Outside system turned on"
-                  message="Signed-in people and their connected agents in the chosen Workspaces can now find its Actions. Policy still decides each call."
+                  message="The system is connected for the chosen Workspaces."
                 />
               ) : null}
+
+              <p className="text-xs text-fg-muted">
+                Turning this on connects the system for the chosen Workspaces. Agents and people can
+                do only what Policy allows; Workers cannot use it yet.
+              </p>
 
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -1862,6 +1862,70 @@ export function OutsideSystemsScreen() {
               {blocker && !unknownStepActive && !completedActivation && !activation.staleReason ? (
                 <p className="text-xs text-fg-muted">{blocker}</p>
               ) : null}
+
+              {/* Closed technical details: digest, revisions, catalog state, and exact schemas */}
+              <section
+                aria-label="Technical details"
+                className="flex flex-col gap-3 border-t border-separator pt-3"
+              >
+                <div>
+                  <DisclosureButton
+                    isExpanded={showTechnicalDetails}
+                    onPress={() => setShowTechnicalDetails((prev) => !prev)}
+                  >
+                    Technical details
+                  </DisclosureButton>
+                </div>
+                {showTechnicalDetails ? (
+                  <div className="flex flex-col gap-3">
+                    <dl className="grid gap-x-6 gap-y-2 text-xs sm:grid-cols-2">
+                      <div>
+                        <dt className="text-fg-muted">Proposal digest</dt>
+                        <dd className="break-all font-mono text-fg">{preview.proposalDigest}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-fg-muted">Definition digest</dt>
+                        <dd className="break-all font-mono text-fg">{preview.declarationDigest}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-fg-muted">Server catalog revision</dt>
+                        <dd className="text-fg">{preview.catalogRevision ?? 'Not reported'}</dd>
+                      </div>
+                      <div>
+                        <dt className="text-fg-muted">Policy write count</dt>
+                        <dd className="text-fg">{preview.policyWrites ?? 'Not reported'}</dd>
+                      </div>
+                    </dl>
+                    {preview.currentSelection ? (
+                      <div className="rounded-ok border border-border bg-sunken p-3 text-xs text-fg">
+                        <p className="font-bold text-fg-strong">Currently serving version</p>
+                        <p className="mt-1 break-all text-fg-muted">
+                          Version {shortDigest(preview.currentSelection.versionDigest)} · Binding
+                          revision {preview.currentSelection.bindingRevision} ·{' '}
+                          {preview.currentSelection.endpoint} · Account{' '}
+                          {redactSecretShapedText(preview.currentSelection.accountId)}
+                        </p>
+                      </div>
+                    ) : null}
+                    {preview.actions.map((action) => (
+                      <div key={action.id} className="grid gap-3 lg:grid-cols-2">
+                        <CodeView
+                          label={`Input schema (${action.id})`}
+                          value={JSON.stringify(action.callerInputSchema, null, 2)}
+                        />
+                        <CodeView
+                          label={`Output schema (${action.id})`}
+                          value={
+                            action.emptyBody
+                              ? 'Empty response body (no fields returned).'
+                              : JSON.stringify(action.outputSchema ?? {}, null, 2)
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </section>
             </Card>
           ) : null}
 
@@ -1938,6 +2002,11 @@ export function OutsideSystemsScreen() {
                     className="w-full resize-y rounded-ok border border-border bg-card px-3 py-2 font-mono text-xs text-fg outline-none transition-colors hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
                   />
                 </div>
+                <p className="text-xs text-fg-muted">
+                  {preview
+                    ? `Running this read contacts ${preview.endpoint} for the first time using your signed-in account.`
+                    : 'Running this read contacts the outside system for the first time using your signed-in account.'}
+                </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
@@ -2087,15 +2156,7 @@ export function OutsideSystemsScreen() {
   );
 }
 
-function ActionReviewItem({
-  action,
-  expanded,
-  onToggle,
-}: {
-  readonly action: ProjectedPreviewAction;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
-}) {
+function ActionReviewItem({ action }: { readonly action: ProjectedPreviewAction }) {
   return (
     <div className="flex flex-col gap-2 rounded-ok border border-border bg-sunken p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2181,28 +2242,6 @@ function ActionReviewItem({
         <p className="mt-1 text-fg-muted">
           Author-stated business object: {action.objectType} · Data class: {action.dataClass}
         </p>
-      </div>
-
-      <div>
-        <DisclosureButton isExpanded={expanded} onPress={onToggle}>
-          {expanded ? 'Hide exact schemas' : 'Show exact schemas'}
-        </DisclosureButton>
-        {expanded ? (
-          <div className="mt-2 grid gap-3 lg:grid-cols-2">
-            <CodeView
-              label={`Input schema (${action.id})`}
-              value={JSON.stringify(action.callerInputSchema, null, 2)}
-            />
-            <CodeView
-              label={`Output schema (${action.id})`}
-              value={
-                action.emptyBody
-                  ? 'Empty response body (no fields returned).'
-                  : JSON.stringify(action.outputSchema ?? {}, null, 2)
-              }
-            />
-          </div>
-        ) : null}
       </div>
     </div>
   );

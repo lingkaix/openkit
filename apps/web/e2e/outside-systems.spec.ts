@@ -621,19 +621,23 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(proposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
 
-  await expect(page.getByText(`What OpenKit compiled for ${entryId}`)).toBeVisible();
+  await expect(page.getByText(`What ${entryId} can read and change`)).toBeVisible();
   expect(recordedCalls).toHaveLength(0);
 
-  const compiled = page.getByRole('region', { name: 'Compiled Actions' });
-  const effectBadges = await compiled.locator('.ok-badge').allTextContents();
+  const actionsRegion = page.getByRole('region', { name: 'Actions' });
+  const effectBadges = await actionsRegion.locator('.ok-badge').allTextContents();
   expect(effectBadges).toEqual(['Write', 'Read']);
-  await expect(compiled.getByText('Author text (not verified by OpenKit)').first()).toBeVisible();
   await expect(
-    compiled.getByText('Author text claiming no side effects.', { exact: true })
+    actionsRegion.getByText('Author text (not verified by OpenKit)').first()
+  ).toBeVisible();
+  await expect(
+    actionsRegion.getByText('Author text claiming no side effects.', { exact: true })
   ).toBeVisible();
   await expect(page.getByRole('switch', { name: /worker/i })).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Show exact schemas' }).first().click();
+  // Digests, revisions, and exact schemas stay closed in Technical details until opened.
+  await expect(page.getByText('Input schema (create_ticket)')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Technical details' }).click();
   await expect(page.getByText('Input schema (create_ticket)')).toBeVisible();
   expect(await page.locator('.ok-card .ok-card').count()).toBe(0);
   await expectNoSeriousAxeViolations(page, 'Outside systems reviewed');
@@ -837,7 +841,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   const unsentProposal = makeNoSecretProposal('unsent-tracker');
   await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(unsentProposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
-  await expect(page.getByText('What OpenKit compiled for unsent-tracker')).toBeVisible();
+  await expect(page.getByText('What unsent-tracker can read and change')).toBeVisible();
 
   await page.getByText(/compared https:\/\/api\.example\.test/i).click();
   await page.getByText(/confirmed each Action marked read/i).click();
@@ -863,7 +867,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   const staleProposal = makeNoSecretProposal('stale-tracker');
   await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(staleProposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
-  await expect(page.getByText('What OpenKit compiled for stale-tracker')).toBeVisible();
+  await expect(page.getByText('What stale-tracker can read and change')).toBeVisible();
 
   const coreClient = createCoreClient({ baseUrl: stack!.coreUrl });
   const currentList = await coreClient.operations['administration.connector-list']({});
@@ -904,8 +908,10 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   const renamedProposal = makeNoSecretProposal('unsent-tracker', '2026-01', 'list_tickets_v2');
   await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(renamedProposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
-  await expect(page.getByText('Activation held by Policy restrictions')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Check proposal' })).toBeEnabled();
+  await expect(page.getByText('Held by Policy restrictions').first()).toBeVisible();
   await expect(page.getByText(/restricted-list-tickets/)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open Server configuration' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
 
   // Prove real Core itself refuses activating the held version directly with HTTP 403!

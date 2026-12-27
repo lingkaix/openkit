@@ -393,7 +393,7 @@ async function pasteAndCheck(proposal = sampleProposal()) {
   const textarea = await screen.findByLabelText('Proposal JSON');
   fireEvent.change(textarea, { target: { value: JSON.stringify(proposal) } });
   await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
-  await screen.findByText(/What OpenKit compiled for issue-tracker/);
+  await screen.findByText(/What issue-tracker can read and change/);
 }
 
 describe('outside-systems-model safety invariants', () => {
@@ -599,8 +599,8 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['action.connector-check']).toHaveBeenCalledTimes(1);
     expect(operations['administration.connector-stage']).not.toHaveBeenCalled();
 
-    const compiledSection = screen.getByRole('region', { name: 'Compiled Actions' });
-    const badges = within(compiledSection).getAllByText(/^(Write|Read)$/);
+    const actionsSection = screen.getByRole('region', { name: 'Actions' });
+    const badges = within(actionsSection).getAllByText(/^(Write|Read)$/);
     expect(badges.map((node) => node.textContent)).toEqual(['Write', 'Read']);
 
     expect(screen.getAllByText('Author text (not verified by OpenKit)').length).toBe(2);
@@ -615,13 +615,21 @@ describe('OutsideSystemsScreen', () => {
     expect(within(diffSection).getByText('preview')).toBeVisible();
     expect(within(diffSection).getByText('send')).toBeVisible();
 
-    const showButtons = screen.getAllByRole('button', { name: 'Show exact schemas' });
-    await userEvent.click(showButtons[0]!);
+    // Digests, revisions, and exact schemas stay closed inside "Technical details" until expanded.
+    expect(screen.queryByText('Input schema (send_notice)')).not.toBeInTheDocument();
+    expect(screen.queryByText('Proposal digest')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Technical details' }));
+    expect(screen.getByText('Proposal digest')).toBeVisible();
     expect(screen.getByText('Input schema (send_notice)')).toBeVisible();
     expect(screen.getByText('Output schema (send_notice)')).toBeVisible();
 
     expect(screen.queryByRole('switch', { name: /worker/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/\ballowed\b/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Agents and people can do only what Policy allows; Workers cannot use it yet\./i
+      )
+    ).toBeVisible();
   });
 
   it('blocks turning on a held proposal and makes zero write calls', async () => {
@@ -646,8 +654,12 @@ describe('OutsideSystemsScreen', () => {
     });
     await pasteAndCheck();
 
-    expect(screen.getByText('Activation held by Policy restrictions')).toBeVisible();
+    expect(screen.getAllByText('Held by Policy restrictions').length).toBeGreaterThan(0);
     expect(screen.getByText(/pol_deny_notice/)).toBeVisible();
+    expect(screen.getByRole('link', { name: 'Open Server configuration' })).toHaveAttribute(
+      'href',
+      '/settings/configuration'
+    );
     expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
     expect(operations['administration.connector-stage']).not.toHaveBeenCalled();
     expect(operations['administration.connector-select']).not.toHaveBeenCalled();
@@ -673,7 +685,7 @@ describe('OutsideSystemsScreen', () => {
       })
     );
     await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
-    await screen.findByText(/What OpenKit compiled for issue-tracker/);
+    await screen.findByText(/What issue-tracker can read and change/);
 
     await userEvent.click(
       screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
@@ -762,8 +774,13 @@ describe('OutsideSystemsScreen', () => {
       })
     );
 
-    // Post-activation read verification filters to the exact checked Server connector only.
+    // Post-activation read verification warns about first contact before Run read.
     await userEvent.click(screen.getByRole('button', { name: 'Find read Actions' }));
+    expect(
+      await screen.findByText(
+        /Running this read contacts https:\/\/api\.example\.test for the first time using your signed-in account\./i
+      )
+    ).toBeVisible();
     await userEvent.click(await screen.findByRole('button', { name: 'Run read' }));
     expect(await screen.findByText(/tk_1/)).toBeVisible();
     expect(
@@ -994,7 +1011,7 @@ describe('OutsideSystemsScreen', () => {
     const textarea = screen.getByLabelText('Proposal JSON');
     fireEvent.change(textarea, { target: { value: JSON.stringify(otherProposal) } });
     await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
-    await screen.findByText(/What OpenKit compiled for billing-api/);
+    await screen.findByText(/What billing-api can read and change/);
 
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('');
     expect((screen.getByLabelText('Account label') as HTMLInputElement).value).toBe('');

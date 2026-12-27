@@ -711,13 +711,13 @@ export function createInitialActivationState(
         step: 'stage',
         status: 'saved',
         requestId: null,
-        detail: 'This definition version is already saved on the Server.',
+        detail: 'This definition is already saved on the Server.',
       }
     : {
         step: 'stage',
         status: 'pending',
         requestId: null,
-        detail: 'Saves the checked definition without changing any active connection.',
+        detail: 'Saves this definition without changing any active connection.',
       };
 
   const secretStep: ActivationStepRecord = !needsSecret
@@ -725,7 +725,7 @@ export function createInitialActivationState(
         step: 'secret',
         status: 'not-needed',
         requestId: null,
-        detail: 'No secret is used by this definition.',
+        detail: 'No secret is used by this system.',
       }
     : selectedRef
       ? {
@@ -739,13 +739,13 @@ export function createInitialActivationState(
             step: 'secret',
             status: 'saved',
             requestId: null,
-            detail: 'Uses the existing Server Vault secret bound to this connection.',
+            detail: 'Uses the existing Server Vault secret for this connection.',
           }
         : {
             step: 'secret',
             status: 'pending',
             requestId: null,
-            detail: 'Stores the entered secret in the Server Vault.',
+            detail: 'Saves the secret you enter in Server Vault.',
           };
 
   const grantStep: ActivationStepRecord = !needsSecret
@@ -753,20 +753,20 @@ export function createInitialActivationState(
         step: 'grant',
         status: 'not-needed',
         requestId: null,
-        detail: 'No Vault grant is needed when no secret is used.',
+        detail: 'No secret limit is needed when no secret is used.',
       }
     : existingGrant?.grantId
       ? {
           step: 'grant',
           status: 'saved',
           requestId: null,
-          detail: 'A matching Server Vault grant is already active for this version and address.',
+          detail: 'The secret is already limited to this address and these Workspaces.',
         }
       : {
           step: 'grant',
           status: 'pending',
           requestId: null,
-          detail: 'Limits the secret to this version, address, account, and chosen Workspaces.',
+          detail: 'Makes sure the secret can be used only for this address and these Workspaces.',
         };
 
   const selectStep: ActivationStepRecord =
@@ -776,13 +776,13 @@ export function createInitialActivationState(
           step: 'select',
           status: 'saved',
           requestId: null,
-          detail: 'This reviewed version and connection are already active.',
+          detail: 'Already turned on for the chosen Workspaces.',
         }
       : {
           step: 'select',
           status: 'pending',
           requestId: null,
-          detail: 'Turns on the reviewed version for the chosen Workspaces.',
+          detail: 'Turns on this version for the chosen Workspaces.',
         };
 
   return {
@@ -1042,25 +1042,27 @@ export function activationBlocker(input: {
   readonly hasSecretInput: boolean;
   readonly selectedSecretRefId: string;
 }): string | null {
-  if (input.disconnected) return 'Disconnected. Reconnect before changing Server configuration.';
-  if (!input.preview || !input.activation) return 'Check a proposal first.';
+  if (input.disconnected) {
+    return 'Disconnected from OpenKit. Wait for the connection to return or select Retry before changing Server settings.';
+  }
+  if (!input.preview || !input.activation) return 'Select Check proposal first.';
   if (input.dirtySinceCheck) {
-    return 'The proposal inputs changed after the last check. Check the proposal again.';
+    return 'The proposal changed after your last check. Select Check proposal again before turning it on.';
   }
   if (input.preview.selectionHeld) {
-    return 'This proposal is held by Policy restrictions and cannot be turned on.';
+    return 'Held by Policy restrictions. Ask a Server or Workspace Policy administrator to review the holding restrictions before turning this version on.';
   }
   if (input.activation.staleReason) {
     return input.activation.staleReason;
   }
   if (hasUnknownActivationStep(input.activation)) {
-    return 'A previous reply was lost. Check current state before continuing.';
+    return 'A previous reply was lost. Select Check current state before continuing.';
   }
   if (
     input.activation.observedCatalogRevision === null ||
     input.activation.observedPolicyWrites === null
   ) {
-    return 'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.';
+    return 'Only a Server administrator can turn on an outside system. Ask a Server administrator to review and turn on this proposal.';
   }
   if (STEP_ORDER.some((step) => input.activation?.steps[step].status === 'running')) {
     return 'An activation step is currently running.';
