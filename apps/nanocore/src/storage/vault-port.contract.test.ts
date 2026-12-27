@@ -3,14 +3,14 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { validatePolicyDocument } from '../policy/statements.js';
 import {
-  compareVaultReferenceMetadataForRestore,
+  compareVaultReferenceMetadataSnapshots,
   evaluateVaultAccess,
   hasReadableEndingActors,
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
   projectWorkspaceVaultRestoreReset,
-  readVaultReferenceMetadataForRestore,
+  readVaultRestoreSideMetadata,
 } from '../vault/vault-port.js';
 import { controlStoreFor } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -347,12 +347,13 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
     ).toEqual({ status: 'revoked', ended_reason: 'restore' });
   });
 
-  it('supplies non-secret Vault reference identity and version metadata to M1 without exposing ciphertext, nonce, or labels', () => {
+  it('supplies one shared non-secret Vault side metadata reader and pure record-level comparator without reading vault_material or issuing a second live read', () => {
     const copyWs = makeWorkspaceVaultDb();
     const liveWs = makeWorkspaceVaultDb();
     const refRotated = allocateEntityId('vault');
     const refWithdrawn = allocateEntityId('vault');
     const refAdded = allocateEntityId('vault');
+    const grantActive = allocateEntityId('grant');
     const actorJson = JSON.stringify({ kind: 'user', id: adminId });
 
     const insertRef = (
@@ -393,27 +394,39 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
     insertRef(liveWs.sqlite, refRotated, 2, 'active', null);
     insertRef(liveWs.sqlite, refWithdrawn, 1, 'revoked', NOW);
     insertRef(liveWs.sqlite, refAdded, 1, 'active', null);
+    liveWs.sqlite
+      .prepare(
+        `INSERT INTO vault_grants (
+           grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id, reference_generation,
+           subject_summary, allowed_injection_paths, lifetime, status, created_at, schema_version
+         ) VALUES (?, 'target', ?, 'workspace', ?, 1, 's', '["gateway-only"]', 'workspace', 'active', ?, 1)`
+      )
+      .run(grantActive, refRotated, workspaceId, AT);
 
-    const backupMeta = readVaultReferenceMetadataForRestore(copyWs.tx);
-    expect(backupMeta).toHaveLength(2);
-    const serialized = JSON.stringify(backupMeta);
+    // Extract each side ONCE inside its own read transaction (never reads vault_material).
+    const backupSide = readVaultRestoreSideMetadata(copyWs.tx);
+    const liveSide = readVaultRestoreSideMetadata(liveWs.tx);
+    expect(backupSide.references).toHaveLength(2);
+    expect(liveSide.activeGrantIds).toEqual([grantActive]);
+    const serialized = JSON.stringify({ backupSide, liveSide });
     expect(serialized).not.toContain('DO_NOT_LEAK_LABEL');
     expect(serialized).not.toContain('TOP_SECRET_CIPHERTEXT');
     expect(serialized).not.toContain('nonce');
     expect(serialized).not.toContain('ciphertext');
 
-    const compared = compareVaultReferenceMetadataForRestore({
-      copy: copyWs.tx,
-      replaced: liveWs.tx,
+    // Pure record-level comparison works from extracted snapshots (zero live SQLite handles required).
+    const compared = compareVaultReferenceMetadataSnapshots({
+      backup: backupSide.references,
+      live: liveSide.references,
     });
     expect(compared.readable).toBe(true);
     expect(compared.addedAfterCaptureReferenceIds).toEqual([refAdded]);
     expect(compared.rotatedAfterCaptureReferenceIds).toEqual([refRotated]);
     expect(compared.withdrawnAfterCaptureReferenceIds).toEqual([refWithdrawn]);
 
-    const unreadable = compareVaultReferenceMetadataForRestore({
-      copy: copyWs.tx,
-      replaced: null,
+    const unreadable = compareVaultReferenceMetadataSnapshots({
+      backup: backupSide.references,
+      live: null,
     });
     expect(unreadable.readable).toBe(false);
     expect(unreadable.liveReferences).toBeNull();

@@ -61,18 +61,25 @@ export interface VaultRestoreResetProjection {
 
 /**
  * Non-secret Vault reference identity and version metadata supplied by M2 to M1 for restore
- * comparisons. Contains zero secret bytes, nonces, ciphertexts, or human labels.
+ * comparisons. Matches M1's per-side inventory shape and never reads `vault_material`, nonces,
+ * ciphertexts, or human display labels.
  */
 export interface VaultRestoreReferenceMetadata {
   readonly referenceId: string;
   readonly secretKind: string;
   readonly status: string;
   readonly currentVersion: number;
-  readonly endedAt: string | null;
-  readonly hasMaterial: boolean;
+  readonly updatedAt: string;
+  readonly endedAt?: string | null | undefined;
 }
 
-/** Non-secret comparison of Vault reference identity and versions between backup copy and live store. */
+/** Single-transaction non-secret Vault inventory for one side (backup or live), owned by M2 for M1. */
+export interface VaultRestoreSideMetadata {
+  readonly references: readonly VaultRestoreReferenceMetadata[];
+  readonly activeGrantIds: readonly string[];
+}
+
+/** Non-secret comparison of Vault reference identity and versions between already-extracted side snapshots. */
 export interface VaultRestoreReferenceComparison {
   readonly readable: boolean;
   readonly backupReferences: readonly VaultRestoreReferenceMetadata[];
@@ -82,62 +89,72 @@ export interface VaultRestoreReferenceComparison {
   readonly withdrawnAfterCaptureReferenceIds: readonly string[] | null;
 }
 
-/** Reads non-secret Vault reference identity and version metadata from one read-only SQLite tx. */
-export function readVaultReferenceMetadataForRestore(
-  tx: StorageReadTx
-): readonly VaultRestoreReferenceMetadata[] {
-  const result: VaultRestoreReferenceMetadata[] = [];
-  for (const item of rows<Item & { secret_kind?: string }>(
-    tx,
-    'vault_references',
-    'reference_id'
-  )) {
-    const mat = value(tx, item.reference_id);
-    result.push({
-      referenceId: item.reference_id,
-      secretKind: typeof item.secret_kind === 'string' ? item.secret_kind : 'unknown',
-      status: item.status,
-      currentVersion: version(item),
-      endedAt: item.ended_at,
-      hasMaterial: mat !== undefined && mat !== null,
-    });
-  }
-  return result;
+/**
+ * Single worker-safe M2 transaction reader for non-secret Vault restore metadata (`references` +
+ * `activeGrantIds`). Never reads `vault_material` or `display_name`; intended to replace duplicate
+ * SQL in M1 `storage-operations/workspace.ts` so both owners share one extraction path.
+ */
+export function readVaultRestoreSideMetadata(tx: StorageReadTx): VaultRestoreSideMetadata {
+  const refRows = tx.all<{
+    readonly reference_id: string;
+    readonly secret_kind: string;
+    readonly status: string;
+    readonly current_version: number;
+    readonly updated_at: string;
+    readonly ended_at: string | null;
+  }>(
+    `SELECT reference_id, secret_kind, status, current_version, updated_at, ended_at
+     FROM vault_references
+     ORDER BY reference_id`
+  );
+  const references: VaultRestoreReferenceMetadata[] = refRows.map((row) => ({
+    referenceId: row.reference_id,
+    secretKind: row.secret_kind,
+    status: row.status,
+    currentVersion: row.status === 'unbound' ? 0 : row.current_version,
+    updatedAt: row.updated_at,
+    endedAt: row.ended_at,
+  }));
+  const grantRows = tx.all<{ readonly grant_id: string }>(
+    `SELECT grant_id FROM vault_grants WHERE status = 'active' AND ended_at IS NULL ORDER BY grant_id`
+  );
+  return {
+    references,
+    activeGrantIds: grantRows.map((row) => row.grant_id),
+  };
 }
 
 /**
- * Compares non-secret Vault reference identity and version metadata between a backup copy and the
- * replaced live Vault store so M1/F1 can report later secret additions, rotations, and withdrawals
- * without exposing any secret values.
+ * Pure record-level comparator over already-extracted non-secret Vault reference snapshots from
+ * each side (backup vs live or historical capture). Never opens a live SQLite handle or issues a
+ * second read to represent a historical side.
  */
-export function compareVaultReferenceMetadataForRestore(input: {
-  readonly copy: StorageReadTx;
-  readonly replaced: StorageReadTx | null;
+export function compareVaultReferenceMetadataSnapshots(input: {
+  readonly backup: readonly VaultRestoreReferenceMetadata[];
+  readonly live: readonly VaultRestoreReferenceMetadata[] | null;
 }): VaultRestoreReferenceComparison {
-  const backupReferences = readVaultReferenceMetadataForRestore(input.copy);
-  if (!input.replaced) {
+  if (input.live === null) {
     return {
       readable: false,
-      backupReferences,
+      backupReferences: input.backup,
       liveReferences: null,
       addedAfterCaptureReferenceIds: null,
       rotatedAfterCaptureReferenceIds: null,
       withdrawnAfterCaptureReferenceIds: null,
     };
   }
-  const liveReferences = readVaultReferenceMetadataForRestore(input.replaced);
-  const backupById = new Map(backupReferences.map((ref) => [ref.referenceId, ref]));
+  const backupById = new Map(input.backup.map((ref) => [ref.referenceId, ref]));
   const addedAfterCaptureReferenceIds: string[] = [];
   const rotatedAfterCaptureReferenceIds: string[] = [];
   const withdrawnAfterCaptureReferenceIds: string[] = [];
-  for (const live of liveReferences) {
+  for (const live of input.live) {
     const saved = backupById.get(live.referenceId);
     if (!saved) {
       addedAfterCaptureReferenceIds.push(live.referenceId);
       continue;
     }
-    const savedEnded = saved.status === 'revoked' || saved.endedAt !== null;
-    const liveEnded = live.status === 'revoked' || live.endedAt !== null;
+    const savedEnded = saved.status === 'revoked' || (saved.endedAt ?? null) !== null;
+    const liveEnded = live.status === 'revoked' || (live.endedAt ?? null) !== null;
     if (liveEnded && !savedEnded) {
       withdrawnAfterCaptureReferenceIds.push(live.referenceId);
     } else if (!liveEnded && live.currentVersion > saved.currentVersion) {
@@ -146,8 +163,8 @@ export function compareVaultReferenceMetadataForRestore(input: {
   }
   return {
     readable: true,
-    backupReferences,
-    liveReferences,
+    backupReferences: input.backup,
+    liveReferences: input.live,
     addedAfterCaptureReferenceIds: addedAfterCaptureReferenceIds.sort(),
     rotatedAfterCaptureReferenceIds: rotatedAfterCaptureReferenceIds.sort(),
     withdrawnAfterCaptureReferenceIds: withdrawnAfterCaptureReferenceIds.sort(),

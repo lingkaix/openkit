@@ -535,29 +535,94 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
     expect(allowed.knowledgeMaskChange).toEqual(masks);
     expect(allowed.blockingIssues).toEqual([]);
 
-    // Blocked/unknown control 1: null/unknown registry owner blocks with non-null ownerUserId='' and access_reference_invalid.
-    const nullOwner = mapWorkspaceRestoreAuthorityToEvidence({
+    // Blocked/unknown control 1: null/empty registry owner stays blocked with ownerUserId: null (never '') and access_reference_invalid.
+    for (const missingOwner of [null, '', '   '] as const) {
+      const nullOwner = mapWorkspaceRestoreAuthorityToEvidence({
+        authorityInput: {
+          workspaceId: wsId,
+          captured,
+          capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+          currentMembers,
+          currentServerUsers,
+          currentRegistryOwnerUserId: missingOwner,
+          currentServerPolicy: { schemaVersion: 1, statements: [] },
+        },
+        liveWorkspacePolicy: { readable: true, raw: { schemaVersion: 1, statements: [] } },
+        knowledgeMaskChange: masks,
+      });
+      expect(nullOwner.valid).toBe(false);
+      expect(nullOwner.ownerUserId).toBeNull();
+      expect(nullOwner.ownerActiveInCapturedMembership).toBe(false);
+      expect(nullOwner.ownerActiveOnServer).toBe(false);
+      expect(nullOwner.blockingIssues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: 'access_reference_invalid',
+            details: expect.objectContaining({ authorityCode: 'registry_owner_unknown' }),
+          }),
+        ])
+      );
+    }
+
+    // Confirmed absence vs unreadable/omitted Workspace Policy:
+    // 1. Confirmed absence (`{ schemaVersion: 1, statements: [] }` with readable=true) on both sides is allowed with policyChanged: false.
+    const emptyPolicy = { schemaVersion: 1, statements: [] };
+    const confirmedAbsentPolicy = mapWorkspaceRestoreAuthorityToEvidence({
       authorityInput: {
         workspaceId: wsId,
         captured,
-        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+        capturedWorkspacePolicy: emptyPolicy,
+        capturedWorkspacePolicyReadable: true,
         currentMembers,
         currentServerUsers,
-        currentRegistryOwnerUserId: null,
+        currentRegistryOwnerUserId: ownerB,
         currentServerPolicy: { schemaVersion: 1, statements: [] },
       },
-      liveWorkspacePolicy: { readable: true, raw: { schemaVersion: 1, statements: [] } },
+      liveWorkspacePolicy: { readable: true, raw: emptyPolicy },
       knowledgeMaskChange: masks,
     });
-    expect(nullOwner.valid).toBe(false);
-    expect(nullOwner.ownerUserId).toBe('');
-    expect(nullOwner.ownerActiveInCapturedMembership).toBe(false);
-    expect(nullOwner.ownerActiveOnServer).toBe(false);
-    expect(nullOwner.blockingIssues).toEqual(
+    expect(confirmedAbsentPolicy.valid).toBe(true);
+    expect(confirmedAbsentPolicy.policyChanged).toBe(false);
+
+    // 2. Omitted (`undefined`) captured Workspace Policy fails closed even without readable=false.
+    const omittedCapturedPolicy = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: {
+        workspaceId: wsId,
+        captured,
+        capturedWorkspacePolicy: undefined,
+        currentMembers,
+        currentServerUsers,
+        currentRegistryOwnerUserId: ownerB,
+        currentServerPolicy: { schemaVersion: 1, statements: [] },
+      },
+      liveWorkspacePolicy: { readable: true, raw: emptyPolicy },
+      knowledgeMaskChange: masks,
+    });
+    expect(omittedCapturedPolicy.valid).toBe(false);
+    expect(omittedCapturedPolicy.policyChanged).toBe('unknown');
+
+    // 3. Unreadable captured Workspace Policy blocks even if an empty fallback document is passed.
+    const unreadableCapturedPolicy = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: {
+        workspaceId: wsId,
+        captured,
+        capturedWorkspacePolicy: emptyPolicy,
+        capturedWorkspacePolicyReadable: false,
+        currentMembers,
+        currentServerUsers,
+        currentRegistryOwnerUserId: ownerB,
+        currentServerPolicy: { schemaVersion: 1, statements: [] },
+      },
+      liveWorkspacePolicy: { readable: true, raw: emptyPolicy },
+      knowledgeMaskChange: masks,
+    });
+    expect(unreadableCapturedPolicy.valid).toBe(false);
+    expect(unreadableCapturedPolicy.policyChanged).toBe('unknown');
+    expect(unreadableCapturedPolicy.blockingIssues).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           code: 'access_reference_invalid',
-          details: expect.objectContaining({ authorityCode: 'registry_owner_unknown' }),
+          details: expect.objectContaining({ authorityCode: 'workspace_policy_invalid' }),
         }),
       ])
     );

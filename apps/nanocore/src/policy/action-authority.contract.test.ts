@@ -945,7 +945,42 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
     );
     expect(aliceLiveDecision).toEqual({ decision: 'allow', reason: 'disclosure_allowed' });
 
-    // 3. Unreadable side Workspace Policy fails closed (never treats undefined as unrestricted).
+    // 3. Confirmed absence of Workspace Policy (`{ schemaVersion: 1, statements: [] }` with
+    //    readable=true) allows an unrestricted workspace Thread; both omitted (`undefined`) Policy
+    //    and explicit unreadable Policy (`readable=false`, even with an empty fallback document)
+    //    fail closed and withhold Thread identity/title.
+    expect(
+      evaluateThreadVisibility({
+        thread: threadRecord,
+        workspaceId: workspaceA,
+        userId: adminId,
+        administratorEligible: true,
+        policy: unrestrictedPolicy,
+        policyReadable: true,
+        operation: 'thread.read',
+        getThread,
+      })
+    ).toBe(true);
+
+    const confirmedAbsentPolicyDecision = await runInAuthority(
+      { actor: adminSessionCaller.actor },
+      (owner) =>
+        evaluateDisclosureAuthority(owner, {
+          caller: adminSessionCaller,
+          workspaceId: workspaceA,
+          thread: threadRecord,
+          workspacePolicy: unrestrictedPolicy,
+          workspacePolicyReadable: true,
+          getThread,
+          now,
+        })
+    );
+    expect(confirmedAbsentPolicyDecision).toEqual({
+      decision: 'allow',
+      reason: 'disclosure_allowed',
+    });
+
+    // Omitted Policy (`undefined`) fails closed even when policyReadable is not explicitly set false.
     expect(
       evaluateThreadVisibility({
         thread: threadRecord,
@@ -953,6 +988,19 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
         userId: adminId,
         administratorEligible: true,
         policy: undefined,
+        operation: 'thread.read',
+        getThread,
+      })
+    ).toBe(false);
+
+    // Explicit unreadable flag fails closed even if caller passes an empty fallback document.
+    expect(
+      evaluateThreadVisibility({
+        thread: threadRecord,
+        workspaceId: workspaceA,
+        userId: adminId,
+        administratorEligible: true,
+        policy: unrestrictedPolicy,
         policyReadable: false,
         operation: 'thread.read',
         getThread,
@@ -966,7 +1014,7 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
           caller: adminSessionCaller,
           workspaceId: workspaceA,
           thread: threadRecord,
-          workspacePolicy: undefined,
+          workspacePolicy: unrestrictedPolicy,
           workspacePolicyReadable: false,
           getThread,
           now,

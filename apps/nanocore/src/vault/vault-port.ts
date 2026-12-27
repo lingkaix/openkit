@@ -9,18 +9,19 @@ import {
 } from '../policy/workspace-access.js';
 
 export {
-  compareVaultReferenceMetadataForRestore,
+  compareVaultReferenceMetadataSnapshots,
   endRestoredShares,
   hasReadableEndingActors,
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
   projectWorkspaceVaultRestoreReset,
-  readVaultReferenceMetadataForRestore,
+  readVaultRestoreSideMetadata,
   restoreActor,
   type VaultRestoreReferenceComparison,
   type VaultRestoreReferenceMetadata,
   type VaultRestoreResetProjection,
+  type VaultRestoreSideMetadata,
   workspaceVaultRestoreId,
 } from './vault-restore-merge.js';
 

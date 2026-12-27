@@ -73,6 +73,8 @@ export interface WorkspaceRestoreAuthorityProjectionInput {
   readonly workspaceId: string;
   readonly captured: RestoreWorkspaceMembershipSnapshot;
   readonly capturedWorkspacePolicy: unknown;
+  /** Set false when the backup's Workspace Policy is unreadable, distinct from confirmed absence (`undefined` with `true`). */
+  readonly capturedWorkspacePolicyReadable?: boolean | undefined;
   /** Optional current live memberships for reporting gains/losses to P; never overwrites captured access. */
   readonly currentMembers?: readonly WorkspaceMemberRowData[] | null | undefined;
   /** Current Server Users (`userId -> 'active' | 'disabled'`), or null when unreadable/unknown. */
@@ -258,6 +260,11 @@ export function projectWorkspaceRestoreAuthority(
   const issues: RestoreAuthorityBlockingIssue[] = [];
   let hasUnknown = false;
 
+  const normalizedOwnerId =
+    input.currentRegistryOwnerUserId && input.currentRegistryOwnerUserId.trim().length > 0
+      ? input.currentRegistryOwnerUserId
+      : null;
+
   if (input.currentServerUsers === null) {
     hasUnknown = true;
     issues.push({
@@ -266,7 +273,7 @@ export function projectWorkspaceRestoreAuthority(
       workspaceId: input.workspaceId,
     });
   }
-  if (input.currentRegistryOwnerUserId === null) {
+  if (normalizedOwnerId === null) {
     hasUnknown = true;
     issues.push({
       code: 'registry_owner_unknown',
@@ -289,34 +296,43 @@ export function projectWorkspaceRestoreAuthority(
   }
 
   let parsedPolicy: PolicyDocumentV1 | null = null;
-  try {
-    parsedPolicy = parseWorkspacePolicyDocument(input.workspaceId, input.capturedWorkspacePolicy);
-  } catch {
+  if (input.capturedWorkspacePolicyReadable === false) {
+    hasUnknown = true;
     issues.push({
       code: 'workspace_policy_invalid',
-      message: 'Captured Workspace Policy is invalid and blocks restore publication.',
+      message: 'Captured Workspace Policy is unreadable and blocks restore publication.',
       workspaceId: input.workspaceId,
     });
+  } else {
+    try {
+      parsedPolicy = parseWorkspacePolicyDocument(input.workspaceId, input.capturedWorkspacePolicy);
+    } catch {
+      issues.push({
+        code: 'workspace_policy_invalid',
+        message: 'Captured Workspace Policy is invalid and blocks restore publication.',
+        workspaceId: input.workspaceId,
+      });
+    }
   }
 
   const capturedMembers = input.captured.members as readonly MembershipRowWithIdentity[];
-  const ownerRow = input.currentRegistryOwnerUserId
-    ? capturedMembers.find((row) => row.user_id === input.currentRegistryOwnerUserId)
+  const ownerRow = normalizedOwnerId
+    ? capturedMembers.find((row) => row.user_id === normalizedOwnerId)
     : undefined;
   const ownerTransfer = {
-    ownerUserId: input.currentRegistryOwnerUserId,
+    ownerUserId: normalizedOwnerId,
     presentAtCapture: ownerRow !== undefined,
     activeAtCapture: ownerRow?.status === 'active',
   };
 
-  if (input.currentServerUsers && input.currentRegistryOwnerUserId) {
-    const ownerUserStatus = input.currentServerUsers.get(input.currentRegistryOwnerUserId);
+  if (input.currentServerUsers && normalizedOwnerId) {
+    const ownerUserStatus = input.currentServerUsers.get(normalizedOwnerId);
     if (ownerUserStatus !== 'active') {
       issues.push({
         code: 'owner_user_inactive_or_missing',
         message: 'Current Workspace registry owner is not an active Server User.',
         workspaceId: input.workspaceId,
-        subjectId: input.currentRegistryOwnerUserId,
+        subjectId: normalizedOwnerId,
       });
     }
     if (!ownerTransfer.activeAtCapture) {
@@ -325,7 +341,7 @@ export function projectWorkspaceRestoreAuthority(
         message:
           'Current Workspace registry owner was not an active member at capture; publication is blocked without manufacturing a membership.',
         workspaceId: input.workspaceId,
-        subjectId: input.currentRegistryOwnerUserId,
+        subjectId: normalizedOwnerId,
       });
     }
   }
@@ -424,7 +440,8 @@ export function projectWorkspaceRestoreAuthority(
 /** Joined M1/M2 access projection matching M1 `WorkspaceRestoreAccessProjection` (`workspace-restore-evidence.ts`). */
 export interface JoinedWorkspaceRestoreAccessProjection {
   readonly valid: boolean;
-  readonly ownerUserId: string;
+  /** Current registry owner User ID, or `null` when unknown/absent (never an empty string). */
+  readonly ownerUserId: string | null;
   readonly ownerActiveInCapturedMembership: boolean;
   readonly ownerActiveOnServer: boolean;
   readonly capturedActiveMemberIds: readonly string[];
@@ -464,10 +481,9 @@ export function mapWorkspaceRestoreAuthorityToEvidence(input: {
   readonly knowledgeMaskChange: JoinedWorkspaceRestoreAccessProjection['knowledgeMaskChange'];
 }): JoinedWorkspaceRestoreAccessProjection {
   const projection = projectWorkspaceRestoreAuthority(input.authorityInput);
-  const ownerUserId = projection.ownerTransfer.ownerUserId ?? '';
+  const ownerUserId = projection.ownerTransfer.ownerUserId;
   const ownerActiveOnServer =
-    projection.ownerTransfer.ownerUserId !== null &&
-    input.authorityInput.currentServerUsers?.get(projection.ownerTransfer.ownerUserId) === 'active';
+    ownerUserId !== null && input.authorityInput.currentServerUsers?.get(ownerUserId) === 'active';
 
   const capturedActiveMemberIds = projection.resultingMembers
     .filter((member) => member.capturedStatus === 'active')
