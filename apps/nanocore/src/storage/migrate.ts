@@ -1244,6 +1244,29 @@ export function isProvenSqliteSidecarPath(
 }
 
 /**
+ * Removes temporary pending desktop Channel message text from a backup or export SQLite copy
+ * (A-STO-30, A-STO-123, A-STO-124). Returns true when any row was deleted so the caller compacts
+ * freed pages with `VACUUM`.
+ */
+export function scrubTransientChannelMessageSources(copy: Database.Database): boolean {
+  const hasTable = copy
+    .prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'channel_message_sources'"
+    )
+    .get();
+  if (!hasTable) return false;
+  const hasRow = copy.prepare('SELECT 1 FROM channel_message_sources LIMIT 1').get();
+  if (!hasRow) return false;
+  copy.pragma('secure_delete = ON');
+  copy
+    .transaction(() => {
+      copy.prepare('DELETE FROM channel_message_sources').run();
+    })
+    .immediate();
+  return true;
+}
+
+/**
  * Captures one SQLite database into a standalone DELETE-journal portable file using `VACUUM INTO`.
  * Runs off-Main inside the storage worker while the source database handle is held/checkpointed.
  */
@@ -1262,37 +1285,32 @@ export function snapshotSqliteToPortableCopy(
   }
   chmodSync(destinationPath, 0o600);
   const scrubVault = options?.scrubVault;
-  if (scrubVault) {
-    const dest = new Database(destinationPath, { fileMustExist: true });
-    try {
+  const dest = new Database(destinationPath, { fileMustExist: true });
+  try {
+    let needsVacuum = false;
+    if (scrubVault) {
       dest.pragma('secure_delete = ON');
       dest
         .transaction(() => {
           scrubVault(dest);
         })
         .immediate();
+      needsVacuum = true;
+    }
+    if (scrubTransientChannelMessageSources(dest)) {
+      needsVacuum = true;
+    }
+    if (needsVacuum) {
       dest.exec('VACUUM');
-      if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
-        throw new Error('Portable SQLite copy requires DELETE journal mode.');
-      }
-      if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
-        throw new Error('Portable SQLite copy failed integrity check.');
-      }
-    } finally {
-      dest.close();
     }
-  } else {
-    const dest = new Database(destinationPath, { fileMustExist: true });
-    try {
-      if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
-        throw new Error('Portable SQLite copy requires DELETE journal mode.');
-      }
-      if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
-        throw new Error('Portable SQLite copy failed integrity check.');
-      }
-    } finally {
-      dest.close();
+    if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+      throw new Error('Portable SQLite copy requires DELETE journal mode.');
     }
+    if (dest.pragma('integrity_check', { simple: true }) !== 'ok') {
+      throw new Error('Portable SQLite copy failed integrity check.');
+    }
+  } finally {
+    dest.close();
   }
   for (const sidecar of [`${destinationPath}-wal`, `${destinationPath}-shm`]) {
     rmSync(sidecar, { force: true });

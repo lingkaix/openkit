@@ -3,7 +3,9 @@ import { chmod, copyFile, lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { measureCanonicalFileAsync } from '@openkit/storage';
+import Database from 'better-sqlite3';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
+import { scrubTransientChannelMessageSources } from '../storage/migrate.js';
 import { CHANNEL_STATE_DIRECTORY, DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
 
 /*
@@ -47,6 +49,32 @@ const DIAGNOSTICS = 'server/logs/';
 /** Two changes of a file within one tick of the file system clock can look the same. */
 const CLOCK_TICK_NS = 20_000_000n;
 const SETTLE_MS = 20_000;
+const WORKSPACE_DB_PATH = /^workspaces\/[^/]+\/db\/[^/]+\.sqlite$/u;
+
+/** Scrubs temporary desktop Channel text from one settled Workspace SQLite backup copy (A-STO-123). */
+async function scrubCapturedWorkspaceCopy(copyPath: string): Promise<boolean> {
+  const db = new Database(copyPath, { fileMustExist: true });
+  let scrubbed = false;
+  try {
+    scrubbed = scrubTransientChannelMessageSources(db);
+    if (scrubbed) {
+      db.exec('VACUUM');
+      if (db.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+        throw new Error('Backup SQLite copy requires DELETE journal mode.');
+      }
+      if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('Backup SQLite copy failed integrity check.');
+      }
+    }
+  } finally {
+    db.close();
+  }
+  if (scrubbed) {
+    await rm(`${copyPath}-wal`, { force: true });
+    await rm(`${copyPath}-shm`, { force: true });
+  }
+  return scrubbed;
+}
 
 /** Answers undefined for a file that is gone. Nothing names such a file, or its record went first. */
 async function unlessGone<T>(work: Promise<T>): Promise<T | undefined> {
@@ -150,7 +178,18 @@ export async function captureDataRoot(input: CaptureDataRootInput): Promise<Capt
       );
     await delay(25);
   }
+  const scrubbedFiles = new Map(captured.files);
+  for (const path of [...scrubbedFiles.keys()]) {
+    if (!WORKSPACE_DB_PATH.test(path)) continue;
+    const copy = join(backupRoot, path);
+    if (await scrubCapturedWorkspaceCopy(copy)) {
+      const { byteLength: bytes, contentDigest: digest } = await measureCanonicalFileAsync(copy);
+      scrubbedFiles.set(path, { mark: null, bytes, digest });
+      scrubbedFiles.delete(`${path}-wal`);
+      scrubbedFiles.delete(`${path}-shm`);
+    }
+  }
   for (const [path, mode] of [...captured.directories].sort(([a], [b]) => b.length - a.length))
     await chmod(join(backupRoot, path), mode);
-  return captured;
+  return { directories: captured.directories, files: scrubbedFiles };
 }
