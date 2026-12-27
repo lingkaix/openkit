@@ -14,6 +14,10 @@ A quarantined Login is visible in the list of Logins and in the Audit of its per
 
 - `@openkit/app-api-schemas` owns public Vault request and response schemas.
 
+- `vault-port.ts` exposes `inspectServerConnectorGrant` and `inspectServerConnectorGrantInTx` for a single Core snapshot of the grant, target, destination, item limits and material version. This metadata check does not reserve a credential. Recheck the selected grant and pass its original `secretVersion` as `expectedVersion` to the claim.
+
+- Server credential replacement compares the reviewed version and ends unconfirmed HTTP OpenAPI grants in the material transaction. A recovered lost answer can prove the new version without proving the set of grants ended. The existing expired-item rule still ends all grants.
+
 - Secret material must remain inside backend-private values and must never enter logs, diagnostics, durable evidence, or public responses.
 
 - VaultGrant metadata requires immutable `issuance: target | imported-history`. Normal issuance writes `target`. `makeVaultHistoryInert` (`vault-portable.ts`) writes `imported-history` into the portable copy of a Workspace, including when the source record claims `target`; no other path writes it. Canonical readers refuse missing or unknown provenance, and duplicate issuance cannot upgrade imported history. Vault claims, Worker MCP and AEP preparation require target issuance before effects and retain each consuming owner's current-authority predicate. Reference rebind, restart and re-export do not promote a historical grant. Entity IDs use the shared Protocol allocator; their shape grants no authority.

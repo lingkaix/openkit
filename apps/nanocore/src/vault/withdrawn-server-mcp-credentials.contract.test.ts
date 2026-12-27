@@ -89,7 +89,7 @@ async function prepareChange(
     closeServerMcpSessions,
   });
   const requestId = randomUUID();
-  const { referenceId } = await vaultOps['vault.server-mcp-secret-create'](
+  const { referenceId, currentVersion } = await vaultOps['vault.server-mcp-secret-create'](
     { requestId: randomUUID(), material: 'FAKE-token' },
     context
   );
@@ -100,7 +100,7 @@ async function prepareChange(
   const ask = async (): Promise<unknown> => {
     if (operation === 'secret-rotate')
       return vaultOps['vault.server-mcp-secret-rotate'](
-        { requestId, referenceId, material: 'FAKE-new-token' },
+        { requestId, referenceId, expectedVersion: currentVersion, material: 'FAKE-new-token' },
         context
       );
     if (operation === 'secret-revoke')

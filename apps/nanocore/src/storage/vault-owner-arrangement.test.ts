@@ -305,7 +305,12 @@ describe('Vault rows only the storage owner can arrange', () => {
         );
         replies.push(serverRef);
         const serverRotated = await serverMcpOps['vault.server-mcp-secret-rotate'](
-          { requestId: randomUUID(), referenceId: serverRef.referenceId, material: rotatedValue },
+          {
+            requestId: randomUUID(),
+            referenceId: serverRef.referenceId,
+            expectedVersion: serverRef.currentVersion,
+            material: rotatedValue,
+          },
           context
         );
         replies.push(serverRotated);

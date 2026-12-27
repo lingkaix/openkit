@@ -24,6 +24,12 @@ export {
   type VaultRestoreSideMetadata,
   workspaceVaultRestoreId,
 } from './vault-restore-merge.js';
+export {
+  inspectServerConnectorGrant,
+  inspectServerConnectorGrantInTx,
+  type ServerConnectorGrantCheck,
+  type ServerConnectorGrantEligibility,
+} from './vault-storage.js';
 
 /** Redacted holder and release input supplied by M2 to M4/M5 (contains no secret values or private places). */
 export interface VaultHolderReleaseInput {

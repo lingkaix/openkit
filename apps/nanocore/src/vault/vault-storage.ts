@@ -63,6 +63,11 @@ import {
   type VaultHolderPlace,
   VaultHolderPlaceSchema,
 } from './program-place.js';
+import {
+  isServerConnectorCapabilityId,
+  isServerMcpGrant,
+  isServerMcpReference,
+} from './server-mcp-authority.js';
 import { notifyVaultEnding } from './vault-endings.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
@@ -200,7 +205,24 @@ const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
   audit: PreparedAuditSchema.optional(),
 }).strict();
 
+const ConnectorGrantCheck = z.strictObject({
+  grantId: z.string().min(1),
+  targetCapabilityId: z.string().regex(/^server-connector:[0-9a-f]{64}$/),
+  destination: z.string().min(1),
+  expectedVersion: z.number().int().positive().optional(),
+});
+export type ServerConnectorGrantCheck = z.infer<typeof ConnectorGrantCheck>;
+export interface ServerConnectorGrantEligibility {
+  readonly field: string;
+  readonly secretVersion: number;
+  readonly referenceId: string;
+}
+const serverReplacement = z.strictObject({
+  expectedVersion: z.number().int().positive(),
+  confirmedAccounts: z.array(ConnectorGrantCheck.omit({ expectedVersion: true })),
+});
 const ReferenceAdvanceInputSchema = VaultOwnerTargetSchema.extend({
+  serverReplacement: serverReplacement.optional(),
   actor: ActorRefSchema.optional(),
   sealed: StoredMaterialSchema,
   referenceId: z.string().min(1),
@@ -313,6 +335,7 @@ const GrantCreateInputSchema = VaultOwnerTargetSchema.extend({
 }).strict();
 
 const GrantCreateCommandInputSchema = GrantCreateInputSchema.extend({
+  expectedVersion: z.number().int().positive().optional(),
   caller: StorageCallerSchema,
   actor: ActorRefSchema,
   commandName: z.string().min(1),
@@ -1809,6 +1832,81 @@ function selectUnderstandableVaultField(
   return { ok: true, field: resolvedField };
 }
 
+function generalGrant(grant: VaultGrantRecord) {
+  return (
+    isServerMcpGrant(grant) &&
+    grant.issuance === 'target' &&
+    isServerConnectorCapabilityId(grant.targetCapabilityId) &&
+    !!grant.destination &&
+    normalizeExactOrigin(grant.destination) === grant.destination
+  );
+}
+
+function connectorItem(
+  tx: StorageReadTx,
+  referenceId: string,
+  destination: string,
+  field: string | null,
+  nowMs: number,
+  expectedVersion?: number
+) {
+  const reference = readVaultReferenceInTx(tx, { ownerScope: 'server' }, referenceId);
+  if (
+    !Number.isFinite(nowMs) ||
+    !isServerMcpReference(reference) ||
+    reference.status !== 'active' ||
+    reference.endedAt != null ||
+    (expectedVersion !== undefined && reference.currentVersion !== expectedVersion) ||
+    (reference.expiresAt != null && !(Date.parse(reference.expiresAt) > nowMs)) ||
+    !isDestinationAllowedByItem(reference.destinations ?? null, destination)
+  )
+    return null;
+  const selection = selectUnderstandableVaultField(reference, field);
+  if (
+    !selection.ok ||
+    !tx.get(
+      'SELECT 1 FROM vault_material WHERE reference_id=? AND material_version=?',
+      referenceId,
+      reference.currentVersion
+    )
+  )
+    return null;
+  const restore = tx.get<{ confirmed_at: string | null }>(
+    "SELECT confirmed_at FROM vault_restores WHERE kind='whole' ORDER BY restored_at DESC,rowid DESC LIMIT 1"
+  );
+  if (restore && restore.confirmed_at === null) return null;
+  return { field: selection.field.id, secretVersion: reference.currentVersion, referenceId };
+}
+
+/** One Core snapshot proves eligibility, not a reservation. Claim must check the observed version again. */
+export function inspectServerConnectorGrantInTx(
+  tx: StorageReadTx,
+  input: ServerConnectorGrantCheck,
+  nowMs: number
+): ServerConnectorGrantEligibility | null {
+  const grant = readVaultGrantInTx(tx, { ownerScope: 'server' }, input.grantId);
+  if (
+    !grant ||
+    !generalGrant(grant) ||
+    grant.status !== 'active' ||
+    grant.endedAt != null ||
+    grant.referenceUserId ||
+    grant.shareId != null ||
+    grant.targetCapabilityId !== input.targetCapabilityId ||
+    grant.destination !== input.destination ||
+    (grant.expiresAt != null && !(Date.parse(grant.expiresAt) > nowMs))
+  )
+    return null;
+  return connectorItem(
+    tx,
+    grant.vaultReferenceId,
+    input.destination,
+    grant.field ?? null,
+    nowMs,
+    input.expectedVersion
+  );
+}
+
 function executeVaultClaimInTx(
   ctx: StorageWriteContext,
   payload: z.infer<typeof VaultClaimInputSchema>
@@ -2519,6 +2617,18 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     validateOutput: (value: unknown) => value as VaultStoredItem[],
     handler: storedItems,
   },
+  inspectServerConnector: {
+    kind: 'read',
+    op: 'vault.grant.inspect-server-connector',
+    families: ['core'],
+    validateInput: (value: unknown) => ConnectorGrantCheck.parse(value),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as ServerConnectorGrantEligibility | null,
+    handler: (ctx: StorageReadContext, input: ServerConnectorGrantCheck) =>
+      inspectServerConnectorGrantInTx(ctx.tx, input, Date.now()),
+  },
+
   providerMetadataCheck: {
     kind: 'read',
     op: 'vault.provider.metadata-check',
@@ -2786,7 +2896,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       assertTargetMatchesOwner(ctx, payload);
       return { allowed: true as const, grant: null };
     },
-    validateOutput: (value: unknown) => value as VaultReferenceRecord,
+    validateOutput: (value: unknown) => value as RotationResult,
     answer: {
       requested: (_ctx: StorageReadContext, payload: z.infer<typeof ReferenceAdvanceInputSchema>) =>
         payload.referenceId,
@@ -2796,7 +2906,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     handler: (
       ctx: StorageWriteContext,
       payload: z.infer<typeof ReferenceAdvanceInputSchema>
-    ): VaultReferenceRecord => {
+    ): RotationResult => {
       const reference = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!reference) refuse('vault_reference_not_found', 'reference-exists');
       if (reference.login) refuse('vault_reference_conflict', 'login-advance-unavailable');
@@ -2809,6 +2919,13 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       if (reference.status !== 'active') {
         refuse('vault_reference_inactive', 'reference-active');
+      }
+      const replacement = payload.serverReplacement;
+      if (replacement) {
+        if (ctx.scope !== 'core' || !isServerMcpReference(reference))
+          refuse('invalid_request', 'server-replacement-owner');
+        if (replacement.expectedVersion !== reference.currentVersion)
+          refuse('vault_reference_conflict', 'reviewed-version');
       }
       if (payload.currentVersion === reference.currentVersion) {
         if (writer.state === 'fenced') refuse('credential_family_busy', 'writer-fenced');
@@ -2847,6 +2964,22 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       const nextPeopleMaySee = payload.peopleMaySee ?? vaultReferencePeopleMaySee(reference);
       const nextExpiresAt =
         payload.expiresAt !== undefined ? payload.expiresAt : (reference.expiresAt ?? null);
+      const confirmed = new Set<string>();
+      for (const check of replacement?.confirmedAccounts ?? []) {
+        if (
+          confirmed.has(check.grantId) ||
+          inspectServerConnectorGrantInTx(ctx.tx, check, nowMs)?.referenceId !==
+            reference.referenceId ||
+          !isDestinationAllowedByItem(
+            payload.destinations === undefined
+              ? (reference.destinations ?? null)
+              : payload.destinations,
+            check.destination
+          )
+        )
+          refuse('invalid_request', 'connector-account-confirmation');
+        confirmed.add(check.grantId);
+      }
       const updated = ctx.tx.run(
         `UPDATE vault_references
          SET backend_locator = NULL,
@@ -2869,7 +3002,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       if (updated.changes !== 1) {
         refuse('vault_reference_conflict', 'concurrent-version-change');
       }
-      if (wasExpired) {
+      const endedConnectorGrantIds: string[] = [];
+      if (wasExpired || replacement) {
         // Replacing an already-expired item ends all existing grants and shares in the same transaction
         // so expired permissions never wake up (`A-VLT-32`).
         const actorJson = JSON.stringify(payload.actor ?? payload.audit?.actor ?? coreActor);
@@ -2877,9 +3011,18 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           vaultReferenceId: payload.referenceId,
           onlyTarget: true,
         })) {
-          if (grant.status === 'active') {
-            endGrant(ctx.tx, grant.grantId, timestamp, actorJson, 'replaced-after-expiry');
-          }
+          if (grant.status !== 'active') continue;
+          const affected = !!replacement && generalGrant(grant);
+          if (!wasExpired && (!affected || confirmed.has(grant.grantId))) continue;
+          const ended = endGrant(
+            ctx.tx,
+            grant.grantId,
+            timestamp,
+            actorJson,
+            wasExpired ? 'replaced-after-expiry' : 'account-not-confirmed'
+          );
+          if (ended.changes !== 1) refuse('recovery_required', 'connector-grant-ending');
+          if (affected) endedConnectorGrantIds.push(grant.grantId);
         }
         if (ctx.scope === 'user') {
           ctx.tx.run(
@@ -2911,7 +3054,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       }
       const stored = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!stored) refuse('vault_reference_not_found', 'reference-readback');
-      return stored;
+      return replacement ? { ...stored, endedConnectorGrantIds } : stored;
     },
   },
 
@@ -3620,6 +3763,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           },
           semanticInput: {
             commandName: payload.commandName,
+            ...(payload.expectedVersion !== undefined
+              ? { expectedVersion: payload.expectedVersion }
+              : {}),
             ownerScope: payload.ownerScope,
             workspaceId: payload.workspaceId ?? null,
             userId: payload.userId ?? null,
@@ -3692,6 +3838,29 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       ctx: StorageWriteContext,
       payload: z.infer<typeof GrantCreateCommandInputSchema>
     ): void => {
+      if (payload.expectedVersion !== undefined) {
+        if (
+          ctx.scope !== 'core' ||
+          !payload.destination ||
+          !isServerConnectorCapabilityId(payload.targetCapabilityId)
+        )
+          refuse('invalid_request', 'connector-grant-owner');
+        const reference = readVaultReferenceInTx(ctx.tx, payload, payload.vaultReferenceId);
+        if (!reference) refuse('vault_reference_not_found', 'reference-exists');
+        if (reference.currentVersion !== payload.expectedVersion)
+          refuse('vault_reference_conflict', 'reviewed-version');
+        if (
+          !connectorItem(
+            ctx.tx,
+            payload.vaultReferenceId,
+            payload.destination,
+            payload.field ?? null,
+            Date.parse(ctx.now),
+            payload.expectedVersion
+          )
+        )
+          refuse('vault_reference_inactive', 'connector-grant-item');
+      }
       if (payload.expiresAt !== undefined && payload.expiresAt !== null) {
         const expiryMs = Date.parse(payload.expiresAt);
         if (!Number.isFinite(expiryMs) || expiryMs <= Date.now()) {
@@ -5145,9 +5314,11 @@ export async function createVaultReferenceOffMain(
   return value;
 }
 
+type RotationResult = VaultReferenceRecord & { readonly endedConnectorGrantIds?: string[] };
 export async function advanceVaultReferenceOffMain(
   dataRoot: string,
   input: AdvanceActiveVaultReferenceVersionInput & {
+    readonly serverReplacement?: z.infer<typeof serverReplacement>;
     readonly actor?: ActorRef | undefined;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly workersMayHold?: boolean | undefined;
@@ -5157,7 +5328,7 @@ export async function advanceVaultReferenceOffMain(
     readonly audit?: PreparedAuditEvent | undefined;
     readonly onEndingDispatchFailed?: (() => void) | undefined;
   }
-): Promise<VaultReferenceRecord> {
+): Promise<RotationResult> {
   const owner =
     input.owner ?? (await findVaultReferenceOffMain(dataRoot, input.referenceId)) ?? null;
   if (!owner) throw new Error(`Vault reference not found: ${input.referenceId}`);
@@ -5168,11 +5339,12 @@ export async function advanceVaultReferenceOffMain(
         ? input.now()
         : input.now
       : undefined;
-  let value: VaultReferenceRecord;
+  let value: RotationResult;
   try {
     ({ value } = await decidedWrite(
       () =>
         getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
+          ...(input.serverReplacement ? { serverReplacement: input.serverReplacement } : {}),
           ...(input.actor !== undefined ? { actor: input.actor } : {}),
           ownerScope: owner.ownerScope,
           ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
@@ -5581,6 +5753,17 @@ export async function observeVaultLoginOffMain(
     input
   );
   return value;
+}
+
+export async function inspectServerConnectorGrant(
+  dataRoot: string,
+  input: ServerConnectorGrantCheck
+): Promise<ServerConnectorGrantEligibility | null> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    vaultOps.inspectServerConnector,
+    input
+  );
 }
 
 export async function getVaultGrantOffMain(
@@ -6028,6 +6211,7 @@ export async function narrowVaultGrantOffMain(
 }
 
 export type VaultGrantCreateCommandParams = Omit<CreateVaultGrantInput, 'grantId'> & {
+  readonly expectedVersion?: number;
   readonly grantId?: string | undefined;
   readonly caller: StorageCaller;
   readonly actor: z.infer<typeof ActorRefSchema>;
@@ -6039,6 +6223,7 @@ export type VaultGrantCreateCommandParams = Omit<CreateVaultGrantInput, 'grantId
 
 function buildGrantCreateCommandPayload(input: VaultGrantCreateCommandParams) {
   return {
+    ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
     grantId: input.grantId ?? allocateEntityId('grant'),
     caller: input.caller,
     actor: input.actor,

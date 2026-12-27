@@ -18,6 +18,7 @@ import {
   type ActionAuthorityCaller,
   type ActionAuthorityTarget,
   type ActionConditionOwner,
+  actionConditionsWithDigests,
   evaluateActionAuthority,
   evaluateDisclosureAuthority,
 } from './action-conditions.js';
@@ -689,6 +690,87 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
     expect(selectActionRestrictions(validatePolicyDocument(policy), now.getTime())).toMatchObject([
       { resourceKind: 'source', memberName: null },
     ]);
+  });
+
+  it('selects exact App restrictions for the admitted agent, starter and issuer at each check (A-POL-39/118/119)', async () => {
+    const app = { appId: 'jira', actionId: 'issues_create', workerAgentId: 'worker-analyst' };
+    const worker = {
+      kind: 'worker',
+      actor: { kind: 'user', id: aliceId },
+      lineage: {
+        workspaceId: workspaceA,
+        threadId,
+        turnId,
+        launchId: 'launch',
+        packageSnapshotId: 'snapshot',
+      },
+      requestId: 'review',
+      bindings: { workspaceId: workspaceA, threadId, turnId, requestId: 'review' },
+    } as const;
+    const principal = (
+      id: string,
+      kind: 'agent' | 'human',
+      subject: string,
+      memberName: string | null
+    ) =>
+      makeConditionStatement({
+        id,
+        effect: id === 'issuer' ? 'require_approval' : 'prohibit',
+        action: 'action.read',
+        subjects: [{ kind, id: subject }],
+        resource: {
+          kind: 'action',
+          workspaceId: workspaceA,
+          sourceKind: 'app',
+          sourceId: app.appId,
+          memberName,
+        },
+      });
+    const policy: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        principal('agent', 'agent', app.workerAgentId, app.actionId),
+        principal('starter', 'human', aliceId, app.actionId),
+        principal('issuer', 'human', bobId, null),
+      ],
+    };
+    await runInAuthority({ policy, actor: directSession.actor }, (owner) => {
+      const people = [aliceId, bobId];
+      for (const action of ['action.read', 'action.execute'] as const) {
+        const select = (target: typeof app, represented = people) =>
+          actionConditionsWithDigests(owner, worker, workspaceA, action, represented, target)
+            .map((x) => x.condition.id)
+            .sort();
+        expect.soft(select(app)).toEqual(['agent', 'issuer', 'starter']);
+        expect.soft(select({ ...app, actionId: 'issues_list' })).toEqual(['issuer']);
+        expect.soft(select({ ...app, appId: 'other' })).toEqual([]);
+        expect.soft(select({ ...app, workerAgentId: 'another' }, [aliceId])).toEqual(['starter']);
+        expect.soft(select(app, [aliceId])).toEqual(['agent', 'starter']);
+        expect.soft(() => select(app, [])).toThrow();
+        expect.soft(() => select({ ...app, workerAgentId: '' })).toThrow();
+        const human = actionConditionsWithDigests(
+          owner,
+          { kind: 'public', actor: directSession.actor },
+          workspaceA,
+          action,
+          undefined,
+          app
+        );
+        expect.soft(human.map((x) => x.condition.id)).toEqual(['starter']);
+      }
+    });
+    await runInAuthority({ policy: { schemaVersion: 1, statements: [] } }, (owner) => {
+      expect(
+        actionConditionsWithDigests(
+          owner,
+          worker,
+          workspaceA,
+          'action.execute',
+          [aliceId, bobId],
+          app
+        )
+      ).toEqual([]);
+    });
   });
 
   it('preserves unscoped MCP restrictions, exact App names and Workspace switch facts (A-POL-23/104)', async () => {

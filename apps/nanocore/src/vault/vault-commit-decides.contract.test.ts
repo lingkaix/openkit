@@ -370,7 +370,7 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
   const material = SECOND;
   if (operation.startsWith('server-mcp-')) {
     const requestId = randomUUID;
-    const { referenceId } = await mcpOps['vault.server-mcp-secret-create'](
+    const { referenceId, currentVersion } = await mcpOps['vault.server-mcp-secret-create'](
       { requestId: requestId(), material: FIRST },
       context
     );
@@ -383,7 +383,7 @@ async function prepareChange(operation: VaultChangeCase): Promise<{
         mcpOps['vault.server-mcp-secret-create']({ requestId: requestId(), material }, context),
       'server-mcp-secret-rotate': () =>
         mcpOps['vault.server-mcp-secret-rotate'](
-          { requestId: requestId(), referenceId, material },
+          { requestId: requestId(), referenceId, expectedVersion: currentVersion, material },
           context
         ),
       'server-mcp-secret-revoke': () =>

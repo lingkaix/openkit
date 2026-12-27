@@ -228,6 +228,30 @@ export function createServerMcpVaultOperationImplementations(
     return value;
   };
 
+  const versionConflict = (currentVersion: number, cause?: unknown) =>
+    new OperationError(
+      'vault_version_conflict',
+      'The Server credential version changed. Review the current version.',
+      409,
+      { cause, details: { currentVersion, endedConnectorGrantIds: [] } }
+    );
+  const failVersion = async (
+    error: unknown,
+    id: string,
+    context: { readonly recheckAdmission?: () => Promise<void> }
+  ): Promise<never> => {
+    if (
+      error instanceof StorageOperationRefusalError &&
+      error.code === 'vault_reference_conflict' &&
+      error.diagnostic?.check === 'reviewed-version'
+    ) {
+      const current = await requireReference(id);
+      await context.recheckAdmission?.();
+      throw versionConflict(current.currentVersion, error);
+    }
+    fail(error);
+  };
+
   const requiresInspection = () =>
     new OperationError('recovery_required', 'Server MCP credential requires inspection.', 409);
 
@@ -396,6 +420,36 @@ export function createServerMcpVaultOperationImplementations(
       try {
         const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
         assertCoreMayRotateCredentialFamily(current);
+        if (input.expectedVersion !== current.currentVersion) {
+          await context.recheckAdmission?.();
+          throw versionConflict(current.currentVersion);
+        }
+        const confirmedAccounts: {
+          grantId: string;
+          targetCapabilityId: string;
+          destination: string;
+        }[] = [];
+        for (const { grantId, connectorTarget } of input.confirmedAccounts ?? []) {
+          const target = { ...connectorTarget, expectedVersion: input.expectedVersion };
+          if (
+            !dependencies.hasServerConnectorVersion ||
+            !(await dependencies.hasServerConnectorVersion(
+              target,
+              callerFromContext(context),
+              context.signal
+            ))
+          )
+            throw new OperationError(
+              'invalid_request',
+              'The confirmed connector version is unavailable.',
+              400
+            );
+          confirmedAccounts.push({
+            grantId,
+            targetCapabilityId: serverConnectorCapability(target),
+            destination: originOfEndpoint(target.connection.endpoint),
+          });
+        }
         let normalizedDestinations: readonly string[] | null | undefined;
         if (input.destinations !== undefined) {
           try {
@@ -441,11 +495,13 @@ export function createServerMcpVaultOperationImplementations(
         }
         await context.recheckAdmission?.();
         const event = auditEventOf(context, input.requestId, 'secret-rotate', input.referenceId);
-        const commitRotate = (
+        let endedConnectorGrantIds: string[] | null = null;
+        const commitRotate = async (
           currentVersion: number,
           sealed: Parameters<Parameters<typeof vault.rotate>[1]>[1]
-        ) =>
-          advanceVaultReferenceOffMain(dataRoot, {
+        ) => {
+          const result = await advanceVaultReferenceOffMain(dataRoot, {
+            serverReplacement: { expectedVersion: input.expectedVersion, confirmedAccounts },
             sealed,
             actor: context.actorRef,
             owner: { ownerScope: 'server' },
@@ -464,6 +520,9 @@ export function createServerMcpVaultOperationImplementations(
               summary: 'Server MCP credential rotated.',
             }),
           });
+          endedConnectorGrantIds = result.endedConnectorGrantIds ?? null;
+          return result;
+        };
         try {
           const updated = await changeCredential(() =>
             recordFailure(event, 'rotated', () =>
@@ -472,14 +531,14 @@ export function createServerMcpVaultOperationImplementations(
                 : vault.rotate({ reference: current, material: input.material! }, commitRotate)
             )
           );
-          return projectReference(updated);
+          return { ...projectReference(updated), endedConnectorGrantIds };
         } finally {
           for (const entry of prepared.values) {
             if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
           }
         }
       } catch (error) {
-        fail(error);
+        return failVersion(error, input.referenceId, context);
       }
     },
 
@@ -575,6 +634,7 @@ export function createServerMcpVaultOperationImplementations(
           caller,
           actor: context.actorRef,
           commandName: 'vault.server-mcp-grant-create',
+          ...(target?.slot === 'secret' ? { expectedVersion: target.expectedVersion } : {}),
           requestId: input.requestId,
           vaultReferenceId: input.referenceId,
           ownerScope: 'server' as const,
@@ -601,6 +661,10 @@ export function createServerMcpVaultOperationImplementations(
           return await requireGrant(existingGrant.grantId);
         }
         const { vault, value } = await requireCurrentBackendReference(input.referenceId);
+        if (target?.slot === 'secret' && target.expectedVersion !== value.currentVersion) {
+          await context.recheckAdmission?.();
+          throw versionConflict(value.currentVersion);
+        }
         if (!(await isUsableSecret(vault, value))) throw requiresInspection();
         const verifiedLimits = validateGrantFieldAndDestination({
           reference: value,
@@ -649,7 +713,7 @@ export function createServerMcpVaultOperationImplementations(
         });
         return await requireGrant(created.grantId);
       } catch (error) {
-        fail(error);
+        return failVersion(error, input.referenceId, context);
       }
     },
 
