@@ -50,7 +50,7 @@ async function acceptedOffer(
   grantOwnerId: string,
   grantPeerId: string,
   sendLimit: number,
-  replacesId?: string
+  previous?: { id: string; binding: string }
 ) {
   const proposed = ok(
     await core.call(
@@ -60,7 +60,7 @@ async function acceptedOffer(
         grantId: grantOwnerId,
         peerUserId: peer.userId,
         sendLimit,
-        ...(replacesId ? { replacesId } : {}),
+        ...(previous ? { replacesId: previous.id, replacesBinding: previous.binding } : {}),
       },
       owner.session
     )
@@ -218,6 +218,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const textA = 'First desktop message from A';
     const send1 = await agentA.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: textA,
       requestId: req1,
     });
@@ -226,6 +227,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
 
     const retry1 = await agentA.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: textA,
       requestId: req1,
     });
@@ -234,6 +236,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
 
     const conflict1 = await agentA.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: 'Tampered body with same requestId',
       requestId: req1,
     });
@@ -245,7 +248,10 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     expect(historyText).not.toContain(textA);
 
     // Agent B collects the page; no replay without explicit cursor acknowledgment.
-    const recv1 = await agentB.use('channel_receive', { channelId: pair.id });
+    const recv1 = await agentB.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
     expect(recv1.refused).toBe(false);
     expect(recv1.answer.messages).toHaveLength(1);
     expect(recv1.answer.messages[0]).toMatchObject({
@@ -257,7 +263,10 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     });
     expect(typeof recv1.answer.cursor).toBe('string');
 
-    const noReplay = await agentB.use('channel_receive', { channelId: pair.id });
+    const noReplay = await agentB.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
     expect(noReplay.refused).toBe(false);
     expect(noReplay.answer.messages).toEqual([]);
     expect(noReplay.answer.uncertain).toBe(1);
@@ -265,6 +274,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     // Presenting cursor acknowledges receipt once and settles the pending delivery.
     const ack1 = await agentB.use('channel_receive', {
       channelId: pair.id,
+      binding: pair.binding,
       ackCursor: recv1.answer.cursor,
       limit: 0,
     });
@@ -273,6 +283,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     expect(ack1.answer.uncertain).toBe(0);
     const settledStatus = await agentA.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: textA,
       requestId: req1,
     });
@@ -282,13 +293,17 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     // Agent B sends back, consuming the shared send allowance.
     const send2 = await agentB.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: 'Reply from B',
       requestId: randomUUID(),
     });
     expect(send2.refused).toBe(false);
     expect(send2.answer).toMatchObject({ state: 'waiting', used: 2, remaining: 1 });
 
-    const recv2 = await agentA.use('channel_receive', { channelId: pair.id });
+    const recv2 = await agentA.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
     expect(recv2.refused).toBe(false);
     expect(recv2.answer.messages[0]).toMatchObject({
       fromUserId: member.userId,
@@ -298,6 +313,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     });
     const replyAck = await agentA.use('channel_receive', {
       channelId: pair.id,
+      binding: pair.binding,
       ackCursor: recv2.answer.cursor,
       limit: 0,
     });
@@ -308,11 +324,13 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const [raceA, raceB] = await Promise.all([
       agentA.use('channel_send', {
         channelId: pair.id,
+        binding: pair.binding,
         text: 'Race A',
         requestId: randomUUID(),
       }),
       agentB.use('channel_send', {
         channelId: pair.id,
+        binding: pair.binding,
         text: 'Race B',
         requestId: randomUUID(),
       }),
@@ -328,7 +346,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     ok(
       await core.call(
         'channel.pair-update',
-        { id: pair.id, change: { kind: 'pause' } },
+        { id: pair.id, binding: pair.binding, change: { kind: 'pause' } },
         owner.session
       )
     );
@@ -336,6 +354,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       (
         await agentA.use('channel_send', {
           channelId: pair.id,
+          binding: pair.binding,
           text: 'While paused',
           requestId: randomUUID(),
         })
@@ -344,7 +363,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const resumed = ok(
       await core.call(
         'channel.pair-update',
-        { id: pair.id, change: { kind: 'resume' } },
+        { id: pair.id, binding: pair.binding, change: { kind: 'resume' } },
         owner.session
       )
     ) as OperationOutput<'channel.pair-update'>;
@@ -366,7 +385,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
         grantA.tokenId,
         grantB.tokenId,
         2,
-        pair.id
+        pair
       );
       const refused = await confirm();
       expect(refused.status).toBe(409);
@@ -382,17 +401,22 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       });
     };
     await blocked(1, 0);
-    const finalPage = await recipient.use('channel_receive', { channelId: pair.id });
+    const finalPage = await recipient.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
     const winnerId = winners[0]!.answer.messageId;
     expect(finalPage.answer.messages).toMatchObject([
       { messageId: winnerId, text: raceA.refused ? 'Race B' : 'Race A' },
     ]);
     await blocked(0, 1);
     expect(
-      (await recipient.use('channel_receive', { channelId: pair.id })).answer.messages
+      (await recipient.use('channel_receive', { channelId: pair.id, binding: pair.binding })).answer
+        .messages
     ).toEqual([]);
     const finalAck = await recipient.use('channel_receive', {
       channelId: pair.id,
+      binding: pair.binding,
       ackCursor: finalPage.answer.cursor,
       limit: 0,
     });
@@ -407,10 +431,76 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       grantA.tokenId,
       grantB.tokenId,
       2,
-      pair.id
+      pair
     );
     expect(renewed.binding).not.toBe(pair.binding);
     expect(renewed).toMatchObject({ used: 0, remaining: 2, sendLimit: 2 });
+
+    // Stale binding tells the bound agent to rediscover; another grant of the same person sees no pair.
+    const clients = await Promise.all([
+      connectAgent(core, grantA.token),
+      connectAgent(core, grantB.token),
+    ]);
+    const staleSend = await clients[0].use('channel_send', {
+      channelId: renewed.id,
+      binding: pair.binding,
+      text: 'Old binding',
+      requestId: randomUUID(),
+    });
+    expect(staleSend.refused).toBe(true);
+    expect(staleSend.texts.join('\n')).toContain(
+      'Look up your current pairs with channel_receive and list: true.'
+    );
+    const otherGrant = await issueToken(core, administrator, owner, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const otherClient = await connectAgent(core, otherGrant.token);
+    expect((await otherClient.use('channel_receive', { list: true })).answer).toEqual({
+      pairs: [],
+    });
+    const unboundSend = await otherClient.use('channel_send', {
+      channelId: renewed.id,
+      binding: pair.binding,
+      text: 'Unbound grant',
+      requestId: randomUUID(),
+    });
+    expect(unboundSend.refused).toBe(true);
+    expect(unboundSend.texts.join('\n')).not.toContain('list: true');
+
+    // Discovery is by authenticated grant, not a person copying the renewed binding.
+    const found = await Promise.all(
+      clients.map((client) => client.use('channel_receive', { list: true }))
+    );
+    for (const [index, answer] of found.entries()) {
+      expect(answer.answer.pairs).toMatchObject([
+        {
+          workspaceId,
+          channelId: renewed.id,
+          binding: renewed.binding,
+          remaining: 2,
+          state: 'open',
+          peerUserId: index === 0 ? member.userId : owner.userId,
+        },
+      ]);
+    }
+    for (const index of [0, 1] as const) {
+      const { channelId, binding } = found[index]!.answer.pairs[0];
+      const sentAgain = await clients[index].use('channel_send', {
+        channelId,
+        binding,
+        text: 'After renewal',
+        requestId: randomUUID(),
+      });
+      expect(sentAgain.refused).toBe(false);
+      const other = index === 0 ? 1 : 0;
+      const target = found[other]!.answer.pairs[0];
+      const collected = await clients[other].use('channel_receive', {
+        channelId: target.channelId,
+        binding: target.binding,
+      });
+      expect(collected.answer.messages[0].messageId).toBe(sentAgain.answer.messageId);
+    }
 
     // No automatic Thread creation or automatic replies occurred.
     const threads = ok(await core.call('thread.list', { workspaceId }, owner.session));
@@ -434,11 +524,13 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
 
     const m1 = await agentA.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: 'Page one lost response',
       requestId: randomUUID(),
     });
     const m2 = await agentA.use('channel_send', {
       channelId: pair.id,
+      binding: pair.binding,
       text: 'Page two continues cleanly',
       requestId: randomUUID(),
     });
@@ -446,18 +538,27 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     expect(m2.refused).toBe(false);
 
     // First receive claims page 1; caller does not present its cursor (lost response).
-    const lost = await agentB.use('channel_receive', { channelId: pair.id, limit: 1 });
+    const lost = await agentB.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+      limit: 1,
+    });
     expect(lost.answer.messages[0].messageId).toBe(m1.answer.messageId);
     const lostCursor = lost.answer.cursor as string;
 
     // Next receive advances to page 2, reports uncertain: 1, and leaves page 1 unacknowledged.
-    const next = await agentB.use('channel_receive', { channelId: pair.id, limit: 1 });
+    const next = await agentB.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+      limit: 1,
+    });
     expect(next.answer.messages[0].messageId).toBe(m2.answer.messageId);
     expect(next.answer.uncertain).toBe(1);
 
     // Acknowledging page 2 removes only page 2; page 1 stays protected.
     const ack2 = await agentB.use('channel_receive', {
       channelId: pair.id,
+      binding: pair.binding,
       ackCursor: next.answer.cursor,
       limit: 0,
     });
@@ -472,6 +573,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
 
     const lateAck = await agentB.use('channel_receive', {
       channelId: pair.id,
+      binding: pair.binding,
       ackCursor: lostCursor,
       limit: 0,
     });
@@ -502,6 +604,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const agentB = await connectAgent(core, grantB.token);
     const sent = await agentA1.use('channel_send', {
       channelId: pair1.id,
+      binding: pair1.binding,
       text: 'Withdrawn sender secret',
       requestId: randomUUID(),
     });
@@ -514,7 +617,10 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
         owner.session
       )
     );
-    const blocked = await agentB.use('channel_receive', { channelId: pair1.id });
+    const blocked = await agentB.use('channel_receive', {
+      channelId: pair1.id,
+      binding: pair1.binding,
+    });
     expect(blocked.refused).toBe(true);
     expect(blocked.texts.join('\n')).not.toContain('Withdrawn sender secret');
 
@@ -529,6 +635,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       (
         await agentA2.use('channel_send', {
           channelId: pair2.id,
+          binding: pair2.binding,
           text: 'Blocked by Workspace',
           requestId: randomUUID(),
         })
@@ -538,17 +645,76 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
 
     const waitingMsg = await agentA2.use('channel_send', {
       channelId: pair2.id,
+      binding: pair2.binding,
       text: 'Removed when peer closes pair',
       requestId: randomUUID(),
     });
     expect(waitingMsg.refused).toBe(false);
 
-    ok(await core.call('channel.pair-close', { id: pair2.id }, member.session));
+    ok(
+      await core.call(
+        'channel.pair-close',
+        { id: pair2.id, binding: pair2.binding },
+        member.session
+      )
+    );
     expect((await activeTokens(core, owner)).length).toBe(tokensBefore);
     const closedList = ok(
       await core.call('channel.pair-list', {}, owner.session)
     ) as OperationOutput<'channel.pair-list'>;
     expect(closedList.pairs.some((p) => p.id === pair2.id)).toBe(false);
+  });
+
+  it('hides an accepted offer and refuses replacement after the owner leaves and rejoins (A-IDN-13)', async () => {
+    const core = await start();
+    const { administrator, owner, member, workspaceId } = team;
+    const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
+    const a = await issueToken(core, administrator, owner, scope);
+    const b = await issueToken(core, administrator, member, scope);
+    const pair = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 3);
+    const confirm = await acceptedOffer(core, owner, member, a.tokenId, b.tokenId, 4, pair);
+    const list = async (person: Person) =>
+      ok(await core.call('channel.pair-list', {}, person.session));
+    expect((await list(member)).offers).toHaveLength(1);
+    const { items } = ok(await core.call('workspace.list', {}, administrator.session));
+    const entry = items.find(
+      (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+    );
+    ok(
+      await core.call(
+        'workspace.ownership-transfer',
+        {
+          workspaceId,
+          targetUserId: member.userId,
+          expectedRegistryRevision: entry.registryRevision,
+        },
+        owner.session
+      )
+    );
+    await removeMember(core, workspaceId, member, owner);
+    expect((await list(member)).offers).toEqual([]);
+    await joinWorkspace(core, workspaceId, member, owner);
+    expect((await list(owner)).offers).toEqual([]);
+    expect((await list(member)).offers).toEqual([]);
+    expect((await confirm()).status).not.toBe(200);
+    const fresh = await issueToken(core, administrator, owner, scope);
+    const replace = await core.call(
+      'channel.pair-propose',
+      {
+        workspaceId,
+        grantId: fresh.tokenId,
+        peerUserId: member.userId,
+        sendLimit: 5,
+        replacesId: pair.id,
+        replacesBinding: pair.binding,
+      },
+      owner.session
+    );
+    expect(replace.status).toBe(409);
+    expect((await list(member)).pairs).toMatchObject([{ binding: pair.binding }]);
+    ok(
+      await core.call('channel.pair-close', { id: pair.id, binding: pair.binding }, member.session)
+    );
   });
 
   it('allows the remaining person to close but not a new stay of the same member to change the old pair (A-IDN-13)', async () => {
@@ -557,16 +723,18 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
     const a = await issueToken(core, administrator, owner, scope);
     const b = await issueToken(core, administrator, member, scope);
-    const { id } = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 4);
+    const { id, binding } = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 4);
     const update = (kind: 'pause' | 'resume') =>
-      core.call('channel.pair-update', { id, change: { kind } }, member.session);
+      core.call('channel.pair-update', { id, binding, change: { kind } }, member.session);
     ok(await update('pause'));
     await removeMember(core, workspaceId, owner, member);
     expect((await update('resume')).status).toBe(404);
     await joinWorkspace(core, workspaceId, owner, member);
     expect((await update('resume')).status).toBe(404);
-    expect((await core.call('channel.pair-close', { id }, member.session)).status).toBe(404);
-    ok(await core.call('channel.pair-close', { id }, owner.session));
+    expect((await core.call('channel.pair-close', { id, binding }, member.session)).status).toBe(
+      404
+    );
+    ok(await core.call('channel.pair-close', { id, binding }, owner.session));
   });
 
   it('keeps independent pauses through archive, restart and reopening, with messages and allowance left (A-COM-8, A-IDN-13)', async () => {
@@ -581,28 +749,40 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const initial = await connectAgent(core, a.token);
     const sent = await initial.use('channel_send', {
       channelId,
+      binding: pair.binding,
       requestId: randomUUID(),
       text: 'Still waiting',
     });
     expect(sent.refused).toBe(false);
     const update = async (person: Person, kind: 'pause' | 'resume') =>
       ok(
-        await core.call('channel.pair-update', { id: channelId, change: { kind } }, person.session)
+        await core.call(
+          'channel.pair-update',
+          { id: channelId, binding: pair.binding, change: { kind } },
+          person.session
+        )
       ).pair;
     const view = async (person: Person) =>
       ok(await core.call('channel.pair-list', {}, person.session)).pairs.find(
         (p: { id: string }) => p.id === channelId
       );
-    const confirm = await acceptedOffer(core, owner, member, a.tokenId, b.tokenId, 5, channelId);
+    const confirm = await acceptedOffer(core, owner, member, a.tokenId, b.tokenId, 5, pair);
     expect(await update(owner, 'pause')).toMatchObject({ pausedBy: 'you' });
     expect(await confirm()).toMatchObject({ status: 409, body: { code: 'channel_pair_paused' } });
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
     const tokens = await activeTokens(core, owner);
-    const close = () => core.call('channel.pair-close', { id: channelId }, member.session);
+    const close = () =>
+      core.call('channel.pair-close', { id: channelId, binding: pair.binding }, member.session);
     expect(await close()).toMatchObject({ status: 409, body: { code: 'channel_text_archived' } });
     expect(await activeTokens(core, owner)).toEqual(tokens);
     expect(await update(member, 'pause')).toMatchObject({ pausedBy: 'both', remaining: 3 });
-    ok(await core.call('channel.pair-close', { id: empty.id }, member.session));
+    ok(
+      await core.call(
+        'channel.pair-close',
+        { id: empty.id, binding: empty.binding },
+        member.session
+      )
+    );
     core = await restart(core);
     expect(await view(owner)).toMatchObject({ pausedBy: 'both', binding: pair.binding });
     for (let n = 0; n < 2; n++)
@@ -617,12 +797,15 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
         (
           await agent.use('channel_send', {
             channelId,
+            binding: pair.binding,
             requestId: randomUUID(),
             text: 'While stopped',
           })
         ).refused
       ).toBe(true);
-      expect((await agent.use('channel_receive', { channelId })).refused).toBe(true);
+      expect(
+        (await agent.use('channel_receive', { channelId, binding: pair.binding })).refused
+      ).toBe(true);
     }
     expect(
       await core.call(
@@ -633,6 +816,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
           peerUserId: member.userId,
           sendLimit: 6,
           replacesId: channelId,
+          replacesBinding: pair.binding,
         },
         owner.session
       )
@@ -644,11 +828,13 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       remaining: 3,
       binding: pair.binding,
     });
-    const delivery = await second.use('channel_receive', { channelId });
+    const delivery = await second.use('channel_receive', { channelId, binding: pair.binding });
     expect(delivery.answer.messages).toMatchObject([
       { messageId: sent.answer.messageId, text: 'Still waiting' },
     ]);
-    expect((await second.use('channel_receive', { channelId })).answer.messages).toEqual([]);
+    expect(
+      (await second.use('channel_receive', { channelId, binding: pair.binding })).answer.messages
+    ).toEqual([]);
     await update(member, 'pause');
     await update(owner, 'pause');
     expect(await update(member, 'resume')).toMatchObject({ pausedBy: 'peer' });
@@ -664,6 +850,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       (
         await first.use('channel_send', {
           channelId,
+          binding: pair.binding,
           requestId: randomUUID(),
           text: 'No authority',
         })
@@ -688,25 +875,43 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const second = await connectAgent(core, b.token);
     const sent = await first.use('channel_send', {
       channelId,
+      binding: pair.binding,
       requestId: randomUUID(),
       text: 'Keep until receipt',
     });
-    const page = await second.use('channel_receive', { channelId });
+    const page = await second.use('channel_receive', { channelId, binding: pair.binding });
     expect(page.answer.messages[0].messageId).toBe(sent.answer.messageId);
     const ack = () =>
-      second.use('channel_receive', { channelId, ackCursor: page.answer.cursor, limit: 0 });
+      second.use('channel_receive', {
+        channelId,
+        binding: pair.binding,
+        ackCursor: page.answer.cursor,
+        limit: 0,
+      });
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
     const before = await readFile(join(channelDir(core), 'messages.jsonl'));
     expect((await ack()).refused).toBe(true);
     expect(await readFile(join(channelDir(core), 'messages.jsonl'))).toEqual(before);
     expect(ok(await core.call('channel.pair-list', {}, owner.session)).pairs[0].uncertain).toBe(1);
     expect(
-      (await core.call('channel.pair-close', { id: channelId }, owner.session)).body.code
+      (
+        await core.call(
+          'channel.pair-close',
+          { id: channelId, binding: pair.binding },
+          owner.session
+        )
+      ).body.code
     ).toBe('channel_text_archived');
     ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
     expect((await ack()).answer.acknowledged).toEqual([sent.answer.messageId]);
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-    ok(await core.call('channel.pair-close', { id: channelId }, member.session));
+    ok(
+      await core.call(
+        'channel.pair-close',
+        { id: channelId, binding: pair.binding },
+        member.session
+      )
+    );
   });
 
   it('counts deliveries accepted after the offer and keeps the binding until both agents finish collecting', async () => {
@@ -726,7 +931,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       a.tokenId,
       replacement.tokenId,
       4,
-      pair.id
+      pair
     );
     const channelId = pair.id;
     for (const agent of [first, second]) {
@@ -734,13 +939,14 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
         (
           await agent.use('channel_send', {
             channelId,
+            binding: pair.binding,
             requestId: randomUUID(),
             text: 'Still owed',
           })
         ).refused
       ).toBe(false);
     }
-    const page = await second.use('channel_receive', { channelId });
+    const page = await second.use('channel_receive', { channelId, binding: pair.binding });
     expect(page.answer.messages).toHaveLength(1);
     const refusal = await confirm();
     expect(refusal.status).toBe(409);
@@ -752,7 +958,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       'Messages not collected: 1. Deliveries with unknown outcomes: 1.'
     );
     expect(JSON.stringify(refusal.body)).not.toContain('Still owed');
-    const other = await first.use('channel_receive', { channelId });
+    const other = await first.use('channel_receive', { channelId, binding: pair.binding });
     expect(other.answer.messages[0].text).toBe('Still owed');
     expect((await confirm()).body.details).toEqual({ uncollected: 0, unknown: 2 });
     for (const [agent, delivery] of [
@@ -761,6 +967,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     ] as const) {
       const ack = await agent.use('channel_receive', {
         channelId,
+        binding: pair.binding,
         ackCursor: delivery.answer.cursor,
         limit: 0,
       });
@@ -791,13 +998,15 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     const channelId = pair.id;
     const sent = await sender.use('channel_send', {
       channelId,
+      binding: pair.binding,
       requestId: randomUUID(),
       text: 'Delivery unconfirmed',
     });
-    const lost = await reader.use('channel_receive', { channelId });
+    const lost = await reader.use('channel_receive', { channelId, binding: pair.binding });
     expect(lost.answer.messages[0].messageId).toBe(sent.answer.messageId);
     const next = await sender.use('channel_send', {
       channelId,
+      binding: pair.binding,
       requestId: randomUUID(),
       text: 'Next message',
     });
@@ -877,7 +1086,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     core = await open();
     expect(await tokens()).toEqual(active);
     const resumed = await connectAgent(core, b.token);
-    const delivery = await resumed.use('channel_receive', { channelId });
+    const delivery = await resumed.use('channel_receive', { channelId, binding: pair.binding });
     expect(delivery.answer).toMatchObject({
       uncertain: 1,
       remaining: 0,
@@ -885,12 +1094,15 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     });
     const ack = await resumed.use('channel_receive', {
       channelId,
+      binding: pair.binding,
       ackCursor: lost.answer.cursor,
       limit: 0,
     });
     expect(ack.answer.acknowledged).toEqual([sent.answer.messageId]);
     await closeAgents();
-    ok(await core.call('channel.pair-close', { id: pair.id }, owner.session));
+    ok(
+      await core.call('channel.pair-close', { id: pair.id, binding: pair.binding }, owner.session)
+    );
     core = await restart(core);
     expect(ok(await core.call('channel.pair-list', {}, owner.session)).pairs).toEqual([]);
     expect(await tokens()).toEqual(before);
@@ -914,6 +1126,7 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       (
         await agentA.use('channel_send', {
           channelId: pair.id,
+          binding: pair.binding,
           text: 'Before history fault',
           requestId: randomUUID(),
         })
@@ -964,11 +1177,15 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     expect(repaired.pairs[0]).toMatchObject({ id: pair.id, state: 'open', used: 1, remaining: 2 });
     agentA = await connectAgent(core, grantA.token);
     const agentB = await connectAgent(core, grantB.token);
-    const delivered = await agentB.use('channel_receive', { channelId: pair.id });
+    const delivered = await agentB.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
     expect(delivered.refused).toBe(false);
     expect(delivered.answer.messages[0].text).toBe('Before history fault');
     await agentB.use('channel_receive', {
       channelId: pair.id,
+      binding: pair.binding,
       ackCursor: delivered.answer.cursor,
       limit: 0,
     });

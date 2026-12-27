@@ -25,6 +25,7 @@ export interface PendingDesktopOffer {
   readonly first: DesktopEnd;
   readonly peerUser: string;
   readonly second: DesktopEnd | null;
+  readonly peerMembership: string;
   readonly sendLimit: number;
   readonly replacesId: string | null;
   readonly expiresAt: string;
@@ -38,6 +39,8 @@ interface StoredOffer {
   readonly first: DesktopEnd;
   readonly peerUser: string;
   second: DesktopEnd | null;
+  readonly peerMembership: string;
+  readonly replacesBinding: string | null;
   readonly sendLimit: number;
   readonly replacesId: string | null;
   readonly expires: number;
@@ -62,7 +65,9 @@ export interface DesktopCalls {
       first: DesktopEnd;
       peerUser: string;
       sendLimit: number;
+      peerMembership: string;
       replacesId?: string | undefined;
+      replacesBinding?: string | undefined;
     };
     output: PendingDesktopOffer | DesktopProblem;
   };
@@ -98,7 +103,7 @@ export interface DesktopCalls {
     output: PendingDesktopOffer[];
   };
   'pair-offer-cancel': {
-    input: { id: string; user: string };
+    input: { id: string; user: string; offerBinding: string };
     output: true | DesktopProblem;
   };
   'pair-change': {
@@ -194,6 +199,7 @@ function projectOffer(offer: StoredOffer): PendingDesktopOffer {
     second: offer.second ? { ...offer.second } : null,
     sendLimit: offer.sendLimit,
     replacesId: offer.replacesId,
+    peerMembership: offer.peerMembership,
     expiresAt: new Date(offer.expires).toISOString(),
   };
 }
@@ -225,9 +231,17 @@ export class PairOffers {
     )
       return refuse('changed');
 
+    if ((replacesId === undefined) !== (input.replacesBinding === undefined))
+      return refuse('changed');
     if (replacesId !== undefined) {
       const existing = desktopById(files, replacesId);
       if (!existing || existing.owner !== owner) return refuse('not-found');
+      if (
+        existing.binding !== input.replacesBinding ||
+        existing.ends[0].workspace !== workspace ||
+        existing.ends[0].membership !== first.membership
+      )
+        return refuse('changed');
       if (existing.pausedBy !== 'neither') return refuse('paused');
     }
 
@@ -242,6 +256,8 @@ export class PairOffers {
       second: null,
       sendLimit,
       replacesId: replacesId ?? null,
+      replacesBinding: input.replacesBinding ?? null,
+      peerMembership: input.peerMembership,
       expires: now + OFFER_TTL_MS,
     };
     this.pending.set(id, offer);
@@ -262,6 +278,7 @@ export class PairOffers {
       offer.owner !== owner ||
       offer.first.grant !== ownerGrant ||
       offer.peerUser !== second.user ||
+      offer.peerMembership !== second.membership ||
       offer.sendLimit !== sendLimit ||
       second.kind !== 'desktop' ||
       second.workspace !== workspace ||
@@ -298,7 +315,14 @@ export class PairOffers {
     let current: DesktopPair | null = null;
     if (offer.replacesId !== null) {
       current = desktopById(files, offer.replacesId);
-      if (!current || current.owner !== offer.owner) return refuse('changed');
+      if (
+        !current ||
+        current.owner !== offer.owner ||
+        current.binding !== offer.replacesBinding ||
+        current.ends[0].membership !== offer.first.membership ||
+        current.ends[0].workspace !== offer.workspace
+      )
+        return refuse('changed');
       // Before Core replaces the integration Token, not when the offer was created.
       const problem = replacementProblem(files, current);
       if (problem) return problem;
@@ -329,10 +353,15 @@ export class PairOffers {
     return result;
   }
 
-  cancel(id: string, user: string, now: number): true | DesktopProblem {
+  cancel(id: string, user: string, offerBinding: string, now: number): true | DesktopProblem {
     this.prune(now);
     const offer = this.pending.get(id);
-    if (!offer || (offer.owner !== user && offer.peerUser !== user)) return refuse('not-found');
+    if (
+      !offer ||
+      offer.binding !== offerBinding ||
+      (offer.owner !== user && offer.peerUser !== user)
+    )
+      return refuse('not-found');
     this.pending.delete(id);
     return true;
   }
@@ -385,7 +414,8 @@ export const desktopCommands: Commands = {
   'pair-offer-prepare-confirm': ({ files, offers, now }, input) =>
     offers.prepareConfirm(files, input, now()),
   'pair-offer-list': ({ offers, now }, { user }) => offers.list(user, now()),
-  'pair-offer-cancel': ({ offers, now }, { id, user }) => offers.cancel(id, user, now()),
+  'pair-offer-cancel': ({ offers, now }, { id, user, offerBinding }) =>
+    offers.cancel(id, user, offerBinding, now()),
 
   'pair-change': ({ files, offers, now }, { current, next }) => {
     const config = files.configuration;

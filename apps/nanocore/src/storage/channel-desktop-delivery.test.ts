@@ -136,7 +136,7 @@ function setupHarness(
     grantOwnerId: string,
     grantPeerId: string,
     sendLimit: number,
-    replacesId?: string
+    previous?: { id: string; binding: string }
   ) {
     const { offer } = await invoke(
       'channel.pair-propose',
@@ -145,7 +145,7 @@ function setupHarness(
         grantId: grantOwnerId,
         peerUserId: PEER,
         sendLimit,
-        ...(replacesId ? { replacesId } : {}),
+        ...(previous ? { replacesId: previous.id, replacesBinding: previous.binding } : {}),
       },
       asOwner
     );
@@ -162,7 +162,7 @@ function setupHarness(
       },
       asPeer
     );
-    return () =>
+    const confirm = () =>
       invoke(
         'channel.pair-confirm',
         {
@@ -176,6 +176,7 @@ function setupHarness(
         },
         asOwner
       );
+    return Object.assign(confirm, { offer });
   }
 
   async function confirmPair(grantOwnerId: string, grantPeerId: string, sendLimit = 5) {
@@ -185,6 +186,8 @@ function setupHarness(
 
   return {
     invoke,
+    asOwner,
+    asPeer,
     preparePair,
     confirmPair,
     manage: baseManage,
@@ -210,11 +213,16 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     const pair = await harness.confirmPair(a.tokenId, b.tokenId);
     const sent = await harness.invoke(
       'channel.send',
-      { channelId: pair.id, text: 'Staged body', requestId: randomUUID() },
+      { channelId: pair.id, binding: pair.binding, text: 'Staged body', requestId: randomUUID() },
       a.ctx
     );
     expect(observed).toBe(true);
-    const delivery = await harness.invoke('channel.receive', { channelId: pair.id }, b.ctx);
+    const delivery = await harness.invoke(
+      'channel.receive',
+      { channelId: pair.id, binding: pair.binding },
+      b.ctx
+    );
+    if (!('messages' in delivery)) throw new Error('Expected a page');
     expect(delivery.messages).toMatchObject([{ messageId: sent.messageId, text: 'Staged body' }]);
   });
 
@@ -222,10 +230,10 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     const a = issueDesktopGrant(OWNER);
     const b = issueDesktopGrant(PEER);
     const { invoke, confirmPair } = setupHarness();
-    const { id } = await confirmPair(a.tokenId, b.tokenId);
+    const { id, binding } = await confirmPair(a.tokenId, b.tokenId);
     await invoke(
       'channel.send',
-      { channelId: id, text: 'Temporary text', requestId: randomUUID() },
+      { channelId: id, binding, text: 'Temporary text', requestId: randomUUID() },
       a.ctx
     );
     const original = sources.deleteChannelMessageSourcesForPair;
@@ -240,12 +248,14 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
       await expect(
         invoke(
           'channel.pair-close',
-          { id },
+          { id, binding },
           { kind: 'public', actor: { kind: 'session', userId: PEER } }
         )
       ).rejects.toMatchObject({ status: 503, code: 'channel_text_removal_unknown' });
       expect(removed).toBe(1);
-      await expect(invoke('channel.receive', { channelId: id }, b.ctx)).rejects.toMatchObject({
+      await expect(
+        invoke('channel.receive', { channelId: id, binding }, b.ctx)
+      ).rejects.toMatchObject({
         status: 404,
       });
     } finally {
@@ -259,12 +269,17 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     const other = issueDesktopGrant(PEER);
     const { invoke, confirmPair, preparePair, manage } = setupHarness();
     const pair = await confirmPair(a.tokenId, b.tokenId, 2);
-    const confirm = await preparePair(a.tokenId, other.tokenId, 3, pair.id);
+    const confirm = await preparePair(a.tokenId, other.tokenId, 3, pair);
     const channelId = pair.id;
     const send = (text: string, grant: typeof a) =>
-      invoke('channel.send', { channelId, text, requestId: randomUUID() }, grant.ctx);
+      invoke(
+        'channel.send',
+        { channelId, binding: pair.binding, text, requestId: randomUUID() },
+        grant.ctx
+      );
     const first = await send('First body', a);
-    const page = await invoke('channel.receive', { channelId }, b.ctx);
+    const page = await invoke('channel.receive', { channelId, binding: pair.binding }, b.ctx);
+    if (!('messages' in page)) throw new Error('Expected a page');
     expect(page.messages[0]?.messageId).toBe(first.messageId);
     const second = await send('Second body', b);
     const sources = () =>
@@ -293,9 +308,120 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
       used: 2,
       uncertain: 1,
     });
-    const again = await invoke('channel.receive', { channelId }, b.ctx);
+    const again = await invoke('channel.receive', { channelId, binding: pair.binding }, b.ctx);
+    if (!('messages' in again)) throw new Error('Expected a page');
     expect(again.messages).toEqual([]);
     expect(again.uncertain).toBe(1);
+  });
+
+  it('keeps cancellation separate from closure in either order and never retargets a stale request (A-COM-8)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    const c = issueDesktopGrant(PEER);
+    const { invoke, asOwner, asPeer, confirmPair, preparePair } = setupHarness();
+    const pair = await confirmPair(a.tokenId, b.tokenId, 3);
+    const id = pair.id;
+    const active = () =>
+      fixture.core
+        .prepare(
+          "SELECT token_id FROM openkit_access_tokens WHERE principal_ref_json IS NOT NULL AND status='active'"
+        )
+        .all();
+    const send = (binding: string) =>
+      invoke(
+        'channel.send',
+        { channelId: id, binding, requestId: randomUUID(), text: 'Owed' },
+        a.ctx
+      );
+    const check = async (binding: string, grant: typeof b) => {
+      const tokens = active();
+      expect(tokens).toHaveLength(1);
+      const read = await invoke('channel.receive', { channelId: id, binding }, grant.ctx);
+      if (!('messages' in read) || !read.cursor) throw new Error('Expected a page');
+      expect(read.messages).toMatchObject([{ text: 'Owed' }]);
+      expect(read.remaining).toBe(2);
+      await invoke(
+        'channel.receive',
+        { channelId: id, binding, ackCursor: read.cursor, limit: 0 },
+        grant.ctx
+      );
+      expect(active()).toEqual(tokens);
+    };
+    const cancel = (offerBinding: string) =>
+      invoke('channel.pair-close', { id, offerBinding }, asPeer);
+    const first = await preparePair(a.tokenId, c.tokenId, 3, pair);
+    await send(pair.binding);
+    const original = active();
+    await cancel(first.offer.binding);
+    await expect(first()).rejects.toMatchObject({ status: 404 });
+    expect(active()).toEqual(original);
+    await check(pair.binding, b);
+    const change = await preparePair(a.tokenId, c.tokenId, 3, pair);
+    const renewed = (await change()).pair;
+    await send(renewed.binding);
+    const current = active();
+    await expect(cancel(change.offer.binding)).rejects.toMatchObject({ status: 404 });
+    await expect(send(pair.binding)).rejects.toMatchObject({ code: 'channel_changed' });
+    await expect(
+      invoke('channel.receive', { channelId: id, binding: pair.binding }, a.ctx)
+    ).rejects.toMatchObject({ code: 'channel_changed' });
+    await expect(
+      invoke(
+        'channel.pair-update',
+        { id, binding: pair.binding, change: { kind: 'pause' } },
+        asOwner
+      )
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(
+      invoke('channel.pair-close', { id, binding: pair.binding }, asOwner)
+    ).rejects.toMatchObject({ status: 404 });
+    expect(active()).toEqual(current);
+    await check(renewed.binding, c);
+  });
+
+  it('never restores an ended Token by repeating a lost pause clearance (A-IDN-13)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    const { invoke, confirmPair, asOwner, asPeer } = setupHarness();
+    const { id, binding } = await confirmPair(a.tokenId, b.tokenId);
+    const update = (kind: 'pause' | 'resume' | 'restore-authority', actor = asOwner) =>
+      invoke('channel.pair-update', { id, binding, change: { kind } }, actor);
+    await update('pause');
+    expect(
+      fixture.core
+        .prepare(
+          "UPDATE openkit_access_tokens SET status='revoked', revoked_at=? WHERE principal_ref_json IS NOT NULL"
+        )
+        .run(new Date().toISOString()).changes
+    ).toBe(1);
+    await update('resume');
+    expect((await update('resume')).pair).toMatchObject({
+      pausedBy: 'neither',
+      problem: expect.any(String),
+    });
+    await expect(update('restore-authority', asPeer)).rejects.toMatchObject({ status: 403 });
+    expect(
+      fixture.core
+        .prepare(
+          "SELECT count(*) n FROM openkit_access_tokens WHERE principal_ref_json IS NOT NULL AND status='active'"
+        )
+        .get()
+    ).toEqual({ n: 0 });
+    await update('pause', asPeer);
+    expect((await update('restore-authority')).pair).toMatchObject({
+      binding,
+      pausedBy: 'peer',
+      state: 'paused',
+      remaining: 5,
+      problem: null,
+    });
+    expect((await update('resume', asPeer)).pair).toMatchObject({
+      binding,
+      pausedBy: 'neither',
+      state: 'open',
+      remaining: 5,
+      problem: null,
+    });
   });
 
   it('cannot accept an old-binding send between replacement preparation and publication (A-COM-39)', async () => {
@@ -314,13 +440,18 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
       if (op === 'configuration') read.resolve();
     });
     const pair = await confirmPair(a.tokenId, b.tokenId, 2);
-    const confirm = await preparePair(a.tokenId, b.tokenId, 4, pair.id);
+    const confirm = await preparePair(a.tokenId, b.tokenId, 4, pair);
     replacing = true;
     const renewed = confirm();
     await entered.promise;
     const send = invoke(
       'channel.send',
-      { channelId: pair.id, text: 'Earlier binding', requestId: randomUUID() },
+      {
+        channelId: pair.id,
+        binding: pair.binding,
+        text: 'Earlier binding',
+        requestId: randomUUID(),
+      },
       a.ctx
     );
     try {
@@ -356,13 +487,18 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     const reqId = randomUUID();
     const sent = await invoke(
       'channel.send',
-      { channelId: pair.id, text: 'Must never reach withdrawn reader', requestId: reqId },
+      {
+        channelId: pair.id,
+        binding: pair.binding,
+        text: 'Must never reach withdrawn reader',
+        requestId: reqId,
+      },
       grantA.ctx
     );
     expect(sent.state).toBe('waiting');
 
     await expect(
-      invoke('channel.receive', { channelId: pair.id }, grantB.ctx)
+      invoke('channel.receive', { channelId: pair.id, binding: pair.binding }, grantB.ctx)
     ).rejects.toMatchObject({ status: 403 });
     expect(revokedAfterClaim).toBe(true);
 
@@ -380,7 +516,12 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     await expect(
       invoke(
         'channel.send',
-        { channelId: pair.id, text: 'Must never reach withdrawn reader', requestId: reqId },
+        {
+          channelId: pair.id,
+          binding: pair.binding,
+          text: 'Must never reach withdrawn reader',
+          requestId: reqId,
+        },
         grantA.ctx
       )
     ).rejects.toMatchObject({ status: 403 });
@@ -394,7 +535,12 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
 
     const sent = await invoke(
       'channel.send',
-      { channelId: pair.id, text: 'Body deleted before receive', requestId: randomUUID() },
+      {
+        channelId: pair.id,
+        binding: pair.binding,
+        text: 'Body deleted before receive',
+        requestId: randomUUID(),
+      },
       grantA.ctx
     );
     expect(sent.state).toBe('waiting');
@@ -403,7 +549,7 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     fixture.workspace.prepare('DELETE FROM channel_message_sources').run();
 
     await expect(
-      invoke('channel.receive', { channelId: pair.id }, grantB.ctx)
+      invoke('channel.receive', { channelId: pair.id, binding: pair.binding }, grantB.ctx)
     ).rejects.toMatchObject({ code: 'recovery_required', status: 503 });
 
     // Message was never claimed (uncertain stays 0).
@@ -420,7 +566,7 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     const reqId = randomUUID();
     const sent = await invoke(
       'channel.send',
-      { channelId: pair.id, text: 'Generation 1 text', requestId: reqId },
+      { channelId: pair.id, binding: pair.binding, text: 'Generation 1 text', requestId: reqId },
       grantA.ctx
     );
     expect(sent.state).toBe('waiting');
@@ -473,7 +619,12 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
       .run(fixture.workspaceId);
 
     // Receiving on generation 2 never delivers the generation 1 message and refuses it.
-    const received = await invoke('channel.receive', { channelId: pair.id }, grantB.ctx);
+    const received = await invoke(
+      'channel.receive',
+      { channelId: pair.id, binding: pair.binding },
+      grantB.ctx
+    );
+    if (!('messages' in received)) throw new Error('Expected a page');
     expect(received.messages).toEqual([]);
     expect(received.cursor).toBeNull();
     expect(received.uncertain).toBe(0);

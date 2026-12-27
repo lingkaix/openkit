@@ -237,13 +237,19 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     credentials: signedIn,
     description:
       'Propose a desktop-agent Channel pair or renewal with another Workspace member and a shared send limit.',
-    inputSchema: z.strictObject({
-      workspaceId: WorkspaceIdSchema,
-      grantId: AccessTokenIdSchema,
-      peerUserId: UserIdSchema,
-      sendLimit: z.int().positive(),
-      replacesId: id.optional(),
-    }),
+    inputSchema: z
+      .strictObject({
+        workspaceId: WorkspaceIdSchema,
+        grantId: AccessTokenIdSchema,
+        peerUserId: UserIdSchema,
+        sendLimit: z.int().positive(),
+        replacesId: id.optional(),
+        replacesBinding: id.optional(),
+      })
+      .refine(
+        (value) => (value.replacesId === undefined) === (value.replacesBinding === undefined),
+        'Supply both the pair and its current binding to replace it.'
+      ),
     outputSchema: z.strictObject({ offer: desktopPairOfferView }),
   },
   'channel.pair-accept': {
@@ -281,12 +287,15 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   'channel.pair-update': {
     ...boundary,
     credentials: signedIn,
-    description: 'Pause or resume a desktop-agent Channel pair without resetting its send limit.',
+    description:
+      'Set or clear your pause, or explicitly restore owner authority, without resetting the send limit.',
     inputSchema: z.strictObject({
       id,
+      binding: id,
       change: z.discriminatedUnion('kind', [
         z.strictObject({ kind: z.literal('pause') }),
         z.strictObject({ kind: z.literal('resume') }),
+        z.strictObject({ kind: z.literal('restore-authority') }),
       ]),
     }),
     outputSchema: z.strictObject({ pair: desktopPairView }),
@@ -296,7 +305,12 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     credentials: signedIn,
     description:
       'Close a desktop-agent Channel pair or cancel a pending offer, revoking its authority and removing pending text.',
-    inputSchema: z.strictObject({ id }),
+    inputSchema: z
+      .strictObject({ id, binding: id.optional(), offerBinding: id.optional() })
+      .refine(
+        (v) => (v.binding === undefined) !== (v.offerBinding === undefined),
+        'Supply binding to close a pair or offerBinding to cancel an offer.'
+      ),
     outputSchema: z.strictObject({ id }),
   },
   'channel.send': {
@@ -314,6 +328,7 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
       'Send one plain-text message to the other desktop agent on an open confirmed Channel pair.',
     inputSchema: z.strictObject({
       channelId: id,
+      binding: id,
       text: z.string().min(1).max(65_536),
       requestId: RequestIdSchema,
     }),
@@ -339,21 +354,42 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:
-      'Collect one bounded page of pending text messages addressed to this desktop agent and acknowledge a prior page cursor.',
-    inputSchema: z.strictObject({
-      channelId: id,
-      ackCursor: id.optional(),
-      limit: z.int().min(0).max(20).optional(),
-    }),
-    outputSchema: z.strictObject({
-      channelId: id,
-      binding: id,
-      acknowledged: z.array(digest),
-      cursor: id.nullable(),
-      messages: z.array(desktopDeliveredMessage),
-      uncertain: z.int().nonnegative(),
-      remaining: z.int().nonnegative(),
-      sendLimit: z.int().positive(),
-    }),
+      'Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor.',
+    inputSchema: z
+      .strictObject({
+        list: z.literal(true).optional(),
+        channelId: id.optional(),
+        binding: id.optional(),
+        ackCursor: id.optional(),
+        limit: z.int().min(0).max(20).optional(),
+      })
+      .refine(
+        (v) => (v.list ? Object.keys(v).length === 1 : !!v.channelId && !!v.binding),
+        'Use list: true alone or supply channelId and binding.'
+      ),
+    outputSchema: z.union([
+      z.strictObject({
+        pairs: z.array(
+          z.strictObject({
+            channelId: id,
+            binding: id,
+            workspaceId: WorkspaceIdSchema,
+            peerUserId: UserIdSchema,
+            remaining: z.int().nonnegative(),
+            state: z.enum(['open', 'paused']),
+          })
+        ),
+      }),
+      z.strictObject({
+        channelId: id,
+        binding: id,
+        acknowledged: z.array(digest),
+        cursor: id.nullable(),
+        messages: z.array(desktopDeliveredMessage),
+        uncertain: z.int().nonnegative(),
+        remaining: z.int().nonnegative(),
+        sendLimit: z.int().positive(),
+      }),
+    ]),
   },
 } as const satisfies Record<string, OperationDefinition>;

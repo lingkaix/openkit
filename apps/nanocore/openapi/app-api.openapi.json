@@ -1247,7 +1247,7 @@
         "tags": [
           "channel"
         ],
-        "summary": "Pause or resume a desktop-agent Channel pair without resetting its send limit.",
+        "summary": "Set or clear your pause, or explicitly restore owner authority, without resetting the send limit.",
         "security": [
           {
             "sessionCookie": []
@@ -1265,7 +1265,7 @@
         },
         "responses": {
           "200": {
-            "description": "Pause or resume a desktop-agent Channel pair without resetting its send limit.",
+            "description": "Set or clear your pause, or explicitly restore owner authority, without resetting the send limit.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1402,7 +1402,7 @@
         "tags": [
           "channel"
         ],
-        "summary": "Collect one bounded page of pending text messages addressed to this desktop agent and acknowledge a prior page cursor.",
+        "summary": "Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor.",
         "security": [
           {
             "bearerAuth": []
@@ -1423,7 +1423,7 @@
         },
         "responses": {
           "200": {
-            "description": "Collect one bounded page of pending text messages addressed to this desktop agent and acknowledge a prior page cursor.",
+            "description": "Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor.",
             "content": {
               "application/json": {
                 "schema": {
@@ -25687,6 +25687,10 @@
           "replacesId": {
             "type": "string",
             "minLength": 1
+          },
+          "replacesBinding": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -26170,6 +26174,10 @@
             "type": "string",
             "minLength": 1
           },
+          "binding": {
+            "type": "string",
+            "minLength": 1
+          },
           "change": {
             "oneOf": [
               {
@@ -26197,12 +26205,26 @@
                   "kind"
                 ],
                 "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "restore-authority"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "additionalProperties": false
               }
             ]
           }
         },
         "required": [
           "id",
+          "binding",
           "change"
         ],
         "additionalProperties": false
@@ -26365,6 +26387,14 @@
           "id": {
             "type": "string",
             "minLength": 1
+          },
+          "binding": {
+            "type": "string",
+            "minLength": 1
+          },
+          "offerBinding": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -26394,6 +26424,10 @@
             "type": "string",
             "minLength": 1
           },
+          "binding": {
+            "type": "string",
+            "minLength": 1
+          },
           "text": {
             "type": "string",
             "minLength": 1,
@@ -26402,6 +26436,7 @@
         },
         "required": [
           "channelId",
+          "binding",
           "text"
         ],
         "additionalProperties": false
@@ -26462,7 +26497,15 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "list": {
+            "type": "boolean",
+            "const": true
+          },
           "channelId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "binding": {
             "type": "string",
             "minLength": 1
           },
@@ -26476,114 +26519,169 @@
             "maximum": 20
           }
         },
-        "required": [
-          "channelId"
-        ],
         "additionalProperties": false
       },
       "channel.receive.output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "type": "object",
-        "properties": {
-          "channelId": {
-            "type": "string",
-            "minLength": 1
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "pairs": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "channelId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "binding": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "workspaceId": {
+                      "type": "string",
+                      "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "peerUserId": {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "remaining": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "open",
+                        "paused"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "channelId",
+                    "binding",
+                    "workspaceId",
+                    "peerUserId",
+                    "remaining",
+                    "state"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "pairs"
+            ],
+            "additionalProperties": false
           },
-          "binding": {
-            "type": "string",
-            "minLength": 1
-          },
-          "acknowledged": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^sha256:[a-f0-9]{64}$"
-            }
-          },
-          "cursor": {
-            "anyOf": [
-              {
+          {
+            "type": "object",
+            "properties": {
+              "channelId": {
                 "type": "string",
                 "minLength": 1
               },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "messages": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "messageId": {
+              "binding": {
+                "type": "string",
+                "minLength": 1
+              },
+              "acknowledged": {
+                "type": "array",
+                "items": {
                   "type": "string",
                   "pattern": "^sha256:[a-f0-9]{64}$"
-                },
-                "fromUserId": {
-                  "type": "string",
-                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "fromGrantId": {
-                  "type": "string",
-                  "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                },
-                "digest": {
-                  "type": "string",
-                  "pattern": "^sha256:[a-f0-9]{64}$"
-                },
-                "text": {
-                  "type": "string"
-                },
-                "sentAt": {
-                  "type": "string",
-                  "format": "date-time",
-                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
-                },
-                "trust": {
-                  "type": "string",
-                  "const": "untrusted-channel-text"
                 }
               },
-              "required": [
-                "messageId",
-                "fromUserId",
-                "fromGrantId",
-                "digest",
-                "text",
-                "sentAt",
-                "trust"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "uncertain": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "remaining": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
-          "sendLimit": {
-            "type": "integer",
-            "exclusiveMinimum": 0,
-            "maximum": 9007199254740991
+              "cursor": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "messageId": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "fromUserId": {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "fromGrantId": {
+                      "type": "string",
+                      "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "sentAt": {
+                      "type": "string",
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                    },
+                    "trust": {
+                      "type": "string",
+                      "const": "untrusted-channel-text"
+                    }
+                  },
+                  "required": [
+                    "messageId",
+                    "fromUserId",
+                    "fromGrantId",
+                    "digest",
+                    "text",
+                    "sentAt",
+                    "trust"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "uncertain": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "remaining": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "sendLimit": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "required": [
+              "channelId",
+              "binding",
+              "acknowledged",
+              "cursor",
+              "messages",
+              "uncertain",
+              "remaining",
+              "sendLimit"
+            ],
+            "additionalProperties": false
           }
-        },
-        "required": [
-          "channelId",
-          "binding",
-          "acknowledged",
-          "cursor",
-          "messages",
-          "uncertain",
-          "remaining",
-          "sendLimit"
-        ],
-        "additionalProperties": false
+        ]
       },
       "runtime.agent-environment-read.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -210169,5 +210267,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:a1cb6f2202b407f34a72f5444f5d1213db529f6bb834963b7449f67df8430073"
+  "x-openkit-source-digest": "sha256:a84cb5628fa1e13df819f60bf27e5e52065ad92ad082bc215162700a3bc40c90"
 }

@@ -59,14 +59,15 @@ function setup(dir = tempDir(), initialNow = Date.parse('2026-12-27T12:00:00.000
     advance: (ms: number) => {
       clock += ms;
     },
-    confirmPair: (sendLimit: number, replacesId?: string): DesktopPair => {
+    confirmPair: (sendLimit: number, previous?: DesktopPair): DesktopPair => {
       const proposed = desktopCommands['pair-offer-propose'](ctx, {
         owner: END_A.user,
         workspace: END_A.workspace,
         first: END_A,
         peerUser: END_B.user,
         sendLimit,
-        ...(replacesId ? { replacesId } : {}),
+        peerMembership: END_B.membership,
+        ...(previous ? { replacesId: previous.id, replacesBinding: previous.binding } : {}),
       });
       if ('refused' in proposed) throw new Error(`propose failed: ${proposed.refused}`);
       const accepted = desktopCommands['pair-offer-accept'](ctx, {
@@ -106,6 +107,7 @@ describe('desktop pair confirmation and pair-change guards', () => {
       workspace: END_A.workspace,
       first: END_A,
       peerUser: END_B.user,
+      peerMembership: END_B.membership,
       sendLimit: 4,
     });
     expect('refused' in proposed).toBe(false);
@@ -218,6 +220,8 @@ describe('desktop pair confirmation and pair-change guards', () => {
       peerUser: END_B.user,
       sendLimit: 2,
       replacesId: pair.id,
+      replacesBinding: pair.binding,
+      peerMembership: END_B.membership,
     });
     if ('refused' in offered) throw new Error(offered.refused);
     const { id, binding, workspace, owner, sendLimit } = offered;
@@ -252,7 +256,7 @@ describe('desktop pair confirmation and pair-change guards', () => {
       messages: [msg],
       settled: true,
     });
-    const renewed = env.confirmPair(2, pair.id);
+    const renewed = env.confirmPair(2, pair);
     expect(renewed.binding).not.toBe(pair.binding);
     expect(
       desktopCommands['pair-usage'](env.ctx, { id: renewed.id, binding: renewed.binding })
