@@ -150,6 +150,44 @@ describe('shipped tier templates', () => {
     expect(unavailable.every((model) => model.routes.length === 0)).toBe(true);
   });
 
+  it('fills every shipped tier with only the supplied ChatGPT subscription example', () => {
+    const root = freshDataRoot();
+    const file = join(root, 'config', 'providers', 'openai-codex-subscription.provider.jsonc');
+    const profile = parse(readFileSync(file + '.example', 'utf8'));
+    profile.extensions.openkit.subscriptionAccount.accountSlotId = 'connected';
+    writeFileSync(file, JSON.stringify(profile));
+    const noKeys = createProviderCredentialConfigured({ fallback: () => null });
+    const snapshot = loadRuntimeConfig(root, { providerCredentialConfigured: noKeys });
+    expect(snapshot.diagnostics).toEqual([]);
+    const catalog = resolveLogicalModelCatalog(
+      snapshot.gatewayConfig,
+      snapshot.providerRegistry,
+      {
+        gatewayUnavailableReason: ({ subscriptionProviderId, accountSlotId }) =>
+          subscriptionProviderId === 'openai-codex' && accountSlotId === 'connected'
+            ? null
+            : 'subscription_account_absent',
+      },
+      noKeys
+    );
+    for (const tier of GATEWAY_SHIPPED_TIER_IDS) {
+      const model = catalog.find((entry) => entry.id === tier)!;
+      const expected = SHIPPED_MODEL_TIERS[tier].filter(
+        (entry) => entry.provider === 'openai-codex'
+      );
+      expect(expected.length).toBeGreaterThan(0);
+      expect.soft(model.modelParameters?.contextWindow, tier).toBe(256_000);
+      expect.soft(model.modelParameters?.maxOutputTokens, tier).toBe(128_000);
+      expect.soft(model.routes, tier).toMatchObject(
+        expected.map(({ model: id }) => ({
+          providerProfileId: 'openai_codex',
+          providerModel: 'openai-codex/' + id,
+          available: true,
+        }))
+      );
+    }
+  });
+
   it('resolves every shipped Agent and internal-role profile against the shipped tiers', () => {
     const snapshot = loadRuntimeConfig(freshDataRoot());
     const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;

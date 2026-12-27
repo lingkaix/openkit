@@ -8,13 +8,13 @@ Core copies three files with the additional ending `.example`, so they are not l
 
 - `openai-compatible-custom`: an endpoint that OpenAI clients can use. Fill in the address, the model and its real context size.
 - `openai-flagship`: more models for the OpenAI profile, with their metadata. Merge its `models` and `modelMetadata` into the existing `openai` profile; do not activate a second file with the same profile ID.
-- `openai-codex-subscription`: the same models over a ChatGPT subscription. Replace `operator-selected-slot` with an existing account.
+- `openai-codex-subscription`: the four shipped tiers over a ChatGPT subscription, plus the models from `openai-flagship` for authored routes. Replace `operator-selected-slot` with the account slot ID of a connected subscription and remove the final `.example` from the filename. Reload configuration. OpenKit caps subscription context at 256000 tokens.
 
 ## Logical models
 
 `../gateway.jsonc` ships four logical models: `pro`, `core`, `flash` and `lite`, each with `"routes": "shipped"`; `core` is the default and `lite` names new Threads. OpenKit fills each shipped tier on read from the official providers you connected, without writing routes back to disk or warning about providers you did not connect. An administrator can replace `"routes": "shipped"` with an authored list or add other models, and `src/config/shipped-templates.test.ts` checks that each compaction threshold fits every shipped tier model. Custom and local providers never enter shipped tiers automatically; choose their models in a route list.
 
-To use a model of an example file, add a logical model with one route:
+The subscription alone supplies all four tiers. To use an additional model such as GPT-6 Astra, add a logical model with one route.
 
 ```jsonc
 {
@@ -31,4 +31,4 @@ To use a model of an example file, add a logical model with one route:
 }
 ```
 
-The threshold and the output limit together must fit into the context of the model. Costs in the metadata are standard rates per million tokens without surcharges, and a subscription does not charge them. The IDs come from the snapshot in `packages/models-dev-catalog/snapshots/`; a model that is not in it belongs in [`model-catalog.jsonc`](../../../../../skills/openkit-ops/references/nanocore-data-root-config.en.md#model-not-in-modelsdev).
+The threshold and the output limit together must fit into the context of the model. Costs in the metadata are standard rates per million tokens without surcharges, and a subscription does not charge them. The pinned pi-ai Codex catalog lists the subscription models. The OpenAI API models come from the snapshot in `packages/models-dev-catalog/snapshots/`. A model that is not in it belongs in [`model-catalog.jsonc`](../../../../../skills/openkit-ops/references/nanocore-data-root-config.en.md#model-not-in-modelsdev).

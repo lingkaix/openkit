@@ -110,6 +110,14 @@ describe('loadProviderProfiles', () => {
       );
       expect(parsed.id).toBe(id);
       const expected = [
+        ...(id === 'openai_codex'
+          ? [
+              { id: 'gpt-6.3-astra', input: 8, output: 40 },
+              { id: 'gpt-6.2-sol', input: 2, output: 10 },
+              { id: 'gpt-6.1-terra', input: 1, output: 5 },
+              { id: 'gpt-6-luna', input: 0.1, output: 0.5 },
+            ]
+          : []),
         { id: 'gpt-6-astra', input: 10, output: 50 },
         { id: 'gpt-5.6-sol', input: 4, output: 20 },
         { id: 'gpt-5.6-terra', input: 2, output: 12 },

@@ -1,8 +1,6 @@
-// Opt-in example; merge into the existing profile before activating.
-// Official metadata verified 2026-09-12: https://developers.openai.com/api/docs/models
-// Subscription context is capped at 256000 by OpenKit product policy; output limits remain official.
-// Astra: https://developers.openai.com/api/docs/models/gpt-6-astra
-// See README.md for supported reasoning efforts, pricing scope, and Gateway routes.
+// Opt-in example. Set accountSlotId to an existing ChatGPT subscription account.
+// Model IDs and standard rates follow the pinned pi-ai Codex catalog.
+// OpenKit caps subscription context at 256000 tokens and retains the model output limits.
 {
   "schemaVersion": 1,
   "id": "openai_codex",
@@ -10,12 +8,88 @@
   "kind": "oauth",
   "vendor": "openai_codex",
   "models": [
+    "openai-codex/gpt-6.3-astra",
+    "openai-codex/gpt-6.2-sol",
+    "openai-codex/gpt-6.1-terra",
+    "openai-codex/gpt-6-luna",
     "openai-codex/gpt-6-astra",
     "openai-codex/gpt-5.6-sol",
     "openai-codex/gpt-5.6-terra",
     "openai-codex/gpt-5.6-luna"
   ],
   "modelMetadata": {
+    "openai-codex/gpt-6.3-astra": {
+      "limit": {
+        "context": 256000,
+        "output": 128000
+      },
+      "reasoning": true,
+      "tool_call": true,
+      "modalities": {
+        "input": ["text", "image"],
+        "output": ["text"]
+      },
+      "cost": {
+        "input": 8,
+        "cache_read": 0.4,
+        "output": 40,
+        "cache_write": 10
+      }
+    },
+    "openai-codex/gpt-6.2-sol": {
+      "limit": {
+        "context": 256000,
+        "output": 128000
+      },
+      "reasoning": true,
+      "tool_call": true,
+      "modalities": {
+        "input": ["text", "image"],
+        "output": ["text"]
+      },
+      "cost": {
+        "input": 2,
+        "cache_read": 0.1,
+        "output": 10,
+        "cache_write": 2.5
+      }
+    },
+    "openai-codex/gpt-6.1-terra": {
+      "limit": {
+        "context": 256000,
+        "output": 128000
+      },
+      "reasoning": true,
+      "tool_call": true,
+      "modalities": {
+        "input": ["text", "image"],
+        "output": ["text"]
+      },
+      "cost": {
+        "input": 1,
+        "cache_read": 0.05,
+        "output": 5,
+        "cache_write": 1.25
+      }
+    },
+    "openai-codex/gpt-6-luna": {
+      "limit": {
+        "context": 256000,
+        "output": 128000
+      },
+      "reasoning": true,
+      "tool_call": true,
+      "modalities": {
+        "input": ["text", "image"],
+        "output": ["text"]
+      },
+      "cost": {
+        "input": 0.1,
+        "cache_read": 0.01,
+        "output": 0.5,
+        "cache_write": 0.125
+      }
+    },
     "openai-codex/gpt-6-astra": {
       "limit": {
         "context": 256000,
