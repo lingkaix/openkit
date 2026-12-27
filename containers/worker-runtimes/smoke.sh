@@ -139,7 +139,7 @@ for (const [index, runtime] of ['codex', 'pi', 'opencode', 'deepseek'].entries()
     assert.equal(inspected.disposition, 'succeeded', `${runtime} shim dry run inspect`);
     console.log(`${runtime} shim dry run open/inspect OK`);
     assert.equal((await lstat(join(runtimeRoot, 'native'))).isDirectory(), true, `${runtime} retained native directory`);
-    await session.runTurn(aep.snapshotId, bridge.records);
+    await session.runTurn(aep.snapshotId, bridge.records, bridge.finalStatus);
     console.log(`${runtime} matching input.consumed OK`);
     const output = join(captureRoot, 'image-smoke.jsonl');
     await writeFile(output, '{"imageSmoke":true}\n');

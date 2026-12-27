@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http2';
 import { connect } from 'node:net';
-import { setTimeout as delay } from 'node:timers/promises';
 
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 const credential = () => randomBytes(32).toString('base64url');
@@ -45,7 +44,7 @@ export function createSmokeSession(
         workspaceId,
       }),
     inspect,
-    async runTurn(packageSnapshotId, records) {
+    async runTurn(packageSnapshotId, records, finalStatus) {
       const root = `/openkit/sessions/${launchId}`;
       const deadline = Date.now() + 60_000;
       const started = await send('turn.start', {
@@ -65,12 +64,34 @@ export function createSmokeSession(
         workspaceId,
       });
       assert.equal(started.disposition, 'succeeded', `${runtime} smoke Turn start`);
-      for (;;) {
-        const result = await inspect();
+      // Like Core, acknowledge the final status before asking the runtime to prove its handle.
+      // Inspecting the first Pi Turn while it writes the conversation can stop the active host.
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${runtime} smoke Turn timeout`)),
+          deadline - Date.now()
+        );
+      });
+      try {
+        const report = await Promise.race([finalStatus, timeout]);
+        assert.ok(
+          report.operation === 'final_status' &&
+            report.lineage.launchId === launchId &&
+            report.lineage.workspaceId === workspaceId &&
+            report.lineage.threadId === threadId &&
+            report.lineage.turnId === turnId &&
+            report.lineage.packageSnapshotId === packageSnapshotId,
+          `${runtime} smoke Turn final status lineage`
+        );
+        assert.equal(report.body.status, 'completed', `${runtime} smoke Turn final status`);
+        const result = await Promise.race([inspect(), timeout]);
         assert.equal(result.disposition, 'succeeded', `${runtime} smoke Turn inspection`);
-        if (result.body.state !== 'active') break;
+        assert.equal(result.body.state, 'open', `${runtime} smoke Turn idle`);
+        assert.equal(result.body.cleanupState, 'clean', `${runtime} smoke Turn cleanup`);
         assert.ok(Date.now() < deadline, `${runtime} smoke Turn timeout`);
-        await delay(50);
+      } finally {
+        clearTimeout(timer);
       }
       assert.ok(
         records.some(
@@ -90,6 +111,7 @@ export function createSmokeSession(
 /** Stand in for Core and the model, downstream of the real Integration input observer. */
 export function connectSmokeBridge(target) {
   const records = [];
+  const finalStatus = Promise.withResolvers();
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -99,7 +121,13 @@ export function connectSmokeBridge(target) {
         if (record.event.type === 'input.consumed') records.push(record);
       }
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ schemaVersion: 2, accepted: true, diagnostics: [] }));
+      const reply = JSON.stringify({ schemaVersion: 2, accepted: true, diagnostics: [] });
+      if (request.method === 'POST' && request.url === '/worker-control/final-status') {
+        const report = JSON.parse(Buffer.concat(chunks));
+        response.end(reply, () => finalStatus.resolve(report));
+      } else {
+        response.end(reply);
+      }
       return;
     }
     if (request.url === '/inference/v1/responses') {
@@ -142,5 +170,5 @@ export function connectSmokeBridge(target) {
   const { port, hostname } = new URL(`http://${target}`);
   const socket = connect(Number(port), hostname);
   server.emit('connection', socket);
-  return { records, close: () => socket.destroy() };
+  return { records, finalStatus: finalStatus.promise, close: () => socket.destroy() };
 }
