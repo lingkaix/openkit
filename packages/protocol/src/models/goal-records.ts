@@ -338,6 +338,8 @@ export const GoalCardSchema = z
     upstreamInputs: z.array(GoalUpstreamInputSchema).max(50),
     acceptedDelivery: GoalAcceptedDeliverySchema.nullable(),
     designatedKnowledgePages: z.array(z.string().trim().min(1).max(512)).max(50),
+    /** True when one or more card details are withheld from this reader without disclosing count, kind, or ID. */
+    detailsWithheld: z.boolean().optional(),
     stopping: z
       .object({ reason: goalText, at: goalTimestamp, actorId: UserIdSchema })
       .nullable()
@@ -550,6 +552,8 @@ const mentionDelivery = z.discriminatedUnion('state', [
 /** One read journey joins records without creating a second Task lifecycle. */
 export const GoalViewSchema = z.object({
   goal: GoalRecordSchema.nullable(),
+  /** True when one or more Goal, card, Task, request, or historical details are withheld from this reader. */
+  detailsWithheld: z.boolean().optional(),
   /** Sender-only projection of visible role mentions. A person mention has no receipt. */
   mentionDeliveries: z.array(mentionDelivery).optional(),
   inputsAtRevision: z
@@ -606,6 +610,7 @@ export const GoalViewSchema = z.object({
         z.string(),
         z.object({
           status: GoalDerivedCardStatusSchema,
+          /** Derived reasons a card cannot start; uses 'waiting_restricted' when a hidden reason blocks start. */
           blockedReasons: z.array(z.string()),
           returnCount: z.number().int().nonnegative(),
           upstreamChanged: z.boolean(),

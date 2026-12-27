@@ -16,6 +16,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Change, goalOperations } from './goal-commands.js';
 import type { GoalCoordinator } from './goal-coordinator.js';
 import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from './goal-decisions.js';
+import { projectGoalKnowledgePages } from './goal-knowledge-projection.js';
 
 type OmitAuthority<T> = T extends Change
   ? Omit<T, 'caller' | 'actor' | 'coordinatorTurnId'>
@@ -86,7 +87,12 @@ export function createGoalOperationImplementations(
           write
         )
       : await write(context.caller);
-    const { goal } = result.value;
+    const projectedValue = await projectGoalKnowledgePages(dataRoot, result.value, context.caller, {
+      toModel: byCoordinator,
+      signal: context.signal,
+    });
+    const projectedResult = { ...result, value: projectedValue };
+    const { goal } = projectedValue;
     if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
     if (goal && !result.replayed && input.operation === 'goal.create')
       nameNewThread({
@@ -94,7 +100,7 @@ export function createGoalOperationImplementations(
         actor: context.actorRef,
         requestActor: publicOperationActor(context),
       });
-    return result;
+    return projectedResult;
   }
   async function command(context: AdmittedOperationContext, input: OmitAuthority<Change>) {
     return (await commandWithReplay(context, input)).value;
@@ -172,7 +178,7 @@ export function createGoalOperationImplementations(
       signal: context.signal,
     });
     await context.recheckAdmission?.();
-    return getCoreStorageClient(dataRoot).read(
+    const readView = await getCoreStorageClient(dataRoot).read(
       target,
       goalOperations.ops.read,
       {
@@ -185,6 +191,10 @@ export function createGoalOperationImplementations(
       },
       { signal: context.signal }
     );
+    return projectGoalKnowledgePages(dataRoot, readView, context.caller, {
+      toModel: context.kind === 'coordinator',
+      signal: context.signal,
+    });
   }
   /** The same decision as `approval.respond`, answered with the Goal that it changed. */
   async function decide(

@@ -137,10 +137,12 @@ export function goalResults(
   const attempts = new Map<string, { link: GoalTaskLink; attempt: GoalAttempt }>();
   const latest = new Map<string, GoalAttempt>();
   for (const link of links) {
+    const isVisible = visible.has(link.threadId);
     for (const attempt of link.attempts) {
       if (attempts.has(attempt.turnId)) throw new StorageOperationRefusalError('recovery_required');
       attempts.set(attempt.turnId, { link, attempt });
       if (
+        isVisible &&
         attempt.role === 'worker' &&
         attempt.taskSequence > (latest.get(link.cardId)?.taskSequence ?? 0)
       )
