@@ -273,7 +273,8 @@ async function canViewerReadThread(
 export async function findCredentialHolders(
   dataRoot: string,
   target: CredentialHolderTarget,
-  viewer?: CredentialHolderViewer
+  viewer?: CredentialHolderViewer,
+  observeWorkerUse?: (use: VaultUseRecord) => void
 ): Promise<CredentialHoldersInspection> {
   const isOneUse = 'useId' in target;
   const { grantIds, evidence, unread, unreadWorkspaceIds } = isOneUse
@@ -336,6 +337,7 @@ export async function findCredentialHolders(
 
     if (item.launchId) {
       withValueLaunchIds.add(item.launchId);
+      if (!isHolderEndProofKnown(item.holderEndedAt, item.holderEndProof)) observeWorkerUse?.(item);
     } else if (!isHolderEndProofKnown(item.holderEndedAt, item.holderEndProof)) {
       missingSession = true;
     }
@@ -512,6 +514,7 @@ export function reconcileEmergencyHolders(
     ...after.hiddenWithValueKeys,
   ]);
   const isProvedStopped = (launchIds: ReadonlySet<string>): boolean => {
+    for (const id of launchIds) if (stopOutcomes.get(id) === 'unproved') return false;
     if (after.withValue.complete) return true;
     if (options.stopUnavailable || launchIds.size === 0) return false;
     return [...launchIds].every((id) => stopOutcomes.get(id) === 'proved');

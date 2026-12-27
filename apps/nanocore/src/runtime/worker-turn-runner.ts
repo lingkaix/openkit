@@ -1074,8 +1074,11 @@ export function createWorkerTurnRunner(deps: {
   >();
   /** Store keys whose last open-wish read failed ('server' | 'workspaces' | 'workspace:<id>'). */
   const unreadStopWishStores = new Set<string>();
-  /** Launches currently awaited inside a synchronous `stopWorkersOf` call. */
-  const activeStopWaits = new Set<string>();
+  /** Keep every observed place until the last withdrawal waiting on this launch has answered. */
+  const activeStopWaits = new Map<
+    string,
+    { waiters: number; places: Map<string, WorkerHolderEndProofQuery> }
+  >();
   /** Active runs whose interrupt failed while the Host was offline and must be re-sent on reconnect. */
   const needsInterruptRetry = new Set<string>();
   let stopWishSyncTail: Promise<void> = Promise.resolve();
@@ -1362,6 +1365,7 @@ export function createWorkerTurnRunner(deps: {
       const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
       const { flushedAny, flushedByStore } = await flushPendingStopWishMarks(openSandboxes);
       const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot);
+      rememberStopPlaces(uses);
       const unreadKeys = new Set<string>();
       for (const entry of unread) {
         unreadKeys.add(entry.storeKey);
@@ -1390,17 +1394,7 @@ export function createWorkerTurnRunner(deps: {
         settlementCandidates.length > 0
           ? await readWorkerHolderEndProofsOffMain(
               dataRoot,
-              settlementCandidates.map((use): WorkerHolderEndProofQuery => {
-                const place = use.holderPlace?.kind === 'worker' ? use.holderPlace : null;
-                return {
-                  key: use.useId,
-                  launchId: use.launchId ?? null,
-                  sandboxIncarnationId: place?.sandboxIncarnationId ?? null,
-                  hostId: place?.hostId ?? null,
-                  receiptStoreId: place?.receiptStoreId ?? null,
-                  physicalEpoch: place?.physicalEpoch ?? null,
-                };
-              }),
+              settlementCandidates.map(holderEndProofQueryForUse),
               signal
             ).catch((error) => {
               logProblemOnce(
@@ -1415,7 +1409,7 @@ export function createWorkerTurnRunner(deps: {
       const settled = await settleProvedStopWishesOffMain(dataRoot, {
         openUses: uses,
         openSandboxLaunches,
-        activeStopWaits,
+        activeStopWaits: new Set(activeStopWaits.keys()),
         provedEnds,
         emitDelayedAudit: true,
         logProblem: (key, event, error, facts) => logProblemOnce(event, key, error, facts),
@@ -2332,24 +2326,40 @@ export function createWorkerTurnRunner(deps: {
     };
   }
 
+  function rememberStopPlaces(
+    uses: Parameters<typeof settleProvedStopWishesOffMain>[1]['openUses']
+  ) {
+    for (const use of uses) {
+      if (!use.launchId || use.holderPlace?.kind !== 'worker') continue;
+      activeStopWaits.get(use.launchId)?.places.set(use.useId, holderEndProofQueryForUse(use));
+    }
+  }
+
   async function settleProvedStopLaunches(
-    proved: readonly string[],
+    proved: ReadonlySet<string>,
     stillOpen: ReadonlySet<string>
-  ): Promise<void> {
-    if (proved.length === 0) return;
+  ): Promise<ReadonlyMap<string, ProvedWorkerHolderEnd>> {
+    if (proved.size === 0) return new Map();
     const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot).catch((error) => ({
       uses: [] as const,
       unread: [{ storeKey: 'workspaces', workspaceId: null, error }] as const,
     }));
     for (const entry of unread) unreadStopWishStores.add(entry.storeKey);
-    const provedSet = new Set(proved);
-    const relevantUses = uses.filter((use) => use.launchId !== null && provedSet.has(use.launchId));
-    if (relevantUses.length === 0) return;
+    rememberStopPlaces(uses);
+    const relevantUses = uses.filter((use) => use.launchId !== null && proved.has(use.launchId));
+    // Another withdrawal or the watcher may have learned a place during the read.
+    const queries = new Map<string, WorkerHolderEndProofQuery>();
+    for (const use of relevantUses) queries.set(use.useId, holderEndProofQueryForUse(use));
+    for (const id of proved) {
+      for (const [key, place] of activeStopWaits.get(id)!.places) queries.set(key, place);
+    }
+    if (queries.size === 0) return new Map();
     const placeProvedEnds = await readWorkerHolderEndProofsOffMain(
       dataRoot,
-      relevantUses.map(holderEndProofQueryForUse),
+      [...queries.values()],
       shutdown
     ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
+    if (relevantUses.length === 0) return placeProvedEnds;
     const settled = await settleProvedStopWishesOffMain(dataRoot, {
       openUses: relevantUses,
       openSandboxLaunches: stillOpen,
@@ -2360,6 +2370,7 @@ export function createWorkerTurnRunner(deps: {
       clearProblem: (key) => loggedProblems.delete(key),
     });
     if (settled.retryPendingLaunchIds.length > 0) stopWishRetryPending = true;
+    return placeProvedEnds;
   }
 
   async function stopWorkersOf(
@@ -2376,7 +2387,14 @@ export function createWorkerTurnRunner(deps: {
       }
       return outcomes;
     }
-    for (const launchId of affected) activeStopWaits.add(launchId);
+    for (const launchId of affected) {
+      const wait = activeStopWaits.get(launchId);
+      if (wait) wait.waiters++;
+      else activeStopWaits.set(launchId, { waiters: 1, places: new Map() });
+    }
+    for (const place of options?.knownPlaces ?? []) {
+      if (place.launchId) activeStopWaits.get(place.launchId)?.places.set(place.key, place);
+    }
     wakeStopWishWatcher(true);
     const deadline = deadlineFromTimeoutMs(WITHDRAWAL_PROOF_MS);
     try {
@@ -2400,71 +2418,49 @@ export function createWorkerTurnRunner(deps: {
             })
           );
           for (const entry of unread) unreadStopWishStores.add(entry.storeKey);
-          const usesByLaunch = new Map<
-            string,
-            Parameters<typeof settleProvedStopWishesOffMain>[1]['openUses'][number][]
-          >();
-          for (const use of uses) {
-            if (use.launchId === null || !affected.has(use.launchId)) continue;
-            let list = usesByLaunch.get(use.launchId);
-            if (!list) {
-              list = [];
-              usesByLaunch.set(use.launchId, list);
-            }
-            list.push(use);
-          }
-          const queries: WorkerHolderEndProofQuery[] = [];
+          rememberStopPlaces(uses);
+          // Even without a readable use, Execution can prove the physical end of a launch.
+          const queries = unopenAffected.flatMap((launchId) => {
+            const places = activeStopWaits.get(launchId)!.places;
+            return places.size ? [...places.values()] : [{ key: launchId, launchId }];
+          });
+          const provedEnds = await readWorkerHolderEndProofsOffMain(
+            dataRoot,
+            queries,
+            shutdown
+          ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
           for (const launchId of unopenAffected) {
-            const launchUses = usesByLaunch.get(launchId);
-            if (launchUses && launchUses.length > 0) {
-              for (const use of launchUses) queries.push(holderEndProofQueryForUse(use));
-            } else if (unread.length === 0) {
-              queries.push({ key: launchId, launchId });
-            }
-          }
-          const provedEnds: ReadonlyMap<string, ProvedWorkerHolderEnd> =
-            queries.length > 0
-              ? await readWorkerHolderEndProofsOffMain(dataRoot, queries, shutdown).catch(
-                  () => new Map<string, ProvedWorkerHolderEnd>()
-                )
-              : new Map();
-          for (const launchId of unopenAffected) {
-            const launchUses = usesByLaunch.get(launchId);
-            if (launchUses && launchUses.length > 0) {
-              if (launchUses.every((use) => provedEnds.has(use.useId))) {
-                provedLaunches.add(launchId);
-              }
-            } else if (unread.length === 0 && provedEnds.has(launchId)) {
+            const places = activeStopWaits.get(launchId)!.places;
+            if (
+              places.size
+                ? [...places.keys()].every((id) => provedEnds.has(id))
+                : provedEnds.has(launchId)
+            ) {
               provedLaunches.add(launchId);
             }
           }
         }
-        if (open.size === 0 && unopenAffected.every((launchId) => provedLaunches.has(launchId))) {
-          for (const launchId of affected) outcomes.set(launchId, 'proved');
-          await settleProvedStopLaunches([...affected], open).catch((error) => {
-            stopWishRetryPending = true;
-            logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
-          });
-          return outcomes;
-        }
-        driveOpenStopLaunches(open);
-        // Without its Host nobody can prove the end of a Sandbox; durable stop wishes continue when the Host returns.
-        const isHostGone = hosts.readCurrentReadiness() === null;
-        if (isHostGone || remainingTimeMs(deadline) <= 0 || shutdown.aborted) {
-          const proved: string[] = [];
-          for (const launchId of affected) {
-            const state =
-              !open.has(launchId) && provedLaunches.has(launchId) ? 'proved' : 'unproved';
-            outcomes.set(launchId, state);
-            if (state === 'proved') proved.push(launchId);
-          }
-          if (proved.length > 0) {
-            await settleProvedStopLaunches(proved, open).catch((error) => {
+        if (open.size > 0) driveOpenStopLaunches(open);
+        if (
+          provedLaunches.size === affected.size ||
+          hosts.readCurrentReadiness() === null ||
+          remainingTimeMs(deadline) <= 0 ||
+          shutdown.aborted
+        ) {
+          const settledEnds = await settleProvedStopLaunches(provedLaunches, open).catch(
+            (error) => {
               stopWishRetryPending = true;
               logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
-            });
+              return new Map<string, ProvedWorkerHolderEnd>();
+            }
+          );
+          // Read the shared places after the last await. A newly observed use still needs its own proof.
+          for (const launchId of affected) {
+            const places = activeStopWaits.get(launchId)!.places;
+            const proved =
+              provedLaunches.has(launchId) && [...places.keys()].every((id) => settledEnds.has(id));
+            outcomes.set(launchId, proved ? 'proved' : 'unproved');
           }
-          ensureStopWishHostWatcher();
           return outcomes;
         }
         await delay(WITHDRAWAL_POLL_MS, shutdown);
@@ -2473,7 +2469,10 @@ export function createWorkerTurnRunner(deps: {
       stopWishRetryPending = true;
       throw error;
     } finally {
-      for (const launchId of affected) activeStopWaits.delete(launchId);
+      for (const launchId of affected) {
+        const wait = activeStopWaits.get(launchId)!;
+        if (--wait.waiters === 0) activeStopWaits.delete(launchId);
+      }
       if (hasPendingStopWishes()) ensureStopWishHostWatcher();
     }
   }

@@ -61,6 +61,7 @@ import {
   openSandboxLaunchesOf,
   type ProvedWorkerHolderEnd,
   readWorkerHolderEndProofsOffMain,
+  type WorkerHolderEndProofQuery,
 } from '../runtime/execution-turn-storage-ops.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerListWorkspaceBackups } from '../storage/file-worker-client.js';
@@ -111,6 +112,7 @@ import type {
   RebindWorkspaceVaultReferenceInput,
   VaultGrantRecord,
   VaultReferenceRecord,
+  VaultUseRecord,
 } from './vault-native-codecs.js';
 import {
   vaultCredentialWriterOf,
@@ -193,6 +195,7 @@ export interface PendingStopWishMark {
 /** Optional extra facts handed from an emergency withdrawal to the Execution stop watcher. */
 export interface StopWorkersOfOptions {
   readonly pendingMarks?: readonly PendingStopWishMark[];
+  readonly knownPlaces?: readonly WorkerHolderEndProofQuery[];
 }
 
 /**
@@ -548,7 +551,13 @@ export function createVaultOperationImplementations(dependencies: {
           gatewayError: new Error('Data root is unavailable for emergency revocation inspection.'),
         };
       }
-      const before = await findCredentialHolders(dataRoot, credential, viewer);
+      const knownPlaces: WorkerHolderEndProofQuery[] = [];
+      const observeWorkerUse = ({ launchId, useId, holderPlace }: VaultUseRecord) => {
+        if (!launchId || holderPlace?.kind !== 'worker') return;
+        const { kind: _kind, ...place } = holderPlace;
+        knownPlaces.push({ key: useId, launchId, ...place });
+      };
+      const before = await findCredentialHolders(dataRoot, credential, viewer, observeWorkerUse);
       let gatewayError: unknown;
       let stopUnavailable = false;
       let stopOutcomes: ReadonlyMap<string, StopWorkerOutcome> = new Map();
@@ -566,6 +575,9 @@ export function createVaultOperationImplementations(dependencies: {
         } else if ('referenceId' in credential) {
           if (use.vaultReferenceId === credential.referenceId) targetLaunchIds.add(use.launchId);
         }
+      }
+      for (const use of openWishUses) {
+        if (use.launchId && targetLaunchIds.has(use.launchId)) observeWorkerUse(use);
       }
       const markOutcome = stopWishMarkOutcome?.();
       const pendingMarks = markOutcome?.pendingMarks ?? [];
@@ -588,8 +600,11 @@ export function createVaultOperationImplementations(dependencies: {
           }
           try {
             stopOutcomes =
-              pendingMarks.length > 0
-                ? await dependencies.stopWorkersOf([...targetLaunchIds], { pendingMarks })
+              pendingMarks.length || knownPlaces.length
+                ? await dependencies.stopWorkersOf([...targetLaunchIds], {
+                    ...(pendingMarks.length ? { pendingMarks } : {}),
+                    ...(knownPlaces.length ? { knownPlaces } : {}),
+                  })
                 : await dependencies.stopWorkersOf([...targetLaunchIds]);
           } catch (error) {
             stopUnavailable = true;
