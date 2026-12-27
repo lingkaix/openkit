@@ -8,19 +8,25 @@ import { accountAdmissionKey } from '../account/session';
 import {
   basisOf,
   belongs,
-  type ChannelList,
+  type ChannelsSnapshot,
+  type CredentialList,
   type Draft,
+  eligibleDesktopGrants,
+  isCloseAction,
+  pendingMessagesOf,
   type Request,
+  type ReSetupPrefill,
   refusalOf,
   requestOf,
   type Secret,
+  unknownOutcomeOf,
   viewOf,
   type Workspace,
 } from './my-channels-model';
 
 const ANSWER_LIMIT_MS = 30_000;
 const UNKNOWN =
-  "Couldn't confirm whether this was done. Look at the current list below before you try again.";
+  "Outcome not known. Couldn't confirm whether this was done. Look at the current list below before you try again.";
 const CHANGED = 'This changed while you were looking. Look at the current list and try again.';
 
 export const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -102,6 +108,7 @@ interface Account {
   readonly generation: number;
   readonly user: string;
   readonly listKey: readonly unknown[];
+  readonly credentialsKey: readonly unknown[];
 }
 
 /**
@@ -109,7 +116,14 @@ interface Account {
  * ends once: with the page, with the sign-in, or when Core refuses the identity or the list. From
  * then on it holds nothing and takes nothing, also not the answer to an operation that still runs.
  */
-function createSession({ queryClient, operations, generation, user, listKey }: Account) {
+function createSession({
+  queryClient,
+  operations,
+  generation,
+  user,
+  listKey,
+  credentialsKey,
+}: Account) {
   const held = store<Held>(NOTHING);
   const lock = lockOf(queryClient, `${generation}:${user}`);
   let ended = false;
@@ -119,8 +133,14 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
   };
   const admission = () =>
     queryClient.getQueryState<{ items: readonly { workspace: Workspace }[] }>(accountAdmissionKey);
-  const view = (list: ChannelList) =>
-    viewOf(list, admission()?.data?.items.map(({ workspace }) => workspace) ?? []);
+  const grants = () => {
+    const state = queryClient.getQueryState<CredentialList>(credentialsKey);
+    return state?.status === 'success' && state.data
+      ? eligibleDesktopGrants(state.data.items, user)
+      : [];
+  };
+  const view = (list: ChannelsSnapshot) =>
+    viewOf(list, admission()?.data?.items.map(({ workspace }) => workspace) ?? [], user, grants());
 
   /** Whether the identity is confirmed at this moment, with no check of it under way. */
   function isConfirmed() {
@@ -135,25 +155,66 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
     );
   }
 
-  async function perform(request: Request, kind: 'change' | 'close', fromDialog: boolean) {
+  async function perform(
+    request: Request,
+    kind: 'change' | 'close',
+    fromDialog: boolean,
+    reSetupAfterClose: ReSetupPrefill | null
+  ) {
     lock.set(new Set([...lock.get(), kind]));
     let settle: (now: Held) => Partial<Held>;
     try {
       const answer = await withinLimit((signal) => request.run(operations, { signal }));
+      const nextProposeBasis =
+        fromDialog && reSetupAfterClose
+          ? (() => {
+              const currentData = queryClient.getQueryState<ChannelsSnapshot>(listKey)?.data;
+              return currentData ? basisOf({ kind: 'pair-propose' }, view(currentData)) : null;
+            })()
+          : null;
       settle = ({ draft, secrets }) => ({
         secrets: answer && 'value' in answer ? [...secrets, answer] : secrets,
-        draft: fromDialog ? null : draft,
-        notice: { variant: 'positive', message: request.done },
+        draft:
+          fromDialog && reSetupAfterClose && nextProposeBasis
+            ? {
+                target: { kind: 'pair-propose' },
+                basis: nextProposeBasis,
+                entered: {
+                  workspaceId: reSetupAfterClose.workspaceId,
+                  peerUserId: reSetupAfterClose.peerUserId,
+                  grantId: reSetupAfterClose.grantId,
+                  sendLimit: reSetupAfterClose.sendLimit,
+                },
+                refusal: null,
+                pendingMessages: null,
+                reSetup: reSetupAfterClose,
+              }
+            : fromDialog
+              ? null
+              : draft,
+        notice: {
+          variant: 'positive',
+          message:
+            fromDialog && reSetupAfterClose && nextProposeBasis
+              ? 'Pair closed. Confirm the new proposal below; both members must confirm again.'
+              : request.done,
+        },
       });
     } catch (error) {
-      const refusal = refusalOf(error);
+      const pendingMessages = pendingMessagesOf(error);
+      const refusal = pendingMessages ? null : refusalOf(error);
       settle = ({ draft }) =>
-        refusal && fromDialog
-          ? { draft: draft && { ...draft, refusal } }
-          : {
-              draft: fromDialog ? null : draft,
-              notice: { variant: refusal ? 'negative' : 'notice', message: refusal ?? UNKNOWN },
-            };
+        pendingMessages && fromDialog
+          ? { draft: draft && { ...draft, refusal: null, pendingMessages } }
+          : refusal && fromDialog
+            ? { draft: draft && { ...draft, refusal, pendingMessages: null } }
+            : {
+                draft: fromDialog ? null : draft,
+                notice: {
+                  variant: refusal ? 'negative' : 'notice',
+                  message: refusal ?? unknownOutcomeOf(error, UNKNOWN),
+                },
+              };
     }
     // A list whose read is still running began before this answer and may not decide about it.
     await queryClient.cancelQueries({ queryKey: listKey, exact: true });
@@ -171,7 +232,7 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
       held.set(NOTHING);
     },
     /** Every accepted list decides once and in order, also when React combines two of them. */
-    accept(list: ChannelList) {
+    accept(list: ChannelsSnapshot) {
       const newest = view(list);
       update(({ draft, secrets }) => ({
         secrets: secrets.flatMap((secret) =>
@@ -191,9 +252,9 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
       if (!action) return;
       // The basis is what the person saw when they decided.
       const { target, basis, entered } = action;
-      const list = queryClient.getQueryState<ChannelList>(listKey);
+      const list = queryClient.getQueryState<ChannelsSnapshot>(listKey);
       const running = lock.get();
-      const kind = target.kind === 'close' ? 'close' : 'change';
+      const kind = isCloseAction(target.kind) ? 'close' : 'change';
       if (!isConfirmed() || isOffline() || !list?.data || running.has('close')) return;
       if (
         kind === 'change' &&
@@ -208,8 +269,10 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
       }
       const request = requestOf(target, entered, newest);
       if (!request) return;
+      const reSetupAfterClose =
+        fromDialog && target.kind === 'pair-close' ? (held.get().draft?.reSetup ?? null) : null;
       update(({ draft, secrets }) => ({
-        draft: draft && { ...withoutCode(draft), refusal: null },
+        draft: draft && { ...withoutCode(draft), refusal: null, pendingMessages: null },
         // The previous key ends with the attempt to replace it, whatever the answer is.
         secrets:
           target.kind === 'key'
@@ -220,7 +283,7 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
             : secrets,
         notice: null,
       }));
-      void perform(request, kind, fromDialog);
+      void perform(request, kind, fromDialog, reSetupAfterClose);
     },
   };
 }
@@ -231,7 +294,8 @@ const never = () => () => {};
 export function useMyChannelsSession(
   generation: number,
   user: string,
-  listKey: readonly unknown[]
+  listKey: readonly unknown[],
+  credentialsKey: readonly unknown[]
 ) {
   const { operations } = useCoreClient();
   const queryClient = useQueryClient();
@@ -239,7 +303,14 @@ export function useMyChannelsSession(
   useEffect(() => {
     const listHash = hashKey(listKey);
     const begin = () => {
-      const next = createSession({ queryClient, operations, generation, user, listKey });
+      const next = createSession({
+        queryClient,
+        operations,
+        generation,
+        user,
+        listKey,
+        credentialsKey,
+      });
       setSession(next);
       return next;
     };
@@ -249,7 +320,7 @@ export function useMyChannelsSession(
       const { action, query } = event;
       const isList = query.queryHash === listHash;
       const isIdentity = query.queryHash === hashKey(identityKey(queryClient));
-      if (action.type === 'success' && isList) current.accept(query.state.data as ChannelList);
+      if (action.type === 'success' && isList) current.accept(query.state.data as ChannelsSnapshot);
       const isRefused =
         action.type === 'error' && isObservedAccessDenied(action.error) && (isList || isIdentity);
       const isSomebodyElse =
@@ -265,7 +336,7 @@ export function useMyChannelsSession(
       unsubscribe();
       current.end();
     };
-  }, [queryClient, operations, generation, user, listKey]);
+  }, [queryClient, operations, generation, user, listKey, credentialsKey]);
   const held = useSyncExternalStore(
     session?.held.subscribe ?? never,
     session?.held.get ?? (() => NOTHING)
