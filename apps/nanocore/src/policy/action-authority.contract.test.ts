@@ -178,7 +178,7 @@ async function runInAuthority<T>(
     aliceMember?: boolean;
     aliceSessionExpiresAt?: number;
     tokens?: Readonly<Record<string, OpenKitAccessTokenRecord>>;
-    actor?: Actor;
+    actor?: Actor | undefined;
   },
   fn: (owner: ActionConditionOwner) => T
 ): Promise<T> {
@@ -224,6 +224,7 @@ async function runInAuthority<T>(
   };
 
   const authority: WorkspaceAuthorityCoreSnapshot = {
+    dataRoot,
     mode: 'workspace',
     targetWorkspaceId: workspaceA,
     workspacesComplete: true,
@@ -269,6 +270,8 @@ async function runInAuthority<T>(
         status: 'active',
         lifecycleState: 'active',
         generation: 1,
+        deleteAfter: 0,
+        revision: 1,
       },
       [workspaceB]: {
         workspaceId: workspaceB,
@@ -276,6 +279,8 @@ async function runInAuthority<T>(
         status: 'active',
         lifecycleState: 'active',
         generation: 1,
+        deleteAfter: 0,
+        revision: 1,
       },
     },
   };

@@ -2,8 +2,6 @@ import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { validatePolicyDocument } from '../policy/statements.js';
-import { controlStoreFor } from '../storage/control-store.js';
-import { applyNativeScopeMigrations } from '../storage/migrate.js';
 import {
   evaluateVaultAccess,
   hasReadableEndingActors,
@@ -11,7 +9,9 @@ import {
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
   projectWorkspaceVaultRestoreReset,
-} from './vault-port.js';
+} from '../vault/vault-port.js';
+import { controlStoreFor } from './control-store.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 
 const open: Database.Database[] = [];
 afterEach(() => {
