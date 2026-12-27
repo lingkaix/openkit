@@ -10,6 +10,24 @@ import { join } from 'node:path';
 export const DRIZZLE_ROOT = 'apps/nanocore/drizzle';
 
 const JOURNAL_SUFFIX = '/meta/_journal.json';
+const JOURNAL_SCOPE_SEGMENT = /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?$/u;
+
+/**
+ * Validates the canonical syntax of one repository-relative Drizzle journal scope path,
+ * such as `core`, `extensions/nanohost`, or `services/server-knowledge`. This checks
+ * syntax only and never reads any filesystem: membership is proved from the actual Git
+ * trees being compared.
+ *
+ * @param {unknown} scope Candidate relative scope path under {@link DRIZZLE_ROOT}.
+ * @returns {boolean} True when the scope is a normalized relative POSIX scope path.
+ */
+export function isValidJournalScope(scope) {
+  if (typeof scope !== 'string' || scope.length === 0) return false;
+  if (scope === DRIZZLE_ROOT || scope.startsWith(`${DRIZZLE_ROOT}/`)) return false;
+  return scope
+    .split('/')
+    .every((segment) => segment !== 'meta' && JOURNAL_SCOPE_SEGMENT.test(segment));
+}
 
 /**
  * Extracts the journal scopes from repository-relative posix paths: a scope is the
