@@ -1,6 +1,6 @@
 import {
+  AnyConnectorConnectionSchema,
   CatalogScopeSchema,
-  ConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorDigestSchema,
   ConnectorEntrySchema,
@@ -51,7 +51,7 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
       'Select a reviewed version and its authorized Connection together. Requires current grant authority.',
     inputSchema: command.extend({
       versionDigest: ConnectorDigestSchema,
-      connection: ConnectorConnectionSchema,
+      connection: AnyConnectorConnectionSchema,
     }),
     outputSchema: result,
   },

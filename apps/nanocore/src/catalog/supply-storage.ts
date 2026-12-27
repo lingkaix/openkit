@@ -141,6 +141,7 @@ import {
   readWorkspaceSkillVersion,
 } from './skill-inspection.js';
 import { SkillSourceInputError } from './skill-source.js';
+import { type CatalogToolResetProjection, projectCatalogToolResetInTx } from './supply-copy.js';
 import {
   assertCatalogTargetsConfirmed,
   buildSupplyPublicationEvidence,
@@ -4885,6 +4886,39 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       }),
   },
 
+  serverCatalogToolResetProject: {
+    kind: 'read',
+    op: 'supply.server-catalog.tool-reset-project',
+    families: ['core'],
+    validateInput: (value: unknown): { readonly caller: StorageCaller } => {
+      const parsed = z.strictObject({ caller: z.unknown() }).safeParse(value);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Supply', check: 'server-catalog-tool-reset-project-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return { caller: parseStorageCaller(parsed.data.caller) };
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, payload: { readonly caller: StorageCaller }) => ({
+      allowed: true as const,
+      grant: payload.caller,
+    }),
+    validateOutput: (value: unknown) => value as CatalogToolResetProjection,
+    handler: (ctx: StorageReadContext) =>
+      runSupplyCatalog('server-catalog-tool-reset-project', () => {
+        const dataRoot = requireDataRoot(ctx);
+        const owner = { kind: 'server' as const };
+        return projectCatalogToolResetInTx(
+          ctx.tx,
+          resourceCatalogDocumentPath(dataRoot, owner),
+          owner
+        );
+      }),
+  },
+
   verifyPluginPackageDigest: {
     kind: 'read',
     op: 'supply.plugin-package.verify-digest',
@@ -6967,6 +7001,20 @@ export async function readServerCatalogOffMain(
         ? {}
         : { confirmedTargetKeys: options.confirmedTargetKeys }),
     },
+    { signal }
+  );
+}
+
+/** Projects the Server catalog tool/connector reset effect off Main through the storage worker (`M3 -> M1`). */
+export async function projectServerCatalogToolResetOffMain(
+  dataRoot: string,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<CatalogToolResetProjection> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.serverCatalogToolResetProject,
+    { caller },
     { signal }
   );
 }

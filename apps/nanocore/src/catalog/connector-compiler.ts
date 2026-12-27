@@ -17,7 +17,7 @@ import {
   type StrictJsonSchema,
   type StrictJsonSchemaObject,
 } from '@openkit/config-schema/action-declaration';
-import { canonicalJsonText } from '@openkit/protocol';
+import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
@@ -761,7 +761,7 @@ export function checkConnectorProposal(input: {
   // Sort writes first so reviewers judge mutating Actions before reads (Design §4.5).
   const sortedActions = [...compiled.actions].sort((a, b) => {
     if (a.effect !== b.effect) return a.effect === 'write' ? -1 : 1;
-    return a.id.localeCompare(b.id);
+    return compareCodeUnits(a.id, b.id);
   });
 
   const trimmedBase = endpoint.replace(/\/+$/, '');
@@ -1144,6 +1144,11 @@ export interface GeneralConnectorSink {
   readonly recheckAdmission: () => Promise<void> | void;
   readonly exchange: (request: Request) => Promise<Response>;
   readonly allowLoopbackForTest?: boolean | undefined;
+  /**
+   * When true, the caller runs the post-exchange disclosure recheck immediately AFTER durably
+   * recording the completed in-flight call so withdrawal never discards the recorded receipt.
+   */
+  readonly deferReleaseCheck?: boolean | undefined;
 }
 
 export interface PreparedGeneralConnectorCall {
@@ -1455,8 +1460,10 @@ export function prepareGeneralConnectorCall(
           }
         }
 
-        stage = 'release';
-        await sink.recheckAdmission();
+        if (!sink.deferReleaseCheck) {
+          stage = 'release';
+          await sink.recheckAdmission();
+        }
         const projected = projectOutputStrict(openapi.response.schema!, parsed);
         return incomplete
           ? { traceId, result: projected, incomplete: true }

@@ -728,6 +728,43 @@ export function createActionCalls(
     );
   }
 
+  async function verifyConnectorBinding(
+    input: Pick<ReadInput, 'workspaceId' | 'key' | 'version' | 'bindingRevision'> & {
+      readonly key: ConnectorKey;
+    },
+    current: AdmittedOperationContext,
+    binding: z.infer<typeof ApprovalBindingSchema>
+  ): Promise<void> {
+    if (!binding) return;
+    const fresh = await findPinnedConnectorAction(resolvedExternalRuntime, input, current);
+    if (!fresh || !isGeneralConnectorAction(fresh.pin)) throw actionNotFound();
+    if (
+      (binding.endpoint && fresh.pin.connection.endpoint !== binding.endpoint) ||
+      (binding.accountId && fresh.pin.connection.accountId !== binding.accountId) ||
+      fresh.pin.version !== binding.version ||
+      fresh.pin.bindingRevision !== binding.bindingRevision
+    ) {
+      throw actionNotFound();
+    }
+    if (binding.credentialVersions && binding.credentialVersions.length > 0) {
+      const audience = isWorkerConnectorActionCaller(current) ? 'workers' : 'people';
+      const liveGrant = await inspectGeneralConnectorGrant(
+        dataRoot,
+        resolvedExternalRuntime.vault,
+        fresh.pin,
+        audience
+      );
+      const expected = binding.credentialVersions[0]!;
+      if (
+        !liveGrant.usable ||
+        liveGrant.grantId !== expected.grantId ||
+        liveGrant.secretVersion !== expected.secretVersion
+      ) {
+        throw actionNotFound();
+      }
+    }
+  }
+
   /**
    * Runs the call or gated read that a person just approved. Every bound fact (principal, Policy
    * revision & conditions, endpoint, accountId, credential secretVersion, version, bindingRevision)
@@ -754,6 +791,14 @@ export function createActionCalls(
                 }
               }
               if (input.key.origin === 'mcp') {
+                if (binding?.endpoint) {
+                  const fresh = await findPinnedMcpAction(
+                    resolvedExternalRuntime,
+                    input as ReadInput & { readonly key: McpKey },
+                    current
+                  );
+                  if (!fresh || fresh.endpoint !== binding.endpoint) throw actionNotFound();
+                }
                 return await executeMcpActionRead(
                   resolvedExternalRuntime,
                   input as ReadInput & { readonly key: McpKey },
@@ -761,6 +806,11 @@ export function createActionCalls(
                 );
               }
               if (input.key.origin === 'connector') {
+                await verifyConnectorBinding(
+                  input as ReadInput & { readonly key: ConnectorKey },
+                  current,
+                  binding
+                );
                 return await executeConnectorActionRead(
                   resolvedExternalRuntime,
                   input as ReadInput & { readonly key: ConnectorKey },
@@ -804,39 +854,11 @@ export function createActionCalls(
               );
             }
             if (input.key.origin === 'connector') {
-              if (binding) {
-                const fresh = await findPinnedConnectorAction(
-                  resolvedExternalRuntime,
-                  input as CallInput & { readonly key: ConnectorKey },
-                  current
-                );
-                if (!fresh || !isGeneralConnectorAction(fresh.pin)) throw actionNotFound();
-                if (
-                  (binding.endpoint && fresh.pin.connection.endpoint !== binding.endpoint) ||
-                  (binding.accountId && fresh.pin.connection.accountId !== binding.accountId) ||
-                  fresh.pin.version !== binding.version ||
-                  fresh.pin.bindingRevision !== binding.bindingRevision
-                ) {
-                  throw actionNotFound();
-                }
-                if (binding.credentialVersions && binding.credentialVersions.length > 0) {
-                  const audience = isWorkerConnectorActionCaller(current) ? 'workers' : 'people';
-                  const liveGrant = await inspectGeneralConnectorGrant(
-                    dataRoot,
-                    resolvedExternalRuntime.vault,
-                    fresh.pin,
-                    audience
-                  );
-                  const expected = binding.credentialVersions[0]!;
-                  if (
-                    !liveGrant.usable ||
-                    liveGrant.grantId !== expected.grantId ||
-                    liveGrant.secretVersion !== expected.secretVersion
-                  ) {
-                    throw actionNotFound();
-                  }
-                }
-              }
+              await verifyConnectorBinding(
+                input as CallInput & { readonly key: ConnectorKey },
+                current,
+                binding
+              );
               return await executeConnectorActionWrite(
                 resolvedExternalRuntime,
                 input as CallInput & { readonly key: ConnectorKey },

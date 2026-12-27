@@ -154,7 +154,7 @@ describe('M3 Action lifecycle helpers and contracts', () => {
         workspaceId: 'ws_demo',
         actionKey: {
           origin: 'connector',
-          scope: 'team',
+          scope: { kind: 'server' },
           entryId: 'issue-tracker',
           actionId: 'create_ticket',
         },

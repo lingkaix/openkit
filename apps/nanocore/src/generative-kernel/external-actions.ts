@@ -164,11 +164,12 @@ function workerTurnPinsConnector(
   );
 }
 
-const externalActionNotFound = () =>
+const externalActionNotFound = (options?: ErrorOptions) =>
   new OperationError(
     'not_found',
     'Action not found. Search again for the Actions that you may call now.',
-    404
+    404,
+    options
   );
 
 const EXTERNAL_CATALOG_UNAVAILABLE_MESSAGE =
@@ -783,6 +784,7 @@ async function prepareMcpActionCall(
         workspaceId: input.workspaceId,
         ...(context.signal ? { signal: context.signal } : {}),
         sessionPartition: 'person-action',
+        ...(context.actorRef.kind === 'user' ? { accountPartition: context.actorRef.id } : {}),
         credentialGrantIds: credentials.grantIds,
         credentialVersions: credentials.credentialVersions,
         recheckAdmission,
@@ -844,6 +846,7 @@ export async function executeMcpActionRead(
     context: prepared.callContext,
   });
 
+  let recorded = false;
   try {
     const ready = await prepared.openAndVerify(started.id);
     const jsonResult = await ready.invoke();
@@ -855,8 +858,12 @@ export async function executeMcpActionRead(
       usage: { call: started, ...mcpToolContactUsage(now) },
       now,
     });
+    recorded = true;
+    // Independent disclosure recheck after recording the completed in-flight call (Withdrawal rule).
+    await context.recheckAdmission?.();
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
+    if (recorded) throw error;
     const isUnknown =
       error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'unknown';
     const isDenied =
@@ -933,6 +940,7 @@ export async function executeMcpActionWrite(
 
   const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
   activeMcpWriteKeys.add(inFlightKey);
+  let recorded = false;
   try {
     const jsonResult = await ready.invoke();
     const resultBytes = Buffer.byteLength(JSON.stringify(jsonResult), 'utf8');
@@ -953,8 +961,12 @@ export async function executeMcpActionWrite(
       usage: { call: started, ...mcpToolContactUsage(now) },
       now,
     });
+    recorded = true;
+    // Independent disclosure recheck after recording the completed write receipt (Withdrawal rule).
+    await context.recheckAdmission?.();
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
+    if (recorded) throw error;
     const definitelyNotContacted =
       error instanceof WorkerMcpGatewayCallError && error.upstreamEffect === 'not-contacted';
     const terminalStatus = definitelyNotContacted ? 'failed' : 'unknown';
@@ -1062,6 +1074,7 @@ async function executeGeneralConnectorRead(
     },
   });
 
+  let recorded = false;
   try {
     const credentials = await openGeneralConnectorCredentials(runtime.dataRoot, runtime.vault, {
       workspaceId: input.workspaceId,
@@ -1091,6 +1104,7 @@ async function executeGeneralConnectorRead(
       secret: credentials.secret,
       signal: context.signal ?? new AbortController().signal,
       allowLoopbackForTest: runtime.allowLoopbackForTest,
+      deferReleaseCheck: true,
       recheckAdmission,
       exchange: async (request) => {
         exchangeEntered = true;
@@ -1106,12 +1120,16 @@ async function executeGeneralConnectorRead(
       usage: { call: started, ...mcpToolContactUsage(now) },
       now,
     });
+    recorded = true;
+    // Independent disclosure recheck after recording completion (Withdrawal rule).
+    await context.recheckAdmission?.();
     return {
       result: toJsonValue(dispatched.result),
       externallyInfluenced: true,
       ...(dispatched.incomplete ? { incomplete: true as const } : {}),
     };
   } catch (error) {
+    if (recorded) throw error;
     if (error instanceof GeneralConnectorCallError) {
       const status = error.outcome === 'precondition_failed' ? 'failed' : error.outcome;
       await finishCapabilityCallOffMain(owner, {
@@ -1126,7 +1144,12 @@ async function executeGeneralConnectorRead(
         });
       }
       if (error.outcome === 'denied') {
-        throw externalActionNotFound();
+        throw new OperationError(
+          'not_found',
+          'Action not found. Search again for the Actions that you may call now.',
+          404,
+          { cause: error }
+        );
       }
       throw new OperationError('connector_read_failed', error.message, 502, {
         details: { capabilityCallId: started.id, traceId: error.traceId },
@@ -1251,6 +1274,7 @@ export async function executeConnectorActionWrite(
 
   const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
   activeWriteKeys.add(inFlightKey);
+  let recorded = false;
   try {
     const exchangeFn = runtime.connectorExchange ?? globalThis.fetch;
     let exchangeEntered = false;
@@ -1258,6 +1282,7 @@ export async function executeConnectorActionWrite(
       secret: credentials.secret,
       signal: context.signal ?? new AbortController().signal,
       allowLoopbackForTest: runtime.allowLoopbackForTest,
+      deferReleaseCheck: true,
       recheckAdmission,
       exchange: async (request) => {
         exchangeEntered = true;
@@ -1284,8 +1309,12 @@ export async function executeConnectorActionWrite(
       usage: { call: started, ...mcpToolContactUsage(now) },
       now,
     });
+    recorded = true;
+    // Independent disclosure recheck after recording the completed write receipt (Withdrawal rule).
+    await context.recheckAdmission?.();
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
+    if (recorded) throw error;
     const isPreconditionFailed =
       error instanceof GeneralConnectorCallError && error.outcome === 'precondition_failed';
     const isDeniedBeforeContact =
