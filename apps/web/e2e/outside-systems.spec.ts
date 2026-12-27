@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { type Browser, expect, type Page, test } from '@playwright/test';
+import { type APIRequestContext, type Browser, expect, type Page, test } from '@playwright/test';
 import { releaseHostPorts, reserveHostPort } from '../../nanocore/src/test-support/host-port.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { openLoadedView } from './_lib/loaded-view.js';
@@ -25,6 +25,7 @@ interface RecordedExternalCall {
 }
 
 interface InProcessStack {
+  readonly client: ReturnType<typeof createCoreClient>;
   readonly coreUrl: string;
   readonly webUrl: string;
   readonly primaryWorkspaceId: string;
@@ -247,7 +248,13 @@ async function waitForUrl(url: string, child?: ChildProcess, timeoutMs = 45_000)
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
+interface Administrator {
+  email: string;
+  password: string;
+}
+
+async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProcessStack> {
+  const mode = owner ? 'server' : 'local';
   const fixtureRoot = await mkdtemp(join(tmpdir(), 'openkit-outside-e2e-'));
   const dataRoot = join(fixtureRoot, 'data-root');
   await chmod(fixtureRoot, 0o700);
@@ -261,6 +268,8 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     { createApp },
     { recordServerAuditEvent },
     { ensureLocalUserOffMain },
+    { createBetterAuth },
+    { ensureServerBootstrapTokenForStartup },
     { prepareListeners },
     { loadBootPolicyKernel },
     { computeBootReadinessSnapshot, computeCurrentReadiness, createBootId },
@@ -280,6 +289,8 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     import(distUrl('app.js')),
     import(distUrl('audit-events.js')),
     import(distUrl('auth/identity-storage.js')),
+    import(distUrl('auth/better-auth.js')),
+    import(distUrl('auth/bootstrap-ensure.js')),
     import(distUrl('bootstrap/listeners.js')),
     import(distUrl('bootstrap/policy.js')),
     import(distUrl('bootstrap/readiness.js')),
@@ -297,6 +308,8 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     import(distUrl('vault/vault-unlock-state.js')),
   ]);
 
+  let coreClient = createCoreClient({ baseUrl: coreUrl });
+  const ownerUserId = allocateEntityId('usr');
   interface LiveCoreHandle {
     readonly localUserId: string;
     readonly stopCore: () => Promise<void>;
@@ -308,6 +321,21 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     const freshInitialization = await admitDataRootForBoot(dataRoot);
     const bootReleaseIdentity = readBootReleaseIdentity();
     ensureConfigTemplateSurface(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
+    if (owner) {
+      await writeFile(
+        join(dataRoot, 'config', 'server.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          mode,
+          auth: { signup: { enabled: true } },
+          server: {
+            bind: { host: '127.0.0.1', port: corePort },
+            cors: { origins: [webUrl] },
+            publicBaseUrl: coreUrl,
+          },
+        })
+      );
+    }
     const initialSnapshot = loadRuntimeConfig(dataRoot, {
       quarantineMalformedWorkspaceConfig: true,
       version: 1,
@@ -317,7 +345,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     }
     const listeners = await prepareListeners(
       { ...process.env, HOST: '127.0.0.1', PORT: String(corePort) },
-      'local',
+      mode,
       initialSnapshot.openKitConfig
     );
     const vault = createVaultUnlockState({ dataRoot });
@@ -338,8 +366,10 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
       kernel: loadBootPolicyKernel(),
     });
     await vault.unlock({ masterKey });
-    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization });
-    ensureUserLayout(dataRoot, localUserId);
+    const localUserId = owner
+      ? undefined
+      : await ensureLocalUserOffMain(dataRoot, { freshInitialization });
+    if (localUserId) ensureUserLayout(dataRoot, localUserId);
 
     const bootReadiness = computeBootReadinessSnapshot({ bootId });
     const facts: Record<string, unknown> = {};
@@ -347,7 +377,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
       {
         dataRoot,
         deploymentId: layout.deploymentId,
-        mode: 'local',
+        mode,
         bootId,
         releaseIdentity: bootReleaseIdentity.build,
         releaseWorkerImage: bootReleaseIdentity.workerImage,
@@ -381,16 +411,45 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
     for (const mod of composition.modules) {
       await mod.recover?.();
     }
-    await composition.services.admission.readers.personalWorkspace?.(localUserId);
-    const app = createApp({ composition, localUserId });
+    const preparePersonalWorkspace = async (id: string) => {
+      await composition.services.admission.readers.personalWorkspace?.(id);
+    };
+    if (localUserId) await preparePersonalWorkspace(localUserId);
+    const bootstrap = owner && (await ensureServerBootstrapTokenForStartup({ dataRoot }));
+    const betterAuth =
+      owner &&
+      createBetterAuth(
+        { dataRoot },
+        {
+          mode,
+          openKitConfig: initialSnapshot.openKitConfig,
+          env: { BETTER_AUTH_SECRET: randomBytes(32).toString('hex') },
+          onActiveUserSession: preparePersonalWorkspace,
+        }
+      );
+    const app = createApp({ composition, localUserId, betterAuth });
     await listeners.open(app);
     for (const mod of composition.modules) {
       await mod.start?.();
     }
     await waitForUrl(`${coreUrl}/api/health`);
 
+    if (owner && bootstrap) {
+      const issued = await coreClient.operations['bootstrap.consume']({
+        ...owner,
+        ownerUserId,
+        displayName: 'Review owner',
+        token: bootstrap.token,
+        tokenExpiresAt: new Date(Date.now() + 3600000).toISOString(),
+      });
+      coreClient = createCoreClient({
+        baseUrl: coreUrl,
+        headers: { authorization: `Bearer ${issued.token}` },
+      });
+      await preparePersonalWorkspace(ownerUserId);
+    }
     return {
-      localUserId,
+      localUserId: localUserId ?? ownerUserId,
       stopCore: async () => {
         stopping.abort();
         listeners.disconnect();
@@ -409,7 +468,6 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
   const localUserId = liveCore.localUserId;
 
   // Ensure two distinct Workspaces exist so scoping is proven live.
-  const coreClient = createCoreClient({ baseUrl: coreUrl });
   const listed = await coreClient.operations['workspace.list']({});
   const primaryWorkspaceId = listed.items[0]!.workspace.id;
   const createdOther = await coreClient.operations['workspace.create']({
@@ -447,6 +505,7 @@ async function startInProcessCoreAndWeb(): Promise<InProcessStack> {
 
   return {
     coreUrl,
+    client: coreClient,
     webUrl,
     primaryWorkspaceId,
     otherWorkspaceId,
@@ -595,13 +654,7 @@ async function openOutsideSystems(browser: Browser, touch = false): Promise<Page
   return page;
 }
 
-test.beforeAll(async () => {
-  test.setTimeout(180_000);
-  recordedCalls.length = 0;
-  stack = await startInProcessCoreAndWeb();
-});
-
-test.afterAll(async () => {
+test.afterEach(async () => {
   await stack?.stop();
   stack = null;
 });
@@ -610,6 +663,8 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   browser,
 }) => {
   test.setTimeout(180_000);
+  recordedCalls.length = 0;
+  stack = await startInProcessCoreAndWeb();
   const page = await openOutsideSystems(browser, false);
 
   expect(await page.locator('.ok-card .ok-card').count()).toBe(0);
@@ -644,33 +699,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
 
   // 2. Real step-by-step activation with Server Vault secret + M2 connectorTarget grant,
   //    AND lost reply AFTER commit on step 4 (select): Core commits, reply dropped before browser.
-  let stageRequests = 0;
-  let secretRequests = 0;
-  let grantRequests = 0;
-  let selectRequests = 0;
-  await page.route('**/api/app/operations/administration.connector-stage', async (route) => {
-    stageRequests += 1;
-    await route.continue();
-  });
-  await page.route('**/api/app/operations/vault.server-mcp-secret-create', async (route) => {
-    secretRequests += 1;
-    await route.continue();
-  });
-  await page.route('**/api/app/operations/vault.server-mcp-grant-create', async (route) => {
-    grantRequests += 1;
-    await route.continue();
-  });
-  await page.route('**/api/app/operations/administration.connector-select', async (route) => {
-    selectRequests += 1;
-    if (selectRequests === 1) {
-      // Deliver the request to real Core so it commits, then drop the HTTP reply back to the browser.
-      const response = await route.fetch();
-      expect(response.status()).toBe(200);
-      await route.abort('failed');
-      return;
-    }
-    await route.continue();
-  });
+  const deliveries = await interrupt(page, writes[3]);
 
   const canarySecret = ['tok', 'e2e', 'vault', randomUUID().slice(0, 8)].join('_');
   await page.getByText(/compared https:\/\/api\.example\.test/i).click();
@@ -690,20 +719,21 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await expect(page.getByRole('button', { name: 'Check proposal' })).toBeDisabled();
   expect(await page.getByLabel('Secret value', { exact: true }).inputValue()).toBe('');
   expect(await page.locator('body').textContent()).not.toContain(canarySecret);
-  expect(stageRequests).toBe(1);
-  expect(secretRequests).toBe(1);
-  expect(grantRequests).toBe(1);
-  expect(selectRequests).toBe(1);
+  expect(deliveries.map((d) => d.name)).toEqual(writes);
   expect(recordedCalls).toHaveLength(0);
-
-  // Check current state sends ZERO write calls and discovers step 4 ALREADY committed!
-  await page.getByRole('button', { name: 'Check current state' }).click();
+  const beforeReplay = await readEffects(entryId);
+  await checkNow(page);
+  expect(deliveries.map((d) => d.name)).toEqual(writes);
+  expect(recordedCalls).toHaveLength(0);
+  await expect(steps.getByText('Outcome unknown')).toBeVisible();
+  await expect(steps.getByText('Saved', { exact: true })).toHaveCount(3);
+  await expect(page.getByText('Outside system turned on')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Send the same request again' }).click();
   await expect(page.getByText('Outside system turned on')).toBeVisible();
   await expect(steps.getByText('Saved', { exact: true })).toHaveCount(4);
-  expect(stageRequests).toBe(1);
-  expect(secretRequests).toBe(1);
-  expect(grantRequests).toBe(1);
-  expect(selectRequests).toBe(1);
+  expect(deliveries.map((d) => d.name)).toEqual([...writes, writes[3]]);
+  expect(deliveries[4]).toEqual(deliveries[3]);
+  expect(await readEffects(entryId)).toEqual(beforeReplay);
   expect(recordedCalls).toHaveLength(0);
 
   // 3. Live person read in Web: hits injected connectorExchange with real Vault secret.
@@ -824,10 +854,12 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await page.unroute('**/api/app/operations/vault.server-mcp-grant-create');
   await page.unroute('**/api/app/operations/administration.connector-select');
   let unsentStageRequests = 0;
+  const stageInputs: unknown[] = [];
   let unsentStageFirstRequestId: string | null = null;
   let unsentStageSecondRequestId: string | null = null;
   await page.route('**/api/app/operations/administration.connector-stage', async (route) => {
     unsentStageRequests += 1;
+    stageInputs.push(route.request().postDataJSON());
     const reqId = route.request().headers()['x-openkit-request-id'] ?? null;
     if (unsentStageRequests === 1) {
       unsentStageFirstRequestId = reqId;
@@ -853,10 +885,22 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   expect(unsentStageRequests).toBe(1);
   expect(unsentStageFirstRequestId).toBeTruthy();
 
-  await page.getByRole('button', { name: 'Check current state' }).click();
-  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled();
+  await checkNow(page);
   expect(unsentStageRequests).toBe(1);
-
+  await expect(steps.getByText('Outcome unknown')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Send the same request again' }).click();
+  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled();
+  expect(stageInputs).toEqual([stageInputs[0], stageInputs[0]]);
+  expect(
+    (
+      await stack!.client.operations['administration.connector-inspect']({
+        catalogScope: { kind: 'server' },
+        entryId: 'unsent-tracker',
+      })
+    ).entry.binding
+  ).toBeNull();
+  expect(recordedCalls).toHaveLength(2);
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
   await expect(page.getByText('Outside system turned on')).toBeVisible();
   expect(unsentStageRequests).toBe(2);
@@ -973,4 +1017,313 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   expect(overflow).toBeLessThanOrEqual(1);
   await expectNoSeriousAxeViolations(phonePage, 'Outside systems phone');
   await phonePage.context().close();
+});
+
+// A-PRT-101–106. Only the result of the original command identifies its effect.
+const writes = [
+  'administration.connector-stage',
+  'vault.server-mcp-secret-create',
+  'vault.server-mcp-grant-create',
+  'administration.connector-select',
+] as const;
+type ActivationWrite = (typeof writes)[number];
+
+async function beginReview(
+  page: Page,
+  proposal: ReturnType<typeof makeNoSecretProposal> | ReturnType<typeof makeSecretProposal>
+) {
+  await openLoadedView(page, `${stack!.webUrl}/settings/outside-systems`);
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(proposal));
+  await page.getByRole('button', { name: 'Check proposal' }).click();
+  await expect(page.getByText(`What ${proposal.entryId} can read and change`)).toBeVisible();
+}
+
+const confirmations = [
+  /compared https:\/\/api\.example\.test/i,
+  /confirmed each Action marked read/i,
+  /I confirm each declared version header/i,
+];
+
+async function confirmReview(page: Page) {
+  for (const name of confirmations) {
+    await page.getByText(name).click();
+    await expect(page.getByRole('switch', { name })).toBeChecked();
+  }
+  await page.getByLabel('Account label', { exact: true }).fill('team');
+  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled();
+}
+
+async function expectNewReview(page: Page) {
+  for (const name of confirmations)
+    await expect(page.getByRole('switch', { name })).not.toBeChecked();
+  await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+}
+
+async function checkNow(page: Page) {
+  await page.getByRole('button', { name: 'Check current state' }).click();
+  await expect(page.getByRole('button', { name: 'Check current state' })).toBeEnabled();
+}
+
+async function interrupt(page: Page, step?: ActivationWrite) {
+  const deliveries: { name: ActivationWrite; id: string; input: unknown }[] = [];
+  for (const name of writes) {
+    await page.route(`**/api/app/operations/${name}`, async (route) => {
+      const request = route.request();
+      const first = !deliveries.some((item) => item.name === name);
+      const id = request.headers()['x-openkit-request-id'];
+      expect(id).toBeTruthy();
+      deliveries.push({ name, id: id!, input: name === writes[1] ? null : request.postDataJSON() });
+      if (name !== step || !first) return route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      await route.abort('failed');
+    });
+  }
+  return deliveries;
+}
+
+// Use the two independent browser and request fixtures. Each carries only its own session.
+function sessionClient(session: APIRequestContext) {
+  const { coreUrl, webUrl } = stack!;
+  return createCoreClient({
+    baseUrl: coreUrl,
+    fetch: async (url, init) => {
+      const request = new Request(url, init);
+      const response = await session.fetch(request.url, {
+        method: request.method,
+        headers: { ...Object.fromEntries(request.headers), origin: webUrl },
+        ...(request.body ? { data: await request.text() } : {}),
+      });
+      return new Response(await response.body(), {
+        status: response.status(),
+        headers: response.headers(),
+      });
+    },
+  });
+}
+
+async function readEffects(entryId: string) {
+  const ops = stack!.client.operations;
+  const [catalog, references, grants] = await Promise.all([
+    ops['administration.connector-inspect']({ entryId, catalogScope: { kind: 'server' } }),
+    ops['vault.server-mcp-reference-list']({}),
+    ops['vault.server-mcp-grant-list']({}),
+  ]);
+  return {
+    revision: catalog.revision,
+    versions: catalog.versions.map((v) => v.digest),
+    current: catalog.entry.currentDigest,
+    binding: catalog.entry.binding?.revision,
+    enabled: catalog.entry.binding?.enabled,
+    references: references.items.map(({ referenceId, status, currentVersion }) => ({
+      referenceId,
+      status,
+      currentVersion,
+    })),
+    grants: grants.items.map(({ grantId, vaultReferenceId, status }) => ({
+      grantId,
+      vaultReferenceId,
+      status,
+    })),
+  };
+}
+
+async function withdrawFromVault(page: Page, entryId: string, hasGrant: boolean) {
+  await openLoadedView(page, `${stack!.webUrl}/settings/vault-admin`);
+  for (const name of hasGrant ? ['Revoke grant', 'Revoke credential'] : ['Revoke credential']) {
+    await page.getByRole('button', { name, exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm' }).click();
+    await expect
+      .poll(async () => {
+        const state = await readEffects(entryId);
+        return name === 'Revoke grant' ? state.grants[0]?.status : state.references[0]?.status;
+      })
+      .toBe('revoked');
+  }
+}
+test.describe('Review and current state', () => {
+  test.beforeEach(async ({ page, request }) => {
+    recordedCalls.length = 0;
+    page.setDefaultTimeout(10000);
+    const owner = { email: `${randomUUID()}@example.test`, password: randomUUID() };
+    stack = await startInProcessCoreAndWeb(owner);
+    const admin = sessionClient(page.request);
+    await admin.auth.email.signIn(owner);
+    const observer = sessionClient(request);
+    const second = await observer.auth.email.signUp({
+      name: 'Second administrator',
+      email: `${randomUUID()}@example.test`,
+      password: randomUUID(),
+    });
+    expect(second.user.id).not.toBe(stack.localUserId);
+    await admin.operations['token.create']({
+      scope: 'server-admin',
+      ownerUserId: second.user.id,
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    });
+    stack = { ...stack, client: observer };
+  });
+
+  for (const ownSave of [false, true]) {
+    test(`another administrator selects a different version after ${ownSave ? 'a save with a lost reply' : 'saving the reviewed version'}`, async ({
+      page,
+    }) => {
+      const other = stack!.client.operations;
+      const entryId = 'review-tracker';
+      const proposal = makeNoSecretProposal(entryId);
+      const alternate = makeNoSecretProposal(entryId, '2026-02');
+      const target = { entryId, catalogScope: { kind: 'server' as const } };
+      const workspaceId = (await other['workspace.list']({})).items[0]!.workspace.id;
+      const stage = async (candidate: typeof proposal) => {
+        const check = await other['action.connector-check']({ workspaceId, ...candidate });
+        return other['administration.connector-stage']({
+          ...target,
+          expectedRevision: check.catalogRevision!,
+          expectedProposalDigest: check.proposalDigest,
+          expectedPolicyWrites: check.policyWrites!,
+          proposedEndpoint: candidate.endpoint,
+          declaration: candidate.declaration,
+          requestId: randomUUID(),
+        });
+      };
+      const different = await stage(alternate);
+      const deliveries = await interrupt(page, ownSave ? writes[0] : undefined);
+      await beginReview(page, proposal);
+      await confirmReview(page);
+      if (ownSave) {
+        await page.getByRole('button', { name: 'Turn on outside system' }).click();
+        await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+      } else await stage(proposal);
+      const check = await other['action.connector-check']({ workspaceId, ...alternate });
+      const selected = await other['administration.connector-select']({
+        ...target,
+        expectedRevision: check.catalogRevision!,
+        expectedProposalDigest: check.proposalDigest,
+        expectedPolicyWrites: check.policyWrites!,
+        versionDigest: different.versionDigest,
+        confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-02' }],
+        connection: {
+          kind: 'http-openapi',
+          connectionId: 'review-tracker-main',
+          endpoint: alternate.endpoint,
+          accountId: 'team',
+          connectionValues: {},
+          workspaceIds: [workspaceId],
+          audiences: { people: true, workers: false },
+          grants: {},
+        },
+        requestId: randomUUID(),
+      });
+      const current = await other['administration.connector-inspect'](target);
+      expect(current.entry.currentDigest).toBe(different.versionDigest);
+      expect(current.versions).toHaveLength(2);
+      await checkNow(page);
+      expect(deliveries.map((d) => d.name)).toEqual(ownSave ? [writes[0]] : []);
+      expect(recordedCalls).toHaveLength(0);
+      await expect(page.getByText('Review is out of date')).toBeVisible();
+      await expectNewReview(page);
+      if (ownSave) {
+        await expect(page.getByText('Outcome unknown', { exact: true })).toBeVisible();
+        await page.getByRole('button', { name: 'Send the same request again' }).click();
+        await expect(page.getByText('Outcome unknown', { exact: true })).toHaveCount(0);
+        expect(deliveries).toEqual([deliveries[0], deliveries[0]]);
+        await expect(page.getByText('Review is out of date')).toBeVisible();
+        await expectNewReview(page);
+      }
+      expect((await other['administration.connector-inspect'](target)).revision).toBe(
+        selected.revision
+      );
+      expect(recordedCalls).toHaveLength(0);
+    });
+  }
+  for (const [index, step] of writes.entries()) {
+    for (const close of [false, true]) {
+      test(`${close ? 'reopening after' : 'checking the original request for'} ${step}`, async ({
+        page,
+        context,
+      }) => {
+        const entryId = 'support-tracker';
+        const proposal = makeSecretProposal(entryId);
+        const deliveries = await interrupt(page, step);
+        await beginReview(page, proposal);
+        await page.getByLabel('Connection field: tenant (required)').fill('north');
+        const material = randomUUID();
+        await page.getByLabel('Secret value', { exact: true }).fill(material);
+        await confirmReview(page);
+        await page.getByRole('button', { name: 'Turn on outside system' }).click();
+        await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+        const prefix = writes.slice(0, index + 1);
+        expect(deliveries.map((d) => d.name)).toEqual(prefix);
+        const original = deliveries[index]!;
+        const committed = await readEffects(entryId);
+        expect(committed.versions).toHaveLength(1);
+        expect(committed.references).toHaveLength(index >= 1 ? 1 : 0);
+        expect(committed.grants).toHaveLength(index >= 2 ? 1 : 0);
+        if (index >= 1)
+          expect(committed.references[0]).toMatchObject({ status: 'active', currentVersion: 1 });
+        if (index >= 2)
+          expect(committed.grants[0]).toMatchObject({
+            status: 'active',
+            vaultReferenceId: committed.references[0]!.referenceId,
+          });
+        if (index === 3)
+          expect(committed).toMatchObject({
+            current: committed.versions[0],
+            binding: 1,
+            enabled: true,
+          });
+        else expect(committed.current).toBeNull();
+        expect(recordedCalls).toHaveLength(0);
+        if (close) {
+          await page.close();
+          const reopened = await context.newPage();
+          reopened.setDefaultTimeout(10000);
+          const afterClose = await interrupt(reopened);
+          await beginReview(reopened, proposal);
+          await expectNewReview(reopened);
+          const steps = reopened.getByRole('region', { name: 'Activation steps' });
+          await reopened.getByRole('button', { name: 'Technical details' }).click();
+          await expect(
+            reopened.getByText('Currently serving version', { exact: true })
+          ).toHaveCount(index === 3 ? 1 : 0);
+          await expect.soft(steps.getByText('Saved', { exact: true })).toHaveCount(0);
+          await expect(steps.getByText('Outcome unknown', { exact: true })).toHaveCount(0);
+          await expect(reopened.getByText(original.id, { exact: false })).toHaveCount(0);
+          await expect(reopened.getByLabel('Secret value', { exact: true })).toHaveValue('');
+          expect(afterClose).toEqual([]);
+          expect(await readEffects(entryId)).toEqual(committed);
+          await expect
+            .soft(steps.getByText('Already present', { exact: true }).first())
+            .toBeVisible();
+          if (index >= 1) await withdrawFromVault(reopened, entryId, index >= 2);
+        } else {
+          await checkNow(page);
+          expect(deliveries.map((d) => d.name)).toEqual(prefix);
+          const steps = page.getByRole('region', { name: 'Activation steps' });
+          await expect(steps.getByText('Outcome unknown', { exact: true })).toBeVisible();
+          await expect(steps.getByText('Saved', { exact: true })).toHaveCount(index);
+          await expect(page.getByText(original.id, { exact: false }).first()).toBeVisible();
+          await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+          await expect(page.getByRole('button', { name: 'Check proposal' })).toBeDisabled();
+          const retry = page.getByRole('button', { name: 'Send the same request again' });
+          if (step === writes[1]) {
+            // Secret creation has no replay contract on this version.
+            await expect(retry).toHaveCount(0);
+            await expect(page.getByLabel('Secret value', { exact: true })).toHaveValue('');
+            await page.getByRole('button', { name: 'Stop with outcome unknown' }).click();
+            await expect(page.getByRole('button', { name: 'Check proposal' })).toBeEnabled();
+            expect(deliveries.map((d) => d.name)).toEqual(prefix);
+          } else {
+            await retry.click();
+            await expect(steps.getByText('Saved', { exact: true })).toHaveCount(index + 1);
+            await expect(steps.getByText('Outcome unknown', { exact: true })).toHaveCount(0);
+            expect(deliveries.map((d) => d.name)).toEqual([...prefix, step]);
+            expect(deliveries.at(-1)).toEqual(original);
+          }
+          expect(await readEffects(entryId)).toEqual(committed);
+        }
+        expect(recordedCalls).toHaveLength(0);
+      });
+    }
+  }
 });
