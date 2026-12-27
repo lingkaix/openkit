@@ -4,6 +4,7 @@ import type {
   WorkspaceRestoreKnowledgeSchemaChange,
   WorkspaceRestoreVault,
 } from '@openkit/protocol/retained';
+import type { Actor } from '../auth/identity.js';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import {
   refuseScope,
@@ -51,6 +52,35 @@ import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
  * The steps of a Workspace restore that more than one path takes: the restore itself, the start of
  * Core after a crash, and a person who finishes or abandons a restore that stopped.
  */
+
+/** Current caller authority, separate from the user and request recorded at W7. */
+export interface RestoreAdmission {
+  readonly caller: UserStorageCaller;
+  readonly actor: Actor;
+  readonly recheck: () => Promise<void>;
+}
+
+/** Only credential identifiers go to the deciding Core transaction, never the callback. */
+export function restorePrincipal({ caller, actor }: RestoreAdmission) {
+  const { selfMemoryAccess: _selfMemoryAccess, ...identity } = actor;
+  return { caller, actor: identity };
+}
+
+export async function recheckRestore(
+  dataRoot: string,
+  input: RestoreAdmission & {
+    readonly workspaceId: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  await input.recheck();
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreInventoryRead,
+    { ...restorePrincipal(input), query: { workspaceId: input.workspaceId } },
+    { signal: input.signal }
+  );
+}
 
 async function admittedServerPolicy(
   dataRoot: string,
@@ -139,8 +169,7 @@ export function restoreBudget(
  */
 export async function placeRestore(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly command: {
       readonly workspaceId: string;
       readonly backupId: string;
@@ -182,7 +211,7 @@ export async function placeRestore(
   const { record, serverUsers } = await getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.restoreInventoryRead,
-    { caller: input.caller, query: { workspaceId } },
+    { ...restorePrincipal(input), query: { workspaceId } },
     { signal: budget.signal() }
   );
   if (
@@ -265,11 +294,13 @@ export async function placeRestore(
       details: { reason: 'restore_choice_changed' },
     });
   budget.check();
+  await input.recheck();
+  budget.check();
   const activated = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.restoreActivateCommit,
     {
-      caller: input.caller,
+      ...restorePrincipal(input),
       activate: {
         ...command,
         dataRoot,
@@ -311,10 +342,21 @@ export function keptWorkspaceOf({
   readonly w7: {
     readonly preservationBackupId: string | null;
     readonly fromGeneration: number;
+    readonly fromRevision: number | null;
+    readonly request: {
+      readonly requestedBy: string;
+      readonly requestId: string;
+      readonly inputHash: string;
+    } | null;
   } | null;
   readonly w1?: { readonly preservationManifestDigest: string | null } | null | undefined;
 }): FileWorkerKeptWorkspace {
-  if (!w7?.preservationBackupId)
+  if (
+    !w7?.preservationBackupId ||
+    !w7.request ||
+    w7.fromRevision === null ||
+    (w1 && !w1.preservationManifestDigest)
+  )
     throw new OperationError(
       'recovery_required',
       'The record of this restore names no kept copy of the replaced Workspace.',
@@ -323,6 +365,15 @@ export function keptWorkspaceOf({
   return {
     backupId: w7.preservationBackupId,
     sourceGeneration: w7.fromGeneration,
+    admission: {
+      revision: w7.fromRevision,
+      request: {
+        command: 'workspace.backup-restore',
+        actorId: w7.request.requestedBy,
+        requestId: w7.request.requestId,
+        inputHash: w7.request.inputHash,
+      },
+    },
     ...(w1?.preservationManifestDigest ? { manifestDigest: w1.preservationManifestDigest } : {}),
   };
 }
@@ -436,8 +487,7 @@ export async function admitReturned(
  */
 export async function reverseRestore(
   dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
+  input: (RestoreAdmission | { readonly caller: Extract<StorageCaller, { kind: 'core' }> }) & {
     readonly requestId?: string | undefined;
     readonly workspaceId: string;
     readonly w7Revision: number;
@@ -446,6 +496,20 @@ export async function reverseRestore(
   }
 ): Promise<ScopeAdmissionFailure | null> {
   const { workspaceId, w7Revision, predecessorGeneration } = input;
+  // Check the original before moving a tree, not only after the files have changed.
+  const principal = 'actor' in input ? restorePrincipal(input) : { caller: input.caller };
+  if ('recheck' in input) await input.recheck();
+  const proof = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreOriginalLookup,
+    { ...principal, query: { workspaceId, w7Revision } }
+  );
+  if (!proof.w7 || proof.w1 || proof.w2 || proof.w7.fromGeneration !== predecessorGeneration)
+    throw new OperationError(
+      'recovery_required',
+      'The stopped restore could not be verified.',
+      409
+    );
   await fileWorkerInspectAndReverseWorkspaceRestore({
     dataRoot,
     workspaceId,
@@ -453,11 +517,12 @@ export async function reverseRestore(
     predecessorGeneration,
     candidateGeneration: predecessorGeneration + 1,
   });
+  if ('recheck' in input) await input.recheck();
   await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.lifecycleAbortCreate,
     {
-      caller: input.caller,
+      ...principal,
       abort: {
         dataRoot,
         workspaceId,

@@ -57,6 +57,10 @@ export interface FileWorkerKeptWorkspace {
   readonly backupId: string;
   readonly sourceGeneration: number;
   readonly manifestDigest?: string | undefined;
+  readonly admission?: {
+    readonly revision: number;
+    readonly request: ServerWorkspaceBackupRequestBinding;
+  };
 }
 
 /** The replaced Workspace is removed only after its kept copy is proved to be complete. */

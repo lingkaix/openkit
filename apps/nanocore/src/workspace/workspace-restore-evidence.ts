@@ -20,7 +20,6 @@ import {
   fileWorkerReadRestoreCopy,
   fileWorkerVerifyWorkspaceBackup,
 } from '../storage/file-worker-client.js';
-import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type WorkspaceRestoreCanonicalChoice,
@@ -38,10 +37,16 @@ import {
   abandonWorkspaceRestoreAttemptCore,
   finishWorkspaceRestoreAttemptCore,
 } from './workspace-recovery-service.js';
-import type { WorkspaceInventorySnapshot } from './workspace-restore-inventory.js';
+import type {
+  InspectedRestoreCopy,
+  WorkspaceInventorySnapshot,
+} from './workspace-restore-inventory.js';
 import {
   type ReloadRestoredWorkspace,
+  type RestoreAdmission,
   readRestoreServerAuthority,
+  recheckRestore,
+  restorePrincipal,
 } from './workspace-restore-steps.js';
 import {
   mapBackupWorkerError,
@@ -400,10 +405,10 @@ function vaultChanges(backup: WorkspaceInventorySnapshot, live: WorkspaceInvento
 // The W1 writer requires confirmation exactly on the unreadable database or Vault branch.
 // Neither absent rows nor an unbound reference prove that branch.
 function publishedSecrets(
-  w1: { matchesAdmission: boolean; vault?: WorkspaceRestoreVault | undefined } | null,
+  w1: { vault?: WorkspaceRestoreVault | undefined } | null,
   damaged: boolean
 ): WorkspaceSavedSecrets['savedSecrets'] {
-  if (!w1?.matchesAdmission || !w1.vault) return 'unknown';
+  if (!w1?.vault) return 'unknown';
   if (w1.vault.confirmation) return damaged ? 'copy' : 'unknown';
   return 'current';
 }
@@ -436,9 +441,12 @@ function comparisonFacts(
   live: WorkspaceInventorySnapshot,
   liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'],
   channelFact: Awaited<ReturnType<WorkspaceRestoreChannelRefusalProvider>>,
-  hasChannelEvidence: boolean
+  hasChannelEvidence: boolean,
+  grants: InspectedRestoreCopy['grants']
 ) {
   const vaultHistoryUnreadable =
+    !backup.inventory.readable ||
+    backup.inventory.unreadableFamilies.includes('Vault history') ||
     !live.readable ||
     live.unreadableFamilies.includes('Vault history') ||
     liveDamage.failedChecks.includes('Vault history');
@@ -452,7 +460,7 @@ function comparisonFacts(
         .map((s) => s.scheduleId),
     },
     inFlightWork: {
-      status: backup.inventory.readable ? 'planned' : 'unknown',
+      status: backup.inventory.inFlightWork.unfinishedCount !== null ? 'planned' : 'unknown',
       interruptedTurnIds: backup.inventory.inFlightWork.unfinishedTurnIds,
       unknownEffectTurnIds: backup.inventory.inFlightWork.unknownEffectTurnIds,
       unknownEffectsNote:
@@ -467,11 +475,10 @@ function comparisonFacts(
       targetsToDisable: backup.inventory.settings.enabledSupplyTargets,
     },
     vaultGrants: {
-      status: backup.inventory.readable ? 'planned' : 'unknown',
-      activeGrantCountToEnd: live.readable
-        ? live.vaultMetadata.activeGrantIds.length +
-          backup.inventory.vaultMetadata.activeGrantIds.length
-        : null,
+      status: !vaultHistoryUnreadable && grants ? 'planned' : 'unknown',
+      activeGrantCountToEnd: vaultHistoryUnreadable
+        ? null
+        : (grants?.activeGrantCountToEnd ?? null),
       requiresOwnerReview: vaultHistoryUnreadable,
       unknownSince: vaultHistoryUnreadable ? backup.capturedAt : null,
     },
@@ -587,7 +594,7 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
     liveDamage: input.coverage.liveDamage,
     unknowns: input.coverage.unknowns,
   })}`;
-  const resetsDigest = `sha256:${sha256CanonicalJson(input.resets)}`;
+  const resetsDigest = `sha256:${sha256CanonicalJson({ resets: input.resets, liveWork: input.liveInventory.inFlightWork })}`;
 
   return {
     scope: 'workspace',
@@ -608,18 +615,19 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
 /** Lists candidate backups of one Workspace without modifying anything. */
 export async function listWorkspaceRestoreCandidates(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<WorkspaceRestoreCandidateList> {
   requireAdministratorCaller(input.caller);
   try {
+    await recheckRestore(dataRoot, input);
     const listed = await fileWorkerListWorkspaceBackups(
       { dataRoot, workspaceId: input.workspaceId },
       input.signal
     );
+    await recheckRestore(dataRoot, input);
     const candidates: WorkspaceRestoreCandidate[] = [];
     const nonRestorableBackupIds: string[] = [];
     for (const stored of listed.backups) {
@@ -673,8 +681,7 @@ export async function inspectWorkspaceRestoreComparison(
 
 async function compareClosedWorkspace(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly backupId: string;
     readonly acceptDamagedState?: string | undefined;
@@ -702,7 +709,7 @@ async function compareClosedWorkspace(
       client.read(
         coreTarget(dataRoot),
         workspaceStorageOperations.ops.restoreInventoryRead,
-        { caller: input.caller, query: { workspaceId: input.workspaceId } },
+        { ...restorePrincipal(input), query: { workspaceId: input.workspaceId } },
         { signal: input.signal }
       );
     const read = await readControl();
@@ -804,7 +811,7 @@ async function compareClosedWorkspace(
     }
     if (inspected.status !== 'verified')
       throw new OperationError('recovery_required', 'Workspace backup could not be verified.', 409);
-    const { projection, secrets = unprovedCounts('unknown'), ...backup } = inspected;
+    const { projection, grants, secrets = unprovedCounts('unknown'), ...backup } = inspected;
     if (!projection)
       throw new OperationError(
         'recovery_required',
@@ -827,7 +834,8 @@ async function compareClosedWorkspace(
       live,
       liveDamage,
       channelFact,
-      !!input.channelRefusalProvider
+      !!input.channelRefusalProvider,
+      grants
     );
 
     const blockers: WorkspaceRestoreBlocker[] = [...access.blockingIssues];
@@ -868,10 +876,13 @@ async function compareClosedWorkspace(
         details: { holdRecordIds: live.legalHoldRecordIds },
       });
     }
-    if (live.readable && live.inFlightWork.unfinishedTurnIds.length > 0) {
+    if (live.readable && live.inFlightWork.unfinishedCount !== 0) {
       blockers.push({
         code: 'running_work_active',
-        message: 'Unfinished work blocks restoring this Workspace.',
+        message:
+          live.inFlightWork.unfinishedCount === null
+            ? 'Core cannot verify that all work has stopped.'
+            : 'Unfinished work blocks restoring this Workspace.',
         details: { unfinishedTurnIds: live.inFlightWork.unfinishedTurnIds },
       });
     }
@@ -900,6 +911,7 @@ async function compareClosedWorkspace(
         message: 'The saved secrets could not be verified.',
       });
     const canonicalChoice =
+      !blockers.some((blocker) => blocker.code === 'running_work_active') &&
       effectiveGeneration !== null &&
       backup.inventory.readable &&
       liveDamage.status !== 'inspection_failed'
@@ -913,13 +925,18 @@ async function compareClosedWorkspace(
             predecessorStatus: liveDamage.damaged ? 'damaged' : 'sound',
             backupInventory: backup.inventory,
             liveInventory: live,
-            accessChangesDigest: workspaceRestoreAccessDigest(projection.digest, secrets),
+            accessChangesDigest: workspaceRestoreAccessDigest(
+              projection.digest,
+              secrets,
+              grants ?? null
+            ),
             coverage,
             resets,
           })
         : null;
 
     // The short control read also rechecks the caller after every file and projection await.
+    await input.recheck();
     if (!isDeepStrictEqual(read, await readControl())) {
       throw new OperationError(
         'conflict',
@@ -960,8 +977,7 @@ async function compareClosedWorkspace(
  */
 export async function inspectWorkspaceRestoreAttempt(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly selector: WorkspaceRestoreAttemptSelector;
     readonly signal?: AbortSignal | undefined;
@@ -978,23 +994,25 @@ export async function inspectWorkspaceRestoreAttempt(
           : selector.backupId !== undefined
             ? ({ kind: 'capture', backupId: selector.backupId } as const)
             : undefined;
-    const lookup = await getCoreStorageClient(dataRoot).read(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreOriginalLookup,
-      {
-        caller: input.caller,
-        query: {
-          workspaceId,
-          ...(selector.restoreOriginalKey !== undefined
-            ? { restoreOriginalKey: selector.restoreOriginalKey }
-            : {}),
-          ...(selector.w7Revision !== undefined ? { w7Revision: selector.w7Revision } : {}),
-          ...(selector.actorUserId !== undefined ? { actorUserId: selector.actorUserId } : {}),
-          ...(selection !== undefined ? { selection } : {}),
+    const readAttempt = () =>
+      getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.restoreOriginalLookup,
+        {
+          ...restorePrincipal(input),
+          query: {
+            workspaceId,
+            ...(selector.restoreOriginalKey !== undefined
+              ? { restoreOriginalKey: selector.restoreOriginalKey }
+              : {}),
+            ...(selector.w7Revision !== undefined ? { w7Revision: selector.w7Revision } : {}),
+            ...(selector.actorUserId !== undefined ? { actorUserId: selector.actorUserId } : {}),
+            ...(selection !== undefined ? { selection } : {}),
+          },
         },
-      },
-      { signal }
-    );
+        { signal }
+      );
+    const lookup = await readAttempt();
     if (!lookup.record) {
       throw new OperationError('not_found', 'Workspace was not found.', 404);
     }
@@ -1033,6 +1051,11 @@ export async function inspectWorkspaceRestoreAttempt(
         .catch(() => null);
     }
 
+    signal?.throwIfAborted();
+    const slots = w1 || w2 ? [] : await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, signal);
+    await input.recheck();
+    if (!isDeepStrictEqual(lookup, await readAttempt()))
+      throw new OperationError('conflict', 'The restore changed during inspection.', 409);
     const attempt = {
       restoreOriginalKey: w7.originalKey,
       w7Revision: w7.toRevision,
@@ -1095,7 +1118,6 @@ export async function inspectWorkspaceRestoreAttempt(
       };
     }
 
-    const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, signal).catch(() => []);
     const slot = slots.find(
       (entry) => entry.workspaceId === workspaceId && entry.w7Revision === w7.toRevision
     );
@@ -1140,6 +1162,7 @@ export async function inspectWorkspaceRestoreAttempt(
       },
     };
   } catch (error) {
+    input.signal?.throwIfAborted();
     mapBackupWorkerError(error);
   }
 }
@@ -1154,6 +1177,7 @@ function provedDirectAccess(
   source: VerifiedSide,
   predecessor: VerifiedSide,
   secrets: WorkspaceSavedSecrets,
+  grants: InspectedRestoreCopy['grants'],
   admission: { fromGeneration: number; fromRevision: number; inputHash: string }
 ): WorkspaceRestoreAttemptInventories['effectiveAccess'] {
   const backup = source.inventory;
@@ -1209,7 +1233,8 @@ function provedDirectAccess(
       inspectionFailureReason: null,
     },
     unknownChannelState,
-    false
+    false,
+    grants
   );
   const confirmedChoice = buildWorkspaceRestoreCanonicalChoice({
     workspaceId,
@@ -1223,7 +1248,8 @@ function provedDirectAccess(
     liveInventory: live,
     accessChangesDigest: workspaceRestoreAccessDigest(
       `sha256:${sha256CanonicalJson(direct)}`,
-      secrets
+      secrets,
+      grants ?? null
     ),
     ...facts,
   });
@@ -1250,8 +1276,7 @@ function provedDirectAccess(
  */
 export async function inspectWorkspaceRestoreAttemptInventories(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly restoreOriginalKey: string;
     readonly w7Revision: number;
@@ -1268,7 +1293,7 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         client.read(
           core,
           workspaceStorageOperations.ops.restoreOriginalLookup,
-          { caller: input.caller, query: { workspaceId, restoreOriginalKey, w7Revision } },
+          { ...restorePrincipal(input), query: { workspaceId, restoreOriginalKey, w7Revision } },
           { signal }
         );
       const lookup = await readAttempt();
@@ -1311,6 +1336,7 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         ? 'unknown'
         : publishedSecrets(w1, !!w7.request?.acceptDamagedState);
       let secrets = unprovedCounts(savedSecrets);
+      let grants: InspectedRestoreCopy['grants'];
       const sourceBackupId = w1?.sourceBackupId ?? w7.sourceBackupId;
       const sourceExpectedDigest = w1?.sourceManifestDigest ?? w7.sourceManifestDigest;
       let source: WorkspaceHistoricalSideInventory;
@@ -1343,11 +1369,13 @@ export async function inspectWorkspaceRestoreAttemptInventories(
           },
           signal
         );
-        const { secrets: observed, ...side } = result;
+        const { secrets: observed, grants: observedGrants, ...side } = result;
+        grants = observedGrants;
         source = side;
         if (observed && observed.savedSecrets === savedSecrets) secrets = observed;
       }
 
+      await input.recheck();
       const current = await readAttempt();
       if (
         !isDeepStrictEqual(current.w7, w7) ||
@@ -1371,14 +1399,13 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         predecessor,
         ...secrets,
         effectiveAccess:
-          w1?.matchesAdmission &&
-          !lookup.w2 &&
+          w1 &&
           w7.request &&
           !w7.request.acceptDamagedState &&
           w7.fromRevision !== null &&
           source.status === 'verified' &&
           predecessor.status === 'verified'
-            ? provedDirectAccess(workspaceId, source, predecessor, secrets, {
+            ? provedDirectAccess(workspaceId, source, predecessor, secrets, grants, {
                 fromGeneration: w7.fromGeneration,
                 fromRevision: w7.fromRevision,
                 inputHash: w7.request.inputHash,
@@ -1401,8 +1428,7 @@ export async function inspectWorkspaceRestoreAttemptInventories(
  */
 export async function inspectWorkspaceCurrentHolds(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly compareToGeneration?: number | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -1411,18 +1437,20 @@ export async function inspectWorkspaceCurrentHolds(
   requireAdministratorCaller(input.caller);
   try {
     const sampledAt = new Date().toISOString();
-    const holds = await getCoreStorageClient(dataRoot).read(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreCurrentHoldsRead,
-      {
-        caller: input.caller,
-        query: { dataRoot, workspaceId: input.workspaceId },
-      },
-      { signal: input.signal }
-    );
-    const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, input.signal).catch(
-      () => []
-    );
+    const readHolds = () =>
+      getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.restoreCurrentHoldsRead,
+        {
+          ...restorePrincipal(input),
+          query: { dataRoot, workspaceId: input.workspaceId },
+        },
+        { signal: input.signal }
+      );
+    input.signal?.throwIfAborted();
+    const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, input.signal);
+    await input.recheck();
+    const holds = await readHolds();
     const workspaceSlots = slots
       .filter((slot) => slot.workspaceId === input.workspaceId)
       .map(({ w7Revision, hasCandidate, hasPredecessor }) => ({
@@ -1455,8 +1483,18 @@ export async function inspectWorkspaceCurrentHolds(
       unreadableState: holds.unreadableState,
     };
   } catch (error) {
+    input.signal?.throwIfAborted();
     mapBackupWorkerError(error);
   }
+}
+
+/** Only the already selected W7 is expected on finish. No other blocker is advisory. */
+function assertRestoreUnblocked(fresh: WorkspaceRestoreComparisonEvidence, finishing: boolean) {
+  const blocker = fresh.blockers.find(({ code }) => !(finishing && code === 'restore_in_progress'));
+  if (blocker)
+    throw new OperationError('conflict', blocker.message, 409, {
+      details: { reason: blocker.code, ...blocker.details },
+    });
 }
 
 /**
@@ -1466,8 +1504,7 @@ export async function inspectWorkspaceCurrentHolds(
  */
 export async function restoreWorkspaceWithChoice(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly backupId: string;
     readonly requestId: string;
@@ -1501,7 +1538,8 @@ export async function restoreWorkspaceWithChoice(
   readonly attempt: WorkspaceRestoreAttemptEvidence;
 }> {
   const report = await restoreWorkspaceBackupOffMain(dataRoot, {
-    caller: input.caller,
+    ...restorePrincipal(input),
+    recheck: input.recheck,
     workspaceId: input.workspaceId,
     backupId: input.backupId,
     requestId: input.requestId,
@@ -1511,7 +1549,8 @@ export async function restoreWorkspaceWithChoice(
     replayWithoutSourceBackup: true,
     recomputeChoiceUnderExclusion: async () => {
       const fresh = await compareClosedWorkspace(dataRoot, {
-        caller: input.caller,
+        ...restorePrincipal(input),
+        recheck: input.recheck,
         workspaceId: input.workspaceId,
         backupId: input.backupId,
         acceptDamagedState: input.acceptDamagedState,
@@ -1538,6 +1577,7 @@ export async function restoreWorkspaceWithChoice(
           details: { reason: first.code, ...first.details },
         });
       }
+      assertRestoreUnblocked(fresh, false);
       if (!fresh.canonicalChoice) {
         throw new OperationError(
           'recovery_required',
@@ -1559,7 +1599,8 @@ export async function restoreWorkspaceWithChoice(
     input.requestId
   );
   const attempt = await inspectWorkspaceRestoreAttempt(dataRoot, {
-    caller: input.caller,
+    ...restorePrincipal(input),
+    recheck: input.recheck,
     workspaceId: input.workspaceId,
     selector: { restoreOriginalKey },
     signal: input.signal,
@@ -1586,8 +1627,7 @@ export async function restoreWorkspaceWithChoice(
  */
 export async function finishWorkspaceRestoreAttempt(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly restoreOriginalKey: string;
     readonly w7Revision: number;
@@ -1620,7 +1660,8 @@ export async function finishWorkspaceRestoreAttempt(
   readonly attempt: WorkspaceRestoreAttemptEvidence;
 }> {
   const result = await finishWorkspaceRestoreAttemptCore(dataRoot, {
-    caller: input.caller,
+    ...restorePrincipal(input),
+    recheck: input.recheck,
     workspaceId: input.workspaceId,
     restoreOriginalKey: input.restoreOriginalKey,
     w7Revision: input.w7Revision,
@@ -1637,7 +1678,8 @@ export async function finishWorkspaceRestoreAttempt(
       signal,
     }) => {
       const fresh = await compareClosedWorkspace(dataRoot, {
-        caller: input.caller,
+        ...restorePrincipal(input),
+        recheck: input.recheck,
         workspaceId,
         backupId,
         acceptDamagedState,
@@ -1666,6 +1708,7 @@ export async function finishWorkspaceRestoreAttempt(
           details: { reason: first.code, ...first.details },
         });
       }
+      assertRestoreUnblocked(fresh, true);
       if (!fresh.canonicalChoice) {
         throw new OperationError(
           'recovery_required',
@@ -1678,7 +1721,8 @@ export async function finishWorkspaceRestoreAttempt(
   });
 
   const attempt = await inspectWorkspaceRestoreAttempt(dataRoot, {
-    caller: input.caller,
+    ...restorePrincipal(input),
+    recheck: input.recheck,
     workspaceId: input.workspaceId,
     selector: {
       restoreOriginalKey: result.attemptKey.restoreOriginalKey,
@@ -1697,8 +1741,7 @@ export async function finishWorkspaceRestoreAttempt(
  */
 export async function abandonWorkspaceRestoreAttempt(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly restoreOriginalKey: string;
     readonly w7Revision: number;
@@ -1720,7 +1763,8 @@ export async function abandonWorkspaceRestoreAttempt(
 }> {
   const result = await abandonWorkspaceRestoreAttemptCore(dataRoot, input);
   const attempt = await inspectWorkspaceRestoreAttempt(dataRoot, {
-    caller: input.caller,
+    ...restorePrincipal(input),
+    recheck: input.recheck,
     workspaceId: input.workspaceId,
     selector: {
       restoreOriginalKey: result.attemptKey.restoreOriginalKey,

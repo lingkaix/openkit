@@ -52,7 +52,10 @@ import {
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
+  type RestoreAdmission,
+  recheckRestore,
   restoreBudget,
+  restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
 
@@ -682,8 +685,7 @@ async function keepReplacedWorkspace(
  */
 export async function restoreWorkspaceBackupOffMain(
   dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly backupId: string;
     readonly requestId: string;
@@ -749,7 +751,7 @@ export async function restoreWorkspaceBackupOffMain(
           core,
           workspaceStorageOperations.ops.restoreReceiptRead,
           {
-            caller: restoreCaller,
+            ...restorePrincipal(input),
             query: { ...command, requestId },
           }
         );
@@ -797,6 +799,8 @@ export async function restoreWorkspaceBackupOffMain(
               },
               input.signal
             );
+            if (verified.manifestDigest !== existingReceipt.sourceManifestDigest)
+              return replayReportWithoutCapture();
             return buildSnapshotReport({
               command: 'restore',
               disposition: 'restored',
@@ -818,7 +822,10 @@ export async function restoreWorkspaceBackupOffMain(
 
       // 1. Check completed restore receipt & prior W1 effects BEFORE acquiring freeze or touching files.
       const earlyReplay = await lookupAndReplayRestoreReceipt();
-      if (earlyReplay) return earlyReplay;
+      if (earlyReplay) {
+        await recheckRestore(dataRoot, input);
+        return earlyReplay;
+      }
 
       // 2. Verify the entire source backup off-Main BEFORE freezing the Workspace or making any
       //    preservation backup (rejects incompatible-version, damaged, or non-restorable bundles
@@ -846,7 +853,7 @@ export async function restoreWorkspaceBackupOffMain(
             core,
             workspaceStorageOperations.ops.restorePreflightRead,
             {
-              caller: restoreCaller,
+              ...restorePrincipal(input),
               preflight: { dataRoot, workspaceId: input.workspaceId },
             }
           );
@@ -914,6 +921,7 @@ export async function restoreWorkspaceBackupOffMain(
             readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
           };
           try {
+            await recheckRestore(dataRoot, input);
             // The replaced Workspace is kept before anything about it changes.
             const { manifestDigest: preservationManifestDigest, failedChecks } =
               await keepReplacedWorkspace(dataRoot, {
@@ -935,12 +943,14 @@ export async function restoreWorkspaceBackupOffMain(
             budget.check();
             // Transition W7: Archived -> Restoring (retaining predecessor generation n).
             // Inside try/catch so a lost W7 reply triggers ordered Core inspection + live reversal.
+            await input.recheck();
+            budget.check();
             w7Dispatched = true;
             const restoring = await client.write(
               core,
               workspaceStorageOperations.ops.restoreStartCommit,
               {
-                caller: restoreCaller,
+                ...restorePrincipal(input),
                 start: {
                   ...command,
                   dataRoot,
@@ -955,7 +965,8 @@ export async function restoreWorkspaceBackupOffMain(
             const { registryRevision } = restoring.value;
             w7Revision = registryRevision;
             const placed = await placeRestore(dataRoot, {
-              caller: restoreCaller,
+              ...restorePrincipal(input),
+              recheck: input.recheck,
               command,
               requestId,
               replaced: restoring.value,
@@ -1052,6 +1063,7 @@ export async function restoreWorkspaceBackupOffMain(
         },
         { ...(input.signal ? { signal: input.signal } : {}), tolerateCorruptCold: true }
       );
+      await recheckRestore(dataRoot, input);
       return report;
     } catch (error) {
       mapBackupWorkerError(error);

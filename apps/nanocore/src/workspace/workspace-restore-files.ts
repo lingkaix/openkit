@@ -49,7 +49,10 @@ import {
 } from '../storage/stored-trees.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from '../storage/workspace-copy.js';
 import { workspaceRestoreAccessDigest } from '../storage-operations/workspace.js';
-import { projectWorkspaceSavedSecrets } from '../vault/vault-port.js';
+import {
+  projectWorkspaceGrantEndCount,
+  projectWorkspaceSavedSecrets,
+} from '../vault/vault-port.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import {
@@ -191,10 +194,12 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         knowledgeSchemaChange: undefined as WorkspaceRestoreKnowledgeSchemaChange | undefined,
       };
       write((tx) => {
-        const secrets = projectWorkspaceSavedSecrets({
+        const vault = {
           copy: tx,
           current: replaced?.isReadable('Vault history') ? replaced.tx : null,
-        });
+        };
+        const secrets = projectWorkspaceSavedSecrets(vault);
+        const grants = projectWorkspaceGrantEndCount(vault);
         if (secrets.savedSecrets === 'unknown')
           throw new WorkerTaskError('conflict', 'The saved secrets could not be verified.');
         const projection = enforceWorkspaceRestoreAuthorityInTx(tx, {
@@ -220,7 +225,11 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         if (
           input.accessChangesDigest !== undefined &&
           input.accessChangesDigest !==
-            workspaceRestoreAccessDigest(`sha256:${sha256CanonicalJson(projection)}`, secrets)
+            workspaceRestoreAccessDigest(
+              `sha256:${sha256CanonicalJson(projection)}`,
+              secrets,
+              grants
+            )
         )
           throw new WorkerTaskError('conflict', 'Workspace authority changed after review.');
       });
@@ -501,7 +510,14 @@ export async function retireWorkspaceRestoreSlot(
 
   if (!hasTree(slotDir, wsDev)) return;
   if (hasTree(victimDir, wsDev)) {
-    if (input.victim === 'predecessor') await verifyKeptWorkspace(input);
+    if (input.victim === 'predecessor') {
+      if (!input.kept.admission || !input.kept.manifestDigest)
+        throw new WorkerTaskError(
+          'recovery_required',
+          'The recorded kept copy cannot be identified.'
+        );
+      await verifyKeptWorkspace(input);
+    }
     removeTree(victimDir);
     syncCanonicalDirectory(slotDir);
   }

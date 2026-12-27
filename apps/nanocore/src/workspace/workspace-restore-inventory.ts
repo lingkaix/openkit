@@ -38,9 +38,10 @@ import {
   PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
   readWorkspaceCopyDatabase,
 } from '../storage/migrate.js';
-import type { UserStorageCaller } from '../storage/storage-caller.js';
+import { mayReadThreadRecord, type UserStorageCaller } from '../storage/storage-caller.js';
 import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
 import {
+  projectWorkspaceGrantEndCount,
   projectWorkspaceSavedSecrets,
   readVaultRestoreSideMetadata,
   type WorkspaceSavedSecrets,
@@ -55,6 +56,7 @@ import {
 } from './workspace-backup-bundle.js';
 import { verifyReadableBackup } from './workspace-backup-files.js';
 import { provesDamage, verifyKeptWorkspace } from './workspace-damage.js';
+import { inspectRestoreWork } from './workspace-drain.js';
 import type { WorkspaceHistoricalSideInventory } from './workspace-restore-evidence.js';
 
 const SealedBackupDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -186,6 +188,7 @@ export const WorkspaceInventorySnapshotSchema = z.strictObject({
     activeGrantIds: z.array(z.string().min(1)),
   }),
   inFlightWork: z.strictObject({
+    unfinishedCount: z.number().int().nonnegative().nullable(),
     unfinishedTurnIds: z.array(z.string().min(1)),
     unknownEffectTurnIds: z.array(z.string().min(1)),
   }),
@@ -238,7 +241,7 @@ function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
     schedules: [],
     membership: { members: [], invitations: [] },
     vaultMetadata: { references: [], activeGrantIds: [] },
-    inFlightWork: { unfinishedTurnIds: [], unknownEffectTurnIds: [] },
+    inFlightWork: { unfinishedCount: null, unfinishedTurnIds: [], unknownEffectTurnIds: [] },
     legalHoldRecordIds: null,
   };
 }
@@ -576,7 +579,7 @@ function extractWorkspaceInventoryFromTx(
     const allowed: string[] = [];
     for (const conv of conversations) {
       const parsedThread = parsedThreadsById.get(conv.threadId);
-      if (!parsedThread) continue;
+      if (!parsedThread || !mayReadThreadRecord(parsedThread, caller)) continue;
       if (
         evaluateThreadVisibility({
           thread: parsedThread,
@@ -692,29 +695,13 @@ function extractWorkspaceInventoryFromTx(
   }
 
   // 9. In-flight work & doubtful external effects
-  const unfinishedTurnIds: string[] = [];
-  const unknownEffectTurnIds: string[] = [];
+  let inFlightWork: WorkspaceInventorySnapshot['inFlightWork'] = {
+    unfinishedCount: null,
+    unfinishedTurnIds: [],
+    unknownEffectTurnIds: [],
+  };
   try {
-    for (const row of tx.all<{ readonly id: string }>(
-      `SELECT id FROM control_turns
-       WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
-       ORDER BY id`
-    )) {
-      unfinishedTurnIds.push(row.id);
-    }
-    const unknownSet = new Set<string>();
-    for (const row of tx.all<{ readonly turn_id: string }>(
-      `SELECT DISTINCT turn_id FROM capability_calls
-       WHERE turn_id IS NOT NULL AND status NOT IN ('completed', 'failed', 'cancelled')`
-    )) {
-      unknownSet.add(row.turn_id);
-    }
-    for (const row of tx.all<{ readonly turn_id: string }>(
-      `SELECT DISTINCT raising_turn_id AS turn_id FROM pending_requests WHERE state = 'pending'`
-    )) {
-      unknownSet.add(row.turn_id);
-    }
-    unknownEffectTurnIds.push(...[...unknownSet].sort(compareCodeUnits));
+    inFlightWork = inspectRestoreWork(tx, workspaceId);
   } catch {
     unreadableFamilies.push('in-flight work');
   }
@@ -778,7 +765,7 @@ function extractWorkspaceInventoryFromTx(
     schedules,
     membership: { members, invitations },
     vaultMetadata: { references, activeGrantIds },
-    inFlightWork: { unfinishedTurnIds, unknownEffectTurnIds },
+    inFlightWork,
     legalHoldRecordIds,
   };
   const liveAuthority = { members: membership?.members ?? null, policy };
@@ -835,6 +822,7 @@ export interface ClosedWorkspaceInventory {
   readonly liveAuthority: LiveAuthority;
 }
 export type InspectedRestoreCopy = WorkspaceHistoricalSideInventory & {
+  readonly grants?: ReturnType<typeof projectWorkspaceGrantEndCount>;
   readonly secrets?: WorkspaceSavedSecrets | undefined;
   readonly projection?:
     | {
@@ -877,11 +865,14 @@ export interface ClosedWorkspaceInput extends InventoryInput {
 }
 
 /** Compare only the verified pair. Historical inspection cannot substitute an open generation. */
-async function savedSecretsForCopy(copy: StorageReadTx, input: RestoreCopyInput) {
+async function vaultFactsForCopy(copy: StorageReadTx, input: RestoreCopyInput) {
   const { dataRoot, workspaceId, vaultCurrent: side } = input;
-  if (side === null || side === undefined)
-    return projectWorkspaceSavedSecrets({ copy, current: side });
-  const compare = async (current: StorageReadTx) => projectWorkspaceSavedSecrets({ copy, current });
+  const project = (current: StorageReadTx | null | undefined) => ({
+    secrets: projectWorkspaceSavedSecrets({ copy, current }),
+    grants: projectWorkspaceGrantEndCount({ copy, current }),
+  });
+  if (!side) return project(side);
+  const compare = async (current: StorageReadTx) => project(current);
   try {
     if (side.kind === 'closed') {
       if (input.expectedManifestDigest !== undefined || !input.preview)
@@ -912,7 +903,7 @@ async function savedSecretsForCopy(copy: StorageReadTx, input: RestoreCopyInput)
     return facts;
   } catch {
     // A missing or substituted side suppresses counts, not the independently verified copy.
-    return projectWorkspaceSavedSecrets({ copy, current: undefined });
+    return project(undefined);
   }
 }
 
@@ -923,11 +914,11 @@ async function readInventory(
   closedOriginal: boolean
 ) {
   let result: ReturnType<typeof extractWorkspaceInventoryFromTx>;
-  let secrets: WorkspaceSavedSecrets | undefined;
+  let vault: Awaited<ReturnType<typeof vaultFactsForCopy>> | undefined;
   try {
     result = await readWorkspaceCopyDatabase(database, async (tx) => {
       if ('backupId' in input && (input.preview || input.vaultCurrent !== undefined))
-        secrets = await savedSecretsForCopy(tx, input);
+        vault = await vaultFactsForCopy(tx, input);
       return extractWorkspaceInventoryFromTx(
         tx,
         rootDir,
@@ -958,7 +949,7 @@ async function readInventory(
 
   return {
     ...result,
-    secrets,
+    ...vault,
     inventory: WorkspaceInventorySnapshotSchema.parse({ ...snapshot, files }),
   };
 }
@@ -1047,7 +1038,7 @@ export async function readRestoreCopy(input: RestoreCopyInput): Promise<Inspecte
     }
     const pinned = { ...expected, expectedManifestDigest: manifestDigest };
     await verifyReadableBackup(pinned);
-    const { inventory, projection, secrets } = await readInventory(
+    const { inventory, projection, secrets, grants } = await readInventory(
       bundleDir,
       join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
       input,
@@ -1072,7 +1063,7 @@ export async function readRestoreCopy(input: RestoreCopyInput): Promise<Inspecte
       lostWorkerFiles: [...lostWorkerFilesOf(manifest)],
       inventory,
       ...(projection ? { projection } : {}),
-      ...(secrets ? { secrets } : {}),
+      ...(secrets ? { secrets, grants: grants ?? null } : {}),
     };
   } catch (error) {
     if (!provesDamage(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {

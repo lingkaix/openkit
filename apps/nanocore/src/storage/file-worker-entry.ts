@@ -1782,7 +1782,9 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
 
     case 'verify-kept-workspace': {
       const { dataRoot, workspaceId, kept } = request;
-      // W7 names the kept copy but stores no digest. Pin its seal for this verification only.
+      // Before W1, only a kept copy bound to W7 can supply a temporary verification pin.
+      if (!kept.admission)
+        throw new WorkerTaskError('recovery_required', 'Missing restore admission.');
       const manifestDigest =
         kept.manifestDigest ??
         verifyServerWorkspaceBackupSealSync({
@@ -1791,6 +1793,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           expectedWorkspaceId: workspaceId,
           expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
           expectedSourceGeneration: kept.sourceGeneration,
+          expectedRequest: kept.admission.request,
           expectedPurposes: ['preservation'],
           mayBeAsFound: true,
         }).manifestDigest;

@@ -618,7 +618,7 @@ export async function recoverRestoringWorkspaces(
   }
 
   // Finish committed victim retirement (P after W1, S after W2) for any leftover .restore slots.
-  const remainingSlots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }).catch(() => []);
+  const remainingSlots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot });
   for (const slot of remainingSlots) {
     try {
       const lookup = await client.read(core, workspaceStorageOperations.ops.restoreOriginalLookup, {

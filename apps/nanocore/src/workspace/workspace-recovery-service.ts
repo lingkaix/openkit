@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceRecoveryReport, WorkspaceSnapshotSelection } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type {
@@ -36,7 +37,10 @@ import {
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
+  type RestoreAdmission,
+  recheckRestore,
   restoreBudget,
+  restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
 import {
@@ -48,8 +52,7 @@ import {
 
 /** How a person deals with a restore that stopped, or with a Workspace that Core cannot trust. */
 
-interface RecoveryInput {
-  readonly caller: UserStorageCaller;
+interface RecoveryInput extends RestoreAdmission {
   readonly workspaceId: string;
   readonly selection: WorkspaceSnapshotSelection;
   readonly w7Revision?: number | undefined;
@@ -58,8 +61,7 @@ interface RecoveryInput {
 }
 
 /** Exact attempt-pinned recovery input (never translated back to a bare selection). */
-export interface ExactRecoveryAttemptInput {
-  readonly caller: UserStorageCaller;
+export interface ExactRecoveryAttemptInput extends RestoreAdmission {
   readonly workspaceId: string;
   readonly restoreOriginalKey: string;
   readonly w7Revision: number;
@@ -82,8 +84,7 @@ type Restore = Awaited<ReturnType<typeof readRestore>>;
 /** Reads what Core recorded about the restore that a person selected or pinned by exact attempt key. */
 async function readRestore(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly selection?: WorkspaceSnapshotSelection | undefined;
     readonly w7Revision?: number | undefined;
@@ -92,14 +93,13 @@ async function readRestore(
     readonly signal?: AbortSignal | undefined;
   }
 ) {
-  const { caller, workspaceId, selection, w7Revision, actorUserId, restoreOriginalKey, signal } =
-    input;
+  const { workspaceId, selection, w7Revision, actorUserId, restoreOriginalKey, signal } = input;
   const { record, w7, w1, w2, isLatest, stoppedRequestId, pendingVaultConfirmation } =
     await getCoreStorageClient(dataRoot).read(
       coreTarget(dataRoot),
       workspaceStorageOperations.ops.restoreOriginalLookup,
       {
-        caller,
+        ...restorePrincipal(input),
         query: {
           workspaceId,
           ...(selection !== undefined ? { selection } : {}),
@@ -134,8 +134,7 @@ async function readRestore(
  */
 async function bindRestore(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly selection?: WorkspaceSnapshotSelection | undefined;
     readonly restoreOriginalKey?: string | undefined;
@@ -150,13 +149,12 @@ async function bindRestore(
 ) {
   const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
-  const { caller, workspaceId, selection, restoreOriginalKey, w7Revision, requestId, signal } =
-    input;
+  const { workspaceId, selection, restoreOriginalKey, w7Revision, requestId, signal } = input;
   const exactPinned = restoreOriginalKey !== undefined && w7Revision !== undefined;
   const replayProbe = exactPinned
-    ? { caller, workspaceId, requestId, restoreOriginalKey, w7Revision }
+    ? { ...restorePrincipal(input), workspaceId, requestId, restoreOriginalKey, w7Revision }
     : {
-        caller,
+        ...restorePrincipal(input),
         workspaceId,
         selection,
         requestId,
@@ -166,7 +164,8 @@ async function bindRestore(
   const earlier = await client.findReplay(core, operation, replayProbe, { signal });
   if (earlier) {
     return readRestore(dataRoot, {
-      caller,
+      ...restorePrincipal(input),
+      recheck: input.recheck,
       workspaceId,
       restoreOriginalKey: earlier.value.restoreOriginalKey,
       w7Revision: earlier.value.w7Revision,
@@ -174,8 +173,9 @@ async function bindRestore(
     });
   }
   const restore = await readRestore(dataRoot, input);
+  await input.recheck();
   await client.write(core, operation, {
-    caller,
+    ...restorePrincipal(input),
     workspaceId,
     ...(exactPinned ? {} : { selection }),
     requestId,
@@ -217,7 +217,12 @@ export async function inspectWorkspaceRecovery(
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
       const restore = await readRestore(dataRoot, input);
-      return report('inspect', restore, input.selection, await describe(dataRoot, input, restore));
+      const description = await describe(dataRoot, input, restore);
+      await input.recheck();
+      const current = await readRestore(dataRoot, input);
+      if (!isDeepStrictEqual(current, restore))
+        throw new OperationError('conflict', 'The restore changed during inspection.', 409);
+      return report('inspect', restore, input.selection, description);
     } catch (error) {
       mapBackupWorkerError(error);
     }
@@ -463,8 +468,7 @@ async function verifyFinishableChoice(
 /** Core finish implementation shared by selection-based recovery and exact attempt-pinned writes. */
 async function executeFinishRecovery(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly selection?: WorkspaceSnapshotSelection | undefined;
     readonly restoreOriginalKey?: string | undefined;
@@ -479,7 +483,7 @@ async function executeFinishRecovery(
   }
 ): Promise<{ readonly report: WorkspaceRecoveryReport; readonly restore: Restore }> {
   requireAdministratorCaller(input.caller);
-  const { caller, workspaceId, requestId, signal } = input;
+  const { workspaceId, requestId, signal } = input;
   return withWorkspacePublisherGate(dataRoot, workspaceId, async () => {
     try {
       return await getCoreStorageClient(dataRoot).withWorkspaceFreeze(
@@ -491,7 +495,8 @@ async function executeFinishRecovery(
             workspaceStorageOperations.ops.recoveryFinishRequest
           );
           const again = {
-            caller,
+            ...restorePrincipal(input),
+            recheck: input.recheck,
             workspaceId,
             restoreOriginalKey: restore.w7.originalKey,
             w7Revision: restore.w7.toRevision,
@@ -513,6 +518,7 @@ async function executeFinishRecovery(
             // 1. Verify kept predecessor and source backup seals BEFORE moving any files in the restore slot (A-FLT-64).
             const sealed = await verifyKeptAndSourceBackup(dataRoot, restore, workspaceId, signal);
             // 2. Reverse any partial candidate stage so the kept predecessor is in place for fresh choice verification.
+            await recheckRestore(dataRoot, input);
             await fileWorkerInspectAndReverseWorkspaceRestore({
               ...slot,
               predecessorGeneration,
@@ -534,7 +540,8 @@ async function executeFinishRecovery(
             try {
               ({ interruptedTurnIds, vault, knowledgeSchemaChange } = await placeRestore(dataRoot, {
                 ...known,
-                caller,
+                ...restorePrincipal(input),
+                recheck: input.recheck,
                 finish: { requestId, requestedBy: known.requestedBy },
                 replaced: restore.record,
                 failedChecks: damage?.failedChecks ?? [],
@@ -563,6 +570,7 @@ async function executeFinishRecovery(
           } else if (restore.failure) {
             await openAndSettle(dataRoot, input, restore.w7.toRevision);
           }
+          await recheckRestore(dataRoot, input);
           const reportSelection: WorkspaceSnapshotSelection =
             input.selection ??
             (restore.w7.requestId
@@ -687,8 +695,7 @@ async function settle(
 /** Core abandon implementation shared by selection-based recovery and exact attempt-pinned writes. */
 async function executeAbandonRecovery(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly selection?: WorkspaceSnapshotSelection | undefined;
     readonly restoreOriginalKey?: string | undefined;
@@ -700,7 +707,7 @@ async function executeAbandonRecovery(
   }
 ): Promise<{ readonly report: WorkspaceRecoveryReport; readonly restore: Restore }> {
   requireAdministratorCaller(input.caller);
-  const { caller, workspaceId, requestId, signal } = input;
+  const { workspaceId, requestId, signal } = input;
   return withWorkspacePublisherGate(dataRoot, workspaceId, async () => {
     try {
       return await getCoreStorageClient(dataRoot).withWorkspaceFreeze(
@@ -722,13 +729,15 @@ async function executeAbandonRecovery(
             requireStopped(restore);
             const closedBy = await reverseRestore(dataRoot, {
               ...slot,
-              caller,
+              ...restorePrincipal(input),
+              recheck: input.recheck,
               requestId,
               predecessorGeneration: restore.w7.fromGeneration,
               reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
             });
             restore = await readRestore(dataRoot, {
-              caller,
+              ...restorePrincipal(input),
+              recheck: input.recheck,
               workspaceId,
               restoreOriginalKey: restore.w7.originalKey,
               w7Revision: restore.w7.toRevision,
@@ -744,6 +753,7 @@ async function executeAbandonRecovery(
             );
             await settle(dataRoot, workspaceId, closedBy);
           }
+          await recheckRestore(dataRoot, input);
           const reportSelection: WorkspaceSnapshotSelection =
             input.selection ??
             (restore.w7.requestId

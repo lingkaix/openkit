@@ -246,6 +246,7 @@ export async function verifyKeptWorkspace(input: {
 }): Promise<void> {
   const { dataRoot, workspaceId, kept } = input;
   try {
+    if (!kept.manifestDigest) throw new Error('The kept copy has no verified digest.');
     const expected = {
       bundleDir: workspaceBackupDir(dataRoot, workspaceId, kept.backupId),
       expectedWorkspaceId: workspaceId,
@@ -254,11 +255,14 @@ export async function verifyKeptWorkspace(input: {
       expectedPurposes: ['preservation'],
       expectedSourceGeneration: kept.sourceGeneration,
       expectedManifestDigest: kept.manifestDigest,
+      expectedRequest: kept.admission?.request,
     } as const;
-    const { asFound } = verifyServerWorkspaceBackupSealSync({
+    const { asFound, capturedRevision } = verifyServerWorkspaceBackupSealSync({
       ...expected,
       mayBeAsFound: true,
     }).manifest;
+    if (kept.admission && kept.admission.revision !== capturedRevision)
+      throw new Error('The kept copy belongs to a different Workspace revision.');
     if (!asFound) {
       await verifyReadableBackup(expected);
       return;
