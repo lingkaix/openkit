@@ -9,6 +9,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { publishFile, writeSleeper } from './qualification-files.mjs';
 
 const scenario = process.env.OPENCODE_QUAL_SCENARIO ?? 'complete';
 const dir = process.env.OPENCODE_QUAL_DIR ?? '';
@@ -23,7 +24,7 @@ let idleAt = 0;
 let outcome;
 const messages = [];
 
-writeFileSync(join(dir, 'host.pid'), `${process.pid}\n`);
+publishFile(join(dir, 'host.pid'), `${process.pid}\n`);
 
 function log(entry) {
   appendFileSync(join(dir, 'ops.jsonl'), `${JSON.stringify(entry)}\n`);
@@ -114,10 +115,7 @@ function settle(promptId, kind, text) {
 async function spawnSurvivor() {
   const survivor = join(dir, 'survivor.json');
   const sleeper = join(dir, 'sleeper.mjs');
-  writeFileSync(
-    sleeper,
-    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(survivor)}, JSON.stringify({ pid: process.pid }));\nsetInterval(() => undefined, 1000);\n`
-  );
+  writeSleeper(sleeper, survivor);
   const child = spawn(nodeBin, [sleeper], { stdio: 'ignore' });
   child.on('error', () => undefined);
   await waitFile('survivor.json');
