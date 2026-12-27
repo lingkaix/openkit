@@ -36,8 +36,9 @@ describe('external Action receipt reader fault isolation', () => {
     const base = {
       actorRef: actor,
       argumentsDigest: `sha256:${sha256CanonicalJson({ title: 'Ship' })}`,
-      targetKey,
+      targetKey: { ...targetKey, version: `sha256:${'a'.repeat(64)}`, bindingRevision: 1 },
     };
+    expect(validateActionReceiptExtension(base, 'write')).toEqual(base);
     const oversizedResult = { text: 'x'.repeat(ACTION_RECEIPT_RESULT_MAX_BYTES + 64) };
     expect(() =>
       validateActionReceiptExtension({ ...base, result: oversizedResult }, 'write')
@@ -50,6 +51,7 @@ describe('external Action receipt reader fault isolation', () => {
       { ...base, result: oversizedResult, futureMeta: 'ignored' },
       'read'
     );
+    expect(parsedOversized.targetKey).toEqual(base.targetKey);
     expect(parsedOversized.result).toEqual(oversizedResult);
     expect(Object.hasOwn(parsedOversized, 'futureMeta')).toBe(false);
 
@@ -70,11 +72,10 @@ describe('external Action receipt reader fault isolation', () => {
       },
     };
     const version = `sha256:${'a'.repeat(64)}`;
-    const complete = { ...base, version, bindingRevision: 4 };
-    expect(validateActionReceiptExtension(complete, 'write')).toEqual(complete);
-    for (const partial of [base, { ...base, version }, { ...base, bindingRevision: 4 }]) {
-      expect(() => validateActionReceiptExtension(partial, 'read')).toThrow(/binding evidence/);
-    }
+    const bindingRevision = 4;
+    const pins = { version, bindingRevision };
+    expect(() => validateActionReceiptExtension(base, 'read')).toThrow(/binding evidence/);
+    expect(() => validateActionReceiptExtension(base, 'write')).toThrow();
     const legacy = {
       ...base,
       targetKey: {
@@ -86,9 +87,21 @@ describe('external Action receipt reader fault isolation', () => {
     };
     expect(validateActionReceiptExtension(legacy, 'read')).toEqual(legacy);
     expect(() => validateActionReceiptExtension(legacy, 'write')).toThrow(/binding evidence/);
-    expect(() => validateActionReceiptExtension({ ...legacy, version }, 'read')).toThrow(
-      /binding evidence/
-    );
+    // A-PRT-106: the closed target owns both pins. Neither pin is an outer extension.
+    for (const receipt of [legacy, base]) {
+      const complete = { ...receipt, targetKey: { ...receipt.targetKey, ...pins } };
+      for (const mode of ['read', 'write'] as const) {
+        expect(validateActionReceiptExtension(complete, mode)).toEqual(complete);
+        for (const half of [{ version }, { bindingRevision }]) {
+          const partial = { ...receipt, targetKey: { ...receipt.targetKey, ...half } };
+          expect(() => validateActionReceiptExtension(partial, mode)).toThrow(/binding evidence/);
+        }
+        for (const outer of [{ version }, { bindingRevision }, pins]) {
+          expect(() => validateActionReceiptExtension({ ...receipt, ...outer }, mode)).toThrow();
+          expect(() => validateActionReceiptExtension({ ...complete, ...outer }, mode)).toThrow();
+        }
+      }
+    }
   });
 
   it('keeps usage listing and Workspace export working when one stored receipt is damaged while repeat lookup refuses 409', async () => {
@@ -110,9 +123,7 @@ describe('external Action receipt reader fault isolation', () => {
       actionReceipt: {
         actorRef: actor,
         argumentsDigest: `sha256:${sha256CanonicalJson({ title: 'First' })}`,
-        version: `sha256:${'a'.repeat(64)}`,
-        bindingRevision: 1,
-        targetKey,
+        targetKey: { ...targetKey, version: `sha256:${'a'.repeat(64)}`, bindingRevision: 1 },
       },
       context: {
         workspaceId,

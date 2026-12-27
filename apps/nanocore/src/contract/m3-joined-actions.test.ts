@@ -224,8 +224,12 @@ async function setup() {
     },
     describe: (id: string) => invoke('action.describe', target(id), requester),
     search: () => invoke('action.search', { workspaceId, query: '' }, requester),
-    read: () =>
-      invoke('action.read', { ...target('lookup'), arguments: { orderId: '42' } }, requester),
+    read: (requestId: string) =>
+      invoke(
+        'action.read',
+        { ...target('lookup'), arguments: { orderId: '42' }, requestId },
+        requester
+      ),
     write: (requestId: string, orderId = '42', actor = requester) =>
       invoke('action.call', { ...target('submit'), arguments: { orderId }, requestId }, actor),
     answer: (asked: unknown, decider = requester) =>
@@ -364,13 +368,14 @@ it('A-POL-104: a read waits, then discloses its recorded result without a second
     const desc = await f.describe('lookup');
     if (!('authority' in desc) || !desc.authority) throw new Error('No current Action decision.');
     await f.policy('require_approval', 'lookup', desc.authority.invalidatingFacts.connectionId);
-    const asked = await pending(f.read());
+    const requestId = randomUUID();
+    const asked = await pending(f.read(requestId));
     expect(f.calls).toEqual([]);
     await f.answer(asked);
     expect(f.calls).toEqual(['GET']);
-    expect(await f.read()).toMatchObject({ result: { ok: true } });
+    expect(await f.read(requestId)).toMatchObject({ result: { ok: true } });
     await f.policy('prohibit', 'lookup', desc.authority.invalidatingFacts.connectionId);
-    await expect(f.read()).rejects.toMatchObject({ code: 'not_found' });
+    await expect(f.read(requestId)).rejects.toMatchObject({ code: 'not_found' });
     await expect(f.describe('lookup')).rejects.toMatchObject({ code: 'not_found' });
     expect((await f.search()).items.map((item) => item.key)).toEqual([
       expect.objectContaining({ actionId: 'submit' }),

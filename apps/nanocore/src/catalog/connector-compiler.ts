@@ -1167,6 +1167,8 @@ export interface PreparedGeneralConnectorCall {
   readonly url: string;
   readonly method: string;
   readonly targets: Readonly<Record<string, unknown>>;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: string | null;
   readonly dispatch: (sink: GeneralConnectorSink) => Promise<{
     readonly traceId: string;
     readonly result: unknown;
@@ -1333,6 +1335,8 @@ export function prepareGeneralConnectorCall(
     url: fullUrl,
     method: openapi.method,
     targets: Object.freeze(targets),
+    headers: Object.freeze(headers),
+    body: bodyBytes ? Buffer.from(bodyBytes).toString('utf8') : null,
     async dispatch(sink: GeneralConnectorSink) {
       if (consumed) throw new Error('General connector call already attempted.');
       consumed = true;

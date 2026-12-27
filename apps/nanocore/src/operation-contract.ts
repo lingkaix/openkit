@@ -69,7 +69,7 @@ export type OperationInvocationContext = OperationRequestFacts &
               digest: string;
               required: boolean;
               words: { title: string; description: string };
-            }) => Promise<void>)
+            }) => Promise<string | undefined>)
           | undefined;
         readonly requestId: string;
         /** Exact connector version/binding pins frozen in the Worker's accepted Turn package (`Design §11`). */
@@ -122,6 +122,14 @@ export type AdmittedOperationContext = Exclude<
   readonly approvalRequirement?: ApprovalRequirement | undefined;
   /** Supplied by admission only, never by the operation or its input. */
   readonly actionCaller?: ActionAuthorityCaller;
+  /** Supplied only by the Action owner after checking the public or Worker capture. */
+  readonly actionAudit?: {
+    readonly summary: string;
+    readonly threadId: string | null;
+    readonly turnId: string | null;
+    readonly commandRequestId?: string;
+    readonly onWriteRecorded?: (() => void) | undefined;
+  };
   readonly checkAction?: (
     input: Omit<EvaluateActionAuthorityInput, 'caller' | 'now'>
   ) => Promise<ActionAuthorityDecision>;
