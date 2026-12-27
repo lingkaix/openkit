@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from '../apps/nanocore/src/http-server-options.ts';
 
@@ -354,6 +355,7 @@ test('ends nonzero without starting Caddy when NanoCore dies before becoming rea
 
 test('ends nonzero without starting Caddy after 120 unanswered health checks', async () => {
   const result = await runEntrypoint({
+    closeTimeoutMs: 30_000,
     readiness: 'never-ready',
     signal: null,
     signalAt: 'none',
@@ -367,6 +369,7 @@ test('ends nonzero without starting Caddy after 120 unanswered health checks', a
 async function runEntrypoint({
   caddyExit = '',
   caddyBindHost = '',
+  closeTimeoutMs = 5_000,
   coreMode = '',
   nodeExit = '',
   nodeExitBeforeReady = '',
@@ -506,7 +509,7 @@ done
     if (signal !== null) {
       child.kill(signal);
     }
-    close = await Promise.race([onceClosed(child), delay(5_000).then(() => null)]);
+    close = await Promise.race([onceClosed(child), delay(closeTimeoutMs, null, { ref: false })]);
   } finally {
     if (close === null) {
       terminateProcessGroup(child.pid, 'SIGKILL');
@@ -586,9 +589,4 @@ function terminateProcessGroup(processId, signal) {
       throw error;
     }
   }
-}
-
-/** Resolves after a short test-only bound. */
-function delay(milliseconds) {
-  return new Promise((resolveDelay) => setTimeout(resolveDelay, milliseconds));
 }

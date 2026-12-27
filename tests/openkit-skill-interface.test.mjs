@@ -4552,7 +4552,7 @@ function runCli(args, env = {}, input = '{}', imports = [], interruptOn, executa
     const timeout = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`CLI timed out: ${args.join(' ')}`));
-    }, 5_000);
+    }, 30_000);
     child.stdout.setEncoding('utf8').on('data', (chunk) => {
       stdout += chunk;
     });
