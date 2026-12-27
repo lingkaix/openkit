@@ -291,6 +291,7 @@ async function onRequest(msg) {
       await waitFile('turn-accepted');
       completeTurn(turnId, `answer:${turnId}`);
       completeTurn(turnId, `answer:${turnId}`);
+      mark('duplicate-completed-sent');
       return;
     }
     if (scenario === 'freeze-completed') {

@@ -534,6 +534,7 @@ describe('Codex admission qualification', () => {
     await writeFile(join(prep.root, 'turn-accepted'), '1');
     const nativeId = readOps(prep.root).find((op) => op.op === 'turn')?.turnId;
     const result = await turn.settled;
+    await waitMark(prep.root, 'duplicate-completed-sent');
     expect(
       readOps(prep.root)
         .filter((op) => op.op === 'settle')
