@@ -18,7 +18,7 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
-import { changeCard, type GoalCard, isCardClosed, readCard, readCards } from './goal-cards.js';
+import { changeCard, type GoalCard, readCard, readCards } from './goal-cards.js';
 import { openTasks } from './goal-task-state.js';
 import { settleTask, settleTaskEffects, stopTask, stopTaskEffects } from './goal-tasks.js';
 
@@ -132,10 +132,7 @@ function settlementOf(reader: HistoryReader, row: GoalRow) {
   }));
   const held = tasks.filter(({ effects }) => effects.length === 0).map(({ task }) => task);
   const cards = readCards(reader.tx, row.goal.goalId).filter(
-    (card) =>
-      card.stopping &&
-      !isCardClosed(card) &&
-      !held.some(({ fact }) => fact.parent.cardId === card.cardId)
+    (card) => card.stopping && !held.some(({ fact }) => fact.parent.cardId === card.cardId)
   );
   const ends =
     !!row.goal.stopping && held.length === 0 && coordinatorOf(reader, row).fact.state === 'Stopped';
@@ -178,11 +175,12 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow): void {
     const stop = goal.stopping ?? stops.get(task.fact.parent.cardId);
     settleTask(writer, task, stop?.actorId ?? goal.responsibleUserId);
   }
-  for (const { cardId, stopping } of cards)
+  for (const { cardId, stopping, replacedBy } of cards)
     changeCard(tx, readCard(tx, goal.goalId, cardId), now, {
       stopping: null,
-      disposition: 'cut',
-      dispositionReason: stopping?.reason ?? 'Card stopped.',
+      ...(replacedBy.length
+        ? {}
+        : { disposition: 'cut', dispositionReason: stopping?.reason ?? 'Card stopped.' }),
     });
   if (endStoppedGoal(writer, goal) || cards.length === 0) return;
   // The Coordinator learns that the card has ended.

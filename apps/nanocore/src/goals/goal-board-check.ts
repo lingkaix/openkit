@@ -148,7 +148,7 @@ function findGraphCycles(
 export function validateCardRelations(
   cards: readonly Pick<
     GoalCard,
-    'cardId' | 'archived' | 'disposition' | 'parentCardId' | 'dependsOn' | 'replacedBy'
+    'cardId' | 'archived' | 'disposition' | 'parentCardId' | 'dependsOn' | 'replacedBy' | 'stopping'
   >[]
 ): CardRelationValidation {
   const byId = new Map(cards.map((card) => [card.cardId, card]));
@@ -161,17 +161,18 @@ export function validateCardRelations(
   const missingReplacements: string[] = [];
 
   for (const card of cards) {
-    const open = !isCardClosed(card);
+    // Validate the graph that will remain when pending stops finish.
+    const open = !isCardClosed(card) && !card.stopping;
     if (card.parentCardId !== null) {
       const parent = byId.get(card.parentCardId);
       // A proposal cannot supply the context of selected work until a person admits it.
       if (
         !parent ||
         card.parentCardId === card.cardId ||
-        (card.disposition === 'selected' && parent.disposition === 'proposed')
+        (open && card.disposition === 'selected' && parent.disposition === 'proposed')
       ) {
         missingParents.push(`${card.cardId}->${card.parentCardId}`);
-      } else if (open && isCardClosed(parent)) {
+      } else if (open && (isCardClosed(parent) || parent.stopping)) {
         danglingSubcards.push(card.cardId);
       }
     }
@@ -179,7 +180,7 @@ export function validateCardRelations(
       const dep = byId.get(depId);
       if (!dep || depId === card.cardId) {
         if (open) missingDependencies.push(`${card.cardId}->${depId}`);
-      } else if (open && isCardClosed(dep)) {
+      } else if (open && (isCardClosed(dep) || dep.stopping)) {
         danglingDependents.push(card.cardId);
       }
     }
