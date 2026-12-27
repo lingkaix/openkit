@@ -69,6 +69,7 @@ import {
 import {
   isCardArchived,
   isCardClosed,
+  mentionOccurrenceId,
   readCard,
   readCards,
   readTaskLink,
@@ -710,7 +711,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
             mention.role !== mentionRoleKey
           )
             continue;
-          const occurrenceId = `mention:${entryItem.id}:card-role:${cardId}:${mention.role}`;
+          const occurrenceId = mentionOccurrenceId(entryItem.id, mention);
           const existingDelivery = readAgentDeliveryInTx(tx, occurrenceId);
           if (existingDelivery?.state === 'delivered' || existingDelivery?.state === 'refused') {
             continue;

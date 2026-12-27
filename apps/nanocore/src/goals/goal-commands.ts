@@ -77,6 +77,7 @@ import {
   changeCard,
   insertCard,
   isCardClosed,
+  mentionOccurrenceId,
   nextCardBoardOrder,
   readCard,
   readCards,
@@ -1701,7 +1702,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         if (mention.kind === 'person') continue;
         if (mention.kind === 'goal-holder') {
           deliverResolved({
-            occurrenceId: `mention:${itemId}:goal-holder`,
+            occurrenceId: mentionOccurrenceId(itemId, mention),
             sourceKind: 'mention',
             recipientThreadId: threadId,
             recipientAgentId: GOAL_COORDINATOR_AGENT_ID,
@@ -1723,7 +1724,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         const recipientAgentId = activeTurn?.turn.agentId ?? null;
         if (!recipientAgentId) continue;
         deliverResolved({
-          occurrenceId: `mention:${itemId}:card-role:${mention.cardId}:${mention.role}`,
+          occurrenceId: mentionOccurrenceId(itemId, mention),
           sourceKind: 'mention',
           recipientThreadId: activeRoleLink.threadId,
           recipientAgentId,

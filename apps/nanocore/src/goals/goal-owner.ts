@@ -1,3 +1,4 @@
+import { responsibleUserIdForActor } from '@openkit/protocol';
 import {
   GoalBoardChangeProposalSchema,
   type GoalRecord,
@@ -17,8 +18,14 @@ import {
 import { type GoalRow, readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import { readAgentDeliveriesInTx } from '../turns/agent-delivery-operations.js';
 import { checkGoalBoard } from './goal-board-check.js';
-import { readCards, readGoalConversationThreadIds, readTaskLinks } from './goal-cards.js';
+import {
+  mentionOccurrenceId,
+  readCards,
+  readGoalConversationThreadIds,
+  readTaskLinks,
+} from './goal-cards.js';
 import { verifyUpstreamInputInTx } from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
@@ -40,6 +47,74 @@ export function visibleGoal(tx: StorageReadTx, address: GoalAddress, caller: Sto
   const row = readGoal(tx, { workspaceId, goalId });
   if (!row || row.goal.threadId !== threadId) throw new StorageOperationRefusalError('not_found');
   return row;
+}
+
+/** Join existing receipts once, only for entries the sender may still see. */
+function senderMentions(
+  tx: StorageReadTx,
+  goal: Pick<GoalRecord, 'workspaceId' | 'threadId'>,
+  entries: ReturnType<typeof goalResults>['entries'],
+  tasks: GoalView['tasks'],
+  links: ReturnType<typeof readTaskLinks>,
+  userId: string
+): NonNullable<GoalView['mentionDeliveries']> {
+  type Mention = NonNullable<GoalView['mentionDeliveries']>[number];
+  const sources = new Map<string, Pick<Mention, 'itemId' | 'mention'>>();
+  for (const { id: itemId, goalEntry: entry } of entries) {
+    if (!entry || entry.kind === 'unknown' || responsibleUserIdForActor(entry.author) !== userId)
+      continue;
+    for (const mention of entry.mentions ?? []) {
+      if (mention.kind === 'person') continue;
+      sources.set(mentionOccurrenceId(itemId, mention), { itemId, mention });
+    }
+  }
+  if (!sources.size) return [];
+  const receipts = readAgentDeliveriesInTx(tx, [...sources.keys()]);
+  const readable = new Set([goal.threadId]);
+  const visible = new Map(tasks.map((task) => [task.threadId, task]));
+  const unprovenVacancies = new Set<string>();
+  for (const link of links) {
+    const task = visible.get(link.threadId);
+    if (task && !task.missing) readable.add(task.threadId);
+    // A hidden or missing holder cannot prove that the role is vacant.
+    if (
+      !task ||
+      task.missing ||
+      !task.turns.length ||
+      task.turns.some((turn) => turn.status === 'running' || turn.status === 'pending')
+    )
+      unprovenVacancies.add(`${link.cardId}:${link.role === 'reviewer' ? 'reviewer' : 'holder'}`);
+  }
+  return Array.from(sources, ([key, source]): Mention => {
+    const receipt = receipts.get(key);
+    const { itemId, mention } = source;
+    if (!receipt) {
+      const vacant =
+        mention.kind === 'card-role' && !unprovenVacancies.has(`${mention.cardId}:${mention.role}`);
+      return { ...source, state: vacant ? 'waiting' : 'unknown' };
+    }
+    if (
+      receipt.workspaceId !== goal.workspaceId ||
+      receipt.source.kind !== 'mention' ||
+      receipt.source.sourceRef !== `item:${itemId}` ||
+      receipt.authorizationRef.targetId !== itemId ||
+      receipt.authorizationRef.ownerKind !== 'work-item' ||
+      receipt.contentRef !== receipt.source.sourceRef
+    )
+      return { ...source, state: 'unknown' };
+    if (receipt.state === 'delivered') {
+      if (!receipt.recipientTurnId || !receipt.consumedInputDigest)
+        return { ...source, state: 'unknown' };
+      return {
+        ...source,
+        state: 'received',
+        ...(readable.has(receipt.recipientThreadId)
+          ? { recipientAgentId: receipt.recipientAgentId }
+          : {}),
+      };
+    }
+    return { ...source, state: receipt.state === 'queued' ? 'waiting' : receipt.state };
+  });
 }
 
 /** The Goal view projects stored records and derived board status under caller audience checks. */
@@ -211,6 +286,11 @@ export function projectGoal(
     cards,
     ...(inputsAtRevision ? { inputsAtRevision } : {}),
     conversationThreadIds,
+    ...(caller.kind === 'user' && !outputThreadId
+      ? {
+          mentionDeliveries: senderMentions(tx, goal, results.entries, tasks, links, caller.userId),
+        }
+      : {}),
     tasks,
     requests,
     board,

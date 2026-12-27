@@ -17,6 +17,7 @@ import { ActorRefSchema, UserActorRefSchema } from './actor.js';
 import {
   GoalBoardChangeOpSchema,
   GoalPinnedArtifactRefSchema,
+  GoalRoleMentionSchema,
   GoalTaskRoleSchema,
 } from './goal-records.js';
 import { RetainedKnowledgeMaintenanceOutcomeSchema } from './knowledge-notebook.js';
@@ -323,18 +324,7 @@ const GoalEntryTextSchema = z.string().trim().min(1).max(16_000);
 
 /** Stable mention target: Goal holder, a card role, or a person — never a transient agent instance. */
 export const GoalMentionTargetSchema = z.discriminatedUnion('kind', [
-  z
-    .object({
-      kind: z.literal('goal-holder'),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('card-role'),
-      cardId: GoalEntryIdSchema,
-      role: z.enum(['holder', 'reviewer']),
-    })
-    .strict(),
+  ...GoalRoleMentionSchema.options,
   z
     .object({
       kind: z.literal('person'),
