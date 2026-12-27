@@ -2490,7 +2490,8 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       runInAdmission(
         fixture.dataRoot,
         fixture.workspaceId,
-        async () => makeSnapshot(userId, ctx.actor.kind === 'session' ? ctx.actor.sessionId : ''),
+        async () =>
+          makeSnapshot(userId, ctx.actor.kind === 'session' ? (ctx.actor.sessionId ?? '') : ''),
         () => search({ workspaceId: fixture.workspaceId, query: 'lantern', context: ctx })
       );
 
