@@ -172,6 +172,7 @@ function createSession({
               return currentData ? basisOf({ kind: 'pair-propose' }, view(currentData)) : null;
             })()
           : null;
+      const doneMessage = typeof request.done === 'function' ? request.done(answer) : request.done;
       settle = ({ draft, secrets }) => ({
         secrets: answer && 'value' in answer ? [...secrets, answer] : secrets,
         draft:
@@ -197,7 +198,7 @@ function createSession({
           message:
             fromDialog && reSetupAfterClose && nextProposeBasis
               ? 'Pair closed. Confirm the new proposal below; both members must confirm again.'
-              : request.done,
+              : doneMessage,
         },
       });
     } catch (error) {

@@ -433,7 +433,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     });
     expect(blockedSend.isError).toBe(true);
 
-    // 6. Alice proposes renewal (limit 4), cancels that proposal safely (active pair stays open!),
+    // 6. Alice proposes renewal (limit 4), cancels that proposal safely (existing pair unchanged),
     // then proposes limit 3, Bob accepts, 409 channel_messages_pending blocks while waiting AND claimed,
     // and succeeds after Alice's agent collects and acknowledges Bob's message.
     await alicePage.getByRole('button', { name: 'Refresh' }).click();
@@ -453,7 +453,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     const cancelRenewalDialog = alicePage.getByRole('dialog');
     await expect(
       cancelRenewalDialog.getByText(
-        'Cancelling this renewal proposal ends the proposal only. The active pair stays open.'
+        'Cancelling this renewal proposal ends the proposal only. The existing pair is unchanged.'
       )
     ).toBeVisible();
     await cancelRenewalDialog.getByRole('button', { name: 'Cancel proposal' }).click();
@@ -641,6 +641,10 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await bobPage.getByRole('button', { name: /^Actions for desktop pair/ }).click();
     await expect(bobPage.getByRole('menuitem', { name: 'Pause' })).toHaveCount(0);
     await bobPage.getByRole('menuitem', { name: 'Resume' }).click();
+    await expect(
+      bobPage.getByText('Your pause was lifted. The other member still has this pair paused.')
+    ).toBeVisible();
+    await expect(bobPage.getByText('Pair resumed.')).toHaveCount(0);
     await expect(
       bobPage.getByText('Paused by the other member. Only they can lift their pause.')
     ).toBeVisible();

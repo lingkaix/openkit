@@ -397,7 +397,13 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     await update('resume');
     expect((await update('resume')).pair).toMatchObject({
       pausedBy: 'neither',
-      problem: expect.any(String),
+      state: 'paused',
+      problem:
+        'Access for this pair was ended. Use Restore access to restore it without changing active pauses or the remaining send limit.',
+    });
+    expect((await invoke('channel.pair-list', {}, asPeer)).pairs[0]).toMatchObject({
+      problem:
+        'Access for this pair was ended. The pair owner must use Restore access to restore it without changing active pauses or the remaining send limit.',
     });
     await expect(update('restore-authority', asPeer)).rejects.toMatchObject({ status: 403 });
     expect(
@@ -407,6 +413,36 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
         )
         .get()
     ).toEqual({ n: 0 });
+    // Expired authority also directs to owner Restore access (never Renew/Resume).
+    expect(
+      fixture.core
+        .prepare(
+          "UPDATE openkit_access_tokens SET status='active', revoked_at=NULL, expires_at=? WHERE principal_ref_json IS NOT NULL"
+        )
+        .run('2020-01-01T00:00:00.000Z').changes
+    ).toBe(1);
+    expect((await invoke('channel.pair-list', {}, asOwner)).pairs[0]).toMatchObject({
+      problem:
+        'Access for this pair has expired. Use Restore access to restore it without changing active pauses or the remaining send limit.',
+    });
+    expect((await invoke('channel.pair-list', {}, asPeer)).pairs[0]).toMatchObject({
+      problem:
+        'Access for this pair has expired. The pair owner must use Restore access to restore it without changing active pauses or the remaining send limit.',
+    });
+    // Missing/unfinished authority directs to owner Restore access (never Resume).
+    expect(
+      fixture.core
+        .prepare('DELETE FROM openkit_access_tokens WHERE principal_ref_json IS NOT NULL')
+        .run().changes
+    ).toBe(1);
+    expect((await invoke('channel.pair-list', {}, asOwner)).pairs[0]).toMatchObject({
+      problem:
+        'The last access change was not finished. Use Restore access to restore it without changing active pauses or the remaining send limit.',
+    });
+    expect((await invoke('channel.pair-list', {}, asPeer)).pairs[0]).toMatchObject({
+      problem:
+        'The last access change was not finished. The pair owner must use Restore access to restore it without changing active pauses or the remaining send limit.',
+    });
     await update('pause', asPeer);
     expect((await update('restore-authority')).pair).toMatchObject({
       binding,

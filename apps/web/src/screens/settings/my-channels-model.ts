@@ -475,6 +475,46 @@ export function basisOf(target: Target, view: View): string | null {
   }
 }
 
+/** Computes the eligible local desktop grants and initial default for a desktop pair dialog target. */
+export function defaultDesktopGrantId(target: Target, view: View, workspaceId: string): string {
+  const { list } = view;
+  const pair = 'pair' in target ? list.pairs.find(({ id }) => id === target.pair) : undefined;
+  const offer = 'offer' in target ? list.offers.find(({ id }) => id === target.offer) : undefined;
+  const rawEligibleGrants = workspaceId ? grantsForWorkspace(view.grants, workspaceId) : [];
+  const eligibleGrants = offer
+    ? rawEligibleGrants.filter((grant) => grant.id !== offer.first.grant)
+    : rawEligibleGrants;
+  if (pair && eligibleGrants.some((grant) => grant.id === pairMyEnd(pair, view.user).grant)) {
+    return pairMyEnd(pair, view.user).grant;
+  }
+  return eligibleGrants.length === 1 ? eligibleGrants[0]!.id : '';
+}
+
+/**
+ * Pins the reviewed desktop grant (and lone Workspace on propose) into `entered` when opening a
+ * desktop pair dialog so a later credential refresh can never silently swap to a different grant.
+ */
+export function initialEntered(target: Target, view: View, credentialsReady = true): Entered {
+  if (target.kind === 'pair-accept') {
+    const offer = view.list.offers.find(({ id }) => id === target.offer);
+    if (!offer || !credentialsReady) return {};
+    return { grantId: defaultDesktopGrantId(target, view, offer.workspaceId) };
+  }
+  if (target.kind === 'pair-renew') {
+    const pair = view.list.pairs.find(({ id }) => id === target.pair);
+    if (!pair || !credentialsReady) return {};
+    return { grantId: defaultDesktopGrantId(target, view, pair.workspaceId) };
+  }
+  if (target.kind === 'pair-propose') {
+    const workspaceId = view.workspaces.length === 1 ? view.workspaces[0]!.id : '';
+    if (!workspaceId) return {};
+    return credentialsReady
+      ? { workspaceId, grantId: defaultDesktopGrantId(target, view, workspaceId) }
+      : { workspaceId };
+  }
+  return {};
+}
+
 /** The complete content of a dialog: the entries of the person over the values of the newest list. */
 export function valuesOf(target: Target, entered: Entered, view: View) {
   const { list } = view;
@@ -513,14 +553,10 @@ export function valuesOf(target: Target, entered: Entered, view: View) {
   const eligibleGrants = offer
     ? rawEligibleGrants.filter((grant) => grant.id !== offer.first.grant)
     : rawEligibleGrants;
-  const defaultGrantId =
-    pair && eligibleGrants.some((grant) => grant.id === pairMyEnd(pair, view.user).grant)
-      ? pairMyEnd(pair, view.user).grant
-      : eligibleGrants.length === 1
-        ? eligibleGrants[0]!.id
-        : '';
-  const chosenGrantId = entered.grantId !== undefined ? entered.grantId : defaultGrantId;
+  const defaultGrantId = defaultDesktopGrantId(target, view, workspaceId);
+  const chosenGrantId = entered.grantId ?? '';
   const grantId = eligibleGrants.some((grant) => grant.id === chosenGrantId) ? chosenGrantId : '';
+  const grantUnavailable = Boolean(entered.grantId) && grantId === '';
 
   return {
     name: entered.name ?? edited?.name ?? '',
@@ -538,7 +574,9 @@ export function valuesOf(target: Target, entered: Entered, view: View) {
     workspaceId,
     peerUserId,
     eligibleGrants,
+    defaultGrantId,
     grantId,
+    grantUnavailable,
     // Never pre-fill a send limit; the person always types it explicitly.
     sendLimit: entered.sendLimit ?? '',
   };
@@ -565,18 +603,15 @@ export const belongs = (secret: Secret, { channels, connections }: ChannelList) 
       );
 
 type Options = { readonly signal: AbortSignal };
+export type RequestAnswer =
+  | Secret
+  | { readonly id: string }
+  | { readonly offer: DesktopOffer }
+  | { readonly pair: DesktopPair }
+  | null;
 export interface Request {
-  readonly done: string;
-  readonly run: (
-    operations: Operations,
-    options: Options
-  ) => Promise<
-    | Secret
-    | { readonly id: string }
-    | { readonly offer: DesktopOffer }
-    | { readonly pair: DesktopPair }
-    | null
-  >;
+  readonly done: string | ((answer: RequestAnswer) => string);
+  readonly run: (operations: Operations, options: Options) => Promise<RequestAnswer>;
 }
 
 const opened = async (call: ReturnType<Operations['channel.open']>): Promise<Secret | null> => {
@@ -712,7 +747,18 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
       case 'pair-resume':
         if (!canResumePair(pair)) return null;
         return {
-          done: 'Pair resumed.',
+          done: (answer) => {
+            const updated = answer && 'pair' in answer ? answer.pair : null;
+            if (!updated) return 'Your pause was lifted.';
+            if (updated.pausedBy === 'peer' || updated.pausedBy === 'both') {
+              return 'Your pause was lifted. The other member still has this pair paused.';
+            }
+            if (updated.state !== 'open') {
+              return 'Your pause was lifted. Access still needs to be restored before the pair can be used.';
+            }
+            if (updated.problem !== null) return 'Your pause was lifted.';
+            return 'Pair resumed.';
+          },
           run: (operations, options) =>
             operations['channel.pair-update'](
               { id: pair.id, binding: pair.binding, change: { kind: 'resume' } },

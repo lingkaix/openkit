@@ -21,6 +21,7 @@ import {
   type DesktopGrant,
   type DesktopOffer,
   type DesktopPair,
+  defaultDesktopGrantId,
   type Entered,
   grantLabel,
   grantsForWorkspace,
@@ -128,8 +129,8 @@ function PairDisclosures() {
       <p>
         OpenKit shows a message to the receiving agent at most once and removes the text when
         receipt is confirmed, delivery is refused, or the pair closes. If delivery is not known,
-        OpenKit keeps the text until the outcome is known or the pair closes. Receipts keep a
-        digest, not the text.
+        OpenKit keeps the text until the outcome is known or the pair closes. OpenKit keeps a record
+        that a message was sent, without its text.
       </p>
       <p>Changing either agent or the limit requires both of you to confirm again.</p>
     </div>
@@ -221,7 +222,7 @@ export function DesktopPairFacts({
       {exhausted ? (
         <p className="text-notice-fg">
           The agents have used all the sends. Both members must confirm a new limit to continue.
-          Collecting pending messages is still allowed.
+          {!paused && pair.problem === null ? ' Collecting pending messages is still allowed.' : ''}
         </p>
       ) : null}
       {pair.uncertain > 0 ? (
@@ -468,6 +469,7 @@ function AgentGrantPicker({
   grants,
   totalGrants,
   value,
+  staleSelection = false,
   credentials,
   frozen,
   onChange,
@@ -475,6 +477,7 @@ function AgentGrantPicker({
   readonly grants: readonly DesktopGrant[];
   readonly totalGrants: number;
   readonly value: string;
+  readonly staleSelection?: boolean;
   readonly credentials: CredentialsState;
   readonly frozen: boolean;
   readonly onChange: (grantId: string) => void;
@@ -502,16 +505,24 @@ function AgentGrantPicker({
     );
   }
   return (
-    <RadioGroup
-      label="Your desktop agent"
-      value={value}
-      onChange={onChange}
-      isDisabled={frozen}
-      items={grants.map((grant) => ({
-        id: grant.id,
-        label: grantLabel(grant),
-      }))}
-    />
+    <div className="flex flex-col gap-2">
+      {staleSelection ? (
+        <InlineAlert
+          variant="notice"
+          message="Your selected desktop agent is no longer available. Choose an available desktop agent."
+        />
+      ) : null}
+      <RadioGroup
+        label="Your desktop agent"
+        value={value}
+        onChange={onChange}
+        isDisabled={frozen}
+        items={grants.map((grant) => ({
+          id: grant.id,
+          label: grantLabel(grant),
+        }))}
+      />
+    </div>
   );
 }
 
@@ -586,6 +597,24 @@ export function DesktopPairFields({
     onValidityChange(isReady);
   }, [isReady, onValidityChange]);
 
+  useEffect(() => {
+    if (
+      (kind === 'pair-accept' || kind === 'pair-renew' || kind === 'pair-propose') &&
+      credentials.status === 'ready' &&
+      values.workspaceId !== '' &&
+      entered.grantId === undefined
+    ) {
+      onEnter({ grantId: values.defaultGrantId });
+    }
+  }, [
+    credentials.status,
+    entered.grantId,
+    kind,
+    onEnter,
+    values.defaultGrantId,
+    values.workspaceId,
+  ]);
+
   if (kind === 'pair-close') {
     return (
       <>
@@ -643,7 +672,7 @@ export function DesktopPairFields({
         ) : null}
         <p>
           {offer?.replacesId
-            ? 'Cancelling this renewal proposal ends the proposal only. The active pair stays open.'
+            ? 'Cancelling this renewal proposal ends the proposal only. The existing pair is unchanged.'
             : 'Cancelling this proposal ends it before any pair is activated.'}
         </p>
       </>
@@ -683,6 +712,7 @@ export function DesktopPairFields({
           grants={values.eligibleGrants}
           totalGrants={view.grants.length}
           value={values.grantId}
+          staleSelection={values.grantUnavailable}
           credentials={credentials}
           frozen={frozen}
           onChange={(grantId) => onEnter({ grantId })}
@@ -738,7 +768,16 @@ export function DesktopPairFields({
           <RadioGroup
             label="Workspace"
             value={values.workspaceId}
-            onChange={(workspaceId) => onEnter({ workspaceId, peerUserId: '', grantId: undefined })}
+            onChange={(workspaceId) =>
+              onEnter({
+                workspaceId,
+                peerUserId: '',
+                grantId:
+                  credentials.status === 'ready'
+                    ? defaultDesktopGrantId(target, view, workspaceId)
+                    : undefined,
+              })
+            }
             isDisabled={frozen}
             items={view.workspaces.map((workspace) => ({
               id: workspace.id,
@@ -782,6 +821,7 @@ export function DesktopPairFields({
           grants={values.workspaceId ? values.eligibleGrants : view.grants}
           totalGrants={view.grants.length}
           value={values.grantId}
+          staleSelection={values.grantUnavailable}
           credentials={credentials}
           frozen={frozen}
           onChange={(grantId) => onEnter({ grantId })}

@@ -33,6 +33,7 @@ import {
   connectionLabel,
   connectionOf,
   eligibleDesktopGrants,
+  initialEntered,
   isCloseAction,
   isListOf,
   type Secret,
@@ -305,7 +306,12 @@ function MyChannels({
       session.send({ target, basis, entered: {} });
     else
       session.update(() => ({
-        draft: { target, basis, entered: {}, refusal: null },
+        draft: {
+          target,
+          basis,
+          entered: initialEntered(target, view, credentialsState.status === 'ready'),
+          refusal: null,
+        },
         notice: null,
       }));
   };

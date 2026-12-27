@@ -47,10 +47,18 @@ type DesktopPairView = OperationOutput<'channel.pair-list'>['pairs'][number];
 type DesktopOfferView = OperationOutput<'channel.pair-list'>['offers'][number];
 
 const REFUSED_WORKSPACE = 'This Workspace does not allow Channels.';
-const EXPIRED = 'Your approval of this Channel has expired. Renew it to use the Channel again.';
-const ENDED = 'The access of this Channel was ended. Resume the Channel to use it again.';
-const UNFINISHED =
-  'The last change was not finished. Resume the Channel, or make the change again.';
+const EXPIRED_OWNER =
+  'Access for this pair has expired. Use Restore access to restore it without changing active pauses or the remaining send limit.';
+const EXPIRED_OTHER =
+  'Access for this pair has expired. The pair owner must use Restore access to restore it without changing active pauses or the remaining send limit.';
+const ENDED_OWNER =
+  'Access for this pair was ended. Use Restore access to restore it without changing active pauses or the remaining send limit.';
+const ENDED_OTHER =
+  'Access for this pair was ended. The pair owner must use Restore access to restore it without changing active pauses or the remaining send limit.';
+const UNFINISHED_OWNER =
+  'The last access change was not finished. Use Restore access to restore it without changing active pauses or the remaining send limit.';
+const UNFINISHED_OTHER =
+  'The last access change was not finished. The pair owner must use Restore access to restore it without changing active pauses or the remaining send limit.';
 const LIMIT_REACHED =
   'The agents have used all the sends. Both members must confirm a new limit to continue.';
 
@@ -121,7 +129,8 @@ const projectOffer = (offer: PendingDesktopOffer): DesktopOfferView => ({
 function desktopTokenAuthority(
   pair: DesktopPair,
   tokens: readonly OpenKitAccessTokenRecord[],
-  now = new Date()
+  now = new Date(),
+  isOwner = false
 ): {
   readonly isUsable: boolean;
   readonly expiresAt: string | null;
@@ -146,9 +155,23 @@ function desktopTokenAuthority(
   const isLast = latest !== undefined && latest === tokens[0];
   const state = latest && evaluateOpenKitAccessTokenUsability(latest, now);
   if (isLast && state?.usable === false && state.reason === 'expired') {
-    return { isUsable: false, expiresAt: latest.expiresAt, problem: EXPIRED };
+    return {
+      isUsable: false,
+      expiresAt: latest.expiresAt,
+      problem: isOwner ? EXPIRED_OWNER : EXPIRED_OTHER,
+    };
   }
-  return { isUsable: false, expiresAt: null, problem: isLast ? ENDED : UNFINISHED };
+  return {
+    isUsable: false,
+    expiresAt: null,
+    problem: isLast
+      ? isOwner
+        ? ENDED_OWNER
+        : ENDED_OTHER
+      : isOwner
+        ? UNFINISHED_OWNER
+        : UNFINISHED_OTHER,
+  };
 }
 
 type EndCheck =
@@ -359,13 +382,13 @@ export function createDesktopPairOperations({
     const target = await workspaceTarget(dataRoot, workspaceId, { access, signal });
     const tokens = await readChannelTokens(dataRoot, { owner: pair.owner, channel: pair.id });
     const now = new Date();
-    const tokenAuth = desktopTokenAuthority(pair, tokens, now);
+    const tokenAuth = desktopTokenAuthority(pair, tokens, now, false);
     if (!tokenAuth.isUsable) {
       return {
         ok: false,
         definitive: false,
         status: 403,
-        message: tokenAuth.problem ?? ENDED,
+        message: tokenAuth.problem ?? ENDED_OTHER,
       };
     }
 
@@ -451,7 +474,7 @@ export function createDesktopPairOperations({
     ]);
     const usage = unwrapDesktop(usageRaw);
     const now = new Date();
-    const tokenAuth = desktopTokenAuthority(pair, tokens, now);
+    const tokenAuth = desktopTokenAuthority(pair, tokens, now, pair.owner === actor.userId);
     const endProblem = await withWorkerWorkspaceMembership(
       admission,
       {

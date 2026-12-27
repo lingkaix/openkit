@@ -8,18 +8,23 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { surfaceById } from '../../app/surfaces';
-import { advanceAccountGeneration } from '../account/generation';
+import { accountGeneration, advanceAccountGeneration } from '../account/generation';
 import { accountAdmissionKey, useAccountMutation } from '../account/session';
 import { MyChannelsScreen } from './MyChannelsScreen';
-import type {
-  Channel,
-  ChannelList,
-  Connection,
-  CredentialList,
-  DesktopOffer,
-  DesktopPair,
-  PairList,
-  WorkspaceMemberList,
+import {
+  type Channel,
+  type ChannelList,
+  type Connection,
+  type CredentialList,
+  type DesktopOffer,
+  type DesktopPair,
+  eligibleDesktopGrants,
+  initialEntered,
+  type PairList,
+  requestOf,
+  valuesOf,
+  viewOf,
+  type WorkspaceMemberList,
 } from './my-channels-model';
 
 const ME = allocateEntityId('usr');
@@ -1282,6 +1287,9 @@ describe('My channels', () => {
       expect(dialog().getByText(/Enter a whole number of at least 1/)).toBeVisible();
       expect(dialog().getByRole('button', { name: 'Propose pair' })).toBeDisabled();
 
+      expect(
+        dialog().getByText(/OpenKit keeps a record that a message was sent, without its text\./)
+      ).toBeVisible();
       await page.user.clear(limitField);
       await page.user.type(limitField, '2');
       await send(page, 'Propose pair');
@@ -1439,7 +1447,7 @@ describe('My channels', () => {
       expect(await screen.findByText('Sends remaining: 0 of 2.')).toBeVisible();
       expect(
         screen.getByText(
-          /The agents have used all the sends\. Both members must confirm a new limit/
+          /The agents have used all the sends\. Both members must confirm a new limit to continue\. Collecting pending messages is still allowed\./
         )
       ).toBeVisible();
       expect(
@@ -1483,6 +1491,7 @@ describe('My channels', () => {
       await page.become({
         pairs: [{ ...exhaustedUncertain, state: 'paused', pausedBy: 'you' }],
       });
+      expect(screen.queryByText(/Collecting pending messages is still allowed\./)).toBeNull();
       await choose(page, rowLabel, 'Close this pair');
       expect(
         dialog().getByText(
@@ -1517,7 +1526,7 @@ describe('My channels', () => {
       await press(page, /^Cancel proposal:/);
       expect(
         dialog().getByText(
-          'Cancelling this renewal proposal ends the proposal only. The active pair stays open.'
+          'Cancelling this renewal proposal ends the proposal only. The existing pair is unchanged.'
         )
       ).toBeVisible();
       await send(page, 'Cancel proposal');
@@ -1583,7 +1592,8 @@ describe('My channels', () => {
             ...openPair,
             state: 'paused',
             pausedBy: 'neither',
-            problem: 'The access of this Channel was ended. Resume the Channel to use it again.',
+            problem:
+              'Access for this pair was ended. Use Restore access to restore it without changing active pauses or the remaining send limit.',
           },
         ],
       });
@@ -1714,6 +1724,247 @@ describe('My channels', () => {
       expect(
         await screen.findByText('It is not known whether all remaining message text was removed.')
       ).toBeVisible();
+    });
+
+    it('pins the reviewed desktop grant across credential refreshes on accept, propose, and renew (A-COM-39, A-COM-17)', async () => {
+      const incoming: DesktopOffer = {
+        ...pendingOffer,
+        owner: SOMEBODY,
+        first: { user: SOMEBODY, grant: PEER_GRANT },
+        peerUser: ME,
+      };
+      const grantAItem = accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!]);
+      const grantBItem = accessTokenItem(MY_OTHER_GRANT, ME, 'workspace', [ALPHA!]);
+      const viewA = viewOf(
+        { ...listOf({ channels: [] }), pairs: [openPair], offers: [incoming] },
+        [{ id: ALPHA!, name: 'Alpha' }],
+        ME,
+        eligibleDesktopGrants([grantAItem], ME)
+      );
+      const viewB = viewOf(
+        { ...listOf({ channels: [] }), pairs: [openPair], offers: [incoming] },
+        [{ id: ALPHA!, name: 'Alpha' }],
+        ME,
+        eligibleDesktopGrants([grantBItem], ME)
+      );
+      const viewAB = viewOf(
+        { ...listOf({ channels: [] }), pairs: [openPair], offers: [incoming] },
+        [{ id: ALPHA!, name: 'Alpha' }],
+        ME,
+        eligibleDesktopGrants([grantAItem, grantBItem], ME)
+      );
+
+      // Direct model guard: empty entries never silently submit a refreshed grant; pinned A fails closed on B and keeps A on [A, B].
+      const acceptTarget = { kind: 'pair-accept' as const, offer: incoming.id };
+      expect(valuesOf(acceptTarget, {}, viewA).grantId).toBe('');
+      expect(requestOf(acceptTarget, {}, viewB)).toBeNull();
+      const pinnedAccept = initialEntered(acceptTarget, viewA, true);
+      expect(pinnedAccept).toEqual({ grantId: MY_GRANT });
+      expect(requestOf(acceptTarget, pinnedAccept, viewB)).toBeNull();
+      expect(valuesOf(acceptTarget, pinnedAccept, viewB).grantUnavailable).toBe(true);
+      expect(requestOf(acceptTarget, pinnedAccept, viewAB)).not.toBeNull();
+      expect(requestOf(acceptTarget, { grantId: MY_OTHER_GRANT }, viewB)).not.toBeNull();
+
+      // Mounted pair-accept: swap credentials A -> B right with pressing Accept; nothing sent until B is reviewed and chosen.
+      const acceptPage = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [], offers: [incoming] },
+        credentials: { items: [grantAItem], canManageServerCredentials: false },
+      });
+      const renderedAccept = acceptPage.show();
+      await unlocked();
+      await press(acceptPage, /^Accept pair:/);
+      expect(dialog().getByRole('radio', { name: new RegExp(MY_GRANT) })).toBeChecked();
+      const acceptCredKey = ['settings', 'my-channels-credentials', accountGeneration(), ME];
+      acceptPage.core.credentials.mockResolvedValue({
+        items: [grantBItem],
+        canManageServerCredentials: false,
+      });
+      acceptPage.queryClient.setQueryData(acceptCredKey, {
+        items: [grantBItem],
+        canManageServerCredentials: false,
+      });
+      await acceptPage.user.click(dialog().getByRole('button', { name: 'Accept pair' }));
+      expect(acceptPage.core.pairAccept).not.toHaveBeenCalled();
+      expect(
+        await dialog().findByText(
+          'Your selected desktop agent is no longer available. Choose an available desktop agent.'
+        )
+      ).toBeVisible();
+      expect(dialog().getByRole('radio', { name: new RegExp(MY_OTHER_GRANT) })).not.toBeChecked();
+      await acceptPage.user.click(
+        dialog().getByRole('radio', { name: new RegExp(MY_OTHER_GRANT) })
+      );
+      await send(acceptPage, 'Accept pair');
+      expect(acceptPage.core.pairAccept).toHaveBeenCalledWith(
+        expect.objectContaining({ grantId: MY_OTHER_GRANT }),
+        expect.anything()
+      );
+      renderedAccept.unmount();
+
+      // Mounted pair-propose: swap credentials A -> B right with pressing Propose pair.
+      const proposePage = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        credentials: { items: [grantAItem], canManageServerCredentials: false },
+        members: { [ALPHA!]: activeMembers(ALPHA!) },
+      });
+      const renderedPropose = proposePage.show();
+      await unlocked();
+      await press(proposePage, 'Connect two desktop agents');
+      await proposePage.user.click(await dialog().findByRole('radio', { name: SOMEBODY }));
+      await proposePage.user.type(dialog().getByLabelText('Total sends before renewal'), '3');
+      const proposeCredKey = ['settings', 'my-channels-credentials', accountGeneration(), ME];
+      proposePage.core.credentials.mockResolvedValue({
+        items: [grantBItem],
+        canManageServerCredentials: false,
+      });
+      proposePage.queryClient.setQueryData(proposeCredKey, {
+        items: [grantBItem],
+        canManageServerCredentials: false,
+      });
+      await proposePage.user.click(dialog().getByRole('button', { name: 'Propose pair' }));
+      expect(proposePage.core.pairPropose).not.toHaveBeenCalled();
+      await proposePage.user.click(
+        await dialog().findByRole('radio', { name: new RegExp(MY_OTHER_GRANT) })
+      );
+      await send(proposePage, 'Propose pair');
+      expect(proposePage.core.pairPropose).toHaveBeenCalledWith(
+        expect.objectContaining({ grantId: MY_OTHER_GRANT, sendLimit: 3 }),
+        expect.anything()
+      );
+      renderedPropose.unmount();
+
+      // Mounted pair-renew: swap credentials A -> B right with pressing Propose new limit.
+      const renewPage = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [{ ...openPair, remaining: 0, used: 2 }], offers: [] },
+        credentials: { items: [grantAItem], canManageServerCredentials: false },
+      });
+      const renderedRenew = renewPage.show();
+      await unlocked();
+      await press(renewPage, /^Renew limit:/);
+      await renewPage.user.type(dialog().getByLabelText('Total sends before renewal'), '6');
+      const renewCredKey = ['settings', 'my-channels-credentials', accountGeneration(), ME];
+      renewPage.core.credentials.mockResolvedValue({
+        items: [grantBItem],
+        canManageServerCredentials: false,
+      });
+      renewPage.queryClient.setQueryData(renewCredKey, {
+        items: [grantBItem],
+        canManageServerCredentials: false,
+      });
+      await renewPage.user.click(dialog().getByRole('button', { name: 'Propose new limit' }));
+      expect(renewPage.core.pairPropose).not.toHaveBeenCalled();
+      await renewPage.user.click(
+        await dialog().findByRole('radio', { name: new RegExp(MY_OTHER_GRANT) })
+      );
+      await send(renewPage, 'Propose new limit');
+      expect(renewPage.core.pairPropose).toHaveBeenCalledWith(
+        expect.objectContaining({
+          grantId: MY_OTHER_GRANT,
+          replacesId: openPair.id,
+          replacesBinding: openPair.binding,
+          sendLimit: 6,
+        }),
+        expect.anything()
+      );
+      renderedRenew.unmount();
+
+      // Explicit selection stays intact when another unrelated grant disappears.
+      const keepPage = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [], offers: [incoming] },
+        credentials: { items: [grantAItem, grantBItem], canManageServerCredentials: false },
+      });
+      keepPage.show();
+      await unlocked();
+      await press(keepPage, /^Accept pair:/);
+      await keepPage.user.click(dialog().getByRole('radio', { name: new RegExp(MY_GRANT) }));
+      const keepCredKey = ['settings', 'my-channels-credentials', accountGeneration(), ME];
+      keepPage.core.credentials.mockResolvedValue({
+        items: [grantAItem],
+        canManageServerCredentials: false,
+      });
+      await act(async () => {
+        keepPage.queryClient.setQueryData(keepCredKey, {
+          items: [grantAItem],
+          canManageServerCredentials: false,
+        });
+      });
+      await send(keepPage, 'Accept pair');
+      expect(keepPage.core.pairAccept).toHaveBeenCalledWith(
+        expect.objectContaining({ grantId: MY_GRANT }),
+        expect.anything()
+      );
+    });
+
+    it('reports truthful pause-lift outcomes and withholds collection notice when access is unavailable (A-COM-18, A-COM-20)', async () => {
+      const rowLabel = `desktop pair with ${SOMEBODY} in Workspace named Alpha`;
+      const pausedByBoth: DesktopPair = {
+        ...openPair,
+        state: 'paused',
+        pausedBy: 'both',
+      };
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [pausedByBoth], offers: [] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+      });
+      page.core.pairUpdate
+        .mockResolvedValueOnce({ pair: { ...openPair, state: 'paused', pausedBy: 'peer' } })
+        .mockResolvedValueOnce({
+          pair: {
+            ...openPair,
+            state: 'paused',
+            pausedBy: 'neither',
+            remaining: 0,
+            used: 2,
+            problem:
+              'Access for this pair was ended. Use Restore access to restore it without changing active pauses or the remaining send limit.',
+          },
+        })
+        .mockResolvedValueOnce({
+          pair: { ...openPair, state: 'open', pausedBy: 'neither', problem: null },
+        });
+      page.show();
+      await unlocked();
+
+      // Lifting own pause from 'both' leaves the peer hold active -> never says 'Pair resumed.'.
+      await choose(page, rowLabel, 'Resume');
+      expect(
+        await screen.findByText(
+          'Your pause was lifted. The other member still has this pair paused.'
+        )
+      ).toBeVisible();
+      expect(screen.queryByText('Pair resumed.')).toBeNull();
+
+      // Lifting own pause while access is ended reports that access still needs to be restored.
+      await page.become({
+        pairs: [
+          {
+            ...openPair,
+            state: 'paused',
+            pausedBy: 'you',
+            remaining: 0,
+            used: 2,
+            problem:
+              'Access for this pair was ended. Use Restore access to restore it without changing active pauses or the remaining send limit.',
+          },
+        ],
+      });
+      expect(screen.queryByText(/Collecting pending messages is still allowed\./)).toBeNull();
+      await choose(page, rowLabel, 'Resume');
+      expect(
+        await screen.findByText(
+          'Your pause was lifted. Access still needs to be restored before the pair can be used.'
+        )
+      ).toBeVisible();
+      expect(screen.queryByText('Pair resumed.')).toBeNull();
+
+      // Clearing the last hold on a usable pair still reports 'Pair resumed.'.
+      await page.become({
+        pairs: [{ ...openPair, state: 'paused', pausedBy: 'you', problem: null }],
+      });
+      await choose(page, rowLabel, 'Resume');
+      expect(await screen.findByText('Pair resumed.')).toBeVisible();
     });
 
     it('fails closed if Core returns a pair that does not belong to the signed-in person', async () => {
