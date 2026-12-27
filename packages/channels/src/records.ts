@@ -47,12 +47,18 @@ const pair = z.strictObject({
   id,
   binding: id,
   owner: id,
-  state: z.enum(['waiting', 'open', 'paused']),
   since: instant,
 });
-const programChannel = pair.extend({ ends: z.tuple([program, inside]) });
+const programChannel = pair.extend({
+  state: z.enum(['waiting', 'open', 'paused']),
+  ends: z.tuple([program, inside]),
+});
 const desktopPair = pair
-  .extend({ ends: z.tuple([desktop, desktop]), sendLimit: z.int().positive() })
+  .extend({
+    ends: z.tuple([desktop, desktop]),
+    sendLimit: z.int().positive(),
+    pausedBy: z.enum(['neither', 'first', 'second', 'both']),
+  })
   .refine(
     ({ owner, ends: [a, b] }) =>
       a.user === owner &&

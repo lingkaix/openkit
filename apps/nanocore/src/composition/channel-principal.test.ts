@@ -67,7 +67,11 @@ describe('Channel principal selection before admission', () => {
       'sha256:e7a37fd25456384a6cf5c3ae1424ba63ae41666ab2300206090d51eb5614afb5'
     );
     const pair: Channel = {
-      ...channel,
+      id: channel.id,
+      owner: channel.owner,
+      binding: channel.binding,
+      since: channel.since,
+      pausedBy: 'neither',
       ends: [
         {
           kind: 'desktop',
@@ -86,9 +90,11 @@ describe('Channel principal selection before admission', () => {
       ],
       sendLimit: 3,
     };
-    expect(channelBinding(pair).ends).toBe(
-      'sha256:b631926cd6b32b47df00436555a10100486bf488780380a45999ab9c9b1af36d'
-    );
+    for (const pausedBy of ['neither', 'first', 'second', 'both'] as const) {
+      expect(channelBinding({ ...pair, pausedBy }).ends).toBe(
+        'sha256:b631926cd6b32b47df00436555a10100486bf488780380a45999ab9c9b1af36d'
+      );
+    }
     expect(channelActor(pair, connection, at, [first], now)).toBeNull();
   });
 

@@ -173,6 +173,23 @@ export const channelMessageSourceOperations = defineOwnerStorageOperations('Chan
       deleteChannelMessageSourcesInTx(ctx.tx, input),
   },
 
+  hasText: {
+    ...shared,
+    kind: 'read',
+    op: 'channels.message-source.has-text',
+    validateInput: (payload: unknown): DeleteChannelPayload =>
+      parseWithCaller(DeleteChannelInputSchema, payload),
+    validateOutput: (value: unknown) => z.boolean().parse(value),
+    handler: (ctx: StorageReadContext, input: DeleteChannelPayload): boolean =>
+      Boolean(
+        ctx.tx.get(
+          'SELECT 1 FROM channel_message_sources WHERE workspace_id = ? AND channel_id = ? LIMIT 1',
+          input.workspaceId,
+          input.channelId
+        )
+      ),
+  },
+
   deleteChannel: {
     ...shared,
     kind: 'write',
@@ -257,6 +274,20 @@ export async function deleteChannelMessageSources(
     { signal }
   );
   return value;
+}
+
+export async function hasChannelMessageSourcesForPair(
+  dataRoot: string,
+  input: Omit<DeleteChannelPayload, 'caller'>,
+  signal?: AbortSignal
+): Promise<boolean> {
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'read', signal });
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    channelMessageSourceOperations.ops.hasText,
+    { ...input, caller: CORE_CALLER },
+    { signal }
+  );
 }
 
 export async function deleteChannelMessageSourcesForPair(

@@ -83,6 +83,7 @@ const desktopPairView = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   ends: z.tuple([desktopEndView, desktopEndView]),
   state: z.enum(['open', 'paused']),
+  pausedBy: z.enum(['neither', 'you', 'peer', 'both']),
   sendLimit: z.int().positive(),
   used: z.int().nonnegative(),
   remaining: z.int().nonnegative(),

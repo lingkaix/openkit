@@ -125,8 +125,8 @@ function tokenScope(inside: Inside) {
 /** The ends that a Token may stand for now. */
 function liveEnds({ channels, connections }: Records) {
   return channels.flatMap((channel) => {
-    if (channel.state === 'waiting') return [];
     if (!isProgramChannel(channel)) return [channelBinding(channel)];
+    if (channel.state === 'waiting') return [];
     const connection = connections.find(({ id }) => id === channel.ends[0].connection);
     return connection && channel.ends[0].outside ? [channelBinding(channel, connection)] : [];
   });

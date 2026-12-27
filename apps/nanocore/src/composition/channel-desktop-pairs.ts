@@ -31,6 +31,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   deleteChannelMessageSources,
   deleteChannelMessageSourcesForPair,
+  hasChannelMessageSourcesForPair,
   readChannelMessageSources,
   stageChannelMessageSource,
 } from './channel-message-sources.js';
@@ -63,6 +64,12 @@ const changed = (message = 'This Channel pair changed meanwhile. Look at it and 
 
 function mapDesktopProblem(problem: DesktopProblem): OperationError {
   switch (problem.refused) {
+    case 'paused':
+      return new OperationError(
+        'channel_pair_paused',
+        'A member has paused this pair. Each member who paused it must resume it before either end or the send limit can change.',
+        409
+      );
     case 'pending': {
       const { uncollected, unknown } = problem;
       return new OperationError(
@@ -390,6 +397,24 @@ export function createDesktopPairOperations({
     return { ok: true, generation: target.generation };
   }
 
+  async function memberEnd(pair: DesktopPair, actor: Actor) {
+    const end = pair.ends.find((e) => e.user === actor.userId);
+    if (!end) return null;
+    return withWorkerWorkspaceMembership(
+      admission,
+      {
+        ...workspaceAuthority(admission, actor),
+        mode: 'workspace',
+        workspaceId: end.workspace,
+        memberUserIds: [end.user],
+      },
+      () => {
+        if (currentMembershipId(admission, end.workspace, end.user) !== end.membership) return null;
+        return end === pair.ends[0] ? ('first' as const) : ('second' as const);
+      }
+    );
+  }
+
   async function projectPair(pair: DesktopPair, actor: Actor): Promise<DesktopPairView> {
     const [end0, end1] = pair.ends;
     const workspaceId = end0.workspace;
@@ -420,8 +445,14 @@ export function createDesktopPairOperations({
       }
     );
     const problem = tokenAuth.problem ?? endProblem;
-    const state: 'open' | 'paused' =
-      pair.state === 'open' && tokenAuth.isUsable ? 'open' : 'paused';
+    const mine = pair.owner === actor.userId ? 'first' : 'second';
+    const pausedBy: DesktopPairView['pausedBy'] =
+      pair.pausedBy === 'neither' || pair.pausedBy === 'both'
+        ? pair.pausedBy
+        : pair.pausedBy === mine
+          ? 'you'
+          : 'peer';
+    const state = pausedBy === 'neither' && tokenAuth.isUsable ? 'open' : 'paused';
     return {
       id: pair.id,
       binding: pair.binding,
@@ -432,6 +463,7 @@ export function createDesktopPairOperations({
         { user: end1.user, grant: end1.grant },
       ],
       state,
+      pausedBy,
       sendLimit: pair.sendLimit,
       used: usage.used,
       remaining: Math.max(0, pair.sendLimit - usage.used),
@@ -526,7 +558,13 @@ export function createDesktopPairOperations({
         ask('pair-offer-list', { user: actor.userId }),
       ]);
       return {
-        pairs: await Promise.all(pairs.map((pair) => projectPair(pair, actor))),
+        pairs: (
+          await Promise.all(
+            pairs.map(async (pair) =>
+              (await memberEnd(pair, actor)) ? projectPair(pair, actor) : null
+            )
+          )
+        ).filter((pair): pair is DesktopPairView => pair !== null),
         offers: offers.map(projectOffer),
       };
     },
@@ -669,22 +707,21 @@ export function createDesktopPairOperations({
     ): Promise<OperationOutput<'channel.pair-update'>> =>
       changePair(input.id, context, async (actor) => {
         const current = await findDesktopPairById(input.id);
-        if (
-          !current ||
-          (current.ends[0].user !== actor.userId && current.ends[1].user !== actor.userId)
-        ) {
-          throw notFound();
-        }
-        if (input.change.kind === 'pause') {
-          if (current.state === 'paused') return { pair: await projectPair(current, actor) };
-          const next: DesktopPair = { ...current, state: 'paused' };
+        if (!current) throw notFound();
+        const mine = await memberEnd(current, actor);
+        if (!mine) throw notFound();
+        const other = mine === 'first' ? 'second' : 'first';
+        const pause = input.change.kind === 'pause';
+        const heldByOther = current.pausedBy === other || current.pausedBy === 'both';
+        const pausedBy = pause ? (heldByOther ? 'both' : mine) : heldByOther ? other : 'neither';
+        if (pausedBy !== current.pausedBy) {
+          const next: DesktopPair = { ...current, pausedBy };
           unwrapDesktop(await ask('pair-change', { current, next }));
           return { pair: await projectPair(next, actor) };
         }
-        // Resume keeps exact binding and retained usage; only signed-in owner can re-grant an ended Token.
-        if (current.owner !== actor.userId) {
-          throw denied('Only the owner of this Channel pair can resume it.');
-        }
+        // Clearing a hold is never a Token grant. Only a separate owner resume can restore authority.
+        if (pause || heldByOther || current.owner !== actor.userId)
+          return { pair: await projectPair(current, actor) };
         const workspaceId = current.ends[0].workspace;
         if (runtimeConfig.refusesChannels(workspaceId)) throw invalid(REFUSED_WORKSPACE);
         await withWorkerWorkspaceMembership(
@@ -705,38 +742,23 @@ export function createDesktopPairOperations({
           }
         );
 
-        const next: DesktopPair = { ...current, state: 'open' };
         const existingTokens = await readChannelTokens(dataRoot, {
           owner: current.owner,
           channel: current.id,
         });
-        const keepsToken = desktopTokenAuthority(next, existingTokens).isUsable;
-        let grantedNew = false;
+        const keepsToken = desktopTokenAuthority(current, existingTokens).isUsable;
         if (!keepsToken) {
           const token = await grantChannelToken(dataRoot, {
             actor,
             operation: 'channel.update',
-            channel: channelBinding(next),
+            channel: channelBinding(current),
             scope: 'workspace-readonly',
             workspaceIds: [workspaceId],
             serverPolicy: readAdmittedServerPolicy(admission),
           });
           if (!token) throw denied();
-          grantedNew = true;
         }
-        if (current.state !== next.state) {
-          try {
-            unwrapDesktop(await ask('pair-change', { current, next }));
-          } catch (error) {
-            if (grantedNew) {
-              await settle(actor, [current.id], []).catch((cause) =>
-                logRedactedErrorCause('channel_token_not_ended', cause)
-              );
-            }
-            throw error;
-          }
-        }
-        return { pair: await projectPair(next, actor) };
+        return { pair: await projectPair(current, actor) };
       }),
 
     'channel.pair-close': (
@@ -746,16 +768,39 @@ export function createDesktopPairOperations({
       changePair(input.id, context, async (actor) => {
         const current = await findDesktopPairById(input.id);
         if (current) {
-          if (current.ends[0].user !== actor.userId && current.ends[1].user !== actor.userId) {
-            throw notFound();
+          if (!(await memberEnd(current, actor))) throw notFound();
+          const source = { workspaceId: current.ends[0].workspace, channelId: current.id };
+          const retained = await hasChannelMessageSourcesForPair(dataRoot, source, context.signal);
+          if (retained) {
+            try {
+              await workspaceTarget(dataRoot, source.workspaceId, {
+                access: 'write',
+                signal: context.signal,
+              });
+            } catch (error) {
+              if (error instanceof OperationError && error.code === 'workspace_frozen')
+                throw new OperationError(
+                  'channel_text_archived',
+                  'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.',
+                  409
+                );
+              throw error;
+            }
           }
           unwrapDesktop(await ask('pair-change', { current, next: null }));
           await settle(actor, [current.id]);
-          await deleteChannelMessageSourcesForPair(
-            dataRoot,
-            { workspaceId: current.ends[0].workspace, channelId: current.id },
-            context.signal
-          ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
+          if (retained) {
+            try {
+              await deleteChannelMessageSourcesForPair(dataRoot, source, context.signal);
+            } catch (cause) {
+              throw new OperationError(
+                'channel_text_removal_unknown',
+                'It is not known whether all remaining message text was removed.',
+                503,
+                { cause }
+              );
+            }
+          }
           return { id: input.id };
         }
         unwrapDesktop(await ask('pair-offer-cancel', { id: input.id, user: actor.userId }));
@@ -773,7 +818,7 @@ export function createDesktopPairOperations({
       if (!initial || !bound) {
         throw notFound('This Channel pair does not exist, or this agent is not bound to it.');
       }
-      if (initial.state !== 'open') {
+      if (initial.pausedBy !== 'neither') {
         throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
       }
 
@@ -786,7 +831,7 @@ export function createDesktopPairOperations({
           const pair = await findDesktopPairById(input.channelId);
           const liveBound = pair && findBoundEnd(pair, actor);
           if (!pair || !liveBound || pair.binding !== initial.binding) throw changed();
-          if (pair.state !== 'open') {
+          if (pair.pausedBy !== 'neither') {
             throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
           }
 
@@ -901,7 +946,7 @@ export function createDesktopPairOperations({
       if (!initial || !bound) {
         throw notFound('This Channel pair does not exist, or this agent is not bound to it.');
       }
-      if (initial.state !== 'open') {
+      if (initial.pausedBy !== 'neither') {
         throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
       }
 
@@ -909,7 +954,7 @@ export function createDesktopPairOperations({
         const pair = await findDesktopPairById(input.channelId);
         const liveBound = pair && findBoundEnd(pair, actor);
         if (!pair || !liveBound || pair.binding !== initial.binding) throw changed();
-        if (pair.state !== 'open') {
+        if (pair.pausedBy !== 'neither') {
           throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
         }
 
@@ -1075,7 +1120,7 @@ export function createDesktopPairOperations({
         if (
           !postPair ||
           postPair.binding !== pair.binding ||
-          postPair.state !== 'open' ||
+          postPair.pausedBy !== 'neither' ||
           !findBoundEnd(postPair, actor)
         ) {
           await refuseClaimedBeforeDisclosure();

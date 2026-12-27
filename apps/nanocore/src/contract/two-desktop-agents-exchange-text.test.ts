@@ -8,8 +8,10 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  joinWorkspace,
   ok,
   type Person,
+  removeMember,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -549,6 +551,131 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     expect(closedList.pairs.some((p) => p.id === pair2.id)).toBe(false);
   });
 
+  it('allows the remaining person to close but not a new stay of the same member to change the old pair (A-IDN-13)', async () => {
+    const core = await start();
+    const { administrator, owner, member, workspaceId } = team;
+    const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
+    const a = await issueToken(core, administrator, owner, scope);
+    const b = await issueToken(core, administrator, member, scope);
+    const { id } = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 4);
+    const update = (kind: 'pause' | 'resume') =>
+      core.call('channel.pair-update', { id, change: { kind } }, member.session);
+    ok(await update('pause'));
+    await removeMember(core, workspaceId, owner, member);
+    expect((await update('resume')).status).toBe(404);
+    await joinWorkspace(core, workspaceId, owner, member);
+    expect((await update('resume')).status).toBe(404);
+    expect((await core.call('channel.pair-close', { id }, member.session)).status).toBe(404);
+    ok(await core.call('channel.pair-close', { id }, owner.session));
+  });
+
+  it('keeps independent pauses through archive, restart and reopening, with messages and allowance left (A-COM-8, A-IDN-13)', async () => {
+    let core = await start();
+    const { administrator, owner, member, workspaceId } = team;
+    const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
+    const a = await issueToken(core, administrator, owner, scope);
+    const b = await issueToken(core, administrator, member, scope);
+    const pair = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 4);
+    const empty = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 1);
+    const channelId = pair.id;
+    const initial = await connectAgent(core, a.token);
+    const sent = await initial.use('channel_send', {
+      channelId,
+      requestId: randomUUID(),
+      text: 'Still waiting',
+    });
+    expect(sent.refused).toBe(false);
+    const update = async (person: Person, kind: 'pause' | 'resume') =>
+      ok(
+        await core.call('channel.pair-update', { id: channelId, change: { kind } }, person.session)
+      ).pair;
+    const view = async (person: Person) =>
+      ok(await core.call('channel.pair-list', {}, person.session)).pairs.find(
+        (p: { id: string }) => p.id === channelId
+      );
+    const confirm = await acceptedOffer(core, owner, member, a.tokenId, b.tokenId, 5, channelId);
+    expect(await update(owner, 'pause')).toMatchObject({ pausedBy: 'you' });
+    expect(await confirm()).toMatchObject({ status: 409, body: { code: 'channel_pair_paused' } });
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const tokens = await activeTokens(core, owner);
+    const close = () => core.call('channel.pair-close', { id: channelId }, member.session);
+    expect(await close()).toMatchObject({ status: 409, body: { code: 'channel_text_archived' } });
+    expect(await activeTokens(core, owner)).toEqual(tokens);
+    expect(await update(member, 'pause')).toMatchObject({ pausedBy: 'both', remaining: 3 });
+    ok(await core.call('channel.pair-close', { id: empty.id }, member.session));
+    core = await restart(core);
+    expect(await view(owner)).toMatchObject({ pausedBy: 'both', binding: pair.binding });
+    for (let n = 0; n < 2; n++)
+      expect(await update(owner, 'resume')).toMatchObject({ pausedBy: 'peer', state: 'paused' });
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
+    const first = await connectAgent(core, a.token);
+    const second = await connectAgent(core, b.token);
+    expect(await view(member)).toMatchObject({ pausedBy: 'you', remaining: 3 });
+    expect(await view(owner)).toMatchObject({ pausedBy: 'peer', state: 'paused' });
+    for (const agent of [first, second]) {
+      expect(
+        (
+          await agent.use('channel_send', {
+            channelId,
+            requestId: randomUUID(),
+            text: 'While stopped',
+          })
+        ).refused
+      ).toBe(true);
+      expect((await agent.use('channel_receive', { channelId })).refused).toBe(true);
+    }
+    expect(
+      await core.call(
+        'channel.pair-propose',
+        {
+          workspaceId,
+          grantId: a.tokenId,
+          peerUserId: member.userId,
+          sendLimit: 6,
+          replacesId: channelId,
+        },
+        owner.session
+      )
+    ).toMatchObject({ status: 409, body: { code: 'channel_pair_paused' } });
+    expect(await update(member, 'resume')).toMatchObject({
+      state: 'open',
+      pausedBy: 'neither',
+      used: 1,
+      remaining: 3,
+      binding: pair.binding,
+    });
+    const delivery = await second.use('channel_receive', { channelId });
+    expect(delivery.answer.messages).toMatchObject([
+      { messageId: sent.answer.messageId, text: 'Still waiting' },
+    ]);
+    expect((await second.use('channel_receive', { channelId })).answer.messages).toEqual([]);
+    await update(member, 'pause');
+    await update(owner, 'pause');
+    expect(await update(member, 'resume')).toMatchObject({ pausedBy: 'peer' });
+    ok(
+      await core.call('credential.revoke', { kind: 'access-token', id: b.tokenId }, member.session)
+    );
+    expect(await update(owner, 'resume')).toMatchObject({
+      pausedBy: 'neither',
+      used: 1,
+      problem: expect.any(String),
+    });
+    expect(
+      (
+        await first.use('channel_send', {
+          channelId,
+          requestId: randomUUID(),
+          text: 'No authority',
+        })
+      ).refused
+    ).toBe(true);
+    await update(member, 'pause');
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    expect(await close()).toMatchObject({ status: 409, body: { code: 'channel_text_archived' } });
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
+    ok(await close());
+  }, 120_000);
+
   it('counts deliveries accepted after the offer and keeps the binding until both agents finish collecting', async () => {
     const core = await start();
     const { administrator, owner, member, workspaceId } = team;
@@ -664,7 +791,29 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     };
     const files = () => Promise.all([config, history].map(snapshot));
     const open = () => startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    const empty = { ...JSON.parse(original), channels: [] };
+    const {
+      channels: [{ pausedBy, ...identity }],
+      ...configuration
+    } = JSON.parse(original);
+    expect(pausedBy).toBe('neither');
+    for (const invalid of [
+      {},
+      { state: 'open' },
+      { pausedBy: 'someone' },
+      { state: 'paused', pausedBy: 'neither' },
+    ]) {
+      await writeFile(
+        config,
+        JSON.stringify({ ...configuration, channels: [{ ...identity, ...invalid }] })
+      );
+      const frozen = await files();
+      core = await open();
+      expect((await core.call('channel.pair-list', {}, owner.session)).status).toBe(503);
+      expect(await tokens()).toEqual(active);
+      await core.stop();
+      expect(await files()).toEqual(frozen);
+    }
+    const empty = { ...configuration, channels: [] };
     // A valid empty configuration alone would end this Token. The old set still has an unknown send.
     for (const fault of ['replacement', 'missing', 'corrupt', 'older version'] as const) {
       await writeFile(

@@ -168,11 +168,11 @@ describe('desktop pair confirmation and pair-change guards', () => {
     const env = setup();
     const pair = env.confirmPair(2);
 
-    // Exact current record comparison catches altered sendLimit or state in current.
+    // Exact current record comparison catches altered sendLimit or pausedBy in current.
     expect(
       desktopCommands['pair-change'](env.ctx, {
-        current: { ...pair, state: 'paused' },
-        next: { ...pair, state: 'open' },
+        current: { ...pair, pausedBy: 'first' },
+        next: { ...pair, pausedBy: 'neither' },
       })
     ).toEqual({ refused: 'changed' });
 
@@ -344,7 +344,7 @@ describe('serialized send allowance, deduplication, pages, loss, compaction and 
     ).toEqual({ refused: 'conflict' });
 
     // Pausing and resuming retains usage and does not replenish sendLimit.
-    const paused: DesktopPair = { ...pairA, state: 'paused' };
+    const paused: DesktopPair = { ...pairA, pausedBy: 'first' };
     expect(desktopCommands['pair-change'](env.ctx, { current: pairA, next: paused })).toBe(true);
     expect(
       desktopCommands['message-peek'](env.ctx, {

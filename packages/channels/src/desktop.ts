@@ -46,7 +46,7 @@ interface StoredOffer {
 /** Core authorizes both parties. The worker serializes each decision with its durable evidence. */
 type Bound = Pick<DesktopPair, 'id' | 'binding'>;
 type Direction = Bound & { sender: DesktopDirection };
-type Refusal = 'changed' | 'conflict' | 'limit' | 'cursor' | 'not-found' | 'waiting';
+type Refusal = 'changed' | 'conflict' | 'limit' | 'cursor' | 'not-found' | 'waiting' | 'paused';
 export type DesktopProblem =
   | { refused: Refusal }
   | { refused: 'pending'; uncollected: number; unknown: number };
@@ -159,7 +159,8 @@ function outstanding(files: ChannelFiles, pair: Bound) {
   return { uncollected, unknown };
 }
 
-function replacementProblem(files: ChannelFiles, pair: Bound): DesktopProblem | null {
+function replacementProblem(files: ChannelFiles, pair: DesktopPair): DesktopProblem | null {
+  if (pair.pausedBy !== 'neither') return refuse('paused');
   const counts = outstanding(files, pair);
   return counts.uncollected || counts.unknown ? { refused: 'pending', ...counts } : null;
 }
@@ -227,6 +228,7 @@ export class PairOffers {
     if (replacesId !== undefined) {
       const existing = desktopById(files, replacesId);
       if (!existing || existing.owner !== owner) return refuse('not-found');
+      if (existing.pausedBy !== 'neither') return refuse('paused');
     }
 
     const id = replacesId ?? randomUUID();
@@ -308,7 +310,7 @@ export class PairOffers {
       id: offer.id,
       binding: offer.binding,
       owner: offer.owner,
-      state: 'open',
+      pausedBy: 'neither',
       since: current ? sinceNow(current, now) : new Date(now).toISOString(),
       ends: [{ ...offer.first }, { ...offer.second }],
       sendLimit: offer.sendLimit,
@@ -347,7 +349,7 @@ function checkMessage(
   input: DesktopMessageInput
 ): DesktopReceipt | DesktopProblem | null {
   const current = pairOf(files, { id: input.channel, binding: input.binding });
-  if (current?.state !== 'open') return refuse('changed');
+  if (current?.pausedBy !== 'neither') return refuse('changed');
   const prior = files.history.messages.get(input.message);
   if (prior) {
     const { receipt, claim, result } = prior;
@@ -399,7 +401,6 @@ export const desktopCommands: Commands = {
         return refuse('changed');
     }
     if (next) {
-      if (next.state === 'waiting') return refuse('changed');
       const parsed = ChannelSchema.safeParse(next);
       if (!parsed.success || isProgramChannel(parsed.data)) return refuse('changed');
       const bindingChanged = !current || next.binding !== current.binding;
@@ -442,7 +443,7 @@ export const desktopCommands: Commands = {
   },
 
   'message-peek': ({ files }, input) => {
-    if (pairOf(files, input)?.state !== 'open') return refuse('changed');
+    if (pairOf(files, input)?.pausedBy !== 'neither') return refuse('changed');
     const limit = Math.max(1, Math.min(MAX_PAGE_MESSAGES, Math.trunc(input.limit)));
     const messages: AgentMessage[] = [];
     let uncertain = 0;
@@ -458,7 +459,7 @@ export const desktopCommands: Commands = {
   },
 
   'message-claim': ({ files, now }, input) => {
-    if (pairOf(files, input)?.state !== 'open') return refuse('changed');
+    if (pairOf(files, input)?.pausedBy !== 'neither') return refuse('changed');
     if (
       input.messages.length === 0 ||
       input.messages.length > MAX_PAGE_MESSAGES ||
@@ -501,7 +502,7 @@ export const desktopCommands: Commands = {
   'message-received': ({ files, now }, input) => {
     const group = files.history.pages.get(input.page);
     if (
-      pairOf(files, input)?.state !== 'open' ||
+      pairOf(files, input)?.pausedBy !== 'neither' ||
       !group ||
       group.length === 0 ||
       group.some((delivery) => !matches(delivery, input) || delivery.result?.state === 'refused')

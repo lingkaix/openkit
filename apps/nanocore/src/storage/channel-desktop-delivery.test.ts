@@ -5,13 +5,14 @@ import { dirname, join } from 'node:path';
 import { createChannelHost, type Manage, type ManagementCalls } from '@openkit/channels';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
 import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { createChannelManagementModule } from '../composition/channel-management.js';
+import * as sources from '../composition/channel-message-sources.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
@@ -215,6 +216,41 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     expect(observed).toBe(true);
     const delivery = await harness.invoke('channel.receive', { channelId: pair.id }, b.ctx);
     expect(delivery.messages).toMatchObject([{ messageId: sent.messageId, text: 'Staged body' }]);
+  });
+
+  it('reports an unknown removal even if deletion committed before its reply was lost (A-STO-23)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    const { invoke, confirmPair } = setupHarness();
+    const { id } = await confirmPair(a.tokenId, b.tokenId);
+    await invoke(
+      'channel.send',
+      { channelId: id, text: 'Temporary text', requestId: randomUUID() },
+      a.ctx
+    );
+    const original = sources.deleteChannelMessageSourcesForPair;
+    let removed = 0;
+    const lost = vi
+      .spyOn(sources, 'deleteChannelMessageSourcesForPair')
+      .mockImplementationOnce(async (...args) => {
+        removed = await original(...args);
+        throw new Error('Lost removal reply');
+      });
+    try {
+      await expect(
+        invoke(
+          'channel.pair-close',
+          { id },
+          { kind: 'public', actor: { kind: 'session', userId: PEER } }
+        )
+      ).rejects.toMatchObject({ status: 503, code: 'channel_text_removal_unknown' });
+      expect(removed).toBe(1);
+      await expect(invoke('channel.receive', { channelId: id }, b.ctx)).rejects.toMatchObject({
+        status: 404,
+      });
+    } finally {
+      lost.mockRestore();
+    }
   });
 
   it('keeps both source states and the original Token when a new end is confirmed after two sends (A-COM-39)', async () => {
