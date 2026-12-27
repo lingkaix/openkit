@@ -413,6 +413,7 @@ function unprovedCounts(
 ): WorkspaceSavedSecrets {
   return {
     savedSecrets,
+    hasCopiedSecretContent: null,
     usableCopyOnlySecretCount: null,
     missingCopySecretContentCount: null,
     regainedSecretContentCount: null,

@@ -27,7 +27,9 @@ import { createKnowledgeOperationImplementations } from '../knowledge/workspace-
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
+import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
 import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import {
@@ -547,6 +549,149 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const after = await inspectWorkspaceRestoreComparison(dataRoot, target);
     expect(after.live).toEqual(move.live);
   });
+
+  async function withSavedSecret() {
+    const fx = await createRestoreFixture();
+    const owner = { ownerScope: 'workspace' as const, workspaceId: fx.workspaceId };
+    const referenceId = allocateEntityId('vault');
+    await createVaultReferenceOffMain(fx.dataRoot, {
+      ...owner,
+      actor: { kind: 'user', id: fx.admin1 },
+      referenceId,
+      displayName: 'Example',
+      secretKind: 'api-key',
+      sealed: fixtureMaterial(owner, referenceId, 1),
+    });
+    const loseContent = async () => {
+      await shutdownAllCoreStorageClients({ drain: true });
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        expect(
+          db.prepare('DELETE FROM vault_material WHERE reference_id=?').run(referenceId).changes
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    };
+    return { ...fx, loseContent };
+  }
+
+  it('A-VLT-30: binds a missing current value even if reference metadata did not change and reads only the exact historical pair', async () => {
+    const fx = await withSavedSecret();
+    const { dataRoot, workspaceId, caller1: caller } = fx;
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+    const target = { caller, workspaceId, backupId };
+    const before = await inspectWorkspaceRestoreComparison(dataRoot, target);
+    expect(before).toMatchObject({
+      savedSecrets: 'current',
+      hasCopiedSecretContent: null,
+      missingCurrentSecretContentCount: 0,
+    });
+    await fx.loseContent();
+    const reviewed = await inspectWorkspaceRestoreComparison(dataRoot, target);
+    expect(reviewed.live.inventory.vaultMetadata).toEqual(before.live.inventory.vaultMetadata);
+    const expected = {
+      savedSecrets: 'current',
+      hasCopiedSecretContent: null,
+      usableCopyOnlySecretCount: 0,
+      missingCopySecretContentCount: 0,
+      regainedSecretContentCount: 0,
+      withdrawnByCopySecretCount: 0,
+      replacedByCopySecretCount: 0,
+      missingCurrentSecretContentCount: 1,
+    };
+    expect(reviewed).toMatchObject(expected);
+    expect(reviewed.canonicalChoice?.accessChangesDigest).not.toBe(
+      before.canonicalChoice?.accessChangesDigest
+    );
+    await expect(
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...target,
+        requestId: randomUUID(),
+        confirmedChoice: before.canonicalChoice!,
+      })
+    ).rejects.toMatchObject({ status: 409, details: { reason: 'restore_choice_changed' } });
+    const command = {
+      ...target,
+      requestId: randomUUID(),
+      confirmedChoice: reviewed.canonicalChoice!,
+    };
+    const done = await restoreWorkspaceWithChoice(dataRoot, command);
+    expect(done.attempt).toMatchObject({ state: 'completed', savedSecrets: 'current' });
+    const inspect = () =>
+      inspectWorkspaceRestoreAttemptInventories(dataRoot, { caller, ...done.attemptKey });
+    expect(await inspect()).toMatchObject(expected);
+    await removeWorkspaceBackup(dataRoot, {
+      ...target,
+      confirmation: `permanently-remove-workspace-backup:${backupId}`,
+      requestId: randomUUID(),
+    });
+    expect(await inspect()).toMatchObject({
+      source: { status: 'gone' },
+      savedSecrets: 'current',
+      missingCurrentSecretContentCount: null,
+      hasCopiedSecretContent: null,
+    });
+    expect((await restoreWorkspaceWithChoice(dataRoot, command)).attempt).toMatchObject({
+      state: 'completed',
+      savedSecrets: 'current',
+    });
+  });
+
+  it.each([true, false])(
+    'A-VLT-30: accepted database damage uses the copy, with content = %s, but inspection failure proves neither route',
+    async (hasContent) => {
+      const fx = await withSavedSecret();
+      const { dataRoot, workspaceId, caller1: caller } = fx;
+      if (!hasContent) await fx.loseContent();
+      const target = { caller, workspaceId, backupId: await fx.backupNow() };
+      await fx.archiveNow();
+      await shutdownAllCoreStorageClients({ drain: true });
+      writeFileSync(fx.liveDbPath(1), 'not a database');
+      const unknown = await inspectWorkspaceRestoreComparison(dataRoot, {
+        ...target,
+        damageInspector: async () => {
+          throw new Error('Inspection did not finish.');
+        },
+      });
+      expect(unknown).toMatchObject({
+        canRestore: false,
+        savedSecrets: 'unknown',
+        hasCopiedSecretContent: null,
+        missingCopySecretContentCount: null,
+      });
+      expect(unknown.blockers.map((issue) => issue.code)).toContain('saved_secrets_unknown');
+      const before = await inspectWorkspaceRestoreComparison(dataRoot, target);
+      expect(before.canRestore).toBe(false);
+      const accepted = { ...target, acceptDamagedState: before.coverage.liveDamage.damageDigest! };
+      const reviewed = await inspectWorkspaceRestoreComparison(dataRoot, accepted);
+      const expected = {
+        savedSecrets: 'copy',
+        hasCopiedSecretContent: hasContent,
+        missingCopySecretContentCount: hasContent ? 0 : 1,
+        usableCopyOnlySecretCount: null,
+        regainedSecretContentCount: null,
+        withdrawnByCopySecretCount: null,
+        replacedByCopySecretCount: null,
+        missingCurrentSecretContentCount: null,
+      };
+      expect(reviewed).toMatchObject({ ...expected, canRestore: true });
+      const done = await restoreWorkspaceWithChoice(dataRoot, {
+        ...accepted,
+        requestId: randomUUID(),
+        confirmedChoice: reviewed.canonicalChoice!,
+      });
+      expect(done.attempt).toMatchObject({ state: 'completed', savedSecrets: 'copy' });
+      expect(
+        await inspectWorkspaceRestoreAttemptInventories(dataRoot, { caller, ...done.attemptKey })
+      ).toMatchObject({
+        ...expected,
+        predecessor: { status: 'damaged', asFound: true },
+        effectiveAccess: null,
+      });
+    }
+  );
 
   it('A-FLT-64: measures surviving file bytes independently of an unreadable database', async () => {
     const fx = await createRestoreFixture();
