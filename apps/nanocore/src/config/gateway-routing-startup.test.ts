@@ -54,6 +54,7 @@ it('uses the marked empty inventory for missing-file defaults without creating a
   const fromEmptyTree = runtime.loadRuntimeConfigFromTree(f.root, {
     server: null,
     modelCatalog: null,
+    modelPresets: null,
     gateway: null,
     internalRoleProfiles: null,
     providers: [],
@@ -142,9 +143,31 @@ it('rejects an unmarked file on reload and retains the previous snapshot', async
   expect(f.read()).toBe(unmarked);
 });
 
-it('leaves a gateway.jsonc that already declares routes: "shipped" byte for byte unchanged on startup', () => {
+it('leaves a gateway.jsonc that already declares routes: "preset" byte for byte unchanged on startup', () => {
   const authored = [
-    '// Authored shipped tier comment stays intact.',
+    '// Authored preset tier comment stays intact.',
+    '{',
+    '  "schemaVersion": 1,',
+    '  "requiredFeatures": ["gateway.routing.v1"],',
+    '  "defaultLogicalModelId": "core",',
+    '  "logicalModels": [',
+    '    {',
+    '      "id": "core",',
+    '      "displayName": "Core",',
+    '      "contextManagement": [{ "type": "compaction", "compactThreshold": 48000 }],',
+    '      "routes": "preset"',
+    '    }',
+    '  ]',
+    '}',
+    '',
+  ].join('\n');
+  const f = rootWith(authored);
+  runtime.loadRuntimeConfig(f.root);
+  expect(f.read()).toBe(authored);
+});
+
+it('refuses legacy routes: "shipped" on startup naming the file, path, and accepted value', () => {
+  const legacy = [
     '{',
     '  "schemaVersion": 1,',
     '  "requiredFeatures": ["gateway.routing.v1"],',
@@ -160,9 +183,18 @@ it('leaves a gateway.jsonc that already declares routes: "shipped" byte for byte
     '}',
     '',
   ].join('\n');
-  const f = rootWith(authored);
-  runtime.loadRuntimeConfig(f.root);
-  expect(f.read()).toBe(authored);
+  const f = rootWith(legacy);
+  let thrown = '';
+  try {
+    runtime.loadRuntimeConfig(f.root);
+  } catch (error) {
+    thrown = error instanceof Error ? error.message : String(error);
+  }
+  expect(thrown).toContain('gateway.jsonc');
+  expect(thrown).toContain('logicalModels[0].routes');
+  expect(thrown).toContain('"shipped"');
+  expect(thrown).toContain('"preset"');
+  expect(f.read()).toBe(legacy);
 });
 
 it('loads 257 direct routes on startup', () => {

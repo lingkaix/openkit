@@ -8,6 +8,7 @@ import {
   GatewayConfigSchema,
   InternalRoleProfilesConfigWriteSchema,
   ModelCatalogSchema,
+  ModelPresetsConfigSchema,
   OpenKitConfigSchema,
   UserConfigSchema,
   WorkspaceConfigSchema,
@@ -65,6 +66,15 @@ const FULL_FILE_EXAMPLES: ReadonlyMap<string, ExampleSpec> = new Map([
   [
     '`config/gateway.jsonc`',
     { kind: 'gateway', fileId: 'gateway.jsonc', schema: GatewayConfigSchema },
+  ],
+  [
+    '`config/model-presets.jsonc`',
+    {
+      kind: 'model-preset',
+      fileId: 'model-presets.jsonc',
+      schema: ModelPresetsConfigSchema,
+      retainedV1: true,
+    },
   ],
   [
     '`config/internal-role-profiles.jsonc`',

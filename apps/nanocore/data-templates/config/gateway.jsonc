@@ -13,7 +13,7 @@
           "compactThreshold": 128000
         }
       ],
-      "routes": "shipped"
+      "routes": "preset"
     },
     {
       "id": "core",
@@ -24,7 +24,7 @@
           "compactThreshold": 128000
         }
       ],
-      "routes": "shipped"
+      "routes": "preset"
     },
     {
       "id": "flash",
@@ -35,7 +35,7 @@
           "compactThreshold": 128000
         }
       ],
-      "routes": "shipped"
+      "routes": "preset"
     },
     {
       "id": "lite",
@@ -46,7 +46,7 @@
           "compactThreshold": 128000
         }
       ],
-      "routes": "shipped"
+      "routes": "preset"
     }
   ],
   "requiredFeatures": ["gateway.routing.v1"],

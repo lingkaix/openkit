@@ -292,6 +292,7 @@ export function ensureConfigTemplateSurface(
 
   copyRootConfigTemplates(configRoot);
   if (existsSync(dataRootLayoutMarkerPath(root))) return;
+  copyFirstInitRootConfigTemplate(configRoot, 'model-presets.jsonc');
   copyConfigTemplates(providersRoot, 'providers');
   copyConfigTemplates(agentsRoot, 'agents', options?.releaseWorkerImage);
 }
@@ -999,6 +1000,22 @@ function copyRootConfigTemplates(configRoot: string): void {
   }
 }
 
+function copyFirstInitRootConfigTemplate(configRoot: string, fileName: string): void {
+  const sourcePath = findConfigTemplateFile(fileName);
+  if (!sourcePath) throw new Error(`Missing configuration template for ${fileName}.`);
+  const targetPath = join(configRoot, fileName);
+  if (existsSync(targetPath)) return;
+  const content = readFileSync(sourcePath, 'utf8');
+  writeCanonicalFileAtomic(
+    targetPath,
+    content,
+    Buffer.byteLength(content),
+    undefined,
+    {},
+    'create'
+  );
+}
+
 /**
  * Copies committed config templates into the data root when missing.
  *
@@ -1094,7 +1111,7 @@ function findConfigTemplateRoot(templateKind: 'providers' | 'agents'): string | 
  * @param fileName Config template file name.
  * @returns Template file path when found.
  */
-function findConfigTemplateFile(fileName: string): string | null {
+export function findConfigTemplateFile(fileName: string): string | null {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     join(process.cwd(), 'apps', 'nanocore', 'data-templates', 'config', fileName),

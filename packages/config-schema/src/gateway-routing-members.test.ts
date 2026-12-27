@@ -228,7 +228,7 @@ it('refuses a doubling nested graph whose leaf logical model has routes: [] with
   ).toBe(true);
 });
 
-it('accepts routes: "shipped" on pro, core, flash, and lite and refuses non-shipped IDs, unknown strings, and manual pick', () => {
+it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped", non-preset IDs, unknown strings, and manual pick', () => {
   for (const tierId of ['pro', 'core', 'flash', 'lite'] as const) {
     const ok = GatewayConfigSchema.safeParse(
       document({
@@ -236,18 +236,36 @@ it('accepts routes: "shipped" on pro, core, flash, and lite and refuses non-ship
         displayName: tierId,
         routing: { strategy: 'smart' },
         contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
-        routes: 'shipped',
+        routes: 'preset',
       })
     );
-    expect(ok.success, `expected routes: "shipped" to pass for ${tierId}`).toBe(true);
+    expect(ok.success, `expected routes: "preset" to pass for ${tierId}`).toBe(true);
   }
+
+  const legacyShipped = GatewayConfigSchema.safeParse(
+    document({
+      id: 'core',
+      displayName: 'Core',
+      contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+      routes: 'shipped',
+    })
+  );
+  expect(legacyShipped.success).toBe(false);
+  expect(
+    legacyShipped.error?.issues.some(
+      (issue) =>
+        issue.path.join('.') === 'logicalModels.0.routes' &&
+        issue.message.includes('"shipped"') &&
+        issue.message.includes('"preset"')
+    )
+  ).toBe(true);
 
   const wrongId = GatewayConfigSchema.safeParse(
     document({
       id: 'custom',
       displayName: 'Custom',
       contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
-      routes: 'shipped',
+      routes: 'preset',
     })
   );
   expect(wrongId.success).toBe(false);
@@ -273,13 +291,13 @@ it('accepts routes: "shipped" on pro, core, flash, and lite and refuses non-ship
       displayName: 'Core',
       routing: { strategy: 'manual', pick: 'a' },
       contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
-      routes: 'shipped',
+      routes: 'preset',
     })
   );
   expect(withPick.success).toBe(false);
 
-  // Doubling graph ending at a shipped tier still respects the 256-entry nested limit.
-  const shippedDoubling = [
+  // Doubling graph ending at a preset tier still respects the 256-entry nested limit.
+  const presetDoubling = [
     ...Array.from({ length: 20 }, (_, i) =>
       model(`s${i}`, [
         { id: 'a', logicalModelId: i === 19 ? 'core' : `s${i + 1}` },
@@ -290,7 +308,7 @@ it('accepts routes: "shipped" on pro, core, flash, and lite and refuses non-ship
       id: 'core',
       displayName: 'Core',
       contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
-      routes: 'shipped',
+      routes: 'preset',
     },
   ];
   const bounded = GatewayConfigSchema.safeParse({
@@ -298,7 +316,7 @@ it('accepts routes: "shipped" on pro, core, flash, and lite and refuses non-ship
     enabled: true,
     requiredFeatures: [feature],
     defaultLogicalModelId: 's0',
-    logicalModels: shippedDoubling,
+    logicalModels: presetDoubling,
   });
   expect(bounded.success).toBe(false);
   expect(

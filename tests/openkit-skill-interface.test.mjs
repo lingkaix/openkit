@@ -1972,6 +1972,7 @@ for (const [label, executable] of [
       'server',
       'gateway',
       'model-catalog',
+      'model-preset',
       'internal-role',
       'provider',
       'agent',

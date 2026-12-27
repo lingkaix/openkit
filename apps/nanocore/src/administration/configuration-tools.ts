@@ -56,7 +56,10 @@ const CONFIGURATION_READ_INPUT = z.strictObject({
   targetId: z.string().min(1).optional(),
   agentId: z.string().min(1).optional(),
 });
-const SCHEMA_READ_INPUT = z.strictObject({ targetFamily: CONFIGURATION_FAMILY });
+const SCHEMA_READ_INPUT = z.strictObject({
+  targetFamily: CONFIGURATION_FAMILY,
+  targetId: z.string().min(1).optional(),
+});
 const PROPOSE_INPUT = z.strictObject({
   targetFamily: CONFIGURATION_FAMILY,
   targetId: z.string().min(1),
@@ -78,7 +81,7 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.configuration.read',
       description:
-        'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; Use targetId gateway for Gateway and server for Policy. A Policy read with shippedDefaults names the defaults that decide where OpenKit answers until a first Policy is applied.',
+        'List or read current Agent, Provider, Gateway or Policy configuration. Agent detail includes its current network rules and exact source revision. Provider/Gateway reads return editable catalog fields and the exact revision; use targetId gateway for gateway.jsonc, model-presets for model-presets.jsonc, and server for Policy. A Policy read with shippedDefaults names the defaults that decide where OpenKit answers until a first Policy is applied.',
       input: CONFIGURATION_READ_INPUT,
       execute: async (value) => {
         const args = value as { targetFamily: string; targetId?: string };
@@ -97,14 +100,17 @@ export function createAdministrationConfigurationTools(
     {
       name: 'administration.schema.read',
       description:
-        'Read the registered Agent schema for image preparation and its finite Git-read proposal shape, or allowed Provider/Gateway/Policy change fields. Configuration application excludes credential and endpoint changes.',
+        'Read the registered Agent schema for image preparation and its finite Git-read proposal shape, or allowed Provider/Gateway/Policy change fields (pass targetFamily "gateway" and targetId "model-presets" for model-presets.jsonc tiers). Configuration application excludes credential and endpoint changes.',
       input: SCHEMA_READ_INPUT,
       execute: async (value) => {
-        const family = (value as { targetFamily: string }).targetFamily;
+        const { targetFamily: family, targetId } = value as {
+          targetFamily: string;
+          targetId?: string;
+        };
         if (family !== 'agent') {
           if (family !== 'gateway' && family !== 'provider' && family !== 'policy')
             return configurationFailure('configuration_schema_unavailable');
-          return catalogResult(() => catalogChangeSchema(family));
+          return catalogResult(() => catalogChangeSchema(family, targetId));
         }
         const entry = getConfigSchemaCatalog().find((candidate) => candidate.kind === 'agent');
         if (!entry) return configurationFailure('configuration_schema_unavailable');

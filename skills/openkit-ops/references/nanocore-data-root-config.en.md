@@ -8,13 +8,13 @@ This manual describes the authored JSONC configuration loaded by NanoCore from `
 
 ## Scope Model
 
-Core supplies provider, example and Agent files only when it initializes a new Data Root. To start with only your own Agents, give at least one `.agent.jsonc` file a name outside the supplied set. If you use only supplied names, Core preserves your files and adds the missing Agents. Restarts and updates preserve deletions. Core creates missing files directly under `config/` (`server.jsonc`, `gateway.jsonc`, `internal-role-profiles.jsonc` and `model-catalog.jsonc`) at startup and leaves existing files in place.
+Core supplies provider, example, Agent, and default model preset (`config/model-presets.jsonc`) files only when it initializes a new Data Root. To start with only your own Agents, give at least one `.agent.jsonc` file a name outside the supplied set. If you use only supplied names, Core preserves your files and adds the missing Agents. Restarts, updates, and restores preserve deletions of `config/model-presets.jsonc` and never overwrite it. Core creates missing files directly under `config/` (`server.jsonc`, `gateway.jsonc`, `internal-role-profiles.jsonc` and `model-catalog.jsonc`) at startup and leaves existing files in place.
 
 OpenKit configuration has three composition scopes.
 
 | Scope | Role | Canonical files |
 | --- | --- | --- |
-| Server | Supplies deployment resources, catalogs, and defaults available to Workspaces | `config/server.jsonc`, `config/model-catalog.jsonc`, `config/gateway.jsonc`, `config/internal-role-profiles.jsonc`, `config/providers/*.provider.jsonc`, `config/agents/*.agent.jsonc` |
+| Server | Supplies deployment resources, catalogs, and defaults available to Workspaces | `config/server.jsonc`, `config/model-catalog.jsonc`, `config/model-presets.jsonc`, `config/gateway.jsonc`, `config/internal-role-profiles.jsonc`, `config/providers/*.provider.jsonc`, `config/agents/*.agent.jsonc` |
 | Workspace | Composes shared resources and defaults for one collaborative Workspace | `workspaces/<workspaceId>/config/workspace.jsonc`, `workspaces/<workspaceId>/config/data-sources.jsonc` |
 | User | Stores lightweight personal preferences inside Workspaces | `users/<userId>/config/user.jsonc` |
 
@@ -28,6 +28,7 @@ DATA_ROOT/
     server.jsonc
     gateway.jsonc
     model-catalog.jsonc
+    model-presets.jsonc
     internal-role-profiles.jsonc
     providers/
       *.provider.jsonc
@@ -180,7 +181,37 @@ The Gateway maps stable logical model IDs to layered private Provider routes. A 
 }
 ```
 
-`defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Each logical model declares `routes` containing concrete `(providerProfileId, providerModel)` members, nested `logicalModelId` references, or an empty array `[]` when a declared name has no supply yet, and selects among members with per-layer `routing.strategy` (`order` default, `manual` with optional direct-member `routing.pick`, `rotate`, or `smart`). Include `"gateway.routing.v1"` in `requiredFeatures`. NanoCore rejects a file without it at startup and on reload.
+`defaultLogicalModelId` is the final model fallback after an explicit request, User preference, Workspace preference, Agent preference, or internal-role preference fails to choose one. Each logical model declares `routes` containing concrete `(providerProfileId, providerModel)` members, nested `logicalModelId` references, an empty array `[]` when a declared name has no supply yet, or `"preset"` on the four preset tiers (`pro`, `core`, `flash`, `lite`) to expand on read from `config/model-presets.jsonc` and connected official Provider Profiles, and selects among members with per-layer `routing.strategy` (`order` default, `manual` with optional direct-member `routing.pick`, `rotate`, or `smart`). Include `"gateway.routing.v1"` in `requiredFeatures`. NanoCore rejects a file without it (and rejects the removed `"routes": "shipped"` value) at startup and on reload.
+
+## `config/model-presets.jsonc`
+
+This Server file holds the ordered candidate model lists used whenever `gateway.jsonc` declares `"routes": "preset"` on `pro`, `core`, `flash`, or `lite`. OpenKit supplies it once when initializing a new Data Root and never embeds a fallback model list in code.
+
+```jsonc
+{
+  "schemaVersion": 1,
+  "tiers": {
+    "pro": [
+      { "provider": "openai-codex", "model": "gpt-6.3-astra" },
+      { "provider": "openai", "model": "gpt-6.3-astra" }
+    ],
+    "core": [
+      { "provider": "openai-codex", "model": "gpt-6.2-sol" },
+      { "provider": "openai", "model": "gpt-6.2-sol" }
+    ],
+    "flash": [
+      { "provider": "openai-codex", "model": "gpt-6.1-terra" },
+      { "provider": "openai", "model": "gpt-6.1-terra" }
+    ],
+    "lite": [
+      { "provider": "openai-codex", "model": "gpt-6-luna" },
+      { "provider": "openai", "model": "gpt-6-luna" }
+    ]
+  }
+}
+```
+
+All four tiers (`pro`, `core`, `flash`, `lite`) are required; any tier may be an empty list `[]`. Only connected official Provider Profiles match preset entries; custom and local endpoints require explicit route members in `gateway.jsonc`. Duplicate JSONC control keys at the root, tier, or entry level, unknown keys inside `tiers` or entries, and placing a paid API key provider ahead of its subscription provider for the same model (`openai` ahead of `openai-codex`) are rejected. Unknown descriptive keys at the root warn with their key and location, are ignored for model selection, and are preserved on edit. If `config/model-presets.jsonc` is absent at startup, NanoCore starts with empty preset tiers and reports the missing file; if it is damaged, startup stops. Removing a loaded `config/model-presets.jsonc` while NanoCore is running fails reload and keeps the live snapshot active. Whole-deployment backups store and restore `config/model-presets.jsonc` byte-for-byte; restoring a backup taken without it leaves it absent in the named missing state without recreating a supplied list.
 
 ## `config/internal-role-profiles.jsonc`
 

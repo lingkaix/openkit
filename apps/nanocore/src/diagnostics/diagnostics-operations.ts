@@ -54,18 +54,21 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         config.gatewayConfig,
         config.providerRegistry,
         supply.subscriptionAccounts,
-        supply.providerCredentialConfigured
+        supply.providerCredentialConfigured,
+        config.modelPresets
       );
       const defaultId = config.gatewayConfig.defaultLogicalModelId ?? null;
       const available = models.filter((model) => hasSelectableAvailableLeaf(model));
+      const missingPreset = models.some((model) => model.preset?.missingPreset);
       const refusal = logicalModelRefusal(
         config.gatewayConfig,
         defaultId,
         'all',
         available.some((model) => model.id === defaultId)
       );
-      const modelNotice =
-        available.length === 0
+      const modelNotice = missingPreset
+        ? 'Model preset file DATA_ROOT/config/model-presets.jsonc is missing. Create it in Models and providers (or with runtime.file-create) and reload configuration, or author explicit routes in DATA_ROOT/config/gateway.jsonc.'
+        : available.length === 0
           ? 'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.'
           : (refusal?.summary ?? refusal?.message ?? null);
       const transcription = resolveTranscriptionRoute(
@@ -97,6 +100,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
               modelFamilyId,
               routing,
               routes,
+              preset,
               contract,
               reasoningEffortLevels,
               contextManagement,
@@ -135,6 +139,16 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
                       >['unavailableReason'],
                     };
               }),
+              ...(preset
+                ? {
+                    presetEntries: preset.presetEntries.map((entry) => ({
+                      provider: entry.provider,
+                      model: entry.model,
+                      status: entry.status,
+                      ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+                    })),
+                  }
+                : {}),
               contract: contract
                 ? {
                     ...contract,
@@ -183,6 +197,7 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
         releaseWorkerImage: services.releaseWorkerImage,
         dataRoot: services.dataRoot,
         gatewayConfig: config.gatewayConfig,
+        modelPresets: config.modelPresets,
         mode: services.mode,
         openKitConfig: config.openKitConfig,
         providerRegistry: config.providerRegistry,

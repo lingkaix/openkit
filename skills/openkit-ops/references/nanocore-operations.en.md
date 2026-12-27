@@ -58,6 +58,17 @@ Coordinate a maintenance window and inspect active work. A second deployment is 
 
 Preserve current mounts, secret files, network/port bindings, restart policy and log retention. Stop and retain the previous App container; never run two Apps on one writable Data Root. If Web assets are mounted separately, stage the matching assets and switch them during the same maintenance window. Keep image and configuration changes coordinated: a new required configuration field and its supporting parser may need one stopped-App edit and replacement rather than a live reload of either half.
 
+### Update From RC8 (`routes: "shipped"` To `routes: "preset"`)
+
+Perform this one-time edit while NanoCore is stopped, because `"routes": "shipped"` is rejected at startup with no compatibility alias:
+
+1. Stop NanoCore and back up `DATA_ROOT/config/gateway.jsonc` and, if present, `DATA_ROOT/config/model-presets.jsonc`.
+2. If `DATA_ROOT/config/gateway.jsonc` uses `"routes": "shipped"` and `DATA_ROOT/config/model-presets.jsonc` is absent, copy the supplied `model-presets.jsonc` from the release into `DATA_ROOT/config/model-presets.jsonc`.
+3. In `DATA_ROOT/config/gateway.jsonc`, replace only `"routes": "shipped"` with `"routes": "preset"`, preserving custom route lists and all other content.
+4. Validate the edited files and start NanoCore.
+
+Online creation of `model-presets.jsonc` (through Settings → Models and providers or `runtime.file-create`) applies only to a running server whose `gateway.jsonc` is already valid. Because restarts and updates never overwrite `DATA_ROOT/config/model-presets.jsonc`, copy entries from a newer release's supplied `model-presets.jsonc` (or delete the file and recreate it online when your `gateway.jsonc` is valid) if you want to adopt newer default recommendations.
+
 Derive the staged Web directory layout from the mounted Caddy configuration, including any `current` subdirectory; the image's own asset directory may have a different layout. After switching, fetch a fresh homepage, a deep application route, and their referenced JS/CSS assets, checking content types and matching bytes. An already-open browser page or healthy API does not prove that fresh Web navigation works.
 
 Observe the new image/container, Web assets, boot identity, product-work readiness and retained Workspace records before resuming work. Readiness warnings with empty `blocks` remain visible; missing or malformed diagnostics, failed critical subsystems and nonempty blocking sets cannot pass update verification. A changed image, `docker ps` status or `/api/health` alone is insufficient. Retain failed or interrupted work as such; start a new authorized continuation after inspecting the result.

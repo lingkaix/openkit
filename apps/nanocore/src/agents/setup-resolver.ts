@@ -2,6 +2,7 @@ import type {
   AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentCredentialRequirement,
   GatewayConfig,
+  ModelPresetsConfig,
   UserConfig,
   WorkspaceConfig,
 } from '@openkit/config-schema';
@@ -76,6 +77,7 @@ export interface AgentSetupResolveResult {
 export interface AgentSetupResolverDependencies {
   providerRegistry: ProviderRegistry;
   gatewayConfig: GatewayConfig;
+  modelPresets?: ModelPresetsConfig | null | undefined;
   /** Current network-free subscription supply when its live owner is available. */
   subscriptionAccounts?:
     | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
@@ -259,14 +261,16 @@ export function resolveAgentSetup(
       catalog = resolveHarnessLogicalModelCatalog(
         gatewayConfig,
         dependencies.providerRegistry,
-        allowedDeclaration
+        allowedDeclaration,
+        dependencies.modelPresets ?? null
       );
     } else {
       catalog = resolveLogicalModelCatalog(
         gatewayConfig,
         dependencies.providerRegistry,
         dependencies.subscriptionAccounts,
-        dependencies.providerCredentialConfigured
+        dependencies.providerCredentialConfigured,
+        dependencies.modelPresets ?? null
       ).filter((model) => hasEligibleModelSupply(model, isAllowed));
     }
   } catch {

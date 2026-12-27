@@ -164,14 +164,15 @@ export function createThreadNames(
 
   async function generateTitle(input: NewThread, logicalModelId: string): Promise<string | null> {
     const { workspaceId, threadId, actor } = input;
-    const { gatewayConfig, providerRegistry } = runtimeConfig.current();
+    const { gatewayConfig, modelPresets, providerRegistry } = runtimeConfig.current();
     const { providerSubscriptionAccountManager } = gateway;
     const logicalModel = resolveLogicalModel(
       gatewayConfig,
       providerRegistry,
       logicalModelId,
       providerSubscriptionAccountManager,
-      gateway.providerCredentialConfigured
+      gateway.providerCredentialConfigured,
+      modelPresets
     );
     if (!logicalModel || !hasSelectableAvailableLeaf(logicalModel)) return null;
     const messages = [
