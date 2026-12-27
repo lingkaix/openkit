@@ -36,6 +36,7 @@ import {
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
+  upgradeRestoreCopy,
   verifyPortableSqliteIntegrity,
 } from '../storage/migrate.js';
 import type { CapturedDataRoot } from './data-root-capture.js';
@@ -93,7 +94,7 @@ export async function sealDataRootBackup({
     .map(([path, { bytes, digest }]) => ({ bytes, digest, path }))
     .sort((left, right) => compareCodeUnits(left.path, right.path));
   try {
-    await assertDatabasesAdmitted(backupRoot, contentInventory, { requireCurrent: true });
+    await assertDatabasesAdmitted(backupRoot, contentInventory, 'seal');
   } catch (cause) {
     if (cause instanceof MissingRecordedServerOwnerError) {
       throw new WorkerTaskError(
@@ -142,7 +143,7 @@ export async function sealDataRootBackup({
 /** Checks a stored backup as a restore does, without changing it. */
 export async function verifyDataRootBackup(backupRoot: string): Promise<VerifiedDataRootBackup> {
   const verified = await verifyDataRootInventory(backupRoot);
-  await assertDatabasesAdmitted(backupRoot, verified.manifest.contentInventory);
+  await assertDatabasesAdmitted(backupRoot, verified.manifest.contentInventory, 'verify');
   return verified;
 }
 
@@ -330,6 +331,14 @@ export async function summarizeDataRootBackups(
   return { latestBackupAt, unreadableNewerCount };
 }
 
+/** Only the unpublished restore tree may keep the migrations used to inspect an earlier capture. */
+export function prepareStagedDatabases(
+  stagingRoot: string,
+  inventory: DataRootInventory
+): Promise<void> {
+  return assertDatabasesAdmitted(stagingRoot, inventory, 'restore');
+}
+
 /**
  * Checks that each database of a copy is whole, that this release can read it, and that each Light
  * App has the definition that its database names.
@@ -337,11 +346,12 @@ export async function summarizeDataRootBackups(
  * SQLite can create files next to a database that it only reads. So each database and its log are
  * read in a private copy beside the tree, one at a time.
  */
-export async function assertDatabasesAdmitted(
+async function assertDatabasesAdmitted(
   root: string,
   inventory: DataRootInventory,
-  options?: { readonly requireCurrent?: boolean }
+  purpose: 'seal' | 'verify' | 'restore'
 ): Promise<void> {
+  const options = { requireCurrent: purpose === 'seal' };
   const entries = new Map(inventory.map((entry) => [entry.path, entry]));
   if (!entries.has(CORE_DB_BACKUP_PATH))
     throw new Error('Restore backup is missing its canonical Core database.');
@@ -377,13 +387,17 @@ export async function assertDatabasesAdmitted(
           throw new Error(`Restore database copy does not match the backup: ${entry.path}.`);
       }
       verifyPortableSqliteIntegrity(dbPath);
-      if ('owner' in binding) {
-        verifyServerOwnerRestoreCopy(dbPath, binding.owner, options);
-        continue;
-      }
+      if ('owner' in binding) verifyServerOwnerRestoreCopy(dbPath, binding.owner, options);
+      else if (binding.scope === 'core') verifyCoreRestoreCopy(dbPath, options);
+
+      // Authenticate the captured bytes before migration. Never update an immutable App snapshot.
+      const scope = 'owner' in binding ? SPLIT_STORAGE_JOURNALS[binding.owner] : binding.scope;
+      const live = scope !== 'app' || path.endsWith('/data.sqlite');
+      const view = purpose === 'restore' && live ? join(root, path) : dbPath;
+      if (purpose !== 'seal') upgradeRestoreCopy(view, scope);
+      if ('owner' in binding) continue;
+      sqlite = openSupportedScopeReadOnlySqlite(view, binding.scope);
       if (binding.scope === 'core') {
-        verifyCoreRestoreCopy(dbPath, options);
-        sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
         for (const owner of Object.keys(SPLIT_STORAGE_JOURNALS) as SplitStorageOwner[]) {
           const recorded = sqlite
             .prepare('SELECT 1 FROM server_settings WHERE key = ?')
@@ -395,7 +409,6 @@ export async function assertDatabasesAdmitted(
         }
         continue;
       }
-      sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
       assertNativeBaseline(sqlite, binding.scope);
       if (binding.scope !== 'app' || !path.endsWith('/data.sqlite')) continue;
       const appPath = dirname(path);
