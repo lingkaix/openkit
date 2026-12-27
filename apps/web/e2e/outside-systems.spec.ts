@@ -196,7 +196,7 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
   // 1. Propose + zero-contact check in real browser.
   const entryId = 'tracker-e2e';
   const proposal = makeProposal(entryId);
-  await page.getByLabel('Proposal JSON').fill(JSON.stringify(proposal));
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(proposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
 
   await expect(page.getByText(`What OpenKit compiled for ${entryId}`)).toBeVisible();
@@ -206,8 +206,10 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
   const compiled = page.getByRole('region', { name: 'Compiled Actions' });
   const effectBadges = await compiled.locator('.ok-badge').allTextContents();
   expect(effectBadges).toEqual(['Write', 'Read']);
-  await expect(page.getByText('Author text (not verified by OpenKit)').first()).toBeVisible();
-  await expect(page.getByText('Author text claiming no side effects.')).toBeVisible();
+  await expect(compiled.getByText('Author text (not verified by OpenKit)').first()).toBeVisible();
+  await expect(
+    compiled.getByText('Author text claiming no side effects.', { exact: true })
+  ).toBeVisible();
   await expect(page.getByRole('switch', { name: /worker/i })).toHaveCount(0);
 
   // Zero nested cards and axe clean with compiled preview expanded.
@@ -232,10 +234,10 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
     await route.continue();
   });
 
-  await page.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i }).click();
-  await page.getByRole('switch', { name: /confirmed each Action marked read/i }).click();
-  await page.getByRole('switch', { name: /declared version header/i }).click();
-  await page.getByLabel('Account label').fill('team-e2e');
+  await page.getByText(/compared https:\/\/api\.example\.test/i).click();
+  await page.getByText(/confirmed each Action marked read/i).click();
+  await page.getByText(/I confirm each declared version header/i).click();
+  await page.getByLabel('Account label', { exact: true }).fill('team-e2e');
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
 
   // Lost reply: stage is Saved, select is Outcome unknown, Turn on is disabled.
@@ -275,18 +277,29 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
   expect(countingServerCalls).toBe(0);
 
   const cliInspect = await runCliJson<{
-    data: { revision: number; entry: { binding: { enabled: boolean; revision: number } | null } };
+    data: {
+      revision: number;
+      entry: {
+        binding: {
+          enabled: boolean;
+          revision: number;
+          connection: { workspaceIds?: string[] };
+        } | null;
+      };
+    };
   }>(['ops', 'call', 'administration.connector-inspect', '--input', '-'], {
     catalogScope: { kind: 'server' },
     entryId,
   });
   expect(cliInspect.data.entry.binding?.enabled).toBe(true);
   expect(cliInspect.data.entry.binding?.revision).toBe(1);
+  const enabledWorkspaceId = cliInspect.data.entry.binding?.connection.workspaceIds?.[0];
+  expect(enabledWorkspaceId).toBeTruthy();
 
   const cliSearch = await runCliJson<{
     data: { items: { key: { origin: string; entryId?: string; actionId?: string } }[] };
   }>(['ops', 'call', 'action.search', '--input', '-'], {
-    workspaceId,
+    workspaceId: enabledWorkspaceId,
     query: entryId,
     limit: 20,
   });
@@ -299,11 +312,26 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
     )
   ).toBe(true);
 
+  if (workspaceId && workspaceId !== enabledWorkspaceId) {
+    const cliSearchOtherWs = await runCliJson<{
+      data: { items: { key: { origin: string; entryId?: string } }[] };
+    }>(['ops', 'call', 'action.search', '--input', '-'], {
+      workspaceId,
+      query: entryId,
+      limit: 20,
+    });
+    expect(
+      cliSearchOtherWs.data.items.some(
+        (item) => item.key.origin === 'connector' && item.key.entryId === entryId
+      )
+    ).toBe(false);
+  }
+
   // 3. Stale proposal refusal against real NanoCore 409 revision conflict.
   await page.unroute('**/api/app/operations/administration.connector-stage');
   await page.unroute('**/api/app/operations/administration.connector-select');
   const staleProposal = makeProposal('stale-tracker');
-  await page.getByLabel('Proposal JSON').fill(JSON.stringify(staleProposal));
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(staleProposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
   await expect(page.getByText('What OpenKit compiled for stale-tracker')).toBeVisible();
 
@@ -317,10 +345,10 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
     declaration: makeProposal('concurrent-other').declaration,
   });
 
-  await page.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i }).click();
-  await page.getByRole('switch', { name: /confirmed each Action marked read/i }).click();
-  await page.getByRole('switch', { name: /declared version header/i }).click();
-  await page.getByLabel('Account label').fill('stale-acct');
+  await page.getByText(/compared https:\/\/api\.example\.test/i).click();
+  await page.getByText(/confirmed each Action marked read/i).click();
+  await page.getByText(/I confirm each declared version header/i).click();
+  await page.getByLabel('Account label', { exact: true }).fill('stale-acct');
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
   await expect(page.getByText('Review is out of date')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
@@ -356,7 +384,7 @@ test('checks a proposal with zero contact, activates step by step with lost-repl
   });
 
   const heldProposal = makeProposal('held-tracker');
-  await page.getByLabel('Proposal JSON').fill(JSON.stringify(heldProposal));
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(heldProposal));
   await page.getByRole('button', { name: 'Check proposal' }).click();
   await expect(page.getByText('Activation held by Policy restrictions')).toBeVisible();
   await expect(page.getByText(/pol_hold_e2e/)).toBeVisible();

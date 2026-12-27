@@ -768,6 +768,8 @@ export function reconcileActivationFromLiveState(
     expectedWorkspacesSorted.every((id, index) => id === liveWorkspacesSorted[index]);
 
   // Detect winning concurrent edits (Policy changed, proposal held, or catalog moved without our target landing).
+  const stageNewlyCommitted = state.steps.stage.status !== 'saved' && alreadyStaged;
+  const selectNewlyCommitted = state.steps.select.status !== 'saved' && selectionMatches;
   let staleReason: string | null = null;
   if (preview.selectionHeld) {
     staleReason =
@@ -783,8 +785,8 @@ export function reconcileActivationFromLiveState(
     state.observedCatalogRevision !== null &&
     latestRevision !== null &&
     latestRevision > state.observedCatalogRevision &&
-    !alreadyStaged &&
-    !selectionMatches
+    !stageNewlyCommitted &&
+    !selectNewlyCommitted
   ) {
     staleReason =
       'Another Server catalog change finished while you were reviewing. Check the proposal again before continuing.';
@@ -851,7 +853,7 @@ export function reconcileActivationFromLiveState(
 
   return {
     ...state,
-    observedCatalogRevision: latestRevision,
+    observedCatalogRevision: latestRevision ?? state.observedCatalogRevision,
     observedPolicyWrites: preview.policyWrites ?? state.observedPolicyWrites,
     stagedVersionDigest: alreadyStaged ? state.declarationDigest : state.stagedVersionDigest,
     secretReferenceId: state.secretReferenceId ?? matchedGrant?.referenceId ?? null,
@@ -891,6 +893,9 @@ export function activationBlocker(input: {
   }
   if (hasUnknownActivationStep(input.activation)) {
     return 'A previous reply was lost. Check current state before continuing.';
+  }
+  if (input.activation.observedCatalogRevision === null) {
+    return 'Could not read the current Server catalog revision. Check current state before continuing.';
   }
   if (STEP_ORDER.some((step) => input.activation?.steps[step].status === 'running')) {
     return 'An activation step is currently running.';

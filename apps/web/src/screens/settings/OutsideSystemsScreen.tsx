@@ -398,8 +398,11 @@ export function OutsideSystemsScreen() {
         try {
           const mcpList = await client.operations['administration.server-mcp-list']({});
           return { inspect: null, serverRevision: mcpList.revision };
-        } catch {
-          return { inspect: null, serverRevision: 0 };
+        } catch (listError) {
+          if (listError instanceof ApiCallError && [401, 403].includes(listError.status)) {
+            throw listError;
+          }
+          return { inspect: null, serverRevision: null };
         }
       }
       return { inspect: null, serverRevision: null };
@@ -452,6 +455,20 @@ export function OutsideSystemsScreen() {
         catalogRevision: serverRevision,
         currentSelection: currentSelectionFromInspect(inspect),
       });
+      const switchedTarget =
+        preview !== null &&
+        (preview.entryId !== parsed.entryId || preview.endpoint !== parsed.endpoint);
+      if (switchedTarget || projected.authentication.kind === 'none') {
+        clearSecretField();
+        setSelectedSecretRefId('');
+      }
+      if (switchedTarget) {
+        setConnectionValues({});
+        setReadActions([]);
+        setSelectedReadKey('');
+        setReadResult(null);
+        setReadRunError(null);
+      }
       setCheckedDeclaration(parsed.declaration);
       setRequiredConnectionFields(parsed.declarationFields);
       setPreview(projected);
@@ -460,12 +477,22 @@ export function OutsideSystemsScreen() {
       setConfirmedAddress(false);
       setConfirmedReads(false);
       setConfirmedVersionHeaders(false);
-      setSelectedWorkspaceIds((prev) => (prev.length > 0 ? prev : [targetWorkspaceId]));
-      setConnectionId((prev) => prev.trim() || defaultConnectionId(parsed.entryId));
-      setAccountId((prev) => prev.trim() || projected.currentSelection?.accountId || '');
+      setSelectedWorkspaceIds((prev) =>
+        switchedTarget || prev.length === 0 ? [targetWorkspaceId] : prev
+      );
+      setConnectionId((prev) =>
+        switchedTarget
+          ? defaultConnectionId(parsed.entryId)
+          : prev.trim() || defaultConnectionId(parsed.entryId)
+      );
+      setAccountId((prev) =>
+        switchedTarget
+          ? projected.currentSelection?.accountId || ''
+          : prev.trim() || projected.currentSelection?.accountId || ''
+      );
       setActivation(
         createInitialActivationState(projected, {
-          existingSecretReferenceId: selectedSecretRefId || null,
+          existingSecretReferenceId: switchedTarget ? null : selectedSecretRefId || null,
           inspect,
           fallbackCatalogRevision: serverRevision,
         })
@@ -632,7 +659,13 @@ export function OutsideSystemsScreen() {
     // Step 1: Stage definition version (never changes the serving version).
     if (current.steps.stage.status === 'pending' || current.steps.stage.status === 'failed') {
       const stageRequestId = current.steps.stage.requestId ?? createRequestId();
-      const expectedRevision = current.observedCatalogRevision ?? 0;
+      const expectedRevision = current.observedCatalogRevision;
+      if (expectedRevision === null) {
+        setActivationError(
+          'Could not read the current Server catalog revision. Check current state before continuing.'
+        );
+        return;
+      }
       updateStep('stage', {
         status: 'running',
         requestId: stageRequestId,
@@ -774,7 +807,13 @@ export function OutsideSystemsScreen() {
     // Step 4: Turn on the reviewed version and connection together (people audience only in step 1).
     if (current.steps.select.status === 'pending' || current.steps.select.status === 'failed') {
       const selectRequestId = current.steps.select.requestId ?? createRequestId();
-      const expectedRevision = current.observedCatalogRevision ?? 0;
+      const expectedRevision = current.observedCatalogRevision;
+      if (expectedRevision === null) {
+        setActivationError(
+          'Could not read the current Server catalog revision. Check current state before continuing.'
+        );
+        return;
+      }
       const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
       updateStep('select', {
         status: 'running',

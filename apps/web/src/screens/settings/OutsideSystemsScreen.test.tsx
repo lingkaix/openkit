@@ -617,4 +617,102 @@ describe('OutsideSystemsScreen', () => {
       await screen.findByText(/Ask the author for the proposal JSON file and upload it here/i)
     ).toBeVisible();
   });
+
+  it('marks review stale when another catalog edit advances the revision after stage saved and select lost its reply', async () => {
+    const selectMock = vi.fn().mockRejectedValueOnce(new TypeError('socket closed'));
+    const inspectMock = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
+      .mockResolvedValueOnce({
+        revision: 4,
+        entry: {
+          id: 'issue-tracker',
+          removed: false,
+          currentDigest: null,
+          binding: null,
+        },
+        versions: [
+          {
+            entryId: 'issue-tracker',
+            digest: DECLARATION_DIGEST,
+            createdAt: '2026-12-27T13:00:00Z',
+            declaration: sampleProposal('none').declaration,
+          },
+        ],
+      });
+
+    setup({
+      'action.connector-check': vi.fn().mockResolvedValue(
+        samplePreview({
+          authentication: { kind: 'none' },
+          versionHeadersToConfirm: [],
+          activationSteps: [
+            { step: 'stage', status: 'pending' },
+            { step: 'secret', status: 'committed' },
+            { step: 'grant', status: 'committed' },
+            { step: 'select', status: 'pending' },
+          ],
+        })
+      ),
+      'administration.connector-inspect': inspectMock,
+      'administration.connector-select': selectMock,
+    });
+
+    await pasteAndCheck(sampleProposal('none'));
+    await userEvent.click(
+      screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
+    );
+    await userEvent.click(
+      screen.getByRole('switch', { name: /confirmed each Action marked read/i })
+    );
+    await userEvent.type(screen.getByLabelText('Account label'), 'public-acct');
+    await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
+
+    expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
+    expect(await screen.findByText('Review is out of date')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+    expect(selectMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears secret input and resets connection fields when switching to a different proposal target', async () => {
+    const checkMock = vi
+      .fn()
+      .mockResolvedValueOnce(samplePreview())
+      .mockResolvedValueOnce(
+        samplePreview({
+          entryId: 'billing-api',
+          endpoint: 'https://billing.example.test',
+          proposalDigest: `sha256:${'c'.repeat(64)}`,
+          declarationDigest: `sha256:${'d'.repeat(64)}`,
+        })
+      );
+    setup({ 'action.connector-check': checkMock });
+
+    await pasteAndCheck();
+    const accountField = screen.getByLabelText('Account label') as HTMLInputElement;
+    const connectionField = screen.getByLabelText('Connection ID') as HTMLInputElement;
+    const secretField = screen.getByLabelText('Secret value') as HTMLInputElement;
+    await userEvent.type(accountField, 'acct-one');
+    await userEvent.type(secretField, ['tok', 'first', 'system'].join('_'));
+    expect(connectionField.value).toBe('issue-tracker-main');
+    expect(secretField.value).not.toBe('');
+
+    const otherProposal = {
+      ...sampleProposal(),
+      entryId: 'billing-api',
+      endpoint: 'https://billing.example.test',
+    };
+    const textarea = screen.getByLabelText('Proposal JSON');
+    fireEvent.change(textarea, { target: { value: JSON.stringify(otherProposal) } });
+    await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
+    await screen.findByText(/What OpenKit compiled for billing-api/);
+
+    expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('Account label') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('Connection ID') as HTMLInputElement).value).toBe(
+      'billing-api-main'
+    );
+  });
 });
