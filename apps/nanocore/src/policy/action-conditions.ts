@@ -654,8 +654,30 @@ export function actionConditionsWithDigests(
   entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
   workspaceId: string,
   action: ActionConditionRight,
-  workerPeople?: readonly string[]
+  workerPeople?: readonly string[],
+  app?: {
+    readonly appId: string;
+    readonly actionId: string;
+    readonly workerAgentId?: string | undefined;
+  }
 ): { readonly condition: HumanCondition; readonly digest: string }[] {
+  // A Worker entry can name its starter. Only admission knows which agent is acting.
+  if (
+    app &&
+    entry.kind === 'worker' &&
+    (!app.workerAgentId || !workerPeople?.length || workerPeople.some((id) => !id))
+  )
+    throw new Error('Worker App authority requires the admitted agent and represented people.');
+  const member =
+    app &&
+    PolicyActionResourceV1Schema.parse({
+      kind: 'action',
+      workspaceId,
+      sourceKind: 'app',
+      sourceId: app.appId,
+      memberName: app.actionId,
+    });
+  if (member?.memberName === null) throw new Error('App authority requires an exact member.');
   const document = readAdmittedPolicyDocument(
     owner,
     owner.runtimeConfig.current().openKitConfig.policy?.mediation
@@ -664,6 +686,8 @@ export function actionConditionsWithDigests(
     document,
     workspaceId,
     action,
+    member,
+    agentId: entry.kind === 'worker' ? app?.workerAgentId : undefined,
     userIds:
       entry.kind === 'worker'
         ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])

@@ -94,7 +94,7 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
       operator
     )
   );
-  const { referenceId } = ok(
+  const { referenceId, currentVersion } = ok(
     await core.call(
       'vault.server-mcp-secret-create',
       { material, destinations: [destination] },
@@ -108,6 +108,7 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
         {
           referenceId,
           connectorTarget: {
+            expectedVersion: currentVersion,
             entryId,
             versionDigest,
             slot: 'secret',

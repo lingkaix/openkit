@@ -45,26 +45,28 @@ const referenceRequest = request.safeExtend({ referenceId: VaultReferenceIdSchem
 const grantRequest = request.safeExtend({ grantId: VaultGrantIdSchema });
 const stagedConnector = { entryId: ConnectorIdSchema, versionDigest: ConnectorDigestSchema };
 const generalConnection = GeneralConnectorConnectionSchema.shape;
+const materialVersion = z.number().int().positive();
+const generalTarget = z.strictObject({
+  ...stagedConnector,
+  slot: z.literal('secret'),
+  audience: z.enum(['people', 'workers']),
+  authentication: GeneralConnectorAuthSchema.options[1],
+  connection: z.strictObject({
+    kind: generalConnection.kind,
+    connectionId: generalConnection.connectionId,
+    endpoint: generalConnection.endpoint,
+    accountId: generalConnection.accountId,
+    connectionValues: generalConnection.connectionValues,
+    workspaceIds: generalConnection.workspaceIds,
+  }),
+});
 const connectorTarget = z.discriminatedUnion('slot', [
   z.strictObject({
     ...stagedConnector,
     connection: ConnectorConnectionSchema.omit({ grants: true }),
     slot: ConnectorConnectionSchema.shape.grants.keyof(),
   }),
-  z.strictObject({
-    ...stagedConnector,
-    slot: z.literal('secret'),
-    audience: z.enum(['people', 'workers']),
-    authentication: GeneralConnectorAuthSchema.options[1],
-    connection: z.strictObject({
-      kind: generalConnection.kind,
-      connectionId: generalConnection.connectionId,
-      endpoint: generalConnection.endpoint,
-      accountId: generalConnection.accountId,
-      connectionValues: generalConnection.connectionValues,
-      workspaceIds: generalConnection.workspaceIds,
-    }),
-  }),
+  generalTarget.extend({ expectedVersion: materialVersion }),
 ]);
 const reference = z
   .object({
@@ -267,10 +269,14 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         requestId: RequestIdSchema,
         referenceId: VaultReferenceIdSchema,
         ...RotateWorkspaceVaultSecretRequestShape,
+        expectedVersion: materialVersion,
+        confirmedAccounts: z
+          .array(z.strictObject({ grantId: VaultGrantIdSchema, connectorTarget: generalTarget }))
+          .optional(),
       })
       .strict()
       .superRefine(refineSecretMaterialOrFields),
-    reference,
+    reference.safeExtend({ endedConnectorGrantIds: z.array(VaultGrantIdSchema).nullable() }),
     true,
     true,
     'settled'

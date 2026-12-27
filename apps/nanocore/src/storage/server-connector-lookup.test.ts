@@ -202,7 +202,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         },
         makeServerContext(admin)
       );
-      const { referenceId } = await runVaultServer((ctx) =>
+      const { referenceId, currentVersion } = await runVaultServer((ctx) =>
         secretCreate(
           { requestId: randomUUID(), material: randomUUID(), destinations: [destination] },
           ctx
@@ -225,14 +225,18 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         audience: 'people' as const,
       };
       const schema = SERVER_MCP_OPERATION_DEFINITIONS['vault.server-mcp-grant-create'].inputSchema;
-      const request = { requestId: randomUUID(), referenceId, connectorTarget: target };
+      const request = {
+        requestId: randomUUID(),
+        referenceId,
+        connectorTarget: { ...target, expectedVersion: currentVersion },
+      };
       const issue = (input: unknown) =>
         runVaultServer((ctx) => grantCreate(schema.parse(input), ctx));
       const people = await issue(request);
       const worker = await issue({
         ...request,
         requestId: randomUUID(),
-        connectorTarget: { ...target, audience: 'workers' },
+        connectorTarget: { ...request.connectorTarget, audience: 'workers' },
       });
       expect((await issue(request)).grantId).toBe(people.grantId);
       const facts = {
@@ -267,7 +271,11 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         { versionDigest: `sha256:${'0'.repeat(64)}` },
       ]) {
         await expect(
-          issue({ ...request, requestId: randomUUID(), connectorTarget: { ...target, ...change } })
+          issue({
+            ...request,
+            requestId: randomUUID(),
+            connectorTarget: { ...request.connectorTarget, ...change },
+          })
         ).rejects.toMatchObject({ code: 'not_found' });
       }
       await expect(
@@ -275,7 +283,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
           ...request,
           requestId: randomUUID(),
           connectorTarget: {
-            ...target,
+            ...request.connectorTarget,
             connection: { ...connection, endpoint: 'https://other.example.org/api' },
           },
         })
@@ -315,7 +323,16 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       }
       await runVaultServer((ctx) =>
         vaultOps['vault.server-mcp-secret-rotate']!(
-          { requestId: randomUUID(), referenceId, material: randomUUID() },
+          {
+            requestId: randomUUID(),
+            referenceId,
+            expectedVersion: currentVersion,
+            confirmedAccounts: [
+              { grantId: people.grantId, connectorTarget: target },
+              { grantId: worker.grantId, connectorTarget: { ...target, audience: 'workers' } },
+            ],
+            material: randomUUID(),
+          },
           ctx
         )
       );

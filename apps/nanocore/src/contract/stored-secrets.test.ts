@@ -70,11 +70,15 @@ async function administer(operation: string, input: Readonly<Record<string, unkn
   return ok(await core.call(operation, input, operator));
 }
 
-async function storeSecret(): Promise<{ readonly referenceId: string; readonly secret: string }> {
+async function storeSecret(): Promise<{
+  readonly referenceId: string;
+  readonly secret: string;
+  readonly currentVersion: number;
+}> {
   const secret = newSecret();
   const stored = await administer('vault.server-mcp-secret-create', { material: secret });
   expect(stored.status).toBe('active');
-  return { referenceId: stored.referenceId, secret };
+  return { referenceId: stored.referenceId, secret, currentVersion: stored.currentVersion };
 }
 
 async function grant(referenceId: string, terms = {}): Promise<string> {
@@ -200,13 +204,16 @@ describe('a stored secret', () => {
 
   it('keeps Server Vault administration and lock with an administrator', async () => {
     // A-POL-60
-    const { referenceId, secret } = await storeSecret();
+    const { referenceId, secret, currentVersion } = await storeSecret();
     const grantId = await grant(referenceId);
     const { workspaceId, owner, member } = team;
     for (const caller of [owner.session, member.session, {}])
       for (const [operation, input] of [
         ['vault.server-mcp-secret-create', { material: newSecret() }],
-        ['vault.server-mcp-secret-rotate', { referenceId, material: newSecret() }],
+        [
+          'vault.server-mcp-secret-rotate',
+          { referenceId, expectedVersion: currentVersion, material: newSecret() },
+        ],
         ['vault.server-mcp-secret-revoke', { referenceId }],
         ['vault.server-mcp-grant-create', { referenceId }],
         ['vault.server-mcp-grant-revoke', { grantId }],
@@ -564,12 +571,13 @@ describe('a stored secret', () => {
 
   it('is replaced by a rotation, and the former value is not used again', async () => {
     // A-VLT-12
-    const { referenceId, secret } = await storeSecret();
+    const { referenceId, secret, currentVersion } = await storeSecret();
     const grantId = await grant(referenceId);
     await expectUsable(grantId, secret);
     const next = newSecret();
     const rotated = await administer('vault.server-mcp-secret-rotate', {
       referenceId,
+      expectedVersion: currentVersion,
       material: next,
     });
     expect(rotated.referenceId).toBe(referenceId);

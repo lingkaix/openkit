@@ -200,6 +200,9 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
       ok(await core.call('vault.server-mcp-secret-create', secret, operator, requestId))
         .referenceId;
     const referenceId = await store();
+    const replaySecret = async () => {
+      expect((await store()) === referenceId).toBe(true);
+    };
     const repeatGrants: (() => Promise<void>)[] = [];
     const { audiences, ...connectionTarget } = binding;
     for (const audience of Object.keys(audiences)) {
@@ -225,6 +228,7 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
       connection.grants[audience] = { secret: id };
     }
     return {
+      replaySecret,
       replayGrants: async () => {
         for (const repeat of repeatGrants) await repeat();
       },
@@ -524,7 +528,7 @@ for (const change of ['rotate', 'revoke'] as const) {
   }, 120_000);
 }
 
-for (const replay of ['replayGrants'] as const) {
+for (const replay of ['replaySecret', 'replayGrants'] as const) {
   it(`A-PRT-104/105: ${replay} returns the original identities after a lost activation reply`, async () => {
     const from = calls.length;
     const { credential, finish } = await launch('protected');

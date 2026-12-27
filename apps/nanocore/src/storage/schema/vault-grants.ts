@@ -72,6 +72,8 @@ export const vaultGrants = sqliteTable(
     connectionId: text('connection_id'),
     shareId: text('share_id'),
     endedAt: text('ended_at'),
+    /** Workspace grants only. */
+    creationRequestJson: text('creation_request_json'),
     endedByJson: text('ended_by_json'),
     endedReason: text('ended_reason'),
   },
