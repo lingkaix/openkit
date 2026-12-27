@@ -4,7 +4,7 @@
 
 Read [`AGENTS.md`](./AGENTS.md) for the rules under this path and [`DESIGN.md`](../../DESIGN.md) for layout, visual language, components, system states, accessibility and which surfaces are published. What Workspaces, Threads, Turns, Items and work mean is in [Core](../../docs/core/README.md).
 
-In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A confirmed Show value opens the fields only in the current dialog. Vault administration shows lock state and diagnostics. Portability shows the new item and the original unbound reference after a value is entered. Vault references and use history identify the owner and item without naming a storage backend.
+In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A confirmed Show value opens the fields only in the current dialog. Vault administration shows lock state and diagnostics. `ServerVaultSecretsPanel.tsx` pins the version chosen for replacement and asks about each verified connection separately. `server-secret-connections.ts` matches grant IDs to a consistent catalog listing and inspection. After replacement, unseen or unbound permissions are identified only by the IDs the Server returns. Portability shows the new item and the original unbound reference after a value is entered. Vault references and use history identify the owner and item without naming a storage backend.
 
 ## Boundaries
 

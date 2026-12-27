@@ -5,9 +5,12 @@ import {
 import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { Button, Card, InlineAlert, Picker, Skeleton, TextField } from '../../primitives';
+import { Button, Card, InlineAlert, Picker, Skeleton, Switch, TextField } from '../../primitives';
+import { refusedSecretVersion } from './outside-systems-model';
 import { redactSecretShapedText } from './secret-safe';
+import { type AccountConfirmation, serverSecretConnections } from './server-secret-connections';
 import {
   referenceChoices,
   useVaultAgents,
@@ -30,7 +33,15 @@ export function ServerVaultSecretsPanel() {
   const { failed: disconnected } = useConnection();
   const [material, setMaterial] = useState('');
   const hold = useRef<string | null>(null);
-  const [rotating, setRotating] = useState<string | null>(null);
+  const [rotating, setRotating] = useState<{
+    referenceId: string;
+    expectedVersion: number;
+    connections: AccountConfirmation[];
+  } | null>(null);
+  const [confirmed, setConfirmed] = useState<string[]>([]);
+  const [rotationBusy, setRotationBusy] = useState(false);
+  const [uncertainRequest, setUncertainRequest] = useState<string | null>(null);
+  const [ended, setEnded] = useState<string[] | null | undefined>();
   const [agentId, setAgentId] = useState('');
   const [capabilityId, setCapabilityId] = useState<'' | 'mcp.list-tools' | 'mcp.call-tool'>('');
   const [expiresAt, setExpiresAt] = useState('');
@@ -124,17 +135,10 @@ export function ServerVaultSecretsPanel() {
         const requestId = crypto.randomUUID();
         if (input.action === 'save') {
           if (!secret) throw new Error('Secret input is required.');
-          if (input.id)
-            await client.operations['vault.server-mcp-secret-rotate']({
-              requestId,
-              referenceId: input.id,
-              material: secret,
-            });
-          else
-            await client.operations['vault.server-mcp-secret-create']({
-              requestId,
-              material: secret,
-            });
+          await client.operations['vault.server-mcp-secret-create']({
+            requestId,
+            material: secret,
+          });
         } else if (input.action === 'revoke')
           await client.operations['vault.server-mcp-secret-revoke']({
             requestId,
@@ -162,7 +166,10 @@ export function ServerVaultSecretsPanel() {
         throw safeFailure(error);
       }
     },
-    onMutate: () => setNotice(null),
+    onMutate: () => {
+      setNotice(null);
+      setEnded(undefined);
+    },
     onSuccess: async (_, input) => {
       setRotating(null);
       setNotice(
@@ -201,20 +208,110 @@ export function ServerVaultSecretsPanel() {
     redactSecretShapedText(expiresAt) || 'No new expiry',
   ].join(' · ');
   const choices = referenceChoices(inventory.data?.references ?? []);
-  const current = choices.find((choice) => choice.id === rotating);
+  const current = choices.find((choice) => choice.id === rotating?.referenceId);
   const count =
     inventory.data?.grants.filter(
-      (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating
+      (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating?.referenceId
     ).length ?? 0;
-  const busy = inventory.isFetching || mutation.isPending;
+  const busy = inventory.isFetching || mutation.isPending || rotationBusy;
   const disabled =
-    !inventory.isFetchedAfterMount || busy || disconnected || inventory.isError || mutation.isError;
+    Boolean(uncertainRequest) ||
+    !inventory.isFetchedAfterMount ||
+    busy ||
+    disconnected ||
+    inventory.isError ||
+    mutation.isError;
+
+  async function reviewReplacement(referenceId: string) {
+    const reference = inventory.data?.references.find(
+      (item) => item.referenceId === referenceId && item.status === 'active'
+    );
+    if (disabled || !reference || !inventory.data) return;
+    const active = inventory.data.grants.filter(
+      (grant) => grant.vaultReferenceId === referenceId && grant.status === 'active'
+    );
+    setRotationBusy(true);
+    setConfirmed([]);
+    setMaterial('');
+    setNotice(null);
+    setEnded(undefined);
+    try {
+      const connections = await serverSecretConnections(
+        client,
+        new Set(active.map((grant) => grant.grantId))
+      );
+      setRotating({ referenceId, expectedVersion: reference.currentVersion, connections });
+    } catch {
+      setNotice(
+        'Could not check which connections use this secret. Refresh shared MCP secrets and review again.'
+      );
+    } finally {
+      setRotationBusy(false);
+    }
+  }
+
+  async function replaceSecret() {
+    if (!rotating || disabled || !material) return;
+    const requestId = crypto.randomUUID();
+    const { referenceId, expectedVersion, connections } = rotating;
+    const input = {
+      requestId,
+      referenceId,
+      expectedVersion,
+      material,
+      confirmedAccounts: connections.filter(({ grantId }) => confirmed.includes(grantId)),
+    };
+    setMaterial('');
+    setRotating(null);
+    setConfirmed([]);
+    setRotationBusy(true);
+    try {
+      // Do not put the value or the response in query or mutation state.
+      const result: { currentVersion: number; endedConnectorGrantIds?: unknown } =
+        await client.operations['vault.server-mcp-secret-rotate'](input);
+      const ids = result.endedConnectorGrantIds;
+      setNotice(`Secret replaced. Saved version ${result.currentVersion}.`);
+      setEnded(null);
+      const refreshed = await inventory.refetch();
+      if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === 'string')) return;
+      const related = refreshed.isSuccess
+        ? refreshed.data.grants.filter(
+            (grant) => grant.vaultReferenceId === referenceId && ids.includes(grant.grantId)
+          )
+        : [];
+      const bindings = await serverSecretConnections(
+        client,
+        new Set(related.map(({ grantId }) => grantId))
+      ).catch(() => []);
+      setEnded(
+        ids.map((id) => {
+          const target = bindings.find((binding) => binding.grantId === id)?.connectorTarget;
+          return target
+            ? `${target.entryId} · ${target.connection.connectionId} (${target.audience}) · ${id}`
+            : id;
+        })
+      );
+    } catch (error) {
+      const version = refusedSecretVersion(error);
+      if (version === null) {
+        setUncertainRequest(requestId);
+      } else {
+        setNotice(
+          `Someone else replaced this secret. The Server reported version ${version}. This request changed nothing. Review the current version before deciding again.`
+        );
+        await inventory.refetch();
+      }
+    } finally {
+      setRotationBusy(false);
+    }
+  }
   /** Refresh never repeats a material or grant mutation. */
   function refresh() {
     hold.current = null;
     setMaterial('');
     setRotating(null);
     setNotice(null);
+    setEnded(undefined);
     mutation.reset();
     void inventory.refetch();
   }
@@ -244,6 +341,42 @@ export function ServerVaultSecretsPanel() {
         <InlineAlert message="Shared MCP Vault request failed. Refresh inventory before another action." />
       ) : null}
       {notice ? <p role="status">{notice}</p> : null}
+      {uncertainRequest ? (
+        <InlineAlert
+          variant="notice"
+          title="Replacement outcome unknown"
+          message={`Request ID: ${uncertainRequest}. Do not send another replacement. Keep this ID for an administrator to check in Audit. Refresh shows current settings only.`}
+        />
+      ) : null}
+      {ended !== undefined ? (
+        <div role="status" className="flex flex-col gap-2 text-sm text-fg">
+          {ended === null ? (
+            <p>Which permissions ended is not known.</p>
+          ) : ended.length ? (
+            <>
+              <p>Permissions ended:</p>
+              <ul>
+                {ended.map((label) => (
+                  <li className="break-all" key={label}>
+                    {label}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p>No outside system permissions ended in this replacement.</p>
+          )}
+          {ended?.length !== 0 ? (
+            <p>
+              Review the connection in{' '}
+              <Link className="text-accent underline" to="/settings/outside-systems">
+                Outside systems
+              </Link>
+              . Choose this saved secret and give permission again if needed.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       <Button variant="secondary" isDisabled={busy} onPress={refresh}>
         Refresh shared MCP secrets
       </Button>
@@ -262,23 +395,77 @@ export function ServerVaultSecretsPanel() {
             onChange={setMaterial}
             isDisabled={disabled}
           />
-          {rotating ? <p>Replacing {current?.label ?? 'an unavailable credential'}</p> : null}
+          {rotating ? (
+            <div className="flex flex-col gap-2 text-sm text-fg">
+              <p className="break-all">
+                Replacing {rotating.referenceId} · version {rotating.expectedVersion}
+              </p>
+              <p>
+                Confirm only accounts you have checked. Other affected outside system permissions
+                end, including any not listed here. Previous approvals and Policy exceptions no
+                longer apply.
+              </p>
+              {rotating.connections.map(({ grantId, connectorTarget: target }) => (
+                <div key={grantId} className="flex flex-col gap-1">
+                  <Switch
+                    isSelected={confirmed.includes(grantId)}
+                    isDisabled={disabled}
+                    onChange={(same) =>
+                      setConfirmed((ids) =>
+                        same ? [...ids, grantId] : ids.filter((id) => id !== grantId)
+                      )
+                    }
+                  >
+                    Does the replacement still use account{' '}
+                    {redactSecretShapedText(target.connection.accountId)} for {target.entryId} (
+                    {target.audience})?
+                  </Switch>
+                  <p className="break-all text-xs text-fg-muted">
+                    {target.connection.endpoint} · {target.connection.connectionId} ·{' '}
+                    {target.authentication.headerName} ({target.authentication.scheme}) ·{' '}
+                    {target.versionDigest} · {grantId}
+                  </p>
+                  <p className="break-all text-xs text-fg-muted">
+                    Workspaces: {target.connection.workspaceIds.join(', ')} · Connection fields:{' '}
+                    {redactSecretShapedText(JSON.stringify(target.connection.connectionValues))}
+                  </p>
+                </div>
+              ))}
+            </div>
+          ) : null}
           <VaultAction
-            key={JSON.stringify([rotating, current?.label, inventory.dataUpdatedAt])}
+            key={JSON.stringify([
+              rotating?.referenceId,
+              rotating?.expectedVersion,
+              inventory.dataUpdatedAt,
+            ])}
             label={rotating ? 'Save replacement' : 'Add shared MCP secret'}
             disabled={
               disabled || !material || material.length > 65536 || (rotating !== null && !current)
             }
             onConfirm={() => {
               if (disabled || !material || (rotating && !current)) return;
+              if (rotating) {
+                void replaceSecret();
+                return;
+              }
               hold.current = material;
               setMaterial('');
-              mutation.mutate({ action: 'save', ...(rotating ? { id: rotating } : {}) });
+              mutation.mutate({ action: 'save' });
             }}
           >
             {rotating ? (
               <p>
-                {current?.label} will be replaced. {count} active grants refer to this credential.
+                Replace version {rotating.expectedVersion} of {rotating.referenceId}? {count} active
+                grants refer to this credential. Confirmed accounts:{' '}
+                {rotating.connections
+                  .filter(({ grantId }) => confirmed.includes(grantId))
+                  .map(
+                    ({ connectorTarget: target }) =>
+                      `${target.entryId} · ${redactSecretShapedText(target.connection.accountId)} (${target.audience})`
+                  )
+                  .join(', ') || 'None'}
+                . Unconfirmed outside system permissions end.
               </p>
             ) : (
               <p>Store the new credential in the Server Vault. This does not grant access.</p>
@@ -334,14 +521,11 @@ export function ServerVaultSecretsPanel() {
               references={inventory.data.references}
               grants={inventory.data.grants}
               agents={agents}
-              disabled={disabled}
+              disabled={disabled || Boolean(rotating)}
               grantBlocked={grantBlocked}
               restrictions={restrictions}
               restricting={Object.keys(constraints).length > 0}
-              onRotate={(id) => {
-                setMaterial('');
-                setRotating(id);
-              }}
+              onRotate={(id) => void reviewReplacement(id)}
               onRevoke={(id) => mutation.mutate({ action: 'revoke', id })}
               onGrant={(id) => changeGrant('grant', id)}
               onNarrow={(id) => changeGrant('narrow', id)}
