@@ -1,5 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { SURFACE_ELEMENTS } from '../../app/routes';
@@ -295,7 +295,9 @@ describe('OutsideSystemsScreen', () => {
     const { operations } = setup({
       'administration.connector-stage': vi
         .fn()
-        .mockRejectedValue(new ApiCallError(409, 'Resource catalog revision conflict.')),
+        .mockRejectedValue(
+          new ApiCallError(409, 'Resource catalog revision conflict.', { code: 'conflict' })
+        ),
     });
     await pasteAndCheck(sampleProposal('none'));
     const addressField = screen.getByLabelText('HTTPS address');
@@ -415,7 +417,22 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['action.read']).toHaveBeenCalledTimes(1);
   });
 
-  it('locks editing during lost reply, reconciles with zero write repeats, and finishes missing step with original requestId', async () => {
+  async function repeatSelection(selectMock: ReturnType<typeof vi.fn>) {
+    const original = structuredClone(selectMock.mock.calls[0]![0]);
+    expect(original.requestId).toEqual(expect.any(String));
+    await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
+    const retry = await screen.findByRole('button', { name: 'Send the same request again' });
+    expect(screen.getByText('Outcome unknown', { exact: true })).toBeVisible();
+    expect(screen.getByText(new RegExp(original.requestId))).toBeVisible();
+    expect(screen.queryByText('Outside system turned on')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+    expect(selectMock).toHaveBeenCalledTimes(1);
+    await userEvent.click(retry);
+    expect(await screen.findByText('Outside system turned on')).toBeVisible();
+    expect(selectMock.mock.calls.map(([request]) => request)).toEqual([original, original]);
+  }
+
+  it('keeps an unconfirmed selection locked until an explicit repeat with the same request and input', async () => {
     const selectMock = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('network connection dropped'))
@@ -474,85 +491,101 @@ describe('OutsideSystemsScreen', () => {
     expect(screen.getByLabelText('Account label')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
 
-    const firstSelectRequestId = selectMock.mock.calls[0]?.[0]?.requestId;
-    expect(typeof firstSelectRequestId).toBe('string');
-
-    await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled()
-    );
+    await repeatSelection(selectMock);
     expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
-    expect(selectMock).toHaveBeenCalledTimes(1);
-
-    await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-    expect(await screen.findByText('Outside system turned on')).toBeVisible();
-    expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
-    expect(selectMock).toHaveBeenCalledTimes(2);
-    expect(selectMock.mock.calls[1]?.[0]?.requestId).toBe(firstSelectRequestId);
   });
 
-  it('reconciles a lost reply after commit as Saved without sending a second select', async () => {
-    const selectMock = vi.fn().mockRejectedValueOnce(new TypeError('connection reset after write'));
-    const inspectMock = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
-      .mockResolvedValueOnce({
-        revision: 4,
-        entry: {
-          id: 'issue-tracker',
-          removed: false,
-          currentDigest: DECLARATION_DIGEST,
-          binding: {
-            revision: 1,
-            enabled: true,
-            connection: {
-              kind: 'http-openapi',
-              connectionId: 'issue-tracker-main',
-              endpoint: 'https://api.example.test',
-              accountId: 'public-acct',
-              connectionValues: {},
-              workspaceIds: [WORKSPACE_A.id],
-              audiences: { people: true, workers: false },
-              grants: {},
+  it.each(['lost reply', 'no request'])(
+    'requires an original result when a live binding matches the review (%s)',
+    async (attempt) => {
+      const selectMock = vi
+        .fn()
+        .mockRejectedValueOnce(new TypeError('connection reset after write'))
+        .mockResolvedValueOnce({ revision: 4 });
+      const inspectMock = vi
+        .fn()
+        .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
+        .mockResolvedValueOnce({
+          revision: 4,
+          entry: {
+            id: 'issue-tracker',
+            removed: false,
+            currentDigest: DECLARATION_DIGEST,
+            binding: {
+              revision: 1,
+              enabled: true,
+              connection: {
+                kind: 'http-openapi',
+                connectionId: 'issue-tracker-main',
+                endpoint: 'https://api.example.test',
+                accountId: 'public-acct',
+                connectionValues: {},
+                workspaceIds: [WORKSPACE_A.id],
+                audiences: { people: true, workers: false },
+                grants: {},
+              },
             },
           },
-        },
-        versions: [
-          {
-            entryId: 'issue-tracker',
-            digest: DECLARATION_DIGEST,
-            createdAt: '2026-12-27T13:00:00Z',
-            declaration: sampleProposal('none').declaration,
-          },
-        ],
+          versions: [
+            {
+              entryId: 'issue-tracker',
+              digest: DECLARATION_DIGEST,
+              createdAt: '2026-12-27T13:00:00Z',
+              declaration: sampleProposal('none').declaration,
+            },
+          ],
+        });
+
+      const reviewed = samplePreview({
+        authentication: { kind: 'none' },
+        versionHeadersToConfirm: [],
+      });
+      const { operations } = setup({
+        'action.connector-check': vi
+          .fn()
+          .mockResolvedValueOnce(reviewed)
+          .mockResolvedValue({
+            ...reviewed,
+            catalogRevision: 4,
+            activationSteps: ['stage', 'secret', 'grant', 'select'].map((step) => ({
+              step,
+              status: 'committed',
+            })),
+          }),
+        'administration.connector-inspect': inspectMock,
+        'administration.connector-select': selectMock,
       });
 
-    setup({
-      'action.connector-check': vi.fn().mockResolvedValue(
-        samplePreview({
-          authentication: { kind: 'none' },
-          versionHeadersToConfirm: [],
-        })
-      ),
-      'administration.connector-inspect': inspectMock,
-      'administration.connector-select': selectMock,
-    });
+      await pasteAndCheck(sampleProposal('none'));
+      await userEvent.click(
+        screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
+      );
+      await userEvent.click(
+        screen.getByRole('switch', { name: /confirmed each Action marked read/i })
+      );
+      await userEvent.type(screen.getByLabelText('Account label'), 'public-acct');
+      if (attempt === 'no request') {
+        await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
+        expect(await screen.findByText('Review is out of date')).toBeVisible();
+        expect(
+          screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
+        ).not.toBeChecked();
+        expect(
+          screen.getByRole('switch', { name: /confirmed each Action marked read/i })
+        ).not.toBeChecked();
+        expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
+        expect(operations['administration.connector-stage']).not.toHaveBeenCalled();
+        expect(selectMock).not.toHaveBeenCalled();
+        expect(screen.queryByText('Outside system turned on')).not.toBeInTheDocument();
+        return;
+      }
+      await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
+      expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
 
-    await pasteAndCheck(sampleProposal('none'));
-    await userEvent.click(
-      screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
-    );
-    await userEvent.click(
-      screen.getByRole('switch', { name: /confirmed each Action marked read/i })
-    );
-    await userEvent.type(screen.getByLabelText('Account label'), 'public-acct');
-    await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-    expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
-
-    await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
-    expect(await screen.findByText('Outside system turned on')).toBeVisible();
-    expect(selectMock).toHaveBeenCalledTimes(1);
-  });
+      await repeatSelection(selectMock);
+      expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('distinguishes a committed disable followed by failed inspect from a lost disable reply', async () => {
     const inspectMock = vi
