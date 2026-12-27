@@ -8,8 +8,11 @@ import { accountAdmissionKey } from '../account/session';
 import {
   basisOf,
   belongs,
-  type ChannelList,
+  type ChannelsSnapshot,
+  type CredentialList,
   type Draft,
+  eligibleDesktopGrants,
+  isCloseAction,
   type Request,
   refusalOf,
   requestOf,
@@ -20,7 +23,7 @@ import {
 
 const ANSWER_LIMIT_MS = 30_000;
 const UNKNOWN =
-  "Couldn't confirm whether this was done. Look at the current list below before you try again.";
+  "Outcome not known. Couldn't confirm whether this was done. Look at the current list below before you try again.";
 const CHANGED = 'This changed while you were looking. Look at the current list and try again.';
 
 export const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
@@ -102,6 +105,7 @@ interface Account {
   readonly generation: number;
   readonly user: string;
   readonly listKey: readonly unknown[];
+  readonly credentialsKey: readonly unknown[];
 }
 
 /**
@@ -109,7 +113,14 @@ interface Account {
  * ends once: with the page, with the sign-in, or when Core refuses the identity or the list. From
  * then on it holds nothing and takes nothing, also not the answer to an operation that still runs.
  */
-function createSession({ queryClient, operations, generation, user, listKey }: Account) {
+function createSession({
+  queryClient,
+  operations,
+  generation,
+  user,
+  listKey,
+  credentialsKey,
+}: Account) {
   const held = store<Held>(NOTHING);
   const lock = lockOf(queryClient, `${generation}:${user}`);
   let ended = false;
@@ -119,8 +130,14 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
   };
   const admission = () =>
     queryClient.getQueryState<{ items: readonly { workspace: Workspace }[] }>(accountAdmissionKey);
-  const view = (list: ChannelList) =>
-    viewOf(list, admission()?.data?.items.map(({ workspace }) => workspace) ?? []);
+  const grants = () => {
+    const state = queryClient.getQueryState<CredentialList>(credentialsKey);
+    return state?.status === 'success' && state.data
+      ? eligibleDesktopGrants(state.data.items, user)
+      : [];
+  };
+  const view = (list: ChannelsSnapshot) =>
+    viewOf(list, admission()?.data?.items.map(({ workspace }) => workspace) ?? [], user, grants());
 
   /** Whether the identity is confirmed at this moment, with no check of it under way. */
   function isConfirmed() {
@@ -171,7 +188,7 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
       held.set(NOTHING);
     },
     /** Every accepted list decides once and in order, also when React combines two of them. */
-    accept(list: ChannelList) {
+    accept(list: ChannelsSnapshot) {
       const newest = view(list);
       update(({ draft, secrets }) => ({
         secrets: secrets.flatMap((secret) =>
@@ -191,9 +208,9 @@ function createSession({ queryClient, operations, generation, user, listKey }: A
       if (!action) return;
       // The basis is what the person saw when they decided.
       const { target, basis, entered } = action;
-      const list = queryClient.getQueryState<ChannelList>(listKey);
+      const list = queryClient.getQueryState<ChannelsSnapshot>(listKey);
       const running = lock.get();
-      const kind = target.kind === 'close' ? 'close' : 'change';
+      const kind = isCloseAction(target.kind) ? 'close' : 'change';
       if (!isConfirmed() || isOffline() || !list?.data || running.has('close')) return;
       if (
         kind === 'change' &&
@@ -231,7 +248,8 @@ const never = () => () => {};
 export function useMyChannelsSession(
   generation: number,
   user: string,
-  listKey: readonly unknown[]
+  listKey: readonly unknown[],
+  credentialsKey: readonly unknown[]
 ) {
   const { operations } = useCoreClient();
   const queryClient = useQueryClient();
@@ -239,7 +257,14 @@ export function useMyChannelsSession(
   useEffect(() => {
     const listHash = hashKey(listKey);
     const begin = () => {
-      const next = createSession({ queryClient, operations, generation, user, listKey });
+      const next = createSession({
+        queryClient,
+        operations,
+        generation,
+        user,
+        listKey,
+        credentialsKey,
+      });
       setSession(next);
       return next;
     };
@@ -249,7 +274,7 @@ export function useMyChannelsSession(
       const { action, query } = event;
       const isList = query.queryHash === listHash;
       const isIdentity = query.queryHash === hashKey(identityKey(queryClient));
-      if (action.type === 'success' && isList) current.accept(query.state.data as ChannelList);
+      if (action.type === 'success' && isList) current.accept(query.state.data as ChannelsSnapshot);
       const isRefused =
         action.type === 'error' && isObservedAccessDenied(action.error) && (isList || isIdentity);
       const isSomebodyElse =
@@ -265,7 +290,7 @@ export function useMyChannelsSession(
       unsubscribe();
       current.end();
     };
-  }, [queryClient, operations, generation, user, listKey]);
+  }, [queryClient, operations, generation, user, listKey, credentialsKey]);
   const held = useSyncExternalStore(
     session?.held.subscribe ?? never,
     session?.held.get ?? (() => NOTHING)

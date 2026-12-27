@@ -1,5 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
@@ -22,14 +22,18 @@ import {
 import { accountGeneration } from '../account/generation';
 import { useAccountAdmission, useAccountIdentity } from '../account/session';
 import { ChannelFacts, ConnectionFacts, MyChannelsDialog } from './MyChannelsDialogs';
+import { type CredentialsState, DesktopOfferRow, DesktopPairRow } from './MyChannelsPairs';
 import {
   basisOf,
   belongs,
   type Channel,
-  type ChannelList,
+  type ChannelsSnapshot,
+  type CredentialList,
   channelLabel,
   connectionLabel,
   connectionOf,
+  eligibleDesktopGrants,
+  isCloseAction,
   isListOf,
   type Secret,
   type Target,
@@ -58,7 +62,7 @@ function Frame({
     <Page>
       <PageHeader
         title="My channels"
-        subtitle="Connect your OpenKit inbox to chat apps and external programs. Approvals and decisions always stay in OpenKit."
+        subtitle="Connect your OpenKit inbox to chat apps and external programs, or connect two desktop agents in a Workspace. Approvals and decisions always stay in OpenKit."
         actions={actions}
       />
       {children}
@@ -112,6 +116,7 @@ export function MyChannelsScreen() {
         <MyChannels
           key={confirmed}
           user={confirmed.slice(confirmed.indexOf(':') + 1)}
+          viewerName={caller?.name ?? null}
           generation={generation}
           workspaces={workspaces}
           hidden={!caller}
@@ -142,11 +147,13 @@ export function MyChannelsScreen() {
  */
 function MyChannels({
   user,
+  viewerName,
   generation,
   workspaces,
   hidden,
 }: {
   readonly user: string;
+  readonly viewerName: string | null;
   readonly generation: number;
   readonly workspaces: readonly Workspace[];
   readonly hidden: boolean;
@@ -159,29 +166,71 @@ function MyChannels({
     () => ['settings', 'my-channels', generation, user] as const,
     [generation, user]
   );
+  const credentialsKey = useMemo(
+    () => ['settings', 'my-channels-credentials', generation, user] as const,
+    [generation, user]
+  );
 
-  const { session, held, running } = useMyChannelsSession(generation, user, listKey);
+  const { session, held, running } = useMyChannelsSession(
+    generation,
+    user,
+    listKey,
+    credentialsKey
+  );
   const { draft, secrets, notice } = held;
   const page = useRef<HTMLDivElement>(null);
 
-  const list = useObservedQuery<ChannelList>(
+  const list = useObservedQuery<ChannelsSnapshot>(
     {
       queryKey: listKey,
       enabled: !hidden,
       retry: false,
       queryFn: async ({ signal }) => {
-        const answer = await operations['channel.list']({}, { signal });
+        const [channelList, pairList] = await Promise.all([
+          operations['channel.list']({}, { signal }),
+          operations['channel.pair-list']({}, { signal }),
+        ]);
         signal.throwIfAborted();
         if (generation !== accountGeneration()) throw new Error('The account changed.');
+        const answer: ChannelsSnapshot = {
+          ...channelList,
+          pairs: pairList.pairs,
+          offers: pairList.offers,
+        };
         if (!isListOf(answer, user)) throw new ApiCallError(403, 'Access denied');
         return answer;
       },
       refetchInterval: ({ state }) =>
-        !state.error && state.data?.channels.some((channel) => channel.state === 'waiting')
+        !state.error &&
+        (state.data?.channels.some((channel) => channel.state === 'waiting') ||
+          (state.data?.offers?.length ?? 0) > 0)
           ? WAITING_READ_MS
           : false,
     },
     { staleAfterMs: STALE_AFTER_MS, scope: { kind: 'user' } }
+  );
+  const credentialsQuery = useQuery<CredentialList>({
+    queryKey: credentialsKey,
+    enabled: !hidden,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const answer = await operations['credential.list']({}, { signal });
+      signal.throwIfAborted();
+      if (generation !== accountGeneration()) throw new Error('The account changed.');
+      return answer;
+    },
+  });
+  const desktopGrants = useMemo(
+    () =>
+      credentialsQuery.isSuccess ? eligibleDesktopGrants(credentialsQuery.data.items, user) : [],
+    [credentialsQuery.data, credentialsQuery.isSuccess, user]
+  );
+  const credentialsState: CredentialsState = useMemo(
+    () => ({
+      status: credentialsQuery.isPending ? 'loading' : credentialsQuery.isError ? 'error' : 'ready',
+      retry: () => void credentialsQuery.refetch(),
+    }),
+    [credentialsQuery]
   );
   const invalid = useSyncExternalStore(
     (changed) => queryClient.getQueryCache().subscribe(changed),
@@ -189,8 +238,8 @@ function MyChannels({
   );
   const newestList = list.kind === 'observed' ? list.data : null;
   const view = useMemo(
-    () => newestList && viewOf(newestList, workspaces),
-    [newestList, workspaces]
+    () => newestList && viewOf(newestList, workspaces, user, desktopGrants),
+    [newestList, workspaces, user, desktopGrants]
   );
 
   // Focus goes back to the control that opened the dialog, or to the heading when it is gone.
@@ -227,7 +276,10 @@ function MyChannels({
   const unseen = secrets.some(({ shown }) => !shown)
     ? ' Your new key or code is shown after that.'
     : '';
-  const reload = () => void list.refetch();
+  const reload = () => {
+    void list.refetch();
+    void credentialsQuery.refetch();
+  };
   const blocked = offline ? (
     <InlineAlert variant="notice" message={OFFLINE} />
   ) : changing || closing ? (
@@ -245,7 +297,11 @@ function MyChannels({
   const start = (target: Target) => {
     const basis = basisOf(target, view);
     if (basis === null) return;
-    if (['retry', 'accept', 'pause', 'resume', 'renew'].includes(target.kind))
+    if (
+      ['retry', 'accept', 'pause', 'resume', 'renew', 'pair-pause', 'pair-resume'].includes(
+        target.kind
+      )
+    )
       session.send({ target, basis, entered: {} });
     else
       session.update(() => ({
@@ -271,8 +327,9 @@ function MyChannels({
       />
     ) : null;
   };
-  const { channels, connections } = view.list;
+  const { channels, connections, pairs, offers } = view.list;
   const canOpen = usableConnections(view).length > 0;
+  const hasAnyChannel = channels.length > 0 || pairs.length > 0 || offers.length > 0;
 
   return (
     <div ref={page}>
@@ -288,6 +345,13 @@ function MyChannels({
               onPress={() => start({ kind: 'add' })}
             >
               Add connection
+            </Button>
+            <Button
+              variant="secondary"
+              isDisabled={locked}
+              onPress={() => start({ kind: 'pair-propose' })}
+            >
+              Connect two desktop agents
             </Button>
             <Button
               variant="primary"
@@ -326,29 +390,56 @@ function MyChannels({
           <h2 id="my-channels-heading" className="text-sm font-bold text-fg-strong">
             Channels
           </h2>
-          {channels.length === 0 ? (
+          {!hasAnyChannel ? (
             <EmptyState
               icon="chat"
               title="No channels yet"
               hint={
                 canOpen
-                  ? 'Open a channel to get your OpenKit inbox on a connection that is ready.'
-                  : 'Add a connection and wait until it is ready, then open a channel.'
+                  ? 'Open a channel for your inbox or connect two desktop agents in a shared Workspace.'
+                  : 'Add a connection for your inbox, or connect two desktop agents in a shared Workspace.'
               }
             />
           ) : (
-            channels.map((channel) => (
-              <Card key={channel.id}>
-                <ChannelRow
-                  channel={channel}
-                  view={view}
-                  locked={locked}
-                  offline={offline}
-                  code={secretOf(channel.id, channel.connection)}
-                  onStart={start}
-                />
-              </Card>
-            ))
+            <>
+              {offers.map((offer) => (
+                <Card key={`offer:${offer.id}:${offer.binding}`}>
+                  <DesktopOfferRow
+                    offer={offer}
+                    view={view}
+                    viewerName={viewerName}
+                    credentials={credentialsState}
+                    locked={locked}
+                    offline={offline}
+                    onStart={start}
+                  />
+                </Card>
+              ))}
+              {pairs.map((pair) => (
+                <Card key={`pair:${pair.id}`}>
+                  <DesktopPairRow
+                    pair={pair}
+                    view={view}
+                    viewerName={viewerName}
+                    locked={locked}
+                    offline={offline}
+                    onStart={start}
+                  />
+                </Card>
+              ))}
+              {channels.map((channel) => (
+                <Card key={`channel:${channel.id}`}>
+                  <ChannelRow
+                    channel={channel}
+                    view={view}
+                    locked={locked}
+                    offline={offline}
+                    code={secretOf(channel.id, channel.connection)}
+                    onStart={start}
+                  />
+                </Card>
+              ))}
+            </>
           )}
         </section>
 
@@ -409,8 +500,11 @@ function MyChannels({
           <MyChannelsDialog
             draft={draft}
             view={view}
-            sending={draft.target.kind === 'close' ? closing : changing}
-            blocked={draft.target.kind === 'close' && !offline ? null : blocked}
+            generation={generation}
+            viewerName={viewerName}
+            credentials={credentialsState}
+            sending={isCloseAction(draft.target.kind) ? closing : changing}
+            blocked={isCloseAction(draft.target.kind) && !offline ? null : blocked}
             onEnter={(entry) =>
               session.update(({ draft: open }) => ({
                 draft: open && {

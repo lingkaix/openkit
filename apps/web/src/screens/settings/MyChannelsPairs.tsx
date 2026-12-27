@@ -1,0 +1,716 @@
+import { useQuery } from '@tanstack/react-query';
+import { type ReactNode, useEffect } from 'react';
+import { Link, useInRouterContext } from 'react-router-dom';
+import { useCoreClient } from '../../app/core-client';
+import {
+  Button,
+  InlineAlert,
+  Menu,
+  type MenuItem,
+  RadioGroup,
+  Skeleton,
+  StatusLight,
+  Tag,
+  TextField,
+} from '../../primitives';
+import { accountGeneration } from '../account/generation';
+import {
+  type DesktopGrant,
+  type DesktopOffer,
+  type DesktopPair,
+  type Entered,
+  grantLabel,
+  grantsForWorkspace,
+  named,
+  offerLabel,
+  type PairDialogTarget,
+  pairLabel,
+  pairMyEnd,
+  pairOtherEnd,
+  parseSendLimit,
+  type Target,
+  type View,
+  valuesOf,
+  type WorkspaceMember,
+  when,
+  workspaceLabel,
+} from './my-channels-model';
+
+export interface CredentialsState {
+  readonly status: 'loading' | 'error' | 'ready';
+  readonly retry: () => void;
+}
+
+/** Navigates inside the App when mounted in a router, or renders a plain link in standalone tests. */
+export function InAppLink({ to, children }: { readonly to: string; readonly children: ReactNode }) {
+  const inRouter = useInRouterContext();
+  const className = 'font-medium text-accent underline underline-offset-2';
+  return inRouter ? (
+    <Link to={to} className={className}>
+      {children}
+    </Link>
+  ) : (
+    <a href={to} className={className}>
+      {children}
+    </a>
+  );
+}
+
+function WorkspaceText({ id, view }: { readonly id: string; readonly view: View }) {
+  const visible = view.workspaces.find((workspace) => workspace.id === id);
+  const number = view.counts.get(id);
+  if (!visible) return <em className="text-fg-muted">Workspace that you can no longer see</em>;
+  return (
+    <span className="relative min-w-0">
+      <span className="sr-only">{named('Workspace', number, visible.name)}</span>
+      <span aria-hidden className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+        {number ? <Tag>{`${number} with this name`}</Tag> : null}
+        <bdi className="min-w-0 break-words">{visible.name}</bdi>
+      </span>
+    </span>
+  );
+}
+
+function PersonText({
+  userId,
+  viewerId,
+  viewerName,
+}: {
+  readonly userId: string;
+  readonly viewerId: string;
+  readonly viewerName: string | null;
+}) {
+  if (userId === viewerId) {
+    return (
+      <span className="break-all">
+        {viewerName ? `${viewerName} (you)` : 'You'}{' '}
+        <span className="font-mono text-fg-muted">({userId})</span>
+      </span>
+    );
+  }
+  return <span className="break-all font-mono text-fg-strong">{userId}</span>;
+}
+
+function GrantText({
+  grantId,
+  isMine,
+  grants,
+}: {
+  readonly grantId: string;
+  readonly isMine: boolean;
+  readonly grants: readonly DesktopGrant[];
+}) {
+  const matched = isMine ? grants.find((grant) => grant.id === grantId) : undefined;
+  return matched ? (
+    <span className="break-all text-fg-strong">{grantLabel(matched)}</span>
+  ) : (
+    <span className="break-all font-mono text-fg-strong">{grantId}</span>
+  );
+}
+
+function PairDisclosures() {
+  return (
+    <div className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted">
+      <p>
+        Both agents share this limit. A message counts when OpenKit accepts it, even if the other
+        agent never receives it. Checking for messages does not count.
+      </p>
+      <p>
+        Each agent can collect messages addressed to it. Neither agent gets access to other
+        conversations or permission to approve requests.
+      </p>
+      <p>
+        OpenKit shows a message to the receiving agent at most once and removes the text when
+        receipt is confirmed, delivery is refused, or the pair closes. If delivery is not known,
+        OpenKit keeps the text until the outcome is known or the pair closes. Receipts keep a
+        digest, not the text.
+      </p>
+      <p>Changing either agent or the limit requires both of you to confirm again.</p>
+    </div>
+  );
+}
+
+/** Shows the exact Core-reported facts of one confirmed desktop-agent pair. */
+export function DesktopPairFacts({
+  pair,
+  view,
+  viewerName,
+}: {
+  readonly pair: DesktopPair;
+  readonly view: View;
+  readonly viewerName: string | null;
+}) {
+  const number = view.counts.get(`pair:${pair.id}`);
+  const mine = pairMyEnd(pair, view.user);
+  const other = pairOtherEnd(pair, view.user);
+  const exhausted = pair.remaining === 0;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5 text-xs text-fg-muted">
+      <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-fg-strong">
+        <Tag>{number ? `Desktop agent pair ${number}` : 'Desktop agent pair'}</Tag>
+        <WorkspaceText id={pair.workspaceId} view={view} />
+        <StatusLight
+          size="sm"
+          tone={pair.state === 'paused' ? 'neutral' : exhausted ? 'notice' : 'positive'}
+        >
+          {pair.state === 'paused' ? 'Paused' : exhausted ? 'Limit reached' : 'Open'}
+        </StatusLight>
+      </div>
+      <dl className="flex flex-col gap-1">
+        <div>
+          <dt className="inline font-bold">Your account: </dt>
+          <dd className="inline">
+            <PersonText userId={mine.user} viewerId={view.user} viewerName={viewerName} />
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-bold">Your agent: </dt>
+          <dd className="inline">
+            <GrantText grantId={mine.grant} isMine grants={view.grants} />
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-bold">Other member: </dt>
+          <dd className="inline">
+            <PersonText userId={other.user} viewerId={view.user} viewerName={viewerName} />
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-bold">Other agent: </dt>
+          <dd className="inline">
+            <GrantText grantId={other.grant} isMine={false} grants={view.grants} />
+          </dd>
+        </div>
+      </dl>
+      <p className="text-fg-strong">
+        Sends remaining: {pair.remaining} of {pair.sendLimit}.
+      </p>
+      {exhausted ? (
+        <p className="text-notice-fg">
+          The agents have used all the sends. Both members must confirm a new limit to continue.
+        </p>
+      ) : null}
+      {pair.uncertain > 0 ? (
+        <p className="text-notice-fg">
+          Delivery is not known for {pair.uncertain} {pair.uncertain === 1 ? 'message' : 'messages'}
+          . OpenKit will not show the text again.
+        </p>
+      ) : null}
+      {pair.expiresAt ? <p>Access valid until {when(pair.expiresAt)}</p> : null}
+    </div>
+  );
+}
+
+/** Shows the exact Core-reported facts of one pending two-party desktop pair proposal. */
+export function DesktopOfferFacts({
+  offer,
+  view,
+  viewerName,
+}: {
+  readonly offer: DesktopOffer;
+  readonly view: View;
+  readonly viewerName: string | null;
+}) {
+  const number = view.counts.get(`offer:${offer.id}`);
+  const readyToConfirm = offer.second !== null;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5 text-xs text-fg-muted">
+      <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-fg-strong">
+        <Tag>
+          {offer.replacesId
+            ? number
+              ? `Pair renewal ${number}`
+              : 'Pair renewal'
+            : number
+              ? `Desktop agent pair ${number}`
+              : 'Desktop agent pair'}
+        </Tag>
+        <WorkspaceText id={offer.workspaceId} view={view} />
+        <StatusLight size="sm" tone="notice">
+          {readyToConfirm ? 'Waiting for final confirmation' : 'Waiting for acceptance'}
+        </StatusLight>
+      </div>
+      <dl className="flex flex-col gap-1">
+        <div>
+          <dt className="inline font-bold">Proposing member: </dt>
+          <dd className="inline">
+            <PersonText userId={offer.first.user} viewerId={view.user} viewerName={viewerName} />
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-bold">Proposing agent: </dt>
+          <dd className="inline">
+            <GrantText
+              grantId={offer.first.grant}
+              isMine={offer.first.user === view.user}
+              grants={view.grants}
+            />
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-bold">Other member: </dt>
+          <dd className="inline">
+            <PersonText userId={offer.peerUser} viewerId={view.user} viewerName={viewerName} />
+          </dd>
+        </div>
+        <div>
+          <dt className="inline font-bold">Other agent: </dt>
+          <dd className="inline">
+            {offer.second ? (
+              <GrantText
+                grantId={offer.second.grant}
+                isMine={offer.second.user === view.user}
+                grants={view.grants}
+              />
+            ) : (
+              <span>Waiting for the other member to choose their agent.</span>
+            )}
+          </dd>
+        </div>
+      </dl>
+      <p className="text-fg-strong">Total sends before renewal: {offer.sendLimit}.</p>
+      <p>Waiting for both members to confirm. Proposal expires {when(offer.expiresAt)}.</p>
+    </div>
+  );
+}
+
+export function DesktopPairRow({
+  pair,
+  view,
+  viewerName,
+  locked,
+  offline,
+  onStart,
+}: {
+  readonly pair: DesktopPair;
+  readonly view: View;
+  readonly viewerName: string | null;
+  readonly locked: boolean;
+  readonly offline: boolean;
+  readonly onStart: (target: Target) => void;
+}) {
+  const label = pairLabel(pair, view);
+  const isOwner = pair.owner === view.user;
+  const item = (key: string, text: string): MenuItem => ({
+    id: key,
+    label: text,
+    isDisabled: locked,
+  });
+  const menuItems: MenuItem[] = [
+    ...(pair.state === 'open' ? [item('pair-pause', 'Pause')] : []),
+    ...(pair.state === 'paused' && isOwner ? [item('pair-resume', 'Resume')] : []),
+    ...(isOwner ? [item('pair-renew', 'Renew limit')] : []),
+    { id: 'pair-close', label: 'Close this pair', isDisabled: offline },
+  ];
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-start justify-between gap-2">
+        <DesktopPairFacts pair={pair} view={view} viewerName={viewerName} />
+        <Menu
+          icon="more"
+          label={`Actions for ${label}`}
+          onAction={(kind) =>
+            onStart({
+              kind: kind as 'pair-pause' | 'pair-resume' | 'pair-renew' | 'pair-close',
+              pair: pair.id,
+            })
+          }
+          items={menuItems}
+        />
+      </div>
+      {pair.problem ? <InlineAlert variant="notice" message={pair.problem} /> : null}
+      {pair.remaining === 0 && isOwner ? (
+        <div className="flex flex-wrap items-center gap-3 text-xs text-fg-muted">
+          <Button
+            variant="primary"
+            size="sm"
+            aria-label={`Renew limit: ${label}`}
+            isDisabled={locked}
+            onPress={() => onStart({ kind: 'pair-renew', pair: pair.id })}
+          >
+            Renew limit
+          </Button>
+          <span>Propose a new shared send limit for both members to confirm.</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function DesktopOfferRow({
+  offer,
+  view,
+  viewerName,
+  credentials,
+  locked,
+  offline,
+  onStart,
+}: {
+  readonly offer: DesktopOffer;
+  readonly view: View;
+  readonly viewerName: string | null;
+  readonly credentials: CredentialsState;
+  readonly locked: boolean;
+  readonly offline: boolean;
+  readonly onStart: (target: Target) => void;
+}) {
+  const label = offerLabel(offer, view);
+  const canAccept = offer.peerUser === view.user && offer.second === null;
+  const canConfirm = offer.owner === view.user && offer.second !== null;
+  const missingAgent =
+    canAccept &&
+    credentials.status === 'ready' &&
+    grantsForWorkspace(view.grants, offer.workspaceId).filter((g) => g.id !== offer.first.grant)
+      .length === 0;
+  return (
+    <div className="flex flex-col gap-3">
+      <DesktopOfferFacts offer={offer} view={view} viewerName={viewerName} />
+      {missingAgent ? (
+        <InlineAlert
+          variant="notice"
+          message={
+            view.grants.length === 0
+              ? 'You do not have a desktop agent connected yet. Connect one to accept this pair.'
+              : 'None of your connected desktop agents covers this Workspace yet.'
+          }
+          action={<InAppLink to="/settings/access-tokens">Open Credentials</InAppLink>}
+        />
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
+        {canAccept ? (
+          <Button
+            variant="primary"
+            size="sm"
+            aria-label={`Accept pair: ${label}`}
+            isDisabled={locked}
+            onPress={() => onStart({ kind: 'pair-accept', offer: offer.id })}
+          >
+            Accept pair
+          </Button>
+        ) : null}
+        {canConfirm ? (
+          <Button
+            variant="primary"
+            size="sm"
+            aria-label={`Confirm this pair: ${label}`}
+            isDisabled={locked}
+            onPress={() => onStart({ kind: 'pair-confirm', offer: offer.id })}
+          >
+            Confirm this pair
+          </Button>
+        ) : null}
+        <Button
+          variant="secondary"
+          size="sm"
+          aria-label={`Cancel proposal: ${label}`}
+          isDisabled={offline}
+          onPress={() => onStart({ kind: 'pair-cancel', offer: offer.id })}
+        >
+          Cancel proposal
+        </Button>
+        {!canAccept && !canConfirm ? (
+          <span>
+            {offer.second === null
+              ? 'Waiting for the other member to choose their agent and accept.'
+              : 'Waiting for the other member to confirm this pair.'}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** Shows the caller's connected desktop agents for a Workspace, or leads them to Credentials. */
+function AgentGrantPicker({
+  grants,
+  totalGrants,
+  value,
+  credentials,
+  frozen,
+  onChange,
+}: {
+  readonly grants: readonly DesktopGrant[];
+  readonly totalGrants: number;
+  readonly value: string;
+  readonly credentials: CredentialsState;
+  readonly frozen: boolean;
+  readonly onChange: (grantId: string) => void;
+}) {
+  if (credentials.status === 'loading') return <Skeleton lines={2} />;
+  if (credentials.status === 'error') {
+    return (
+      <InlineAlert
+        message="Couldn't load your connected desktop agents."
+        onRetry={credentials.retry}
+      />
+    );
+  }
+  if (grants.length === 0) {
+    return (
+      <InlineAlert
+        variant="notice"
+        message={
+          totalGrants === 0
+            ? 'You do not have a desktop agent connected yet. Connect a desktop client to this server’s /mcp address or create a client token in Credentials, then come back here.'
+            : 'None of your connected desktop agents has access to this Workspace. Connect an agent for this Workspace in Credentials, then come back here.'
+        }
+        action={<InAppLink to="/settings/access-tokens">Open Credentials</InAppLink>}
+      />
+    );
+  }
+  return (
+    <RadioGroup
+      label="Your desktop agent"
+      value={value}
+      onChange={onChange}
+      isDisabled={frozen}
+      items={grants.map((grant) => ({
+        id: grant.id,
+        label: grantLabel(grant),
+      }))}
+    />
+  );
+}
+
+/** Dialog fields for proposing, accepting, confirming, renewing, cancelling or closing a desktop pair. */
+export function DesktopPairFields({
+  target,
+  entered,
+  view,
+  generation,
+  viewerName,
+  credentials,
+  frozen,
+  onEnter,
+  onValidityChange,
+}: {
+  readonly target: PairDialogTarget;
+  readonly entered: Entered;
+  readonly view: View;
+  readonly generation: number;
+  readonly viewerName: string | null;
+  readonly credentials: CredentialsState;
+  readonly frozen: boolean;
+  readonly onEnter: (change: Entered) => void;
+  readonly onValidityChange: (ready: boolean) => void;
+}) {
+  const { operations } = useCoreClient();
+  const values = valuesOf(target, entered, view);
+  const { kind } = target;
+  const offer =
+    'offer' in target ? view.list.offers.find(({ id }) => id === target.offer) : undefined;
+  const pair = 'pair' in target ? view.list.pairs.find(({ id }) => id === target.pair) : undefined;
+  const needsMembers = kind === 'pair-propose' && values.workspaceId !== '';
+
+  const membersQuery = useQuery<readonly WorkspaceMember[]>({
+    queryKey: ['settings', 'my-channels-members', generation, view.user, values.workspaceId],
+    enabled: needsMembers,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const response = await operations['workspace.member-list'](
+        { workspaceId: values.workspaceId },
+        { signal }
+      );
+      signal.throwIfAborted();
+      if (generation !== accountGeneration()) throw new Error('The account changed.');
+      return response.items;
+    },
+  });
+
+  const peerMembers = (membersQuery.data ?? []).filter(
+    (member) => member.status === 'active' && member.userId !== view.user
+  );
+  const limitTyped = values.sendLimit.trim() !== '';
+  const limitValid = parseSendLimit(values.sendLimit) !== null;
+
+  const isReady = (() => {
+    if (kind === 'pair-propose') {
+      return (
+        credentials.status === 'ready' &&
+        membersQuery.isSuccess &&
+        peerMembers.some((member) => member.userId === values.peerUserId)
+      );
+    }
+    if (kind === 'pair-accept' || kind === 'pair-renew') {
+      return credentials.status === 'ready';
+    }
+    return true;
+  })();
+
+  useEffect(() => {
+    onValidityChange(isReady);
+  }, [isReady, onValidityChange]);
+
+  if (kind === 'pair-close') {
+    return (
+      <>
+        {pair ? (
+          <section
+            aria-label="This pair now"
+            className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3"
+          >
+            <p className="text-xs font-bold text-fg-muted">This pair now</p>
+            <DesktopPairFacts pair={pair} view={view} viewerName={viewerName} />
+          </section>
+        ) : null}
+        <p>Closing this pair stops both agents and removes any remaining message text.</p>
+      </>
+    );
+  }
+
+  if (kind === 'pair-cancel') {
+    return (
+      <>
+        {offer ? (
+          <section
+            aria-label="This proposal now"
+            className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3"
+          >
+            <p className="text-xs font-bold text-fg-muted">This proposal now</p>
+            <DesktopOfferFacts offer={offer} view={view} viewerName={viewerName} />
+          </section>
+        ) : null}
+        <p>Cancelling this proposal ends it before any pair is activated.</p>
+      </>
+    );
+  }
+
+  if (kind === 'pair-confirm') {
+    return (
+      <>
+        {offer ? (
+          <section
+            aria-label="Pair to confirm"
+            className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3"
+          >
+            <p className="text-xs font-bold text-fg-muted">Pair to confirm</p>
+            <DesktopOfferFacts offer={offer} view={view} viewerName={viewerName} />
+          </section>
+        ) : null}
+        <PairDisclosures />
+      </>
+    );
+  }
+
+  if (kind === 'pair-accept') {
+    return (
+      <>
+        {offer ? (
+          <section
+            aria-label="Proposed pair"
+            className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3"
+          >
+            <p className="text-xs font-bold text-fg-muted">Proposed pair</p>
+            <DesktopOfferFacts offer={offer} view={view} viewerName={viewerName} />
+          </section>
+        ) : null}
+        <AgentGrantPicker
+          grants={values.eligibleGrants}
+          totalGrants={view.grants.length}
+          value={values.grantId}
+          credentials={credentials}
+          frozen={frozen}
+          onChange={(grantId) => onEnter({ grantId })}
+        />
+        <PairDisclosures />
+      </>
+    );
+  }
+
+  // pair-propose and pair-renew
+  return (
+    <>
+      {kind === 'pair-propose' ? (
+        <p className="text-xs text-fg-muted">
+          Choose your agent and the other member. They choose their own agent. Both of you must
+          confirm the same pair and send limit.
+        </p>
+      ) : pair ? (
+        <section
+          aria-label="Pair to renew"
+          className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3"
+        >
+          <p className="text-xs font-bold text-fg-muted">Pair to renew</p>
+          <DesktopPairFacts pair={pair} view={view} viewerName={viewerName} />
+        </section>
+      ) : null}
+
+      {kind === 'pair-propose' ? (
+        view.workspaces.length === 0 ? (
+          <InlineAlert
+            variant="notice"
+            message="No Workspace is available yet. Join or create a shared Workspace first."
+            action={<InAppLink to="/settings/account">Open Account</InAppLink>}
+          />
+        ) : (
+          <RadioGroup
+            label="Workspace"
+            value={values.workspaceId}
+            onChange={(workspaceId) => onEnter({ workspaceId, peerUserId: '', grantId: undefined })}
+            isDisabled={frozen}
+            items={view.workspaces.map((workspace) => ({
+              id: workspace.id,
+              label: workspaceLabel(workspace.id, view),
+              content: <WorkspaceText id={workspace.id} view={view} />,
+            }))}
+          />
+        )
+      ) : null}
+
+      {kind === 'pair-propose' && values.workspaceId ? (
+        membersQuery.isPending ? (
+          <Skeleton lines={2} />
+        ) : membersQuery.isError ? (
+          <InlineAlert
+            message="Couldn't load the members of this Workspace."
+            onRetry={() => void membersQuery.refetch()}
+          />
+        ) : peerMembers.length === 0 ? (
+          <InlineAlert
+            variant="notice"
+            message="No other active member is in this Workspace yet. Invite another member before connecting two desktop agents."
+            action={<InAppLink to="/settings/account">Open Account</InAppLink>}
+          />
+        ) : (
+          <RadioGroup
+            label="Other member"
+            value={values.peerUserId}
+            onChange={(peerUserId) => onEnter({ peerUserId })}
+            isDisabled={frozen}
+            items={peerMembers.map((member) => ({
+              id: member.userId,
+              label: member.isOwner ? `${member.userId} (Owner)` : member.userId,
+            }))}
+          />
+        )
+      ) : null}
+
+      {values.workspaceId || credentials.status !== 'ready' || view.grants.length === 0 ? (
+        <AgentGrantPicker
+          grants={values.workspaceId ? values.eligibleGrants : view.grants}
+          totalGrants={view.grants.length}
+          value={values.grantId}
+          credentials={credentials}
+          frozen={frozen}
+          onChange={(grantId) => onEnter({ grantId })}
+        />
+      ) : null}
+
+      <TextField
+        label="Total sends before renewal"
+        inputMode="numeric"
+        value={values.sendLimit}
+        onChange={(sendLimit) => onEnter({ sendLimit })}
+        description={
+          limitTyped && !limitValid
+            ? 'Enter a whole number of at least 1.'
+            : 'Enter the shared total of sends before renewal. There is no preset limit.'
+        }
+        isInvalid={limitTyped && !limitValid}
+        isDisabled={frozen}
+      />
+
+      <PairDisclosures />
+    </>
+  );
+}

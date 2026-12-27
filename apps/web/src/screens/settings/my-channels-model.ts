@@ -2,16 +2,47 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 
 type Operations = CoreClient['operations'];
 export type ChannelList = Awaited<ReturnType<Operations['channel.list']>>;
+export type PairList = Awaited<ReturnType<Operations['channel.pair-list']>>;
+export type ChannelsSnapshot = ChannelList & PairList;
 export type Channel = ChannelList['channels'][number];
 export type Connection = ChannelList['connections'][number];
 export type Owner = ChannelList['connectionOwners'][number];
+export type DesktopPair = PairList['pairs'][number];
+export type DesktopOffer = PairList['offers'][number];
+export type CredentialList = Awaited<ReturnType<Operations['credential.list']>>;
+export type CredentialItem = CredentialList['items'][number];
+export type AccessTokenItem = Extract<CredentialItem, { readonly kind: 'access-token' }>;
+export type WorkspaceMemberList = Awaited<ReturnType<Operations['workspace.member-list']>>;
+export type WorkspaceMember = WorkspaceMemberList['items'][number];
 type Inside = Channel['inside'];
 export type Workspace = { readonly id: string; readonly name: string };
+
+/** One active personal desktop agent grant eligible to bind to a Channel pair. */
+export interface DesktopGrant {
+  readonly id: string;
+  readonly scope: AccessTokenItem['record']['scope'];
+  readonly workspaceIds: readonly string[];
+  readonly issuedAt: string;
+  readonly expiresAt: string;
+  readonly lastUsedSource: string | null;
+}
+
+export type PairDialogTarget =
+  | { readonly kind: 'pair-propose' }
+  | {
+      readonly kind: 'pair-accept' | 'pair-confirm' | 'pair-cancel';
+      readonly offer: string;
+    }
+  | {
+      readonly kind: 'pair-renew' | 'pair-close';
+      readonly pair: string;
+    };
 
 /** One action of the page and the row that it concerns. */
 export type Target =
   | { readonly kind: 'add' }
   | { readonly kind: 'open' }
+  | PairDialogTarget
   | {
       readonly kind: 'edit' | 'key' | 'account' | 'remove' | 'retry';
       readonly connection: string;
@@ -19,6 +50,10 @@ export type Target =
   | {
       readonly kind: 'move' | 'inside' | 'code' | 'accept' | 'pause' | 'resume' | 'renew' | 'close';
       readonly channel: string;
+    }
+  | {
+      readonly kind: 'pair-pause' | 'pair-resume';
+      readonly pair: string;
     };
 
 /** What the person typed or chose in a dialog. Everything that is absent comes from the list. */
@@ -32,6 +67,10 @@ export interface Entered {
   readonly scope?: 'all' | 'selected';
   readonly workspaces?: readonly string[];
   readonly code?: string;
+  readonly workspaceId?: string;
+  readonly peerUserId?: string;
+  readonly grantId?: string;
+  readonly sendLimit?: string;
 }
 
 /** The one open dialog: its action, the facts it was opened on, and what the person entered. */
@@ -44,9 +83,11 @@ export interface Draft {
 
 /** The newest list together with the numbers that keep equal names apart. */
 export interface View {
-  readonly list: ChannelList;
+  readonly list: ChannelsSnapshot;
+  readonly user: string;
   readonly workspaces: readonly Workspace[];
-  /** "1 of 2" by Channel, connection or Workspace ID; absent when there is nothing to tell apart. */
+  readonly grants: readonly DesktopGrant[];
+  /** "1 of 2" by Channel, connection, pair, offer or Workspace ID; absent when unique. */
   readonly counts: ReadonlyMap<string, string>;
 }
 
@@ -64,16 +105,109 @@ function count<T extends { readonly id: string }>(items: readonly T[], keyOf: (i
   });
 }
 
-export function viewOf(list: ChannelList, workspaces: readonly Workspace[]): View {
-  const seen = new Set(list.connections.map(({ id }) => id));
+export function eligibleDesktopGrants(
+  items: readonly CredentialItem[],
+  user: string,
+  now = Date.now()
+): DesktopGrant[] {
+  return items
+    .filter(
+      (item): item is AccessTokenItem =>
+        item.kind === 'access-token' &&
+        item.record.ownerUserId === user &&
+        item.integrationId === null &&
+        item.record.scope !== 'server-admin' &&
+        item.record.status === 'active' &&
+        Date.parse(item.record.expiresAt) > now
+    )
+    .map((item) => ({
+      id: item.record.tokenId,
+      scope: item.record.scope,
+      workspaceIds: item.record.workspaceIds,
+      issuedAt: item.record.issuedAt,
+      expiresAt: item.record.expiresAt,
+      lastUsedSource: item.record.lastUsedSource,
+    }))
+    .sort((a, b) => b.issuedAt.localeCompare(a.issuedAt) || a.id.localeCompare(b.id));
+}
+
+export function grantsForWorkspace(
+  grants: readonly DesktopGrant[],
+  workspaceId: string
+): DesktopGrant[] {
+  return grants.filter(
+    (grant) => grant.scope === 'user' || grant.workspaceIds.includes(workspaceId)
+  );
+}
+
+export function grantScopeLabel(scope: DesktopGrant['scope']): string {
+  switch (scope) {
+    case 'user':
+      return 'All your Workspaces';
+    case 'workspace':
+      return 'Read and write';
+    case 'workspace-readonly':
+      return 'Read only';
+    case 'server-admin':
+      return 'Server administration';
+  }
+}
+
+export function grantLabel(grant: DesktopGrant): string {
+  const parts = [grantScopeLabel(grant.scope)];
+  if (grant.lastUsedSource) parts.push(grant.lastUsedSource);
+  parts.push(`issued ${when(grant.issuedAt)}`);
+  parts.push(grant.id);
+  return parts.join(' · ');
+}
+
+/** Parses a person-entered send limit strictly as a positive integer. No preset is supplied. */
+export function parseSendLimit(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/u.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+}
+
+export const pairMyEnd = (pair: DesktopPair, user: string) =>
+  pair.ends[0].user === user ? pair.ends[0] : pair.ends[1];
+
+export const pairOtherEnd = (pair: DesktopPair, user: string) =>
+  pair.ends[0].user === user ? pair.ends[1] : pair.ends[0];
+
+export const offerOtherUser = (offer: DesktopOffer, user: string) =>
+  offer.owner === user ? offer.peerUser : offer.owner;
+
+export function viewOf(
+  list: ChannelsSnapshot,
+  workspaces: readonly Workspace[],
+  user = '',
+  grants: readonly DesktopGrant[] = []
+): View {
+  const normalized: ChannelsSnapshot = {
+    ...list,
+    pairs: list.pairs ?? [],
+    offers: list.offers ?? [],
+  };
+  const seen = new Set(normalized.connections.map(({ id }) => id));
   return {
-    list,
+    list: normalized,
+    user,
     workspaces,
+    grants,
     counts: new Map([
       ...count(workspaces, ({ name }) => nameKey(name)),
-      ...count(list.connections, ({ name }) => nameKey(name)),
+      ...count(normalized.connections, ({ name }) => nameKey(name)),
       // Connections that the person cannot see read alike, so their Channels are one group.
-      ...count(list.channels, ({ connection }) => (seen.has(connection) ? connection : '')),
+      ...count(normalized.channels, ({ connection }) => (seen.has(connection) ? connection : '')),
+      ...count(
+        normalized.pairs,
+        (pair) => `pair:${pair.workspaceId}:${pairOtherEnd(pair, user).user}`
+      ).map(([id, n]): [string, string] => [`pair:${id}`, n]),
+      ...count(
+        normalized.offers,
+        (offer) => `offer:${offer.workspaceId}:${offerOtherUser(offer, user)}`
+      ).map(([id, n]): [string, string] => [`offer:${id}`, n]),
     ]),
   };
 }
@@ -101,6 +235,18 @@ export function workspaceLabel(id: string, { workspaces, counts }: View) {
     ? named('Workspace', counts.get(id), workspace.name)
     : 'Workspace that you can no longer see';
 }
+
+export const pairLabel = (pair: DesktopPair, view: View) => {
+  const number = view.counts.get(`pair:${pair.id}`);
+  const other = pairOtherEnd(pair, view.user).user;
+  return `desktop pair ${number ? `${number} ` : ''}with ${other} in ${workspaceLabel(pair.workspaceId, view)}`;
+};
+
+export const offerLabel = (offer: DesktopOffer, view: View) => {
+  const number = view.counts.get(`offer:${offer.id}`);
+  const other = offerOtherUser(offer, view.user);
+  return `desktop pair proposal ${number ? `${number} ` : ''}with ${other} in ${workspaceLabel(offer.workspaceId, view)}`;
+};
 
 export const ownerLabel = (owner: Owner, view: View) =>
   owner.kind === 'server'
@@ -154,11 +300,13 @@ export const spelledOut = (value: string) =>
       ).join(' ')
     : null;
 
-/** The list belongs to somebody else when it holds a personal connection of another person. */
-export const isListOf = (list: ChannelList, user: string) =>
+/** The list belongs to somebody else when it holds a personal connection, pair or offer of another person. */
+export const isListOf = (list: ChannelsSnapshot, user: string) =>
   [...list.connections.map(({ owner }) => owner), ...list.connectionOwners].every(
     (owner) => owner.kind !== 'user' || owner.id === user
-  );
+  ) &&
+  (list.pairs ?? []).every((pair) => pair.ends[0].user === user || pair.ends[1].user === user) &&
+  (list.offers ?? []).every((offer) => offer.owner === user || offer.peerUser === user);
 
 /**
  * The facts on which an action rests, as one comparable text; null when the action is not possible.
@@ -188,6 +336,19 @@ export function basisOf(target: Target, view: View): string | null {
       covers: covered.map((id) => workspaceLabel(id, view)),
     };
   };
+  const pairRow = (pair: DesktopPair) => {
+    const { problem: _, expiresAt: __, ...facts } = pair;
+    return {
+      ...facts,
+      label: pairLabel(pair, view),
+      workspace: workspaceLabel(pair.workspaceId, view),
+    };
+  };
+  const offerRow = (offer: DesktopOffer) => ({
+    ...offer,
+    label: offerLabel(offer, view),
+    workspace: workspaceLabel(offer.workspaceId, view),
+  });
   const choice = () => view.workspaces.map(({ id }) => [id, workspaceLabel(id, view)]);
 
   if (target.kind === 'add') {
@@ -198,6 +359,42 @@ export function basisOf(target: Target, view: View): string | null {
   if (target.kind === 'open') {
     const usable = usableConnections(view);
     return usable.length ? JSON.stringify([usable.map(session), choice()]) : null;
+  }
+  if (target.kind === 'pair-propose') {
+    return JSON.stringify(['pair-propose', choice()]);
+  }
+  if ('offer' in target) {
+    const offer = list.offers.find(({ id }) => id === target.offer);
+    if (!offer) return null;
+    if (target.kind === 'pair-accept') {
+      return offer.peerUser === view.user && offer.second === null
+        ? JSON.stringify(offerRow(offer))
+        : null;
+    }
+    if (target.kind === 'pair-confirm') {
+      return offer.owner === view.user && offer.second !== null
+        ? JSON.stringify(offerRow(offer))
+        : null;
+    }
+    return offer.owner === view.user || offer.peerUser === view.user
+      ? JSON.stringify(offerRow(offer))
+      : null;
+  }
+  if ('pair' in target) {
+    const pair = list.pairs.find(({ id }) => id === target.pair);
+    if (!pair) return null;
+    switch (target.kind) {
+      case 'pair-close':
+        return JSON.stringify(pairRow(pair));
+      case 'pair-pause':
+        return pair.state === 'open' ? JSON.stringify(pairRow(pair)) : null;
+      case 'pair-resume':
+        return pair.state === 'paused' && pair.owner === view.user
+          ? JSON.stringify(pairRow(pair))
+          : null;
+      case 'pair-renew':
+        return pair.owner === view.user ? JSON.stringify(pairRow(pair)) : null;
+    }
   }
   if ('connection' in target) {
     const connection = list.connections.find(({ id }) => id === target.connection);
@@ -248,6 +445,8 @@ export function valuesOf(target: Target, entered: Entered, view: View) {
     'connection' in target
       ? list.connections.find(({ id }) => id === target.connection)
       : undefined;
+  const pair = 'pair' in target ? list.pairs.find(({ id }) => id === target.pair) : undefined;
+  const offer = 'offer' in target ? list.offers.find(({ id }) => id === target.offer) : undefined;
   const programs = addablePrograms(view);
   const owners = namedOwners(view);
   const offered = usableConnections(view, channel?.inside);
@@ -261,6 +460,29 @@ export function valuesOf(target: Target, entered: Entered, view: View) {
   const chosenOwner =
     entered.owner ??
     ownerKey(owners.find(({ kind }) => kind === 'user') ?? owners[0] ?? { kind: 'server' });
+
+  const workspaceId =
+    pair?.workspaceId ??
+    offer?.workspaceId ??
+    (entered.workspaceId !== undefined
+      ? entered.workspaceId
+      : view.workspaces.length === 1
+        ? view.workspaces[0]!.id
+        : '');
+  const peerUserId = pair ? pairOtherEnd(pair, view.user).user : (entered.peerUserId ?? '');
+  const rawEligibleGrants = workspaceId ? grantsForWorkspace(view.grants, workspaceId) : [];
+  const eligibleGrants = offer
+    ? rawEligibleGrants.filter((grant) => grant.id !== offer.first.grant)
+    : rawEligibleGrants;
+  const defaultGrantId =
+    pair && eligibleGrants.some((grant) => grant.id === pairMyEnd(pair, view.user).grant)
+      ? pairMyEnd(pair, view.user).grant
+      : eligibleGrants.length === 1
+        ? eligibleGrants[0]!.id
+        : '';
+  const chosenGrantId = entered.grantId !== undefined ? entered.grantId : defaultGrantId;
+  const grantId = eligibleGrants.some((grant) => grant.id === chosenGrantId) ? chosenGrantId : '';
+
   return {
     name: entered.name ?? edited?.name ?? '',
     enabled: entered.enabled ?? edited?.enabled ?? true,
@@ -274,6 +496,12 @@ export function valuesOf(target: Target, entered: Entered, view: View) {
     scope: entered.scope ?? (covered ? 'selected' : 'all'),
     workspaces: entered.workspaces ?? covered ?? [],
     code: entered.code ?? '',
+    workspaceId,
+    peerUserId,
+    eligibleGrants,
+    grantId,
+    // Never pre-fill a send limit; the person always types it explicitly.
+    sendLimit: entered.sendLimit ?? '',
   };
 }
 
@@ -303,7 +531,13 @@ export interface Request {
   readonly run: (
     operations: Operations,
     options: Options
-  ) => Promise<Secret | { readonly id: string } | null>;
+  ) => Promise<
+    | Secret
+    | { readonly id: string }
+    | { readonly offer: DesktopOffer }
+    | { readonly pair: DesktopPair }
+    | null
+  >;
 }
 
 const opened = async (call: ReturnType<Operations['channel.open']>): Promise<Secret | null> => {
@@ -349,6 +583,112 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
       done: 'Confirmation started.',
       run: (operations, options) => opened(operations['channel.open'](input, options)),
     };
+  }
+  if (target.kind === 'pair-propose') {
+    const sendLimit = parseSendLimit(values.sendLimit);
+    const hasWorkspace = view.workspaces.some(({ id }) => id === values.workspaceId);
+    if (
+      !hasWorkspace ||
+      !values.peerUserId ||
+      values.peerUserId === view.user ||
+      !values.grantId ||
+      sendLimit === null
+    ) {
+      return null;
+    }
+    const input = {
+      workspaceId: values.workspaceId,
+      grantId: values.grantId,
+      peerUserId: values.peerUserId,
+      sendLimit,
+    };
+    return {
+      done: 'Pair proposal sent. Waiting for the other member to accept.',
+      run: (operations, options) => operations['channel.pair-propose'](input, options),
+    };
+  }
+
+  if ('offer' in target) {
+    const offer = view.list.offers.find(({ id }) => id === target.offer);
+    if (!offer) return null;
+    switch (target.kind) {
+      case 'pair-cancel':
+        return {
+          done: 'Proposal cancelled.',
+          run: (operations, options) => operations['channel.pair-close']({ id: offer.id }, options),
+        };
+      case 'pair-accept': {
+        if (offer.peerUser !== view.user || offer.second !== null || !values.grantId) return null;
+        const input = {
+          id: offer.id,
+          binding: offer.binding,
+          workspaceId: offer.workspaceId,
+          ownerUserId: offer.owner,
+          ownerGrantId: offer.first.grant,
+          grantId: values.grantId,
+          sendLimit: offer.sendLimit,
+        };
+        return {
+          done: 'Pair accepted. Waiting for the other member to confirm.',
+          run: (operations, options) => operations['channel.pair-accept'](input, options),
+        };
+      }
+      case 'pair-confirm': {
+        if (offer.owner !== view.user || offer.second === null) return null;
+        const input = {
+          id: offer.id,
+          binding: offer.binding,
+          workspaceId: offer.workspaceId,
+          grantId: offer.first.grant,
+          peerUserId: offer.peerUser,
+          peerGrantId: offer.second.grant,
+          sendLimit: offer.sendLimit,
+        };
+        return {
+          done: 'Pair confirmed. Both desktop agents can now exchange messages.',
+          run: (operations, options) => operations['channel.pair-confirm'](input, options),
+        };
+      }
+    }
+  }
+
+  if ('pair' in target) {
+    const pair = view.list.pairs.find(({ id }) => id === target.pair);
+    if (!pair) return null;
+    switch (target.kind) {
+      case 'pair-pause':
+        return {
+          done: 'Pair paused.',
+          run: (operations, options) =>
+            operations['channel.pair-update']({ id: pair.id, change: { kind: 'pause' } }, options),
+        };
+      case 'pair-resume':
+        return {
+          done: 'Pair resumed.',
+          run: (operations, options) =>
+            operations['channel.pair-update']({ id: pair.id, change: { kind: 'resume' } }, options),
+        };
+      case 'pair-close':
+        return {
+          done: 'Pair closed.',
+          run: (operations, options) => operations['channel.pair-close']({ id: pair.id }, options),
+        };
+      case 'pair-renew': {
+        const sendLimit = parseSendLimit(values.sendLimit);
+        if (pair.owner !== view.user || !values.grantId || sendLimit === null) return null;
+        const input = {
+          workspaceId: pair.workspaceId,
+          grantId: values.grantId,
+          peerUserId: pairOtherEnd(pair, view.user).user,
+          sendLimit,
+          replacesId: pair.id,
+        };
+        return {
+          done: 'Renewal proposed. Waiting for the other member to accept.',
+          run: (operations, options) => operations['channel.pair-propose'](input, options),
+        };
+      }
+    }
   }
 
   if ('connection' in target) {
@@ -428,6 +768,9 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
 }
 
 export const hasOuterSpace = (value: string) => value !== value.trim();
+
+export const isCloseAction = (kind: Target['kind']) =>
+  kind === 'close' || kind === 'pair-close' || kind === 'pair-cancel';
 
 /** The sentence of a refusal, or null when the outcome is unknown. */
 export const refusalOf = (error: unknown) =>
