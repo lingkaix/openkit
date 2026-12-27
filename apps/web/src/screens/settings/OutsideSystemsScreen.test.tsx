@@ -417,6 +417,89 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['action.read']).toHaveBeenCalledTimes(1);
   });
 
+  function selectionSetup(nextRevision: 3 | 4) {
+    const selected = {
+      revision: 4,
+      entry: {
+        id: 'issue-tracker',
+        removed: false,
+        currentDigest: DECLARATION_DIGEST,
+        binding: {
+          revision: 1,
+          enabled: true,
+          connection: {
+            kind: 'http-openapi',
+            connectionId: 'issue-tracker-main',
+            endpoint: 'https://api.example.test',
+            accountId: 'public-acct',
+            connectionValues: {},
+            workspaceIds: [WORKSPACE_A.id],
+            audiences: { people: true, workers: false },
+            grants: {},
+          },
+        },
+      },
+      versions: [
+        {
+          entryId: 'issue-tracker',
+          digest: DECLARATION_DIGEST,
+          createdAt: '2026-12-27T13:00:00Z',
+          declaration: sampleProposal('none').declaration,
+        },
+      ],
+    };
+    const snapshot = (catalogRevision: 2 | 3 | 4) =>
+      samplePreview({
+        authentication: { kind: 'none' },
+        versionHeadersToConfirm: [],
+        catalogRevision,
+        currentSelection:
+          catalogRevision === 4
+            ? {
+                versionDigest: DECLARATION_DIGEST,
+                bindingRevision: 1,
+                endpoint: selected.entry.binding.connection.endpoint,
+                accountId: 'public-acct',
+                audiences: selected.entry.binding.connection.audiences,
+                declaration: selected.versions[0]!.declaration,
+              }
+            : null,
+        activationSteps: ['stage', 'secret', 'grant', 'select'].map((step) => ({
+          step,
+          status:
+            (step === 'stage' && catalogRevision < 3) || (step === 'select' && catalogRevision < 4)
+              ? 'pending'
+              : 'committed',
+        })),
+      });
+    const selectMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('network connection dropped'))
+      .mockResolvedValueOnce({ revision: 4 });
+    const { operations } = setup({
+      'action.connector-check': vi
+        .fn()
+        .mockResolvedValueOnce(snapshot(2))
+        .mockResolvedValueOnce(snapshot(nextRevision))
+        .mockResolvedValue(snapshot(4)),
+      'administration.connector-inspect': vi
+        .fn()
+        .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
+        .mockResolvedValueOnce(
+          nextRevision === 4
+            ? selected
+            : {
+                revision: 3,
+                entry: { id: 'issue-tracker', removed: false, currentDigest: null, binding: null },
+                versions: selected.versions,
+              }
+        )
+        .mockResolvedValue(selected),
+      'administration.connector-select': selectMock,
+    });
+    return { operations, selectMock };
+  }
+
   async function repeatSelection(selectMock: ReturnType<typeof vi.fn>) {
     const original = structuredClone(selectMock.mock.calls[0]![0]);
     expect(original.requestId).toEqual(expect.any(String));
@@ -433,48 +516,7 @@ describe('OutsideSystemsScreen', () => {
   }
 
   it('keeps an unconfirmed selection locked until an explicit repeat with the same request and input', async () => {
-    const selectMock = vi
-      .fn()
-      .mockRejectedValueOnce(new TypeError('network connection dropped'))
-      .mockResolvedValueOnce({ revision: 4 });
-    const inspectMock = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
-      .mockResolvedValueOnce({
-        revision: 3,
-        entry: {
-          id: 'issue-tracker',
-          removed: false,
-          currentDigest: null,
-          binding: null,
-        },
-        versions: [
-          {
-            entryId: 'issue-tracker',
-            digest: DECLARATION_DIGEST,
-            createdAt: '2026-12-27T13:00:00Z',
-            declaration: sampleProposal('none').declaration,
-          },
-        ],
-      });
-
-    const { operations } = setup({
-      'action.connector-check': vi.fn().mockResolvedValue(
-        samplePreview({
-          authentication: { kind: 'none' },
-          versionHeadersToConfirm: [],
-          activationSteps: [
-            { step: 'stage', status: 'pending' },
-            { step: 'secret', status: 'committed' },
-            { step: 'grant', status: 'committed' },
-            { step: 'select', status: 'pending' },
-          ],
-        })
-      ),
-      'administration.connector-inspect': inspectMock,
-      'administration.connector-select': selectMock,
-    });
-
+    const { operations, selectMock } = selectionSetup(3);
     await pasteAndCheck(sampleProposal('none'));
     await userEvent.click(
       screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
@@ -498,64 +540,7 @@ describe('OutsideSystemsScreen', () => {
   it.each(['lost reply', 'no request'])(
     'requires an original result when a live binding matches the review (%s)',
     async (attempt) => {
-      const selectMock = vi
-        .fn()
-        .mockRejectedValueOnce(new TypeError('connection reset after write'))
-        .mockResolvedValueOnce({ revision: 4 });
-      const inspectMock = vi
-        .fn()
-        .mockRejectedValueOnce(new ApiCallError(404, 'Connector not found.'))
-        .mockResolvedValueOnce({
-          revision: 4,
-          entry: {
-            id: 'issue-tracker',
-            removed: false,
-            currentDigest: DECLARATION_DIGEST,
-            binding: {
-              revision: 1,
-              enabled: true,
-              connection: {
-                kind: 'http-openapi',
-                connectionId: 'issue-tracker-main',
-                endpoint: 'https://api.example.test',
-                accountId: 'public-acct',
-                connectionValues: {},
-                workspaceIds: [WORKSPACE_A.id],
-                audiences: { people: true, workers: false },
-                grants: {},
-              },
-            },
-          },
-          versions: [
-            {
-              entryId: 'issue-tracker',
-              digest: DECLARATION_DIGEST,
-              createdAt: '2026-12-27T13:00:00Z',
-              declaration: sampleProposal('none').declaration,
-            },
-          ],
-        });
-
-      const reviewed = samplePreview({
-        authentication: { kind: 'none' },
-        versionHeadersToConfirm: [],
-      });
-      const { operations } = setup({
-        'action.connector-check': vi
-          .fn()
-          .mockResolvedValueOnce(reviewed)
-          .mockResolvedValue({
-            ...reviewed,
-            catalogRevision: 4,
-            activationSteps: ['stage', 'secret', 'grant', 'select'].map((step) => ({
-              step,
-              status: 'committed',
-            })),
-          }),
-        'administration.connector-inspect': inspectMock,
-        'administration.connector-select': selectMock,
-      });
-
+      const { operations, selectMock } = selectionSetup(4);
       await pasteAndCheck(sampleProposal('none'));
       await userEvent.click(
         screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
