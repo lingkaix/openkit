@@ -1200,6 +1200,56 @@ describe('P3 New Task dialog', () => {
     expect(dialog).toBeVisible();
   });
 
+  it('shows why New Task cannot start when Worker model settings are incompatible', async () => {
+    const user = userEvent.setup();
+    const reason =
+      'Model image-only cannot start a Worker because its reachable members do not accept text input: local-custom/local/image-only (image).';
+    renderAt(
+      '/needs-you',
+      makeClient({
+        targets: {
+          workspaceId: WORKSPACE_ID,
+          threadId: null,
+          defaultTargetRef: ASSISTANT_TARGET.targetRef,
+          targets: [
+            ASSISTANT_TARGET,
+            {
+              ...NEW_TASK_TARGET,
+              availability: 'unavailable' as const,
+              unavailableReason: reason,
+              logicalModels: [],
+            },
+          ],
+        },
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    expect(await within(dialog).findByText(reason)).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
+  });
+
+  it('shows Core setup refusal reason when New Task submit is refused by model settings', async () => {
+    const user = userEvent.setup();
+    const reason =
+      'Model image-only cannot start a Worker because its reachable members do not accept text input: local-custom/local/image-only (image).';
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValue(new ApiCallError(409, reason, { code: 'agent_not_ready' }));
+    renderAt(
+      '/needs-you',
+      makeClient({
+        submitConversation,
+      })
+    );
+
+    const dialog = await openDesktopNewTask(user);
+    await user.type(within(dialog).getByRole('textbox', { name: 'Brief' }), 'Start blocked task');
+    await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(reason);
+  });
+
   it('freezes an uncertain New Task start and checks it with the same request after reconnect', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));

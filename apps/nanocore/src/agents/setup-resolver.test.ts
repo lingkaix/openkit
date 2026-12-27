@@ -1643,6 +1643,47 @@ describe('explicit Codex Login setup metadata', () => {
           (entry) => entry.id === 'nested-disjoint'
         )?.modelParameters?.inputModalities
       ).toEqual(['text']);
+
+      // allowedLogicalModelIds: "all" excludes Assistant-only / disjoint-input models from the
+      // Worker's admitted route set while still refusing an explicit override of image-only.
+      const allAllowed = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'text-default',
+            allowedLogicalModelIds: 'all',
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+        }
+      );
+      expect(allAllowed.diagnostics).toEqual([]);
+      const allowedIds = allAllowed.setup?.logicalModels.allowed.map((entry) => entry.id) ?? [];
+      expect(allowedIds).toContain('text-default');
+      expect(allowedIds).not.toContain('image-only');
+      expect(allowedIds).not.toContain('disjoint-usable');
+      expect(allowedIds).not.toContain('disjoint-away');
+      const overrideImage = resolveAgentSetup(
+        agentConfig({
+          models: {
+            preferredLogicalModelId: 'text-default',
+            allowedLogicalModelIds: 'all',
+          },
+        }),
+        {
+          gatewayConfig: snapshot.gatewayConfig,
+          providerRegistry: snapshot.providerRegistry,
+          requestedLogicalModelId: 'image-only',
+        }
+      );
+      expect(overrideImage.setup).toBeNull();
+      expect(overrideImage.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'agent_setup.model_incompatible_inputs',
+          message: expect.stringContaining('custom-local/uncatalogued/image-only (image)'),
+        })
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

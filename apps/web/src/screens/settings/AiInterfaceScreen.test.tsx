@@ -1992,6 +1992,76 @@ describe('Gateway deployment-admin workflow', () => {
     expect(notice.closest('[data-variant="notice"]')).toHaveAttribute('role', 'status');
   });
 
+  it('names missing limit.context on an unavailable route whose model detail has unknown context', async () => {
+    const missingContextDiagnostics = {
+      ...DIAGNOSTICS,
+      gateway: {
+        ...DIAGNOSTICS.gateway,
+        defaultModelId: 'local-chat',
+        models: [
+          {
+            id: 'local-chat',
+            displayName: 'Local Chat',
+            capabilities: [],
+            routing: { strategy: 'order' as const },
+            routes: [
+              {
+                id: 'primary',
+                providerProfileId: 'provider_local',
+                providerModel: 'local/no-context',
+                available: false,
+                unavailableReason: 'provider_not_dispatchable' as const,
+              },
+            ],
+          },
+        ],
+      },
+      providers: {
+        ...DIAGNOSTICS.providers,
+        registry: [
+          {
+            id: 'provider_local',
+            displayName: 'Local Custom',
+            kind: 'local' as const,
+            gatewayCapabilities: {
+              chatCompletions: 'native' as const,
+              responses: 'unsupported' as const,
+            },
+            models: ['local/no-context'],
+            defaultModel: 'local/no-context',
+            readiness: { status: 'ready' as const, message: null, checkedAt: TIMESTAMP },
+            modelDetails: [
+              {
+                id: 'local/no-context',
+                context: { value: null, source: null },
+                output: { value: null, source: null },
+                inputModalities: { value: null, source: null },
+                outputModalities: { value: null, source: null },
+                reasoning: { value: null, source: null },
+                reasoningEffortLevels: { value: null, source: null },
+                cost: {
+                  input: { value: null, source: null },
+                  output: { value: null, source: null },
+                  cache_read: { value: null, source: null },
+                  cache_write: { value: null, source: null },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(missingContextDiagnostics),
+      },
+    });
+    renderScreen(client);
+    expect(
+      await screen.findByText('unavailable: context limit (limit.context) unknown')
+    ).toBeVisible();
+  });
+
   it('does not refetch the account inventory in a loop after login status becomes terminal', async () => {
     const listAccounts = vi
       .fn()

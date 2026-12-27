@@ -1170,6 +1170,42 @@ export type ResolvedTranscriptionRoute =
     };
 
 /**
+ * Lists every configured native model that lacks catalog or authored context.
+ *
+ * A model used only by the transcription route is exempt. The same provider and
+ * model still need a context limit when a logical chat route names them.
+ */
+export function findConfiguredModelsMissingKnownContext(
+  providers: ProviderRegistry,
+  gateway?: Pick<GatewayConfig, 'logicalModels' | 'transcription'>
+): {
+  readonly providerProfileId: string;
+  readonly providerModel: string;
+  readonly message: string;
+}[] {
+  const exempt = transcriptionOnlyModelKeys(gateway);
+  const missing: {
+    readonly providerProfileId: string;
+    readonly providerModel: string;
+    readonly message: string;
+  }[] = [];
+  for (const profile of providers.list()) {
+    if (profile.extensions?.openkit?.localBackend?.backendId === 'sherpa-onnx-asr') continue;
+    for (const modelId of profile.models) {
+      if (exempt.has(`${profile.id}\0${modelId}`)) continue;
+      if (!hasKnownContext(resolveEffectiveModelMetadata(profile, modelId))) {
+        missing.push({
+          providerProfileId: profile.id,
+          providerModel: modelId,
+          message: `Provider ${profile.id} model ${modelId} has no known positive context limit.`,
+        });
+      }
+    }
+  }
+  return missing;
+}
+
+/**
  * Rejects every configured native model that lacks catalog or authored context.
  *
  * A model used only by the transcription route is exempt. The same provider and
@@ -1183,17 +1219,9 @@ export function assertConfiguredModelsHaveKnownContext(
   providers: ProviderRegistry,
   gateway?: Pick<GatewayConfig, 'logicalModels' | 'transcription'>
 ): void {
-  const exempt = transcriptionOnlyModelKeys(gateway);
-  for (const profile of providers.list()) {
-    if (profile.extensions?.openkit?.localBackend?.backendId === 'sherpa-onnx-asr') continue;
-    for (const modelId of profile.models) {
-      if (exempt.has(`${profile.id}\0${modelId}`)) continue;
-      if (!hasKnownContext(resolveEffectiveModelMetadata(profile, modelId))) {
-        throw new Error(
-          `Provider ${profile.id} model ${modelId} has no known positive context limit.`
-        );
-      }
-    }
+  const first = findConfiguredModelsMissingKnownContext(providers, gateway)[0];
+  if (first) {
+    throw new Error(first.message);
   }
 }
 

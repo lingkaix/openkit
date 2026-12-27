@@ -280,7 +280,7 @@ export function resolveAgentSetup(
     catalogFailed = true;
   }
 
-  const allowed =
+  const allowedCandidates =
     allowedDeclaration === 'all'
       ? catalog
       : allowedDeclaration.flatMap((id) => {
@@ -303,7 +303,7 @@ export function resolveAgentSetup(
     gatewayConfig,
     preferredLogicalModelId,
     allowedDeclaration,
-    allowed.some((model) => model.id === preferredLogicalModelId)
+    allowedCandidates.some((model) => model.id === preferredLogicalModelId)
   );
   if (refusal) {
     diagnostics.push({
@@ -318,7 +318,7 @@ export function resolveAgentSetup(
       severity: 'error',
     });
   } else {
-    const preferredModel = allowed.find((model) => model.id === preferredLogicalModelId);
+    const preferredModel = allowedCandidates.find((model) => model.id === preferredLogicalModelId);
     if (preferredModel) {
       const inputRefusal = workerModelInputRefusal(
         preferredModel,
@@ -335,6 +335,13 @@ export function resolveAgentSetup(
       }
     }
   }
+  // Keep only Worker-compatible models in the admitted route set so Assistant-only or disjoint-input
+  // models never appear in Worker pickers or fail Worker adapter route checks on a valid model.
+  const allowed = allowedCandidates.filter(
+    (model) =>
+      model.modelParameters !== undefined &&
+      workerModelInputRefusal(model, dependencies.providerRegistry, isAllowed) === null
+  );
 
   const skillReferences = [
     ...(config.skills ?? []),

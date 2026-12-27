@@ -23,7 +23,11 @@ import {
   useCreateThread,
   useSendTurn,
 } from '../screens/chat/data';
-import { classifySendFailure, sendFailureCopy } from '../screens/chat/timeline/degraded';
+import {
+  classifySendFailure,
+  isWorkerSetupRefusal,
+  sendFailureCopy,
+} from '../screens/chat/timeline/degraded';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -177,9 +181,8 @@ export function NewTaskDialog({
     confirmed.current = null;
   }
   const catalog = targets.data?.targets ?? [];
-  const fallback = catalog.find(
-    (target) => target.kind === 'new-task-worker' && target.availability === 'available'
-  );
+  const newTaskTarget = catalog.find((target) => target.kind === 'new-task-worker');
+  const fallback = newTaskTarget?.availability === 'available' ? newTaskTarget : undefined;
   const selected = catalog.find((target) => target.targetRef === targetRef) ?? fallback;
   const model = selected?.logicalModels.find((item) => item.id === logicalModelId);
   const effortLevels = model?.capabilities.includes('reasoning')
@@ -275,7 +278,7 @@ export function NewTaskDialog({
       const kind = classifySendFailure(error, draft.targetRef);
       setSubmissionHold(kind === 'unknown' ? { kind: 'unknown', draft } : null);
       setError(
-        kind === 'unknown' || kind === 'refused'
+        kind === 'unknown' || kind === 'refused' || isWorkerSetupRefusal(error)
           ? sendFailureCopy(kind, error)
           : "Couldn't start that task. Try again."
       );
@@ -431,6 +434,11 @@ export function NewTaskDialog({
             ))}
           </div>
         </details>
+        {!selected &&
+        newTaskTarget?.availability === 'unavailable' &&
+        newTaskTarget.unavailableReason ? (
+          <InlineAlert variant="notice" message={newTaskTarget.unavailableReason} />
+        ) : null}
         {error ? (
           <InlineAlert
             message={error}
