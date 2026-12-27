@@ -1,10 +1,24 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { WorkspaceDeletionState } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import {
+  readDataRootLayoutMarker,
+  workspaceGenerationPath,
+  workspaceLiveDir,
+} from '../storage/fs-layout.js';
+import {
+  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+  verifyPortableSqliteIntegrity,
+} from '../storage/migrate.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import {
   type Caller,
   type Core,
@@ -17,7 +31,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
-import { eventually } from '../test-support/outside-host.js';
+import { dailyBackupIsMade, eventually } from '../test-support/outside-host.js';
 import {
   openOperator,
   placeVaultKey,
@@ -31,7 +45,15 @@ import {
   writeKnowledge,
   writeWorkspaceContent,
 } from '../test-support/workspace-content.js';
-import { readVaultItem } from '../vault/vault-storage.js';
+import { createVaultReferenceOffMain, readVaultItem } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import {
+  type ServerWorkspaceBackupRequestBinding,
+  verifyServerWorkspaceBackupBundleSync,
+  workspaceBackupDir,
+} from '../workspace/workspace-backup-bundle.js';
+import { readClosedCopy } from '../workspace/workspace-backup-files.js';
+import { listWorkspaceBackups } from '../workspace/workspace-backup-shelf.js';
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
@@ -45,7 +67,15 @@ let secret: () => {
   readonly grantId: string;
   readonly referenceId: string;
 };
-let storedValue: () => Uint8Array;
+const earlier = { referenceId: allocateEntityId('vault'), material: randomUUID() };
+const laterMaterial = 'fixture-workspace-secret';
+let storedValues: () => { earlier: Uint8Array; later: Uint8Array };
+let daily: {
+  backupId: string;
+  deploymentId: string;
+  manifestDigest: string;
+  request: ServerWorkspaceBackupRequestBinding;
+};
 /** The deployment with an archived Workspace that has content, a Token and a stored secret. */
 let archived: string;
 /** The registry revision that a person sees when a case begins. */
@@ -140,12 +170,159 @@ async function access(core: Core, reads = content): Promise<'open' | 'closed'> {
   return seen.has('open') ? 'open' : 'closed';
 }
 
+/** Put one item in the stopped seed through its Vault before the daily backup can start. */
+async function storeBeforeBackup(keyFilePath: string) {
+  const { dataRoot, workspaceId, owner } = team;
+  const vault = createVaultUnlockState({ dataRoot });
+  try {
+    const backend = await vault.unlock({ keyFilePath });
+    const metadata = { ownerScope: 'workspace', workspaceId } as const;
+    await backend.store({ ...earlier, metadata }, async (_version, sealed) => {
+      const { reference } = await createVaultReferenceOffMain(dataRoot, {
+        ...metadata,
+        referenceId: earlier.referenceId,
+        actor: { kind: 'user', id: owner.userId },
+        displayName: 'Before the daily backup',
+        secretKind: 'api-key',
+        sealed,
+      });
+      return reference;
+    });
+  } finally {
+    vault.lock();
+    await shutdownFileWorker();
+    await shutdownCoreStorageClient(dataRoot);
+  }
+}
+
+function backupOf(dataRoot: string, purpose: 'backup' | 'final') {
+  const { backups, unreadable } = listWorkspaceBackups({ dataRoot, workspaceId: team.workspaceId });
+  expect(unreadable.length).toBe(0);
+  const matching = backups.filter((entry) => entry.purpose === purpose);
+  expect(matching.length).toBe(1);
+  return matching[0]!;
+}
+
+/** A-STO-31/121, A-VLT-7/23. Only the earlier item belongs in this sealed daily database. */
+async function checkCopy(dataRoot: string, deletionRequest?: string) {
+  const { workspaceId, owner } = team;
+  const retained = deletionRequest === undefined;
+  const backupId = retained ? daily.backupId : backupOf(dataRoot, 'final').backupId;
+  const { bundleDir, manifest } = verifyServerWorkspaceBackupBundleSync({
+    bundleDir: workspaceBackupDir(dataRoot, workspaceId, backupId),
+    expectedDeploymentId: daily.deploymentId,
+    expectedWorkspaceId: workspaceId,
+    expectedSourceGeneration: 1,
+    expectedBackupId: backupId,
+    expectedPurposes: [retained ? 'backup' : 'final'],
+    expectedManifestDigest: retained ? daily.manifestDigest : undefined,
+    expectedRequest: retained
+      ? daily.request
+      : {
+          command: 'workspace.delete',
+          requestId: deletionRequest,
+          actorId: owner.userId,
+          inputHash: sha256CanonicalJson({ workspaceId, expectedRegistryRevision: revision }),
+        },
+    verifySqlite: verifyPortableSqliteIntegrity,
+  });
+  const databasePath = join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+  await readClosedCopy(
+    {
+      workspaceId,
+      root: bundleDir,
+      databasePath,
+      files: manifest.inventory.map((entry) => entry.path),
+    },
+    async (copy) => {
+      type Row = { reference_id: string; ciphertext: Uint8Array };
+      const rows = [...copy.rows<Row>('vault_material')];
+      expect(rows.some((row) => row.reference_id === secret().referenceId)).toBe(false);
+      expect(rows.length).toBe(retained ? 1 : 0);
+      if (retained) {
+        expect(rows[0]!.reference_id === earlier.referenceId).toBe(true);
+        expect(Buffer.from(rows[0]!.ciphertext).equals(storedValues().earlier)).toBe(true);
+      }
+    }
+  );
+  return { databasePath, backupId: manifest.backupId };
+}
+
+/** Both values must be live in this copy of the first generation, independently of the shelf. */
+async function beforeDeletion(core: Core) {
+  const { workspaceId } = team;
+  const root = workspaceLiveDir(core.dataRoot, workspaceId);
+  const live = workspaceGenerationPath(root, workspaceId, 1);
+  const bytes = await readFile(live);
+  const values = storedValues();
+  expect(bytes.includes(values.earlier)).toBe(true);
+  expect(bytes.includes(values.later)).toBe(true);
+  await checkCopy(core.dataRoot);
+  const all = await storedBytes(core);
+  expect(all.includes(values.later)).toBe(true);
+  expect(all.includes(earlier.material)).toBe(false);
+  expect(all.includes(laterMaterial)).toBe(false);
+}
+
+/** W8: check the reply immediately. No directory, other backup or disappearing file is exempt. */
+async function afterDeletion(core: Core, requestId: string, deletion: WorkspaceDeletionState) {
+  if (deletion.status !== 'deleted') throw new Error('Deletion did not finish.');
+  expect(deletion.phase).toBe('cleaned');
+  expect(deletion.retainedStaging).toBe(false);
+  expect(deletion.requestId === requestId && deletion.workspaceId === team.workspaceId).toBe(true);
+  const retained = await checkCopy(core.dataRoot);
+  const final = await checkCopy(core.dataRoot, requestId);
+  expect(deletion.recoveryBackupId === final.backupId).toBe(true);
+  expect(final.backupId !== retained.backupId).toBe(true);
+  expect(deletion.remainingBackupIds?.includes(retained.backupId)).toBe(true);
+  expect(deletion.remainingBackupIds?.includes(final.backupId)).toBe(true);
+
+  const values = storedValues();
+  const entries = await readdir(core.dataRoot, { recursive: true, withFileTypes: true });
+  let foundDaily = false;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    const bytes = await readFile(path);
+    expect(bytes.includes(earlier.material)).toBe(false);
+    expect(bytes.includes(laterMaterial)).toBe(false);
+    expect(bytes.includes(values.later)).toBe(false);
+    if (path === retained.databasePath) {
+      const first = bytes.indexOf(values.earlier);
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(bytes.indexOf(values.earlier, first + 1)).toBe(-1);
+      foundDaily = true;
+    } else {
+      expect(bytes.includes(values.earlier)).toBe(false);
+    }
+  }
+  expect(foundDaily).toBe(true);
+}
+
 beforeAll(async () => {
   team = await seedTeam();
-  await placeVaultKey(team.dataRoot);
-  upstream = await createMcpHttpStub();
-  let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner, member, administrator } = team;
+  await storeBeforeBackup(await placeVaultKey(team.dataRoot));
+  upstream = await createMcpHttpStub();
+  const started = new Date().toISOString().slice(0, 10);
+  let core = await start(team.dataRoot);
+  await dailyBackupIsMade(core, team, started);
+  const { backupId, manifestDigest, request } = backupOf(team.dataRoot, 'backup');
+  const day = request?.requestId;
+  if (!day || (day !== started && day !== new Date().toISOString().slice(0, 10))) {
+    throw new Error('Missing daily request for the day of capture.');
+  }
+  daily = {
+    backupId,
+    manifestDigest,
+    deploymentId: readDataRootLayoutMarker(team.dataRoot).deploymentId,
+    request: {
+      command: 'workspace.backup-daily',
+      requestId: day,
+      actorId: 'daily-backup',
+      inputHash: sha256CanonicalJson({ workspaceId, day }),
+    },
+  };
   // A Knowledge source of an archived Workspace has no reader today, so this file cannot use it as a witness.
   knowledge = await partOfSetup(async () =>
     (await writeKnowledge(core, workspaceId, owner)).filter(
@@ -173,7 +350,7 @@ beforeAll(async () => {
   secret = await partOfSetup(async () => {
     const owned = { kind: 'workspace', workspaceId } as const;
     const tool = await registerTool(core, operator, owned, upstream.url);
-    const material = { secretKind: 'mcp-credential', material: 'fixture-workspace-secret' };
+    const material = { secretKind: 'mcp-credential', material: laterMaterial };
     const { referenceId } = ok(
       await core.call('vault.secret-create', { workspaceId, ...material }, operator)
     );
@@ -192,15 +369,15 @@ beforeAll(async () => {
   await core.stop();
 
   // Ask the Vault of the stopped deployment for the bytes to look for after deletion.
-  storedValue = await partOfSetup(async () => {
+  storedValues = await partOfSetup(async () => {
     try {
-      const previous = await readVaultItem(
-        team.dataRoot,
-        { ownerScope: 'workspace', workspaceId },
-        secret().referenceId
-      );
-      if (!previous?.sealed) throw new Error('The original Workspace has no saved value.');
-      return previous.sealed.ciphertext;
+      const target = { ownerScope: 'workspace', workspaceId } as const;
+      expect(earlier.referenceId !== secret().referenceId).toBe(true);
+      const first = await readVaultItem(team.dataRoot, target, earlier.referenceId);
+      const second = await readVaultItem(team.dataRoot, target, secret().referenceId);
+      if (!first?.sealed || !second?.sealed) throw new Error('Missing live Workspace value.');
+      expect(Buffer.from(first.sealed.ciphertext).equals(second.sealed.ciphertext)).toBe(false);
+      return { earlier: first.sealed.ciphertext, later: second.sealed.ciphertext };
     } finally {
       await shutdownCoreStorageClient(team.dataRoot);
     }
@@ -266,15 +443,29 @@ describe('a deleted Workspace', () => {
   it('takes its stored secrets along, and none of another Workspace', async () => {
     // A-STO-101; ENG-DELETED-FINAL-1223
     const { owner } = team;
-    const core = await resume();
+    let core = await resume();
     const other = ok(await call(core, 'workspace.create', { name: 'Other team' }, owner.session));
     const kept = { secretKind: 'mcp-credential', material: 'fixture-other-secret' };
     const { referenceId } = ok(
       await call(core, 'vault.secret-create', { workspaceId: other.id, ...kept }, operator)
     );
-    expect((await storedBytes(core)).includes(storedValue())).toBe(true);
-    ok(await remove(core, owner.session));
-    expect((await storedBytes(core)).includes(storedValue())).toBe(false);
+    // Finish all active owners' daily captures before observing the whole root, not after deletion.
+    await core.stop();
+    const active = await activeWorkspaceTargets(core.dataRoot).finally(() =>
+      shutdownCoreStorageClient(core.dataRoot)
+    );
+    const day = new Date().toISOString().slice(0, 10);
+    core = await resume(core.dataRoot);
+    const ids = active.map(({ dbKey }) => dbKey.slice('workspace:'.length));
+    expect(ids.includes(other.id)).toBe(true);
+    expect(ids.includes(team.workspaceId)).toBe(false);
+    for (const workspaceId of ids) {
+      await dailyBackupIsMade(core, { workspaceId, administrator: team.administrator }, day);
+    }
+    const requestId = randomUUID();
+    await beforeDeletion(core);
+    const { deletion } = ok(await remove(core, owner.session, requestId));
+    await afterDeletion(core, requestId, deletion);
     // Issuing this grant requires the current value of the other Workspace to open.
     ok(
       await call(
@@ -299,9 +490,10 @@ describe('a deleted Workspace', () => {
     const { vault: _key, ...locked } = JSON.parse(await readFile(path, 'utf8'));
     await writeFile(path, JSON.stringify(locked));
     const core = await resume(dataRoot);
-    expect((await storedBytes(core)).includes(storedValue())).toBe(true);
-    ok(await remove(core, owner.session));
-    expect((await storedBytes(core)).includes(storedValue())).toBe(false);
+    const requestId = randomUUID();
+    await beforeDeletion(core);
+    const { deletion } = ok(await remove(core, owner.session, requestId));
+    await afterDeletion(core, requestId, deletion);
   });
 
   it('gives nobody its Knowledge, also after a crash', async () => {
@@ -353,10 +545,13 @@ describe('a deleted Workspace', () => {
     // A-STO-101, A-FLT-57
     // How far a deletion is shows in the changes of its files, and a busy machine does not shift them.
     const whole = await resume();
+    await beforeDeletion(whole);
+    const wholeRequest = randomUUID();
     const files = watchChanges(whole);
-    ok(await remove(whole, team.owner.session));
+    const { deletion } = ok(await remove(whole, team.owner.session, wholeRequest));
     // The crashes come closer and closer to the change that decides between open and closed.
     let [open, closed] = [0, files.stop()];
+    await afterDeletion(whole, wholeRequest, deletion);
     await whole.stop();
 
     let interrupted = 0;
@@ -364,6 +559,7 @@ describe('a deleted Workspace', () => {
       const last = Math.floor((open + closed) / 2);
       let core = await resume();
       const requestId = randomUUID();
+      await beforeDeletion(core);
       const crash = watchChanges(core, last);
       const reply = await remove(core, team.owner.session, requestId).catch(() => undefined);
       crash.stop();
@@ -377,8 +573,8 @@ describe('a deleted Workspace', () => {
       // Without an answer the outcome is unknown; the same request settles it.
       const settled = await remove(core, team.owner.session, requestId);
       expect(settled.status, `after change ${last} of a deletion: ${settled.raw}`).toBe(200);
+      await afterDeletion(core, requestId, settled.body.deletion);
       expect(await access(core)).toBe('closed');
-      expect((await storedBytes(core)).includes(storedValue())).toBe(false);
       await core.stop();
     }
     expect(interrupted).toBeGreaterThan(0);
