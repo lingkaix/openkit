@@ -531,3 +531,229 @@ it('publishes the earlier Workspace backup without repeating later Vault effects
   await core.stop();
   expect(inventory()).toEqual(published);
 });
+
+// Keep each new fault in a disposable deployment, not the preceding restoration fixture.
+async function startDecisionFixture() {
+  await core.stop();
+  team = await seedTeam();
+  await placeVaultKey(team.dataRoot);
+  core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  operator = await openOperator(core, team.administrator);
+}
+
+it('decides the original key before fresh expiry checks (A-PRT-103/105/106)', async () => {
+  await startDecisionFixture();
+  const { workspaceId, administrator, dataRoot } = team;
+  const referenceId = result(await command('workspace').send(), 'referenceId');
+  const until = Date.now() + 10000;
+  const expiresAt = new Date(until).toISOString();
+  const pending = [];
+  for (const scope of ['server', 'workspace', 'user', 'grant'] as const) {
+    for (const missing of [false, true]) {
+      const item = command(scope === 'grant' ? 'workspace' : scope);
+      const operation = scope === 'grant' ? 'vault.grant-create' : item.operation;
+      const key = scope === 'grant' ? 'grantId' : 'referenceId';
+      const body =
+        scope === 'grant'
+          ? { workspaceId, referenceId, destination: 'https://tool.example.test', expiresAt }
+          : { ...item.input, expiresAt };
+      const change =
+        scope === 'grant'
+          ? { destination: 'https://changed.example.test' }
+          : { displayName: 'Changed' };
+      const send = (changed = false, id = item.requestId) =>
+        core.call(
+          operation,
+          { ...body, ...(changed ? change : {}) },
+          scope === 'grant' ? administrator.session : item.caller,
+          id
+        );
+      const id = result(await send(), key);
+      pending.push({ scope, missing, send, id, key, requestId: item.requestId });
+    }
+  }
+  await core.stop();
+  for (const entry of pending) {
+    if (!entry.missing) continue;
+    const file =
+      entry.scope === 'server'
+        ? coreDbPath(dataRoot)
+        : entry.scope === 'user'
+          ? userDbPath(dataRoot, team.member.userId)
+          : workspaceDbPath(dataRoot, workspaceId);
+    const db = new Database(file, { fileMustExist: true });
+    try {
+      expect(
+        db.prepare('DELETE FROM idempotency_requests WHERE request_id=?').run(entry.requestId)
+          .changes
+      ).toBe(1);
+    } finally {
+      db.close();
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Date.now() + 10)));
+  core = await startCore({ dataRoot, mode: 'server', identified: true });
+  for (const { scope, missing, send, id, key } of pending) {
+    const retry = await send();
+    expect
+      .soft(retry.status < 300 ? retry.body[key] : retry.body.code, `${scope} same`)
+      .toBe(missing ? 'recovery_required' : id);
+    expect
+      .soft((await send(true)).body.code, `${scope} changed`)
+      .toBe(missing ? 'recovery_required' : 'idempotency_key_conflict');
+    expect
+      .soft((await send(false, randomUUID())).body.code, `${scope} fresh`)
+      .toBe('invalid_request');
+  }
+});
+
+it('returns an ended grant after withdrawal or narrowing without a new grant (A-PRT-105, A-VLT-30)', async () => {
+  await startDecisionFixture();
+  const { workspaceId, administrator } = team;
+  for (const end of ['withdrawn', 'narrowed'] as const) {
+    const referenceId = result(await command('workspace').send(), 'referenceId');
+    const key = randomUUID();
+    const send = (destination = 'https://tool.example.test', requestId = key) =>
+      core.call(
+        'vault.grant-create',
+        { workspaceId, referenceId, destination },
+        administrator.session,
+        requestId
+      );
+    const grantId = result(await send(), 'grantId');
+    const finish =
+      end === 'withdrawn'
+        ? await core.call(
+            'vault.secret-revoke',
+            { workspaceId, referenceId },
+            administrator.session
+          )
+        : await core.call(
+            'vault.grant-narrow',
+            { workspaceId, grantId, constraints: { targetCapabilityId: 'mcp.list-tools' } },
+            administrator.session
+          );
+    expect(finish.status, finish.body.code).toBeLessThan(300);
+    const repeated = await send();
+    expect.soft(repeated.body.grantId, repeated.body.code).toBe(grantId);
+    expect.soft(typeof repeated.body.endedAt).toBe('string');
+    expect.soft(repeated.body.status).toBe('revoked');
+    expect
+      .soft((await send('https://changed.example.test')).body.code)
+      .toBe('idempotency_key_conflict');
+    if (end === 'withdrawn') {
+      expect
+        .soft((await send(undefined, randomUUID())).body.code)
+        .toBe('vault_reference_not_active');
+      await core.stop();
+      const db = new Database(workspaceDbPath(team.dataRoot, workspaceId), { fileMustExist: true });
+      try {
+        expect(
+          db.prepare('DELETE FROM idempotency_requests WHERE request_id=?').run(key).changes
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+      expect.soft((await send()).body.code).toBe('recovery_required');
+      expect.soft((await send('https://changed.example.test')).body.code).toBe('recovery_required');
+    }
+  }
+});
+
+it('refuses contradictory fixed share terms and grant references before projecting access (A-PRT-106, A-VLT-34)', async () => {
+  await startDecisionFixture();
+  const { workspaceId, administrator, member, dataRoot } = team;
+  const original = result(await command('workspace').send(), 'referenceId');
+  const other = result(await command('workspace').send(), 'referenceId');
+  const personal = result(await command('user').send(), 'referenceId');
+  const expiresAt = new Date(Math.ceil(Date.now() / 1000) * 1000 + 60000).toISOString();
+  const consentKey = randomUUID();
+  const consent = (expiry?: string) =>
+    core.call(
+      'vault.share-create',
+      { workspaceId, referenceId: personal, ...(expiry ? { expiresAt: expiry } : {}) },
+      member.session,
+      consentKey
+    );
+  const shareId = result(await consent(expiresAt.replace('.000Z', 'Z')), 'shareId');
+  expect(result(await consent(expiresAt), 'shareId')).toBe(shareId);
+  expect((await consent()).body.code).toBe('idempotency_key_conflict');
+  expect((await consent(new Date(Date.parse(expiresAt) + 1000).toISOString())).body.code).toBe(
+    'idempotency_key_conflict'
+  );
+  const altered = [];
+  for (const expired of [false, true]) {
+    for (const kind of ['grant', 'expiry', 'audience', 'worker'] as const) {
+      const requestId = randomUUID();
+      const send = (changed = false) =>
+        kind === 'grant'
+          ? core.call(
+              'vault.grant-create',
+              {
+                workspaceId,
+                referenceId: original,
+                destination: changed ? 'https://other.example.test' : 'https://tool.example.test',
+              },
+              administrator.session,
+              requestId
+            )
+          : core.call(
+              'vault.share-create',
+              {
+                workspaceId,
+                referenceId: personal,
+                audience: changed ? 'workspace' : 'own-work',
+                workersMayHold: false,
+                expiresAt,
+              },
+              member.session,
+              requestId
+            );
+      const id = result(await send(), kind === 'grant' ? 'grantId' : 'shareId');
+      altered.push({ kind, id, send, expired, requestId });
+    }
+  }
+  await core.stop();
+  for (const { kind, id, expired, requestId } of altered) {
+    const db = new Database(
+      kind === 'grant'
+        ? workspaceDbPath(dataRoot, workspaceId)
+        : userDbPath(dataRoot, member.userId),
+      { fileMustExist: true }
+    );
+    try {
+      const table = kind === 'grant' ? 'vault_grants' : 'vault_shares';
+      const column = kind === 'grant' ? 'grant_id' : 'share_id';
+      const change =
+        kind === 'grant'
+          ? db
+              .prepare('UPDATE vault_grants SET vault_reference_id=? WHERE grant_id=?')
+              .run(other, id)
+          : kind === 'expiry'
+            ? db.prepare('UPDATE vault_shares SET expires_at=NULL WHERE share_id=?').run(id)
+            : kind === 'worker'
+              ? db.prepare('UPDATE vault_shares SET workers_may_hold=1 WHERE share_id=?').run(id)
+              : db.prepare("UPDATE vault_shares SET audience='workspace' WHERE share_id=?").run(id);
+      expect(change.changes).toBe(1);
+      if (expired) {
+        const at = new Date(Date.now() - 9 * 86400000).toISOString();
+        expect(
+          db.prepare(`UPDATE ${table} SET created_at=? WHERE ${column}=?`).run(at, id).changes
+        ).toBe(1);
+        expect(
+          db.prepare('DELETE FROM idempotency_requests WHERE request_id=?').run(requestId).changes
+        ).toBe(1);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  core = await startCore({ dataRoot, mode: 'server', identified: true });
+  for (const { kind, send, expired } of altered) {
+    for (const changed of [false, true])
+      expect
+        .soft((await send(changed)).body.code, `${kind} pruned=${expired} changed=${changed}`)
+        .toBe('recovery_required');
+  }
+});

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   auditStorageOperations,
@@ -26,11 +27,16 @@ import {
 } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  executeRegisteredStorageWrite,
+} from '../storage/core-write-operation-table.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { createStorageFixture } from '../storage/test-support/storage-fixture.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { installWorkspaceMoveCopy } from '../test-support/vault-values.js';
+import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -307,6 +313,162 @@ async function shareLogin(vaultOps: ReturnType<typeof operations>, referenceId: 
   );
   return { shareId };
 }
+
+it.each([false, true])(
+  'keeps the successful consent outcome when only the status read times out (lost write answer: %s, A-EVD-8, A-VLT-34)',
+  async (lost) => {
+    const { dataRoot, workspaceId } = fixture;
+    const referenceId = allocateEntityId('vault');
+    const owner = { ownerScope: 'user' as const, userId };
+    await createVaultReferenceOffMain(dataRoot, {
+      ...owner,
+      referenceId,
+      secretKind: 'api-key',
+      displayName: 'Share',
+      actor: context.actorRef,
+      sealed: fixtureMaterial(owner, referenceId, 1),
+    });
+    const client = getCoreStorageClient(dataRoot);
+    const read = client.read.bind(client);
+    const write = client.write.bind(client) as (...args: unknown[]) => Promise<never>;
+    let stored = 0,
+      failedRead = 0;
+    vi.spyOn(client, 'write').mockImplementation(async (...args: unknown[]) => {
+      const result = await write(...args);
+      if ((args[1] as { op: string }).op === ops.shareCreate.op) {
+        stored++;
+        if (lost) throw lostAnswer();
+      }
+      return result;
+    });
+    const prior = vi.spyOn(client, 'findReplay');
+    vi.spyOn(client, 'read').mockImplementation(async (target, op, input, options) => {
+      if (op === ops.shareList && stored === 1 && failedRead === 0) {
+        failedRead++;
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      return read(target, op, input, options);
+    });
+    const requestId = randomUUID();
+    const create = operations()['vault.share-create'] as unknown as (
+      input: object,
+      ctx: AdmittedOperationContext
+    ) => Promise<{ shareId: string; status: string }>;
+    const send = () =>
+      create(
+        { referenceId, workspaceId, audience: 'own-work', workersMayHold: false },
+        { ...personalContext(), publicRequestId: requestId }
+      );
+    const failure = await send().then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(failedRead).toBe(1);
+    expect(stored).toBe(1);
+    expect(prior.mock.calls.filter(([, op]) => op === ops.shareCreate)).toHaveLength(lost ? 2 : 1);
+    expect.soft(failure).toMatchObject({ code: 'recovery_required', status: 409 });
+    const outcomes = async () =>
+      (await auditEvents())
+        .filter((event) => event.requestId === requestId && event.action === 'vault.share-create')
+        .map((event) => event.outcome)
+        .sort();
+    expect.soft(await outcomes()).toEqual(['succeeded', 'unknown']);
+    const again = await send();
+    expect(again.status).toBe('active');
+    const shares = await vaultStorage.listVaultSharesOffMain(dataRoot, userId, workspaceId);
+    expect(shares.map((row) => row.shareId)).toEqual([again.shareId]);
+    expect(stored).toBe(1);
+    expect.soft(await outcomes()).toEqual(['succeeded', 'unknown']);
+  }
+);
+
+it.each([false, true])(
+  'uses the transaction instant through a delayed owner scan and exact expiry (pruned: %s, A-PRT-105/109)',
+  async (pruned) => {
+    const home = createStorageFixture([userId]);
+    const registry = createStorageOperationRegistry([vaultStorageOperations]);
+    const start = Date.parse('2030-01-01T00:00:00.000Z');
+    const deadline = start + 7 * 86400000;
+    let delay = false,
+      delays = 0;
+    const db = new Database(home.core.name, {
+      verbose: (sql) => {
+        if (delay && String(sql).includes('FROM idempotency_requests')) {
+          delay = false;
+          delays++;
+          vi.setSystemTime(Date.now() + 25);
+        }
+      },
+    });
+    const referenceId = allocateEntityId('vault');
+    const input = {
+      ownerScope: 'server',
+      referenceId,
+      actor: context.actorRef,
+      caller: context.caller,
+      requestId: randomUUID(),
+      secretKind: 'api-key',
+      displayName: 'Clock',
+      sealed: fixtureMaterial({ ownerScope: 'server' }, referenceId, 1),
+    };
+    const run = () =>
+      executeRegisteredStorageWrite<{ referenceId: string }>(
+        registry,
+        db,
+        'core',
+        'core',
+        1,
+        ops.referenceCreateCommand.op,
+        input
+      );
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: start });
+      delay = true;
+      expect(run().replayed).toBe(false);
+      expect(delays).toBe(1);
+      expect(Date.now()).toBe(start + 25);
+      const times = db
+        .prepare(
+          `SELECT r.created_at AS owner,k.created_at AS receipt,k.expires_at AS expiry FROM vault_references r JOIN idempotency_requests k ON k.response_id=r.reference_id WHERE r.reference_id=?`
+        )
+        .get(referenceId);
+      expect.soft(times).toEqual({
+        owner: new Date(start).toISOString(),
+        receipt: new Date(start).toISOString(),
+        expiry: new Date(deadline).toISOString(),
+      });
+      if (pruned)
+        expect(
+          home.core.prepare('DELETE FROM idempotency_requests WHERE response_id=?').run(referenceId)
+            .changes
+        ).toBe(1);
+      const verdict = () => {
+        try {
+          const reply = run();
+          return reply.replayed && reply.value.referenceId === referenceId ? 'same' : 'new';
+        } catch (error) {
+          return (error as { code: string }).code;
+        }
+      };
+      for (const offset of [-1, 0, 1]) {
+        vi.setSystemTime(deadline + offset);
+        expect
+          .soft(verdict(), String(offset))
+          .toBe(pruned && offset < 0 ? 'recovery_required' : 'same');
+      }
+      vi.setSystemTime(deadline - 1);
+      delay = true;
+      expect
+        .soft(verdict(), 'crossing the boundary during lookup')
+        .toBe(pruned ? 'recovery_required' : 'same');
+      expect(delays).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      db.close();
+      await home.close();
+    }
+  }
+);
 
 /** The owner of a Login asks for a Workspace grant and approves it. */
 async function approveGrant(asked: {

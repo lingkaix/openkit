@@ -231,7 +231,9 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
         (
           tx: StorageReadTx,
           payload: TPayload,
-          expiredReceipt: StoredIdempotencyReceipt | null
+          expiredReceipt: StoredIdempotencyReceipt | null,
+          /** The instant used to classify the receipt, before any owner reads. */
+          nowMs: number
         ) => SyncValue<EarlierRequest>
       >;
     };
@@ -470,7 +472,8 @@ export type AnyStorageOperationSpec =
             readonly checkPriorEffectOnMiss: (
               tx: StorageReadTx,
               payload: never,
-              expiredReceipt: StoredIdempotencyReceipt | null
+              expiredReceipt: StoredIdempotencyReceipt | null,
+              nowMs: number
             ) => EarlierRequest;
           };
       readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => unknown;
@@ -1338,7 +1341,8 @@ function findEarlierRequest(
   entry: RegisteredWriteEntry,
   readTx: StorageReadTx,
   input: unknown,
-  expired: StoredIdempotencyReceipt | null
+  expired: StoredIdempotencyReceipt | null,
+  nowMs: number
 ):
   | { readonly none: true }
   | { readonly found: Exclude<EarlierRequest, 'never-happened' | 'unknown'> }
@@ -1346,7 +1350,7 @@ function findEarlierRequest(
   if (entry.receipt.mode !== 'required') return { none: true };
   let found: unknown;
   try {
-    found = entry.receipt.checkPriorEffectOnMiss(readTx, input, expired);
+    found = entry.receipt.checkPriorEffectOnMiss(readTx, input, expired, nowMs);
   } catch (refusal) {
     return { refusal };
   }
@@ -1516,7 +1520,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         }
 
         // Without a valid receipt, the records of the owner decide whether this request ran before.
-        const earlier = findEarlierRequest(entry, readTx, input, existing ?? null);
+        const earlier = findEarlierRequest(entry, readTx, input, existing ?? null, nowMs);
         if ('found' in earlier) {
           // Current read authority decides first here too, before anything about the earlier one shows.
           const { found } = earlier;

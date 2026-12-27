@@ -293,7 +293,7 @@ export function createServerMcpVaultOperationImplementations(
 
     'vault.server-mcp-secret-create': async (input, context) => {
       try {
-        const vault = backend();
+        const vault = vaultUnlockState.backend();
         const actor = publicOperationActor(context);
         requireAdministratorOperation(coreOwner, actor, 'api.call', undefined, 'mcp');
         let normalizedDestinations: readonly string[] | null | undefined;
@@ -315,12 +315,8 @@ export function createServerMcpVaultOperationImplementations(
             expiresAtIso = null;
           } else {
             const expMs = Date.parse(input.expiresAt);
-            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
-              throw new OperationError(
-                'invalid_request',
-                'Vault item expiry must be in the future.',
-                400
-              );
+            if (!Number.isFinite(expMs)) {
+              throw new OperationError('invalid_request', 'Invalid Vault item expiry.', 400);
             }
             expiresAtIso = new Date(expMs).toISOString();
           }

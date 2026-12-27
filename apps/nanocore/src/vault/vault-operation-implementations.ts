@@ -75,7 +75,9 @@ import {
 } from './credential-holders.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
 import {
+  normalizeExactOrigin,
   normalizeItemDestinations,
+  originOfEndpoint,
   VaultGrantLimitError,
   validateGrantFieldAndDestination,
 } from './destination.js';
@@ -126,6 +128,7 @@ import {
   createVaultGrantCommandOffMain,
   createVaultReferenceOffMain,
   createVaultShareOffMain,
+  currentConsent,
   editVaultReferenceOffMain,
   findShareCreation,
   findVaultGrantCommandReplayOffMain,
@@ -1766,7 +1769,7 @@ export function createVaultOperationImplementations(dependencies: {
     ) => Promise<VaultReferenceRecord>
   ) {
     const backend = vaultUnlockState!.backend();
-    if (backend.health().state !== 'available')
+    if (reference && backend.health().state !== 'available')
       return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
     if (reference) assertCoreMayRotateCredentialFamily(reference);
     let normalizedDestinations: readonly string[] | null | undefined;
@@ -1788,7 +1791,7 @@ export function createVaultOperationImplementations(dependencies: {
         expiresAtIso = null;
       } else {
         const expMs = Date.parse(input.expiresAt);
-        if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+        if (!Number.isFinite(expMs) || (reference && expMs <= Date.now())) {
           return vaultFailure('Vault item expiry must be in the future.', 'invalid_request', 400);
         }
         expiresAtIso = new Date(expMs).toISOString();
@@ -2015,7 +2018,7 @@ export function createVaultOperationImplementations(dependencies: {
         );
         return { ...projectGrant(value), keptByTurns };
       }
-      if (action !== 'revoke' && backend.health().state !== 'available')
+      if (action === 'rotate' && backend.health().state !== 'available')
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
       if (action === 'create')
         return projectReference(
@@ -2037,23 +2040,30 @@ export function createVaultOperationImplementations(dependencies: {
       const referenceId = input.referenceId!;
       const workspace = { ownerScope: 'workspace', workspaceId } as const;
       const shared = action === 'grant' && input.shareId !== undefined;
-      const reference = shared
-        ? await findVaultReferenceOffMain(coreDb.dataRoot, referenceId)
-        : await getVaultReferenceOffMain(coreDb.dataRoot, workspace, referenceId);
-      if (
-        !reference ||
-        (shared
-          ? reference.ownerScope !== 'user'
-          : reference.ownerScope !== 'workspace' || reference.workspaceId !== workspaceId)
-      )
-        return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
-      // A repeated revocation or withdrawal of an unbound secret is accepted.
-      if (
-        reference.status !== 'active' &&
-        !(action === 'revoke' && (reference.status === 'revoked' || reference.status === 'unbound'))
-      )
-        return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
+      const readReference = async () => {
+        const reference = shared
+          ? await findVaultReferenceOffMain(coreDb.dataRoot, referenceId)
+          : await getVaultReferenceOffMain(coreDb.dataRoot, workspace, referenceId);
+        if (
+          !reference ||
+          (shared
+            ? reference.ownerScope !== 'user'
+            : reference.ownerScope !== 'workspace' || reference.workspaceId !== workspaceId)
+        )
+          return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
+        // A repeated revocation or withdrawal of an unbound secret is accepted.
+        if (
+          reference.status !== 'active' &&
+          !(
+            action === 'revoke' &&
+            (reference.status === 'revoked' || reference.status === 'unbound')
+          )
+        )
+          return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
+        return reference;
+      };
       if (action === 'revoke') {
+        const reference = await readReference();
         const owner = { ownerScope: 'workspace', workspaceId } as const;
         let endingDispatchUnproved = false;
         const { value, keptByTurns, storedValueErased } = await withdrawOrdinary(
@@ -2086,16 +2096,6 @@ export function createVaultOperationImplementations(dependencies: {
         };
       }
       if (action === 'grant') {
-        if (!(await isUsableSecret(backend, reference)))
-          return vaultFailure('Vault storage requires inspection.', 'vault_recovery_required', 409);
-        if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
-          return vaultFailure('Grant expiry must be in the future.', 'invalid_request', 400);
-        if (input.injectionPath === 'runtime-env' && reference.secretKind !== 'github-token')
-          return vaultFailure(
-            'Worker GitHub grant requires a GitHub token.',
-            'invalid_request',
-            400
-          );
         const workerVisible =
           input.injectionPath === 'runtime-env' || input.injectionPath === 'runtime-file';
         if (workerVisible && input.targetCapabilityId !== undefined)
@@ -2108,20 +2108,16 @@ export function createVaultOperationImplementations(dependencies: {
         const effectiveInjectionPath = actionTarget
           ? 'gateway-only'
           : (input.injectionPath ?? 'gateway-only');
-        let validatedGrant: { readonly field: string | null; readonly destination: string | null };
+        // The original grant can outlive its item. Normalize caller terms without consulting fresh limits.
+        let destination: string | null;
         try {
-          validatedGrant = validateGrantFieldAndDestination({
-            reference,
-            injectionPath: effectiveInjectionPath,
-            field: input.field,
-            destination: input.destination,
-            actionMcpEndpoint: actionTarget?.endpoint,
-          });
+          const supplied =
+            input.destination === undefined ? null : normalizeExactOrigin(input.destination);
+          destination = actionTarget ? originOfEndpoint(actionTarget.endpoint) : supplied;
+          if (supplied !== null && supplied !== destination)
+            throw new Error('Grant destination differs from the Action endpoint.');
         } catch (error) {
-          if (error instanceof VaultGrantLimitError) {
-            return vaultFailure(error.message, error.code, error.status, error);
-          }
-          throw error;
+          return vaultFailure('Invalid grant destination.', 'invalid_request', 400, error);
         }
         const grant = await withVaultCreation(c, c.publicRequestId, async (requestId) => {
           const command: VaultGrantCreateCommandParams = {
@@ -2129,9 +2125,6 @@ export function createVaultOperationImplementations(dependencies: {
             requestId,
             actor: c.actorRef,
             caller: c.caller,
-            ...(shared && reference.userId
-              ? { referenceOrigin: { scope: 'user' as const, id: reference.userId, generation: 1 } }
-              : {}),
             vaultReferenceId: referenceId,
             ...(input.shareId ? { shareId: input.shareId } : {}),
             ownerScope: 'workspace',
@@ -2151,15 +2144,62 @@ export function createVaultOperationImplementations(dependencies: {
                   ? 'Worker GitHub CLI'
                   : 'Gateway-only credential',
             expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
-            field: validatedGrant.field,
-            destination: validatedGrant.destination,
+            field: input.field ?? null,
+            destination,
           };
           const prior = await findVaultGrantCommandReplayOffMain(coreDb.dataRoot, command);
           if (prior) return prior;
+          if (backend.health().state !== 'available')
+            return vaultFailure(
+              'Vault backend is not available.',
+              'vault_backend_not_available',
+              423
+            );
+          const reference = await readReference();
+          if (!(await isUsableSecret(backend, reference)))
+            return vaultFailure(
+              'Vault storage requires inspection.',
+              'vault_recovery_required',
+              409
+            );
+          if (input.expiresAt && Date.parse(input.expiresAt) <= Date.now())
+            return vaultFailure('Grant expiry must be in the future.', 'invalid_request', 400);
+          if (input.injectionPath === 'runtime-env' && reference.secretKind !== 'github-token')
+            return vaultFailure(
+              'Worker GitHub grant requires a GitHub token.',
+              'invalid_request',
+              400
+            );
+          try {
+            validateGrantFieldAndDestination({
+              reference,
+              injectionPath: effectiveInjectionPath,
+              field: input.field,
+              destination: input.destination,
+              actionMcpEndpoint: actionTarget?.endpoint,
+            });
+          } catch (error) {
+            if (error instanceof VaultGrantLimitError)
+              return vaultFailure(error.message, error.code, error.status, error);
+            throw error;
+          }
           const grantId = allocateEntityId('grant');
           await c.recheckAdmission?.();
           return recordVaultChange(
-            () => createVaultGrantCommandOffMain(coreDb.dataRoot, { ...command, grantId }),
+            () =>
+              createVaultGrantCommandOffMain(coreDb.dataRoot, {
+                ...command,
+                grantId,
+                ...(shared && reference.userId
+                  ? {
+                      referenceOrigin: {
+                        scope: 'user' as const,
+                        id: reference.userId,
+                        generation: 1,
+                      },
+                    }
+                  : {}),
+              }),
             (outcome) => recordOutcome(outcome, `vault-grant:${grantId}`),
             { isUnrecorded: isVaultRefusal }
           );
@@ -2167,7 +2207,7 @@ export function createVaultOperationImplementations(dependencies: {
         return projectGrant(grant);
       }
       return projectReference(
-        await saveItem(input, { ownerScope: 'workspace', workspaceId }, c, reference)
+        await saveItem(input, { ownerScope: 'workspace', workspaceId }, c, await readReference())
       );
     };
     const isWithdrawal = action === 'revoke' || action === 'revoke-grant';
@@ -2687,11 +2727,24 @@ export function createVaultOperationImplementations(dependencies: {
           ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
         };
         const prior = await findShareCreation(dataRoot, command);
-        if (prior) return prior;
-        const shareId = randomUUID();
-        return personalChange(c, userId, 'vault.share-create', `vault-share:${shareId}`, () =>
-          createVaultShareOffMain(dataRoot, { ...command, shareId })
-        );
+        const shareId = prior?.shareId ?? randomUUID();
+        const committed =
+          prior ??
+          (await personalChange(c, userId, 'vault.share-create', `vault-share:${shareId}`, () =>
+            createVaultShareOffMain(dataRoot, { ...command, shareId })
+          ));
+        // The write and its Audit outcome are decided. A later status read cannot undo consent.
+        await c.recheckAdmission?.();
+        try {
+          return await currentConsent(dataRoot, command, committed.shareId);
+        } catch (cause) {
+          throw new OperationError(
+            'recovery_required',
+            'Consent was recorded but the current share status is unavailable. Retry the same request.',
+            409,
+            { cause }
+          );
+        }
       });
     },
     'vault.share-revoke': (input, c) => takeBack(input.shareId, c, 'vault.share-revoke'),

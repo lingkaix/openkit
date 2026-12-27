@@ -2,10 +2,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import type { PreparedAuditEvent } from '../audit-events.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import {
-  DEFAULT_IDEMPOTENCY_TTL_MS,
-  StorageOperationRefusalError,
-} from '../storage/core-write-operation-table.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { VaultBackend } from './vault-backend.js';
 import type { prepareCreateVaultFields } from './vault-material.js';
 import type { VaultReferenceRecord } from './vault-native-codecs.js';
@@ -59,7 +56,10 @@ export async function createPublicVaultItem(input: {
     ...(command.workspaceId ? { workspaceId: command.workspaceId } : {}),
     ...(command.userId ? { userId: command.userId } : {}),
   };
-  const check = async (original: VaultReferenceRecord) => {
+  const check = async ({
+    receiptExpired,
+    ...original
+  }: VaultReferenceRecord & { receiptExpired: boolean }) => {
     let same: boolean | undefined;
     try {
       same = await backend.matchesCreation?.({
@@ -71,10 +71,7 @@ export async function createPublicVaultItem(input: {
     } catch {
       // An unavailable key or original version proves neither equality nor conflict.
     }
-    if (
-      same === undefined &&
-      Date.parse(original.createdAt) + DEFAULT_IDEMPOTENCY_TTL_MS > Date.now()
-    )
+    if (same === undefined && !receiptExpired)
       throw new OperationError(
         'recovery_required',
         'The original Vault creation cannot be verified.',
@@ -93,6 +90,18 @@ export async function createPublicVaultItem(input: {
     return await withVaultCreation(context, command.requestId, async () => {
       const prior = await runReferenceCommand(dataRoot, command);
       if (prior) return check(prior.value);
+      if (backend.health().state !== 'available')
+        throw new OperationError(
+          'vault_backend_not_available',
+          'Vault backend is not available.',
+          423
+        );
+      if (command.expiresAt && Date.parse(command.expiresAt) <= Date.now())
+        throw new OperationError(
+          'invalid_request',
+          'Vault item expiry must be in the future.',
+          400
+        );
       const referenceId = allocateEntityId('vault');
       return input.create(referenceId, async (audit) => {
         const commit: Parameters<VaultBackend['store']>[1] = async (_version, sealed) => {
@@ -104,7 +113,9 @@ export async function createPublicVaultItem(input: {
           });
           if (!result)
             throw new OperationError('recovery_required', 'Vault creation is not confirmed.', 409);
-          return result.value.referenceId !== referenceId ? check(result.value) : result.value;
+          if (result.value.referenceId !== referenceId) return check(result.value);
+          const { receiptExpired: _, ...created } = result.value;
+          return created;
         };
         if (input.material === undefined) {
           if (!backend.storeFields)
