@@ -569,17 +569,14 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
         const keptHistoricalActions = connectors.versions
           .filter((v) => v.entryId === entryId)
           .flatMap((v) => toClassEntries(v.declaration));
-        const affectedWorkspaceIds = [
-          ...new Set([
-            ...connection.workspaceIds,
-            ...(entry.binding?.connection.workspaceIds ?? []),
-          ]),
-        ];
+        const previousWorkspaceIds =
+          entry.binding?.enabled && !entry.removed ? entry.binding.connection.workspaceIds : [];
         const hold = evaluateSupplyRestrictionHold({
           sourceKind: 'connector',
           sourceScope: owner,
           sourceId: entryId,
-          affectedWorkspaceIds,
+          affectedWorkspaceIds: connection.workspaceIds,
+          previousWorkspaceIds,
           previousActions: previousVersion ? toClassEntries(previousVersion.declaration) : [],
           keptHistoricalActions,
           nextActions: toClassEntries(version.declaration),

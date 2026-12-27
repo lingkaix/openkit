@@ -322,7 +322,10 @@ it('A-POL-102: a reselected Connection does not recover the old exception or con
     await f.reselect({ ...f.connection, accountId: 'other' });
     const held = await pending(f.write(randomUUID()));
     await f.reselect(f.connection);
-    await f.answer(held);
+    await expect(f.answer(held)).rejects.toMatchObject({
+      status: 409,
+      code: 'approval_preview_unavailable',
+    });
     expect(f.calls).toEqual([]);
     await pending(f.write(randomUUID()));
     expect(f.calls).toEqual([]);
@@ -330,6 +333,54 @@ it('A-POL-102: a reselected Connection does not recover the old exception or con
     await shutdownCoreStorageClient(f.dataRoot);
   }
 });
+
+it('A-POL-105: the responsible person sees the prepared target and account only in authorized detail', async () => {
+  const f = await setup();
+  try {
+    const asked = await pending(f.write(randomUUID()));
+    const { threadId } = asked as { threadId: string };
+    await shutdownCoreStorageClient(f.dataRoot);
+    const core = await startCore({ dataRoot: f.dataRoot, mode: 'server' });
+    try {
+      const view = await core.call(
+        'thread.dashboard',
+        { workspaceId: team.workspaceId, threadId },
+        team.member.session
+      );
+      expect(view.status).toBe(200);
+      const { approvalEffect } = view.body.pendingRequests[0];
+      expect(approvalEffect.status).toBe('available');
+      expect(approvalEffect.summary).not.toContain(f.connection.endpoint);
+      expect(approvalEffect.summary).not.toContain(f.connection.accountId);
+      expect(JSON.parse(approvalEffect.detail)).toMatchObject({
+        toolName: 'action.call',
+        effect: 'write',
+        representedPerson: team.member.userId,
+        arguments: {
+          workspaceId: team.workspaceId,
+          key: {
+            origin: 'connector',
+            scope: { kind: 'server' },
+            entryId: 'orders',
+            actionId: 'submit',
+          },
+        },
+        destination: {
+          endpoint: 'https://orders.example.test',
+          accountId: 'east',
+          method: 'POST',
+          url: 'https://orders.example.test/orders/42',
+          targets: { orderId: '42' },
+        },
+      });
+      expect(f.calls).toEqual([]);
+    } finally {
+      await core.stop();
+    }
+  } finally {
+    await shutdownCoreStorageClient(f.dataRoot);
+  }
+}, 120_000);
 
 it('A-POL-104: a second sign-in cannot substitute for the revoked requester of a waiting write', async () => {
   const f = await setup();

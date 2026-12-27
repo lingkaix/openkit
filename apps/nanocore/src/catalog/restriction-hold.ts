@@ -14,6 +14,7 @@ export interface AffectedRestrictionSummary {
     | 'added-action-beside-missing-restricted-action'
     | 'another-catalog-supplies-prohibited-name'
     | 'workspace-rule-lifted-by-class-change'
+    | 'added-beside-restricted-action'
     | 'covered-by-whole-source-rule';
   readonly holdsSelection: boolean;
   readonly detail: string;
@@ -45,6 +46,8 @@ export interface EvaluateSupplyRestrictionHoldInput {
   readonly sourceScope: ResourceCatalogOwner;
   readonly sourceId: string;
   readonly affectedWorkspaceIds: readonly string[];
+  /** A binding that served a neighbour is not proof of continuity in this Workspace. */
+  readonly previousWorkspaceIds?: readonly string[];
   /** Actions in the currently serving version (empty if newly installed or previously disabled). */
   readonly previousActions: readonly ActionClassEntry[];
   /** Actions in ALL kept historical versions of this entry (used to detect class changes after gaps). */
@@ -78,9 +81,7 @@ function scopesMatch(a: ResourceCatalogOwner | undefined, b: ResourceCatalogOwne
 export function evaluateSupplyRestrictionHold(
   input: EvaluateSupplyRestrictionHoldInput
 ): SupplyRestrictionHoldResult {
-  const previousMap = new Map(input.previousActions.map((a) => [a.id, a.effect]));
   const nextMap = new Map(input.nextActions.map((a) => [a.id, a.effect]));
-  const addedIds = input.nextActions.filter((a) => !previousMap.has(a.id)).map((a) => a.id);
 
   // Track every class ever seen in kept historical versions for each Action ID (Answer §6.3:
   // when an Action returns after a gap, Core never guesses which kept version was in effect).
@@ -97,6 +98,12 @@ export function evaluateSupplyRestrictionHold(
   const affected: AffectedRestrictionSummary[] = [];
 
   for (const workspaceId of input.affectedWorkspaceIds) {
+    const previous =
+      input.previousWorkspaceIds && !input.previousWorkspaceIds.includes(workspaceId)
+        ? []
+        : input.previousActions;
+    const previousMap = new Map(previous.map((a) => [a.id, a.effect]));
+    const addedIds = input.nextActions.filter((a) => !previousMap.has(a.id)).map((a) => a.id);
     const wsRules = input.restrictions.filter((r) => r.workspaceId === workspaceId);
 
     for (const rule of wsRules) {
@@ -128,8 +135,19 @@ export function evaluateSupplyRestrictionHold(
           scopesMatch(rule.sourceScope, input.sourceScope);
 
         if (sameSource) {
-          // Rule 1: switch adds an Action while the restricted member is absent after the switch.
-          if (!nextMap.has(rule.memberName) && addedIds.length > 0) {
+          const neighbours = addedIds.filter((id) => id !== rule.memberName);
+          if (nextMap.has(rule.memberName) && neighbours.length) {
+            affected.push({
+              statementId: rule.statementId,
+              workspaceId,
+              scope: 'action',
+              effect: rule.effect,
+              actionId: rule.memberName,
+              reason: 'added-beside-restricted-action',
+              holdsSelection: false,
+              detail: `The restriction on ${rule.memberName} does not cover added Action(s): ${neighbours.join(', ')}.`,
+            });
+          } else if (!nextMap.has(rule.memberName) && addedIds.length > 0) {
             affected.push({
               statementId: rule.statementId,
               workspaceId,

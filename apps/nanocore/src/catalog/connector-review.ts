@@ -83,9 +83,9 @@ function reviewSwitch(
     sourceKind: 'connector',
     sourceId: entryId,
     sourceScope: server,
-    affectedWorkspaceIds: [
-      ...new Set([...workspaceIds, ...(entry?.binding?.connection.workspaceIds ?? [])]),
-    ],
+    affectedWorkspaceIds: workspaceIds,
+    previousWorkspaceIds:
+      entry?.binding?.enabled && !entry.removed ? entry.binding.connection.workspaceIds : [],
     previousActions: current?.declaration.actions ?? [],
     keptHistoricalActions: versions.flatMap((v) =>
       v.declaration.actions.map(({ id, effect }) => ({ id, effect }))

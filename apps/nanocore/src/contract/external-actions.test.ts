@@ -80,6 +80,42 @@ afterAll(async () => {
   await provider?.close();
 });
 
+// Keep the selected destination stable across Core restarts. Only the child transport sees the stub.
+function localMcp(...stubs: { readonly url: string }[]) {
+  const routes = stubs.map(({ url }) => {
+    const local = new URL(url);
+    if (local.origin !== `http://127.0.0.1:${local.port}` || url !== `${local.origin}/mcp`) {
+      throw new Error('Expected a loopback MCP stub.');
+    }
+    return { endpoint: `https://mcp-${randomUUID()}.test/mcp`, url };
+  });
+  const source = `const fetchLocal = globalThis.fetch;
+  const routes = ${JSON.stringify(routes)};
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    const route = routes.find(({endpoint}) => endpoint === request.url);
+    if (!route) {
+      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw new Error('Unexpected MCP fixture destination.');
+      return fetchLocal(request, {redirect: 'error'});
+    }
+    if (request.redirect !== 'error') throw new Error('MCP must refuse redirects.');
+    const response = await fetchLocal(new Request(route.url, request), {redirect: 'error'});
+    if (response.redirected || response.url !== route.url || (response.status >= 300 && response.status < 400)) {
+      throw new Error('Unexpected MCP redirect.');
+    }
+    return response;
+  };`;
+  return {
+    env: { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(source)}` },
+    endpoint(stub: { readonly url: string }) {
+      const route = routes.find(({ url }) => url === stub.url);
+      if (!route) throw new Error('Missing MCP stub mapping.');
+      return route.endpoint;
+    },
+  };
+}
+
 async function callRetryBusy(
   core: Core,
   operation: string,
@@ -313,12 +349,17 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       credentialEcho: personSecret,
       onCall: (message) => received.push(message),
     });
-    const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+    const local = localMcp(stub);
+    const core = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+      env: local.env,
+    });
     const operator = await openOperator(core, team.administrator);
 
     await setupWorkspaceMcpServer(core, operator, {
       mcpId: 'notes',
-      endpoint: stub.url,
+      endpoint: local.endpoint(stub),
       personSecret,
       allowedTools: ['read_note', 'write_note'],
       personTools: [
@@ -650,12 +691,17 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       toolNames: ['write_note'],
       onCall: (message) => received.push(message),
     });
-    const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+    const local = localMcp(stub);
+    const core = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+      env: local.env,
+    });
     const operator = await openOperator(core, team.administrator);
 
     await setupWorkspaceMcpServer(core, operator, {
       mcpId: 'notes',
-      endpoint: stub.url,
+      endpoint: local.endpoint(stub),
       allowedTools: ['write_note'],
       personTools: [{ name: 'write_note', effect: 'write' }],
     });
@@ -1319,18 +1365,19 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         effect: 'require_approval',
       },
     ]);
-    const core = await startCore({ dataRoot, mode: 'server' });
+    const local = localMcp(stubA, stubB);
+    const core = await startCore({ dataRoot, mode: 'server', env: local.env });
     const operator = await openOperator(core, team.administrator);
 
     const serverA = await setupWorkspaceMcpServer(core, operator, {
       mcpId: 'notes-a',
-      endpoint: stubA.url,
+      endpoint: local.endpoint(stubA),
       allowedTools: ['write_note'],
       personTools: [{ name: 'write_note', effect: 'write', description: 'Write note A.' }],
     });
     await setupWorkspaceMcpServer(core, operator, {
       mcpId: 'notes-b',
-      endpoint: stubB.url,
+      endpoint: local.endpoint(stubB),
       allowedTools: ['write_note'],
       personTools: [{ name: 'write_note', effect: 'write', description: 'Write note B.' }],
     });
@@ -1522,11 +1569,12 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     });
 
     const dataRoot = await copyRoot(team.dataRoot);
-    let core = await startCore({ dataRoot, mode: 'server' });
+    const local = localMcp(stub);
+    let core = await startCore({ dataRoot, mode: 'server', env: local.env });
     const operator = await openOperator(core, team.administrator);
     await setupWorkspaceMcpServer(core, operator, {
       mcpId: 'notes',
-      endpoint: stub.url,
+      endpoint: local.endpoint(stub),
       allowedTools: ['write_note'],
       personTools: [{ name: 'write_note', effect: 'write' }],
     });
@@ -1665,7 +1713,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         effect: 'require_approval',
       },
     ]);
-    core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+    core = await startCore({ dataRoot: core.dataRoot, mode: 'server', env: local.env });
     agent = await agentOf(core, team.member);
     // Adding the rule preserves completed replay and cannot settle the unknown write.
     const smallAfterPolicy = await agent.call('action.call', smallInput, smallReq);
@@ -1719,7 +1767,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     );
     await core.stop();
     await arrangeActionRules(core.dataRoot, team.administrator.userId, []);
-    core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+    core = await startCore({ dataRoot: core.dataRoot, mode: 'server', env: local.env });
     agent = await agentOf(core, team.member);
     // The repeat still requires recovery without another approval or send.
     await expectRefused(
@@ -1740,15 +1788,17 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       delayedResult,
       onCall: (message) => received.push(message),
     });
+    const local = localMcp(stub);
     let core = await startCore({
       dataRoot: await copyRoot(team.dataRoot),
       mode: 'server',
       identified: true,
+      env: local.env,
     });
     let operator = await openOperator(core, team.administrator);
     const setup = await setupWorkspaceMcpServer(core, operator, {
       mcpId: 'notes',
-      endpoint: stub.url,
+      endpoint: local.endpoint(stub),
       allowedTools: ['read_note', 'write_note'],
       personTools: [
         { name: 'read_note', effect: 'read' },
@@ -1801,6 +1851,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       dataRoot: core.dataRoot,
       mode: 'server',
       identified: true,
+      env: local.env,
     });
     operator = await openOperator(core, team.administrator);
     agent = await agentOf(core, team.owner);
@@ -2627,5 +2678,67 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       'action_unavailable'
     );
     expect(received).toEqual(['before-disable']);
+  }, 120_000);
+
+  it('A-POL-102: a literal private MCP address prevents approval without contacting the server', async () => {
+    const received: string[] = [];
+    const stub = await createMcpHttpStub({
+      toolNames: ['write_note'],
+      onCall: (message) => received.push(message),
+    });
+    const core = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+      env: localMcp().env,
+    });
+    const operator = await openOperator(core, team.administrator);
+    await setupWorkspaceMcpServer(core, operator, {
+      mcpId: 'notes',
+      endpoint: stub.url,
+      allowedTools: ['write_note'],
+      personTools: [{ name: 'write_note', effect: 'write' }],
+    });
+    const { workspaceId, member } = team;
+    const agent = await agentOf(core, member);
+    const pin = (await findAction(agent, workspaceId, 'write_note'))!;
+    const requestId = randomUUID();
+    const asked = await expectRefused(
+      agent.call(
+        'action.call',
+        {
+          workspaceId,
+          key: pin.key,
+          version: pin.version,
+          bindingRevision: pin.bindingRevision,
+          arguments: { message: 'private-address' },
+          requestId,
+        },
+        requestId
+      ),
+      'approval_required'
+    );
+    const { details } = asked.answer as {
+      details: { approvalRequestId: string; threadId: string; turnId: string };
+    };
+    const contacts = stub.observedHeaders.length;
+    const refused = await core.call(
+      'approval.respond',
+      { workspaceId, ...details, decision: 'granted' },
+      member.session
+    );
+    expect(refused.status).toBe(409);
+    expect(refused.body.code).toBe('approval_preview_unavailable');
+    expect(stub.observedHeaders).toHaveLength(contacts);
+    expect(received).toEqual([]);
+    const dashboard = ok(
+      await core.call(
+        'thread.dashboard',
+        { workspaceId, threadId: details.threadId },
+        member.session
+      )
+    );
+    expect(dashboard.pendingRequests).toContainEqual(
+      expect.objectContaining({ requestId: details.approvalRequestId })
+    );
   }, 120_000);
 });

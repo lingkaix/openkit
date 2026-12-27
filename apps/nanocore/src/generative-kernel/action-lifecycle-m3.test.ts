@@ -117,17 +117,23 @@ describe('M3 Action lifecycle helpers and M2 joined decision projection', () => 
     expect(names.has('action_call')).toBe(true);
     expect(names.has('action_connector-check')).toBe(true);
 
-    const writeWords = connectorActionApprovalWords({
+    const writeSource: Parameters<typeof connectorActionApprovalWords>[0] & {
+      endpoint: string;
+      accountId: string;
+    } = {
       entryId: 'issue-tracker',
       actionId: 'create_ticket',
       purpose: 'Create a ticket in the tracker.',
       endpoint: 'https://api.example.test',
       accountId: 'team-bot',
-    });
+    };
+    const writeWords = connectorActionApprovalWords(writeSource);
     expect(writeWords.title).toContain('create_ticket');
     expect(writeWords.title).toContain('issue-tracker');
-    expect(writeWords.description).toContain('https://api.example.test');
-    expect(writeWords.description).toContain('team-bot');
+    expect(writeWords.title).not.toContain(writeSource.endpoint);
+    expect(writeWords.title).not.toContain(writeSource.accountId);
+    expect(writeWords.description).not.toContain(writeSource.endpoint);
+    expect(writeWords.description).not.toContain(writeSource.accountId);
     expect(writeWords.description).toContain('cannot undo');
 
     const readWords = connectorActionApprovalWords({
