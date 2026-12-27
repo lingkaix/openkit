@@ -777,7 +777,7 @@ export function createDesktopPairOperations({
           context.signal
         );
         if (!auth.ok)
-          throw new OperationError('workspace_access_denied', auth.message, auth.status);
+          throw new OperationError(WORKSPACE_ACCESS_DENIED.code, auth.message, auth.status);
 
         const messageInput = {
           message: sourceId,
@@ -837,7 +837,7 @@ export function createDesktopPairOperations({
           if (!preAcceptAuth.ok) {
             await cleanupStaged();
             throw new OperationError(
-              'workspace_access_denied',
+              WORKSPACE_ACCESS_DENIED.code,
               preAcceptAuth.message,
               preAcceptAuth.status
             );
@@ -900,7 +900,7 @@ export function createDesktopPairOperations({
         const auth = await checkPairLiveAuthority(pair, actor, senderIndex, 'read', context.signal);
         if (!auth.ok) {
           if (auth.definitive) await refusePendingWaiting(pair, senderDirection, context.signal);
-          throw new OperationError('workspace_access_denied', auth.message, auth.status);
+          throw new OperationError(WORKSPACE_ACCESS_DENIED.code, auth.message, auth.status);
         }
 
         let acknowledged: string[] = [];
@@ -1037,7 +1037,7 @@ export function createDesktopPairOperations({
             ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
           }
           throw new OperationError(
-            'workspace_access_denied',
+            WORKSPACE_ACCESS_DENIED.code,
             preClaimAuth.message,
             preClaimAuth.status
           );
@@ -1100,7 +1100,7 @@ export function createDesktopPairOperations({
           if (!postClaimAuth.ok) {
             await refuseClaimedBeforeDisclosure();
             throw new OperationError(
-              'workspace_access_denied',
+              WORKSPACE_ACCESS_DENIED.code,
               postClaimAuth.message,
               postClaimAuth.status
             );

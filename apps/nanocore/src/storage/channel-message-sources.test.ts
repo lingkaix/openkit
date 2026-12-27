@@ -65,7 +65,7 @@ async function seededWorkspace() {
   } finally {
     core.sqlite.close();
   }
-  const ws = openWorkspaceDb(dataRoot, workspaceId, { generation: 1 });
+  const ws = openWorkspaceDb(dataRoot, workspaceId);
   try {
     applyScopedMigrations(ws);
   } finally {

@@ -24,6 +24,10 @@ import Database from 'better-sqlite3';
 import { BetterSQLiteSession } from 'drizzle-orm/better-sqlite3';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
+import {
+  clearCopiedChannelMessageSources,
+  hasTransientChannelMessageSources,
+} from '../composition/channel-message-sources-sql.js';
 import { BootConfigError } from '../config/mode.js';
 import { RestoreSourceUnreadableError } from '../workspace/data-root-restore-record.js';
 import {
@@ -1243,27 +1247,44 @@ export function isProvenSqliteSidecarPath(
   return false;
 }
 
+const CAPTURED_WORKSPACE_DB_PATH = /^workspaces\/[^/]+\/db\/[^/]+\.sqlite$/u;
+
+/** Identifies a Workspace SQLite database relative path inside a Data Root backup capture. */
+export function isCapturedWorkspaceDatabasePath(relativePath: string): boolean {
+  return CAPTURED_WORKSPACE_DB_PATH.test(relativePath);
+}
+
 /**
- * Removes temporary pending desktop Channel message text from a backup or export SQLite copy
- * (A-STO-30, A-STO-123, A-STO-124). Returns true when any row was deleted so the caller compacts
- * freed pages with `VACUUM`.
+ * Scrubs temporary desktop Channel text from one settled Workspace SQLite backup copy (A-STO-123)
+ * and removes WAL sidecars after compaction.
  */
-export function scrubTransientChannelMessageSources(copy: Database.Database): boolean {
-  const hasTable = copy
-    .prepare(
-      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'channel_message_sources'"
-    )
-    .get();
-  if (!hasTable) return false;
-  const hasRow = copy.prepare('SELECT 1 FROM channel_message_sources LIMIT 1').get();
-  if (!hasRow) return false;
-  copy.pragma('secure_delete = ON');
-  copy
-    .transaction(() => {
-      copy.prepare('DELETE FROM channel_message_sources').run();
-    })
-    .immediate();
-  return true;
+export function scrubCapturedWorkspaceCopy(copyPath: string): boolean {
+  const db = new Database(copyPath, { fileMustExist: true });
+  let scrubbed = false;
+  try {
+    if (hasTransientChannelMessageSources(db)) {
+      db.pragma('secure_delete = ON');
+      db.transaction(() => {
+        clearCopiedChannelMessageSources(db);
+      }).immediate();
+      db.exec('VACUUM');
+      if (db.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+        throw new Error('Backup SQLite copy requires DELETE journal mode.');
+      }
+      if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('Backup SQLite copy failed integrity check.');
+      }
+      scrubbed = true;
+    }
+  } finally {
+    db.close();
+  }
+  if (scrubbed) {
+    for (const sidecar of [`${copyPath}-wal`, `${copyPath}-shm`]) {
+      rmSync(sidecar, { force: true });
+    }
+  }
+  return scrubbed;
 }
 
 /**
@@ -1287,20 +1308,15 @@ export function snapshotSqliteToPortableCopy(
   const scrubVault = options?.scrubVault;
   const dest = new Database(destinationPath, { fileMustExist: true });
   try {
-    let needsVacuum = false;
-    if (scrubVault) {
+    const scrubChannelText = hasTransientChannelMessageSources(dest);
+    if (scrubVault || scrubChannelText) {
       dest.pragma('secure_delete = ON');
       dest
         .transaction(() => {
-          scrubVault(dest);
+          scrubVault?.(dest);
+          if (scrubChannelText) clearCopiedChannelMessageSources(dest);
         })
         .immediate();
-      needsVacuum = true;
-    }
-    if (scrubTransientChannelMessageSources(dest)) {
-      needsVacuum = true;
-    }
-    if (needsVacuum) {
       dest.exec('VACUUM');
     }
     if (dest.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {

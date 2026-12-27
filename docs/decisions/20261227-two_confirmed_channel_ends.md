@@ -37,9 +37,11 @@ The first pair uses two distinct grants in the same Workspace. Collection by a m
 ## Effects
 
 - `docs/core/core-concepts.md`: Channel; `docs/core/identity.md`: A-IDN-13; `docs/core/communication.md`: A-COM-6, A-COM-8, A-COM-18, A-COM-39 and A-COM-41.
-- `docs/core/retained-format-register.json`: Core identity, authentication and membership readerBoundary and both channelExtension entries.
-- `packages/channels/src/records.ts`: ChannelSchema, ConfigurationSchema and HistoryHeaderSchema; `packages/channels/src/channel-files.test.ts` and `packages/channels/src/incoming.test.ts`: recovery across missing, mixed or damaged history.
-- `apps/nanocore/src/composition/channel-principal.test.ts`: three independent literal binding vectors. `apps/nanocore/src/contract/a-person-manages-their-channels.test.ts`: future configuration version.
+- `docs/core/retained-format-register.json`: Core identity, authentication and membership readerBoundary, Native migration journals `J(workspace)` `0009_channel_message_sources`, and all three `channelExtension` entries.
+- `packages/channels/src/records.ts`, `packages/channels/src/history.ts`, `packages/channels/src/desktop.ts`, `packages/channels/src/management.ts`: ChannelSchema, ConfigurationSchema, HistoryHeaderSchema, desktop message receipts/claims/outcomes, two-party provisional offers, and serialized pair/message commands; `packages/channels/src/channel-files.test.ts`, `packages/channels/src/incoming.test.ts` and `packages/channels/src/desktop.test.ts`.
+- `apps/nanocore/drizzle/workspace/0009_channel_message_sources.sql`, `apps/nanocore/src/storage/schema/channel-message-sources.ts`, `apps/nanocore/src/composition/channel-message-sources.ts`, `apps/nanocore/src/storage/migrate.ts`, `apps/nanocore/src/workspace/data-root-capture.ts`: temporary pending text table excluded from Workspace and deployment backups.
+- `packages/app-api-schemas/src/channel-management.ts`, `packages/protocol/src/operations.ts`, `apps/nanocore/src/policy/default-policy.ts`, `apps/nanocore/src/composition/channel-desktop-pairs.ts`, `apps/nanocore/src/composition/channel-management.ts`: signed-in pair management operations and native `/mcp` `channel.send` and `channel.receive` operations.
+- `apps/nanocore/src/composition/channel-principal.test.ts`, `apps/nanocore/src/storage/channel-message-sources.test.ts`, `apps/nanocore/src/storage/channel-desktop-delivery.test.ts`, `apps/nanocore/src/contract/a-person-manages-their-channels.test.ts` and `apps/nanocore/src/contract/two-desktop-agents-exchange-text.test.ts`: binding vectors, backup exclusion, pre-disclosure withdrawal, generation checks, end-to-end `/mcp` exchange and history-fault refusal without Token reconciliation.
 
 ## Reasoning
 

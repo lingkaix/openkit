@@ -11,6 +11,17 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import {
+  type ChannelMessageSourceReadResult,
+  deleteChannelMessageSourcesForPairInTx,
+  deleteChannelMessageSourcesInTx,
+  pruneChannelMessageSourcesInTx,
+  readChannelMessageSourcesInTx,
+  stageChannelMessageSourceInTx,
+  type VerifiedChannelMessageBody,
+} from './channel-message-sources-sql.js';
+
+export type { ChannelMessageSourceReadResult, VerifiedChannelMessageBody };
 
 const digestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
 const idSchema = z.string().min(1);
@@ -64,17 +75,6 @@ const PruneInputSchema = z.strictObject({
   keepSourceIds: z.array(digestSchema),
 });
 type PrunePayload = z.infer<typeof PruneInputSchema> & { readonly caller: StorageCaller };
-
-export interface VerifiedChannelMessageBody {
-  readonly sourceId: string;
-  readonly bodyText: string;
-  readonly createdAt: string;
-}
-
-export interface ChannelMessageSourceReadResult {
-  readonly items: readonly VerifiedChannelMessageBody[];
-  readonly missingOrInvalid: readonly string[];
-}
 
 function parseWithCaller<TSchema extends z.ZodObject<z.ZodRawShape>>(
   schema: TSchema,
@@ -139,27 +139,7 @@ export const channelMessageSourceOperations = defineOwnerStorageOperations('Chan
           stage: 'write',
         });
       }
-      ctx.tx.run(
-        `INSERT INTO channel_message_sources (
-           source_id, workspace_id, channel_id, binding_id, generation, content_digest, body_text, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(source_id) DO UPDATE SET
-           workspace_id = excluded.workspace_id,
-           channel_id = excluded.channel_id,
-           binding_id = excluded.binding_id,
-           generation = excluded.generation,
-           content_digest = excluded.content_digest,
-           body_text = excluded.body_text,
-           created_at = excluded.created_at`,
-        input.sourceId,
-        input.workspaceId,
-        input.channelId,
-        input.bindingId,
-        input.generation,
-        input.contentDigest,
-        input.bodyText,
-        ctx.now
-      );
+      stageChannelMessageSourceInTx(ctx.tx, { ...input, createdAt: ctx.now });
       return null;
     },
   },
@@ -177,47 +157,7 @@ export const channelMessageSourceOperations = defineOwnerStorageOperations('Chan
           missingOrInvalid: input.items.map(({ sourceId }) => sourceId),
         };
       }
-      const rows = ctx.tx.all<{
-        readonly sourceId: string;
-        readonly workspaceId: string;
-        readonly channelId: string;
-        readonly bindingId: string;
-        readonly generation: number;
-        readonly contentDigest: string;
-        readonly bodyText: string;
-        readonly createdAt: string;
-      }>(
-        `SELECT source_id AS sourceId, workspace_id AS workspaceId, channel_id AS channelId,
-                binding_id AS bindingId, generation, content_digest AS contentDigest,
-                body_text AS bodyText, created_at AS createdAt
-         FROM channel_message_sources
-         WHERE source_id IN (SELECT value FROM json_each(?))`,
-        JSON.stringify(input.items.map(({ sourceId }) => sourceId))
-      );
-      const byId = new Map(rows.map((row) => [row.sourceId, row]));
-      const items: VerifiedChannelMessageBody[] = [];
-      const missingOrInvalid: string[] = [];
-      for (const expected of input.items) {
-        const row = byId.get(expected.sourceId);
-        if (
-          !row ||
-          row.workspaceId !== input.workspaceId ||
-          row.channelId !== input.channelId ||
-          row.bindingId !== input.bindingId ||
-          row.generation !== input.generation ||
-          row.contentDigest !== expected.contentDigest ||
-          `sha256:${sha256Hex(row.bodyText)}` !== expected.contentDigest
-        ) {
-          missingOrInvalid.push(expected.sourceId);
-          continue;
-        }
-        items.push({
-          sourceId: row.sourceId,
-          bodyText: row.bodyText,
-          createdAt: row.createdAt,
-        });
-      }
-      return { items, missingOrInvalid };
+      return readChannelMessageSourcesInTx(ctx.tx, input);
     },
   },
 
@@ -229,18 +169,8 @@ export const channelMessageSourceOperations = defineOwnerStorageOperations('Chan
     receipt: { mode: 'none' },
     answer: ANSWERS_NO_RECORD,
     validateOutput: (value: unknown) => value as number,
-    handler: (ctx: StorageWriteContext, input: DeletePayload): number => {
-      const result = ctx.tx.run(
-        `DELETE FROM channel_message_sources
-         WHERE workspace_id = ? AND channel_id = ? AND binding_id = ?
-           AND source_id IN (SELECT value FROM json_each(?))`,
-        input.workspaceId,
-        input.channelId,
-        input.bindingId,
-        JSON.stringify(input.sourceIds)
-      );
-      return result.changes;
-    },
+    handler: (ctx: StorageWriteContext, input: DeletePayload): number =>
+      deleteChannelMessageSourcesInTx(ctx.tx, input),
   },
 
   deleteChannel: {
@@ -252,14 +182,8 @@ export const channelMessageSourceOperations = defineOwnerStorageOperations('Chan
     receipt: { mode: 'none' },
     answer: ANSWERS_NO_RECORD,
     validateOutput: (value: unknown) => value as number,
-    handler: (ctx: StorageWriteContext, input: DeleteChannelPayload): number => {
-      const result = ctx.tx.run(
-        `DELETE FROM channel_message_sources WHERE workspace_id = ? AND channel_id = ?`,
-        input.workspaceId,
-        input.channelId
-      );
-      return result.changes;
-    },
+    handler: (ctx: StorageWriteContext, input: DeleteChannelPayload): number =>
+      deleteChannelMessageSourcesForPairInTx(ctx.tx, input),
   },
 
   prune: {
@@ -270,24 +194,12 @@ export const channelMessageSourceOperations = defineOwnerStorageOperations('Chan
     receipt: { mode: 'none' },
     answer: ANSWERS_NO_RECORD,
     validateOutput: (value: unknown) => value as number,
-    handler: (ctx: StorageWriteContext, input: PrunePayload): number => {
-      const generation = ctx.generation ?? 0;
-      const result =
-        input.keepSourceIds.length === 0
-          ? ctx.tx.run(
-              `DELETE FROM channel_message_sources WHERE workspace_id = ?`,
-              input.workspaceId
-            )
-          : ctx.tx.run(
-              `DELETE FROM channel_message_sources
-               WHERE workspace_id = ?
-                 AND (generation != ? OR source_id NOT IN (SELECT value FROM json_each(?)))`,
-              input.workspaceId,
-              generation,
-              JSON.stringify(input.keepSourceIds)
-            );
-      return result.changes;
-    },
+    handler: (ctx: StorageWriteContext, input: PrunePayload): number =>
+      pruneChannelMessageSourcesInTx(ctx.tx, {
+        workspaceId: input.workspaceId,
+        generation: ctx.generation ?? 0,
+        keepSourceIds: input.keepSourceIds,
+      }),
   },
 });
 

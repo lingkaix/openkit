@@ -82,6 +82,7 @@ function setup(shared: Partial<Connection> = {}) {
     'connection-settings': () => true,
     'connection-retry': () => true,
     'connection-remove': () => true,
+    'message-retained': () => [],
     prepare: ({ change }: ManagementCalls['prepare']['input']) => ({
       current: channel,
       next: change.kind === 'inside' ? { ...channel, binding: crypto.randomUUID() } : channel,
