@@ -241,3 +241,68 @@ it('distinguishes missing or unpublished revisions from repository damage in ass
     code: 'recovery_required',
   });
 });
+
+it('resolves introducing commits in batch, fails closed on missing or damaged commits, and honors abort', async () => {
+  const f = fixture(3);
+  const metadata = f.notebook.inspectRevision(f.revision).metadata;
+  const rev2 = f.notebook.prepareAndPublishSync({
+    baseRevision: f.revision,
+    changes: { 'page-1.md': '# Replaced in rev2\n', 'page-2.md': null },
+    metadata: {
+      ...metadata,
+      summary: 'Update page-1 and delete page-2',
+      changeRequest: { requestId: 'intro-2', inputDigest: `sha256:${'2'.repeat(64)}` },
+    },
+  });
+  const rev3 = f.notebook.prepareAndPublishSync({
+    baseRevision: rev2,
+    changes: { 'page-2.md': '# Re-added in rev3\n' },
+    metadata: {
+      ...metadata,
+      summary: 'Re-add page-2',
+      changeRequest: { requestId: 'intro-3', inputDigest: `sha256:${'3'.repeat(64)}` },
+    },
+  });
+
+  const batch = await f.notebook.introducingRevisionsAsync(rev3, [
+    'page-0.md',
+    'page-1.md',
+    'page-2.md',
+  ]);
+  expect(batch.get('page-0.md')?.revision).toBe(f.revision);
+  expect(batch.get('page-1.md')?.revision).toBe(rev2);
+  expect(batch.get('page-2.md')?.revision).toBe(rev3);
+  expect(await f.notebook.introducingRevisionAsync(rev3, 'page-0.md')).toEqual(
+    batch.get('page-0.md')
+  );
+  expect(await f.notebook.introducingRevisionAsync(rev3, 'page-1.md')).toEqual(
+    batch.get('page-1.md')
+  );
+  expect(await f.notebook.introducingRevisionAsync(rev3, 'page-2.md')).toEqual(
+    batch.get('page-2.md')
+  );
+
+  // Absent path is rejected as invalid_request.
+  await expect(
+    f.notebook.introducingRevisionsAsync(rev3, ['page-0.md', 'absent.md'])
+  ).rejects.toMatchObject({ code: 'invalid_request' });
+
+  // Aborted signal rejects with abort, not recovery_required.
+  const aborted = new AbortController();
+  aborted.abort(new DOMException('Stop batch', 'AbortError'));
+  await expect(
+    f.notebook.introducingRevisionsAsync(rev3, ['page-0.md', 'page-1.md'], aborted.signal)
+  ).rejects.toMatchObject({ name: 'AbortError' });
+
+  // Removing a commit object fails closed for both one path and a batch, while a path introduced
+  // at the healthy tip can stop early before reaching the damaged ancestor.
+  unlinkSync(join(f.repositoryPath, 'objects', f.revision.slice(0, 2), f.revision.slice(2)));
+  const tipOnly = await f.notebook.introducingRevisionsAsync(rev3, ['page-2.md']);
+  expect(tipOnly.get('page-2.md')?.revision).toBe(rev3);
+  await expect(f.notebook.introducingRevisionAsync(rev3, 'page-0.md')).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+  await expect(
+    f.notebook.introducingRevisionsAsync(rev3, ['page-0.md', 'page-1.md', 'page-2.md'])
+  ).rejects.toMatchObject({ code: 'recovery_required' });
+});
