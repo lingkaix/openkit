@@ -28,6 +28,23 @@ const manifest = 'openkit-data-root-backup.json';
 const capturedId = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
 const laterId = 'wsbak_01a29bf6-0000-7000-8000-000000000002';
 
+/** The operator follows “Update From RC8” on the stopped working copy. */
+async function updateFromRC8(root: string) {
+  const config = join(root, 'config');
+  const gateway = join(config, 'gateway.jsonc');
+  const presets = join(config, 'model-presets.jsonc');
+  const saved = await fixtureRoot();
+  await cp(gateway, join(saved, 'gateway.jsonc'));
+  const original = await readFile(gateway, 'utf8');
+  expect(original).toContain('"routes": "shipped"');
+  if ((await readdir(config)).includes('model-presets.jsonc')) {
+    await cp(presets, join(saved, 'model-presets.jsonc'));
+  } else {
+    await cp(new URL('../../data-templates/config/model-presets.jsonc', import.meta.url), presets);
+  }
+  await writeFile(gateway, original.replaceAll('"routes": "shipped"', '"routes": "preset"'));
+}
+
 /** Both copies get the same transformed membership. Comparing the old and new IDs instead
  * would unnecessarily replace the membership and increase its public revision. */
 async function laterReader() {
@@ -100,6 +117,7 @@ it('compares current memberships before publishing an earlier deployment or Work
   const install = (target: string) =>
     cp(source, target, { recursive: true, filter: (path) => path !== join(source, manifest) });
   await install(dataRoot);
+  await updateFromRC8(dataRoot);
   const drizzleDir = await laterReader();
   const start = () => startCore({ dataRoot, identified: true, drizzleDir });
   let core = await start();
@@ -173,6 +191,7 @@ it('compares current memberships before publishing an earlier deployment or Work
   const newerRoot = join(`${dataRoot}.backups`, newer);
   const olderRoot = join(parent, 'older');
   await install(olderRoot);
+  await updateFromRC8(olderRoot);
   await cp(newerRoot, join(`${olderRoot}.backups`, newer), { recursive: true });
   await cp(workspaceCopy(dataRoot, laterId), workspaceCopy(olderRoot, laterId), {
     recursive: true,
@@ -182,6 +201,7 @@ it('compares current memberships before publishing an earlier deployment or Work
   const restored = await runRestoreCommandWith(args, { drizzleDir });
   expect(restored.code, restored.output).toBe(0);
   expect(await digests(earlier)).toEqual(original);
+  await updateFromRC8(dataRoot);
   core = await start();
   await check(false, false);
   await core.stop();
