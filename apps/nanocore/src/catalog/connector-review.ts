@@ -33,6 +33,13 @@ import {
 } from './restriction-hold.js';
 import { readServerCatalogOffMain } from './supply-storage.js';
 
+/** Confirmed supply reads used by the Gateway and Worker selection. */
+export {
+  readServerCatalogOffMain,
+  readToolServersOffMain,
+  readWorkspaceCatalogOffMain,
+} from './supply-storage.js';
+
 const server = { kind: 'server' as const };
 const conflict = () =>
   new OperationError(

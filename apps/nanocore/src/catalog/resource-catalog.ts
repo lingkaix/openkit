@@ -70,6 +70,7 @@ import {
 import {
   compileGeneralConnector,
   computeConnectorProposalDigest,
+  retainedGeneralConnectorDigest,
   validateGeneralConnectorConnection,
 } from './connector-compiler.js';
 import {
@@ -396,7 +397,9 @@ function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCat
     if (
       !entries.has(version.entryId) ||
       history.has(key) ||
-      actionRegistry.compileConnector(version.declaration).digest !== version.digest
+      (isGeneralConnectorDeclaration(version.declaration)
+        ? retainedGeneralConnectorDigest(version.declaration)
+        : actionRegistry.compileConnector(version.declaration).digest) !== version.digest
     )
       throw new CatalogIntegrityError('Invalid retained connector version.');
     history.add(key);

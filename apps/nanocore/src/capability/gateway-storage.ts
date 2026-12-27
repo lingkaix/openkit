@@ -38,6 +38,11 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import {
+  ACTION_APPROVAL_NAMESPACES,
+  actionApprovalIds,
+  externalWriteOwner,
+} from '../history/action-request.js';
 import { putItems } from '../history/history-items.js';
 import { readThreadRow, readTurnRow } from '../history/history-records.js';
 import { retainedItemState } from '../history/retained-work-items-v1.js';
@@ -104,12 +109,21 @@ export const ActionReceiptTargetKeySchema = z.discriminatedUnion('origin', [
 
 function checkActionReceiptResultInvariants(
   receipt: {
+    targetKey: { origin: 'mcp' | 'connector' };
+    version?: string | undefined;
+    bindingRevision?: number | undefined;
     readonly result?: unknown;
     readonly resultOmitted?: true | undefined;
     readonly resultOmittedReason?: 'result_too_large' | undefined;
   },
   context: z.RefinementCtx
 ): void {
+  if (
+    (receipt.version === undefined) !== (receipt.bindingRevision === undefined) ||
+    (receipt.targetKey.origin === 'connector' && receipt.version === undefined)
+  ) {
+    context.addIssue({ code: 'custom', message: 'Incomplete external Action binding evidence.' });
+  }
   if (receipt.result !== undefined && receipt.resultOmitted) {
     context.addIssue({
       code: 'custom',
@@ -138,6 +152,11 @@ export const ActionReceiptExtensionSchema = z
   })
   .superRefine((receipt, context) => {
     checkActionReceiptResultInvariants(receipt, context);
+    if (receipt.version === undefined && receipt.targetKey.origin === 'mcp')
+      context.addIssue({
+        code: 'custom',
+        message: 'New MCP Action receipts require binding evidence.',
+      });
     if (
       receipt.result !== undefined &&
       Buffer.byteLength(JSON.stringify(receipt.result), 'utf8') > ACTION_RECEIPT_RESULT_MAX_BYTES
@@ -511,6 +530,7 @@ const CallStartInputSchema = ScopeTargetSchema.extend({
   auditLineage: AuditLineageSchema.optional(),
   systemPromptDigest: z.string().min(1).optional(),
   initializeRaw: z.boolean().optional(),
+  actionApprovalId: z.string().min(1).optional(),
   actionReceipt: ActionReceiptExtensionSchema.optional(),
   now: z.string().min(1).optional(),
 }).strict();
@@ -1209,6 +1229,7 @@ export function startCapabilityCallInTx(
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
     readonly actionReceipt?: ActionReceiptExtension | undefined;
+    readonly actionApprovalId?: string | undefined;
     readonly now?: string | undefined;
   }
 ): StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> {
@@ -1273,6 +1294,31 @@ export function startCapabilityCallInTx(
       : {}),
   });
 
+  if (input.actionReceipt) {
+    const { requestId } = protocolCall;
+    if (
+      !workspaceId ||
+      !requestId ||
+      context.operation !== 'action.call' ||
+      context.family !== 'mcp'
+    )
+      refuse('invalid_request', 'external-write-key');
+    const { gates, call } = externalWriteOwner(tx, workspaceId, requestId);
+    if (gates.length > 1 || call?.status === 'unknown')
+      refuse('recovery_required', 'uncertain-external-write');
+    const gate = gates[0];
+    if (!call && (gate || input.actionApprovalId)) {
+      const appId = ACTION_APPROVAL_NAMESPACES[input.actionReceipt.targetKey.origin];
+      if (
+        !gate ||
+        gate.request_id !== input.actionApprovalId ||
+        gate.claim !== 'claimed' ||
+        gate.resolution !== 'granted' ||
+        gate.request_id !== actionApprovalIds({ workspaceId, requestId, appId }).approvalId
+      )
+        refuse('idempotency_key_conflict', 'external-write-gate');
+    }
+  }
   const initialExtensionsJson =
     input.actionReceipt === undefined
       ? null
@@ -2921,6 +2967,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
           ? { systemPromptDigest: payload.systemPromptDigest }
           : {}),
         ...(payload.initializeRaw !== undefined ? { initializeRaw: payload.initializeRaw } : {}),
+        ...(payload.actionApprovalId ? { actionApprovalId: payload.actionApprovalId } : {}),
         ...(payload.actionReceipt !== undefined ? { actionReceipt: payload.actionReceipt } : {}),
         ...(payload.now !== undefined ? { now: payload.now } : {}),
       }),
@@ -3905,6 +3952,7 @@ export async function startCapabilityCallOffMain(
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
     readonly actionReceipt?: ActionReceiptExtension | undefined;
+    readonly actionApprovalId?: string | undefined;
     readonly now?: string | undefined;
   }
 ): Promise<StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>> {
@@ -3924,6 +3972,7 @@ export async function startCapabilityCallOffMain(
           ? { systemPromptDigest: input.systemPromptDigest }
           : {}),
         ...(input.initializeRaw !== undefined ? { initializeRaw: input.initializeRaw } : {}),
+        ...(input.actionApprovalId ? { actionApprovalId: input.actionApprovalId } : {}),
         ...(input.actionReceipt !== undefined ? { actionReceipt: input.actionReceipt } : {}),
         ...(input.now !== undefined ? { now: input.now } : {}),
       }

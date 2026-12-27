@@ -26,7 +26,7 @@ import {
   finishCapabilityCallOffMain,
   mcpToolContactUsage,
   startCapabilityCallOffMain,
-} from '../capability/gateway-storage.js';
+} from '../capability/usage-ledger.js';
 import {
   type WorkerMcpGateway,
   WorkerMcpGatewayCallError,
@@ -43,11 +43,11 @@ import {
   GeneralConnectorCallError,
   prepareGeneralConnectorCall,
 } from '../catalog/connector-compiler.js';
-import { mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import {
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
-} from '../catalog/supply-storage.js';
+} from '../catalog/connector-review.js';
+import { mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
@@ -995,7 +995,8 @@ export async function executeMcpActionWrite(
   runtime: ExternalActionRuntime,
   input: OperationInput<'action.call'> & { readonly key: McpKey },
   context: AdmittedOperationContext,
-  activeMcpWriteKeys: Set<string>
+  activeMcpWriteKeys: Set<string>,
+  actionApprovalId?: string
 ): Promise<OperationOutput<'action.call'>> {
   const prepared = await prepareMcpActionCall(runtime, input, 'write', context);
   const callId = allocateEntityId('cap');
@@ -1012,6 +1013,7 @@ export async function executeMcpActionWrite(
   const started = await startCapabilityCallOffMain(prepared.owner, {
     callId,
     actionReceipt: baseReceipt,
+    actionApprovalId,
     context: {
       ...prepared.callContext,
       requestId: input.requestId,
@@ -1266,7 +1268,8 @@ export async function executeConnectorActionWrite(
   runtime: ExternalActionRuntime,
   input: OperationInput<'action.call'> & { readonly key: ConnectorKey },
   context: AdmittedOperationContext,
-  activeWriteKeys: Set<string>
+  activeWriteKeys: Set<string>,
+  actionApprovalId?: string
 ): Promise<OperationOutput<'action.call'>> {
   const isPerson = isPersonActionCaller(context);
   const isWorker = isWorkerConnectorActionCaller(context);
@@ -1333,6 +1336,7 @@ export async function executeConnectorActionWrite(
   const started = await startCapabilityCallOffMain(owner, {
     callId,
     actionReceipt: baseReceipt,
+    actionApprovalId,
     context: {
       workspaceId: input.workspaceId,
       authorityActor: context.actorRef,

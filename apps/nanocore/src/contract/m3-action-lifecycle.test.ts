@@ -63,8 +63,8 @@ import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-un
  * - Staged activation, serving-version preservation, concurrent edit refusal, A -> B -> A rev bump
  * - Zero-secret public tool requiring explicit Worker audience (Design §11)
  * - Fixed starter ordinary rights & mid-pagination revocation stopping page 2 with 0 server calls
- * - Lost write reply -> outcome_unknown surviving restart with 0 resend
- * - Same requestId with changed input / version / bindingRevision -> 409 idempotency_key_conflict
+ * - Lost write reply -> outcome_unknown, with an unknown receipt after reopening storage
+ * - A-PRT-106: identical and changed repeats require recovery without another send
  * - Independent post-record disclosure recheck (Withdrawal rule)
  * - Destination-enforced conditional write (412 precondition_failed)
  * - Redirect refusal & base64 secret echo refusal
@@ -415,7 +415,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.binding?.revision).toBe(3);
   });
 
-  it('enforces Worker audience on zero-secret tools, mid-pagination revocation, unknown write across restart without resend, idempotency conflicts, disclosure recheck, 412 precondition, and 302 redirect refusal', async () => {
+  it('enforces Worker audience on zero-secret tools, mid-pagination revocation, unknown write after reopening storage, recovery without resend on identical or changed input, disclosure recheck, 412 precondition, and 302 redirect refusal', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileGeneralConnector(decl).digest;
@@ -672,8 +672,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     ).rejects.toMatchObject({ code: 'precondition_failed', status: 409 });
     expect(serverState.calls[serverState.calls.length - 1]?.ifMatch).toBe('"v1"');
 
-    // 5) Lost write reply -> outcome_unknown persisting across Core restart, zero resend on replay,
-    //    and 409 idempotency_key_conflict on changed input / version / bindingRevision!
+    // 5) The original write loses its reply. Its execution outcome is unknown.
     serverState.mode = 'drop-write';
     const lostRequestId = randomUUID();
     const callsBeforeLostWrite = serverState.calls.length;
@@ -694,7 +693,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     ).rejects.toMatchObject({ code: 'outcome_unknown', status: 409 });
     expect(serverState.calls.length).toBe(callsBeforeLostWrite + 1);
 
-    // Simulate Core restart by shutting down SQLite storage client and reopening fresh!
+    // Reopen the storage client and verify the retained disposition.
     await shutdownCoreStorageClient(dataRoot);
     const receiptAfterRestart = await findActionReceiptOffMain(
       { scope: 'workspace', dataRoot, workspaceId: team.workspaceId },
@@ -702,7 +701,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     );
     expect(receiptAfterRestart?.status).toBe('unknown');
 
-    // Replaying exact same requestId through createActionCalls stays outcome_unknown with ZERO resend!
+    // A-PRT-106: an identical repeat requires recovery, not another attempt.
     const callsBeforeReplay = serverState.calls.length;
     const freshActionCalls = createActionCalls({ dataRoot } as never, {
       vault,
@@ -723,10 +722,10 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
           actionWriteExceptionVerified: true,
         } as unknown as AdmittedOperationContext
       )
-    ).rejects.toMatchObject({ code: 'outcome_unknown', status: 409 });
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     expect(serverState.calls.length).toBe(callsBeforeReplay);
 
-    // Replaying same requestId with changed arguments -> 409 idempotency_key_conflict, ZERO resend!
+    // Changing the arguments does not resolve the original outcome.
     await expect(
       freshActionCalls.call(
         {
@@ -742,10 +741,10 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
           actionWriteExceptionVerified: true,
         } as unknown as AdmittedOperationContext
       )
-    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     expect(serverState.calls.length).toBe(callsBeforeReplay);
 
-    // Replaying same requestId with changed bindingRevision -> 409 idempotency_key_conflict, ZERO resend!
+    // Changing the binding revision does not resolve it either.
     await expect(
       freshActionCalls.call(
         {
@@ -761,7 +760,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
           actionWriteExceptionVerified: true,
         } as unknown as AdmittedOperationContext
       )
-    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     expect(serverState.calls.length).toBe(callsBeforeReplay);
 
     // 6) Independent post-record disclosure recheck: caller loses rights while write is in flight.

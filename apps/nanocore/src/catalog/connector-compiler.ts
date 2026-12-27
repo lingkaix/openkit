@@ -279,7 +279,8 @@ function collectBodyBindings(
 function compileSingleAction(
   action: GeneralConnectorActionDeclaration,
   auth: GeneralConnectorAuth,
-  connectionFieldNames: ReadonlySet<string>
+  connectionFieldNames: ReadonlySet<string>,
+  retained: boolean
 ): CompiledGeneralAction {
   const { openapi } = action;
   const constants: CompiledConstantBinding[] = [];
@@ -467,6 +468,9 @@ function compileSingleAction(
     }
     if (openapi.conditionalWrite.kind === 'header') {
       const fieldName = openapi.conditionalWrite.inputField;
+      const header = openapi.conditionalWrite.name.toLowerCase();
+      if (!retained && (seenHeaders.has(header) || header === authHeaderLower))
+        invalid('Conditional write header collides with another header.');
       if (Object.hasOwn(callerInputProperties, fieldName) || reservedCallerNames.has(fieldName)) {
         invalid(`Conditional write inputField ${fieldName} collides with another input.`);
       }
@@ -479,9 +483,9 @@ function compileSingleAction(
         required: true,
         schema: condSchema,
       });
-    } else if (!Object.hasOwn(callerInputProperties, openapi.conditionalWrite.field)) {
+    } else if (!retained || !Object.hasOwn(callerInputProperties, openapi.conditionalWrite.field)) {
       invalid(
-        `Conditional write body-field ${openapi.conditionalWrite.field} must be a declared body input.`
+        'A body-field does not establish outside conditional write enforcement. Use an HTTP precondition.'
       );
     }
   }
@@ -550,6 +554,15 @@ function compileSingleAction(
 
 /** Compiles and strictly validates a general OpenAPI-subset HTTP connector declaration as data. */
 export function compileGeneralConnector(input: unknown): CompiledGeneralConnector {
+  return compileDeclaration(input, false);
+}
+
+/** Verify historical catalog bytes without making retired conditions executable. */
+export function retainedGeneralConnectorDigest(input: unknown): string {
+  return compileDeclaration(input, true).digest;
+}
+
+function compileDeclaration(input: unknown, retained: boolean): CompiledGeneralConnector {
   const declaration = GeneralConnectorDeclarationSchema.parse(input);
   const bytes = canonicalJsonText(declaration);
   if (Buffer.byteLength(bytes, 'utf8') > WIRE_LIMIT_BYTES) {
@@ -571,7 +584,7 @@ export function compileGeneralConnector(input: unknown): CompiledGeneralConnecto
     if (ids.has(action.id)) invalid(`Duplicate Action identity: ${action.id}`);
     ids.add(action.id);
     compiledActions.push(
-      compileSingleAction(action, declaration.authentication, connectionFieldNames)
+      compileSingleAction(action, declaration.authentication, connectionFieldNames, retained)
     );
   }
   const digest = `sha256:${createHash('sha256').update(bytes, 'utf8').digest('hex')}`;
@@ -1090,7 +1103,6 @@ function rejectSecretEchoes(raw: string, decoded: string | null, secret: string 
     hex.toUpperCase(),
   ]);
   for (const variant of variants) {
-    if (variant.length < 4) continue;
     if (
       raw.includes(variant) ||
       (decoded !== null && decoded.includes(JSON.stringify(variant).slice(1, -1)))
@@ -1251,21 +1263,22 @@ export function prepareGeneralConnectorCall(
     }
   }
 
-  if (openapi.conditionalWrite?.kind === 'header') {
-    const fieldName = openapi.conditionalWrite.inputField;
-    allowedTopLevelInputs.add(fieldName);
-    const val = callerArgs[fieldName];
+  if (openapi.conditionalWrite) {
+    if (openapi.conditionalWrite.kind !== 'header')
+      invalid('A body-field cannot enforce an outside precondition.');
+    const { inputField, name } = openapi.conditionalWrite;
+    allowedTopLevelInputs.add(inputField);
+    const val = callerArgs[inputField];
+    // HTTP ignores malformed dates. A wildcard If-Match proves existence, not the reviewed version.
     if (
       typeof val !== 'string' ||
-      val.trim().length === 0 ||
       val.length > 256 ||
-      /[\r\n]/.test(val)
-    ) {
-      invalid(
-        `Conditional write requires non-empty ${fieldName} for ${openapi.conditionalWrite.name}.`
-      );
-    }
-    headers[openapi.conditionalWrite.name] = val;
+      (name === 'If-Unmodified-Since'
+        ? !Number.isFinite(Date.parse(val)) || new Date(val).toUTCString() !== val
+        : !(name === 'If-None-Match' && val === '*') && !/^"[!#-~]*"$/.test(val))
+    )
+      invalid(`Conditional write requires a valid ${name} value in ${inputField}.`);
+    headers[name] = val;
   }
 
   let bodyBytes: Uint8Array | undefined;
@@ -1354,7 +1367,8 @@ export function prepareGeneralConnectorCall(
           ...(bodyBytes !== undefined ? { body: Buffer.from(bodyBytes) } : {}),
         });
 
-        // Exchange boundary: once handed off, a lost write reply is unknown and never resent.
+        // Cancellation can arrive during the last admission wait.
+        signal.throwIfAborted();
         stage = 'exchange';
         let response: Response;
         try {
@@ -1379,7 +1393,7 @@ export function prepareGeneralConnectorCall(
         const raw = await readBoundedBody(response, request.url, signal);
 
         // Conditional write mismatch enforced by destination (Open rule 3).
-        if (openapi.conditionalWrite && (response.status === 412 || response.status === 409)) {
+        if (openapi.conditionalWrite && response.status === 412) {
           rejectSecretEchoes(raw, null, sink.secret);
           throw new GeneralConnectorCallError(traceId, 'response', 'precondition_failed', {
             cause: new Error(`Destination returned status ${response.status}`),
@@ -1388,9 +1402,14 @@ export function prepareGeneralConnectorCall(
 
         if (!openapi.response.successStatus.includes(response.status)) {
           rejectSecretEchoes(raw, null, sink.secret);
-          throw new GeneralConnectorCallError(traceId, 'response', 'failed', {
-            cause: new Error(`Unexpected status ${response.status}`),
-          });
+          throw new GeneralConnectorCallError(
+            traceId,
+            'response',
+            action.effect === 'write' ? 'unknown' : 'failed',
+            {
+              cause: new Error(`Unexpected status ${response.status}`),
+            }
+          );
         }
 
         if (openapi.response.emptyBody) {
@@ -1400,8 +1419,10 @@ export function prepareGeneralConnectorCall(
               cause: new Error('Expected empty response body.'),
             });
           }
-          stage = 'release';
-          await sink.recheckAdmission();
+          if (!sink.deferReleaseCheck) {
+            stage = 'release';
+            await sink.recheckAdmission();
+          }
           return { traceId, result: null };
         }
 
@@ -1433,11 +1454,7 @@ export function prepareGeneralConnectorCall(
         if (openapi.response.successRule?.kind === 'absent-or-empty-array') {
           const ruleField = openapi.response.successRule.field;
           const record = parsed as Record<string, unknown>;
-          if (
-            Object.hasOwn(record, ruleField) &&
-            record[ruleField] !== undefined &&
-            record[ruleField] !== null
-          ) {
+          if (Object.hasOwn(record, ruleField)) {
             const val = record[ruleField];
             if (!Array.isArray(val)) {
               // Answer §9: a field of another type than a list is never a success.

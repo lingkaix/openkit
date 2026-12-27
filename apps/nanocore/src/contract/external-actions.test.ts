@@ -1622,7 +1622,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     }
     expect(exportedCallsFile).toContain(smallReq);
 
-    // 4. Lost reply on no-Policy approved call -> outcome_unknown; survives kill+restart AND adding a Policy require_approval rule!
+    // 4. A-PRT-106: after approval and a lost reply, each same-ID call is a repeat requiring recovery.
     const crashNoPolicyReq = randomUUID();
     const crashNoPolicyInput = makeInput('crash', crashNoPolicyReq);
     const askedCrash1 = await expectRefused(
@@ -1647,11 +1647,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           (await agent.call('action.call', crashNoPolicyInput, crashNoPolicyReq)).answer.code,
         { timeout: 15_000 }
       )
-      .toBe('outcome_unknown');
+      .toBe('recovery_required');
     expect(received.filter((m) => m === 'crash')).toHaveLength(1);
     await expectRefused(
       agent.call('action.call', crashNoPolicyInput, crashNoPolicyReq),
-      'outcome_unknown'
+      'recovery_required'
     );
     expect(received.filter((m) => m === 'crash')).toHaveLength(1);
 
@@ -1667,17 +1667,17 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     ]);
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
     agent = await agentOf(core, team.member);
-    // Finished call is replayed from receipt without asking again, and unknown call stays outcome_unknown!
+    // Adding the rule preserves completed replay and cannot settle the unknown write.
     const smallAfterPolicy = await agent.call('action.call', smallInput, smallReq);
     expect(smallAfterPolicy.refused, smallAfterPolicy.texts[0]).toBe(false);
     expect(smallAfterPolicy.answer).toEqual(smallDone.answer);
     await expectRefused(
       agent.call('action.call', crashNoPolicyInput, crashNoPolicyReq),
-      'outcome_unknown'
+      'recovery_required'
     );
     expect(received.filter((m) => m === 'crash')).toHaveLength(1);
 
-    // 5. Reverse Policy change (require_approval -> no Policy rule): approved call hits 'crash' -> outcome_unknown; remove rule -> STILL outcome_unknown!
+    // 5. Removing the approval rule also leaves the original outcome unknown.
     const crashPolicyReq = randomUUID();
     const crashPolicyInput = makeInput('crash', crashPolicyReq);
     const askedCrash2 = await expectRefused(
@@ -1701,7 +1701,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         async () => (await agent.call('action.call', crashPolicyInput, crashPolicyReq)).answer.code,
         { timeout: 15_000 }
       )
-      .toBe('outcome_unknown');
+      .toBe('recovery_required');
     expect(received.filter((m) => m === 'crash')).toHaveLength(2);
 
     const clearedProposal = await proposePolicy(core, provider, team.administrator, (document) => ({
@@ -1721,15 +1721,15 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     await arrangeActionRules(core.dataRoot, team.administrator.userId, []);
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
     agent = await agentOf(core, team.member);
-    // Repeat STILL answers outcome_unknown without asking again and NEVER resends!
+    // The repeat still requires recovery without another approval or send.
     await expectRefused(
       agent.call('action.call', crashPolicyInput, crashPolicyReq),
-      'outcome_unknown'
+      'recovery_required'
     );
     expect(received.filter((m) => m === 'crash')).toHaveLength(2);
   }, 120_000);
 
-  it('strips personActions on Workspace backup restore and treats restored running receipts as outcome_unknown with zero calls', async () => {
+  it('strips personActions on Workspace backup restore and requires recovery without resending an interrupted write', async () => {
     const received: string[] = [];
     let releaseDelayed!: () => void;
     const delayedResult = new Promise<void>((resolve) => {
@@ -1881,11 +1881,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(await findAction(afterRestoreAgent, team.workspaceId, 'read_note')).toBeUndefined();
     expect(await findAction(afterRestoreAgent, team.workspaceId, 'write_note')).toBeUndefined();
 
-    // Even if an administrator re-opens write_note, repeating the restored running requestId answers
-    // outcome_unknown (NOT approval_running) and issues ZERO upstream calls!
+    // A-PRT-106: the restored request has no live execution and no proof of completion.
     await expectRefused(
       afterRestoreAgent.call('action.call', runningInput, runningReq),
-      'outcome_unknown'
+      'recovery_required'
     );
     expect(received.filter((m) => m === 'delayed')).toHaveLength(1);
   }, 180_000);

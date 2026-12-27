@@ -58,6 +58,39 @@ describe('external Action receipt reader fault isolation', () => {
     ).toThrow();
   });
 
+  it('distinguishes complete binding proof from legacy MCP and damaged connector receipts', () => {
+    const base = {
+      actorRef: { kind: 'user', id: allocateEntityId('usr') },
+      argumentsDigest: `sha256:${sha256CanonicalJson({})}`,
+      targetKey: {
+        origin: 'connector',
+        scope: { kind: 'server' },
+        entryId: 'orders',
+        actionId: 'submit',
+      },
+    };
+    const version = `sha256:${'a'.repeat(64)}`;
+    const complete = { ...base, version, bindingRevision: 4 };
+    expect(validateActionReceiptExtension(complete, 'write')).toEqual(complete);
+    for (const partial of [base, { ...base, version }, { ...base, bindingRevision: 4 }]) {
+      expect(() => validateActionReceiptExtension(partial, 'read')).toThrow(/binding evidence/);
+    }
+    const legacy = {
+      ...base,
+      targetKey: {
+        origin: 'mcp',
+        scope: { kind: 'server' },
+        serverId: 'orders',
+        toolName: 'submit',
+      },
+    };
+    expect(validateActionReceiptExtension(legacy, 'read')).toEqual(legacy);
+    expect(() => validateActionReceiptExtension(legacy, 'write')).toThrow(/binding evidence/);
+    expect(() => validateActionReceiptExtension({ ...legacy, version }, 'read')).toThrow(
+      /binding evidence/
+    );
+  });
+
   it('keeps usage listing and Workspace export working when one stored receipt is damaged while repeat lookup refuses 409', async () => {
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([memberId]);
@@ -77,6 +110,8 @@ describe('external Action receipt reader fault isolation', () => {
       actionReceipt: {
         actorRef: actor,
         argumentsDigest: `sha256:${sha256CanonicalJson({ title: 'First' })}`,
+        version: `sha256:${'a'.repeat(64)}`,
+        bindingRevision: 1,
         targetKey,
       },
       context: {

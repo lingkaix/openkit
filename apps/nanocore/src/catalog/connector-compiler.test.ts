@@ -13,6 +13,7 @@ import {
   compileGeneralConnector,
   GeneralConnectorCallError,
   prepareGeneralConnectorCall,
+  retainedGeneralConnectorDigest,
   validateGeneralConnectorConnection,
 } from './connector-compiler.js';
 import { connectorCatalog } from './resource-catalog.js';
@@ -460,6 +461,125 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
     expect(gqlResult.result).toEqual({ data: { count: 2 } });
     expect(gqlResult.incomplete).toBe(true);
   });
+
+  const notice = (pin = makePin(baseDeclaration(), 1)) =>
+    prepareGeneralConnectorCall(pin, { channelId: 'ch-1', body: 'hello', expectedEtag: '"v1"' });
+
+  it.each(['Z', 'ZX', 'ZXQ'])(
+    'withholds a short credential echoed in a declared field (%#)',
+    async (secret) => {
+      await expect(
+        notice().dispatch({
+          secret,
+          signal: new AbortController().signal,
+          recheckAdmission: async () => {},
+          exchange: async () => Response.json({ data: { noticeId: secret } }),
+        })
+      ).rejects.toBeInstanceOf(GeneralConnectorCallError);
+    }
+  );
+
+  it.each(['null errors', 'generic conflict'])('keeps a write with %s uncertain', async (kind) => {
+    await expect(
+      notice().dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        recheckAdmission: async () => {},
+        exchange: async () =>
+          kind === 'generic conflict'
+            ? new Response(null, { status: 409 })
+            : Response.json({ data: { noticeId: 'sent' }, errors: null }),
+      })
+    ).rejects.toMatchObject({ outcome: 'unknown' });
+  });
+
+  it('never enters the exchange when cancelled during final admission', async () => {
+    const controller = new AbortController();
+    const exchange = vi.fn(async () => Response.json({ data: { noticeId: 'sent' } }));
+    await expect(
+      notice().dispatch({
+        secret: 'synthetic-token',
+        signal: controller.signal,
+        recheckAdmission: async () => controller.abort(),
+        exchange,
+      })
+    ).rejects.toMatchObject({ stage: 'admission', outcome: 'denied' });
+    expect(exchange).not.toHaveBeenCalled();
+  });
+
+  it('returns an observed empty success to the receipt owner before deferred disclosure', async () => {
+    const action = baseDeclaration().actions[1]!;
+    const pin = makePin(
+      baseDeclaration({
+        actions: [
+          {
+            ...action,
+            openapi: {
+              ...action.openapi,
+              response: { successStatus: [204], emptyBody: true },
+            },
+          },
+        ],
+      }),
+      0
+    );
+    let withdrawn = false;
+    await expect(
+      notice(pin).dispatch({
+        secret: 'synthetic-token',
+        signal: new AbortController().signal,
+        deferReleaseCheck: true,
+        recheckAdmission: async () => {
+          if (withdrawn) throw new Error('withdrawn');
+        },
+        exchange: async () => {
+          withdrawn = true;
+          return new Response(null, { status: 204 });
+        },
+      })
+    ).resolves.toMatchObject({ result: null });
+  });
+
+  it.each(['optional', 'query', 'required'])(
+    'keeps a historical %s field readable but refuses it as proof of outside enforcement',
+    (place) => {
+      const action = baseDeclaration().actions[1]!;
+      const body = action.openapi.requestBody!;
+      const revision = { type: 'string' as const, maxLength: 64 };
+      const declaration = baseDeclaration({
+        actions: [
+          {
+            ...action,
+            openapi: {
+              ...action.openapi,
+              ...(place === 'query'
+                ? {
+                    parameters: [
+                      { name: 'revision', in: 'query' as const, required: true, schema: revision },
+                    ],
+                  }
+                : {
+                    requestBody: {
+                      ...body,
+                      schema: {
+                        ...body.schema,
+                        properties: { ...body.schema.properties, revision },
+                        required: [
+                          ...(body.schema.required ?? []),
+                          ...(place === 'required' ? ['revision'] : []),
+                        ],
+                      },
+                    },
+                  }),
+              conditionalWrite: { kind: 'body-field', field: 'revision' },
+            },
+          },
+        ],
+      });
+      expect(retainedGeneralConnectorDigest(declaration)).toMatch(/^sha256:/);
+      expect(() => compileGeneralConnector(declaration)).toThrow(/body-field/);
+    }
+  );
 
   it('enforces Answer §6.3 restriction holds across renames, remove-then-add, cross-catalog, class changes after gaps, and whole-source coverage', () => {
     const wsId = testEntityId('ws', 'hold');

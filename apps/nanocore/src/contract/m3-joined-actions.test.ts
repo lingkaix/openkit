@@ -10,6 +10,7 @@ import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import { createActionOperations } from '../generative-kernel/action-operations.js';
+import { getGate } from '../history/gate.js';
 import {
   createCommandIntentCheck,
   createPendingRequestOperationImplementations,
@@ -254,15 +255,35 @@ it('A-PRT-58/60: racing answers claim one connector write and never resend after
     expect(f.calls).toEqual([]);
     f.drop();
     const answers = await Promise.allSettled([f.answer(asked), f.answer(asked)]);
-    expect(
-      answers.filter((a) => a.status === 'fulfilled'),
-      JSON.stringify(answers)
-    ).toHaveLength(1);
+    const winners = answers.filter((answer) => answer.status === 'fulfilled');
+    expect(winners).toHaveLength(1);
     expect(f.calls).toEqual(['POST']);
     await f.restart();
-    await expect(f.write(id)).rejects.toMatchObject({ code: 'outcome_unknown' });
-    await expect(f.write(id, '43')).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // A-PRT-106: uncertainty blocks both repeats, even when the caller changes the input.
+    const repeatCode = async (orderId: string) => {
+      try {
+        await f.write(id, orderId);
+        return null;
+      } catch (error) {
+        if (!(error instanceof OperationError)) throw error;
+        return error.code;
+      }
+    };
+    const same = await repeatCode('42');
+    const changed = await repeatCode('43');
     expect(f.calls).toEqual(['POST']);
+    const target = await workspaceTarget(f.dataRoot, team.workspaceId, { access: 'read' });
+    const gate = await getGate(f.dataRoot, target, winners[0]!.value.id, {
+      actorId: team.member.userId,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: 'current',
+      },
+    });
+    expect(gate?.disposition).toBe('outcome-unknown');
+    expect({ same, changed }).toEqual({ same: 'recovery_required', changed: 'recovery_required' });
   } finally {
     await shutdownCoreStorageClient(f.dataRoot);
   }
@@ -280,6 +301,8 @@ it('A-POL-102: only the named person on the current Connection can write without
     const id = randomUUID();
     expect(await f.write(id)).toMatchObject({ result: { ok: true } });
     expect(await f.write(id)).toMatchObject({ result: { ok: true } });
+    // A-PRT-103: this time the original write is proved complete.
+    await expect(f.write(id, '43')).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
     expect(f.calls).toEqual(['POST']);
   } finally {
     await shutdownCoreStorageClient(f.dataRoot);

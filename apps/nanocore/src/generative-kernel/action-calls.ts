@@ -5,7 +5,7 @@ import { ActorRefSchema, canonicalJsonText, deriveEntityId } from '@openkit/prot
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
+import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { connectorOriginForRegion, prepareConnectorRead } from '../catalog/action-http.js';
 import { prepareGeneralConnectorCall } from '../catalog/connector-compiler.js';
 import {
@@ -13,6 +13,7 @@ import {
   type ActionKey,
   actionApprovalIds,
   actionApprovalOperations,
+  otherExternalApprovalId,
 } from '../history/action-approval-operations.js';
 import { type CapturedCall, changedNothing } from '../history/approved-commands.js';
 import type { GateRecord } from '../history/gate.js';
@@ -76,19 +77,15 @@ const IntentSchema = z.strictObject({
     .strictObject({
       version: z.string(),
       bindingRevision: z.int().nonnegative(),
-      endpoint: z.string().nullable().optional(),
-      accountId: z.string().nullable().optional(),
-      starterUserId: z.string().nullable().optional(),
-      workerTurnId: z.string().nullable().optional(),
-      credentialVersions: z
-        .array(
-          z.strictObject({
-            grantId: z.string(),
-            field: z.string(),
-            secretVersion: z.int().nonnegative(),
-          })
-        )
-        .optional(),
+      endpoint: z.string().min(1),
+      accountId: z.string().nullable(),
+      credentialVersions: z.array(
+        z.strictObject({
+          grantId: z.string().min(1),
+          field: z.string().min(1),
+          secretVersion: z.int().nonnegative(),
+        })
+      ),
     })
     .optional(),
 });
@@ -122,6 +119,12 @@ const conflict = () =>
   new OperationError(
     'idempotency_key_conflict',
     'This requestId was already used for another call.',
+    409
+  );
+const recovery = () =>
+  new OperationError(
+    'recovery_required',
+    'The original write cannot be proved. Inspect the external system before making a new request.',
     409
   );
 const stale = () =>
@@ -361,7 +364,12 @@ export function createActionCalls(
     { workspaceId, appId, requestId, operation }: ActionKey,
     run: () => Promise<T>
   ): Promise<T> {
-    const id = JSON.stringify([workspaceId, appId, operation, requestId]);
+    const id = JSON.stringify([
+      workspaceId,
+      appId.startsWith('origin:') ? null : appId,
+      operation,
+      requestId,
+    ]);
     const result = (calls.get(id) ?? Promise.resolve()).then(run, run);
     calls.set(id, result);
     try {
@@ -372,6 +380,7 @@ export function createActionCalls(
   }
   async function findApproval(key: ActionKey) {
     const { workspaceId } = key;
+    const otherApprovalId = otherExternalApprovalId(key);
     return await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       actionApprovalOperations.ops.find,
@@ -379,6 +388,7 @@ export function createActionCalls(
         owner: { kind: 'workspace', workspaceId },
         caller: CORE_CALLER,
         approvalId: actionApprovalIds(key).approvalId,
+        ...(otherApprovalId ? { otherApprovalId } : {}),
         requestId: key.requestId,
       }
     );
@@ -492,22 +502,44 @@ export function createActionCalls(
     );
     if (!found) return null;
     const { receipt, status, callId } = found;
+    // A-PRT-106 takes precedence over a mismatch, including a change of origin.
+    const running =
+      status === 'running' &&
+      activeWrites.has(JSON.stringify([input.workspaceId, input.requestId]));
+    if (!running && status !== 'succeeded' && status !== 'failed' && status !== 'denied')
+      throw recovery();
+    if (status === 'succeeded' && receipt.result === undefined && !receipt.resultOmitted)
+      throw recovery();
     if (
       !isDeepStrictEqual(receipt.targetKey, input.key) ||
       receipt.argumentsDigest !== `sha256:${sha256CanonicalJson(input.arguments)}` ||
-      !isDeepStrictEqual(receipt.actorRef, context.actorRef) ||
-      (receipt.version !== undefined && receipt.version !== input.version) ||
-      (receipt.bindingRevision !== undefined && receipt.bindingRevision !== input.bindingRevision)
+      !isDeepStrictEqual(receipt.actorRef, context.actorRef)
     )
       throw conflict();
+    if (
+      receipt.version === undefined &&
+      receipt.bindingRevision === undefined &&
+      receipt.targetKey.origin === 'mcp'
+    ) {
+      // A pre-pin MCP receipt can only be matched by its original captured call.
+      const gate = await findApproval(approvalKeyFor(input));
+      if (
+        !gate ||
+        gate.canonicalArgumentsJson !== canonicalJsonText(input) ||
+        gate.argumentsDigest !== sha256CanonicalJson(input)
+      )
+        throw conflict();
+    } else if (
+      receipt.version !== input.version ||
+      receipt.bindingRevision !== input.bindingRevision
+    ) {
+      throw conflict();
+    }
     const details = {
       capabilityCallId: callId,
       ...(found.errorCode ? { reason: found.errorCode } : {}),
     };
-    if (
-      status === 'running' &&
-      activeWrites.has(JSON.stringify([input.workspaceId, input.requestId]))
-    )
+    if (running)
       throw new OperationError(
         'approval_running',
         'OpenKit started the call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the external system before sending a new call.',
@@ -520,13 +552,6 @@ export function createActionCalls(
         'The call did not run and never will. A new call needs a new requestId.',
         409,
         { details }
-      );
-    if (status !== 'succeeded')
-      throw new OperationError(
-        'outcome_unknown',
-        'It is not known how this call ended. Inspect the external system before sending a new call.',
-        409,
-        { details: status === 'running' ? { ...details, reason: 'interrupted' } : details }
       );
     await proposal(runtime, input, 'action.call', context);
     return receipt.resultOmitted
@@ -567,6 +592,12 @@ export function createActionCalls(
       !approved && context.kind === 'public'
         ? await findApproval(approvalKeyFor(input, operation))
         : null;
+    // A finished or uncertain approval without its write receipt is not an unused key.
+    if (
+      operation === 'action.call' &&
+      (gate?.disposition === 'outcome-unknown' || gate?.disposition === 'approved-executed')
+    )
+      throw recovery();
     const captured = gate ?? approved;
     const previous = captured ? sameRequest(captured, input, context) : undefined;
     // A refused or failed request stays terminal even if its target no longer exists.
@@ -648,8 +679,20 @@ export function createActionCalls(
         ? executeMcpActionRead(runtime, { ...input, key }, current)
         : executeConnectorActionRead(runtime, { ...input, key }, current)
       : key.origin === 'mcp'
-        ? executeMcpActionWrite(runtime, { ...input, key }, current, activeWrites)
-        : executeConnectorActionWrite(runtime, { ...input, key }, current, activeWrites));
+        ? executeMcpActionWrite(
+            runtime,
+            { ...input, key },
+            current,
+            activeWrites,
+            approved?.requestId
+          )
+        : executeConnectorActionWrite(
+            runtime,
+            { ...input, key },
+            current,
+            activeWrites,
+            approved?.requestId
+          ));
     await current.recheckAdmission();
     return result;
   }
@@ -715,7 +758,9 @@ export function createActionCalls(
               : null,
       };
     } catch (error) {
-      const unknown = error instanceof OperationError && error.code === 'outcome_unknown';
+      const unknown =
+        error instanceof OperationError &&
+        (error.code === 'outcome_unknown' || error.code === 'recovery_required');
       return {
         disposition: !unknown && changedNothing(error) ? 'execution-error' : 'outcome-unknown',
         reason: error instanceof OperationError ? error.code : 'effect-unproven',
