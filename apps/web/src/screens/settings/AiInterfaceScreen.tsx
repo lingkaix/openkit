@@ -45,6 +45,8 @@ import {
   LocalSpeechCard,
   ProfileRemoval,
   ProviderHeader,
+  ProviderWriteFeedback,
+  type ProviderWriteRefusal,
   usedByLabels,
 } from './GatewayConfiguration';
 import { projectSafeValue, providerSubscriptionAccountStatusLabel } from './secret-safe';
@@ -404,21 +406,19 @@ export function AiInterfaceScreen() {
             />
           ) : null}
           {diagnosticsLoading ? <Skeleton lines={4} /> : null}
-          {showPiles && diagnosticsData ? (
-            <GatewayPiles
-              client={client}
-              disconnected={disconnected}
-              diagnostics={diagnosticsData}
-              accounts={accounts}
-              slotNames={slotNames}
-              diagnosticsRetained={diagnostics.kind === 'observed' && diagnostics.retained}
-              onProfilesChanged={onProfilesChanged}
-              onAccountsChanged={onAccountsChanged}
-              onAccessDenied={(providerId, slot) => setQuotaAccessDenied({ providerId, slot })}
-            />
-          ) : null}
         </>
       )}
+      <GatewayPiles
+        client={client}
+        disconnected={disconnected}
+        diagnostics={showPiles ? diagnosticsData : undefined}
+        accounts={accounts}
+        slotNames={slotNames}
+        diagnosticsRetained={diagnostics.kind === 'observed' && diagnostics.retained}
+        onProfilesChanged={onProfilesChanged}
+        onAccountsChanged={onAccountsChanged}
+        onAccessDenied={(providerId, slot) => setQuotaAccessDenied({ providerId, slot })}
+      />
       {showNotSetUp ? (
         <GatewayNotSetUp
           client={client}
@@ -451,7 +451,7 @@ export function AiInterfaceScreen() {
   );
 }
 
-/** In use and Providers. Not set up stays outside this tree so setup state survives access denial. */
+/** Drafts and command outcomes outlive verification. Provider rows require a fresh inventory. */
 function GatewayPiles({
   client,
   disconnected,
@@ -465,7 +465,7 @@ function GatewayPiles({
 }: {
   client: CoreClient;
   disconnected: boolean;
-  diagnostics: Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>>;
+  diagnostics: Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>> | undefined;
   accounts: ConnectedAppProviderRow[];
   slotNames: Readonly<Record<string, string>>;
   diagnosticsRetained: boolean;
@@ -473,9 +473,22 @@ function GatewayPiles({
   onAccountsChanged: () => void;
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
 }) {
-  const registry = diagnostics.providers.registry;
+  const [refusals, setRefusals] = useState<ProviderWriteRefusal[]>([]);
+  function setRefusal(providerId: string, message: ProviderWriteRefusal['message'] | null) {
+    setRefusals((current) => {
+      const others = current.filter((row) => row.providerId !== providerId);
+      if (message) return [...others, { providerId, message }];
+      return others.length === current.length ? current : others;
+    });
+  }
+  const registry = diagnostics?.providers.registry;
   return (
-    <>
+    <ProviderWriteFeedback.Provider value={{ refusals, setRefusal }}>
+      {refusals.map((row) =>
+        registry?.some((profile) => profile.id === row.providerId) ? null : (
+          <InlineAlert key={row.providerId} message={row.message} />
+        )
+      )}
       <GatewayConfiguration
         client={client}
         disconnected={disconnected}
@@ -483,19 +496,28 @@ function GatewayPiles({
         onChanged={onProfilesChanged}
         slotNames={slotNames}
       />
-      <ProviderProfiles
+      {diagnostics ? (
+        <ProviderProfiles
+          client={client}
+          disconnected={disconnected}
+          profiles={diagnostics.providers.registry}
+          diagnostics={diagnostics.providers.diagnostics}
+          accounts={accounts}
+          gateway={diagnostics.gateway}
+          diagnosticsRetained={diagnosticsRetained}
+          onProfilesChanged={onProfilesChanged}
+          onAccountsChanged={onAccountsChanged}
+          onAccessDenied={onAccessDenied}
+        />
+      ) : null}
+      <ProviderProfileForm
         client={client}
         disconnected={disconnected}
-        profiles={registry}
-        diagnostics={diagnostics.providers.diagnostics}
         accounts={accounts}
-        gateway={diagnostics.gateway}
-        diagnosticsRetained={diagnosticsRetained}
-        onProfilesChanged={onProfilesChanged}
-        onAccountsChanged={onAccountsChanged}
-        onAccessDenied={onAccessDenied}
+        visible={Boolean(diagnostics)}
+        onCreated={onProfilesChanged}
       />
-    </>
+    </ProviderWriteFeedback.Provider>
   );
 }
 
@@ -1797,17 +1819,6 @@ function ProviderProfiles({
           ))}
         </Card>
       ) : null}
-      <details>
-        <summary className="cursor-pointer text-sm text-fg">
-          Add a Provider profile manually
-        </summary>
-        <ProviderProfileForm
-          client={client}
-          disconnected={disconnected}
-          accounts={accounts}
-          onCreated={onProfilesChanged}
-        />
-      </details>
     </section>
   );
 }
@@ -1826,11 +1837,13 @@ function ProviderProfileForm({
   client,
   disconnected,
   accounts,
+  visible,
   onCreated,
 }: {
   client: CoreClient;
   disconnected: boolean;
   accounts: ConnectedAppProviderRow[];
+  visible: boolean;
   onCreated: () => void;
 }) {
   const [id, setId] = useState('');
@@ -1905,7 +1918,12 @@ function ProviderProfileForm({
     },
   });
 
-  return (
+  if (!visible) {
+    return create.isError && isAdminDenied(create.error) ? (
+      <InlineAlert message="Access denied. The Provider profile was not created." />
+    ) : null;
+  }
+  const form = (
     <Card className="flex flex-col gap-3">
       <h3 className="text-sm font-bold text-fg-strong">New provider profile</h3>
       <TextField
@@ -1999,6 +2017,12 @@ function ProviderProfileForm({
         </Button>
       </div>
     </Card>
+  );
+  return (
+    <details open={create.isError || undefined}>
+      <summary className="cursor-pointer text-sm text-fg">Add a Provider profile manually</summary>
+      {form}
+    </details>
   );
 }
 

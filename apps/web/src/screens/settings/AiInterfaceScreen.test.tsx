@@ -1,6 +1,7 @@
 import {
   ProviderSubscriptionAccountSchema,
   ProviderSubscriptionAccountsResponseSchema,
+  RuntimeConfigReloadResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -2106,6 +2107,351 @@ describe('Unified Gateway acceptance', () => {
     expect(await screen.findByText(/Reload application: applied/)).toBeInTheDocument();
     expect(screen.getByText(/Restart-required activation: modelCatalog/)).toBeInTheDocument();
     expect(screen.getByText('Context: 300000 · deployment extension')).toBeInTheDocument();
+  });
+});
+
+describe('Gateway save feedback during verification', () => {
+  function setup(operations: Record<string, unknown>) {
+    let resume!: () => void;
+    const verification = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const listProviders = vi
+      .fn()
+      .mockResolvedValueOnce(PROVIDERS)
+      .mockImplementation(async () => {
+        await verification;
+        return PROVIDERS;
+      });
+    const client = makeClient({ listProviders, operations });
+    renderScreen(client);
+    return {
+      user: userEvent.setup(),
+      listProviders,
+      resume,
+      async verify(whileHidden?: () => void) {
+        await waitFor(() => expect(listProviders).toHaveBeenCalledTimes(2));
+        // The route dialog hides the background from the accessibility tree even after verification.
+        await waitFor(() =>
+          expect(screen.queryByText('Providers', { selector: 'h2' })).not.toBeInTheDocument()
+        );
+        whileHidden?.();
+        await act(async () => resume());
+        await screen.findByText('Providers', { selector: 'h2' });
+      },
+    };
+  }
+
+  it.each([401, 403])(
+    'reports a rejected key save after HTTP %s without retaining or resending the value',
+    async (status) => {
+      const save = vi.fn().mockRejectedValue(new ApiCallError(status, 'private diagnostic'));
+      const { user, verify } = setup({ 'vault.provider-api-key-set': save });
+      const input = await screen.findByLabelText('Provider API key');
+      await user.type(input, 'synthetic-input');
+      await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+      await verify(() => {
+        expect(screen.queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(screen.getByText(/API key was not saved/i)).toBeVisible();
+      });
+      expect(screen.getByLabelText('Provider API key')).toHaveValue('');
+      expect(screen.getByText(/API key was not saved/i)).toBeVisible();
+      expect(screen.queryByText(/API key saved|private diagnostic/)).not.toBeInTheDocument();
+      expect(save).toHaveBeenCalledTimes(1);
+      await user.type(screen.getByLabelText('Provider API key'), 'x');
+      expect(screen.queryByText(/API key was not saved/i)).not.toBeInTheDocument();
+    }
+  );
+
+  it('reserves a key submission before another press can reuse the same input', async () => {
+    let refuse!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => {
+      refuse = reject;
+    });
+    const save = vi.fn().mockReturnValue(pending);
+    const { user, verify } = setup({ 'vault.provider-api-key-set': save });
+    await user.type(await screen.findByLabelText('Provider API key'), 'synthetic-input');
+    const button = screen.getByRole('button', { name: 'Save or Replace API key' });
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    await act(async () => refuse(new ApiCallError(403, 'private diagnostic')));
+    expect(save).toHaveBeenCalledTimes(1);
+    await verify();
+    expect(screen.getByRole('button', { name: 'Save or Replace API key' })).toBeDisabled();
+  });
+
+  it('restores each refused save to its own Provider row after one verification', async () => {
+    let refuse!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => {
+      refuse = reject;
+    });
+    const save = vi.fn().mockReturnValue(pending);
+    const { user, listProviders, resume } = setup({
+      'vault.provider-api-key-set': save,
+      'diagnostics.app': vi.fn().mockResolvedValue({
+        ...DIAGNOSTICS,
+        providers: {
+          ...DIAGNOSTICS.providers,
+          registry: [
+            ...DIAGNOSTICS.providers.registry,
+            { ...DIAGNOSTICS.providers.registry[0], id: 'provider_second', displayName: 'Second' },
+          ],
+        },
+      }),
+    });
+    const rows = ['Demo provider', 'Second'];
+    for (const name of rows) {
+      const row = within(await screen.findByRole('region', { name }));
+      await user.type(row.getByLabelText('Provider API key'), 'synthetic-input');
+      await user.click(row.getByRole('button', { name: 'Save or Replace API key' }));
+    }
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    await act(async () => refuse(new ApiCallError(403, 'private diagnostic')));
+    await waitFor(() => expect(listProviders).toHaveBeenCalledTimes(3));
+    await waitFor(() =>
+      expect(screen.queryByLabelText('Provider API key')).not.toBeInTheDocument()
+    );
+    await act(async () => resume());
+    await screen.findByText('Providers', { selector: 'h2' });
+    for (const name of rows) {
+      const row = within(screen.getByRole('region', { name }));
+      expect(row.getByLabelText('Provider API key')).toHaveValue('');
+      expect(row.getByText(/API key was not saved/i)).toBeVisible();
+    }
+    await user.type(
+      within(screen.getByRole('region', { name: 'Second' })).getByLabelText('Provider API key'),
+      'x'
+    );
+    expect(
+      within(screen.getByRole('region', { name: 'Demo provider' })).getByText(
+        /API key was not saved/i
+      )
+    ).toBeVisible();
+    expect(screen.getAllByText(/API key was not saved/i)).toHaveLength(1);
+  });
+
+  it('keeps the route draft with its refusal and does not apply it', async () => {
+    const update = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
+    const { user, verify } = setup({
+      'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+      'runtime.file-read': vi.fn().mockResolvedValue({
+        file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'routes-read' },
+        content: JSON.stringify({ schemaVersion: 1, logicalModels: [{ id: 'tier', routes: [] }] }),
+      }),
+      'runtime.file-update': update,
+    });
+    await user.click(await screen.findByRole('button', { name: 'Edit route' }));
+    const routes = await screen.findByLabelText('Ordered routes JSON');
+    const draft = JSON.stringify([
+      { id: 'first', providerProfileId: 'provider_demo', providerModel: 'gpt-demo' },
+    ]);
+    await user.clear(routes);
+    await user.paste(draft);
+    await user.click(screen.getByRole('button', { name: 'Save routes' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await verify(() => {
+      expect(screen.queryByLabelText('Ordered routes JSON')).not.toBeInTheDocument();
+      expect(screen.getByText(/Access denied: Configuration save/)).toBeVisible();
+    });
+    expect(await screen.findByLabelText('Ordered routes JSON')).toHaveValue(draft);
+    expect(screen.getByText(/Access denied: Configuration save/)).toBeVisible();
+    expect(screen.queryByText(/private diagnostic|Persisted revision:/)).not.toBeInTheDocument();
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the selected title model when the save is refused before reload', async () => {
+    const update = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
+    const reload = vi.fn();
+    const { user, verify } = setup({
+      'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+      'runtime.file-read': vi.fn().mockResolvedValue({
+        file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'title-read' },
+        content: JSON.stringify({ schemaVersion: 1 }),
+      }),
+      'runtime.file-update': update,
+      'runtime.reload': reload,
+    });
+    await user.click(await screen.findByRole('button', { name: /Title model/ }));
+    await user.click(await screen.findByRole('option', { name: 'Tier' }));
+    await user.click(screen.getByRole('button', { name: 'Save title model' }));
+    await verify();
+    expect(screen.getByRole('button', { name: /Title model/ })).toHaveTextContent('Tier');
+    expect(screen.getByText(/Access denied: Save title model/)).toBeVisible();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it.each(['retry reload', 'choose another model'])(
+    'separates a saved title model from a refused reload: %s',
+    async (next) => {
+      const update = vi.fn().mockResolvedValue({});
+      const reload = vi
+        .fn()
+        .mockRejectedValueOnce(new ApiCallError(403, 'private diagnostic'))
+        .mockResolvedValue({ status: 'applied' });
+      const read = vi.fn().mockImplementation(async () => ({
+        file: {
+          id: 'gateway.jsonc',
+          kind: 'gateway',
+          revision: `title-${update.mock.calls.length}`,
+        },
+        content: JSON.stringify({
+          schemaVersion: 1,
+          titleLogicalModelId: update.mock.calls.length ? 'tier' : undefined,
+        }),
+      }));
+      const { user, verify } = setup({
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'runtime.file-read': read,
+        'runtime.file-update': update,
+        'runtime.reload': reload,
+      });
+      await user.click(await screen.findByRole('button', { name: /Title model/ }));
+      await user.click(await screen.findByRole('option', { name: 'Tier' }));
+      await user.click(screen.getByRole('button', { name: 'Save title model' }));
+      await verify();
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(reload).toHaveBeenCalledTimes(1);
+      const refused = screen.getByText(/Title model saved.*not yet active.*access denied/i);
+      expect(refused).toBeVisible();
+      expect(
+        screen.queryByText(/Access denied: Save title model|private diagnostic/)
+      ).not.toBeInTheDocument();
+      const save = screen.getByRole('button', { name: 'Save title model' });
+      expect(save).toBeDisabled();
+      if (next === 'retry reload') {
+        await user.click(
+          within(refused.closest('[role="alert"]') as HTMLElement).getByRole('button', {
+            name: 'Try again',
+          })
+        );
+        await waitFor(() => expect(reload).toHaveBeenCalledTimes(2));
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(read).toHaveBeenCalledTimes(1);
+      } else {
+        await user.click(screen.getByRole('button', { name: /Title model/ }));
+        await user.click(await screen.findByRole('option', { name: 'Off' }));
+        expect(save).toBeEnabled();
+        await user.click(save);
+        await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+        expect(update.mock.calls[1]?.[0].expectedRevision).toBe('title-1');
+        expect(JSON.parse(update.mock.calls[1]?.[0].content)).not.toHaveProperty(
+          'titleLogicalModelId'
+        );
+        expect(reload).toHaveBeenCalledTimes(2);
+      }
+    }
+  );
+
+  it.each([
+    { answers: ['refused', 'failed', 'applied'] },
+    { answers: ['failed', 'refused', 'lost', 'applied'] },
+    { answers: ['lost', 'rejected', 'dry-run', 'applied'] },
+    { answers: ['applied'] },
+  ])('uses one title write across initial and repeated reloads: $answers', async ({ answers }) => {
+    const read = vi.fn().mockResolvedValue({
+      file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'title-read' },
+      content: JSON.stringify({ schemaVersion: 1 }),
+    });
+    const update = vi.fn().mockResolvedValue({});
+    const reload = vi.fn();
+    for (const status of answers) {
+      if (status === 'refused')
+        reload.mockRejectedValueOnce(new ApiCallError(403, 'private diagnostic'));
+      else if (status === 'lost') reload.mockRejectedValueOnce(new Error('private diagnostic'));
+      else
+        reload.mockResolvedValueOnce(
+          RuntimeConfigReloadResponseSchema.parse({
+            status,
+            runtimeConfig: RUNTIME_CONFIG,
+            plan: { ...PLAN, warnings: [{ code: 'example', message: 'private diagnostic' }] },
+          })
+        );
+    }
+    const diagnostics = vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS);
+    const { user, verify } = setup({
+      'diagnostics.app': diagnostics,
+      'runtime.file-read': read,
+      'runtime.file-update': update,
+      'runtime.reload': reload,
+    });
+    await user.click(await screen.findByRole('button', { name: /Title model/ }));
+    await user.click(await screen.findByRole('option', { name: 'Tier' }));
+    let button = screen.getByRole('button', { name: 'Save title model' });
+    for (const [index, answer] of answers.entries()) {
+      const observations = diagnostics.mock.calls.length;
+      await user.click(button);
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(index + 1));
+      if (answer === 'refused') await verify();
+      if (answer === 'applied') {
+        await waitFor(() => expect(diagnostics.mock.calls.length).toBeGreaterThan(observations));
+        expect(screen.queryByText(/Title model saved/i)).not.toBeInTheDocument();
+      } else {
+        const expected =
+          answer === 'refused'
+            ? /Title model saved.*not yet active.*access denied/i
+            : answer === 'lost'
+              ? /Title model saved.*could not confirm/i
+              : /Title model saved.*not yet active.*reload failed/i;
+        const message = await screen.findByText(expected);
+        expect(message).toBeVisible();
+        button = within(message.closest('[role="alert"]') as HTMLElement).getByRole('button', {
+          name: 'Try again',
+        });
+        expect(button).toBeEnabled();
+      }
+      expect(screen.queryByText(/private diagnostic/)).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Save title model' })).toBeDisabled();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('shows a refused removal on the original provider after verification', async () => {
+    const remove = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
+    const id = 'providers/provider_demo.provider.jsonc';
+    const { user, verify } = setup({
+      'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+      'runtime.file-list': vi.fn().mockResolvedValue({ files: [{ id, kind: 'provider' }] }),
+      'runtime.file-read': vi.fn().mockResolvedValue({
+        file: { id, kind: 'provider', revision: 'profile-read' },
+        content: JSON.stringify({ id: 'provider_demo' }),
+      }),
+      'runtime.file-delete': remove,
+    });
+    const card = await screen.findByRole('region', { name: 'Demo provider' });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await user.click(within(card).getByRole('button', { name: 'Remove Provider' }));
+    await verify();
+    const current = screen.getByRole('region', { name: 'Demo provider' });
+    expect(within(current).getByText(/Provider was not removed/)).toBeVisible();
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(/private diagnostic|Profile removed/)).not.toBeInTheDocument();
+  });
+
+  it('keeps an unsaved provider draft after its creation is refused', async () => {
+    const create = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
+    const { user, verify } = setup({ 'runtime.file-create': create });
+    await user.click(await screen.findByText('Add a Provider profile manually'));
+    await user.type(screen.getByLabelText('Provider id'), 'sample');
+    await user.type(screen.getByLabelText('Provider display name'), 'Sample provider');
+    await user.type(screen.getByLabelText('Vendor'), 'sample');
+    await user.type(screen.getByLabelText('Base URL'), 'https://example.org');
+    await user.type(screen.getByLabelText('Provider models'), 'example');
+    await user.type(screen.getByLabelText('Default model'), 'example');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+    await verify(() => {
+      expect(screen.queryByLabelText('Provider id')).not.toBeInTheDocument();
+      expect(screen.getByText(/Provider profile was not created/)).toBeVisible();
+    });
+    expect(screen.getByLabelText('Provider id')).toHaveValue('sample');
+    expect(screen.getByLabelText('Provider display name')).toHaveValue('Sample provider');
+    expect(screen.getByText(/Access denied/)).toBeVisible();
+    expect(document.body.textContent).not.toContain('private diagnostic');
   });
 });
 

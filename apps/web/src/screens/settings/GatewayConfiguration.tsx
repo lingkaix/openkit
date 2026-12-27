@@ -7,7 +7,7 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { writeRetainedV1 } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
-import { type Ref, useEffect, useRef, useState } from 'react';
+import { createContext, type Ref, useContext, useEffect, useRef, useState } from 'react';
 import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -194,9 +194,26 @@ function slotLabel(
   return slotNames[key] || slot.accountSlotId;
 }
 
+/** Only the affected row and safe copy survive a provider inventory refresh. */
+export interface ProviderWriteRefusal {
+  providerId: string;
+  message:
+    | 'The API key was not saved. Access denied.'
+    | 'The Provider was not removed. Access denied.';
+}
+
+export const ProviderWriteFeedback = createContext<{
+  refusals: ProviderWriteRefusal[];
+  setRefusal: (providerId: string, message: ProviderWriteRefusal['message'] | null) => void;
+} | null>(null);
+
+function accessDenied(error: unknown): boolean {
+  return error instanceof ApiCallError && [401, 403].includes(error.status);
+}
+
 /** Maps failures to fixed copy; private transport messages and credential values never enter the DOM. */
 function failureMessage(error: unknown, action: string): string {
-  if (error instanceof ApiCallError && [401, 403].includes(error.status))
+  if (accessDenied(error))
     return `Access denied: ${action}. Retry with deployment-admin authority.`;
   if (error instanceof ApiCallError && error.status === 409)
     return `${action}: source revision changed. Reload the source explicitly; your draft is retained.`;
@@ -254,7 +271,14 @@ export function ProfileRemoval({
   disconnected: boolean;
   onChanged: () => void;
 }) {
+  const feedback = useContext(ProviderWriteFeedback);
+  const refusal = feedback?.refusals.find((row) => row.providerId === profile.id);
   const remove = useMutation({
+    onMutate: () => feedback?.setRefusal(profile.id, null),
+    onError: (error) => {
+      if (accessDenied(error))
+        feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
+    },
     mutationFn: async () => {
       // File names need not equal the profile ID; read the catalog and match the actual authored identity.
       const listed = await client.operations['runtime.file-list']({});
@@ -278,7 +302,9 @@ export function ProfileRemoval({
   });
   return (
     <div className="flex flex-col gap-2">
-      {remove.isError ? (
+      {refusal ? (
+        <InlineAlert message={refusal.message} />
+      ) : remove.isError ? (
         <InlineAlert
           message={failureMessage(remove.error, 'Profile removal')}
           onRetry={() => remove.mutate()}
@@ -329,7 +355,17 @@ export function KeyProviderCard({
   retained?: boolean;
 }) {
   const [key, setKey] = useState('');
+  const feedback = useContext(ProviderWriteFeedback);
+  const queryClient = useQueryClient();
+  const mutationKey = ['settings', 'provider-api-key-set', profile.id];
   const save = useMutation({
+    mutationKey,
+    retry: false,
+    onError: (error) => {
+      setKey('');
+      if (accessDenied(error))
+        feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+    },
     mutationFn: () =>
       client.operations['vault.provider-api-key-set']({
         providerId: profile.id,
@@ -354,15 +390,13 @@ export function KeyProviderCard({
               value={key}
               onChange={(value) => {
                 setKey(value);
+                feedback?.setRefusal(profile.id, null);
                 save.reset();
               }}
               isDisabled={disconnected || save.isPending}
             />
-            {save.isError ? (
-              <InlineAlert
-                message={failureMessage(save.error, 'API-key replacement')}
-                onRetry={() => save.mutate()}
-              />
+            {save.isError && !(feedback && accessDenied(save.error)) ? (
+              <InlineAlert message={failureMessage(save.error, 'API-key replacement')} />
             ) : null}
             {save.isSuccess ? (
               <p role="status" className="text-xs text-positive-fg">
@@ -373,7 +407,9 @@ export function KeyProviderCard({
               <Button
                 size="sm"
                 isDisabled={disconnected || save.isPending || !key.trim()}
-                onPress={() => save.mutate()}
+                onPress={() => {
+                  if (!queryClient.isMutating({ mutationKey })) save.mutate();
+                }}
               >
                 Save or Replace API key
               </Button>
@@ -872,10 +908,12 @@ function GatewayEditor({
   client,
   disconnected,
   target,
+  visible,
   onChanged,
 }: {
   client: CoreClient;
   disconnected: boolean;
+  visible: boolean;
   target:
     | { type: 'metadata'; key: string; model: string }
     | { type: 'routing'; id: string }
@@ -1044,6 +1082,13 @@ function GatewayEditor({
       void read.refetch();
     },
   });
+  if (!visible) {
+    return save.isError || create.isError ? (
+      <InlineAlert message={failureMessage(save.error ?? create.error, 'Configuration save')} />
+    ) : (
+      <Skeleton lines={3} />
+    );
+  }
   return (
     <div className="flex min-w-0 flex-col gap-3">
       {read.isLoading ? (
@@ -1607,18 +1652,33 @@ export function TitleModelBinding({
 }: {
   client: CoreClient;
   disconnected: boolean;
-  diagnostics: ClientAppDiagnostics;
+  diagnostics: ClientAppDiagnostics | undefined;
   onChanged: () => void;
 }) {
-  const saved = diagnostics.gateway.titleModelId ?? 'off';
-  const [selected, setSelected] = useState(saved);
-  useEffect(() => setSelected(saved), [saved]);
-  const items = [
-    { id: 'off', label: 'Off' },
-    ...diagnostics.gateway.models.map((model) => ({ id: model.id, label: model.displayName })),
-  ];
-  if (!items.some((item) => item.id === saved)) items.push({ id: saved, label: saved });
+  const saved = diagnostics?.gateway.titleModelId ?? 'off';
+  const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
+  const selected = draft?.base === saved ? draft.value : saved;
+  const [written, setWritten] = useState<{ base: string; value: string } | null>(null);
+  const persisted = written?.base === saved ? written.value : saved;
+  const reload = useMutation({
+    mutationFn: async () => {
+      try {
+        const result = await client.operations['runtime.reload']({ mode: 'safe' });
+        return result.status === 'applied'
+          ? null
+          : 'Title model saved but not yet active. Reload failed.';
+      } catch (error) {
+        return accessDenied(error)
+          ? 'Title model saved but not yet active. Access denied when reloading.'
+          : 'Title model saved. Could not confirm that the configuration reloaded.';
+      }
+    },
+    onSuccess: (message) => {
+      if (message === null) onChanged();
+    },
+  });
   const save = useMutation({
+    onMutate: () => reload.reset(),
     mutationFn: async () => {
       const read = await client.operations['runtime.file-read']({ id: 'gateway.jsonc' });
       if (!read.file.revision) throw new Error('Source revision unavailable.');
@@ -1639,10 +1699,34 @@ export function TitleModelBinding({
         content,
         expectedRevision: read.file.revision,
       });
-      await client.operations['runtime.reload']({ mode: 'safe' });
-      onChanged();
+      return { base: saved, value: selected };
+    },
+    onSuccess: (choice) => {
+      setWritten(choice);
+      reload.mutate();
     },
   });
+  const pending = save.isPending || reload.isPending;
+  const showReload = !diagnostics || (written?.base === saved && selected === persisted);
+  const feedback = reload.isPending ? (
+    <p role="status">Title model saved. Reloading configuration…</p>
+  ) : showReload && reload.data ? (
+    <InlineAlert
+      message={reload.data}
+      onRetry={diagnostics && !disconnected && !pending ? () => reload.mutate() : undefined}
+    />
+  ) : save.isError ? (
+    <InlineAlert
+      message={failureMessage(save.error, 'Save title model')}
+      onRetry={diagnostics && !disconnected && !pending ? () => save.mutate() : undefined}
+    />
+  ) : null;
+  if (!diagnostics) return feedback;
+  const items = [
+    { id: 'off', label: 'Off' },
+    ...diagnostics.gateway.models.map((model) => ({ id: model.id, label: model.displayName })),
+  ];
+  if (!items.some((item) => item.id === saved)) items.push({ id: saved, label: saved });
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <Picker
@@ -1650,24 +1734,22 @@ export function TitleModelBinding({
         items={items}
         selectedKey={selected}
         onSelectionChange={(key) => {
-          if (typeof key === 'string') setSelected(key);
+          if (typeof key === 'string') {
+            setDraft({ base: saved, value: key });
+            save.reset();
+          }
         }}
-        isDisabled={disconnected || save.isPending}
+        isDisabled={disconnected || pending}
       />
       <Button
         className="w-fit"
         variant="secondary"
-        isDisabled={disconnected || save.isPending || selected === saved}
+        isDisabled={disconnected || pending || selected === persisted}
         onPress={() => save.mutate()}
       >
         Save title model
       </Button>
-      {save.isError ? (
-        <InlineAlert
-          message={failureMessage(save.error, 'Save title model')}
-          onRetry={() => save.mutate()}
-        />
-      ) : null}
+      {feedback}
     </div>
   );
 }
@@ -1818,7 +1900,7 @@ export function GatewayConfiguration({
 }: {
   client: CoreClient;
   disconnected: boolean;
-  diagnostics: ClientAppDiagnostics;
+  diagnostics: ClientAppDiagnostics | undefined;
   onChanged: () => void;
   /** Display names keyed by `subscriptionProviderId/accountSlotId`. */
   slotNames?: Readonly<Record<string, string>>;
@@ -1827,20 +1909,23 @@ export function GatewayConfiguration({
   const requestedModel = searchParams.get('model')?.trim() ?? '';
   const listed =
     requestedModel.length > 0 &&
-    diagnostics.gateway.models.some((model) => model.id === requestedModel);
+    diagnostics?.gateway.models.some((model) => model.id === requestedModel);
   const anchorRef = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (!requestedModel || !diagnostics.gateway.models.some((model) => model.id === requestedModel))
+    if (
+      !requestedModel ||
+      !diagnostics?.gateway.models.some((model) => model.id === requestedModel)
+    )
       return;
     const node = anchorRef.current;
     if (!node) return;
     node.scrollIntoView?.({ block: 'nearest' });
     node.focus({ preventScroll: true });
-  }, [requestedModel, diagnostics.gateway.models]);
+  }, [requestedModel, diagnostics?.gateway.models]);
   const [editing, setEditing] = useState<GatewayEdit | null>(null);
-  const registry = diagnostics.providers.registry;
+  const registry = diagnostics?.providers.registry ?? [];
   const shownMetadata = new Set<string>();
-  const cards = diagnostics.gateway.models.map((model) => {
+  const cards = (diagnostics?.gateway.models ?? []).map((model) => {
     const metadataProfiles = registry.filter((profile) => {
       const named =
         model.routes?.some(
@@ -1857,7 +1942,7 @@ export function GatewayConfiguration({
   );
   const editingModel =
     editing?.type === 'routing'
-      ? diagnostics.gateway.models.find((model) => model.id === editing.id)
+      ? diagnostics?.gateway.models.find((model) => model.id === editing.id)
       : undefined;
   const editorTitle =
     editing?.type === 'metadata'
@@ -1865,79 +1950,93 @@ export function GatewayConfiguration({
       : editing?.type === 'transcription'
         ? 'Edit transcription chain'
         : 'Edit route';
-  const gatewayModelNotice = diagnostics.gateway.modelNotice;
+  const gatewayModelNotice = diagnostics?.gateway.modelNotice;
   return (
-    <section className="flex min-w-0 flex-col gap-3" aria-labelledby="gateway-in-use">
-      <h2 id="gateway-in-use" className="text-lg font-heading text-fg-strong">
-        In use
-      </h2>
-      <p className="text-sm text-fg-muted">
-        Default: {diagnostics.gateway.defaultModelId ?? 'Not configured'}
-      </p>
+    <section
+      className="flex min-w-0 flex-col gap-3"
+      aria-labelledby={diagnostics ? 'gateway-in-use' : undefined}
+    >
+      {diagnostics ? (
+        <>
+          <h2 id="gateway-in-use" className="text-lg font-heading text-fg-strong">
+            In use
+          </h2>
+          <p className="text-sm text-fg-muted">
+            Default: {diagnostics.gateway.defaultModelId ?? 'Not configured'}
+          </p>
+        </>
+      ) : null}
       <TitleModelBinding
         client={client}
         disconnected={disconnected}
         diagnostics={diagnostics}
         onChanged={onChanged}
       />
-      <Card className="flex min-w-0 flex-col gap-2">
-        <h3 className="text-base font-bold text-fg-strong">Voice transcription</h3>
-        {diagnostics.gateway.transcription ? (
-          <>
-            <p className="text-sm text-fg-muted">
-              Automatic failover: {diagnostics.gateway.transcription.autoFailover ? 'on' : 'off'}
+      {diagnostics ? (
+        <>
+          <Card className="flex min-w-0 flex-col gap-2">
+            <h3 className="text-base font-bold text-fg-strong">Voice transcription</h3>
+            {diagnostics.gateway.transcription ? (
+              <>
+                <p className="text-sm text-fg-muted">
+                  Automatic failover:{' '}
+                  {diagnostics.gateway.transcription.autoFailover ? 'on' : 'off'}
+                </p>
+                <ol className="flex flex-col gap-2">
+                  {diagnostics.gateway.transcription.routes.map((route, index) => (
+                    <li key={route.id} className="text-sm text-fg">
+                      {memberPlace(index)}: {route.providerProfileId} / {route.providerModel}
+                      <span className="text-fg-muted"> — {routeAvailabilityText(route)}</span>
+                    </li>
+                  ))}
+                </ol>
+              </>
+            ) : (
+              <p className="text-sm text-fg-muted">No transcription route.</p>
+            )}
+            <Button
+              className="w-fit"
+              variant="secondary"
+              isDisabled={disconnected}
+              onPress={() => setEditing({ type: 'transcription' })}
+            >
+              Edit transcription chain
+            </Button>
+          </Card>
+          <LocalSpeechCard client={client} disconnected={disconnected} onChanged={onChanged} />
+          <LocalSmallLlmCard client={client} disconnected={disconnected} onChanged={onChanged} />
+          {gatewayModelNotice ? (
+            <InlineAlert variant="notice" message={gatewayModelNotice} />
+          ) : null}
+          {requestedModel && !listed ? (
+            <p role="status" className="text-sm text-fg">
+              That model is not listed.
             </p>
-            <ol className="flex flex-col gap-2">
-              {diagnostics.gateway.transcription.routes.map((route, index) => (
-                <li key={route.id} className="text-sm text-fg">
-                  {memberPlace(index)}: {route.providerProfileId} / {route.providerModel}
-                  <span className="text-fg-muted"> — {routeAvailabilityText(route)}</span>
-                </li>
-              ))}
-            </ol>
-          </>
-        ) : (
-          <p className="text-sm text-fg-muted">No transcription route.</p>
-        )}
-        <Button
-          className="w-fit"
-          variant="secondary"
-          isDisabled={disconnected}
-          onPress={() => setEditing({ type: 'transcription' })}
-        >
-          Edit transcription chain
-        </Button>
-      </Card>
-      <LocalSpeechCard client={client} disconnected={disconnected} onChanged={onChanged} />
-      <LocalSmallLlmCard client={client} disconnected={disconnected} onChanged={onChanged} />
-      {gatewayModelNotice ? <InlineAlert variant="notice" message={gatewayModelNotice} /> : null}
-      {requestedModel && !listed ? (
-        <p role="status" className="text-sm text-fg">
-          That model is not listed.
-        </p>
-      ) : null}
-      {cards.length === 0 ? (
-        <EmptyState
-          icon="connect"
-          title="No model routes yet"
-          hint="Model routes appear here when the Gateway catalog reports them."
-        />
-      ) : (
-        cards.map(({ model, metadataProfiles }) => (
-          <LogicalModelCard
-            key={model.id}
-            model={model}
-            registry={registry}
-            slotNames={slotNames}
-            metadataProfiles={metadataProfiles}
-            anchorRef={model.id === requestedModel ? anchorRef : undefined}
-            onEditRoute={() => setEditing({ type: 'routing', id: model.id })}
-            onEditMetadata={setEditing}
-          />
-        ))
-      )}
-      {unreferenced.length > 0 ? (
-        <ModelMetadata profiles={unreferenced} onEdit={setEditing} />
+          ) : null}
+          {cards.length === 0 ? (
+            <EmptyState
+              icon="connect"
+              title="No model routes yet"
+              hint="Model routes appear here when the Gateway catalog reports them."
+            />
+          ) : (
+            cards.map(({ model, metadataProfiles }) => (
+              <LogicalModelCard
+                key={model.id}
+                model={model}
+                registry={registry}
+                slotNames={slotNames}
+                metadataProfiles={metadataProfiles}
+                anchorRef={model.id === requestedModel ? anchorRef : undefined}
+                onEditRoute={() => setEditing({ type: 'routing', id: model.id })}
+                onEditMetadata={setEditing}
+              />
+            ))
+          )}
+          {unreferenced.length > 0 ? (
+            <ModelMetadata profiles={unreferenced} onEdit={setEditing} />
+          ) : null}
+        </>
       ) : null}
       {editing ? (
         <Modal
@@ -1947,13 +2046,14 @@ export function GatewayConfiguration({
             if (!open) setEditing(null);
           }}
         >
-          <Dialog title={editorTitle} closeLabel="Close">
+          <Dialog title={diagnostics ? editorTitle : 'Edit configuration'} closeLabel="Close">
             {editingModel ? <p className="text-fg-muted">{editingModel.displayName}</p> : null}
             <GatewayEditor
               key={JSON.stringify(editing)}
               client={client}
               disconnected={disconnected}
               target={editing}
+              visible={Boolean(diagnostics)}
               onChanged={onChanged}
             />
           </Dialog>
