@@ -28,6 +28,8 @@ import {
   type StoredPermissionDecisionRecord,
 } from './policy-storage.js';
 
+export { policyWritesInTx } from './policy-storage.js';
+
 export {
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,

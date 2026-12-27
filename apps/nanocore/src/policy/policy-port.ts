@@ -2,6 +2,7 @@ import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type ActorRef,
   type PolicyDocumentV1,
+  PolicyDocumentV1Schema,
   type PolicyEvaluatedRulesV1,
   type PolicyExternalActionResourceV1,
   type PolicyPermissionV1Schema,
@@ -10,6 +11,7 @@ import {
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
+import { getValidatedPolicyDocument, registerCompiledPolicyDocument } from './compiled-policy.js';
 import { readThreadPolicyAncestors } from './thread-policy-ancestors.js';
 import {
   buildEvaluatedRulesOrUndefined,
@@ -19,6 +21,13 @@ import {
 } from './workspace-access.js';
 
 export { evaluatePolicyKernel, selectThreadBoundaries };
+
+/** Admission belongs to the Server reader. A worker copy needs its own immutable index, not a new admission. */
+export function indexAdmittedServerPolicy(document: PolicyDocumentV1): PolicyDocumentV1 | null {
+  if (getValidatedPolicyDocument(document)) return document;
+  const parsed = PolicyDocumentV1Schema.safeParse(document);
+  return parsed.success ? registerCompiledPolicyDocument(parsed.data) : null;
+}
 
 type Thread = import('zod').infer<typeof ThreadSchema>;
 type ThreadPolicyActor = Extract<

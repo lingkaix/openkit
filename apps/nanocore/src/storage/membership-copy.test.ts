@@ -147,6 +147,61 @@ it('restores captured memberships to the capture point and revokes pending invit
   ).toBeNull();
 });
 
+it.each(['workspace', 'deployment'] as const)(
+  'keeps both captured membership identities and revisions on %s restore, even without readable later rows (A-IDN-22, A-POL-35, A-FLT-98)',
+  (scope) => {
+    const identities = (db: People) =>
+      db.sqlite
+        .prepare(
+          'SELECT user_id, membership_id, revision, status FROM workspace_members ORDER BY user_id'
+        )
+        .all() as { user_id: string; membership_id: string; revision: number; status: string }[];
+    for (const readable of [true, false]) {
+      const captured = people(
+        [
+          ['owner', 'active', 3],
+          ['member', 'active', 5],
+        ],
+        []
+      );
+      const later = people(
+        [
+          ['owner', 'active', 7],
+          ['member', 'active', 9],
+        ],
+        []
+      );
+      const before = identities(captured);
+      const current = identities(later);
+      expect(new Set([...before, ...current].map((row) => row.membership_id)).size).toBe(4);
+      if (scope === 'workspace') {
+        restore(captured, later, 'owner', readable ? [] : ['members and invitations']);
+      } else {
+        const facts = {
+          workspaceId: 'ws',
+          activeUserIds: new Set(['owner', 'member']),
+          now: new Date(AT),
+        };
+        controlStoreFor(captured.sqlite).write((tx) => {
+          reconcileWorkspaceMembershipOnRestoreInTx(
+            tx,
+            readable
+              ? {
+                  ...facts,
+                  mode: 'compare',
+                  presentOwnerUserId: 'owner',
+                  replaced: readWorkspaceMembershipForRestoreInTx(later.tx, 'ws'),
+                }
+              : { ...facts, mode: 'capture', ownerUserId: 'owner' }
+          );
+        });
+      }
+      expect(identities(captured)).toEqual(before);
+      expect(identities(later)).toEqual(current);
+    }
+  }
+);
+
 it('blocks Workspace restore when the current registry owner was removed or absent at capture without fabricating membership (A-IDN-22)', () => {
   const backupRemovedOwner = people(
     [

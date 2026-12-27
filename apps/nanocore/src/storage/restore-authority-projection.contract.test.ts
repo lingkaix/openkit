@@ -22,6 +22,7 @@ afterEach(() => {
 
 const AT = '2026-12-01T00:00:00.000Z';
 const NOW = '2026-12-27T12:00:00.000Z';
+const emptyServerPolicy: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
 const wsId = allocateEntityId('ws');
 const ownerA = allocateEntityId('usr');
 const ownerB = allocateEntityId('usr');
@@ -158,6 +159,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
       workspaceId: wsId,
       captured: readWorkspaceMembershipForRestoreInTx(db.tx, wsId),
       capturedWorkspacePolicy: wsPolicy,
+      currentServerPolicy: emptyServerPolicy,
       currentMembers: readWorkspaceMembershipForRestoreInTx(liveDb.tx, wsId).members,
       currentServerUsers: serverUsers,
       currentRegistryOwnerUserId: ownerB,
@@ -196,6 +198,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
       enforceWorkspaceRestoreAuthorityInTx(tx, {
         workspaceId: wsId,
         capturedWorkspacePolicy: wsPolicy,
+        currentServerPolicy: emptyServerPolicy,
         currentMembers: readWorkspaceMembershipForRestoreInTx(liveDb.tx, wsId).members,
         currentServerUsers: serverUsers,
         currentRegistryOwnerUserId: ownerB,
@@ -229,6 +232,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
       workspaceId: wsId,
       captured: readWorkspaceMembershipForRestoreInTx(db.tx, wsId),
       capturedWorkspacePolicy: emptyPolicy,
+      currentServerPolicy: emptyServerPolicy,
       currentServerUsers: serverUsers,
       currentRegistryOwnerUserId: absentOwner,
     });
@@ -245,6 +249,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
       workspaceId: wsId,
       captured: readWorkspaceMembershipForRestoreInTx(db.tx, wsId),
       capturedWorkspacePolicy: emptyPolicy,
+      currentServerPolicy: emptyServerPolicy,
       currentServerUsers: serverUsers,
       currentRegistryOwnerUserId: ownerB,
     });
@@ -261,6 +266,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
         enforceWorkspaceRestoreAuthorityInTx(tx, {
           workspaceId: wsId,
           capturedWorkspacePolicy: emptyPolicy,
+          currentServerPolicy: emptyServerPolicy,
           currentServerUsers: serverUsers,
           currentRegistryOwnerUserId: absentOwner,
           nowIso: NOW,
@@ -292,6 +298,77 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
     );
   });
 
+  it('checks current Server read restrictions at both inspection and activation without removing captured rows (A-POL-35)', () => {
+    const db = createWorkspaceDb([
+      [ownerA, 'active', 1],
+      [memberC, 'active', 1],
+    ]);
+    const currentServerPolicy: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        {
+          id: 'restrict-member',
+          kind: 'permission',
+          state: 'active',
+          effect: 'prohibit',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: ownerA },
+          authority: { kind: 'human', userId: ownerA },
+          authoredAt: NOW,
+          lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+          scope: {
+            subjects: [{ kind: 'human', id: memberC }],
+            actions: ['workspace.read'],
+            resources: [
+              {
+                kind: 'container',
+                container: {
+                  owner: { kind: 'workspace', workspaceId: wsId },
+                  kind: 'workspace',
+                  id: wsId,
+                },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const facts = {
+      workspaceId: wsId,
+      currentRegistryOwnerUserId: ownerA,
+      currentServerUsers: serverUsers,
+      capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+      currentServerPolicy,
+    };
+    const captured = readWorkspaceMembershipForRestoreInTx(db.tx, wsId);
+    const inspected = projectWorkspaceRestoreAuthority({ ...facts, captured });
+    const activated = db.store.write((tx) =>
+      enforceWorkspaceRestoreAuthorityInTx(tx, { ...facts, nowIso: NOW })
+    );
+    expect(activated).toEqual(inspected);
+    expect(inspected.status).toBe('allowed');
+    expect
+      .soft(inspected.resultingMembers.find((member) => member.userId === memberC))
+      .toMatchObject({ capturedStatus: 'active', effectiveAccess: false });
+    expect(readWorkspaceMembershipForRestoreInTx(db.tx, wsId)).toEqual(captured);
+    expect
+      .soft(
+        projectWorkspaceRestoreAuthority({ ...facts, captured, currentServerPolicy: null }).status
+      )
+      .toBe('unknown');
+    expect
+      .soft(() =>
+        db.store.write((tx) =>
+          enforceWorkspaceRestoreAuthorityInTx(tx, {
+            ...facts,
+            currentServerPolicy: null,
+            nowIso: NOW,
+          })
+        )
+      )
+      .toThrow(RestoreAuthorityBlockedError);
+  });
+
   it('blocks invalid references and reports unknown when required Server authority facts are unreadable', () => {
     const db = createWorkspaceDb([
       [ownerA, 'active', 1],
@@ -301,6 +378,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
       workspaceId: wsId,
       captured: readWorkspaceMembershipForRestoreInTx(db.tx, wsId),
       capturedWorkspacePolicy: managedThreadPolicy(threadMissing, missingUser),
+      currentServerPolicy: emptyServerPolicy,
       currentServerUsers: serverUsers,
       currentRegistryOwnerUserId: ownerA,
       capturedThreadIds: new Set([threadManaged]),
@@ -315,6 +393,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
       captured: readWorkspaceMembershipForRestoreInTx(db.tx, wsId),
       capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
       currentServerUsers: null,
+      currentServerPolicy: emptyServerPolicy,
       currentRegistryOwnerUserId: ownerA,
     });
     expect(unknownUsers.status).toBe('unknown');
@@ -330,6 +409,46 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
     });
     expect(unknownPolicy.status).toBe('unknown');
     expect(unknownPolicy.blockingIssues[0]?.code).toBe('server_policy_unreadable');
+  });
+
+  it('keeps the captured membership of a disabled User without granting access on deployment restore (A-FLT-98)', () => {
+    const db = createWorkspaceDb([
+      [ownerA, 'active', 2],
+      [disabledUser, 'active', 3],
+    ]);
+    const before = readWorkspaceMembershipForRestoreInTx(db.tx, wsId);
+    const restored = db.store.write((tx) =>
+      reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+        mode: 'capture',
+        workspaceId: wsId,
+        ownerUserId: ownerA,
+        activeUserIds: new Set([ownerA]),
+        now: new Date(NOW),
+      })
+    );
+    expect(restored.removedWorkspaceMembers).toBe(0);
+    expect(readWorkspaceMembershipForRestoreInTx(db.tx, wsId)).toEqual(before);
+    const projection = projectWholeDeploymentRestoreAuthority({
+      capturedUsers: serverUsers,
+      capturedServerPolicy: emptyServerPolicy,
+      capturedWorkspaces: [
+        {
+          workspaceId: wsId,
+          capturedOwnerUserId: ownerA,
+          captured: before,
+          capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+        },
+      ],
+      outsideEvidence: {
+        matchedAccessTokenIds: [],
+        unprovedAccessTokenIds: [],
+        outsideComparisonReadable: false,
+      },
+    });
+    expect(projection.status).toBe('allowed');
+    expect(
+      projection.workspaces[0]?.resultingMembers.find((member) => member.userId === disabledUser)
+    ).toMatchObject({ capturedStatus: 'active', effectiveAccess: false });
   });
 
   it('projects whole-deployment restore returning Users, registry, and both Policies to capture with matching vs missing outside evidence', () => {

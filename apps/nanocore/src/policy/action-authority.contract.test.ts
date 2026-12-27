@@ -472,6 +472,52 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
     expect(nonmemberRes.decisionEvidence.subject.isNonmemberAudience).toBe(true);
   });
 
+  it('checks the actual principal, retained issuers and Worker grant again at use and disclosure (A-POL-23/104)', async () => {
+    const read = makeTarget({ effect: 'read' });
+    const removedIssuer = { ...workerCaller, issuerUserIds: [aliceId, outsiderId] };
+    const mismatchedStarter = { ...workerCaller, starterUserId: bobId };
+    const mismatchedActor = {
+      ...delegatedCaller,
+      actorRef: { kind: 'user' as const, id: aliceId },
+    };
+    const revokedWorker = { ...workerCaller, workerGrantAllowed: false };
+    for (const caller of [removedIssuer, mismatchedStarter, mismatchedActor, revokedWorker]) {
+      await runInAuthority({ actor: 'actor' in caller ? caller.actor : undefined }, (owner) => {
+        const use = evaluateActionAuthority(owner, {
+          caller,
+          target: read,
+          operation: 'action.read',
+          now,
+        });
+        expect.soft(use.decision).toBe('deny');
+        const disclosure = evaluateDisclosureAuthority(owner, {
+          caller,
+          workspaceId: workspaceA,
+          now,
+        });
+        expect.soft(disclosure.decision).toBe('deny');
+      });
+    }
+  });
+
+  it('returns unknown instead of guessing the authority of an unavailable exception author (A-POL-93)', async () => {
+    const policy: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [makeWriteExceptionStatement({ authorId: allocateEntityId('usr') })],
+    };
+    const result = await runInAuthority({ actor: directSession.actor, policy }, (owner) =>
+      evaluateActionAuthority(owner, {
+        caller: directSession,
+        target: makeTarget(),
+        operation: 'action.execute',
+        now,
+      })
+    );
+    expect(result.decision).toBe('unknown');
+    expect(result.unknownReason).toBe('authority_snapshot_unavailable');
+    expect(result.approvalRequirement).toBeNull();
+  });
+
   it('allows reads to require approval via action.read require_approval Policy statement', async () => {
     const readApprovalPolicy: PolicyDocumentV1 = {
       schemaVersion: 1,

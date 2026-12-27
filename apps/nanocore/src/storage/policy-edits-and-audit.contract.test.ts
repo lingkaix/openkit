@@ -21,7 +21,9 @@ import {
 } from '../policy/action-conditions.js';
 import { compileServerPolicy, runWithAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration, recordPolicyWriteDecision } from '../policy/configuration.js';
+import { policyWritesInTx } from '../policy/permission-decisions.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from '../policy/statements.js';
+import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -288,6 +290,8 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       effect: 'read',
     });
 
+    const store = controlStoreFor(fixture.core);
+    const originalWrites = store.read(policyWritesInTx);
     // Baseline defaults before any Policy edit: outside write asks; authorized read allows.
     expect(
       (
@@ -399,6 +403,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     expect(addDecision.decisionId).toMatch(/^pd_/);
 
     // After Direction 1: exact write is allowed by exception; read now asks.
+    expect(store.read(policyWritesInTx)).toBe(originalWrites + 1);
     const afterAddWrite = await runInPolicy(aliceActor, (owner) =>
       evaluateActionAuthority(owner, {
         caller: aliceCaller,
@@ -460,6 +465,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       return recorded;
     });
     expect(removeDecision.decisionId).not.toBe(addDecision.decisionId);
+    expect(store.read(policyWritesInTx)).toBe(originalWrites + 2);
 
     // After Direction 2: defaults are restored cleanly.
     expect(
