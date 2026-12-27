@@ -177,17 +177,30 @@ it('binds a Workspace grant to a single consent and membership across role chang
   await expect(grant(b.shareId)).rejects.toThrow();
 });
 
-it('requires new consent after restoring a Workspace without readable memberships', async () => {
-  // A-VLT-34, A-POL-35
+it('requires new consent after restoring a Workspace to a capture where the member was removed', async () => {
+  // A-VLT-34, A-POL-35, ENG-RESTORE-POINT-IN-TIME-1227
   const { workspaceId, share, grant, claim } = await setup();
   const a = await share();
   const old = await grant(a.shareId);
   const ownerUserId = 'usr_00000000-0000-7000-8000-000000000002';
   fixture.core
+    .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
+    .run(ownerUserId, 'Owner', randomUUID(), 'active');
+  fixture.core
     .prepare('UPDATE workspace_registry SET owner_user_id=? WHERE workspace_id=?')
     .run(ownerUserId, workspaceId);
-  const store = controlStoreFor(fixture.workspace);
+  // Capture state: ownerUserId is active at capture; userId was removed at capture.
   const now = new Date().toISOString();
+  fixture.workspace
+    .prepare(
+      `INSERT INTO workspace_members (workspace_id, user_id, membership_id, status, joined_at, removed_at, revision, created_at, updated_at)
+       VALUES (?, ?, ?, 'active', ?, NULL, 1, ?, ?)`
+    )
+    .run(workspaceId, ownerUserId, randomUUID(), now, now, now);
+  fixture.workspace
+    .prepare("UPDATE workspace_members SET status='removed', removed_at=? WHERE user_id=?")
+    .run(now, userId);
+  const store = controlStoreFor(fixture.workspace);
   restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
     workspaceId,
     root: fixture.dataRoot,

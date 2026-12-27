@@ -1,3 +1,4 @@
+import { ActorRefSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import { endRestoredGrants, writeRestoredVaultRow } from './vault-storage.js';
@@ -5,6 +6,18 @@ import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
 
 export function workspaceVaultRestoreId(workspaceId: string, userId: string, requestId: string) {
   return sha256CanonicalJson({ workspaceId, userId, requestId });
+}
+
+export function restoreActor(restoreId: string) {
+  return { kind: 'system' as const, id: restoreId, responsibleUserId: null };
+}
+
+export function endRestoredShares(tx: StorageWriteTx, restoreId: string, now: string) {
+  tx.run(
+    `UPDATE vault_shares SET ended_reason='restore', ended_at=?, ended_by_json=? WHERE ended_at IS NULL`,
+    now,
+    JSON.stringify(restoreActor(restoreId))
+  );
 }
 
 type Row = Record<string, string | number | null>;
@@ -31,13 +44,32 @@ type Value = {
 interface Restore {
   now: string;
   restoreId: string;
+  endItem?: (item: Item) => boolean;
+}
+
+/** Read-only Vault reset projection returned by M2 to M1 and P before or at restore activation. */
+export interface VaultRestoreResetProjection {
+  readonly scope: 'workspace' | 'deployment';
+  readonly status: 'ready' | 'confirmation_required' | 'unknown';
+  readonly endedGrantIds: readonly string[];
+  readonly endedShareIds: readonly string[];
+  readonly unboundReferenceIds: readonly string[];
+  readonly preservedWithdrawalReferenceIds: readonly string[];
+  readonly openHolderUseIds: readonly string[];
+  readonly excludedHostEpochs: readonly {
+    readonly hostId: string;
+    readonly physicalEpoch: string;
+  }[];
+  readonly confirmationRequired: boolean;
+  readonly unknownSince: string | null;
+  readonly unreadableOwners: readonly { readonly owner: string; readonly reason: string }[];
 }
 
 // The three owners have different columns. Keep the row intact and page by immutable ID.
 function* rows<T extends Row>(
   tx: StorageReadTx,
-  table: 'vault_references' | 'vault_grants' | 'vault_use_records',
-  id: 'reference_id' | 'grant_id' | 'use_id'
+  table: 'vault_references' | 'vault_grants' | 'vault_use_records' | 'vault_shares',
+  id: 'reference_id' | 'grant_id' | 'use_id' | 'share_id'
 ) {
   let after: string | null = null;
   for (;;) {
@@ -49,6 +81,25 @@ function* rows<T extends Row>(
     if (page.length < 200) return;
     after = page[page.length - 1]![id] as string;
   }
+}
+
+export function hasReadableEndingActors(tx: StorageReadTx): boolean {
+  const tables = ['vault_references', 'vault_grants'];
+  if (tx.get("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vault_shares'"))
+    tables.push('vault_shares');
+  for (const table of tables) {
+    const actors = tx.all<{ actor: string }>(
+      `SELECT DISTINCT ended_by_json AS actor FROM ${table} WHERE ended_by_json IS NOT NULL`
+    );
+    for (const { actor } of actors) {
+      try {
+        if (!ActorRefSchema.safeParse(JSON.parse(actor)).success) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function ended(row: Ending) {
@@ -95,6 +146,212 @@ function value(tx: StorageReadTx, id: string) {
     'SELECT material_version,format_version,nonce,ciphertext,created_at FROM vault_material WHERE reference_id=?',
     id
   );
+}
+
+function extractWorkerEpochs(tx: StorageReadTx): { hostId: string; physicalEpoch: string }[] {
+  return tx.all<{ hostId: string; physicalEpoch: string }>(
+    `SELECT DISTINCT json_extract(holder_place_json,'$.hostId') AS hostId,
+       json_extract(holder_place_json,'$.physicalEpoch') AS physicalEpoch
+     FROM vault_use_records
+     WHERE holder_ended_at IS NULL
+       AND json_extract(holder_place_json,'$.kind')='worker'
+       AND json_extract(holder_place_json,'$.hostId') IS NOT NULL
+       AND json_extract(holder_place_json,'$.physicalEpoch') IS NOT NULL`
+  );
+}
+
+/**
+ * Pure read-only Vault reset projection for one Workspace restore (M2 -> M1 and P).
+ * Computes the exact grants that will end, withdrawals preserved from live state, unbound items,
+ * open holders, and whether post-restore confirmation is required, without mutating any DB.
+ */
+export function projectWorkspaceVaultRestoreReset(input: {
+  readonly copy: StorageReadTx;
+  readonly replaced: StorageReadTx | null;
+  readonly backupStartedAt: string;
+  readonly unreadableReason?: string | undefined;
+}): VaultRestoreResetProjection {
+  const { copy, replaced, backupStartedAt } = input;
+  const unreadableOwners: { owner: string; reason: string }[] = [];
+  if (!hasReadableEndingActors(copy)) {
+    return {
+      scope: 'workspace',
+      status: 'unknown',
+      endedGrantIds: [],
+      endedShareIds: [],
+      unboundReferenceIds: [],
+      preservedWithdrawalReferenceIds: [],
+      openHolderUseIds: [],
+      excludedHostEpochs: [],
+      confirmationRequired: true,
+      unknownSince: backupStartedAt,
+      unreadableOwners: [
+        { owner: 'workspace:backup', reason: 'Unreadable backup Vault ending actor' },
+      ],
+    };
+  }
+  const readableReplaced = replaced && hasReadableEndingActors(replaced) ? replaced : null;
+  if (!readableReplaced) {
+    unreadableOwners.push({
+      owner: 'workspace:replaced',
+      reason:
+        input.unreadableReason ??
+        (replaced ? 'Unreadable Vault ending actor' : 'Replaced Vault unavailable'),
+    });
+  }
+
+  const endedGrantIds = new Set<string>();
+  const unboundReferenceIds = new Set<string>();
+  const preservedWithdrawalReferenceIds = new Set<string>();
+  const openHolderUseIds = new Set<string>();
+  const epochMap = new Map<string, { hostId: string; physicalEpoch: string }>();
+
+  const savedItems = new Map<string, Item>();
+  for (const item of rows<Item>(copy, 'vault_references', 'reference_id')) {
+    savedItems.set(item.reference_id, item);
+  }
+  const liveItems = new Map<string, Item>();
+  if (readableReplaced) {
+    for (const live of rows<Item>(readableReplaced, 'vault_references', 'reference_id')) {
+      liveItems.set(live.reference_id, live);
+    }
+  }
+
+  const allRefIds = new Set<string>([...savedItems.keys(), ...liveItems.keys()]);
+  for (const id of allRefIds) {
+    const saved = savedItems.get(id);
+    const live = liveItems.get(id);
+    const winner = live ? choose(saved, { ...live }) : saved!;
+    if (live && ended(live) && (!saved || !ended(saved))) {
+      preservedWithdrawalReferenceIds.add(id);
+    }
+    if (ended(winner)) continue;
+    if (winner.status === 'unbound') {
+      unboundReferenceIds.add(id);
+      continue;
+    }
+    const sourceTx = live && winner === live ? readableReplaced! : copy;
+    const mat = value(sourceTx, id);
+    if (!mat) unboundReferenceIds.add(id);
+  }
+
+  for (const grant of rows<Ending & { grant_id: string }>(copy, 'vault_grants', 'grant_id')) {
+    if (!ended(grant)) endedGrantIds.add(grant.grant_id);
+  }
+  if (readableReplaced) {
+    for (const grant of rows<Ending & { grant_id: string }>(
+      readableReplaced,
+      'vault_grants',
+      'grant_id'
+    )) {
+      if (!ended(grant)) endedGrantIds.add(grant.grant_id);
+    }
+  }
+
+  const collectHolders = (tx: StorageReadTx) => {
+    for (const use of rows<
+      Row & { use_id: string; holder_kind: string | null; holder_ended_at: string | null }
+    >(tx, 'vault_use_records', 'use_id')) {
+      if (use.holder_kind !== null && use.holder_ended_at === null) {
+        openHolderUseIds.add(use.use_id);
+      }
+    }
+    for (const epoch of extractWorkerEpochs(tx)) {
+      epochMap.set(`${epoch.hostId}\0${epoch.physicalEpoch}`, epoch);
+    }
+  };
+  collectHolders(copy);
+  if (readableReplaced) collectHolders(readableReplaced);
+
+  const confirmationRequired = unreadableOwners.length > 0;
+  return {
+    scope: 'workspace',
+    status: confirmationRequired ? 'confirmation_required' : 'ready',
+    endedGrantIds: [...endedGrantIds].sort(),
+    endedShareIds: [],
+    unboundReferenceIds: [...unboundReferenceIds].sort(),
+    preservedWithdrawalReferenceIds: [...preservedWithdrawalReferenceIds].sort(),
+    openHolderUseIds: [...openHolderUseIds].sort(),
+    excludedHostEpochs: [...epochMap.values()],
+    confirmationRequired,
+    unknownSince: confirmationRequired ? backupStartedAt : null,
+    unreadableOwners,
+  };
+}
+
+/**
+ * Pure read-only Vault reset projection for whole-deployment restore (M2 -> M1 and P).
+ * Aggregates Server, User (including shares ended on whole restore), and Workspace Vault stores.
+ */
+export function projectWholeDeploymentVaultRestoreReset(input: {
+  readonly backupStartedAt: string;
+  readonly stores: readonly {
+    readonly owner: string;
+    readonly kind: 'core' | 'user' | 'workspace';
+    readonly copy: StorageReadTx;
+    readonly replaced: StorageReadTx | null;
+    readonly unreadableReason?: string | undefined;
+  }[];
+}): VaultRestoreResetProjection {
+  const endedGrantIds = new Set<string>();
+  const endedShareIds = new Set<string>();
+  const unboundReferenceIds = new Set<string>();
+  const preservedWithdrawalReferenceIds = new Set<string>();
+  const openHolderUseIds = new Set<string>();
+  const epochMap = new Map<string, { hostId: string; physicalEpoch: string }>();
+  const unreadableOwners: { owner: string; reason: string }[] = [];
+
+  for (const store of input.stores) {
+    const sub = projectWorkspaceVaultRestoreReset({
+      copy: store.copy,
+      replaced: store.replaced,
+      backupStartedAt: input.backupStartedAt,
+      unreadableReason: store.unreadableReason,
+    });
+    for (const id of sub.endedGrantIds) endedGrantIds.add(id);
+    for (const id of sub.unboundReferenceIds) unboundReferenceIds.add(id);
+    for (const id of sub.preservedWithdrawalReferenceIds) preservedWithdrawalReferenceIds.add(id);
+    for (const id of sub.openHolderUseIds) openHolderUseIds.add(id);
+    for (const epoch of sub.excludedHostEpochs) {
+      epochMap.set(`${epoch.hostId}\0${epoch.physicalEpoch}`, epoch);
+    }
+    for (const unread of sub.unreadableOwners) {
+      unreadableOwners.push({ owner: store.owner, reason: unread.reason });
+    }
+    if (store.kind === 'user') {
+      for (const share of rows<Row & { share_id: string; ended_at: string | null }>(
+        store.copy,
+        'vault_shares',
+        'share_id'
+      )) {
+        if (share.ended_at === null) endedShareIds.add(share.share_id);
+      }
+      if (store.replaced && hasReadableEndingActors(store.replaced)) {
+        for (const share of rows<Row & { share_id: string; ended_at: string | null }>(
+          store.replaced,
+          'vault_shares',
+          'share_id'
+        )) {
+          if (share.ended_at === null) endedShareIds.add(share.share_id);
+        }
+      }
+    }
+  }
+
+  const confirmationRequired = unreadableOwners.length > 0;
+  return {
+    scope: 'deployment',
+    status: confirmationRequired ? 'confirmation_required' : 'ready',
+    endedGrantIds: [...endedGrantIds].sort(),
+    endedShareIds: [...endedShareIds].sort(),
+    unboundReferenceIds: [...unboundReferenceIds].sort(),
+    preservedWithdrawalReferenceIds: [...preservedWithdrawalReferenceIds].sort(),
+    openHolderUseIds: [...openHolderUseIds].sort(),
+    excludedHostEpochs: [...epochMap.values()],
+    confirmationRequired,
+    unknownSince: confirmationRequired ? input.backupStartedAt : null,
+    unreadableOwners,
+  };
 }
 
 /** Both handles stay inside the caller's private restore. No key or decrypted value is needed. */
@@ -153,6 +410,18 @@ export function keepCurrentVault(
   const unbound: string[] = [];
   for (const item of rows<Item>(copy, 'vault_references', 'reference_id')) {
     const id = item.reference_id;
+    if (!ended(item) && options.endItem?.(item)) {
+      writeRestoredVaultRow(copy, 'vault_references', {
+        ...item,
+        status: 'revoked',
+        ended_at: options.now,
+        updated_at: options.now,
+        ended_reason: 'restore',
+        ended_by_json: JSON.stringify(restoreActor(options.restoreId)),
+      });
+      deleteVaultValue(copy, id);
+      continue;
+    }
     if (ended(item) || item.status === 'unbound') {
       deleteVaultValue(copy, id);
       if (!ended(item)) unbound.push(id);
@@ -175,4 +444,23 @@ export function keepCurrentVault(
     unbound.push(id);
   }
   return unbound;
+}
+
+/** Keeps share ending history across whole-deployment restore and ends every remaining active share. */
+export function keepShareHistory(
+  copy: StorageWriteTx,
+  replaced: StorageReadTx | null,
+  options: Restore
+) {
+  if (replaced) {
+    for (const live of rows<Row>(replaced, 'vault_shares', 'share_id')) {
+      const saved = copy.get<{ ended_at: string | null }>(
+        'SELECT ended_at FROM vault_shares WHERE share_id=?',
+        live.share_id
+      );
+      if (saved?.ended_at && (!live.ended_at || saved.ended_at <= live.ended_at)) continue;
+      writeRestoredVaultRow(copy, 'vault_shares', live);
+    }
+  }
+  endRestoredShares(copy, options.restoreId, options.now);
 }
