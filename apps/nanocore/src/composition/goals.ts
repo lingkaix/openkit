@@ -1,13 +1,17 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { createGoalCoordinator } from '../goals/goal-coordinator.js';
 import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from '../goals/goal-decisions.js';
 import { createGoalOperationImplementations } from '../goals/goal-operation-implementations.js';
 import { onThreadSettled } from '../history/gate-delivery.js';
 import type { CommandIntentCheck } from '../history/pending-request-operations.js';
+import { closedThreadsOf } from '../history/thread-access.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
+import { workspaceAuthority } from '../operation-admission.js';
+import { isCurrentDeploymentAdministrator } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
@@ -23,15 +27,30 @@ export function createGoalsModule(
 ): CoreModule & {
   readonly answerConversation: ReturnType<typeof createGoalCoordinator>['answerConversation'];
 } {
-  const { dataRoot, runtimeConfig } = services;
+  const { admission: operationAdmission, dataRoot, runtimeConfig } = services;
   const coordinator = createGoalCoordinator(services, gateway, turns, admission);
   let stopListening = () => {};
   // `approval.respond` has admitted the person; only the Goal decides whether the request still fits.
-  const approvable: CommandIntentCheck = async ({ workspaceId, requestId }) => {
+  const approvable: CommandIntentCheck = async ({ workspaceId, requestId }, actor) => {
+    const caller = await withWorkerWorkspaceMembership(
+      operationAdmission,
+      workspaceAuthority(operationAdmission, actor, workspaceId),
+      async (): Promise<StorageCaller> => {
+        const closed = await closedThreadsOf(operationAdmission, { kind: 'public', actor }, [
+          workspaceId,
+        ]);
+        return {
+          kind: 'user',
+          closed: closed ?? { threadIds: [], restrictedThreadIds: [], workspaceIds: [] },
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(operationAdmission, actor),
+        };
+      }
+    );
     await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       goalOperations.ops.approvable,
-      { workspaceId, pendingRequestId: requestId, caller: CORE_CALLER }
+      { workspaceId, pendingRequestId: requestId, caller }
     );
   };
   return {

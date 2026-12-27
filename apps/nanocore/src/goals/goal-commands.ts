@@ -2402,4 +2402,22 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       return null;
     },
   },
+  /** Whether this Goal currently holds a live delegation granted by the calling person. */
+  delegationActive: {
+    kind: 'read',
+    op: 'history.goal.delegation-active',
+    families: ['workspace'],
+    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => lookup.parse(payload),
+    validateOutput: (value: unknown) => z.boolean().parse(value),
+    authorize: (ctx: StorageReadContext, input: Lookup) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: (ctx: StorageReadContext, input: Lookup) => {
+      if (input.caller.kind !== 'user') return false;
+      const row = visibleGoal(ctx.tx, input, input.caller);
+      if (!row) return false;
+      const grant = resolveCurrentGoalDelegation(row, Date.now());
+      return grant !== null && grant.grantorUserId === input.caller.userId;
+    },
+  },
 });

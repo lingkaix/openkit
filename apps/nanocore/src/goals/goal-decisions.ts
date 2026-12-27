@@ -21,7 +21,7 @@ import {
 } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
+import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import {
   hasCardRelationViolation,
   hasOpenDescendants,
@@ -195,6 +195,13 @@ export function requireApprovableGoalRequest(
   dataRoot?: string
 ): GoalRow {
   const row = requireGoal(tx, gate, intent);
+  const goalThread = readThreadRow(
+    tx,
+    { kind: 'workspace', workspaceId: row.goal.workspaceId },
+    row.goal.threadId
+  )?.thread;
+  if (!goalThread || !mayReadThreadRecord(goalThread, reader))
+    throw new StorageOperationRefusalError('not_found');
   if (isClosed(row)) throw new StorageOperationRefusalError('goal_closed');
   if (intent.operation === COMPLETION_ACCEPTANCE) {
     if (
@@ -528,13 +535,20 @@ export function applyGoalDecision(
       : requireGoal(tx, gate, intent);
   if (isClosed(row)) return;
   const { goal } = row;
-  if (
-    approved &&
-    (gate.deciding_actor_id !== goal.responsibleUserId ||
-      reader?.kind !== 'user' ||
-      reader.userId !== gate.deciding_actor_id)
-  )
-    throw new StorageOperationRefusalError('forbidden');
+  if (reader) {
+    const goalThread = readThreadRow(
+      tx,
+      { kind: 'workspace', workspaceId: goal.workspaceId },
+      goal.threadId
+    )?.thread;
+    const mayDecide =
+      reader.kind === 'user' &&
+      reader.userId === gate.deciding_actor_id &&
+      !!goalThread &&
+      mayReadThreadRecord(goalThread, reader) &&
+      (gate.deciding_actor_id === goal.responsibleUserId || reader.isDeploymentAdministrator);
+    if (!mayDecide) throw new StorageOperationRefusalError('forbidden');
+  }
   const originalKey = `goal-decision:${gate.request_id}`;
   if (approved && intent.operation === COMPLETION_ACCEPTANCE) {
     if (!gate.deciding_actor_id) throw new StorageOperationRefusalError('recovery_required');

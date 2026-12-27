@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { afterAll, expect, it } from 'vitest';
 import { ok } from '../test-support/core-process.js';
+import { workerDelegation } from '../test-support/goal-work.js';
 import {
   arrangeGoalResult,
   arrangeGoals,
@@ -94,10 +95,22 @@ it('A-FLT-57: a new Goal wakes its Coordinator and only a person can approve its
 });
 
 it('Internal Role Tool Identity And Admission: the Coordinator prompt names Tools as the wire offers them', async () => {
-  const { provider, goalOf } = await arrangeGoals(() => ({ text: 'Nothing is due.' }));
-  await goalOf();
+  const { provider, goalOf, call, workspaceId } = await arrangeGoals(() => ({
+    text: 'Nothing is due.',
+  }));
+  const { address, read } = await goalOf();
   await expect.poll(() => provider.requests.length, patient).toBe(1);
-  expectPromptToolAgreement(provider.requests[0]!, [
+  const { goal } = await read();
+  ok(
+    await call('goal.intent.revise', {
+      ...address,
+      intent: goal.intent,
+      expectedRevision: goal.intentRevision,
+      delegation: workerDelegation(workspaceId, address.goalId),
+    })
+  );
+  await expect.poll(() => provider.requests.length, patient).toBe(2);
+  expectPromptToolAgreement(provider.requests[1]!, [
     CHANGE,
     'goal.graph',
     'agent.list',

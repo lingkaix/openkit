@@ -9,8 +9,8 @@ import { captureCoverageOf } from '../config/runtime-config.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { deliverOutcomes } from '../history/gate-delivery.js';
-import { closedThreadsOf } from '../history/thread-access.js';
-import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { closedThreadsOf, mayUseThread } from '../history/thread-access.js';
+import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { answerWithModel, refused, selectRoleModel } from '../internal-agents/assistant-answer.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
@@ -41,10 +41,14 @@ const COORDINATOR_ROLE_ID = 'goal-orchestrator';
 const NAME = 'The Goal Coordinator';
 const LIMITS = { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 120_000 } as const;
 
-/** What the Coordinator may do to its Goal. A person decides proposals, delegation, pause and completion. */
-const GOAL_OPERATIONS = [
+/** Read-only Goal tools available even in a read-only linked conversation. */
+const GOAL_READ_OPERATIONS = [
   'goal.read',
   'goal.graph',
+] as const satisfies readonly JsonOperationId[];
+
+/** Mutating Goal tools. A person decides proposals, delegation, pause and completion. */
+const GOAL_WRITE_OPERATIONS = [
   'goal.card.create',
   'goal.card.edit',
   'goal.card.cancel',
@@ -53,11 +57,17 @@ const GOAL_OPERATIONS = [
   'goal.completion.accept',
 ] as const satisfies readonly JsonOperationId[];
 
-/** What it may do as the responsible person. A shared Goal never reads the Memory of one person. */
-const KNOWLEDGE_OPERATIONS = [
-  'knowledge.ask',
-  'knowledge.tell',
+/** What the Coordinator may do to its Goal. A person decides proposals, delegation, pause and completion. */
+const GOAL_OPERATIONS = [
+  ...GOAL_READ_OPERATIONS,
+  ...GOAL_WRITE_OPERATIONS,
 ] as const satisfies readonly JsonOperationId[];
+
+const EMPTY_CLOSED_THREADS = {
+  threadIds: [] as string[],
+  restrictedThreadIds: [] as string[],
+  workspaceIds: [] as string[],
+};
 
 export type GoalCoordinator = ReturnType<typeof createGoalCoordinator>;
 
@@ -73,8 +83,98 @@ export function createGoalCoordinator(
   turnAdmission: TurnAdmission
 ) {
   const { admission, dataRoot, invoke, runtimeConfig, shutdown } = services;
-  /** The Turn that runs in the Thread of each Goal. */
-  const running = new Map<string, GoalTurn>();
+  /** The Turn that runs in the Thread of each Goal, paired with the acting person. */
+  const running = new Map<string, GoalTurn & { readonly actor: Actor }>();
+
+  /** Loads the current person caller with an explicit closed-Thread list (never missing). */
+  const callerOf = (actor: Actor, workspaceId: string): Promise<StorageCaller> =>
+    withWorkerWorkspaceMembership(
+      admission,
+      workspaceAuthority(admission, actor, workspaceId),
+      async () => {
+        const closed = await closedThreadsOf(admission, { kind: 'public', actor }, [workspaceId]);
+        return {
+          kind: 'user' as const,
+          closed: closed ?? EMPTY_CLOSED_THREADS,
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
+        };
+      }
+    );
+
+  const hasLiveDelegation = async (
+    { workspaceId, threadId, goalId }: Pick<GoalTurn, 'workspaceId' | 'threadId' | 'goalId'>,
+    caller: StorageCaller,
+    signal?: AbortSignal
+  ): Promise<boolean> =>
+    getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+      goalOperations.ops.delegationActive,
+      { workspaceId, threadId, goalId, caller },
+      { signal }
+    );
+
+  const knowledgeRights = (
+    actor: Actor,
+    workspaceId: string,
+    threadIds: readonly string[],
+    signal?: AbortSignal
+  ): Promise<{
+    readonly caller: StorageCaller;
+    readonly canReadKnowledge: boolean;
+    readonly canWrite: boolean;
+    readonly canWriteKnowledge: boolean;
+  }> =>
+    withWorkerWorkspaceMembership(
+      admission,
+      workspaceAuthority(admission, actor, workspaceId),
+      async () => {
+        const closed = await closedThreadsOf(admission, { kind: 'public', actor }, [workspaceId]);
+        const caller: StorageCaller = {
+          kind: 'user',
+          closed: closed ?? EMPTY_CLOSED_THREADS,
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
+        };
+        const canWriteWorkspace =
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'workspace.write',
+          }) !== null;
+        let canWrite = canWriteWorkspace;
+        if (canWrite) {
+          const history = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal };
+          for (const tid of new Set(threadIds)) {
+            const audience = await getThreadAudience(history, tid);
+            if (
+              !audience ||
+              !mayUseThread(
+                admission,
+                { kind: 'public', actor },
+                workspaceId,
+                audience,
+                'workspace.write'
+              )
+            ) {
+              canWrite = false;
+              break;
+            }
+          }
+        }
+        const canReadKnowledge =
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: false,
+            policyOperation: 'knowledge.read',
+          }) !== null;
+        const canWriteKnowledge =
+          canWrite &&
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'knowledge.write',
+          }) !== null;
+        return { caller, canReadKnowledge, canWrite, canWriteKnowledge };
+      }
+    );
 
   /**
    * On whose authority the Coordinator works by the facts of this moment. Throws when the responsible
@@ -104,16 +204,92 @@ export function createGoalCoordinator(
         const closed = await closedThreadsOf(admission, { kind: 'public', actor }, [workspaceId]);
         return {
           kind: 'user' as const,
-          ...(closed ? { closed } : {}),
+          closed: closed ?? EMPTY_CLOSED_THREADS,
           userId: actor.userId,
           isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
         };
       }
     );
 
-  // Reusing a prompt after a restriction can publish an earlier private read to a wider Thread.
-  async function currentReader(actor: Actor, workspaceId: string, before: StorageCaller) {
-    const reader = await requireAuthority(actor, workspaceId);
+  /**
+   * Authorizes a member for a linked Goal conversation. A read-only member who may run a Turn in
+   * the linked Thread and read the Goal gets status answers with zero writing Tools.
+   */
+  const requireConversationAuthority = (
+    actor: Actor,
+    workspaceId: string,
+    conversationThreadId: string,
+    goalThreadId: string,
+    signal?: AbortSignal
+  ): Promise<{
+    readonly caller: StorageCaller;
+    readonly canWrite: boolean;
+    readonly canReadKnowledge: boolean;
+    readonly canWriteKnowledge: boolean;
+  }> =>
+    withWorkerWorkspaceMembership(
+      admission,
+      workspaceAuthority(admission, actor, workspaceId),
+      async () => {
+        const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+        const allowed =
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'turn.run',
+          }) !== null &&
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: false,
+            policyOperation: 'llm.gateway.use',
+          }) !== null;
+        if (!allowed) throw new OperationError(code, message, status);
+        const history = { ...workspaceHistory(dataRoot, workspaceId, CORE_CALLER), signal };
+        const [conversationAudience, goalAudience] = await Promise.all([
+          getThreadAudience(history, conversationThreadId),
+          getThreadAudience(history, goalThreadId),
+        ]);
+        const entry = { kind: 'public' as const, actor };
+        if (
+          !conversationAudience ||
+          !goalAudience ||
+          !mayUseThread(admission, entry, workspaceId, conversationAudience, 'turn.run') ||
+          !mayUseThread(admission, entry, workspaceId, goalAudience, 'thread.read')
+        ) {
+          throw new OperationError(code, message, status);
+        }
+        const canWrite =
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'workspace.write',
+          }) !== null &&
+          mayUseThread(admission, entry, workspaceId, conversationAudience, 'workspace.write') &&
+          mayUseThread(admission, entry, workspaceId, goalAudience, 'workspace.write');
+        const canReadKnowledge =
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: false,
+            policyOperation: 'knowledge.read',
+          }) !== null;
+        const canWriteKnowledge =
+          canWrite &&
+          authorizeWorkspace(admission, actor, workspaceId, {
+            mutating: true,
+            policyOperation: 'knowledge.write',
+          }) !== null;
+        const closed = await closedThreadsOf(admission, entry, [workspaceId]);
+        return {
+          caller: {
+            kind: 'user' as const,
+            closed: closed ?? EMPTY_CLOSED_THREADS,
+            userId: actor.userId,
+            isDeploymentAdministrator: isCurrentDeploymentAdministrator(admission, actor),
+          },
+          canWrite,
+          canReadKnowledge,
+          canWriteKnowledge,
+        };
+      }
+    );
+
+  const assertNotNarrowed = (reader: StorageCaller, before: StorageCaller): StorageCaller => {
     if (
       mayReadLess(reader, before) ||
       (reader.kind === 'user' &&
@@ -126,6 +302,34 @@ export function createGoalCoordinator(
       throw new OperationError(code, message, status);
     }
     return reader;
+  };
+
+  // Reusing a prompt after a restriction can publish an earlier private read to a wider Thread.
+  async function currentReader(actor: Actor, workspaceId: string, before: StorageCaller) {
+    return assertNotNarrowed(await requireAuthority(actor, workspaceId), before);
+  }
+
+  async function currentConversationReader(
+    actor: Actor,
+    workspaceId: string,
+    conversationThreadId: string,
+    goalThreadId: string,
+    before: StorageCaller,
+    hadWrite: boolean,
+    signal?: AbortSignal
+  ) {
+    const next = await requireConversationAuthority(
+      actor,
+      workspaceId,
+      conversationThreadId,
+      goalThreadId,
+      signal
+    );
+    if (hadWrite && !next.canWrite) {
+      const { code, message, status } = WORKSPACE_ACCESS_DENIED;
+      throw new OperationError(code, message, status);
+    }
+    return assertNotNarrowed(next.caller, before);
   }
 
   /** Throws unless this Turn is the running Coordinator of an open Goal. */
@@ -219,7 +423,7 @@ export function createGoalCoordinator(
           return asCoordinator(id, value, request ?? requestId(id, 0), end);
         },
       });
-    const knowledgeTool = (id: JsonOperationId): AgentTool =>
+    const knowledgeTool = (id: 'knowledge.ask' | 'knowledge.tell'): AgentTool =>
       createOperationTool(id, {
         bound: ['workspaceId', 'threadId', 'turnId', 'requestId'],
         values: (_id, occurrence) => ({
@@ -228,14 +432,30 @@ export function createGoalCoordinator(
           turnId,
           requestId: requestId(id, occurrence),
         }),
-        invoke: (_id, value, end) =>
-          invoke(id, value, {
+        invoke: async (_id, value, end) => {
+          if (id === 'knowledge.tell') {
+            const rights = await knowledgeRights(
+              actor,
+              workspaceId,
+              [goal.threadId, outputThreadId],
+              end
+            );
+            if (!rights.canWriteKnowledge || !(await hasLiveDelegation(goal, rights.caller, end))) {
+              throw new OperationError(
+                'forbidden',
+                'Knowledge updates require an active Goal delegation and write permission.',
+                403
+              );
+            }
+          }
+          return invoke(id, value, {
             kind: 'public',
             actor,
             delivery: 'model',
             signal: end,
             queryContext: { threadId: outputThreadId, turnId },
-          }),
+          });
+        },
       });
 
     return { requestId, asCoordinator, goalTool, knowledgeTool };
@@ -250,6 +470,10 @@ export function createGoalCoordinator(
       threadId
     );
     const reader = await requireAuthority(actor, workspaceId);
+    const [rights, liveDelegation] = await Promise.all([
+      knowledgeRights(actor, workspaceId, [threadId], signal),
+      hasLiveDelegation(goal, reader, signal),
+    ]);
     const view = await asCoordinator('goal.read', {}, requestId('goal.read', 0), signal);
     const client = getCoreStorageClient(dataRoot);
     const recipient = { workspaceId, recipientThreadId: threadId, recipientTurnId: turnId };
@@ -302,7 +526,8 @@ export function createGoalCoordinator(
         : {}),
       tools: [
         ...GOAL_OPERATIONS.map(goalTool),
-        ...KNOWLEDGE_OPERATIONS.map(knowledgeTool),
+        ...(rights.canReadKnowledge ? [knowledgeTool('knowledge.ask')] : []),
+        ...(rights.canWriteKnowledge && liveDelegation ? [knowledgeTool('knowledge.tell')] : []),
         ...createGoalTaskTools(services, turnAdmission, {
           goal,
           actor,
@@ -369,7 +594,7 @@ export function createGoalCoordinator(
       workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
       turnId
     );
-    const coordinating = { workspaceId, threadId, goalId, turnId };
+    const coordinating = { workspaceId, threadId, goalId, turnId, actor };
     running.set(threadId, coordinating);
     turns.start(turn, workspaceHistory(dataRoot, workspaceId, person), {
       name: NAME,
@@ -381,11 +606,14 @@ export function createGoalCoordinator(
   }
 
   /** Stops the model call of a Turn that works for a Goal no more: nobody needs its answer. */
-  async function stopWhenEnded(turn: GoalTurn): Promise<void> {
+  async function stopWhenEnded(turn: GoalTurn & { readonly actor: Actor }): Promise<void> {
     try {
-      await requireRunning(turn, CORE_CALLER);
+      await requireRunning(turn, await callerOf(turn.actor, turn.workspaceId));
     } catch (error) {
-      if (error instanceof OperationError && error.code === 'goal_closed')
+      if (
+        error instanceof OperationError &&
+        (error.code === 'goal_closed' || error.code === 'not_found')
+      )
         await turns.interrupt(turn.turnId);
       else if (!shutdown.aborted)
         console.warn('A Coordinator could not be compared with its Goal.', error);
@@ -507,7 +735,17 @@ export function createGoalCoordinator(
   ) {
     const { workspaceId, goalId, goalThreadId, conversationThreadId, turnId, userMessage } = input;
     const { signal } = run;
-    const caller = await requireAuthority(actor, workspaceId);
+    const { caller, canWrite, canReadKnowledge, canWriteKnowledge } =
+      await requireConversationAuthority(
+        actor,
+        workspaceId,
+        conversationThreadId,
+        goalThreadId,
+        signal
+      );
+    const liveDelegation = canWriteKnowledge
+      ? await hasLiveDelegation({ workspaceId, threadId: goalThreadId, goalId }, caller, signal)
+      : false;
     const view = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
       goalOperations.ops.read,
@@ -544,6 +782,14 @@ export function createGoalCoordinator(
       cards: view.cards,
       pendingRequests: view.requests.filter((req) => req.state === 'pending'),
     });
+    const tools: AgentTool[] = [
+      ...GOAL_READ_OPERATIONS.map(goalTool),
+      ...(canWrite
+        ? GOAL_WRITE_OPERATIONS.filter((id) => id !== 'goal.completion.accept').map(goalTool)
+        : []),
+      ...(canReadKnowledge ? [knowledgeTool('knowledge.ask')] : []),
+      ...(canWriteKnowledge && liveDelegation ? [knowledgeTool('knowledge.tell')] : []),
+    ];
     return answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef: { kind: 'user', id: actor.userId },
@@ -555,20 +801,29 @@ export function createGoalCoordinator(
       }),
       systemPrompt: [
         assembleBuiltInSystemPrompt('goal-orchestrator'),
-        'You are answering a person directly in a linked Goal conversation Thread beside the work loop. Answer from the current board projection and active decisions; do not wait for Worker traffic. To record a new direction or propose a board change, write a decision entry or board change batch with revision checks.',
+        canWrite
+          ? 'You are answering a person directly in a linked Goal conversation Thread beside the work loop. Answer from the current board projection and active decisions; do not wait for Worker traffic. To record a new direction or propose a board change, write a decision entry or board change batch with revision checks.'
+          : 'You are answering a person directly in a read-only linked Goal conversation Thread beside the work loop. Answer status and board questions from the current board projection and active decisions without writing to the board or Knowledge.',
       ].join(' '),
       text: promptPayload,
-      tools: [
-        ...GOAL_OPERATIONS.filter((id) => id !== 'goal.completion.accept').map(goalTool),
-        ...KNOWLEDGE_OPERATIONS.map(knowledgeTool),
-      ],
+      tools,
       limits: LIMITS,
       assertCurrent: async () => {
-        await context.assertRules(await currentReader(actor, workspaceId, caller));
+        await context.assertRules(
+          await currentConversationReader(
+            actor,
+            workspaceId,
+            conversationThreadId,
+            goalThreadId,
+            caller,
+            canWrite,
+            signal
+          )
+        );
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code
-          ? refused(error.code, 'The person may no longer change this Workspace.')
+          ? refused(error.code, 'The person may no longer use this conversation.')
           : null,
       usage: {
         agentId: GOAL_COORDINATOR_AGENT_ID,
@@ -580,8 +835,8 @@ export function createGoalCoordinator(
   }
 
   const readers: AdmissionReaders = {
-    coordinatorGoal: ({ workspaceId, threadId, goalId, turnId }) =>
-      requireRunning({ workspaceId, threadId, goalId, turnId }, CORE_CALLER),
+    coordinatorGoal: async ({ actor, workspaceId, threadId, goalId, turnId }) =>
+      requireRunning({ workspaceId, threadId, goalId, turnId }, await callerOf(actor, workspaceId)),
   };
   return {
     readers,
