@@ -280,7 +280,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
   /**
    * Refuses a human continuation on a Goal Task Thread when the caller is not the Goal's
-   * responsible person, the Card or Task has ended, or the current approved Plan no longer grants
+   * responsible person, the Card or Task has ended, or the current delegation no longer grants
    * the chosen Agent, its setup rights, or the Task's declared resources.
    */
   async function checkGoalTaskContinuation(
@@ -382,7 +382,10 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         choices,
         facts,
       });
-      // A repeat hands a Turn over that the first request could not. Execution knows any other one.
+      // Reading a prior result is harmless. Handing a pending Turn to Execution still needs authority.
+      if (replayed && turn.status === 'pending') {
+        await checkGoalTaskContinuation(actor, workspaceId, threadId, facts.agentId);
+      }
       if (!replayed || turn.status === 'pending')
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
           ...request,
