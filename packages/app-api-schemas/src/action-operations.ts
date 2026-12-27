@@ -4,6 +4,9 @@ import {
   CatalogScopeSchema,
   ConnectorDigestSchema,
   ConnectorIdSchema,
+  GeneralConnectorAuthSchema,
+  GeneralConnectorDeclarationSchema,
+  GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
 import {
   WorkspaceMcpServerIdSchema,
@@ -68,6 +71,45 @@ const read = {
 } as const;
 
 export const ACTION_OPERATION_DEFINITIONS = {
+  'action.connector-check': {
+    ...read,
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
+    policyOperation: 'action.discover',
+    description:
+      'Compile and check one general HTTP-OpenAPI connector proposal without storing, contacting the external system, or granting access.',
+    inputSchema: z.strictObject({
+      workspaceId: WorkspaceIdSchema,
+      entryId: ConnectorIdSchema,
+      endpoint: GeneralConnectorEndpointSchema,
+      declaration: GeneralConnectorDeclarationSchema,
+    }),
+    outputSchema: z.strictObject({
+      proposalDigest: ConnectorDigestSchema,
+      declarationDigest: ConnectorDigestSchema,
+      entryId: ConnectorIdSchema,
+      endpoint: GeneralConnectorEndpointSchema,
+      authentication: GeneralConnectorAuthSchema,
+      catalogRevision: z.int().nonnegative().nullable(),
+      policyWrites: z.int().nonnegative().nullable(),
+      summary: z.string(),
+      actions: z.array(z.record(z.string(), z.json())),
+      versionHeadersToConfirm: z.array(
+        z.strictObject({
+          actionId: ActionIdSchema,
+          name: z.string(),
+          value: z.string(),
+          endpoint: GeneralConnectorEndpointSchema,
+        })
+      ),
+      currentSelection: z.record(z.string(), z.json()).nullable(),
+      diff: z.array(z.record(z.string(), z.json())),
+      affectedRestrictions: z.array(z.record(z.string(), z.json())),
+      selectionHeld: z.boolean(),
+      usableGrants: z.array(z.record(z.string(), z.json())),
+      activationSteps: z.array(z.record(z.string(), z.json())),
+      reviewChecks: z.array(z.string()),
+    }),
+  },
   'action.search': {
     ...read,
     policyOperation: 'action.discover',

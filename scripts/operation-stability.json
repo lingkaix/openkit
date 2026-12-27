@@ -5,6 +5,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "action.connector-check": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "action.describe": {
       "stability": "release-coupled",
       "state": "active"

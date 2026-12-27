@@ -25,17 +25,29 @@ import {
 } from './thread-command-operations.js';
 import { DEFAULT_THREAD_SEGMENTATION } from './thread-segmentation.js';
 
+/** Approval namespaces for external Action origins (disjoint from Light App slugs, which forbid `:`). */
+export const ACTION_APPROVAL_NAMESPACES = {
+  mcp: 'origin:mcp',
+  connector: 'origin:connector',
+} as const;
+
 /** What the request of an Action names. One request key asks for one approval, whoever sends it. */
 export interface ActionKey {
   readonly workspaceId: string;
   readonly appId: string;
   readonly requestId: string;
+  /** Defaults to `'action.call'` so existing write approval IDs remain identical. */
+  readonly operation?: 'action.call' | 'action.read' | undefined;
 }
 
 /** One exact Action that a person has to approve before Core runs it. */
 export interface AskForActionInput extends ThreadCommandRequest {
   readonly userId: string;
   readonly appId: string;
+  readonly operation?: 'action.call' | 'action.read' | undefined;
+  readonly requesterKind?: 'person' | 'worker' | undefined;
+  readonly workerTurnId?: string | null | undefined;
+  readonly workerAgentId?: string | null | undefined;
   readonly title: string;
   readonly description: string;
   readonly serverId: string;
@@ -46,8 +58,13 @@ export interface AskForActionInput extends ThreadCommandRequest {
 }
 
 /** The records of one approval. They follow from the key, so two equal calls cannot ask twice. */
-export function actionApprovalIds({ workspaceId, appId, requestId }: ActionKey) {
-  const name = ['action.call', workspaceId, appId, requestId];
+export function actionApprovalIds({
+  workspaceId,
+  appId,
+  requestId,
+  operation = 'action.call',
+}: ActionKey) {
+  const name = [operation, workspaceId, appId, requestId];
   const turnId = deriveEntityId('tu', name);
   return {
     threadId: deriveEntityId('th', name),
@@ -57,8 +74,25 @@ export function actionApprovalIds({ workspaceId, appId, requestId }: ActionKey) 
   };
 }
 
-const idsOf = ({ owner: { workspaceId }, appId, requestId }: AskForActionInput) =>
-  actionApprovalIds({ workspaceId, appId, requestId });
+/**
+ * Turn-end disposition rule shared with History (`M3 -> M6`, Open rules 1 & 5):
+ * - Unanswered Worker read approvals (`action.read`) ALWAYS end when the Turn ends because the
+ *   recipient is gone.
+ * - Pending Worker write approvals (`action.call`) survive normal Turn completion (`completed`)
+ *   and end on Turn failure (`failed`) or cancellation (`cancelled`).
+ */
+export function shouldEndActionApprovalOnTurnEnd(input: {
+  readonly operation: 'action.call' | 'action.read';
+  readonly requesterKind: 'person' | 'worker';
+  readonly turnOutcome: 'completed' | 'failed' | 'cancelled';
+}): boolean {
+  if (input.requesterKind !== 'worker') return false;
+  if (input.operation === 'action.read') return true;
+  return input.turnOutcome !== 'completed';
+}
+
+const idsOf = ({ owner: { workspaceId }, appId, requestId, operation }: AskForActionInput) =>
+  actionApprovalIds({ workspaceId, appId, requestId, operation });
 
 function requireApproval(tx: StorageReadTx, approvalId: string): GateRecord {
   const row = selectGateRow(tx, approvalId);
@@ -98,12 +132,29 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
       const userId = text(payload, 'userId');
       if (request.caller.kind !== 'user' || request.caller.userId !== userId)
         refuse('invalid_request', 'user');
-      const { intent, externallyInfluenced } = payload as Partial<AskForActionInput>;
+      const {
+        intent,
+        externallyInfluenced,
+        operation,
+        requesterKind,
+        workerTurnId,
+        workerAgentId,
+      } = payload as Partial<AskForActionInput>;
       if (typeof intent !== 'object') return refuse('invalid_request', 'intent');
+      if (operation !== undefined && operation !== 'action.call' && operation !== 'action.read') {
+        refuse('invalid_request', 'operation');
+      }
+      if (requesterKind !== undefined && requesterKind !== 'person' && requesterKind !== 'worker') {
+        refuse('invalid_request', 'requesterKind');
+      }
       return {
         ...request,
         userId,
         appId: text(payload, 'appId'),
+        ...(operation !== undefined ? { operation } : {}),
+        ...(requesterKind !== undefined ? { requesterKind } : {}),
+        ...(workerTurnId !== undefined ? { workerTurnId } : {}),
+        ...(workerAgentId !== undefined ? { workerAgentId } : {}),
         title: text(payload, 'title'),
         description: text(payload, 'description'),
         serverId: text(payload, 'serverId'),
@@ -162,6 +213,7 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
         start: true,
         captureCoverage: null,
       });
+      const op = input.operation ?? 'action.call';
       createGateInTx(ctx, {
         requestId: approvalId,
         workspaceId: owner.workspaceId,
@@ -169,7 +221,8 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
         raisingTurnId: turnId,
         requestItemId: itemId,
         kind: 'approval',
-        requesterKind: 'person',
+        requesterKind: input.requesterKind ?? 'person',
+        ...(input.workerAgentId ? { agentId: input.workerAgentId } : {}),
         responsibleUserId: userId,
         expectedGeneration: ctx.generation ?? refuse('recovery_required', 'workspace-generation'),
         expectedTurnRevision: revision,
@@ -177,7 +230,7 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
         approval: { kind: 'permission', title, description: input.description },
         call: {
           serverId: input.serverId,
-          toolName: 'action.call',
+          toolName: op,
           canonicalArgumentsJson: input.canonicalArgumentsJson,
           argumentsDigest: input.argumentsDigest,
         },

@@ -3,7 +3,9 @@ import type {
   OperationInput,
   OperationOutput,
 } from '@openkit/app-api-schemas';
+import { checkConnectorProposal } from '../catalog/connector-compiler.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
 import {
   type ActionCalls,
   actionNotFound,
@@ -133,6 +135,33 @@ export function createActionOperations(
   }
 
   return {
+    'action.connector-check': async (input, context) => {
+      if (!context.mayReadActions && !context.mayCallActions) {
+        throw new OperationError(
+          'forbidden',
+          'Caller is not permitted to check Action proposals in this Workspace.',
+          403
+        );
+      }
+      try {
+        const preview = checkConnectorProposal({
+          entryId: input.entryId,
+          endpoint: input.endpoint,
+          declaration: input.declaration,
+          allowLoopbackForTest: calls.externalRuntime.allowLoopbackForTest,
+        });
+        await context.recheckAdmission?.();
+        return JSON.parse(JSON.stringify(preview)) as OperationOutput<'action.connector-check'>;
+      } catch (error) {
+        if (error instanceof OperationError) throw error;
+        throw new OperationError(
+          'validation_failed',
+          error instanceof Error ? error.message : 'Invalid connector proposal.',
+          400,
+          { cause: error }
+        );
+      }
+    },
     'action.search': async (input, context) => ({
       items: await search(input, context),
     }),

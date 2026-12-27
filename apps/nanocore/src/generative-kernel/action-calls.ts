@@ -1,11 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import { isGeneralConnectorAction } from '@openkit/config-schema/action-declaration';
 import { ActorRefSchema, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
 import {
+  ACTION_APPROVAL_NAMESPACES,
   type ActionKey,
   actionApprovalIds,
   actionApprovalOperations,
@@ -16,6 +18,7 @@ import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext, ApprovalRequirement } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
+import { inspectGeneralConnectorGrant } from '../runtime/team-tool-credentials.js';
 import { requireMcpToolArguments } from '../runtime/team-tools.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -33,10 +36,13 @@ import {
 import {
   type ExternalActionRuntime,
   executeConnectorActionRead,
+  executeConnectorActionWrite,
   executeMcpActionRead,
   executeMcpActionWrite,
+  findPinnedConnectorAction,
   findPinnedMcpAction,
   isPersonActionCaller,
+  isWorkerConnectorActionCaller,
 } from './external-actions.js';
 
 type CallInput = OperationInput<'action.call'>;
@@ -50,10 +56,32 @@ type ConnectorKey = Extract<ReadInput['key'], { readonly origin: 'connector' }>;
 const ACTION_SERVER = 'openkit-actions';
 
 /**
- * Shared approval namespace for external MCP tool Actions.
- * Omitting scope and serverId keeps approval identity equal to the `(workspaceId, requestId)` receipt.
+ * Shared approval namespaces for external Action origins.
+ * Omitting scope and serverId/entryId keeps approval identity equal to the `(workspaceId, requestId)` receipt.
  */
-const MCP_ACTION_APPROVAL_APP_ID = 'origin:mcp';
+const MCP_ACTION_APPROVAL_APP_ID = ACTION_APPROVAL_NAMESPACES.mcp;
+const CONNECTOR_ACTION_APPROVAL_APP_ID = ACTION_APPROVAL_NAMESPACES.connector;
+
+/** Bound facts invalidated when ANY single fact changes between ask and execution. */
+const ApprovalBindingSchema = z
+  .strictObject({
+    version: z.string(),
+    bindingRevision: z.int().nonnegative(),
+    endpoint: z.string().nullable().optional(),
+    accountId: z.string().nullable().optional(),
+    starterUserId: z.string().nullable().optional(),
+    workerTurnId: z.string().nullable().optional(),
+    credentialVersions: z
+      .array(
+        z.strictObject({
+          grantId: z.string(),
+          field: z.string(),
+          secretVersion: z.int().nonnegative(),
+        })
+      )
+      .optional(),
+  })
+  .optional();
 
 /** What the one who asked was signed in with. It names a Token and never holds its value. */
 const CredentialSchema = z.strictObject({
@@ -66,12 +94,13 @@ const CredentialSchema = z.strictObject({
 });
 
 /**
- * Who asked, and under which Policy state. The approved call runs only while both still hold.
- * External MCP writes store `conditions: []` when admission asked by default under the shipped
- * Policy without an authored `require_approval` statement; Light App approvals require at least one.
+ * Who asked, under which Policy state, and bound to which exact target/credential facts.
+ * External MCP/connector writes store `conditions: []` when admission asked by default under the
+ * shipped Policy without an authored `require_approval` statement; Light App approvals and read
+ * approvals require at least one authored Policy condition.
  */
 const IntentSchema = z.strictObject({
-  operation: z.literal('action.call'),
+  operation: z.enum(['action.call', 'action.read']),
   requester: z.strictObject({
     actorRef: ActorRefSchema,
     credential: CredentialSchema,
@@ -80,19 +109,23 @@ const IntentSchema = z.strictObject({
     policyWrites: z.int().nonnegative(),
     conditions: z.array(z.strictObject({ id: z.string(), digest: z.string() })),
   }),
+  binding: ApprovalBindingSchema,
 });
 
 /**
- * Parses one stored Action approval intent together with its call origin. Light App approvals
- * require at least one Policy condition; external MCP writes allow an empty list when admission
- * asked by default under the shipped Policy.
+ * Parses one stored Action approval intent together with its call origin. Light App approvals and
+ * read approvals require at least one Policy condition; external MCP/connector writes allow an
+ * empty list when admission asked by default under the shipped Policy.
  */
 function readGovernedIntent(governedIntent: unknown, origin: CallInput['key']['origin']) {
   const parsed = IntentSchema.parse(governedIntent);
-  if (origin !== 'mcp' && parsed.requirement.conditions.length === 0) {
+  if (
+    (parsed.operation === 'action.read' || (origin !== 'mcp' && origin !== 'connector')) &&
+    parsed.requirement.conditions.length === 0
+  ) {
     throw new OperationError(
       'invalid_approval',
-      'An App Action approval requires at least one Policy condition.',
+      'This Action approval requires at least one Policy condition.',
       409
     );
   }
@@ -101,7 +134,8 @@ function readGovernedIntent(governedIntent: unknown, origin: CallInput['key']['o
 
 /** Tells whether an approval is about an Action that this owner runs, and not a call of a Worker. */
 export const isActionApproval = ({ serverId, governedIntent }: GateRecord): boolean =>
-  serverId === ACTION_SERVER && governedIntent?.operation === 'action.call';
+  serverId === ACTION_SERVER &&
+  (governedIntent?.operation === 'action.call' || governedIntent?.operation === 'action.read');
 
 export const actionNotFound = () =>
   new OperationError(
@@ -140,6 +174,31 @@ export const mcpActionApprovalWords = (serverId: string, toolName: string, purpo
   description: `An agent asks to run ${quoted(toolName, 80)} on the external server ${quoted(serverId, 80)} once, with exactly the values of this request. OpenKit cannot undo this change. The server describes it as ${quoted(purpose, 512)}`,
 });
 
+/** What a person reads before deciding about one external HTTP Connector Action call. */
+export const connectorActionApprovalWords = (input: {
+  readonly entryId: string;
+  readonly actionId: string;
+  readonly purpose: string;
+  readonly effect?: 'read' | 'write' | undefined;
+  readonly endpoint?: string | undefined;
+  readonly accountId?: string | undefined;
+}) => {
+  const isRead = input.effect === 'read';
+  const where = [
+    input.endpoint ? `at ${quoted(input.endpoint, 120)}` : null,
+    input.accountId ? `for account ${quoted(input.accountId, 80)}` : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const undoNote = isRead
+    ? 'Policy requires approval before contacting this external system.'
+    : 'OpenKit cannot undo this change.';
+  return {
+    title: `${isRead ? 'Read' : 'Run'} Action ${quoted(input.actionId, 80)} on connector ${quoted(input.entryId, 80)}`,
+    description: `An agent asks to ${isRead ? 'read via' : 'run'} ${quoted(input.actionId, 80)} on connector ${quoted(input.entryId, 80)}${where ? ` ${where}` : ''} once, with exactly the values of this request. ${undoNote} The connector describes it as ${quoted(input.purpose, 512)}`,
+  };
+};
+
 /** The same call for the storage of its App. */
 function appCall(input: CallInput): ActionCall {
   const { key, workspaceId, requestId, version, bindingRevision } = input;
@@ -155,16 +214,37 @@ function appCall(input: CallInput): ActionCall {
   };
 }
 
-/** Approval and serialization key for a mutating Action call. */
-function approvalKeyFor(input: CallInput): ActionKey {
+/** Approval and serialization key for a mutating Action call or an approval-gated read. */
+function approvalKeyFor(
+  input: {
+    readonly workspaceId: string;
+    readonly key: CallInput['key'];
+    readonly requestId: string;
+  },
+  operation: 'action.call' | 'action.read' = 'action.call'
+): ActionKey {
   if (input.key.origin === 'app') {
-    return { workspaceId: input.workspaceId, appId: input.key.appId, requestId: input.requestId };
+    return {
+      workspaceId: input.workspaceId,
+      appId: input.key.appId,
+      requestId: input.requestId,
+      operation,
+    };
   }
   if (input.key.origin === 'mcp') {
     return {
       workspaceId: input.workspaceId,
       appId: MCP_ACTION_APPROVAL_APP_ID,
       requestId: input.requestId,
+      operation,
+    };
+  }
+  if (input.key.origin === 'connector') {
+    return {
+      workspaceId: input.workspaceId,
+      appId: CONNECTOR_ACTION_APPROVAL_APP_ID,
+      requestId: input.requestId,
+      operation,
     };
   }
   throw actionNotFound();
@@ -287,9 +367,9 @@ export function createActionCalls(
     );
   }
 
-  /** Replays or refuses an external MCP write from its unified `capability_calls` receipt. */
-  async function replyFromMcpReceipt(
-    input: CallInput & { readonly key: McpKey },
+  /** Replays or refuses an external MCP or Connector write from its unified `capability_calls` receipt. */
+  async function replyFromExternalReceipt(
+    input: CallInput & { readonly key: McpKey | ConnectorKey },
     context: AdmittedOperationContext
   ): Promise<CallOutput | null> {
     const found = await findActionReceiptOffMain(
@@ -300,7 +380,10 @@ export function createActionCalls(
     if (
       !isDeepStrictEqual(found.receipt.targetKey, input.key) ||
       found.receipt.argumentsDigest !== `sha256:${sha256CanonicalJson(input.arguments)}` ||
-      !isDeepStrictEqual(found.receipt.actorRef, context.actorRef)
+      !isDeepStrictEqual(found.receipt.actorRef, context.actorRef) ||
+      (found.receipt.version !== undefined && found.receipt.version !== input.version) ||
+      (found.receipt.bindingRevision !== undefined &&
+        found.receipt.bindingRevision !== input.bindingRevision)
     ) {
       throw new OperationError(
         'idempotency_key_conflict',
@@ -385,9 +468,9 @@ export function createActionCalls(
       approval.disposition === 'approved-executed' ||
       approval.disposition === 'outcome-unknown'
     ) {
-      if (input.key.origin === 'mcp') {
-        const replayed = await replyFromMcpReceipt(
-          input as CallInput & { readonly key: McpKey },
+      if (input.key.origin === 'mcp' || input.key.origin === 'connector') {
+        const replayed = await replyFromExternalReceipt(
+          input as CallInput & { readonly key: McpKey | ConnectorKey },
           context
         );
         if (replayed) return replayed;
@@ -400,12 +483,16 @@ export function createActionCalls(
     throw withoutResult(approval);
   }
 
-  /** Asks the person of the caller to approve this call. Equal calls share one approval. */
+  /** Asks the person of the caller to approve this call or gated read. Equal calls share one approval. */
   async function ask(
-    input: CallInput,
+    input: CallInput | (ReadInput & { readonly requestId: string }),
     words: ReturnType<typeof actionApprovalWords>,
     context: AdmittedOperationContext,
-    requirement: ApprovalRequirement
+    requirement: ApprovalRequirement,
+    options?: {
+      readonly operation?: 'action.call' | 'action.read' | undefined;
+      readonly binding?: z.infer<typeof ApprovalBindingSchema> | undefined;
+    }
   ): Promise<GateRecord> {
     if (context.kind !== 'public')
       throw new OperationError(
@@ -413,17 +500,19 @@ export function createActionCalls(
         'A person has to approve this Action, and only a call of that person can ask for it.',
         403
       );
+    const operation = options?.operation ?? 'action.call';
     // The approval can outlive a browser session. The membership of the person decides then.
     const { sessionId: _session, selfMemoryAccess: _memory, ...credential } = context.actor;
     const intent = readGovernedIntent(
       {
-        operation: 'action.call',
+        operation,
         requester: { actorRef: context.actorRef, credential },
         requirement,
+        ...(options?.binding ? { binding: options.binding } : {}),
       },
       input.key.origin
     );
-    const { workspaceId, appId, requestId } = approvalKeyFor(input);
+    const { workspaceId, appId, requestId } = approvalKeyFor(input, operation);
     const target = await workspaceTarget(dataRoot, workspaceId, {
       access: 'write',
       signal: context.signal,
@@ -438,6 +527,7 @@ export function createActionCalls(
         caller: context.caller,
         contentRoot: mount.root,
         requestId,
+        operation,
         actor: context.actorRef,
         authentication: context.authentication ?? null,
         ingress: context.ingress,
@@ -447,7 +537,9 @@ export function createActionCalls(
         serverId: ACTION_SERVER,
         canonicalArgumentsJson: canonicalJsonText(input),
         argumentsDigest: sha256CanonicalJson(input),
-        ...(input.key.origin === 'mcp' ? { externallyInfluenced: true } : {}),
+        ...(input.key.origin === 'mcp' || input.key.origin === 'connector'
+          ? { externallyInfluenced: true }
+          : {}),
         intent,
       },
       { signal: context.signal }
@@ -496,9 +588,12 @@ export function createActionCalls(
   ): Promise<CallOutput> {
     if (!isPersonActionCaller(context)) throw actionNotFound();
     const requirement = context.approvalRequirement;
-    // Proves admission decided for this write; not a rule that writes always ask. In a future
-    // release a Policy may allow a write without confirmation explicitly, while an absent decision stays a fault.
-    if (!requirement) {
+    const writeExceptionVerified =
+      (context as AdmittedOperationContext & { readonly actionWriteExceptionVerified?: boolean })
+        .actionWriteExceptionVerified === true;
+    // Proves admission decided for this write. Only M2's scoped Policy exception statement can
+    // waive default confirmation; an absent decision always fails closed.
+    if (!requirement && !writeExceptionVerified) {
       throw new OperationError(
         'internal_error',
         'Admission did not supply an approval decision for this external MCP write.',
@@ -506,7 +601,7 @@ export function createActionCalls(
       );
     }
     // Receipt check runs FIRST so a finished or running call is never asked again.
-    const fromReceipt = await replyFromMcpReceipt(input, context);
+    const fromReceipt = await replyFromExternalReceipt(input, context);
     if (fromReceipt) return fromReceipt;
     const asked = await findApproval(approvalKeyFor(input));
     if (asked) return await resultOf(asked, input, context);
@@ -521,33 +616,230 @@ export function createActionCalls(
       }
       throw error;
     }
+    if (!requirement && writeExceptionVerified) {
+      return await executeMcpActionWrite(
+        resolvedExternalRuntime,
+        input,
+        current,
+        activeMcpWriteKeys
+      );
+    }
     const words = mcpActionApprovalWords(
       resolved.serverId,
       resolved.tool.name,
       resolved.description.purpose
     );
-    return await resultOf(await ask(input, words, current, requirement), input, current);
+    return await resultOf(
+      await ask(input, words, current, requirement!, {
+        operation: 'action.call',
+        binding: {
+          version: resolved.version,
+          bindingRevision: resolved.bindingRevision,
+          endpoint: resolved.endpoint,
+        },
+      }),
+      input,
+      current
+    );
+  }
+
+  async function callConnector(
+    input: CallInput & { readonly key: ConnectorKey },
+    context: AdmittedOperationContext
+  ): Promise<CallOutput> {
+    const isPerson = isPersonActionCaller(context);
+    const isWorker = isWorkerConnectorActionCaller(context);
+    if (!isPerson && !isWorker) throw actionNotFound();
+    const requirement = context.approvalRequirement;
+    const writeExceptionVerified =
+      (context as AdmittedOperationContext & { readonly actionWriteExceptionVerified?: boolean })
+        .actionWriteExceptionVerified === true;
+    if (!requirement && !writeExceptionVerified) {
+      throw new OperationError(
+        'internal_error',
+        'Admission did not supply an approval decision for this external connector write.',
+        500
+      );
+    }
+    const fromReceipt = await replyFromExternalReceipt(input, context);
+    if (fromReceipt) return fromReceipt;
+    const asked = await findApproval(approvalKeyFor(input));
+    if (asked) return await resultOf(asked, input, context);
+    const current = underRequirement(context, requirement);
+    const resolved = await findPinnedConnectorAction(resolvedExternalRuntime, input, current);
+    if (
+      !resolved ||
+      !isGeneralConnectorAction(resolved.pin) ||
+      resolved.pin.action.effect !== 'write'
+    ) {
+      throw actionNotFound();
+    }
+    const audience = isWorker ? 'workers' : 'people';
+    const grantInfo = await inspectGeneralConnectorGrant(
+      dataRoot,
+      resolvedExternalRuntime.vault,
+      resolved.pin,
+      audience
+    );
+    if (!grantInfo.usable) throw actionNotFound();
+
+    if (!requirement && writeExceptionVerified) {
+      return await executeConnectorActionWrite(
+        resolvedExternalRuntime,
+        input,
+        current,
+        activeMcpWriteKeys
+      );
+    }
+    const words = connectorActionApprovalWords({
+      entryId: resolved.pin.key.entryId,
+      actionId: resolved.pin.key.actionId,
+      purpose: resolved.pin.action.purpose,
+      effect: 'write',
+      endpoint: resolved.pin.connection.endpoint,
+      accountId: resolved.pin.connection.accountId,
+    });
+    return await resultOf(
+      await ask(input, words, current, requirement!, {
+        operation: 'action.call',
+        binding: {
+          version: resolved.pin.version,
+          bindingRevision: resolved.pin.bindingRevision,
+          endpoint: resolved.pin.connection.endpoint,
+          accountId: resolved.pin.connection.accountId,
+          ...(grantInfo.grantId && grantInfo.secretVersion !== null
+            ? {
+                credentialVersions: [
+                  {
+                    grantId: grantInfo.grantId,
+                    field:
+                      resolved.pin.authentication.kind === 'header'
+                        ? resolved.pin.authentication.headerName
+                        : 'none',
+                    secretVersion: grantInfo.secretVersion,
+                  },
+                ],
+              }
+            : {}),
+        },
+      }),
+      input,
+      current
+    );
   }
 
   /**
-   * Runs the call that a person just approved. The one who asked is admitted again as now, and the
-   * conditions must be the ones that the person approved under.
+   * Runs the call or gated read that a person just approved. Every bound fact (principal, Policy
+   * revision & conditions, endpoint, accountId, credential secretVersion, version, bindingRevision)
+   * is rechecked before any outside contact.
    */
   const runApproved: CapturedCall = async (approval) => {
     try {
       const parsedInput = JSON.parse(approval.canonicalArgumentsJson ?? 'null') as CallInput;
-      const { requester, requirement } = readGovernedIntent(
+      const { operation, requester, requirement, binding } = readGovernedIntent(
         approval.governedIntent,
         parsedInput?.key?.origin
       );
+      if (operation === 'action.read') {
+        const runRead = createOperationEngine(
+          {
+            'action.read': async (input: ReadInput, context: AdmittedOperationContext) => {
+              const current = underRequirement(context, requirement);
+              if (binding) {
+                if (
+                  input.version !== binding.version ||
+                  input.bindingRevision !== binding.bindingRevision
+                ) {
+                  throw actionNotFound();
+                }
+              }
+              if (input.key.origin === 'mcp') {
+                return await executeMcpActionRead(
+                  resolvedExternalRuntime,
+                  input as ReadInput & { readonly key: McpKey },
+                  current
+                );
+              }
+              if (input.key.origin === 'connector') {
+                return await executeConnectorActionRead(
+                  resolvedExternalRuntime,
+                  input as ReadInput & { readonly key: ConnectorKey },
+                  current
+                );
+              }
+              throw actionNotFound();
+            },
+          },
+          owner
+        );
+        const output = await runRead('action.read', parsedInput as unknown as ReadInput, {
+          kind: 'public',
+          actor: requester.credential,
+          delivery: 'model',
+        });
+        return {
+          disposition: 'approved-executed',
+          reason: null,
+          result: { result: output.result },
+        };
+      }
       const run = createOperationEngine(
         {
           'action.call': async (input: CallInput, context: AdmittedOperationContext) => {
             const current = underRequirement(context, requirement);
             if (input.key.origin === 'mcp') {
+              if (binding?.endpoint) {
+                const fresh = await findPinnedMcpAction(
+                  resolvedExternalRuntime,
+                  input as CallInput & { readonly key: McpKey },
+                  current
+                );
+                if (!fresh || fresh.endpoint !== binding.endpoint) throw actionNotFound();
+              }
               return await executeMcpActionWrite(
                 resolvedExternalRuntime,
                 input as CallInput & { readonly key: McpKey },
+                current,
+                activeMcpWriteKeys
+              );
+            }
+            if (input.key.origin === 'connector') {
+              if (binding) {
+                const fresh = await findPinnedConnectorAction(
+                  resolvedExternalRuntime,
+                  input as CallInput & { readonly key: ConnectorKey },
+                  current
+                );
+                if (!fresh || !isGeneralConnectorAction(fresh.pin)) throw actionNotFound();
+                if (
+                  (binding.endpoint && fresh.pin.connection.endpoint !== binding.endpoint) ||
+                  (binding.accountId && fresh.pin.connection.accountId !== binding.accountId) ||
+                  fresh.pin.version !== binding.version ||
+                  fresh.pin.bindingRevision !== binding.bindingRevision
+                ) {
+                  throw actionNotFound();
+                }
+                if (binding.credentialVersions && binding.credentialVersions.length > 0) {
+                  const audience = isWorkerConnectorActionCaller(current) ? 'workers' : 'people';
+                  const liveGrant = await inspectGeneralConnectorGrant(
+                    dataRoot,
+                    resolvedExternalRuntime.vault,
+                    fresh.pin,
+                    audience
+                  );
+                  const expected = binding.credentialVersions[0]!;
+                  if (
+                    !liveGrant.usable ||
+                    liveGrant.grantId !== expected.grantId ||
+                    liveGrant.secretVersion !== expected.secretVersion
+                  ) {
+                    throw actionNotFound();
+                  }
+                }
+              }
+              return await executeConnectorActionWrite(
+                resolvedExternalRuntime,
+                input as CallInput & { readonly key: ConnectorKey },
                 current,
                 activeMcpWriteKeys
               );
@@ -566,9 +858,9 @@ export function createActionCalls(
       return {
         disposition: 'approved-executed',
         reason: null,
-        // External MCP write results stay in capability_calls receipts, never in pending_requests.
+        // External MCP and connector write results stay in capability_calls receipts, never in pending_requests.
         result:
-          parsedInput?.key?.origin === 'mcp'
+          parsedInput?.key?.origin === 'mcp' || parsedInput?.key?.origin === 'connector'
             ? null
             : (output.result as Readonly<Record<string, unknown>>),
       };
@@ -586,6 +878,57 @@ export function createActionCalls(
   return {
     externalRuntime: resolvedExternalRuntime,
     read: async (input: ReadInput, context: AdmittedOperationContext): Promise<ReadOutput> => {
+      // Open rule 1: when Policy requires approval for a read, wait before any outside contact.
+      if (
+        context.approvalRequirement &&
+        (input.key.origin === 'mcp' || input.key.origin === 'connector')
+      ) {
+        const readRequestId = sha256CanonicalJson({
+          op: 'action.read',
+          workspaceId: input.workspaceId,
+          actor: context.actorRef,
+          input,
+        }).slice(0, 36);
+        const key = approvalKeyFor({ ...input, requestId: readRequestId }, 'action.read');
+        const asked = await findApproval(key);
+        if (asked) {
+          if (
+            asked.state === 'resolved' &&
+            asked.resolution === 'granted' &&
+            asked.disposition === 'approved-executed'
+          ) {
+            // Re-run disclosure check before returning.
+            await context.recheckAdmission?.();
+          } else {
+            throw withoutResult(asked);
+          }
+        } else {
+          const words =
+            input.key.origin === 'mcp'
+              ? mcpActionApprovalWords(
+                  input.key.serverId,
+                  input.key.toolName,
+                  'Approval-gated read'
+                )
+              : connectorActionApprovalWords({
+                  entryId: input.key.entryId,
+                  actionId: input.key.actionId,
+                  purpose: 'Approval-gated read',
+                  effect: 'read',
+                });
+          const created = await ask(
+            { ...input, requestId: readRequestId },
+            words,
+            context,
+            context.approvalRequirement,
+            {
+              operation: 'action.read',
+              binding: { version: input.version, bindingRevision: input.bindingRevision },
+            }
+          );
+          throw withoutResult(created);
+        }
+      }
       if (input.key.origin === 'mcp') {
         return await executeMcpActionRead(
           resolvedExternalRuntime,
@@ -607,7 +950,7 @@ export function createActionCalls(
         if (!isPersonActionCaller(context)) throw actionNotFound();
         const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
         if (activeMcpWriteKeys.has(inFlightKey)) {
-          const replayed = await replyFromMcpReceipt(
+          const replayed = await replyFromExternalReceipt(
             input as CallInput & { readonly key: McpKey },
             context
           ).catch(asUnknownAction);
@@ -615,6 +958,22 @@ export function createActionCalls(
         }
         return await inTurn(approvalKeyFor(input), () =>
           callMcp(input as CallInput & { readonly key: McpKey }, context)
+        ).catch(asUnknownAction);
+      }
+      if (input.key.origin === 'connector') {
+        if (!isPersonActionCaller(context) && !isWorkerConnectorActionCaller(context)) {
+          throw actionNotFound();
+        }
+        const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
+        if (activeMcpWriteKeys.has(inFlightKey)) {
+          const replayed = await replyFromExternalReceipt(
+            input as CallInput & { readonly key: ConnectorKey },
+            context
+          ).catch(asUnknownAction);
+          if (replayed) return replayed;
+        }
+        return await inTurn(approvalKeyFor(input), () =>
+          callConnector(input as CallInput & { readonly key: ConnectorKey }, context)
         ).catch(asUnknownAction);
       }
       return await inTurn(approvalKeyFor(input), () => callApp(input, context)).catch(
