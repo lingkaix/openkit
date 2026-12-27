@@ -160,6 +160,8 @@ import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
+  FileWorkerDerivedTextInput,
+  FileWorkerDerivedTextOutcome,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerMatchedHistoryItem,
@@ -702,20 +704,26 @@ function* derivedTextParts(text: string): Generator<Buffer> {
 /** The disk or the process has no room for the file. A name that is taken counts as no room, too. */
 const NO_ROOM = ['ENOSPC', 'EDQUOT', 'EFBIG', 'EMFILE', 'ENFILE', 'EEXIST'];
 
-async function writeDerivedText(
-  request: Extract<FileWorkerRequest, { kind: 'write-derived-text' }>
+/** Writes and verifies one derived text file inside an already-created private directory. */
+async function writeOneDerivedText(
+  directory: string,
+  file: FileWorkerDerivedTextInput,
+  deadlineAt: number,
+  signal: AbortSignal
 ): Promise<void> {
+  signal.throwIfAborted();
+  if (Date.now() > deadlineAt)
+    throw new WorkerTaskError('storage_capacity_unavailable', 'The write took too long.');
   const digest = createHash('sha256');
   let written = 0;
   try {
-    await makePrivateTreeDirectory(request.directory);
     await writePrivateTreeFile({
-      path: join(request.directory, request.name),
-      source: Readable.from(derivedTextParts(request.text), { objectMode: true, highWaterMark: 1 }),
-      signal: new AbortController().signal,
+      path: join(directory, file.name),
+      source: Readable.from(derivedTextParts(file.text), { objectMode: true, highWaterMark: 1 }),
+      signal,
       cancellationMessage: 'The write of a derived text was stopped.',
       onChunk: (bytes) => {
-        if (Date.now() > request.deadlineAt)
+        if (Date.now() > deadlineAt)
           throw new WorkerTaskError('storage_capacity_unavailable', 'The write took too long.');
         digest.update(bytes);
       },
@@ -723,10 +731,26 @@ async function writeDerivedText(
         written += count;
       },
       validate: () => {
-        if (written !== request.byteLength || digest.digest('hex') !== request.contentDigest)
+        if (written !== file.byteLength || digest.digest('hex') !== file.contentDigest)
           throw new WorkerTaskError('conflict', 'The text is not the one that was named.');
       },
     });
+  } catch (error) {
+    if (signal.aborted) throw signal.reason ?? error;
+    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.', {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+async function writeDerivedText(
+  request: Extract<FileWorkerRequest, { kind: 'write-derived-text' }>
+): Promise<void> {
+  try {
+    await makePrivateTreeDirectory(request.directory);
   } catch (error) {
     if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
       throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.', {
@@ -735,6 +759,54 @@ async function writeDerivedText(
     }
     throw error;
   }
+  await writeOneDerivedText(
+    request.directory,
+    request,
+    request.deadlineAt,
+    new AbortController().signal
+  );
+}
+
+async function writeDerivedTexts(
+  request: Extract<FileWorkerRequest, { kind: 'write-derived-texts' }>,
+  signal: AbortSignal
+): Promise<{ readonly results: readonly FileWorkerDerivedTextOutcome[] }> {
+  signal.throwIfAborted();
+  if (request.files.length === 0) return { results: [] };
+  try {
+    await makePrivateTreeDirectory(request.directory);
+  } catch (error) {
+    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
+      return {
+        results: request.files.map(() => ({
+          ok: false as const,
+          code: 'storage_capacity_unavailable' as const,
+        })),
+      };
+    }
+    throw error;
+  }
+  const results: FileWorkerDerivedTextOutcome[] = [];
+  for (let index = 0; index < request.files.length; index++) {
+    signal.throwIfAborted();
+    const file = request.files[index]!;
+    try {
+      await writeOneDerivedText(request.directory, file, request.deadlineAt, signal);
+      results.push({ ok: true });
+    } catch (error) {
+      if (signal.aborted) throw signal.reason ?? error;
+      if (error instanceof WorkerTaskError && error.code === 'storage_capacity_unavailable') {
+        results.push({ ok: false, code: 'storage_capacity_unavailable' });
+      } else {
+        throw error;
+      }
+    }
+    if (index % 16 === 15) {
+      await setImmediate();
+      signal.throwIfAborted();
+    }
+  }
+  return { results };
 }
 
 async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Promise<Buffer> {
@@ -1543,6 +1615,9 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
     case 'write-derived-text':
       await writeDerivedText(request);
       return { ok: true };
+
+    case 'write-derived-texts':
+      return writeDerivedTexts(request, signal);
 
     case 'remove-derived-tree':
       await removePrivateTree(request.path);

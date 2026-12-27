@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -203,4 +203,187 @@ it('refuses a person who is no member, a foreign cursor and Knowledge of the ser
   expect(
     await call('knowledge.retrieval', { query: 'ferry', sourceScope: 'server' })
   ).toMatchObject({ status: 403 });
+});
+
+it('pages many matching results without gaps or repeats and omits pages withdrawn between pages', async () => {
+  const { id: restrictedThreadId } = ok(
+    await call('thread.create', { name: 'Cedar notes', visibility: 'workspace' })
+  );
+  const { source: cedarSource } = ok(
+    await call('knowledge.source.register', {
+      kind: 'transcript',
+      title: 'Cedar transcript',
+      content: 'Cedar archive inventory record.',
+      originatingThreadId: restrictedThreadId,
+    })
+  );
+  const citesCedar = (bytes: string) =>
+    bytes.replace(
+      'sources: []',
+      `sources: ${JSON.stringify([{ resource: `source:${cedarSource.id}@${cedarSource.contentDigest}` }])}`
+    );
+
+  // Create 20 open pages (6 high-relevance pages first, 14 lower-relevance pages after) plus 5
+  // lower-relevance pages citing the thread so we can page across 25 matches and withdraw tail
+  // pages between pages 1 and 2 without inverting the keyset score boundary.
+  const expectedAll: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const id = `cedar-open-${String(i).padStart(2, '0')}`;
+    expectedAll.push(id);
+    const body =
+      i < 6
+        ? `Cedar archive cedar archive cedar archive priority cedar archive note ${i}.`
+        : `Cedar archive baseline record number ${i} with ordinary filler words for length.`;
+    await write(id, `Cedar Open ${i}`, body);
+  }
+  const citedIds: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const id = `cedar-cited-${String(i).padStart(2, '0')}`;
+    expectedAll.push(id);
+    citedIds.push(id);
+    await write(
+      id,
+      `Cedar Cited ${i}`,
+      `Cedar archive baseline record citing ${i} with ordinary filler words for length.`,
+      citesCedar
+    );
+  }
+
+  // Page through all 25 matches in pages of 6: zero gaps, zero repeats.
+  const pagedOwner: string[] = [];
+  let cursor: string | null = null;
+  for (let guard = 0; guard < 10; guard++) {
+    const reply = await search(
+      'cedar archive',
+      cursor ? { limit: 6, cursor } : { limit: 6 },
+      team.owner
+    );
+    pagedOwner.push(...ids(reply.selected));
+    cursor = reply.nextCursor;
+    if (cursor === null) break;
+  }
+  expect(cursor).toBeNull();
+  expect(pagedOwner).toHaveLength(25);
+  expect(new Set(pagedOwner).size).toBe(25);
+  expect([...pagedOwner].sort()).toEqual([...expectedAll].sort());
+
+  // Now member starts paging with limit 6; between page 1 and page 2, one remaining open page is
+  // masked and the thread behind the 5 cited pages is restricted to owner only.
+  const page1 = await search('cedar archive', { limit: 6 }, team.member);
+  expect(page1.selected).toHaveLength(6);
+  expect(page1.nextCursor).not.toBeNull();
+  const seenBeforeWithdrawal = new Set(ids(page1.selected));
+  const maskTarget = expectedAll.find(
+    (id) => id.startsWith('cedar-open-') && !seenBeforeWithdrawal.has(id)
+  )!;
+  expect(maskTarget).toBeDefined();
+
+  const { notebookRevision } = ok(await call('knowledge.notebook.list', {}));
+  const maskInput = {
+    pageId: maskTarget,
+    baseRevision: notebookRevision,
+    reason: 'Withdrawn between pages.',
+  };
+  const maskChallenge = await call('knowledge.notebook.mask', maskInput, team.administrator);
+  expect(maskChallenge.status).toBe(409);
+  ok(
+    await call(
+      'knowledge.notebook.mask',
+      { ...maskInput, confirmationDigest: maskChallenge.body.details.confirmationDigest },
+      team.administrator
+    )
+  );
+  await restrictThread(core, team.workspaceId, team.owner, {
+    target: restrictedThreadId,
+    readers: [team.owner],
+  });
+
+  // Member finishes paging from page 1's cursor: zero repeats, neither masked nor closed pages appear,
+  // and every still-open remaining page appears once.
+  const memberAll = [...ids(page1.selected)];
+  let nextCursor: string | null = page1.nextCursor;
+  for (let guard = 0; guard < 10 && nextCursor !== null; guard++) {
+    const reply = await search('cedar archive', { limit: 6, cursor: nextCursor }, team.member);
+    memberAll.push(...ids(reply.selected));
+    nextCursor = reply.nextCursor;
+  }
+  expect(nextCursor).toBeNull();
+  expect(new Set(memberAll).size).toBe(memberAll.length);
+  expect(memberAll).not.toContain(maskTarget);
+  for (const closedId of citedIds) {
+    if (!seenBeforeWithdrawal.has(closedId)) expect(memberAll).not.toContain(closedId);
+  }
+  const expectedRemainingOpen = expectedAll.filter(
+    (id) => id !== maskTarget && !citedIds.includes(id)
+  );
+  for (const openId of expectedRemainingOpen) {
+    expect(memberAll).toContain(openId);
+  }
+
+  // Owner still sees all 24 unmasked pages (20 - 1 masked + 5 restricted-to-owner).
+  const ownerAfter: string[] = [];
+  let ownerCursor: string | null = null;
+  for (let guard = 0; guard < 5; guard++) {
+    const reply = await search(
+      'cedar archive',
+      ownerCursor ? { limit: 20, cursor: ownerCursor } : { limit: 20 },
+      team.owner
+    );
+    ownerAfter.push(...ids(reply.selected));
+    ownerCursor = reply.nextCursor;
+    if (ownerCursor === null) break;
+  }
+  expect(ownerCursor).toBeNull();
+  expect(ownerAfter).toHaveLength(24);
+  expect(new Set(ownerAfter).size).toBe(24);
+  expect(ownerAfter).not.toContain(maskTarget);
+  for (const closedId of citedIds) expect(ownerAfter).toContain(closedId);
+});
+
+it('fails closed identically for one unreadable page and among many pages', async () => {
+  const { execFileSync } = await import('node:child_process');
+  for (const totalPages of [1, 5]) {
+    const wsId = ok(
+      await core.call('workspace.create', { name: `Damaged ${totalPages}` }, team.owner.session)
+    ).id as string;
+    for (let i = 0; i < totalPages; i++) {
+      const { notebookRevision: baseRevision } = ok(
+        await core.call('knowledge.notebook.list', { workspaceId: wsId }, team.owner.session)
+      );
+      ok(
+        await core.call(
+          'knowledge.notebook.create',
+          {
+            workspaceId: wsId,
+            baseRevision,
+            path: `item-${i}.md`,
+            summary: `Add item ${i}`,
+            content: page(`Item ${i}`, `Quartz marker ${i}.`, {
+              kind: 'workspace',
+              workspaceId: wsId,
+            }),
+          },
+          team.owner.session
+        )
+      );
+    }
+    const { notebookRevision } = ok(
+      await core.call('knowledge.notebook.list', { workspaceId: wsId }, team.owner.session)
+    );
+    const repoPath = join(core.dataRoot, 'workspaces', wsId, 'knowledge', 'notebook.git');
+    const blobOid = execFileSync(
+      'git',
+      [`--git-dir=${repoPath}`, 'rev-parse', `${notebookRevision}:pages/item-0.md`],
+      { encoding: 'utf8' }
+    ).trim();
+    unlinkSync(join(repoPath, 'objects', blobOid.slice(0, 2), blobOid.slice(2)));
+
+    const reply = await core.call(
+      'knowledge.retrieval',
+      { workspaceId: wsId, query: 'quartz marker' },
+      team.owner.session
+    );
+    expect(reply.status).toBe(503);
+    expect(reply.body).toMatchObject({ code: 'recovery_required' });
+  }
 });

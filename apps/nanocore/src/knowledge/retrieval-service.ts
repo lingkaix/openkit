@@ -13,8 +13,9 @@ import {
   FileWorkerError,
   fileWorkerMeasureDerivedTree,
   fileWorkerRemoveDerivedTree,
-  fileWorkerWriteDerivedText,
+  fileWorkerWriteDerivedTexts,
 } from '../storage/file-worker-client.js';
+import type { FileWorkerDerivedTextOutcome } from '../storage/file-worker-protocol.js';
 import type {
   FileDigestWindowScanInput,
   FileDigestWindowScanResult,
@@ -395,17 +396,25 @@ export class RetrievalService {
     let transportRemaining = TRANSPORT_REQUEST_BYTES;
     let capacityChecked = false;
     let metadataBytes = 1024;
-    const files = new Set<string>();
+    let wroteTransportDir = false;
+    const pendingWrites: Array<{
+      readonly viewIndex: number;
+      readonly docIndex: number;
+      readonly name: string;
+      readonly text: string;
+      readonly byteLength: number;
+      readonly contentDigest: string;
+    }> = [];
     const streamed: RetrievalScope[] = [];
     let primaryFailure: unknown;
     let acknowledged = false;
     let result: unknown;
     const deadline = Date.now() + (this.options.timeoutMs ?? 65_000);
     try {
-      for (const view of views) {
+      for (const [viewIndex, view] of views.entries()) {
         metadataBytes += Buffer.byteLength(JSON.stringify({ ...view, documents: [] }));
         const documents: RetrievalDocument[] = [];
-        for (const document of view.documents) {
+        for (const [docIndex, document] of view.documents.entries()) {
           const selected = { ...document };
           metadataBytes += Buffer.byteLength(
             JSON.stringify({ ...selected, content: { kind: 'unavailable' } })
@@ -445,10 +454,6 @@ export class RetrievalService {
               }
               // Reserve before I/O: partial failed files also consume the request's byte account.
               transportRemaining -= size;
-              this.transportRoot ??= join(
-                this.options.storeRoot,
-                `.inline-transport-${randomUUID()}`
-              );
               // Stable within this service, including single-scope publish and multi-scope search.
               const name = sha256CanonicalJson([
                 view.scope,
@@ -456,37 +461,64 @@ export class RetrievalService {
                 selected.key.id,
                 selected.digest,
               ]);
-              const path = join(this.transportRoot, name);
-              files.add(path);
-              try {
-                await fileWorkerWriteDerivedText(
-                  {
-                    directory: this.transportRoot,
-                    name,
-                    text,
-                    byteLength: selected.size,
-                    contentDigest: selected.digest,
-                    deadlineAt: deadline,
-                  },
-                  signal
-                );
-                selected.content = { kind: 'text', path: relative(this.options.sourcesRoot, path) };
-              } catch (error) {
-                const code = error instanceof FileWorkerError ? error.code : null;
-                if (code === 'storage_capacity_unavailable')
-                  selected.content = { kind: 'resource-limited' };
-                else if (code === 'conflict')
-                  throw new RetrievalServiceError('conflict', false, { cause: error });
-                else if (code === 'invalid_request')
-                  throw new RetrievalServiceError('invalid-request', false, { cause: error });
-                else throw error;
-              }
-              if (this.closed) throw new RetrievalServiceError('unavailable');
+              pendingWrites.push({
+                viewIndex,
+                docIndex,
+                name,
+                text,
+                byteLength: selected.size,
+                contentDigest: selected.digest,
+              });
             }
           }
           documents.push(selected);
         }
         streamed.push({ ...view, documents });
+      }
+      if (pendingWrites.length > 0) {
+        signal?.throwIfAborted();
+        if (this.closed) throw new RetrievalServiceError('unavailable');
+        // Keep the transport directory stable across serialized RPCs so publish and search present
+        // identical canonical text paths to the kernel; each call cleans up the directory in one step.
+        this.transportRoot ??= join(this.options.storeRoot, `.inline-transport-${randomUUID()}`);
+        const directory = this.transportRoot;
+        wroteTransportDir = true;
+        let outcomes: readonly FileWorkerDerivedTextOutcome[];
+        try {
+          outcomes = await fileWorkerWriteDerivedTexts(
+            {
+              directory,
+              deadlineAt: deadline,
+              files: pendingWrites.map(({ name, text, byteLength, contentDigest }) => ({
+                name,
+                text,
+                byteLength,
+                contentDigest,
+              })),
+            },
+            signal
+          );
+        } catch (error) {
+          const code = error instanceof FileWorkerError ? error.code : null;
+          if (code === 'conflict')
+            throw new RetrievalServiceError('conflict', false, { cause: error });
+          if (code === 'invalid_request')
+            throw new RetrievalServiceError('invalid-request', false, { cause: error });
+          throw error;
+        }
+        if (this.closed) throw new RetrievalServiceError('unavailable');
+        if (outcomes.length !== pendingWrites.length) throw new RetrievalServiceError('io');
+        for (let index = 0; index < pendingWrites.length; index++) {
+          const pending = pendingWrites[index]!;
+          const outcome = outcomes[index]!;
+          const target = streamed[pending.viewIndex]!.documents[pending.docIndex]!;
+          target.content = outcome.ok
+            ? {
+                kind: 'text',
+                path: relative(this.options.sourcesRoot, join(directory, pending.name)),
+              }
+            : { kind: 'resource-limited' };
+        }
       }
       signal?.throwIfAborted();
       if (this.closed) throw new RetrievalServiceError('unavailable');
@@ -501,18 +533,22 @@ export class RetrievalService {
       acknowledged = true;
     } catch (error) {
       primaryFailure =
-        error instanceof RetrievalServiceError || signal?.aborted
+        error instanceof RetrievalServiceError
           ? error
-          : new RetrievalServiceError('io');
+          : signal?.aborted
+            ? (signal.reason ?? error)
+            : new RetrievalServiceError('io');
     }
-    try {
-      for (const path of files) await fileWorkerRemoveDerivedTree(path);
-    } catch {
-      // A cleanup failure cannot hide the original publication ambiguity or undo an acknowledgement.
-      primaryFailure ??= new RetrievalServiceError(
-        'io',
-        acknowledged && operation.op === 'publish'
-      );
+    if (wroteTransportDir && this.transportRoot) {
+      try {
+        await fileWorkerRemoveDerivedTree(this.transportRoot);
+      } catch {
+        // A cleanup failure cannot hide the original publication ambiguity or undo an acknowledgement.
+        primaryFailure ??= new RetrievalServiceError(
+          'io',
+          acknowledged && operation.op === 'publish'
+        );
+      }
     }
     if (primaryFailure !== undefined) throw primaryFailure;
     return result;

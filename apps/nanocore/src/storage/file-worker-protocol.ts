@@ -304,6 +304,14 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'write-derived-texts';
+      readonly directory: string;
+      readonly files: readonly FileWorkerDerivedTextInput[];
+      /** The batch stops when the clock is past this time. */
+      readonly deadlineAt: number;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'remove-derived-tree';
       readonly path: string;
     }
@@ -932,6 +940,19 @@ export interface FileWorkerNotebookListPage {
   /** The work that the page came from. It decides who may see the page and is never shown. */
   readonly origins: WorkSources;
 }
+
+/** One derived text entry written into a temporary transport directory. */
+export interface FileWorkerDerivedTextInput {
+  readonly name: string;
+  readonly text: string;
+  readonly byteLength: number;
+  readonly contentDigest: string;
+}
+
+/** Per-entry outcome for batched derived-text writes; capacity or deadline degrades one entry only. */
+export type FileWorkerDerivedTextOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: 'storage_capacity_unavailable' };
 
 export type FileWorkerErrorCode =
   | 'invalid_request'
