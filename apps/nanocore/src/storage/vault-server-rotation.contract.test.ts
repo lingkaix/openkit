@@ -8,6 +8,7 @@ import { expect, it, vi } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { OperationError } from '../operation-error.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
 import {
@@ -566,24 +567,28 @@ it('admits a stopped predecessor with original version boundaries and refuses th
     }
   }));
 
+function connectorTarget(workspaceId: string) {
+  return {
+    slot: 'secret',
+    entryId: 'orders',
+    versionDigest: `sha256:${'a'.repeat(64)}`,
+    audience: 'people',
+    authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
+    connection: {
+      kind: 'http-openapi',
+      connectionId: 'orders-east',
+      endpoint: 'https://orders.example.test',
+      accountId: 'east',
+      workspaceIds: [workspaceId] as string[],
+      connectionValues: {},
+    },
+  } as const;
+}
+
 it('returns unknown endings after a proved write and never replays its grant or session effects (A-PRT-105/106, A-VLT-32)', () =>
   scenario(async ({ ops, context, rotate, create, effects, restart, home }) => {
     const { referenceId } = await create();
-    const target = {
-      slot: 'secret',
-      entryId: 'orders',
-      versionDigest: `sha256:${'a'.repeat(64)}`,
-      audience: 'people',
-      authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
-      connection: {
-        kind: 'http-openapi',
-        connectionId: 'orders-east',
-        endpoint: 'https://orders.example.test',
-        accountId: 'east',
-        workspaceIds: [home.workspaceId] as string[],
-        connectionValues: {},
-      },
-    } as const;
+    const target = connectorTarget(home.workspaceId);
     const grant = async (accountId: string) =>
       ops['vault.server-mcp-grant-create'](
         {
@@ -816,4 +821,255 @@ it('bounds a pinned private inventory before reading payloads or modifying the s
     } finally {
       db.close();
     }
+  }));
+
+it.each([
+  ['source', 'vault_references'],
+  ['stage', 'vault_references'],
+  ['source', 'vault_server_rotations'],
+  ['stage', 'vault_server_rotations'],
+] as const)(
+  'rejects a live receipt past the claimed %s owner time in %s before transfer (A-PRT-106/109)',
+  (side, table) =>
+    scenario(async ({ core, home, create, rotate, context }) => {
+      const path = join(home.dataRoot, 'empty.sqlite');
+      await core.backup(path);
+      const empty = new Database(path);
+      try {
+        const { referenceId } = await create();
+        await rotate(
+          { referenceId, requestId: randomUUID(), expectedVersion: 1, material: value() },
+          context
+        );
+        const nowMs = Date.now();
+        const [source, stage] = side === 'source' ? [core, empty] : [empty, core];
+        expect(() => assertServerRotationHistory(view(core), nowMs)).not.toThrow();
+        expect(
+          core
+            .prepare(`UPDATE ${table} SET created_at=? WHERE reference_id=?`)
+            .run(new Date(nowMs - 8 * 86400000).toISOString(), referenceId).changes
+        ).toBe(1);
+        expect(
+          core
+            .prepare(
+              'SELECT count(*) FROM idempotency_requests WHERE response_id=? AND expires_at>?'
+            )
+            .pluck()
+            .get(referenceId, new Date(nowMs).toISOString())
+        ).toBe(2);
+        const changes = () => stage.prepare('SELECT total_changes()').pluck().get();
+        const before = changes();
+        let transfers = 0;
+        const transferReceipt = () => {
+          transfers++;
+        };
+        const carry = stage.transaction(() => {
+          const input = readServerRotationSource(view(source), nowMs, (receipt) => receipt);
+          reconcileServerRotations(view(stage), input, { nowMs, transferReceipt });
+        });
+        const recovery = expect.objectContaining({ code: 'recovery_required' });
+        expect.soft(() => assertServerRotationHistory(view(core), nowMs)).toThrow(recovery);
+        if (side === 'source')
+          expect
+            .soft(() => readServerRotationSource(view(core), nowMs, () => null))
+            .toThrow(recovery);
+        expect.soft(() => carry()).toThrow(recovery);
+        expect.soft(transfers).toBe(0);
+        expect(changes()).toBe(before);
+        if (table === 'vault_references') {
+          // Even if the owner now names a different expired key, the live receipt still names this item.
+          core
+            .prepare(
+              "UPDATE vault_references SET creation_request_json=json_set(creation_request_json,'$.requestKey',?) WHERE reference_id=?"
+            )
+            .run('b'.repeat(64), referenceId);
+          expect(() => assertServerRotationHistory(view(core), nowMs)).toThrow(recovery);
+        }
+      } finally {
+        empty.close();
+      }
+    })
+);
+
+it('ignores intact and pruned creation and rotation receipts at the last expiry (A-PRT-109)', () =>
+  scenario(async ({ core, create, context, rotate }) => {
+    const { referenceId } = await create();
+    await rotate(
+      { referenceId, requestId: randomUUID(), expectedVersion: 1, material: value() },
+      context
+    );
+    const deadline = Date.parse(
+      core
+        .prepare('SELECT max(expires_at) FROM idempotency_requests WHERE response_id=?')
+        .pluck()
+        .get(referenceId) as string
+    );
+    const read = vi.fn();
+    const check = () => {
+      assertServerRotationHistory(view(core), deadline);
+      const source = readServerRotationSource(view(core), deadline, read);
+      reconcileServerRotations(view(core), source, { nowMs: deadline, transferReceipt: read });
+      expect(read).not.toHaveBeenCalled();
+    };
+    check();
+    expect(
+      core.prepare('DELETE FROM idempotency_requests WHERE response_id=?').run(referenceId).changes
+    ).toBe(2);
+    check();
+  }));
+
+it.each(['preflight', 'commit'] as const)(
+  'refuses a fresh rotation at %s over a boundary with an orphan live receipt (A-PRT-104/106)',
+  (at) =>
+    scenario(async ({ core, home, create, context, rotate, effects }) => {
+      const { referenceId } = await create();
+      await rotate(
+        { referenceId, requestId: randomUUID(), expectedVersion: 1, material: value() },
+        context
+      );
+      const before = await effects();
+      const orphan = () =>
+        core
+          .prepare(
+            'UPDATE vault_server_rotations SET request_key=NULL,input_hash=NULL,created_at=NULL WHERE reference_id=?'
+          )
+          .run(referenceId).changes;
+      const client = getCoreStorageClient(home.dataRoot);
+      const write = client.write.bind(client) as (...args: unknown[]) => Promise<never>;
+      let writes = 0;
+      let changed = at === 'preflight' ? orphan() : 0;
+      const spy = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+        if (
+          (args[1] as { op: string }).op === vaultStorageOperations.ops.serverRotationCommand.op
+        ) {
+          writes++;
+          if (at === 'commit' && writes === 1) changed = orphan();
+        }
+        return write(...args);
+      });
+      try {
+        const request = {
+          referenceId,
+          requestId: randomUUID(),
+          expectedVersion: 2,
+          material: value(),
+        };
+        const result = await Promise.resolve(rotate(request, context)).then(
+          () => null,
+          (error: { code: string; status: number }) => ({ code: error.code, status: error.status })
+        );
+        expect(changed).toBe(1);
+        expect(() => assertServerRotationHistory(view(core), Date.now())).toThrow();
+        expect.soft(result).toEqual(unknown);
+        expect.soft(writes).toBe(at === 'commit' ? 1 : 0);
+        expect(await effects()).toEqual(before);
+      } finally {
+        spy.mockRestore();
+      }
+    })
+);
+
+it('admits a reviewed successor after the predecessor migration with no rotation receipt (A-PRT-104)', () =>
+  scenario(async ({ core, create, context, rotate, restart }) => {
+    const { referenceId } = await create();
+    await rotate(
+      { referenceId, requestId: randomUUID(), expectedVersion: 1, material: value() },
+      context
+    );
+    // Reconstruct the pre-0010 fixture and run the real cutover SQL over its version-two item.
+    expect(
+      core.prepare('DELETE FROM idempotency_requests WHERE command_name=?').run(command).changes
+    ).toBe(1);
+    core.exec('DROP TABLE vault_server_rotations');
+    core.exec(
+      readFileSync(
+        new URL('../../drizzle/core/0010_vault_server_rotations.sql', import.meta.url),
+        'utf8'
+      )
+    );
+    const db = await restart();
+    assertServerRotationHistory(view(db), Date.now());
+    await expect(
+      rotate(
+        { referenceId, requestId: randomUUID(), expectedVersion: 2, material: value() },
+        context
+      )
+    ).resolves.toMatchObject({ currentVersion: 3, endedConnectorGrantIds: [] });
+    expect(
+      db
+        .prepare(
+          'SELECT material_version,request_key IS NULL AS boundary FROM vault_server_rotations ORDER BY material_version'
+        )
+        .all()
+    ).toEqual([
+      { material_version: 2, boundary: 1 },
+      { material_version: 3, boundary: 0 },
+    ]);
+  }));
+
+it('checks expiry at grant commit and does not apply new item expiry to an authorized replay (A-PRT-103/105, A-VLT-32)', () =>
+  scenario(async ({ core, ops, home, create, context, caller, rotate, effects }) => {
+    const { referenceId, currentVersion } = await create();
+    const id = randomUUID();
+    const issue = (
+      expectedVersion: number,
+      requestId: string,
+      admission: AdmittedOperationContext = context
+    ) =>
+      ops['vault.server-mcp-grant-create'](
+        {
+          referenceId,
+          requestId,
+          connectorTarget: { ...connectorTarget(home.workspaceId), expectedVersion },
+        },
+        admission
+      );
+    const first = await issue(currentVersion, id);
+    const next = await rotate(
+      { referenceId, requestId: randomUUID(), expectedVersion: currentVersion, material: value() },
+      context
+    );
+    expect(next.endedConnectorGrantIds).toEqual([first.grantId]);
+    const before = await effects();
+    let updates = 0;
+    const expire = async () => {
+      if (!updates)
+        updates = core
+          .prepare('UPDATE vault_references SET expires_at=? WHERE reference_id=?')
+          .run(new Date(0).toISOString(), referenceId).changes;
+    };
+    await expect(
+      issue(next.currentVersion, randomUUID(), { ...context, recheckAdmission: expire })
+    ).rejects.toMatchObject({ code: 'vault_reference_inactive' });
+    expect(updates).toBe(1);
+    await expect(issue(next.currentVersion, randomUUID())).rejects.toMatchObject({
+      status: 409,
+      code: 'vault_reference_not_active',
+    });
+    const denied = { ...context, caller: { ...caller, isDeploymentAdministrator: false } };
+    const recheckAdmission = vi.fn(async () => {
+      throw new OperationError('forbidden', 'Authority withdrawn.', 403);
+    });
+    for (const expectedVersion of [currentVersion, next.currentVersion]) {
+      await expect
+        .soft(issue(expectedVersion, id, denied))
+        .rejects.toMatchObject({ code: 'forbidden' });
+      await expect(
+        issue(expectedVersion, id, { ...context, recheckAdmission })
+      ).rejects.toMatchObject({
+        code: 'forbidden',
+        status: 403,
+      });
+    }
+    expect(recheckAdmission).toHaveBeenCalledTimes(2);
+    await expect
+      .soft(issue(currentVersion, id))
+      .resolves.toMatchObject({ grantId: first.grantId, status: 'revoked' });
+    await expect.soft(issue(next.currentVersion, id)).rejects.toMatchObject(conflict);
+    await expect.soft(issue(currentVersion, randomUUID())).rejects.toMatchObject({
+      code: 'vault_version_conflict',
+      status: 409,
+      details: { currentVersion: next.currentVersion, endedConnectorGrantIds: [] },
+    });
+    expect(await effects()).toEqual(before);
   }));

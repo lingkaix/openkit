@@ -75,6 +75,7 @@ import {
 } from './server-mcp-authority.js';
 import {
   appendServerRotation,
+  assertLiveRotationLinks,
   checkRotationReceipt,
   invalidHistory,
   ROTATE_SERVER,
@@ -1917,6 +1918,8 @@ export function inspectServerConnectorGrantInTx(
   if (
     !grant ||
     !generalGrant(grant) ||
+    grant.targetAgentId != null ||
+    grant.targetLaunchId != null ||
     grant.status !== 'active' ||
     grant.endedAt != null ||
     grant.referenceUserId ||
@@ -5488,6 +5491,7 @@ const serverRotationCommand = {
     ): EarlierRequest => {
       if (!authorizeServerCaller(input.caller).allowed) refuse('forbidden', 'server-rotation');
       const proof = creationProof(ROTATE_SERVER, rotationKey(input));
+      assertLiveRotationLinks(tx, nowMs, input.referenceId);
       const { rows, receipts } = serverRotationEvidence(tx, input.referenceId, nowMs);
       const row = rows.find((row) => row.requestKey === proof.requestKey);
       if (!row) {

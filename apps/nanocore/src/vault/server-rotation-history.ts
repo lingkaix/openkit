@@ -119,7 +119,15 @@ function livePair(
 ): StoredIdempotencyReceipt | null {
   const until = instant(start) + DEFAULT_IDEMPOTENCY_TTL_MS;
   if (!Number.isSafeInteger(nowMs)) invalidHistory();
-  if (nowMs >= until) return null;
+  if (nowMs >= until) {
+    // An earlier owner timestamp cannot expire a still-live receipt.
+    const retained = tx.get<{ expiresAt: string }>(
+      'SELECT expires_at AS expiresAt FROM idempotency_requests WHERE request_key=?',
+      key
+    );
+    if (retained && instant(retained.expiresAt) > nowMs) invalidHistory();
+    return null;
+  }
   const receipt = tx.get<StoredIdempotencyReceipt>(
     `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
        scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
@@ -220,17 +228,7 @@ export function serverCreationReceipt(
   createdAt: string,
   nowMs: number
 ) {
-  if (json === null) {
-    if (
-      tx.get(
-        "SELECT 1 FROM idempotency_requests WHERE command_name='vault.reference.create' AND response_id=? AND expires_at>? LIMIT 1",
-        id,
-        new Date(nowMs).toISOString()
-      )
-    )
-      invalidHistory();
-    return null;
-  }
+  if (json === null) return null;
   let input: unknown;
   try {
     input = JSON.parse(json);
@@ -261,8 +259,40 @@ export function serverCreationReceipt(
   return pair;
 }
 
+/** A migration boundary cannot account for a receipt from a proof-bearing writer. */
+export function assertLiveRotationLinks(tx: StorageReadTx, nowMs: number, referenceId?: string) {
+  if (!Number.isSafeInteger(nowMs)) invalidHistory();
+  if (
+    tx.get(
+      `SELECT 1 FROM idempotency_requests r LEFT JOIN vault_server_rotations h
+       ON h.request_key=r.request_key AND h.reference_id=r.response_id
+       WHERE r.command_name=? AND r.expires_at>? AND h.request_key IS NULL
+       ${referenceId === undefined ? '' : 'AND r.response_id=?'} LIMIT 1`,
+      ROTATE_SERVER,
+      new Date(nowMs).toISOString(),
+      ...(referenceId === undefined ? [] : [referenceId])
+    )
+  )
+    invalidHistory();
+}
+
 export function assertServerRotationIndex(tx: StorageReadTx, nowMs?: number): void {
-  if (nowMs !== undefined && !Number.isSafeInteger(nowMs)) invalidHistory();
+  if (nowMs !== undefined) {
+    assertLiveRotationLinks(tx, nowMs);
+    // Check the reverse creation link once for the entire Server MCP inventory, including
+    // legacy references without a key and receipts claiming a different key for the same item.
+    if (
+      tx.get(
+        `SELECT 1 FROM idempotency_requests i JOIN vault_references r ON r.reference_id=i.response_id
+         WHERE r.owner_scope='server' AND r.secret_kind='mcp-credential'
+           AND i.command_name='vault.reference.create' AND i.expires_at>?
+           AND i.request_key IS NOT CASE WHEN json_valid(r.creation_request_json)
+             THEN json_extract(r.creation_request_json,'$.requestKey') END LIMIT 1`,
+        new Date(nowMs).toISOString()
+      )
+    )
+      invalidHistory();
+  }
   if (
     tx.get(`SELECT 1 FROM vault_server_rotations h LEFT JOIN vault_references r
     ON r.reference_id=h.reference_id AND r.owner_scope='server' AND r.secret_kind='mcp-credential'
@@ -271,24 +301,24 @@ export function assertServerRotationIndex(tx: StorageReadTx, nowMs?: number): vo
     invalidHistory();
   if (
     tx.get(`SELECT 1 FROM vault_server_rotations WHERE request_key IS NOT NULL
-        GROUP BY request_key HAVING count(*)>1 LIMIT 1`) ||
-    (nowMs !== undefined &&
-      tx.get(
-        `SELECT 1 FROM idempotency_requests r LEFT JOIN vault_server_rotations h
-        ON h.request_key=r.request_key AND h.reference_id=r.response_id
-        WHERE r.command_name=? AND r.expires_at>? AND h.request_key IS NULL LIMIT 1`,
-        ROTATE_SERVER,
-        new Date(nowMs).toISOString()
-      ))
+        GROUP BY request_key HAVING count(*)>1 LIMIT 1`)
   )
     invalidHistory();
 }
 
 export function assertServerRotationHistory(tx: StorageReadTx, nowMs?: number): void {
   assertServerRotationIndex(tx, nowMs);
-  for (const { id } of tx.all<{ id: string }>(
-    "SELECT reference_id AS id FROM vault_references WHERE secret_kind='mcp-credential' AND owner_scope='server'"
+  for (const row of tx.all<{
+    id: string;
+    creation: string | null;
+    creator: string | null;
+    createdAt: string;
+  }>(
+    `SELECT reference_id AS id, creation_request_json AS creation, created_by_json AS creator,
+       created_at AS createdAt FROM vault_references WHERE secret_kind='mcp-credential' AND owner_scope='server'`
   )) {
-    serverRotationEvidence(tx, id, nowMs);
+    serverRotationEvidence(tx, row.id, nowMs);
+    if (nowMs !== undefined)
+      serverCreationReceipt(tx, row.id, row.creation, row.creator, row.createdAt, nowMs);
   }
 }

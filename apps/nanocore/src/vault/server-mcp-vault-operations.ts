@@ -631,11 +631,12 @@ export function createServerMcpVaultOperationImplementations(
         const caller = callerFromContext(context);
         const target = input.connectorTarget;
         const actionTarget = input.actionMcpTarget;
-        const initialRef = await getVaultReferenceOffMain(
-          dataRoot,
-          { ownerScope: 'server' },
-          input.referenceId
-        );
+        // For a general connector the caller's field and endpoint origin are the receipt
+        // terms. The current item's limits apply only after a miss and version check.
+        const initialRef =
+          target?.slot === 'secret'
+            ? null
+            : await getVaultReferenceOffMain(dataRoot, { ownerScope: 'server' }, input.referenceId);
         const legacyConnector = target && target.slot !== 'secret' ? target : undefined;
         const resolvedConnectorEndpoint = legacyConnector
           ? connectorOriginForRegion(legacyConnector.connection.region)
@@ -686,7 +687,9 @@ export function createServerMcpVaultOperationImplementations(
         };
         const existingGrant = await findVaultGrantCommandReplayOffMain(dataRoot, commandInput);
         if (existingGrant) {
-          return await requireGrant(existingGrant.grantId);
+          const result = await requireGrant(existingGrant.grantId);
+          if (target?.slot === 'secret') await context.recheckAdmission?.();
+          return result;
         }
         const { vault, value } = await requireCurrentBackendReference(input.referenceId);
         if (target?.slot === 'secret' && target.expectedVersion !== value.currentVersion) {
@@ -751,6 +754,12 @@ export function createServerMcpVaultOperationImplementations(
         });
         return await requireGrant(created.grantId);
       } catch (error) {
+        if (
+          input.connectorTarget?.slot === 'secret' &&
+          (error instanceof OperationError || error instanceof StorageOperationRefusalError) &&
+          error.code === 'idempotency_key_conflict'
+        )
+          await context.recheckAdmission?.();
         return failVersion(error, input.referenceId, context);
       }
     },
