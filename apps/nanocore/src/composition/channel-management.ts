@@ -41,6 +41,8 @@ import {
   isCurrentDeploymentAdministrator,
   isWorkspaceMember,
 } from '../policy/operation-authorizer.js';
+import { createDesktopPairOperations } from './channel-desktop-pairs.js';
+import { pruneChannelMessageSources } from './channel-message-sources.js';
 import { channelBinding } from './channel-principal.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -200,6 +202,13 @@ export function createChannelManagementModule(
     isSettled = false;
     const present = live ?? liveEnds(await ask('configuration', null));
     await settleChannelTokens(dataRoot, { actor, channels, live: present });
+    if (channels === null) {
+      const retained = await ask('message-retained', null);
+      await pruneChannelMessageSources(
+        dataRoot,
+        retained.map(({ message }) => message)
+      ).catch((cause) => logRedactedErrorCause('channel_source_prune_failed', cause));
+    }
     isSettled = before || channels === null;
   }
 
@@ -598,9 +607,18 @@ export function createChannelManagementModule(
       isProgramChannel(channel) && channel.ends[0].connection === connection ? [channel.id] : []
     );
 
+  const desktopOperations = createDesktopPairOperations({
+    services: { admission, dataRoot, runtimeConfig } as CoreServices,
+    ask,
+    settled,
+    change,
+    settle,
+  });
+
   const operations: FamilyImplementations<
     typeof import('@openkit/app-api-schemas').CHANNEL_MANAGEMENT_OPERATIONS
   > = {
+    ...desktopOperations,
     'channel.list': async (_input, context) => {
       if (!isSettled) await inTurn(settled);
       const { inventory, isUnfinished } = await read(context);
