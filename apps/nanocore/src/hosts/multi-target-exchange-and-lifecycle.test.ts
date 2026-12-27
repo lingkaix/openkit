@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { inspectHostDeploymentWriterExclusion } from './host-exclusion-evidence.js';
 import {
   listNanoHostRuntimeTargetsOffMain,
@@ -107,6 +109,31 @@ describe('multi-target NanoHost lifecycle, object exchange, and exclusion eviden
     expect(evidenceOnline.targets.map((t) => [t.targetId, t.exclusion, t.physicalEpoch])).toEqual([
       [targetA, 'unproved_online', epochA],
       [targetB, 'unproved_online', epochB],
+    ]);
+
+    const a = { targetId: targetA, physicalEpoch: epochA };
+    const b = { targetId: targetB, physicalEpoch: epochB };
+    const connections = async (live: readonly (typeof a)[]) => {
+      const cleanup = createStoppedWorkOperations(dataRoot, () => live).operations[
+        'administration.cleanup-read'
+      ];
+      const view = await cleanup({}, { caller: CORE_CALLER } as Parameters<typeof cleanup>[1]);
+      return view.hostCapacity?.map(({ runtimeTargetId, connected }) => [
+        runtimeTargetId,
+        connected,
+      ]);
+    };
+    expect(await connections([b, a])).toEqual([
+      [targetA, true],
+      [targetB, true],
+    ]);
+    expect(await connections([b])).toEqual([
+      [targetA, false],
+      [targetB, true],
+    ]);
+    expect(await connections([a, { ...a, physicalEpoch: epochB }, b])).toEqual([
+      [targetA, false],
+      [targetB, true],
     ]);
 
     // Core restart must transition ALL live non-fenced targets without refusing on multi-target rows.

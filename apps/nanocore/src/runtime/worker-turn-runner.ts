@@ -846,41 +846,20 @@ export function createWorkerTurnRunner(deps: {
   const workerFiles = createWorkerFiles(dataRoot, COLLECT_MS);
   let runnerStartedAtMs = performance.now();
   let lastHostReadyAtMs: number | null = null;
-  const multiHosts = hosts as HostsCoreModule & {
-    readonly readTargetReadiness?: (targetId: string) => NanoHostLiveReadiness | null;
-    readonly listReadyTargets?: () => readonly NanoHostLiveReadiness[];
-  };
-
   function listReadyHosts(): readonly NanoHostLiveReadiness[] {
     const ready =
-      typeof multiHosts.listReadyTargets === 'function'
-        ? multiHosts.listReadyTargets()
-        : (() => {
-            const single = hosts.readCurrentReadiness();
-            return single ? [single] : [];
-          })();
-    if (ready.length > 0) {
-      lastHostReadyAtMs = performance.now();
-    }
+      hosts.listReadyTargets?.() ??
+      [hosts.readCurrentReadiness()].filter((live): live is NanoHostLiveReadiness => live !== null);
+    if (ready.length > 0) lastHostReadyAtMs = performance.now();
     return ready;
   }
 
   function readHostReadinessFor(targetId?: string): NanoHostLiveReadiness | null {
-    const readiness =
-      targetId !== undefined
-        ? typeof multiHosts.readTargetReadiness === 'function'
-          ? multiHosts.readTargetReadiness(targetId)
-          : typeof multiHosts.listReadyTargets === 'function'
-            ? (multiHosts.listReadyTargets().find((entry) => entry.targetId === targetId) ?? null)
-            : (() => {
-                const single = hosts.readCurrentReadiness();
-                return single?.targetId === targetId ? single : null;
-              })()
-        : (listReadyHosts()[0] ?? null);
-    if (readiness) {
-      lastHostReadyAtMs = performance.now();
-    }
-    return readiness;
+    if (targetId === undefined) return listReadyHosts()[0] ?? null;
+    const live = hosts.readCurrentReadiness(targetId);
+    if (live?.targetId !== targetId) return null;
+    lastHostReadyAtMs = performance.now();
+    return live;
   }
 
   const hasAnyReadyHost = () => listReadyHosts().length > 0;
@@ -1705,8 +1684,8 @@ export function createWorkerTurnRunner(deps: {
               ) {
                 return false;
               }
-              const targetReadiness = readHostReadinessFor(sandbox.runtimeTargetId) ?? readiness;
-              return isSandboxUnconfirmedOnReadiness(sandbox, targetReadiness);
+              const targetReadiness = readHostReadinessFor(sandbox.runtimeTargetId);
+              return !targetReadiness || isSandboxUnconfirmedOnReadiness(sandbox, targetReadiness);
             })
           ) {
             return claimed;
