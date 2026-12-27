@@ -33,6 +33,7 @@ import {
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
+  type WorkspaceRestoreCanonicalChoice,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -96,6 +97,7 @@ export async function placeRestore(
       readonly backupId: string;
       readonly acknowledgeLostSafety: true;
       readonly acceptDamagedState?: string | undefined;
+      readonly confirmedChoice?: WorkspaceRestoreCanonicalChoice | undefined;
     };
     readonly requestId: string;
     /** The request that finishes a stopped restore, and who had asked for that restore. */

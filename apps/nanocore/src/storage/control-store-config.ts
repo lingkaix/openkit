@@ -24,11 +24,76 @@ export const CONTROL_STORE_BUDGET: ControlStoreBudget = {
   maxReadMs: 250,
 };
 
+/** Closed set of limiting conditions for a non-committed ControlStoreBusyError refusal (NC6). */
+export type ControlStoreBusyLimitingCondition =
+  | 'read_budget_exceeded'
+  | 'wal_pressure_bytes'
+  | 'wal_pressure_age'
+  | 'deadline_exceeded'
+  | 'sqlite_lock_busy'
+  | 'unknown';
+
+/** Content-free checkpoint progress measured at refusal time, or explicitly unavailable. */
+export type ControlStoreBusyCheckpointProgress =
+  | {
+      readonly available: true;
+      readonly walBytes: number;
+      readonly walAgeMs: number;
+      readonly busy: boolean | null;
+      readonly loggedFrames: number | null;
+      readonly copiedFrames: number | null;
+    }
+  | {
+      readonly available: false;
+    };
+
+/**
+ * Content-free refusal diagnostic carried on ControlStoreBusyError across the storage boundary.
+ * Contains only closed enums, a safe sanitized operation name, and numeric bounds/measurements;
+ * never carries payloads, names, paths, SQL, IDs, or raw exceptions.
+ */
+export interface ControlStoreBusyDiagnostic {
+  readonly operation?: string | undefined;
+  readonly mode: 'read' | 'write' | 'unknown';
+  readonly limitingCondition: ControlStoreBusyLimitingCondition;
+  readonly actualValue: number | null;
+  readonly configuredBound: number | null;
+  readonly checkpointProgress: ControlStoreBusyCheckpointProgress;
+}
+
+const DEFAULT_BUSY_DIAGNOSTIC: ControlStoreBusyDiagnostic = Object.freeze({
+  mode: 'unknown',
+  limitingCondition: 'unknown',
+  actualValue: null,
+  configuredBound: null,
+  checkpointProgress: Object.freeze({ available: false }),
+});
+
+const BUSY_MESSAGES: Record<ControlStoreBusyLimitingCondition, string> = {
+  read_budget_exceeded: 'Control database read exceeded its configured duration budget.',
+  wal_pressure_bytes: 'Control database admission is blocked by checkpoint pressure.',
+  wal_pressure_age: 'Control database admission is blocked by checkpoint pressure.',
+  deadline_exceeded: 'Control database admission exceeded its remaining call deadline.',
+  sqlite_lock_busy: 'Control database admission is blocked by lock contention.',
+  unknown: 'Control database admission is temporarily unavailable.',
+};
+
+/** Fixed safe message for one closed ControlStoreBusyLimitingCondition. */
+export function controlStoreBusyMessage(condition: ControlStoreBusyLimitingCondition): string {
+  return BUSY_MESSAGES[condition];
+}
+
 /** Scope-local overload; no transition was admitted when this error is thrown. */
 export class ControlStoreBusyError extends Error {
-  constructor(options?: ErrorOptions) {
-    super('Control database admission is blocked by checkpoint pressure.', options);
+  readonly diagnostic: ControlStoreBusyDiagnostic;
+
+  constructor(
+    options?: ErrorOptions & { readonly diagnostic?: ControlStoreBusyDiagnostic | undefined }
+  ) {
+    const diagnostic = options?.diagnostic ?? DEFAULT_BUSY_DIAGNOSTIC;
+    super(controlStoreBusyMessage(diagnostic.limitingCondition), options);
     this.name = 'ControlStoreBusyError';
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -41,11 +106,15 @@ export class ControlStoreNoSpaceError extends Error {
   }
 }
 
-registerOperatorCauseProjector(ControlStoreBusyError, () => ({
-  class: 'ControlStoreBusyError',
-  code: 'busy',
-  message: 'Control database admission is blocked by lock or checkpoint pressure.',
-}));
+registerOperatorCauseProjector(ControlStoreBusyError, (error) => {
+  const diagnostic =
+    error instanceof ControlStoreBusyError ? error.diagnostic : DEFAULT_BUSY_DIAGNOSTIC;
+  return {
+    class: 'ControlStoreBusyError',
+    code: diagnostic.limitingCondition,
+    message: controlStoreBusyMessage(diagnostic.limitingCondition),
+  };
+});
 
 registerOperatorCauseProjector(ControlStoreNoSpaceError, () => ({
   class: 'ControlStoreNoSpaceError',

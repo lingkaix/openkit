@@ -485,7 +485,11 @@ describe('a restore that stopped', () => {
         }
       expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe('pending');
       expect(await auditOf(core, `workspace.recovery-${step}`)).toHaveLength(1);
-      expect(ok(await recoverByBackup(core, step, randomUUID())).disposition).toBe(disposition);
+      // Two restores share BACKUP, so an unqualified backupId selection is refused as ambiguous (no latest-match fallback).
+      const ambiguous = await recoverByBackup(core, step, randomUUID());
+      expect([ambiguous.status, ambiguous.body.code]).toEqual([409, 'conflict']);
+      // Exact admission requestId finishes/abandons the stopped restore cleanly.
+      expect(ok(await recover(core, step, requestId)).disposition).toBe(disposition);
       expect(ok(await recover(core, 'inspect', requestId)).disposition).toBe(disposition);
     }
   );

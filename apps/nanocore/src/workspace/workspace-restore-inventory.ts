@@ -1,0 +1,1001 @@
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseWorkspaceDataSourceCatalog, WorkspaceConfigSchema } from '@openkit/config-schema';
+import {
+  compareCodeUnits,
+  type Thread,
+  ThreadSchema,
+  UserIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { WorkspaceBackupIdSchema } from '@openkit/protocol/retained';
+import {
+  assertCanonicalDirectory,
+  measureCanonicalFile,
+  readCanonicalTextFile,
+} from '@openkit/storage';
+import { z } from 'zod';
+import { parseJsoncObject } from '../config/jsonc.js';
+import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
+import { evaluateThreadVisibility } from '../policy/policy-port.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import {
+  readDataRootLayoutMarker,
+  workspaceGenerationPath,
+  workspaceLiveDir,
+} from '../storage/fs-layout.js';
+import {
+  LIGHT_APP_DB_BASENAME,
+  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+  readWorkspaceCopyDatabase,
+} from '../storage/migrate.js';
+import type { UserStorageCaller } from '../storage/storage-caller.js';
+import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
+import {
+  DATABASE_CHECK,
+  lostWorkerFilesOf,
+  ServerWorkspaceBackupManifestSchema,
+  verifyServerWorkspaceBackupSealSync,
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  workspaceBackupDir,
+} from './workspace-backup-bundle.js';
+import { verifyReadableBackup } from './workspace-backup-files.js';
+import { provesDamage, verifyKeptWorkspace } from './workspace-damage.js';
+import type { WorkspaceHistoricalSideInventory } from './workspace-restore-evidence.js';
+
+const SealedBackupDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+
+/** Comparable per-owner inventory extracted read-only from one live Workspace or backup copy. */
+export const WorkspaceInventorySnapshotSchema = z.strictObject({
+  readable: z.boolean(),
+  unreadableReason: z.string().nullable(),
+  unreadableFamilies: z.array(z.string().min(1)),
+  conversations: z.array(
+    z.strictObject({
+      threadId: z.string().min(1),
+      name: z.string().nullable(),
+      status: z.string().min(1),
+      visibility: z.string().nullable(),
+      revision: z.number().int().positive(),
+      turnCount: z.number().int().nonnegative(),
+      itemCount: z.number().int().nonnegative(),
+      contentDigest: SealedBackupDigestSchema,
+    })
+  ),
+  permittedThreadIds: z.array(z.string().min(1)).nullable(),
+  materials: z.array(
+    z.strictObject({
+      materialId: z.string().min(1),
+      title: z.string(),
+      kind: z.string().min(1),
+      currentRevisionId: z.string().nullable(),
+      sensitivity: z.string().min(1),
+      contentDigest: SealedBackupDigestSchema,
+    })
+  ),
+  files: z.array(
+    z.strictObject({
+      path: z.string().min(1),
+      bytes: z.number().int().nonnegative(),
+      sha256: SealedBackupDigestSchema,
+    })
+  ),
+  externalLinks: z.array(
+    z.strictObject({
+      id: z.string().min(1),
+      kind: z.string().min(1),
+      locationDigest: SealedBackupDigestSchema,
+    })
+  ),
+  knowledge: z.strictObject({
+    knowledgeBaseId: z.string().nullable(),
+    headCommit: z.string().nullable(),
+    scopeSchemaVersion: z.string().nullable(),
+    scopeSchemaDigest: SealedBackupDigestSchema.nullable(),
+    pages: z.array(
+      z.strictObject({
+        pageId: z.string().min(1),
+        revision: z.string().min(1),
+        bytes: z.number().int().nonnegative(),
+        contentDigest: SealedBackupDigestSchema,
+      })
+    ),
+    activeMasks: z.array(
+      z.strictObject({
+        suppressionId: z.string().min(1),
+        pageId: z.string().min(1),
+        pageDigest: SealedBackupDigestSchema,
+        createdAt: z.string().min(1),
+        recordDigest: SealedBackupDigestSchema,
+      })
+    ),
+  }),
+  appData: z.array(
+    z.strictObject({
+      appId: z.string().min(1),
+      dbBytes: z.number().int().nonnegative(),
+      dbDigest: SealedBackupDigestSchema,
+    })
+  ),
+  settings: z.strictObject({
+    workspaceConfigDigest: SealedBackupDigestSchema.nullable(),
+    dataSourcesDigest: SealedBackupDigestSchema.nullable(),
+    policyStatementsDigest: SealedBackupDigestSchema.nullable(),
+    catalogRevision: z.number().int().nonnegative().nullable(),
+    catalogDigest: SealedBackupDigestSchema.nullable(),
+    enabledSupplyTargets: z.array(
+      z.strictObject({
+        targetKind: z.enum(['mcp', 'connector']),
+        targetId: z.string().min(1),
+        hasPersonActions: z.boolean(),
+      })
+    ),
+  }),
+  schedules: z.array(
+    z.strictObject({
+      scheduleId: z.string().min(1),
+      status: z.string().min(1),
+      revision: z.number().int().nonnegative(),
+      contentDigest: SealedBackupDigestSchema,
+    })
+  ),
+  membership: z.strictObject({
+    members: z.array(
+      z.strictObject({
+        userId: UserIdSchema,
+        status: z.enum(['active', 'removed']),
+        membershipId: z.string().nullable(),
+        revision: z.number().int().positive(),
+      })
+    ),
+    invitations: z.array(
+      z.strictObject({
+        invitationId: z.string().min(1),
+        inviteeUserId: UserIdSchema.nullable(),
+        inviterUserId: UserIdSchema,
+        status: z.string().min(1),
+        revision: z.number().int().positive(),
+      })
+    ),
+  }),
+  vaultMetadata: z.strictObject({
+    references: z.array(
+      z.strictObject({
+        referenceId: z.string().min(1),
+        secretKind: z.string().min(1),
+        status: z.string().min(1),
+        currentVersion: z.number().int().nonnegative(),
+        endedAt: z.string().nullable(),
+        hasMaterial: z.boolean(),
+      })
+    ),
+    activeGrantIds: z.array(z.string().min(1)),
+  }),
+  inFlightWork: z.strictObject({
+    unfinishedTurnIds: z.array(z.string().min(1)),
+    unknownEffectTurnIds: z.array(z.string().min(1)),
+  }),
+  legalHoldRecordIds: z.array(z.string().min(1)).nullable(),
+});
+export type WorkspaceInventorySnapshot = z.infer<typeof WorkspaceInventorySnapshotSchema>;
+
+function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
+  return {
+    readable: false,
+    unreadableReason: reason,
+    unreadableFamilies: [
+      DATABASE_CHECK,
+      'conversations',
+      'materials',
+      'Knowledge notebook',
+      'Knowledge masks',
+      'light apps',
+      'settings',
+      'data sources',
+      'catalog',
+      'schedules',
+      'members and invitations',
+      'Vault history',
+      'in-flight work',
+      'legal holds',
+    ],
+    conversations: [],
+    permittedThreadIds: null,
+    materials: [],
+    files: [],
+    externalLinks: [],
+    knowledge: {
+      knowledgeBaseId: null,
+      headCommit: null,
+      scopeSchemaVersion: null,
+      scopeSchemaDigest: null,
+      pages: [],
+      activeMasks: [],
+    },
+    appData: [],
+    settings: {
+      workspaceConfigDigest: null,
+      dataSourcesDigest: null,
+      policyStatementsDigest: null,
+      catalogRevision: null,
+      catalogDigest: null,
+      enabledSupplyTargets: [],
+    },
+    schedules: [],
+    membership: { members: [], invitations: [] },
+    vaultMetadata: { references: [], activeGrantIds: [] },
+    inFlightWork: { unfinishedTurnIds: [], unknownEffectTurnIds: [] },
+    legalHoldRecordIds: null,
+  };
+}
+
+function walkSubdirFilesCanonical(
+  rootDir: string,
+  subdir: string
+): Array<{ readonly path: string; readonly bytes: number; readonly sha256: string }> {
+  const base = join(rootDir, subdir);
+  // The Workspace layout always creates artifacts and files. Only sources is optional.
+  if (subdir === 'sources' && !lstatSync(base, { throwIfNoEntry: false })) return [];
+  assertCanonicalDirectory(base);
+  const results: Array<{ readonly path: string; readonly bytes: number; readonly sha256: string }> =
+    [];
+  const visit = (absDir: string, relPrefix: string) => {
+    for (const entry of readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    )) {
+      if (entry.isSymbolicLink()) throw new Error('Workspace inventory cannot follow links.');
+      const absPath = join(absDir, entry.name);
+      const relPath = `${relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        visit(absPath, relPath);
+      } else if (entry.isFile()) {
+        const measured = measureCanonicalFile(absPath);
+        results.push({
+          path: relPath,
+          bytes: measured.byteLength,
+          sha256: measured.contentDigest,
+        });
+      } else {
+        throw new Error('Workspace inventory requires regular files.');
+      }
+    }
+  };
+  visit(base, subdir);
+  return results;
+}
+
+function extractWorkspaceInventoryFromTx(
+  tx: StorageReadTx,
+  rootDir: string,
+  workspaceId: string,
+  caller: UserStorageCaller
+): WorkspaceInventorySnapshot {
+  // Probe database readability and identity before per-family reads so a corrupt SQLite file
+  // reports `readable: false` instead of masking SQLITE_NOTADB/SQLITE_CORRUPT inside family catches.
+  const wsRow = tx.get<{ readonly id: string }>(
+    'SELECT id FROM control_workspaces WHERE id = ?',
+    workspaceId
+  );
+  if (!wsRow) {
+    throw new Error('Workspace database is missing its control_workspaces row.');
+  }
+  const unreadableFamilies: string[] = [];
+
+  // 1. Conversations (Threads + Turns + Product Entries -> contentDigest detects equal-length edits!)
+  const conversations: WorkspaceInventorySnapshot['conversations'] = [];
+  const parsedThreadsById = new Map<string, Thread>();
+  try {
+    const threadRows = tx.all<{
+      readonly id: string;
+      readonly status: string;
+      readonly revision: number;
+      readonly record_json: string;
+    }>(
+      'SELECT id, status, revision, record_json FROM control_threads WHERE workspace_id = ? ORDER BY id',
+      workspaceId
+    );
+    for (const thread of threadRows) {
+      let name: string | null = null;
+      let visibility: string | null = null;
+      try {
+        const raw = JSON.parse(thread.record_json) as {
+          readonly name?: unknown;
+          readonly title?: unknown;
+          readonly visibility?: unknown;
+        };
+        name =
+          typeof raw.name === 'string'
+            ? raw.name
+            : typeof raw.title === 'string'
+              ? raw.title
+              : null;
+        visibility = typeof raw.visibility === 'string' ? raw.visibility : null;
+        const parsedThread = ThreadSchema.safeParse(raw);
+        if (parsedThread.success && parsedThread.data.id === thread.id) {
+          parsedThreadsById.set(thread.id, parsedThread.data);
+        }
+      } catch {
+        // Keep raw JSON in digest even if name projection fails.
+      }
+      const turns = tx.all<{
+        readonly id: string;
+        readonly status: string;
+        readonly revision: number;
+        readonly record_json: string;
+      }>(
+        'SELECT id, status, revision, record_json FROM control_turns WHERE thread_id = ? ORDER BY admission_order, id',
+        thread.id
+      );
+      const entries =
+        turns.length > 0
+          ? tx.all<{
+              readonly kind: string;
+              readonly turn_id: string;
+              readonly sequence: number;
+              readonly id: string;
+              readonly revision: number;
+              readonly content_json: string;
+              readonly identity_json: string;
+            }>(
+              `SELECT kind, turn_id, sequence, id, revision, content_json, identity_json
+               FROM control_product_entries
+               WHERE turn_id IN (SELECT id FROM control_turns WHERE thread_id = ?)
+               ORDER BY turn_id, kind, sequence`,
+              thread.id
+            )
+          : [];
+      const contentDigest = `sha256:${sha256CanonicalJson({
+        thread: {
+          id: thread.id,
+          status: thread.status,
+          revision: thread.revision,
+          recordJson: thread.record_json,
+        },
+        turns,
+        entries,
+      })}`;
+      conversations.push({
+        threadId: thread.id,
+        name,
+        status: thread.status,
+        visibility,
+        revision: thread.revision,
+        turnCount: turns.length,
+        itemCount: entries.filter((entry) => entry.kind === 'item').length,
+        contentDigest,
+      });
+    }
+  } catch {
+    unreadableFamilies.push('conversations');
+  }
+
+  // 2. Materials & Workspace Files (canonical bytes + SHA-256 digests)
+  const materials: WorkspaceInventorySnapshot['materials'] = [];
+  try {
+    const matRows = tx.all<{
+      readonly material_id: string;
+      readonly title: string;
+      readonly kind: string;
+      readonly current_revision_id: string | null;
+      readonly sensitivity: string;
+    }>(
+      `SELECT material_id, title, kind, current_revision_id, sensitivity
+       FROM workspace_materials
+       WHERE workspace_id = ?
+       ORDER BY material_id`,
+      workspaceId
+    );
+    for (const mat of matRows) {
+      const revs = tx.all<{
+        readonly revision_id: string;
+        readonly content_digest: string;
+        readonly media_type: string;
+      }>(
+        `SELECT revision_id, content_digest, media_type
+         FROM workspace_material_revisions
+         WHERE workspace_id = ? AND material_id = ?
+         ORDER BY revision_id`,
+        workspaceId,
+        mat.material_id
+      );
+      materials.push({
+        materialId: mat.material_id,
+        title: mat.title,
+        kind: mat.kind,
+        currentRevisionId: mat.current_revision_id,
+        sensitivity: mat.sensitivity,
+        contentDigest: `sha256:${sha256CanonicalJson({ mat, revs })}`,
+      });
+    }
+  } catch {
+    unreadableFamilies.push('materials');
+  }
+
+  // 3. Knowledge (Notebook head, Scope Schema, visible pages with digests, active masks)
+  let knowledgeBaseId: string | null = null;
+  let headCommit: string | null = null;
+  let scopeSchemaVersion: string | null = null;
+  let scopeSchemaDigest: string | null = null;
+  const pages: WorkspaceInventorySnapshot['knowledge']['pages'] = [];
+  const activeMasks: WorkspaceInventorySnapshot['knowledge']['activeMasks'] = [];
+  try {
+    const heads = tx.all<{
+      readonly knowledge_base_id: string;
+      readonly notebook_commit: string;
+    }>('SELECT knowledge_base_id, notebook_commit FROM notebook_heads ORDER BY knowledge_base_id');
+    if (heads.length > 1) {
+      unreadableFamilies.push('Knowledge notebook');
+    } else if (heads.length === 1) {
+      knowledgeBaseId = heads[0]!.knowledge_base_id;
+      headCommit = heads[0]!.notebook_commit;
+      const notebook = new KnowledgeNotebook({
+        repositoryPath: join(rootDir, 'knowledge', 'notebook.git'),
+        selectedRevision: headCommit,
+      });
+      const schemaText = notebook.readScopeSchema(headCommit);
+      const parsedSchema = parseScopeKnowledgeSchema(schemaText);
+      if (!parsedSchema.ok) unreadableFamilies.push('Knowledge notebook');
+      if (parsedSchema.ok) {
+        scopeSchemaVersion = parsedSchema.schema.schemaVersion;
+        scopeSchemaDigest = `sha256:${sha256Hex(schemaText)}`;
+      }
+      const { files: nbFiles } = notebook.readRevision(headCommit);
+      for (const path of Object.keys(nbFiles).sort(compareCodeUnits)) {
+        if (!path.endsWith('.md') || path === 'index.md' || path === 'log.md') continue;
+        const content = nbFiles[path]!;
+        pages.push({
+          pageId: path.slice(0, -'.md'.length),
+          revision: headCommit,
+          bytes: Buffer.byteLength(content, 'utf8'),
+          contentDigest: `sha256:${sha256Hex(content)}`,
+        });
+      }
+    }
+  } catch {
+    unreadableFamilies.push('Knowledge notebook');
+  }
+  try {
+    // Decode the complete family before projecting anything. A malformed row is not an empty set.
+    const masks = readNotebookSuppressionsInTx(tx, 'workspace', { activeOnly: false });
+    for (const row of masks) {
+      if (row.liftedAt !== null) continue;
+      activeMasks.push({
+        suppressionId: row.suppressionId,
+        pageId: row.pageId,
+        pageDigest: row.pageDigest,
+        createdAt: row.createdAt,
+        recordDigest: `sha256:${sha256CanonicalJson(row)}`,
+      });
+    }
+  } catch {
+    unreadableFamilies.push('Knowledge masks');
+  }
+
+  // 4. Light App Data
+  const appData: WorkspaceInventorySnapshot['appData'] = [];
+  try {
+    const appsDir = join(rootDir, 'light-apps');
+    if (existsSync(appsDir)) {
+      for (const entry of readdirSync(appsDir, { withFileTypes: true }).sort((a, b) =>
+        compareCodeUnits(a.name, b.name)
+      )) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const dbPath = join(appsDir, entry.name, LIGHT_APP_DB_BASENAME);
+        if (!existsSync(dbPath)) continue;
+        const measured = measureCanonicalFile(dbPath);
+        appData.push({
+          appId: entry.name,
+          dbBytes: measured.byteLength,
+          dbDigest: measured.contentDigest,
+        });
+      }
+    }
+  } catch {
+    unreadableFamilies.push('light apps');
+  }
+
+  // 5. Settings, Policy statements digest, external links, and Catalog enabled targets
+  let workspaceConfigDigest: string | null = null;
+  let dataSourcesDigest: string | null = null;
+  let policyStatementsDigest: string | null = null;
+  let sidePolicyReadable = false;
+  let sideWorkspacePolicy: unknown;
+  let catalogRevision: number | null = null;
+  let catalogDigest: string | null = null;
+  const externalLinks: WorkspaceInventorySnapshot['externalLinks'] = [];
+  const enabledSupplyTargets: WorkspaceInventorySnapshot['settings']['enabledSupplyTargets'] = [];
+  try {
+    const wsConfigPath = join(rootDir, 'config', 'workspace.jsonc');
+    if (existsSync(wsConfigPath)) {
+      const text = readCanonicalTextFile(wsConfigPath);
+      workspaceConfigDigest = `sha256:${sha256Hex(text)}`;
+      const parsed = WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
+      if (parsed.workspace.policy?.mediation) {
+        policyStatementsDigest = `sha256:${sha256CanonicalJson(parsed.workspace.policy.mediation)}`;
+        sideWorkspacePolicy = parsed.workspace.policy.mediation;
+      } else {
+        // Confirmed absence of mediation statements in valid workspace.jsonc.
+        sideWorkspacePolicy = { schemaVersion: 1, statements: [] };
+      }
+      sidePolicyReadable = true;
+    } else {
+      unreadableFamilies.push('settings');
+    }
+  } catch {
+    unreadableFamilies.push('settings');
+  }
+  try {
+    const dsPath = join(rootDir, 'config', 'data-sources.jsonc');
+    if (existsSync(dsPath)) {
+      const dsText = readCanonicalTextFile(dsPath);
+      dataSourcesDigest = `sha256:${sha256Hex(dsText)}`;
+      const catalog = parseWorkspaceDataSourceCatalog(
+        parseJsoncObject(dsText, 'config/data-sources.jsonc')
+      );
+      for (const source of catalog.sources) {
+        externalLinks.push({
+          id: source.id,
+          kind: source.kind,
+          locationDigest: `sha256:${sha256CanonicalJson(source.locator)}`,
+        });
+      }
+      externalLinks.sort((a, b) => compareCodeUnits(a.id, b.id));
+    }
+  } catch {
+    unreadableFamilies.push('data sources');
+  }
+
+  // Per-side Thread disclosure through M2's Policy Kernel (`A-POL-75`): fails closed to `null`
+  // when this side's Policy or conversations cannot be read.
+  let permittedThreadIds: string[] | null = null;
+  if (sidePolicyReadable && !unreadableFamilies.includes('conversations')) {
+    const getSideThread = (wsId: string, threadId: string): Thread => {
+      if (wsId !== workspaceId) {
+        throw new Error('Cross-workspace Thread lookup is forbidden during side inventory.');
+      }
+      const found = parsedThreadsById.get(threadId);
+      if (!found) {
+        throw new Error(`Thread ${threadId} is missing from side inventory.`);
+      }
+      return found;
+    };
+    const allowed: string[] = [];
+    for (const conv of conversations) {
+      const parsedThread = parsedThreadsById.get(conv.threadId);
+      if (!parsedThread) continue;
+      if (
+        evaluateThreadVisibility({
+          thread: parsedThread,
+          workspaceId,
+          userId: caller.userId,
+          administratorEligible: caller.isDeploymentAdministrator,
+          policy: sideWorkspacePolicy,
+          operation: 'thread.read',
+          getThread: getSideThread,
+        })
+      ) {
+        allowed.push(conv.threadId);
+      }
+    }
+    permittedThreadIds = allowed.sort(compareCodeUnits);
+  }
+  try {
+    const catalogPath = join(rootDir, 'catalog', 'catalog.json');
+    if (existsSync(catalogPath)) {
+      const text = readCanonicalTextFile(catalogPath);
+      catalogDigest = `sha256:${sha256Hex(text)}`;
+      const parsed = JSON.parse(text) as {
+        readonly revision?: unknown;
+        readonly mcp?: {
+          readonly bindings?: readonly {
+            readonly entryId?: unknown;
+            readonly enabled?: unknown;
+            readonly personActions?: unknown;
+          }[];
+        };
+        readonly connectors?: {
+          readonly entries?: readonly {
+            readonly id?: unknown;
+            readonly binding?: { readonly enabled?: unknown } | undefined;
+          }[];
+        };
+      };
+      if (typeof parsed.revision === 'number') catalogRevision = parsed.revision;
+      for (const binding of parsed.mcp?.bindings ?? []) {
+        if (
+          typeof binding.entryId === 'string' &&
+          (binding.enabled === true || binding.personActions !== undefined)
+        ) {
+          enabledSupplyTargets.push({
+            targetKind: 'mcp',
+            targetId: binding.entryId,
+            hasPersonActions: binding.personActions !== undefined,
+          });
+        }
+      }
+      for (const entry of parsed.connectors?.entries ?? []) {
+        if (typeof entry.id === 'string' && entry.binding?.enabled === true) {
+          enabledSupplyTargets.push({
+            targetKind: 'connector',
+            targetId: entry.id,
+            hasPersonActions: false,
+          });
+        }
+      }
+      enabledSupplyTargets.sort(
+        (a, b) =>
+          compareCodeUnits(a.targetKind, b.targetKind) || compareCodeUnits(a.targetId, b.targetId)
+      );
+    }
+  } catch {
+    unreadableFamilies.push('catalog');
+  }
+
+  // 6. Schedules
+  const schedules: WorkspaceInventorySnapshot['schedules'] = [];
+  try {
+    const rows = tx.all<{
+      readonly id: string;
+      readonly status: string;
+      readonly revision: number;
+      readonly responsible_user_id: string;
+      readonly record_json: string;
+    }>(
+      `SELECT id, status, revision, responsible_user_id, record_json
+       FROM recurring_schedules
+       WHERE workspace_id = ?
+       ORDER BY id`,
+      workspaceId
+    );
+    for (const row of rows) {
+      schedules.push({
+        scheduleId: row.id,
+        status: row.status,
+        revision: row.revision,
+        contentDigest: `sha256:${sha256CanonicalJson(row)}`,
+      });
+    }
+  } catch {
+    unreadableFamilies.push('schedules');
+  }
+
+  // 7. Membership & Invitations (never exposes invitation secrets/code_digest)
+  const members: WorkspaceInventorySnapshot['membership']['members'] = [];
+  const invitations: WorkspaceInventorySnapshot['membership']['invitations'] = [];
+  try {
+    const memberRows = tx.all<{
+      readonly user_id: string;
+      readonly status: 'active' | 'removed';
+      readonly membership_id?: string | null;
+      readonly revision: number;
+    }>(
+      'SELECT membership_id, user_id, status, revision FROM workspace_members WHERE workspace_id = ? ORDER BY user_id',
+      workspaceId
+    );
+    for (const row of memberRows) {
+      members.push({
+        userId: row.user_id,
+        status: row.status,
+        membershipId: row.membership_id ?? null,
+        revision: row.revision,
+      });
+    }
+    const invRows = tx.all<{
+      readonly invitation_id: string;
+      readonly invitee_user_id: string | null;
+      readonly inviter_user_id: string;
+      readonly status: string;
+      readonly revision: number;
+    }>(
+      `SELECT invitation_id, invitee_user_id, inviter_user_id, status, revision
+       FROM workspace_invitations
+       WHERE workspace_id = ?
+       ORDER BY invitation_id`,
+      workspaceId
+    );
+    for (const row of invRows) {
+      invitations.push({
+        invitationId: row.invitation_id,
+        inviteeUserId: row.invitee_user_id,
+        inviterUserId: row.inviter_user_id,
+        status: row.status,
+        revision: row.revision,
+      });
+    }
+  } catch {
+    unreadableFamilies.push('members and invitations');
+  }
+
+  // 8. Vault metadata (non-secret ONLY — boolean material presence only, never secret bytes or display_name)
+  const references: WorkspaceInventorySnapshot['vaultMetadata']['references'] = [];
+  const activeGrantIds: string[] = [];
+  try {
+    const refRows = tx.all<{
+      readonly reference_id: string;
+      readonly secret_kind: string;
+      readonly status: string;
+      readonly current_version: number;
+      readonly ended_at: string | null;
+      readonly has_material: number;
+    }>(
+      `SELECT r.reference_id, r.secret_kind, r.status, r.current_version, r.ended_at,
+              EXISTS(SELECT 1 FROM vault_material m WHERE m.reference_id = r.reference_id) AS has_material
+       FROM vault_references r
+       ORDER BY r.reference_id`
+    );
+    for (const row of refRows) {
+      references.push({
+        referenceId: row.reference_id,
+        secretKind: row.secret_kind,
+        status: row.status,
+        currentVersion: row.current_version,
+        endedAt: row.ended_at,
+        hasMaterial: row.has_material === 1,
+      });
+    }
+    const grantRows = tx.all<{ readonly grant_id: string }>(
+      `SELECT grant_id FROM vault_grants WHERE status = 'active' ORDER BY grant_id`
+    );
+    for (const row of grantRows) activeGrantIds.push(row.grant_id);
+  } catch {
+    unreadableFamilies.push('Vault history');
+  }
+
+  // 9. In-flight work & doubtful external effects
+  const unfinishedTurnIds: string[] = [];
+  const unknownEffectTurnIds: string[] = [];
+  try {
+    for (const row of tx.all<{ readonly id: string }>(
+      `SELECT id FROM control_turns
+       WHERE status IN ('Queued', 'Running', 'Waiting', 'Cancelling')
+       ORDER BY id`
+    )) {
+      unfinishedTurnIds.push(row.id);
+    }
+    const unknownSet = new Set<string>();
+    for (const row of tx.all<{ readonly turn_id: string }>(
+      `SELECT DISTINCT turn_id FROM capability_calls
+       WHERE turn_id IS NOT NULL AND status NOT IN ('completed', 'failed', 'cancelled')`
+    )) {
+      unknownSet.add(row.turn_id);
+    }
+    for (const row of tx.all<{ readonly turn_id: string }>(
+      `SELECT DISTINCT raising_turn_id AS turn_id FROM pending_requests WHERE state = 'pending'`
+    )) {
+      unknownSet.add(row.turn_id);
+    }
+    unknownEffectTurnIds.push(...[...unknownSet].sort(compareCodeUnits));
+  } catch {
+    unreadableFamilies.push('in-flight work');
+  }
+
+  // 10. Legal holds
+  let legalHoldRecordIds: string[] | null = null;
+  try {
+    const holds = new Set<string>();
+    for (const row of tx.all<{ readonly evidence_bundle_id: string }>(
+      `SELECT evidence_bundle_id FROM evidence_bundles
+       WHERE workspace_id = ? AND retention_class = 'legal-hold'`,
+      workspaceId
+    )) {
+      holds.add(row.evidence_bundle_id);
+    }
+    for (const row of tx.all<{ readonly id: string; readonly payloadJson: string }>(
+      `SELECT quarantine_record_id AS id, payload_json AS payloadJson
+       FROM workspace_quarantine_records
+       WHERE workspace_id = ?`,
+      workspaceId
+    )) {
+      try {
+        const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+        if (parsed.retentionClass === 'legal-hold') holds.add(row.id);
+      } catch {
+        holds.add(row.id);
+      }
+    }
+    legalHoldRecordIds = [...holds].sort(compareCodeUnits);
+  } catch {
+    unreadableFamilies.push('legal holds');
+  }
+
+  return {
+    readable: true,
+    unreadableReason: null,
+    unreadableFamilies: [...new Set(unreadableFamilies)].sort(compareCodeUnits),
+    conversations,
+    permittedThreadIds,
+    materials,
+    files: [],
+    externalLinks,
+    knowledge: {
+      knowledgeBaseId,
+      headCommit,
+      scopeSchemaVersion,
+      scopeSchemaDigest,
+      pages,
+      activeMasks,
+    },
+    appData,
+    settings: {
+      workspaceConfigDigest,
+      dataSourcesDigest,
+      policyStatementsDigest,
+      catalogRevision,
+      catalogDigest,
+      enabledSupplyTargets,
+    },
+    schedules,
+    membership: { members, invitations },
+    vaultMetadata: { references, activeGrantIds },
+    inFlightWork: { unfinishedTurnIds, unknownEffectTurnIds },
+    legalHoldRecordIds,
+  };
+}
+
+interface InventoryInput {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly caller: UserStorageCaller;
+}
+
+export interface RestoreCopyInput extends InventoryInput {
+  readonly backupId: string;
+  readonly expectedManifestDigest?: string | undefined;
+  readonly predecessorGeneration?: number | undefined;
+}
+
+export interface ClosedWorkspaceInput extends InventoryInput {
+  readonly generation: number | null;
+}
+
+async function readInventory(
+  rootDir: string,
+  database: string,
+  input: InventoryInput,
+  closedOriginal: boolean
+) {
+  let snapshot: WorkspaceInventorySnapshot;
+  try {
+    snapshot = await readWorkspaceCopyDatabase(database, async (tx) =>
+      extractWorkspaceInventoryFromTx(tx, rootDir, input.workspaceId, input.caller)
+    );
+  } catch (error) {
+    if (!closedOriginal) throw error;
+    snapshot = emptyUnreadableInventory('The closed Workspace database could not be read.');
+  }
+  const { unreadableFamilies } = snapshot;
+  const files: WorkspaceInventorySnapshot['files'] = [];
+  try {
+    for (const dir of ['artifacts', 'files', 'sources']) {
+      files.push(...walkSubdirFilesCanonical(rootDir, dir));
+    }
+    files.sort((a, b) => compareCodeUnits(a.path, b.path));
+  } catch {
+    unreadableFamilies.push('files');
+    files.length = 0;
+  }
+
+  return WorkspaceInventorySnapshotSchema.parse({ ...snapshot, files });
+}
+
+/** Only a closed generation may be read on the file worker. Never inspect an active store. */
+export async function readClosedWorkspaceInventory(
+  input: ClosedWorkspaceInput
+): Promise<WorkspaceInventorySnapshot> {
+  if (input.generation === null) {
+    const missing = emptyUnreadableInventory('There is no closed Workspace generation to inspect.');
+    missing.unreadableFamilies.push('files');
+    return missing;
+  }
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  const root = workspaceLiveDir(input.dataRoot, workspaceId);
+  assertCanonicalDirectory(root);
+  const database = workspaceGenerationPath(root, workspaceId, input.generation);
+  return readInventory(root, database, input, true);
+}
+
+/** Verify the actual sealed identity before classifying a substitution. Never read the live side here. */
+export async function readRestoreCopy(
+  input: RestoreCopyInput
+): Promise<WorkspaceHistoricalSideInventory> {
+  const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
+  const backupId = WorkspaceBackupIdSchema.parse(input.backupId);
+  const { dataRoot, predecessorGeneration } = input;
+  const expectedManifestDigest = input.expectedManifestDigest ?? null;
+  const bundleDir = workspaceBackupDir(dataRoot, workspaceId, backupId);
+  const identity = { backupId, expectedManifestDigest };
+  const deployment = readDataRootLayoutMarker(dataRoot).deploymentId;
+  try {
+    if (!lstatSync(bundleDir, { throwIfNoEntry: false })) {
+      return { ...identity, status: 'gone', reason: 'The stored bundle is no longer present.' };
+    }
+    assertCanonicalDirectory(bundleDir);
+    const actual = ServerWorkspaceBackupManifestSchema.parse(
+      JSON.parse(readCanonicalTextFile(join(bundleDir, WORKSPACE_BACKUP_MANIFEST_FILE)))
+    );
+    const expected = {
+      bundleDir,
+      expectedWorkspaceId: actual.workspaceId,
+      expectedBackupId: actual.backupId,
+      expectedDeploymentId: actual.sourceDeploymentId,
+    };
+    const { manifest, manifestDigest } = verifyServerWorkspaceBackupSealSync({
+      ...expected,
+      mayBeAsFound: true,
+    });
+    if (
+      manifest.workspaceId !== workspaceId ||
+      manifest.backupId !== backupId ||
+      manifest.sourceDeploymentId !== deployment ||
+      (expectedManifestDigest !== null && manifestDigest !== expectedManifestDigest) ||
+      (predecessorGeneration !== undefined &&
+        (manifest.purpose !== 'preservation' ||
+          manifest.sourceGeneration !== predecessorGeneration)) ||
+      (manifest.purpose !== 'backup' && manifest.purpose !== 'preservation')
+    ) {
+      return {
+        ...identity,
+        status: 'digest_mismatch',
+        actualManifestDigest: manifestDigest,
+        reason: 'The sealed identity or digest does not match this attempt.',
+      };
+    }
+    if (manifest.asFound) {
+      await verifyKeptWorkspace({
+        dataRoot,
+        workspaceId,
+        kept: { backupId, sourceGeneration: manifest.sourceGeneration, manifestDigest },
+      });
+      return {
+        ...identity,
+        status: 'damaged',
+        asFound: true,
+        reason:
+          'The damaged original was preserved as found. No structured inventory is available.',
+      };
+    }
+    const pinned = { ...expected, expectedManifestDigest: manifestDigest };
+    await verifyReadableBackup(pinned);
+    const inventory = await readInventory(
+      bundleDir,
+      join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
+      input,
+      false
+    );
+    verifyServerWorkspaceBackupSealSync(pinned);
+    return {
+      status: 'verified',
+      backupId,
+      purpose: manifest.purpose,
+      capturedAt: manifest.createdAt,
+      capturedRevision: manifest.capturedRevision,
+      sourceDeploymentId: manifest.sourceDeploymentId,
+      manifestDigest,
+      asFound: false,
+      omittedVolumes: manifest.omissions
+        .filter((o) => o.what.startsWith('worker-volume:'))
+        .map((o) => o.what.slice('worker-volume:'.length)),
+      omittedProjections: manifest.omissions
+        .filter((o) => o.what.startsWith('projection:'))
+        .map((o) => o.what.slice('projection:'.length)),
+      lostWorkerFiles: [...lostWorkerFilesOf(manifest)],
+      inventory,
+    };
+  } catch (error) {
+    if (!provesDamage(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return {
+        ...identity,
+        status: 'unknown',
+        reason: 'The stored bundle could not be inspected.',
+      };
+    }
+    return {
+      ...identity,
+      status: 'damaged',
+      asFound: false,
+      reason: 'The stored bundle failed verification.',
+    };
+  }
+}

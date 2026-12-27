@@ -45,6 +45,10 @@ import type {
   ServerWorkspaceBackupRequestBinding,
 } from '../workspace/workspace-backup-bundle.js';
 import type { WorkspaceClosureCoreRecords } from '../workspace/workspace-deletion-evidence.js';
+import type {
+  ClosedWorkspaceInput,
+  RestoreCopyInput,
+} from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
 
 /** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */
@@ -423,6 +427,16 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'verify-data-root-backup';
       readonly backupRoot: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-workspace-restore-copy';
+      readonly input: RestoreCopyInput;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'read-closed-workspace-inventory';
+      readonly input: ClosedWorkspaceInput;
     }
   | {
       readonly id: number;

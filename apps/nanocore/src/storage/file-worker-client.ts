@@ -64,6 +64,12 @@ import type {
   listWorkspaceBackups,
   WorkspaceBackupPostureSummary,
 } from '../workspace/workspace-backup-shelf.js';
+import type { WorkspaceHistoricalSideInventory } from '../workspace/workspace-restore-evidence.js';
+import type {
+  ClosedWorkspaceInput,
+  RestoreCopyInput,
+  WorkspaceInventorySnapshot,
+} from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
@@ -172,6 +178,8 @@ type FileWorkerCallRequest =
   | ({ readonly kind: 'capture-data-root' } & CaptureDataRootInput)
   | ({ readonly kind: 'seal-data-root-backup' } & SealDataRootBackupInput)
   | { readonly kind: 'verify-data-root-backup'; readonly backupRoot: string }
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-restore-copy' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-closed-workspace-inventory' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-workspace-damage' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'keep-workspace-as-found' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>
@@ -1142,6 +1150,20 @@ export function fileWorkerVerifyDataRootBackup(
 }
 
 /** Checks a closed Workspace. It fails when the check cannot finish. */
+export function fileWorkerReadRestoreCopy(
+  input: RestoreCopyInput,
+  signal?: AbortSignal
+): Promise<WorkspaceHistoricalSideInventory> {
+  return sharedFileWorker.call({ kind: 'read-workspace-restore-copy', input }, signal);
+}
+
+export function fileWorkerReadClosedWorkspaceInventory(
+  input: ClosedWorkspaceInput,
+  signal?: AbortSignal
+): Promise<WorkspaceInventorySnapshot> {
+  return sharedFileWorker.call({ kind: 'read-closed-workspace-inventory', input }, signal);
+}
+
 export function fileWorkerFindWorkspaceDamage(
   input: {
     readonly dataRoot: string;
@@ -1241,10 +1263,8 @@ export function fileWorkerVerifyKeptWorkspace(
     readonly kept: FileWorkerKeptWorkspace;
   },
   signal?: AbortSignal
-): Promise<void> {
-  return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'verify-kept-workspace', ...input }, signal)
-    .then(() => undefined);
+): Promise<{ readonly manifestDigest: string }> {
+  return sharedFileWorker.call({ kind: 'verify-kept-workspace', ...input }, signal);
 }
 
 export function fileWorkerRetireWorkspaceRestoreSlot(

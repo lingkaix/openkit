@@ -114,6 +114,7 @@ import {
 } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import {
+  verifyServerWorkspaceBackupSealSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_SEAL_FILE,
   workspaceBackupDir,
@@ -155,6 +156,10 @@ import {
   swapWorkspaceRestoreRootsSync,
   verifyPlacedWorkspaceRestore,
 } from '../workspace/workspace-restore-files.js';
+import {
+  readClosedWorkspaceInventory,
+  readRestoreCopy,
+} from '../workspace/workspace-restore-inventory.js';
 import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
@@ -173,7 +178,11 @@ import type {
   FileWorkerSyncWorkspaceConfigNameResult,
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
-import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
+import {
+  findUnsupportedWorkspaceRecord,
+  readDataRootLayoutMarker,
+  workspaceLiveDir,
+} from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
 
@@ -1743,6 +1752,10 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return verifyDataRootBackup(request.backupRoot);
     }
 
+    case 'read-workspace-restore-copy':
+      return readRestoreCopy(request.input);
+    case 'read-closed-workspace-inventory':
+      return readClosedWorkspaceInventory(request.input);
     case 'find-workspace-damage': {
       return findWorkspaceDamage(request);
     }
@@ -1768,8 +1781,21 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'verify-kept-workspace': {
-      await verifyKeptWorkspace(request);
-      return { ok: true };
+      const { dataRoot, workspaceId, kept } = request;
+      // W7 names the kept copy but stores no digest. Pin its seal for this verification only.
+      const manifestDigest =
+        kept.manifestDigest ??
+        verifyServerWorkspaceBackupSealSync({
+          bundleDir: workspaceBackupDir(dataRoot, workspaceId, kept.backupId),
+          expectedBackupId: kept.backupId,
+          expectedWorkspaceId: workspaceId,
+          expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+          expectedSourceGeneration: kept.sourceGeneration,
+          expectedPurposes: ['preservation'],
+          mayBeAsFound: true,
+        }).manifestDigest;
+      await verifyKeptWorkspace({ dataRoot, workspaceId, kept: { ...kept, manifestDigest } });
+      return { manifestDigest };
     }
 
     case 'retire-workspace-restore-slot': {

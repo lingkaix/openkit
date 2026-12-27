@@ -13,10 +13,14 @@ import { BootConfigError } from '../config/mode.js';
 import {
   asReadOnlyTx,
   assertSynchronousValue,
+  type ControlStoreBusyCheckpointProgress,
+  type ControlStoreBusyDiagnostic,
   ControlStoreBusyError,
+  type ControlStoreBusyLimitingCondition,
   ControlStoreNoSpaceError,
   type ControlStoreReadOptions,
   type ControlStoreWriteOptions,
+  controlStoreBusyMessage,
   controlStoreDriverFailure,
   controlStoreFor,
   executeRunnerStatement,
@@ -951,6 +955,7 @@ export type SerializedStorageError =
   | {
       readonly kind: 'ControlStoreBusyError';
       readonly message: string;
+      readonly diagnostic?: ControlStoreBusyDiagnostic | undefined;
     }
   | {
       readonly kind: 'ControlStoreNoSpaceError';
@@ -1783,6 +1788,59 @@ function codeLocations(error: unknown): readonly string[] {
   ).slice(0, 5);
 }
 
+const BUSY_MODES = new Set<ControlStoreBusyDiagnostic['mode']>(['read', 'write', 'unknown']);
+const BUSY_CONDITIONS = new Set<ControlStoreBusyLimitingCondition>([
+  'read_budget_exceeded',
+  'wal_pressure_bytes',
+  'wal_pressure_age',
+  'deadline_exceeded',
+  'sqlite_lock_busy',
+  'unknown',
+]);
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** Strips any non-closed or unexpected fields so ControlStoreBusyError diagnostics stay content-free. */
+function sanitizeBusyDiagnostic(
+  diagnostic: ControlStoreBusyDiagnostic | undefined,
+  operation: string | undefined
+): ControlStoreBusyDiagnostic {
+  const safeOp = operation ? sanitizeOperationName(operation) : undefined;
+  const mode = diagnostic && BUSY_MODES.has(diagnostic.mode) ? diagnostic.mode : 'unknown';
+  const limitingCondition =
+    diagnostic && BUSY_CONDITIONS.has(diagnostic.limitingCondition)
+      ? diagnostic.limitingCondition
+      : 'unknown';
+  const actualValue = finiteNonNegative(diagnostic?.actualValue);
+  const configuredBound = finiteNonNegative(diagnostic?.configuredBound);
+  const rawProgress = diagnostic?.checkpointProgress;
+  let checkpointProgress: ControlStoreBusyCheckpointProgress = { available: false };
+  if (rawProgress && rawProgress.available === true) {
+    const walBytes = finiteNonNegative(rawProgress.walBytes);
+    const walAgeMs = finiteNonNegative(rawProgress.walAgeMs);
+    if (walBytes !== null && walAgeMs !== null) {
+      checkpointProgress = {
+        available: true,
+        walBytes,
+        walAgeMs,
+        busy: typeof rawProgress.busy === 'boolean' ? rawProgress.busy : null,
+        loggedFrames: finiteNonNegative(rawProgress.loggedFrames),
+        copiedFrames: finiteNonNegative(rawProgress.copiedFrames),
+      };
+    }
+  }
+  return {
+    ...(safeOp ? { operation: safeOp } : {}),
+    mode,
+    limitingCondition,
+    actualValue,
+    configuredBound,
+    checkpointProgress,
+  };
+}
+
 function isApprovedRefusalCode(code: unknown): code is ApprovedStorageRefusalCode {
   return typeof code === 'string' && Object.hasOwn(APPROVED_STORAGE_REFUSALS, code);
 }
@@ -1828,9 +1886,11 @@ export function serializeStorageError(
     };
   }
   if (error instanceof ControlStoreBusyError) {
+    const busyDiag = sanitizeBusyDiagnostic(error.diagnostic, operation);
     return {
       kind: 'ControlStoreBusyError',
-      message: 'Control database admission is blocked by checkpoint pressure.',
+      message: controlStoreBusyMessage(busyDiag.limitingCondition),
+      diagnostic: busyDiag,
     };
   }
   if (error instanceof ControlStoreNoSpaceError) {
@@ -1893,9 +1953,11 @@ export function serializeStorageError(
   }
   const driverCode = controlStoreDriverFailure(error);
   if (driverCode instanceof ControlStoreBusyError) {
+    const busyDiag = sanitizeBusyDiagnostic(driverCode.diagnostic, operation);
     return {
       kind: 'ControlStoreBusyError',
-      message: 'Control database admission is blocked by checkpoint pressure.',
+      message: controlStoreBusyMessage(busyDiag.limitingCondition),
+      diagnostic: busyDiag,
     };
   }
   if (driverCode instanceof ControlStoreNoSpaceError) {
@@ -1947,7 +2009,11 @@ export function deserializeStorageError(
         wire.edgeId
       );
     case 'ControlStoreBusyError':
-      return new ControlStoreBusyError();
+      return new ControlStoreBusyError({
+        diagnostic: wire.diagnostic
+          ? sanitizeBusyDiagnostic(wire.diagnostic, wire.diagnostic.operation)
+          : undefined,
+      });
     case 'ControlStoreNoSpaceError':
       return new ControlStoreNoSpaceError(undefined);
     case 'ControlStoreWorkerError':
