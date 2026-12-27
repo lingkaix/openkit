@@ -4,21 +4,22 @@ import { join } from 'node:path';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCard } from '../goals/goal-cards.js';
+import { goalOperations } from '../goals/goal-commands.js';
+import {
+  assertValidUpstreamInputChangeInTx,
+  type GoalUpstreamInput,
+} from '../goals/goal-evidence.js';
 import { getGate, respondGate } from '../history/gate.js';
+import { readTurnRow } from '../history/history-records.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
-import { contentMount } from '../storage/content-body.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import type { StorageReadTx } from '../storage/core-write-operation-table.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { readCard } from './goal-cards.js';
-import { goalOperations } from './goal-commands.js';
-import { assertValidUpstreamInputChangeInTx, type GoalUpstreamInput } from './goal-evidence.js';
+import { contentMount } from './content-body.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import type { StorageReadTx } from './core-write-operation-table.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
 
 function readTxOf(db: StorageFixture['workspace']): StorageReadTx {
   return {
@@ -200,6 +201,9 @@ describe('Finding 10: explicit removal of a missing card input', () => {
     const removedCount = removeAllContentFiles(contentMount(dataRoot, owner).root);
     expect(removedCount).toBeGreaterThan(0);
 
+    const readTxBefore = readTxOf(fixture.workspace);
+    const gateTurnRevision = readTurnRow(readTxBefore, owner, pendingGate.turnId)!.revision;
+
     // Approving the explicit removal must succeed even though the removed Item's file is gone.
     await respondGate(dataRoot, target, {
       approvalRequestId: pendingGate.requestId,
@@ -213,6 +217,7 @@ describe('Finding 10: explicit removal of a missing card input', () => {
       requestId: randomUUID(),
       expectedUpdatedAt: gate!.updatedAt,
       expectedGeneration: 1,
+      expectedTurnRevision: gateTurnRevision,
       reader: caller,
     });
 
