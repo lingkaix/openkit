@@ -3902,7 +3902,7 @@ describe('Catalog', () => {
     expect(await screen.findByText(inactive.instruction)).toBeInTheDocument();
     expect(screen.getByText('stdio · inactive')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Enable' })).toBeDisabled();
-    expect(screen.getByRole('textbox', { name: 'Echo allowed tools' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: 'Echo configured tools' })).toBeDisabled();
   });
 
   it('binds MCP version selection to the exact observed current digest', async () => {
@@ -4368,7 +4368,9 @@ describe('Catalog', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeEnabled()
     );
-    expect(screen.getByRole('textbox', { name: 'Echo allowed tools' })).toHaveValue('read, send');
+    expect(screen.getByRole('textbox', { name: 'Echo configured tools' })).toHaveValue(
+      'read, send'
+    );
     expect(updateMcpBinding).toHaveBeenCalledTimes(4);
   });
 });
