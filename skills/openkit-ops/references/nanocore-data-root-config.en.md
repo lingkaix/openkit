@@ -101,6 +101,8 @@ Server mode requires a `BETTER_AUTH_SECRET` of at least 32 characters. The Vault
 
 Each Provider file declares one Server-supplied Provider profile. `server.jsonc.providers` is invalid, and defining the same Provider `id` in more than one Provider file rejects every duplicate instance from the runtime registry.
 
+This example shows a catalog model and a placeholder for a text-only model outside the catalog. Replace both occurrences of `example/model` with the exact ID your Provider serves and use its actual limits. If you use only the catalog model, remove the placeholder from `models` and omit `modelMetadata`.
+
 ```jsonc
 {
   "schemaVersion": 1,
@@ -109,7 +111,13 @@ Each Provider file declares one Server-supplied Provider profile. `server.jsonc.
   "kind": "direct",
   "vendor": "openai",
   "baseUrl": "https://api.openai.com/v1",
-  "models": ["gpt-5.1"],
+  "models": ["gpt-5.1", "example/model"],
+  "modelMetadata": {
+    "example/model": {
+      "limit": { "context": 131072, "output": 8192 },
+      "modalities": { "input": ["text"], "output": ["text"] }
+    }
+  },
   "defaultModel": "gpt-5.1",
   "secretRef": "vault://provider_openai_primary"
 }
@@ -131,20 +139,6 @@ Each Provider file declares one Server-supplied Provider profile. `server.jsonc.
 | `extensions` | Typed OpenKit extensions plus open vendor namespaces. |
 
 For a chat model, the Assistant needs only one metadata field, `limit.context` (the context window in tokens). A Pi Worker also needs `limit.output` (the maximum number of output tokens) and `modalities.input` containing `"text"`. Both limits must be positive integers, and `limit.output` must not exceed `limit.context`. Pi does not require `modalities.output`.
-
-For a text-only model outside the catalog, add these entries to the Provider profile. Replace both occurrences of `example/model` with the exact model ID and use the model's actual limits.
-
-```jsonc
-{
-  "models": ["example/model"],
-  "modelMetadata": {
-    "example/model": {
-      "limit": { "context": 131072, "output": 8192 },
-      "modalities": { "input": ["text"], "output": ["text"] }
-    }
-  }
-}
-```
 
 Other metadata for a single route is optional, including `reasoning`, `tool_call`, `attachment`, `temperature`, `family` and `cost.input/output/cache_read/cache_write`. Prices use USD per million tokens. Declared leaves override catalog values, including false and zero; omitted leaves inherit. An authored price applies at every request length, overriding that rate in any stock long-context tier while other tier rates remain inherited; custom tier thresholds or surcharges are not supported. Missing optional pricing does not block inference and must not create a false USD estimate.
 
