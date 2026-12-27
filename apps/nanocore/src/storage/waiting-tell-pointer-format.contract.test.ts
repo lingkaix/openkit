@@ -87,13 +87,13 @@ it('reads a literal stored waiting-tell Source pointer (captureChannel knowledge
     }
     return { text: 'Done.' };
   };
-  const { threadId: maintenanceThreadId } = ok(
+  const { threadId: maintenanceThreadId, turnId: baselineTurnId } = ok(
     await core.call(
       'knowledge.maintain',
       { workspaceId, instruction: 'Initialize maintenance thread.' },
       owner.session
     )
-  ) as { threadId: string };
+  ) as { threadId: string; turnId: string };
 
   // Stop Core and write THREE literal OKF 0.3 Source pointer files directly (NOT produced by
   // serializeSourcePointer): one local tell with captureChannel knowledge.tell and a JSON
@@ -299,23 +299,17 @@ ${markdownBody}
     });
   } finally {
     await shutdownAllCoreStorageClients();
-    core = await start();
   }
 
-  // Trigger a maintenance pass; upon completion, followTells MUST discover both literal
-  // captureChannel=knowledge.tell pointers (never refSource with knowledge.source.register) and
-  // pass waitingTellId's JSON reference list plus both verified raw texts to the Knowledge Manager.
-  const observedTasks: Any[] = [];
-  let resolveFollowUp!: () => void;
-  const followUpSeen = new Promise<void>((resolve) => {
-    resolveFollowUp = resolve;
-  });
-
-  provider.answer = (request) => {
+  // Core can resume waiting tells as soon as it starts. Hold only that delivery so we
+  // can see which Turn owns the maintenance Thread if the explicit request loses.
+  const delivery = Promise.withResolvers<Any>();
+  const release = Promise.withResolvers<void>();
+  provider.answer = async (request) => {
     const task = maintenanceTaskOf(request);
-    if (task) {
-      observedTasks.push(task);
-      if (task.information) resolveFollowUp();
+    if (task?.information !== undefined) {
+      delivery.resolve(task);
+      await release.promise;
     }
     return {
       toolCalls: [
@@ -327,25 +321,40 @@ ${markdownBody}
     };
   };
 
-  ok(
-    await core.call(
+  let followTask: Any;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    core = await start();
+    const reply = await core.call(
       'knowledge.maintain',
       { workspaceId, instruction: 'Trigger follow-up of literal tells.' },
       owner.session
-    )
-  );
-  await Promise.race([
-    followUpSeen,
-    new Promise<never>((_, reject) =>
-      setTimeout(
-        () => reject(new Error('Timed out waiting for follow-up maintenance run.')),
-        15_000
-      )
-    ),
-  ]);
+    );
+    if (reply.status === 409) {
+      expect(reply.body.code).toBe('thread_busy');
+      const { runs } = ok(
+        await core.call(
+          'thread.timeline',
+          { workspaceId, threadId: maintenanceThreadId, view: 'runs' },
+          owner.session
+        )
+      );
+      const competing = runs.filter((run: { id: string }) => run.id !== baselineTurnId);
+      expect(competing).toMatchObject([{ agentId: 'knowledge-manager' }]);
+      expect(['queued', 'running']).toContain(competing[0].status);
+    } else {
+      expect(ok(reply)).toMatchObject({ threadId: maintenanceThreadId, outcome: 'no-change' });
+    }
+    deadline = setTimeout(
+      () => delivery.reject(new Error('Timed out waiting for follow-up maintenance run.')),
+      15_000
+    );
+    followTask = await delivery.promise;
+  } finally {
+    clearTimeout(deadline);
+    release.resolve();
+  }
 
-  const followTask = observedTasks.find((task) => task.information !== undefined);
-  expect(followTask).toBeDefined();
   const entries = Array.isArray(followTask.information)
     ? (followTask.information as Array<{
         reference: string;
