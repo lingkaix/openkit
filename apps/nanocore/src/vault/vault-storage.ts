@@ -801,6 +801,14 @@ export function endRestoredGrants(tx: StorageWriteTx, restoreId: string, now: st
   );
 }
 
+export function endRestoredShares(tx: StorageWriteTx, restoreId: string, now: string) {
+  tx.run(
+    `UPDATE vault_shares SET ended_reason='restore', ended_at=?, ended_by_json=? WHERE ended_at IS NULL`,
+    now,
+    JSON.stringify({ kind: 'system', id: restoreId, responsibleUserId: null })
+  );
+}
+
 function stampOwner<T extends object>(
   row: T,
   owner: VaultOwnerScopeTarget

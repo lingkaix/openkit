@@ -1,8 +1,10 @@
 import { ActorRefSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
-import { endRestoredGrants, writeRestoredVaultRow } from './vault-storage.js';
+import { endRestoredGrants, endRestoredShares, writeRestoredVaultRow } from './vault-storage.js';
 import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
+
+export { endRestoredShares };
 
 export function workspaceVaultRestoreId(workspaceId: string, userId: string, requestId: string) {
   return sha256CanonicalJson({ workspaceId, userId, requestId });
@@ -10,14 +12,6 @@ export function workspaceVaultRestoreId(workspaceId: string, userId: string, req
 
 export function restoreActor(restoreId: string) {
   return { kind: 'system' as const, id: restoreId, responsibleUserId: null };
-}
-
-export function endRestoredShares(tx: StorageWriteTx, restoreId: string, now: string) {
-  tx.run(
-    `UPDATE vault_shares SET ended_reason='restore', ended_at=?, ended_by_json=? WHERE ended_at IS NULL`,
-    now,
-    JSON.stringify(restoreActor(restoreId))
-  );
 }
 
 type Row = Record<string, string | number | null>;
