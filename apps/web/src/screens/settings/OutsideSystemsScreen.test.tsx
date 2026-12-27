@@ -330,37 +330,31 @@ describe('OutsideSystemsScreen', () => {
   });
 
   it('sends reviewed stage/select fields, real connectorTarget grant, clears secret from DOM, and runs one person read', async () => {
-    const inspect = vi.fn().mockRejectedValue(new ApiCallError(404, 'Connector not found.'));
+    const list = vi.fn().mockResolvedValue({ revision: 2, entries: [] });
     const { operations } = setup({
-      'administration.connector-inspect': inspect,
+      'administration.connector-list': list,
       'administration.connector-select': vi.fn(async () => {
-        inspect.mockResolvedValue({
+        list.mockResolvedValue({
           revision: 4,
-          entry: {
-            id: 'issue-tracker',
-            removed: false,
-            currentDigest: DECLARATION_DIGEST,
-            binding: {
-              revision: 1,
-              enabled: true,
-              connection: {
-                kind: 'http-openapi',
-                connectionId: 'issue-tracker-main',
-                endpoint: 'https://api.example.test',
-                accountId: 'acme-main',
-                connectionValues: {},
-                workspaceIds: [WORKSPACE_A.id],
-                audiences: { people: true, workers: false },
-                grants: { people: { secret: GRANT_ID } },
-              },
-            },
-          },
-          versions: [
+          entries: [
             {
-              entryId: 'issue-tracker',
-              digest: DECLARATION_DIGEST,
-              createdAt: '2026-12-27T13:00:00Z',
-              declaration: sampleProposal().declaration,
+              id: 'issue-tracker',
+              removed: false,
+              currentDigest: DECLARATION_DIGEST,
+              binding: {
+                revision: 1,
+                enabled: true,
+                connection: {
+                  kind: 'http-openapi',
+                  connectionId: 'issue-tracker-main',
+                  endpoint: 'https://api.example.test',
+                  accountId: 'acme-main',
+                  connectionValues: {},
+                  workspaceIds: [WORKSPACE_A.id],
+                  audiences: { people: true, workers: false },
+                  grants: { people: { secret: GRANT_ID } },
+                },
+              },
             },
           ],
         });
