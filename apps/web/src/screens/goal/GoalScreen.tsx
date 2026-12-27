@@ -1,12 +1,6 @@
 import { ApiCallError } from '@openkit/core-client';
-import {
-  type GoalCard,
-  GoalCompletionCandidateSchema,
-  type GoalRecord,
-  type GoalSettings,
-  type GoalView,
-} from '@openkit/protocol/retained';
-import { useEffect, useState } from 'react';
+import type { GoalCard, GoalRecord, GoalSettings, GoalView } from '@openkit/protocol/retained';
+import { useCallback, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
@@ -19,6 +13,7 @@ import {
   Modal,
   Skeleton,
   StatusLight,
+  Tag,
   TextField,
 } from '../../primitives';
 import {
@@ -27,6 +22,7 @@ import {
   useCascadePreview,
 } from '../chat/CascadeImpactList';
 import { threadPath, threadRouteState } from '../chat/data';
+import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadStream } from '../chat/ThreadStream';
 import { runStatusLabel, timelineCopy } from '../chat/timeline/copy';
 import { GoalNeedsYou } from '../chat/timeline/NeedsYouBar';
@@ -35,7 +31,30 @@ import { useTimelineSheets } from '../chat/timeline/PhoneChrome';
 import { looksLikeIdentifier } from '../chat/timeline/present';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import { anchorFromSearch, timelineJump } from '../chat/timeline/window';
-import { useCurrentWorkspaceId, useGoalCommand, useGoalView } from './data';
+import {
+  useCreateGoal,
+  useCurrentWorkspaceId,
+  useGoalCommand,
+  useGoalView,
+  useGoalViewerUserId,
+  useGoalWorkspaceAgents,
+} from './data';
+import { GoalCreatePermissionPicker, GoalPermissionSection } from './GoalPermissionPanel';
+import { BoardChangeProposalDetails, CompletionAcceptanceDetails } from './GoalProposalDetails';
+import {
+  activeCoordinatorPermission,
+  GOAL_CREATED_WITHOUT_PERMISSION_NOTICE,
+  type GoalDelegationProposal,
+  permissionStatusBadge,
+} from './goal-authority';
+import {
+  computeProgress,
+  descendantCardsOf,
+  filterBoardCards,
+  formatProgress,
+  visibleBoardLabels,
+} from './goal-board-view';
+import { parseBoardChangeProposal, parseCompletionProposal } from './goal-proposals';
 
 const EDIT_CONSEQUENCE = 'goal-edit-consequence';
 const APPROVE_CONSEQUENCE = 'goal-approve-consequence';
@@ -114,18 +133,21 @@ function isCascadeConfirmationError(error: unknown): boolean {
   );
 }
 
-function delegationLabel(goal: GoalRecord): string {
-  if (goal.delegationRevision === null) return 'No active delegation';
-  const entry = goal.intentHistory.find((item) => item.revision === goal.delegationRevision);
-  if (!entry?.delegation || entry.delegation.state !== 'active') return 'No active delegation';
-  const rootCardId = entry.delegation.source.rootCardId;
-  return rootCardId === null ? 'Delegated: Whole Goal' : `Delegated: Subtree ${rootCardId}`;
+function isRevisionConflictError(error: unknown): boolean {
+  return (
+    error instanceof ApiCallError &&
+    (error.status === 409 || error.code === 'revision_conflict' || error.code === 'conflict')
+  );
 }
+
+const DETAILS_WITHHELD_COPY = 'Some details are not shown because you do not have access to them.';
+const WAITING_RESTRICTED_COPY = 'Waiting for something that is not shown to you.';
 
 /** One living-board card: disposition, derived execution status, entries, Tasks, and controls. */
 function CardEditor({
   card,
   boardStatus,
+  childProgress,
   goal,
   command,
   disabled,
@@ -134,6 +156,7 @@ function CardEditor({
 }: {
   card: GoalCard;
   boardStatus: GoalBoardCardStatus | undefined;
+  childProgress: string | null;
   goal: GoalRecord;
   command: GoalCommand;
   disabled: boolean;
@@ -191,6 +214,13 @@ function CardEditor({
       : undefined;
   const closed = card.disposition === 'cut' || card.replacedBy.length > 0;
   const archived = card.archived !== null;
+  const cardDetailsWithheld =
+    (card as GoalCard & { readonly detailsWithheld?: boolean }).detailsWithheld === true ||
+    (boardStatus as (GoalBoardCardStatus & { readonly detailsWithheld?: boolean }) | undefined)
+      ?.detailsWithheld === true;
+  const waitingRestricted = boardStatus?.blockedReasons.includes('waiting_restricted') === true;
+  const otherBlockedReasons =
+    boardStatus?.blockedReasons.filter((blocked) => blocked !== 'waiting_restricted') ?? [];
 
   return (
     <li
@@ -214,6 +244,11 @@ function CardEditor({
       </div>
 
       {card.dispositionReason ? <p>{card.dispositionReason}</p> : null}
+      {cardDetailsWithheld ? (
+        <p className="text-xs text-fg-muted">{DETAILS_WITHHELD_COPY}</p>
+      ) : null}
+      {card.wave ? <p className="text-xs text-fg-muted">Group: {card.wave}</p> : null}
+      {childProgress ? <p className="text-xs text-fg-muted">Sub-cards: {childProgress}</p> : null}
       {boardStatus?.upstreamChanged ? <p>Newer input version is available for this card.</p> : null}
       {boardStatus && boardStatus.returnCount > 0 ? (
         <p>Formal returns: {boardStatus.returnCount}</p>
@@ -243,9 +278,8 @@ function CardEditor({
           </Button>
         </div>
       ) : null}
-      {boardStatus && boardStatus.blockedReasons.length > 0 ? (
-        <p>Blocked: {boardStatus.blockedReasons.join(', ')}</p>
-      ) : null}
+      {waitingRestricted ? <p>{WAITING_RESTRICTED_COPY}</p> : null}
+      {otherBlockedReasons.length > 0 ? <p>Blocked: {otherBlockedReasons.join(', ')}</p> : null}
       {card.labels.length > 0 ? <p>Labels: {card.labels.join(', ')}</p> : null}
       {card.acceptedDelivery ? <p>Accepted delivery recorded.</p> : null}
 
@@ -635,6 +669,7 @@ export function GoalScreen() {
   const [searchParams, setSearchParams] = useSearchParams();
   const view = useGoalView(workspaceId, threadId);
   const command = useGoalCommand(workspaceId ?? '', threadId);
+  const createGoal = useCreateGoal(workspaceId ?? '', threadId);
   const connection = useConnection();
   const [intent, setIntent] = useState('');
   const [description, setDescription] = useState('');
@@ -645,6 +680,15 @@ export function GoalScreen() {
   const [cancelGoalOpen, setCancelGoalOpen] = useState(false);
   const [inspect, setInspect] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const [boardQuery, setBoardQuery] = useState('');
+  const [selectedLabel, setSelectedLabel] = useState<string | null>(null);
+  const [createPermission, setCreatePermission] = useState<{
+    readonly enabled: boolean;
+    readonly delegation: GoalDelegationProposal | undefined;
+    readonly valid: boolean;
+  }>({ enabled: false, delegation: undefined, valid: true });
+  const [permissionFeedback, setPermissionFeedback] = useState<string | null>(null);
+  const [permissionConflict, setPermissionConflict] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [maxConcurrent, setMaxConcurrent] = useState('');
   const [boardChangesMode, setBoardChangesMode] =
@@ -652,8 +696,24 @@ export function GoalScreen() {
   const [maxReturns, setMaxReturns] = useState('');
   const [reviewCadence, setReviewCadence] = useState('');
   const sheets = useTimelineSheets();
-
+  const viewerUserId = useGoalViewerUserId(Boolean(workspaceId));
   const currentGoal = view.data?.goal ?? null;
+  const isResponsible =
+    currentGoal !== null && viewerUserId !== null && viewerUserId === currentGoal.responsibleUserId;
+  const workspaceAgents = useGoalWorkspaceAgents(
+    workspaceId,
+    Boolean(workspaceId) && (currentGoal === null || isResponsible)
+  );
+  const handleCreatePermissionChange = useCallback(
+    (next: {
+      readonly enabled: boolean;
+      readonly delegation: GoalDelegationProposal | undefined;
+      readonly valid: boolean;
+    }) => {
+      setCreatePermission(next);
+    },
+    []
+  );
   useEffect(() => {
     if (!currentGoal) return;
     setMaxConcurrent(
@@ -691,7 +751,8 @@ export function GoalScreen() {
     focusGoalCard(cardAnchor);
   }, [cardAnchor, view.data]);
 
-  const disabled = connection.checking || connection.failed || command.isPending;
+  const disabled =
+    connection.checking || connection.failed || command.isPending || createGoal.isPending;
   if (!workspaceId || view.isLoading)
     return (
       <div aria-busy="true">
@@ -702,38 +763,73 @@ export function GoalScreen() {
     return <InlineAlert message="Couldn't load this Goal." onRetry={() => void view.refetch()} />;
   const data = view.data!;
   const goal = data.goal;
-  const error = command.error ? (
-    <InlineAlert
-      message={
-        command.error instanceof ApiCallError
-          ? `Goal command rejected: ${command.error.code ?? command.error.status}.`
-          : "Couldn't update this Goal."
-      }
-      onRetry={
-        disabled || !command.variables ? undefined : () => command.mutate(command.variables!)
-      }
-    />
-  ) : null;
-  if (!goal)
+  const error =
+    command.error && !permissionConflict ? (
+      <InlineAlert
+        message={
+          isRevisionConflictError(command.error)
+            ? 'This Goal changed meanwhile. Refresh and review the current state before trying again.'
+            : command.error instanceof ApiCallError
+              ? `Goal command rejected: ${command.error.code ?? command.error.status}.`
+              : "Couldn't update this Goal."
+        }
+        onRetry={
+          disabled || !command.variables
+            ? undefined
+            : isRevisionConflictError(command.error)
+              ? () => void view.refetch()
+              : () => command.mutate(command.variables!)
+        }
+      />
+    ) : null;
+  if (!goal) {
+    const createError = createGoal.error ? (
+      <InlineAlert
+        message={
+          createGoal.error instanceof ApiCallError
+            ? `Goal command rejected: ${createGoal.error.code ?? createGoal.error.status}.`
+            : "Couldn't update this Goal."
+        }
+        onRetry={
+          disabled || !createGoal.variables
+            ? undefined
+            : () => createGoal.mutate(createGoal.variables!)
+        }
+      />
+    ) : null;
     return (
       <main className="mx-auto max-w-3xl space-y-4 px-6 py-8">
         <h1>Create Goal</h1>
         <TextField label="Goal intent" value={intent} onChange={setIntent} isDisabled={disabled} />
-        {error}
+        <GoalCreatePermissionPicker
+          workspaceId={workspaceId}
+          agents={workspaceAgents.agents}
+          agentsLoading={workspaceAgents.isLoading}
+          agentsError={workspaceAgents.isError}
+          onRetryAgents={workspaceAgents.refetch}
+          disabled={disabled}
+          onChange={handleCreatePermissionChange}
+        />
+        {createError}
         <Button
-          isDisabled={disabled || !intent.trim()}
+          isDisabled={disabled || !intent.trim() || !createPermission.valid}
           onPress={() =>
-            command.mutate(
+            createGoal.mutate(
               {
-                operation: 'goal.create',
-                input: { workspaceId, intent, originThreadId: threadId },
+                intent,
+                ...(createPermission.enabled && createPermission.delegation
+                  ? { delegation: createPermission.delegation }
+                  : {}),
               },
               {
                 onSuccess: (result) => {
-                  if (result?.goal)
-                    void navigate(threadPath(workspaceId, result.goal.threadId), {
-                      state: threadRouteState('goal'),
+                  if (result.view.goal) {
+                    void navigate(threadPath(workspaceId, result.view.goal.threadId), {
+                      state: result.permissionGrantFailed
+                        ? { ...threadRouteState('goal'), permissionGrantFailed: true }
+                        : threadRouteState('goal'),
                     });
+                  }
                 },
               }
             )
@@ -743,10 +839,23 @@ export function GoalScreen() {
         </Button>
       </main>
     );
+  }
 
   const scope = { workspaceId, threadId: goal.threadId, goalId: goal.goalId };
   const closed = Boolean(goal.disposition);
   const writesDisabled = disabled || closed;
+  const routePermissionGrantFailed =
+    (location.state as { readonly permissionGrantFailed?: boolean } | null)
+      ?.permissionGrantFailed === true;
+  const permissionInitialNotice =
+    routePermissionGrantFailed && !activeCoordinatorPermission(goal) && !permissionFeedback
+      ? GOAL_CREATED_WITHOUT_PERMISSION_NOTICE
+      : null;
+  const detailsWithheld =
+    (data as GoalView & { readonly detailsWithheld?: boolean }).detailsWithheld === true;
+  const mentionDeliveries = (
+    data as GoalView & { readonly mentionDeliveries?: readonly GoalMentionDelivery[] }
+  ).mentionDeliveries;
   const profile = selectAgentProfile({ entryPath: 'conversation', mode: 'goal' });
   const taskLabels = new Map(
     data.tasks.map((task) => {
@@ -756,10 +865,32 @@ export function GoalScreen() {
   );
   const cardByThread = new Map(data.tasks.map((task) => [task.threadId, task.cardId] as const));
   const boardCardStates = data.board?.cardStates ?? {};
-  const visibleCards = data.cards.filter((card) => showArchived || card.archived === null);
   const archivedCount = data.cards.filter((card) => card.archived !== null).length;
+  const availableLabels = visibleBoardLabels(data.cards, showArchived);
+  const activeSelectedLabel =
+    selectedLabel &&
+    availableLabels.some((label) => label.toLowerCase() === selectedLabel.toLowerCase())
+      ? selectedLabel
+      : null;
+  const unarchivedOrShownCards = data.cards.filter(
+    (card) => showArchived || card.archived === null
+  );
+  const filteredCards = filterBoardCards({
+    cards: data.cards,
+    query: boardQuery,
+    selectedLabel: activeSelectedLabel,
+    showArchived,
+  });
+  const filterActive = boardQuery.trim().length > 0 || activeSelectedLabel !== null;
+  const allLineCardsMap = new Map<string, GoalCard[]>();
+  for (const card of data.cards) {
+    const key = card.line ?? 'General';
+    const group = allLineCardsMap.get(key) ?? [];
+    group.push(card);
+    allLineCardsMap.set(key, group);
+  }
   const linesMap = new Map<string, GoalCard[]>();
-  for (const card of visibleCards) {
+  for (const card of filteredCards) {
     const key = card.line ?? 'General';
     const group = linesMap.get(key) ?? [];
     group.push(card);
@@ -785,9 +916,10 @@ export function GoalScreen() {
           <StatusLight tone="neutral">
             {goal.goalMode === 'continuous' ? 'Continuous' : 'Convergent'}
           </StatusLight>
-          <StatusLight tone="neutral">{delegationLabel(goal)}</StatusLight>
+          <StatusLight tone="neutral">{permissionStatusBadge(goal, data.cards)}</StatusLight>
         </div>
         {goal.paused ? <p>Paused: {goal.paused.reason}</p> : null}
+        {detailsWithheld ? <InlineAlert variant="notice" message={DETAILS_WITHHELD_COPY} /> : null}
         <p>Worker results remain evidence until a person accepts completion.</p>
         <div className="flex flex-wrap items-center gap-2">
           <ActionButton
@@ -1013,6 +1145,63 @@ export function GoalScreen() {
           </section>
         ) : null}
 
+        <GoalPermissionSection
+          goal={goal}
+          cards={data.cards}
+          agents={workspaceAgents.agents}
+          agentsLoading={workspaceAgents.isLoading}
+          agentsError={workspaceAgents.isError}
+          onRetryAgents={workspaceAgents.refetch}
+          canManage={isResponsible && !closed}
+          disabled={writesDisabled}
+          feedback={permissionFeedback}
+          initialNotice={permissionInitialNotice}
+          conflictNotice={permissionConflict}
+          onClearFeedback={() => {
+            setPermissionFeedback(null);
+            setPermissionConflict(null);
+          }}
+          onRefresh={() => {
+            setPermissionConflict(null);
+            void view.refetch();
+          }}
+          onSubmitDelegation={({ expectedRevision, delegation, mode }, callbacks) => {
+            setPermissionFeedback(null);
+            setPermissionConflict(null);
+            command.mutate(
+              {
+                operation: 'goal.intent.revise',
+                input: {
+                  ...scope,
+                  expectedRevision,
+                  intent: goal.intent,
+                  delegation,
+                },
+              },
+              {
+                onSuccess: () => {
+                  callbacks?.onSuccess?.();
+                  setPermissionFeedback(
+                    mode === 'withdraw'
+                      ? 'Coordinator permission taken back. No new Worker runs can start under it.'
+                      : mode === 'grant'
+                        ? 'Coordinator permission granted.'
+                        : 'Coordinator permission updated.'
+                  );
+                },
+                onError: (err) => {
+                  if (isRevisionConflictError(err)) {
+                    setPermissionConflict(
+                      'This Goal changed meanwhile. The page was refreshed — review the current state before trying again.'
+                    );
+                    void view.refetch();
+                  }
+                },
+              }
+            );
+          }}
+        />
+
         <section aria-label="Lines" className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2>See Lines</h2>
@@ -1022,29 +1211,102 @@ export function GoalScreen() {
               </ActionButton>
             ) : null}
           </div>
+          {data.cards.length > 0 ? (
+            <div className="space-y-2 rounded-ok border border-separator bg-sunken/30 p-3">
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-48 flex-1">
+                  <TextField
+                    label="Filter board"
+                    placeholder="Title, description, label, group, or line"
+                    value={boardQuery}
+                    onChange={setBoardQuery}
+                  />
+                </div>
+                {filterActive ? (
+                  <ActionButton
+                    onPress={() => {
+                      setBoardQuery('');
+                      setSelectedLabel(null);
+                    }}
+                  >
+                    Clear filter
+                  </ActionButton>
+                ) : null}
+              </div>
+              {availableLabels.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="text-fg-muted">Labels:</span>
+                  {availableLabels.map((label) => {
+                    const active = activeSelectedLabel?.toLowerCase() === label.toLowerCase();
+                    return (
+                      <ActionButton
+                        key={label}
+                        isQuiet={!active}
+                        aria-pressed={active}
+                        onPress={() => setSelectedLabel(active ? null : label)}
+                      >
+                        <Tag>{label}</Tag>
+                      </ActionButton>
+                    );
+                  })}
+                </div>
+              ) : null}
+              {filterActive ? (
+                <p className="text-xs text-fg-muted">
+                  Showing {filteredCards.length} of {unarchivedOrShownCards.length} cards
+                  {!showArchived && archivedCount > 0 ? ' (archived cards hidden)' : ''}.
+                </p>
+              ) : null}
+            </div>
+          ) : null}
           <p id={CANCEL_CARD_CONSEQUENCE}>{timelineCopy.cancelCardConsequence}</p>
           {linesMap.size === 0 ? (
-            <p>No active cards on the board yet.</p>
+            filterActive ? (
+              <p>
+                No cards match the current filter.
+                {!showArchived && archivedCount > 0
+                  ? ' Archived cards are hidden; show archived cards to include them.'
+                  : ''}
+              </p>
+            ) : (
+              <p>No active cards on the board yet.</p>
+            )
           ) : (
-            [...linesMap.entries()].map(([lineName, cards]) => (
-              <div key={lineName} className="space-y-2">
-                <h3>{lineName}</h3>
-                <ul className="space-y-3">
-                  {cards.map((card) => (
-                    <CardEditor
-                      key={`${card.cardId}:${card.revision}`}
-                      card={card}
-                      boardStatus={boardCardStates[card.cardId]}
-                      goal={goal}
-                      command={command}
-                      disabled={writesDisabled}
-                      tasks={data.tasks}
-                      workspaceId={workspaceId}
-                    />
-                  ))}
-                </ul>
-              </div>
-            ))
+            [...linesMap.entries()].map(([lineName, cards]) => {
+              const lineProgress = formatProgress(
+                computeProgress(allLineCardsMap.get(lineName) ?? cards, boardCardStates)
+              );
+              return (
+                <div key={lineName} className="space-y-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h3>{lineName}</h3>
+                    <span className="text-xs text-fg-muted">{lineProgress}</span>
+                  </div>
+                  <ul className="space-y-3">
+                    {cards.map((card) => {
+                      const descendants = descendantCardsOf(card.cardId, data.cards);
+                      const childProgress =
+                        descendants.length > 0
+                          ? formatProgress(computeProgress(descendants, boardCardStates))
+                          : null;
+                      return (
+                        <CardEditor
+                          key={`${card.cardId}:${card.revision}`}
+                          card={card}
+                          boardStatus={boardCardStates[card.cardId]}
+                          childProgress={childProgress}
+                          goal={goal}
+                          command={command}
+                          disabled={writesDisabled}
+                          tasks={data.tasks}
+                          workspaceId={workspaceId}
+                        />
+                      );
+                    })}
+                  </ul>
+                </div>
+              );
+            })
           )}
           {data.tasks.length === 0 ? <p>No Tasks yet.</p> : null}
           <div className="space-y-2 rounded-ok border border-border p-4">
@@ -1108,15 +1370,16 @@ export function GoalScreen() {
                 ? `Accepted by ${plainName(goal.disposition.actorId)}`
                 : 'Accepted'}
             </p>
-            <p>{goal.disposition.candidate.summary}</p>
-            <h3>Unresolved work at acceptance</h3>
-            {goal.disposition.candidate.unresolvedWork.length ? (
-              <p className="whitespace-pre-wrap">
-                {goal.disposition.candidate.unresolvedWork.join('\n')}
-              </p>
-            ) : (
-              <p>None recorded.</p>
-            )}
+            <CompletionAcceptanceDetails
+              parsed={parseCompletionProposal(goal.disposition.candidate, data.cards)}
+              cards={data.cards}
+            />
+            {goal.disposition.candidate.unresolvedWork.length === 0 ? (
+              <>
+                <h3>Unresolved work at acceptance</h3>
+                <p>None recorded.</p>
+              </>
+            ) : null}
           </section>
         )}
 
@@ -1125,29 +1388,15 @@ export function GoalScreen() {
           {data.requests.map((request) => {
             const isBoardChange = request.operation === 'goal.change.propose';
             const actor = plainName(request.decidingActorId);
-            const candidate = request.exactIntent.candidate;
-            const completion = isBoardChange
-              ? null
-              : GoalCompletionCandidateSchema.safeParse(candidate);
-            const boardChangeSummary =
-              isBoardChange && typeof request.exactIntent.summary === 'string'
-                ? plainName(request.exactIntent.summary)
-                : null;
-            const boardChangeOps =
-              isBoardChange && Array.isArray(request.exactIntent.operations)
-                ? request.exactIntent.operations
-                : [];
-            const summary = isBoardChange
-              ? boardChangeSummary
-              : candidate &&
-                  typeof candidate === 'object' &&
-                  'summary' in candidate &&
-                  typeof candidate.summary === 'string'
-                ? plainName(candidate.summary)
-                : null;
-            const capturedWork = completion?.success ? completion.data.unresolvedWork : [];
-            const capturedEvidence = completion?.success ? completion.data.evidence : [];
-            const acceptedCards = completion?.success ? completion.data.acceptedCards : [];
+            const parsedBoardChange = isBoardChange
+              ? parseBoardChangeProposal(request.exactIntent, data.cards)
+              : null;
+            const parsedCompletion = !isBoardChange
+              ? parseCompletionProposal(request.exactIntent.candidate, data.cards)
+              : null;
+            const canApprove = isBoardChange
+              ? Boolean(parsedBoardChange?.complete)
+              : Boolean(parsedCompletion?.complete);
             return (
               <article
                 key={request.requestId}
@@ -1163,65 +1412,11 @@ export function GoalScreen() {
                 ) : null}
                 {request.disposition ? <p>Decision outcome recorded.</p> : null}
                 {actor ? <p>Decision by {actor}</p> : null}
-                {summary ? <p>{summary}</p> : null}
-                {boardChangeOps.length > 0 ? (
-                  <div className="space-y-1 text-xs text-muted">
-                    <p>Proposed operations ({boardChangeOps.length}):</p>
-                    <ul className="list-disc pl-5 space-y-1">
-                      {boardChangeOps.map((rawOp) => {
-                        const opObj =
-                          rawOp && typeof rawOp === 'object'
-                            ? (rawOp as Record<string, unknown>)
-                            : {};
-                        const opKind = typeof opObj.op === 'string' ? opObj.op : 'change';
-                        const details: string[] = [];
-                        if (typeof opObj.cardId === 'string') details.push(`card ${opObj.cardId}`);
-                        if (typeof opObj.tempId === 'string') details.push(`new ${opObj.tempId}`);
-                        if (typeof opObj.description === 'string') {
-                          const desc = plainName(opObj.description);
-                          if (desc) details.push(desc);
-                        }
-                        if (typeof opObj.disposition === 'string')
-                          details.push(`disposition=${opObj.disposition}`);
-                        if (typeof opObj.dispositionReason === 'string') {
-                          const r = plainName(opObj.dispositionReason);
-                          if (r) details.push(`reason=${r}`);
-                        }
-                        if (typeof opObj.reason === 'string') {
-                          const r = plainName(opObj.reason);
-                          if (r) details.push(`reason=${r}`);
-                        }
-                        if (typeof opObj.parentCardId === 'string')
-                          details.push(`parent=${opObj.parentCardId}`);
-                        else if (opObj.parentCardId === null) details.push('parent=root');
-                        if (Array.isArray(opObj.dependsOn))
-                          details.push(
-                            `dependsOn=[${opObj.dependsOn.filter((x): x is string => typeof x === 'string').join(', ')}]`
-                          );
-                        if (Array.isArray(opObj.sources))
-                          details.push(`sources=${opObj.sources.length}`);
-                        if (Array.isArray(opObj.targets))
-                          details.push(`targets=${opObj.targets.length}`);
-                        const opKey = `${request.requestId}:${opKind}:${JSON.stringify(opObj)}`;
-                        return (
-                          <li key={opKey}>
-                            <span className="font-mono">{opKind}</span>
-                            {details.length > 0 ? `: ${details.join(' · ')}` : ''}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
+                {parsedBoardChange ? (
+                  <BoardChangeProposalDetails parsed={parsedBoardChange} />
+                ) : parsedCompletion ? (
+                  <CompletionAcceptanceDetails parsed={parsedCompletion} cards={data.cards} />
                 ) : null}
-                {acceptedCards.length > 0 ? <p>Accepted cards: {acceptedCards.length}</p> : null}
-                {capturedWork.map((work) => (
-                  <p key={work}>{work}</p>
-                ))}
-                {capturedEvidence.map((entry) => (
-                  <p key={`${entry.kind}:${entry.id}:${entry.digest}`} className="break-all">
-                    {entry.kind} {entry.id} {entry.digest}
-                  </p>
-                ))}
                 {request.state === 'pending' && (
                   <>
                     <p id={isBoardChange ? APPROVE_CONSEQUENCE : ACCEPT_CONSEQUENCE}>
@@ -1233,10 +1428,7 @@ export function GoalScreen() {
                     <div className="flex flex-wrap gap-2">
                       <Button
                         aria-describedby={isBoardChange ? APPROVE_CONSEQUENCE : ACCEPT_CONSEQUENCE}
-                        isDisabled={
-                          writesDisabled ||
-                          (isBoardChange ? boardChangeOps.length === 0 : !completion?.success)
-                        }
+                        isDisabled={writesDisabled || !canApprove}
                         onPress={() =>
                           command.mutate(
                             isBoardChange
@@ -1390,6 +1582,7 @@ export function GoalScreen() {
         threadId={goal.threadId}
         narrativeOnly
         mode="goal"
+        mentionDeliveries={mentionDeliveries}
         emptyTitle={timelineCopy.emptyGoalTitle}
         sheets={sheets}
         anchor={anchorFromSearch(location.search)}

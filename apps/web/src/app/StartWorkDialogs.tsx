@@ -1,6 +1,6 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ActionButton,
@@ -24,6 +24,9 @@ import {
   useSendTurn,
 } from '../screens/chat/data';
 import { classifySendFailure, sendFailureCopy } from '../screens/chat/timeline/degraded';
+import { createGoalWithOptionalPermission, useGoalWorkspaceAgents } from '../screens/goal/data';
+import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
+import type { GoalDelegationProposal } from '../screens/goal/goal-authority';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -522,18 +525,40 @@ export function NewGoalDialog({
   const open = opener ? opener.open : ownOpen;
   const setOpen = opener ? opener.onOpenChange : setOwnOpen;
   const [intent, setIntent] = useState('');
-  const requestId = useRef<string | null>(null);
+  const [permission, setPermission] = useState<{
+    readonly enabled: boolean;
+    readonly delegation: GoalDelegationProposal | undefined;
+    readonly valid: boolean;
+  }>({ enabled: false, delegation: undefined, valid: true });
+  const [pickerKey, setPickerKey] = useState(0);
+  const createSlot = useRef<{ signature: string; id: string } | null>(null);
+  const reviseSlot = useRef<{ signature: string; id: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [boundWorkspace, setBoundWorkspace] = useState(workspaceId);
   if (boundWorkspace !== workspaceId) {
     setBoundWorkspace(workspaceId);
     setIntent('');
+    setPermission({ enabled: false, delegation: undefined, valid: true });
+    setPickerKey((key) => key + 1);
     setError(null);
     setPending(false);
     setOwnOpen(false);
-    requestId.current = null;
+    createSlot.current = null;
+    reviseSlot.current = null;
   }
+
+  const workspaceAgents = useGoalWorkspaceAgents(workspaceId, open);
+  const handlePermissionChange = useCallback(
+    (next: {
+      readonly enabled: boolean;
+      readonly delegation: GoalDelegationProposal | undefined;
+      readonly valid: boolean;
+    }) => {
+      setPermission(next);
+    },
+    []
+  );
 
   useEffect(() => {
     alive.current = true;
@@ -552,26 +577,49 @@ export function NewGoalDialog({
   }
 
   async function createGoal() {
-    if (pending || !intent.trim()) return;
+    if (pending || !intent.trim() || !permission.valid) return;
     const origin = workspaceId;
     setPending(true);
     setError(null);
     try {
-      const result = await client.operations['goal.create']({
+      const baseDelegation =
+        permission.enabled && permission.delegation ? permission.delegation : undefined;
+      const createSignature = JSON.stringify({ workspaceId: origin, intent });
+      if (createSlot.current?.signature !== createSignature) {
+        createSlot.current = { signature: createSignature, id: crypto.randomUUID() };
+      }
+      const reviseSignature = JSON.stringify({
         workspaceId: origin,
-        requestId: retainedRequestId(requestId),
         intent,
+        delegation: baseDelegation,
+      });
+      if (reviseSlot.current?.signature !== reviseSignature) {
+        reviseSlot.current = { signature: reviseSignature, id: crypto.randomUUID() };
+      }
+      const result = await createGoalWithOptionalPermission(client, {
+        workspaceId: origin,
+        intent,
+        createRequestId: createSlot.current.id,
+        reviseRequestId: reviseSlot.current.id,
+        ...(baseDelegation ? { delegation: baseDelegation } : {}),
       });
       if (!stillHere(origin)) return;
-      const threadId = result.goal?.threadId;
+      const threadId = result.view.goal?.threadId;
       if (!threadId) {
         setError("Couldn't create that Goal. Try again.");
         return;
       }
       setIntent('');
-      requestId.current = null;
+      setPermission({ enabled: false, delegation: undefined, valid: true });
+      setPickerKey((key) => key + 1);
+      createSlot.current = null;
+      reviseSlot.current = null;
       setOpen(false);
-      navigate(threadPath(origin, threadId), { state: threadRouteState('goal') });
+      navigate(threadPath(origin, threadId), {
+        state: result.permissionGrantFailed
+          ? { ...threadRouteState('goal'), permissionGrantFailed: true }
+          : threadRouteState('goal'),
+      });
     } catch {
       if (!stillHere(origin)) return;
       setError("Couldn't create that Goal. Try again.");
@@ -596,9 +644,22 @@ export function NewGoalDialog({
           className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
         />
       </label>
+      <GoalCreatePermissionPicker
+        key={pickerKey}
+        workspaceId={workspaceId}
+        agents={workspaceAgents.agents}
+        agentsLoading={workspaceAgents.isLoading}
+        agentsError={workspaceAgents.isError}
+        onRetryAgents={workspaceAgents.refetch}
+        disabled={pending}
+        onChange={handlePermissionChange}
+      />
       {error ? <InlineAlert message={error} onRetry={() => void createGoal()} /> : null}
       <DialogFooter>
-        <Button onPress={() => void createGoal()} isDisabled={pending || !intent.trim()}>
+        <Button
+          onPress={() => void createGoal()}
+          isDisabled={pending || !intent.trim() || !permission.valid}
+        >
           Create Goal
         </Button>
       </DialogFooter>

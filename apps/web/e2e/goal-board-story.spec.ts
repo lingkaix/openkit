@@ -83,14 +83,37 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
       .toBe('available');
   };
 
-  // 1. Create a living-board Goal (no upfront Plan) with whole-Goal human delegation.
-  const created = (await operation('goal.create', {
-    workspaceId,
-    intent: 'Publish the trail field guide',
-    goalMode: 'convergent',
-  })) as { goal: { goalId: string; threadId: string; intentRevision: number } };
-  const goalId = created.goal.goalId;
-  const goalThreadId = created.goal.threadId;
+  // 1. Sign in and create a living-board Goal through the New Goal dialog (no permission preselected).
+  await signInStandInOwner(stack, page);
+  await page.goto(`${stack.webUrl}/`);
+  await page.getByRole('button', { name: `${demo.workspaceName} options` }).click();
+  await page.getByRole('menuitem', { name: 'New Goal' }).click();
+  const newGoalDialog = page.getByRole('dialog', { name: 'New Goal' });
+  await expect(newGoalDialog).toBeVisible({ timeout: 15_000 });
+  const optInBox = newGoalDialog.getByRole('checkbox', {
+    name: 'Give the Coordinator permission to start Workers now',
+  });
+  await expect(optInBox).not.toBeChecked();
+  await expect(
+    newGoalDialog.getByText(/Without permission, no Worker work starts yet\./)
+  ).toBeVisible();
+  await newGoalDialog.getByLabel('Goal intent').fill('Publish the trail field guide');
+  await newGoalDialog.getByRole('button', { name: 'Create Goal' }).click();
+
+  await expect(
+    page.getByRole('heading', { level: 1, name: 'Publish the trail field guide' })
+  ).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('No active permission', { exact: true })).toBeVisible();
+  const goalThreadMatch = /\/w\/[^/]+\/t\/([^/?#]+)/.exec(page.url());
+  if (!goalThreadMatch?.[1]) {
+    throw new Error(`Expected Goal route URL after creation, got: ${page.url()}`);
+  }
+  const goalThreadId = goalThreadMatch[1];
+  const initialView = GoalViewSchema.parse(
+    await operation('goal.read', { workspaceId, threadId: goalThreadId })
+  );
+  if (!initialView.goal) throw new Error('Expected created Goal from goal.read.');
+  const goalId = initialView.goal.goalId;
   const address = { workspaceId, threadId: goalThreadId, goalId };
   const read = async () => GoalViewSchema.parse(await operation('goal.read', address));
   const items = async (threadId: string) =>
@@ -103,49 +126,40 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
     }>;
   await waitCoordinatorIdle(goalThreadId);
 
-  const delegated = (await operation('goal.intent.revise', {
-    workspaceId,
-    threadId: goalThreadId,
-    goalId,
-    expectedRevision: created.goal.intentRevision,
-    intent: 'Publish the trail field guide',
-    delegation: {
-      rootCardId: null,
-      scope: {
-        subjects: [{ kind: 'agent', id: WORKER_AGENT }],
-        resources: [
-          {
-            kind: 'container',
-            container: { kind: 'goal', id: goalId, owner: { kind: 'workspace', workspaceId } },
-          },
-          {
-            kind: 'container',
-            container: {
-              kind: 'workspace',
-              id: workspaceId,
-              owner: { kind: 'workspace', workspaceId },
-            },
-          },
-        ],
-        actions: ['turn.run', 'tool.use'],
-      },
-    },
-  })) as { goal: { intentRevision: number } };
+  // Add one selected card through the page, then grant permission for that card and all cards below it.
+  await page.getByLabel('New card description').fill('Draft trail map sheet');
+  await page.getByLabel('Line (optional)').fill('Maps');
+  await page.getByLabel('Labels (optional, comma-separated)').fill('cartography');
+  await page.getByRole('button', { name: 'Add card' }).click();
+  await expect(page.getByRole('heading', { level: 3, name: 'Draft trail map sheet' })).toBeVisible({
+    timeout: 15_000,
+  });
+  const afterCard = await read();
+  const mapCard = afterCard.cards.find((card) => card.description === 'Draft trail map sheet')!;
+  const { cardId, revision: cardRevision } = mapCard;
+
+  const permSection = page.getByRole('region', { name: 'Coordinator permission' });
+  await permSection.getByRole('button', { name: 'Grant permission' }).click();
+  await permSection.getByText('One card and all cards below it', { exact: true }).click();
+  await permSection.getByLabel('Card to cover (and all cards below it)').selectOption(cardId);
+  await permSection.getByRole('checkbox', { name: new RegExp(WORKER_AGENT) }).check();
+  await permSection.getByRole('checkbox', { name: /Start and continue Worker runs/ }).check();
+  await permSection
+    .getByRole('checkbox', { name: /Let Workers use allowed Workspace tools/ })
+    .check();
+  await expect(
+    permSection.getByText(/Covers “Draft trail map sheet” and all cards below it\./)
+  ).toBeVisible();
+  await permSection.getByRole('button', { name: 'Save permission' }).click();
+  await expect(page.getByText('Allowed: Draft trail map sheet and sub-cards')).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(permSection.getByText('Coordinator permission granted.')).toBeVisible();
   await waitCoordinatorIdle(goalThreadId);
 
-  // Add one selected card and let the Coordinator dispatch its first Worker Turn.
+  // Let the Coordinator dispatch the first Worker Turn under the page-granted card permission.
   let initialDispatched = false;
-  const dispatchIntentRevision = delegated.goal.intentRevision;
-
-  const withCard = (await operation('goal.card.create', {
-    workspaceId,
-    threadId: goalThreadId,
-    goalId,
-    description: 'Draft trail map sheet',
-    line: 'Maps',
-    disposition: 'selected',
-  })) as { cards: Array<{ cardId: string; revision: number; description: string }> };
-  const { cardId, revision: cardRevision } = withCard.cards[0]!;
+  const dispatchIntentRevision = (await read()).goal!.intentRevision;
 
   const dispatchRequest = (objective: string) => ({
     objective,
@@ -223,8 +237,7 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   expect(draft).toMatchObject({ text: 'Draft 1 of the trail map is ready.' });
   await waitCoordinatorIdle(goalThreadId);
 
-  // Sign in and open the Goal board page in Chromium.
-  await signInStandInOwner(stack, page);
+  // Open the refreshed Goal board page and confirm the Worker turn is visible.
   const boardUrl = `${stack.webUrl}/w/${workspaceId}/t/${goalThreadId}`;
   await page.goto(boardUrl);
   await expect(
@@ -301,59 +314,90 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   releaseWorkTurn();
   await waitCoordinatorIdle(goalThreadId);
 
-  // Edit a separate card. A changed requirement would invalidate the map delivery before review.
+  // Propose a board change with a replacement and group (wave) on a separate card so approval
+  // discloses exact replacement titles, group, and small IDs before Approve.
   const { cards } = GoalViewSchema.parse(
     await operation('goal.card.create', {
       ...address,
       description: 'Proofread the index',
+      line: 'Editing',
       disposition: 'backlog',
     })
   );
   const index = cards.find((card) => card.description === 'Proofread the index')!;
-  const edit = {
-    op: 'card.edit',
-    cardId: index.cardId,
-    expectedRevision: index.revision,
-    description: 'Check every index page number',
-  };
+  const replacementOps = [
+    {
+      op: 'card.create' as const,
+      tempId: 'index-v2',
+      description: 'Check every index page number',
+      line: 'Editing',
+      wave: 'Final check',
+      disposition: 'backlog' as const,
+    },
+    {
+      op: 'card.replace' as const,
+      sources: [{ cardId: index.cardId, expectedRevision: index.revision }],
+      replacementCardIds: ['index-v2'],
+      reason: 'Use a more specific verification check',
+    },
+  ];
   const proposed = GoalViewSchema.parse(
     await operation('goal.change.propose', {
       ...address,
-      summary: 'Clarify the index check',
+      summary: 'Replace index check with page-by-page verification',
       applyDirectly: false,
-      operations: [edit],
+      operations: replacementOps,
     })
   );
   expect(proposed.cards).toEqual(cards);
   expect(proposed.requests).toMatchObject([
-    { state: 'pending', exactIntent: { operations: [edit] } },
+    { state: 'pending', exactIntent: { operations: replacementOps } },
   ]);
 
   await page.goto(boardUrl);
   const board = page.getByRole('region', { name: 'Goal board' });
-  await expect(board.getByText('Clarify the index check', { exact: true })).toBeVisible({
-    timeout: 15_000,
-  });
-  const preview = board.getByRole('listitem').filter({ hasText: index.cardId });
-  await expect(preview).toBeVisible();
-  await expect(preview).toHaveText(`card.edit: card ${index.cardId} · ${edit.description}`);
-  await board.getByRole('button', { name: 'Approve', exact: true }).click();
+  await expect(
+    board.getByText('Replace index check with page-by-page verification', { exact: true })
+  ).toBeVisible({ timeout: 15_000 });
+  const decisionArticle = board.getByRole('article').first();
+  await expect(decisionArticle.getByText('Group:')).toBeVisible();
+  await expect(decisionArticle.getByText('Final check')).toBeVisible();
+  await expect(decisionArticle.getByText('Replaces:')).toBeVisible();
+  await expect(decisionArticle.getByText('Proofread the index')).toBeVisible();
+  await expect(decisionArticle.getByText('Replaced by:')).toBeVisible();
+  await expect(decisionArticle.getByText('Check every index page number').first()).toBeVisible();
+  await decisionArticle.getByRole('button', { name: 'Approve', exact: true }).click();
 
-  await expect(board.getByRole('heading', { level: 3, name: edit.description })).toBeVisible({
-    timeout: 15_000,
-  });
+  await expect(
+    board.getByRole('heading', { level: 3, name: 'Check every index page number' })
+  ).toBeVisible({ timeout: 15_000 });
   const afterApproval = await read();
   expect(afterApproval.requests).toMatchObject([
     { requestId: proposed.requests[0]!.requestId, resolution: 'granted' },
   ]);
-  expect(afterApproval.cards.find((card) => card.cardId === index.cardId)).toMatchObject({
-    description: edit.description,
-    revision: index.revision + 1,
-  });
+  const replacedCard = afterApproval.cards.find((card) => card.cardId === index.cardId)!;
+  expect(replacedCard.replacedBy).toHaveLength(1);
+  expect(
+    afterApproval.cards.find((card) => card.description === 'Check every index page number')
+  ).toMatchObject({ wave: 'Final check' });
   expect(afterApproval.cards.find((card) => card.cardId === cardId)).toMatchObject({
     revision: cardRevision,
   });
   await waitCoordinatorIdle(goalThreadId);
+
+  // Filter the loaded board by label across lines, then clear.
+  const filterBox = board.getByRole('textbox', { name: 'Filter board' });
+  await filterBox.fill('cartography');
+  await expect(
+    board.getByRole('heading', { level: 3, name: 'Draft trail map sheet' })
+  ).toBeVisible();
+  await expect(
+    board.getByRole('heading', { level: 3, name: 'Check every index page number' })
+  ).toHaveCount(0);
+  await board.getByRole('button', { name: 'Clear filter' }).click();
+  await expect(
+    board.getByRole('heading', { level: 3, name: 'Check every index page number' })
+  ).toBeVisible();
 
   // A wake alone is not a request for a correction. Only the committed return triggers it.
   let continued = false;
@@ -434,6 +478,18 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
   await expect(cardItem.getByText('Finished', { exact: true }).first()).toBeVisible({
     timeout: 15_000,
   });
+
+  // Take back Coordinator permission in one step from the Goal page and verify Core state.
+  const permAfterReload = page.getByRole('region', { name: 'Coordinator permission' });
+  await permAfterReload.getByRole('button', { name: 'Take back permission' }).click();
+  await expect(
+    permAfterReload.getByText(
+      'Coordinator permission taken back. No new Worker runs can start under it.'
+    )
+  ).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('No active permission', { exact: true })).toBeVisible();
+  expect((await read()).goal?.delegationRevision).toBeNull();
+
   await page.screenshot({
     path: test.info().outputPath('goal-board-story-final.png'),
     fullPage: true,

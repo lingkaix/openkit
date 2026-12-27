@@ -1,0 +1,1425 @@
+import { ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ItemSchema } from '@openkit/protocol';
+import type { GoalCard, GoalView } from '@openkit/protocol/retained';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { axe } from 'vitest-axe';
+import { CoreClientProvider } from '../../app/core-client';
+import { NewGoalDialog } from '../../app/StartWorkDialogs';
+import { boardDefaults, selectedCard } from '../../test/goal-fixtures';
+import type { GoalMentionDelivery } from '../chat/ItemView';
+import { ThreadScreen } from '../chat/ThreadScreen';
+import { GoalScreen } from './GoalScreen';
+
+vi.mock('../../app/core-client', async (original) => ({
+  ...(await original<typeof import('../../app/core-client')>()),
+  useConnection: () => ({ checking: false, failed: false, connected: true }),
+}));
+vi.mock('../chat/data', async (original) => ({
+  ...(await original<typeof import('../chat/data')>()),
+  useCurrentWorkspaceId: (id: string) => id,
+}));
+
+const AT = '2026-12-27T12:00:00.000Z';
+const WS = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+const GOAL_THREAD = 'th_00000000-0000-70a0-9cde-4561f64881c6';
+const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
+const OTHER_MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
+const DIGEST_A = `sha256:${'a'.repeat(64)}`;
+const DIGEST_B = `sha256:${'b'.repeat(64)}`;
+const DELIVERY_1 = 'it_00000000-0000-7000-8000-000000000101';
+const DELIVERY_2 = 'it_00000000-0000-7000-8000-000000000102';
+const ARTIFACT_1 = 'ar_00000000-0000-7000-8000-000000000201';
+const TURN_1 = 'tu_00000000-0000-7da3-a7fc-80982f9b215e';
+
+const WORKSPACE_AGENTS = [
+  { id: 'agent_pi', name: 'Pi Worker', status: 'enabled' },
+  { id: 'agent_codex', name: 'Codex Worker', status: 'enabled' },
+  { id: 'goal-coordinator', name: 'Goal Coordinator', status: 'enabled' },
+];
+
+function cardFixture(
+  cardId: string,
+  description: string,
+  overrides: Partial<GoalCard> = {}
+): GoalCard {
+  return {
+    cardId,
+    goalId: 'g1',
+    description,
+    ...selectedCard,
+    boardOrder: 0,
+    revision: 1,
+    createdAt: AT,
+    updatedAt: AT,
+    ...overrides,
+  };
+}
+
+function makeDelegation(input: {
+  rootCardId: string | null;
+  actions: ('turn.run' | 'tool.use' | 'vault.use' | 'network.egress')[];
+  agentIds?: string[];
+  revision?: number;
+}) {
+  const revision = input.revision ?? 1;
+  return {
+    id: `goal-domain:g1:r${revision}`,
+    kind: 'delegation' as const,
+    state: 'active' as const,
+    purpose: 'goal-domain' as const,
+    author: { kind: 'human' as const, id: OWNER },
+    authority: { kind: 'human' as const, userId: OWNER },
+    authoredAt: AT,
+    delegate: { kind: 'agent' as const, id: 'goal-coordinator' },
+    scope: {
+      subjects: (input.agentIds ?? ['agent_pi']).map((id) => ({ kind: 'agent' as const, id })),
+      resources: [
+        {
+          kind: 'container' as const,
+          container: {
+            kind: 'goal' as const,
+            id: 'g1',
+            owner: { kind: 'workspace' as const, workspaceId: WS },
+          },
+        },
+        {
+          kind: 'container' as const,
+          container: {
+            kind: 'workspace' as const,
+            id: WS,
+            owner: { kind: 'workspace' as const, workspaceId: WS },
+          },
+        },
+      ],
+      actions: input.actions,
+    },
+    lifetime: {
+      anchor: {
+        owner: { kind: 'workspace' as const, workspaceId: WS },
+        kind: 'goal' as const,
+        id: 'g1',
+      },
+    },
+    source: {
+      workspaceId: WS,
+      goalId: 'g1',
+      intentRevision: revision,
+      commandRequestId: '00000000-0000-7000-8000-000000000010',
+      rootCardId: input.rootCardId,
+    },
+  };
+}
+
+function baseView(overrides: Partial<GoalView> = {}): GoalView {
+  return {
+    goal: {
+      goalId: 'g1',
+      workspaceId: WS,
+      threadId: GOAL_THREAD,
+      responsibleUserId: OWNER,
+      responsibleActorContext: { kind: 'local', userId: OWNER },
+      intent: 'Publish the field guide',
+      intentRevision: 0,
+      intentHistory: [
+        {
+          revision: 0,
+          intent: 'Publish the field guide',
+          actorId: OWNER,
+          at: AT,
+          commandRequestId: '00000000-0000-7000-8000-000000000001',
+          delegation: null,
+        },
+      ],
+      ...boardDefaults,
+      disposition: null,
+      changeRevision: 1,
+      consideredRevision: 1,
+      createdAt: AT,
+      updatedAt: AT,
+    },
+    cards: [
+      cardFixture('c_map', 'Draft trail map sheet', {
+        line: 'Maps',
+        labels: ['print', 'cartography'],
+      }),
+      cardFixture('c_index', 'Proofread the index', { line: 'Editing', labels: ['print'] }),
+    ],
+    tasks: [],
+    requests: [],
+    board: {
+      cardStates: {
+        c_map: { status: 'ready', blockedReasons: [], returnCount: 0, upstreamChanged: false },
+        c_index: { status: 'ready', blockedReasons: [], returnCount: 0, upstreamChanged: false },
+      },
+      issues: [],
+    },
+    ...overrides,
+  };
+}
+
+function mountGoal(
+  initialView: GoalView,
+  options: {
+    readonly callerUserId?: string | null;
+    readonly callerError?: boolean;
+    readonly feedItems?: readonly Record<string, unknown>[];
+    readonly participants?: readonly {
+      readonly kind: 'agent' | 'user';
+      readonly id: string;
+      readonly displayName: string;
+    }[];
+  } = {}
+) {
+  let currentView = initialView;
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const timelineItems = (options.feedItems ?? []).map((value) => ({
+    id: String(value.id),
+    turnId: typeof value.turnId === 'string' ? value.turnId : TURN_1,
+    type: typeof value.type === 'string' ? value.type : 'status',
+    placement: 'narrative' as const,
+    status: 'completed' as const,
+    createdAt: AT,
+    completedAt: AT,
+    actor: null,
+    detail: { kind: 'complete' as const, value },
+    steer: null,
+  }));
+  const operations = {
+    'goal.read': vi.fn(async () => currentView),
+    'goal.intent.revise': vi.fn(async () => currentView),
+    'goal.create': vi.fn(async () => currentView),
+    'goal.card.create': vi.fn(async () => currentView),
+    'goal.card.edit': vi.fn(async () => currentView),
+    'approval.respond': vi.fn(async () => ({})),
+    'goal.completion.accept': vi.fn(async () => currentView),
+    'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
+    'caller.read': options.callerError
+      ? vi.fn(async () => {
+          throw new ApiCallError(503, 'Unavailable');
+        })
+      : vi.fn(async () => ({
+          userId: options.callerUserId ?? OWNER,
+          credential: { kind: 'local' as const, scope: null },
+        })),
+    'thread.items': vi.fn(async () => ({ items: options.feedItems ?? [], nextCursor: null })),
+    'thread.timeline': vi.fn(async () =>
+      ThreadTimelineResponseSchema.parse({
+        workspaceId: WS,
+        threadId: GOAL_THREAD,
+        view: 'runs',
+        runs:
+          timelineItems.length > 0
+            ? [
+                {
+                  id: TURN_1,
+                  admissionOrder: 1,
+                  status: 'completed',
+                  triggerActor: { kind: 'user', id: OWNER },
+                  agentId: null,
+                  triggerSource: null,
+                  startedAt: AT,
+                  completedAt: AT,
+                  durationMs: 100,
+                  error: null,
+                  long: false,
+                  narrative: timelineItems,
+                  plan: null,
+                  noteItemIds: [],
+                  finalItemId: null,
+                  narrativeCursor: null,
+                  statistics: {
+                    steps: 0,
+                    failedStepCount: 0,
+                    failedCommandCount: 0,
+                    filesChanged: 0,
+                    messages: timelineItems.length,
+                    itemCounts: {},
+                    coverage: 'complete',
+                  },
+                  interruptedBy: { visibility: 'available', actor: null },
+                  restrictedReferences: false,
+                },
+              ]
+            : [],
+        items: [],
+        beforeCursor: null,
+        afterCursor: null,
+        itemWindow: null,
+        anchor: null,
+        catchUpAnchor: null,
+        digest: { lines: [], coverage: 'complete' },
+        restrictedReferences: false,
+      })
+    ),
+    'thread.dashboard': vi.fn(async () => ({
+      turns: [],
+      pendingRequests: [],
+      artifacts: [],
+      taskInputs: [],
+      participants: options.participants ?? [],
+      thread: {
+        id: GOAL_THREAD,
+        owner: { kind: 'workspace', workspaceId: WS },
+        name: 'Publish the field guide',
+        preview: 'Publish the field guide',
+        status: 'active',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: AT,
+        updatedAt: AT,
+      },
+      viewerUserId: options.callerUserId ?? OWNER,
+      workStatus: null,
+      composer: { disabled: true, defaultAgentId: null },
+      itemLog: { href: '/' },
+    })),
+    'attention.list': vi.fn(async () => ({ items: [] })),
+    'thread.read-state': vi.fn(async () => ({
+      scope: 'window',
+      readItemIds: [],
+      unreadItemIds: [],
+    })),
+  };
+  const client = { operations } as unknown as CoreClient;
+  const rendered = render(
+    <QueryClientProvider client={queryClient}>
+      <CoreClientProvider client={client}>
+        <MemoryRouter initialEntries={[`/w/${WS}/t/${GOAL_THREAD}`]}>
+          <Routes>
+            <Route path="/w/:workspaceId/t/:threadId" element={<GoalScreen />} />
+          </Routes>
+        </MemoryRouter>
+      </CoreClientProvider>
+    </QueryClientProvider>
+  );
+  const setServerView = (next: GoalView) => {
+    currentView = next;
+  };
+  return {
+    ...rendered,
+    operations,
+    queryClient,
+    setServerView,
+    setView: async (next: GoalView) => {
+      currentView = next;
+      await act(async () => {
+        queryClient.setQueryData(['goal', WS, GOAL_THREAD], next);
+      });
+    },
+  };
+}
+
+afterEach(cleanup);
+
+describe('Goal Web — Coordinator permission (#6)', () => {
+  it('creates a Goal in NewGoalDialog without delegation first, then grants explicit permission with Core’s returned Goal ID', async () => {
+    const user = userEvent.setup();
+    const createdView = baseView({
+      goal: {
+        ...baseView().goal!,
+        goalId: 'g_assigned_by_core',
+        intent: 'Build field guide',
+        intentRevision: 0,
+      },
+    });
+    const goalCreate = vi.fn(async (_input: unknown) => createdView);
+    const goalRevise = vi.fn(async (_input: unknown) => createdView);
+    const client = {
+      operations: {
+        'goal.create': goalCreate,
+        'goal.intent.revise': goalRevise,
+        'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
+      },
+    } as unknown as CoreClient;
+    const { container } = render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route path="/" element={<NewGoalDialog workspaceId={WS} />} />
+              <Route path="/w/:workspaceId/t/:threadId" element={<div>Goal created route</div>} />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: 'New Goal' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New Goal' });
+    const optIn = within(dialog).getByRole('checkbox', {
+      name: 'Give the Coordinator permission to start Workers now',
+    });
+    expect(optIn).not.toBeChecked();
+    expect(
+      within(dialog).getByText(/Without permission, no Worker work starts yet\./)
+    ).toBeVisible();
+    expect(dialog.textContent).not.toMatch(/\bdelegation\b|\bsubtree\b|\bwave\b/i);
+
+    await user.type(within(dialog).getByLabelText('Goal intent'), 'Build field guide');
+    await user.click(optIn);
+    // Nothing preselected -> Create Goal stays disabled until a Worker and action are explicitly chosen.
+    expect(within(dialog).getByRole('button', { name: 'Create Goal' })).toBeDisabled();
+    const piBox = await within(dialog).findByRole('checkbox', { name: /Pi Worker/ });
+    expect(piBox).not.toBeChecked();
+    const runBox = within(dialog).getByRole('checkbox', {
+      name: /Start and continue Worker runs/,
+    });
+    expect(runBox).not.toBeChecked();
+    await user.click(piBox);
+    expect(within(dialog).getByRole('button', { name: 'Create Goal' })).toBeDisabled();
+    await user.click(runBox);
+    expect(within(dialog).getByText('What the Coordinator may do on its own')).toBeVisible();
+    expect(within(dialog).getByText('What still needs a person')).toBeVisible();
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+    await waitFor(() => expect(goalRevise).toHaveBeenCalledOnce());
+    expect(goalCreate).toHaveBeenCalledOnce();
+    const createCall = goalCreate.mock.calls[0]![0] as Record<string, unknown>;
+    expect(createCall).toMatchObject({
+      workspaceId: WS,
+      intent: 'Build field guide',
+    });
+    expect(createCall).not.toHaveProperty('delegation');
+
+    // Second step uses the authoritative Goal ID returned by Core, never a Web-synthesized ID.
+    expect(goalRevise).toHaveBeenCalledWith(
+      expect.objectContaining({
+        workspaceId: WS,
+        threadId: GOAL_THREAD,
+        goalId: 'g_assigned_by_core',
+        intent: 'Build field guide',
+        expectedRevision: 0,
+        delegation: {
+          rootCardId: null,
+          scope: {
+            subjects: [{ kind: 'agent', id: 'agent_pi' }],
+            resources: [
+              {
+                kind: 'container',
+                container: {
+                  kind: 'goal',
+                  id: 'g_assigned_by_core',
+                  owner: { kind: 'workspace', workspaceId: WS },
+                },
+              },
+              {
+                kind: 'container',
+                container: {
+                  kind: 'workspace',
+                  id: WS,
+                  owner: { kind: 'workspace', workspaceId: WS },
+                },
+              },
+            ],
+            actions: ['turn.run'],
+          },
+        },
+      })
+    );
+    expect(await screen.findByText('Goal created route')).toBeVisible();
+  });
+
+  it('reuses the exact create requestId on repeat and opens the created Goal with a notice when the second permission step fails', async () => {
+    const user = userEvent.setup();
+    let currentView = baseView({
+      goal: {
+        ...baseView().goal!,
+        goalId: 'g_assigned_by_core',
+        intent: 'Build field guide',
+        intentRevision: 0,
+      },
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    });
+    const goalCreate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network error'))
+      .mockResolvedValueOnce(currentView);
+    const goalRevise = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
+      .mockImplementationOnce(async () => {
+        const granted = makeDelegation({
+          rootCardId: null,
+          actions: ['turn.run'],
+          agentIds: ['agent_pi'],
+          revision: 1,
+        });
+        currentView = {
+          ...currentView,
+          goal: {
+            ...currentView.goal!,
+            intentRevision: 1,
+            delegationRevision: 1,
+            intentHistory: [
+              ...currentView.goal!.intentHistory,
+              {
+                revision: 1,
+                intent: 'Build field guide',
+                actorId: OWNER,
+                at: AT,
+                commandRequestId: '00000000-0000-7000-8000-000000000099',
+                delegation: granted,
+              },
+            ],
+          },
+        };
+        return currentView;
+      });
+    const client = {
+      operations: {
+        'goal.create': goalCreate,
+        'goal.intent.revise': goalRevise,
+        'goal.read': vi.fn(async () => currentView),
+        'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
+        'caller.read': vi.fn(async () => ({
+          userId: OWNER,
+          credential: { kind: 'local' as const, scope: null },
+        })),
+        'thread.items': vi.fn(async () => ({ items: [], nextCursor: null })),
+        'thread.timeline': vi.fn(async () =>
+          ThreadTimelineResponseSchema.parse({
+            workspaceId: WS,
+            threadId: GOAL_THREAD,
+            view: 'runs',
+            runs: [],
+            items: [],
+            beforeCursor: null,
+            afterCursor: null,
+            itemWindow: null,
+            anchor: null,
+            catchUpAnchor: null,
+            digest: { lines: [], coverage: 'complete' },
+            restrictedReferences: false,
+          })
+        ),
+        'thread.dashboard': vi.fn(async () => ({
+          turns: [],
+          pendingRequests: [],
+          artifacts: [],
+          taskInputs: [],
+          participants: [],
+          thread: {
+            id: GOAL_THREAD,
+            owner: { kind: 'workspace', workspaceId: WS },
+            name: 'Build field guide',
+            preview: 'Build field guide',
+            status: 'active',
+            visibility: 'workspace',
+            entryPath: 'conversation',
+            createdAt: AT,
+            updatedAt: AT,
+          },
+          viewerUserId: OWNER,
+          workStatus: null,
+          composer: { disabled: true, defaultAgentId: null },
+          itemLog: { href: '/' },
+        })),
+        'attention.list': vi.fn(async () => ({ items: [] })),
+        'thread.read-state': vi.fn(async () => ({
+          scope: 'window',
+          readItemIds: [],
+          unreadItemIds: [],
+        })),
+      },
+    } as unknown as CoreClient;
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route path="/" element={<NewGoalDialog workspaceId={WS} />} />
+              <Route path="/w/:workspaceId/t/:threadId" element={<GoalScreen />} />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: 'New Goal' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New Goal' });
+    await user.type(within(dialog).getByLabelText('Goal intent'), 'Build field guide');
+    await user.click(
+      within(dialog).getByRole('checkbox', {
+        name: 'Give the Coordinator permission to start Workers now',
+      })
+    );
+    await user.click(await within(dialog).findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: /Start and continue Worker runs/ })
+    );
+
+    // First attempt fails at goal.create; retrying sends the exact same requestId (no second Goal).
+    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+    expect(await within(dialog).findByText("Couldn't create that Goal. Try again.")).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+
+    // Goal opens even though step 2 (goal.intent.revise) failed, and explains how to grant on page.
+    const permSection = await screen.findByRole('region', { name: 'Coordinator permission' });
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+    expect(goalCreate.mock.calls[0]![0]).toEqual(goalCreate.mock.calls[1]![0]);
+    expect(goalCreate.mock.calls[0]![0]).not.toHaveProperty('delegation');
+    expect(goalRevise).toHaveBeenCalledOnce();
+    expect(screen.getByText('No active permission')).toBeVisible();
+    expect(
+      within(permSection).getByText(
+        'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.'
+      )
+    ).toBeVisible();
+
+    // Person can grant permission directly on the opened Goal page and the notice clears.
+    await user.click(within(permSection).getByRole('button', { name: 'Grant permission' }));
+    await user.click(within(permSection).getByRole('radio', { name: 'Whole Goal' }));
+    await user.click(await within(permSection).findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(
+      within(permSection).getByRole('checkbox', { name: /Start and continue Worker runs/ })
+    );
+    await user.click(within(permSection).getByRole('button', { name: 'Save permission' }));
+
+    expect(await within(permSection).findByText('Coordinator permission granted.')).toBeVisible();
+    expect(
+      within(permSection).queryByText(/The Goal was created without Coordinator permission/)
+    ).toBeNull();
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('grants permission for one card by title, shows plain-English scope, detects concurrent changes without overwriting, and takes back in one step', async () => {
+    const user = userEvent.setup();
+    const initial = baseView();
+    const { container, operations, setServerView, setView } = mountGoal(initial);
+
+    const section = await screen.findByRole('region', { name: 'Coordinator permission' });
+    expect(screen.getByText('No active permission')).toBeVisible();
+    expect(within(section).getByText(/No Worker work starts yet/)).toBeVisible();
+    expect(section.textContent).not.toMatch(/\bdelegation\b|\bsubtree\b|\bwave\b/i);
+
+    await user.click(within(section).getByRole('button', { name: 'Grant permission' }));
+    expect(within(section).getByRole('button', { name: 'Save permission' })).toBeDisabled();
+
+    // Choose one card and all cards below it by title.
+    await user.click(
+      within(section).getByRole('radio', { name: 'One card and all cards below it' })
+    );
+    await user.selectOptions(
+      within(section).getByLabelText('Card to cover (and all cards below it)'),
+      'c_map'
+    );
+    await user.click(await within(section).findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(
+      within(section).getByRole('checkbox', { name: /Start and continue Worker runs/ })
+    );
+    await user.click(
+      within(section).getByRole('checkbox', { name: /Let Workers use allowed Workspace tools/ })
+    );
+    expect(
+      within(section).getByText(/Covers “Draft trail map sheet” and all cards below it\./)
+    ).toBeVisible();
+    expect(
+      within(section).getByText(/Using saved secrets is not included in this permission\./)
+    ).toBeVisible();
+    expect(await axe(container)).toHaveNoViolations();
+
+    const grantedView: GoalView = {
+      ...initial,
+      goal: {
+        ...initial.goal!,
+        intentRevision: 1,
+        delegationRevision: 1,
+        intentHistory: [
+          ...initial.goal!.intentHistory,
+          {
+            revision: 1,
+            intent: initial.goal!.intent,
+            actorId: OWNER,
+            at: AT,
+            commandRequestId: '00000000-0000-7000-8000-000000000010',
+            delegation: makeDelegation({
+              rootCardId: 'c_map',
+              actions: ['turn.run', 'tool.use'],
+              revision: 1,
+            }),
+          },
+        ],
+      },
+    };
+    operations['goal.intent.revise'].mockImplementationOnce(async () => {
+      setServerView(grantedView);
+      return grantedView;
+    });
+
+    await user.click(within(section).getByRole('button', { name: 'Save permission' }));
+    await waitFor(() =>
+      expect(operations['goal.intent.revise']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          expectedRevision: 0,
+          intent: 'Publish the field guide',
+          delegation: expect.objectContaining({
+            rootCardId: 'c_map',
+            scope: expect.objectContaining({
+              subjects: [{ kind: 'agent', id: 'agent_pi' }],
+              actions: ['turn.run', 'tool.use'],
+            }),
+          }),
+        })
+      )
+    );
+    expect(await screen.findByText('Allowed: Draft trail map sheet and sub-cards')).toBeVisible();
+    expect(within(section).getByText('Coordinator permission granted.')).toBeVisible();
+
+    // Open Change permission, then simulate a concurrent revision bump -> Save freezes instead of overwriting.
+    await user.click(within(section).getByRole('button', { name: 'Change permission' }));
+    await setView({
+      ...grantedView,
+      goal: { ...grantedView.goal!, intentRevision: 2 },
+    });
+    expect(
+      await within(section).findByText(/This Goal changed while you were editing permission/)
+    ).toBeVisible();
+    expect(within(section).getByRole('button', { name: 'Save permission' })).toBeDisabled();
+    await user.click(within(section).getByRole('button', { name: 'Cancel' }));
+
+    // Take back in one step: first simulate a 409 conflict -> refreshes instead of overwriting.
+    operations['goal.intent.revise'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+    );
+    const readCountBefore = operations['goal.read'].mock.calls.length;
+    await user.click(within(section).getByRole('button', { name: 'Take back permission' }));
+    expect(
+      await within(section).findByText(/This Goal changed meanwhile\. The page was refreshed/)
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readCountBefore)
+    );
+
+    // Next take-back succeeds in one step and shows the result.
+    const withdrawnView: GoalView = {
+      ...grantedView,
+      goal: { ...grantedView.goal!, intentRevision: 3, delegationRevision: null },
+    };
+    operations['goal.intent.revise'].mockImplementationOnce(async () => {
+      setServerView(withdrawnView);
+      return withdrawnView;
+    });
+    await user.click(within(section).getByRole('button', { name: 'Take back permission' }));
+    await waitFor(() =>
+      expect(operations['goal.intent.revise']).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          expectedRevision: 2,
+          delegation: null,
+        })
+      )
+    );
+    expect(
+      await within(section).findByText(
+        'Coordinator permission taken back. No new Worker runs can start under it.'
+      )
+    ).toBeVisible();
+    expect(screen.getByText('No active permission')).toBeVisible();
+  });
+
+  it('shows permission state with no controls to a non-responsible member or when identity fails', async () => {
+    const delegatedView = baseView();
+    delegatedView.goal = {
+      ...delegatedView.goal!,
+      intentRevision: 1,
+      delegationRevision: 1,
+      intentHistory: [
+        ...delegatedView.goal!.intentHistory,
+        {
+          revision: 1,
+          intent: delegatedView.goal!.intent,
+          actorId: OWNER,
+          at: AT,
+          commandRequestId: '00000000-0000-7000-8000-000000000010',
+          delegation: makeDelegation({ rootCardId: null, actions: ['turn.run'], revision: 1 }),
+        },
+      ],
+    };
+
+    const other = mountGoal(delegatedView, { callerUserId: OTHER_MEMBER });
+    const section = await screen.findByRole('region', { name: 'Coordinator permission' });
+    expect(within(section).getByText('Covers the whole Goal.')).toBeVisible();
+    expect(within(section).getByText('Start and continue Worker runs')).toBeVisible();
+    expect(within(section).queryByRole('button', { name: 'Grant permission' })).toBeNull();
+    expect(within(section).queryByRole('button', { name: 'Change permission' })).toBeNull();
+    expect(within(section).queryByRole('button', { name: 'Take back permission' })).toBeNull();
+    other.unmount();
+
+    mountGoal(delegatedView, { callerError: true });
+    const failedSection = await screen.findByRole('region', { name: 'Coordinator permission' });
+    expect(within(failedSection).getByText('Covers the whole Goal.')).toBeVisible();
+    expect(within(failedSection).queryByRole('button')).toBeNull();
+  });
+});
+
+describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', () => {
+  it('distinguishes splits by exact replacementCardIds, group (wave), and changed inputs, and disables Approve when details are incomplete', async () => {
+    const view = baseView({
+      requests: [
+        {
+          requestId: 'req_split',
+          turnId: TURN_1,
+          operation: 'goal.change.propose',
+          state: 'pending',
+          resolution: null,
+          reason: null,
+          decidingActorId: null,
+          claim: 'unclaimed',
+          disposition: null,
+          exactIntent: {
+            operation: 'goal.change.propose',
+            goalId: 'g1',
+            intentRevision: 0,
+            summary: 'Split trail map into north and south sheets',
+            operations: [
+              {
+                op: 'card.create',
+                tempId: 'tmp_north',
+                description: 'Draft north map sheet',
+                wave: 'Wave Alpha',
+                upstreamInputs: [
+                  {
+                    kind: 'artifact',
+                    sourceCardId: 'c_index',
+                    sourceDeliveryItemId: DELIVERY_1,
+                    artifactId: ARTIFACT_1,
+                    artifactVersion: 2,
+                    digest: DIGEST_A,
+                  },
+                ],
+              },
+              {
+                op: 'card.replace',
+                sources: [{ cardId: 'c_map', expectedRevision: 1 }],
+                replacementCardIds: ['tmp_north', 'c_index'],
+                reason: 'Separate print sheets',
+              },
+            ],
+            affectedCardRevisions: [{ cardId: 'c_map', revision: 1 }],
+            proposalDigest: DIGEST_A,
+          },
+        },
+        {
+          requestId: 'req_withheld',
+          turnId: TURN_1,
+          operation: 'goal.change.propose',
+          state: 'pending',
+          resolution: null,
+          reason: null,
+          decidingActorId: null,
+          claim: 'unclaimed',
+          disposition: null,
+          exactIntent: {},
+        },
+      ],
+    });
+    (view as GoalView & { detailsWithheld?: boolean }).detailsWithheld = true;
+    (view.cards[0] as GoalCard & { detailsWithheld?: boolean }).detailsWithheld = true;
+    view.board!.cardStates.c_map = {
+      status: 'blocked',
+      blockedReasons: ['waiting_restricted'],
+      returnCount: 0,
+      upstreamChanged: false,
+    };
+
+    const { container } = mountGoal(view);
+    expect(
+      await screen.findAllByText(
+        'Some details are not shown because you do not have access to them.'
+      )
+    ).toHaveLength(2);
+    const mapCardItem = container.querySelector('#goal-card-c_map') as HTMLElement;
+    expect(
+      within(mapCardItem).getByText(
+        'Some details are not shown because you do not have access to them.'
+      )
+    ).toBeVisible();
+    expect(
+      within(mapCardItem).getByText('Waiting for something that is not shown to you.')
+    ).toBeVisible();
+    expect(mapCardItem.textContent).not.toContain('waiting_restricted');
+    expect(within(mapCardItem).queryByText(/^Blocked:/)).toBeNull();
+
+    const articles = screen.getAllByRole('article');
+    const splitCard = articles[0]!;
+    expect(within(splitCard).getAllByText('Draft north map sheet')).toHaveLength(2);
+    expect(within(splitCard).getByText('Wave Alpha')).toBeVisible();
+    expect(within(splitCard).getByText(/Group:/)).toBeVisible();
+    expect(splitCard.textContent).not.toMatch(/\bwave:/i);
+    expect(within(splitCard).getByText(/Replaces:/)).toBeVisible();
+    expect(within(splitCard).getByText(/Draft trail map sheet/)).toBeVisible();
+    expect(within(splitCard).getByText(/Replaced by:/)).toBeVisible();
+    expect(within(splitCard).getAllByText(/Proofread the index/)).toHaveLength(2);
+    expect(within(splitCard).getByText(new RegExp(ARTIFACT_1))).toBeVisible();
+    expect(within(splitCard).getByRole('button', { name: 'Approve' })).toBeEnabled();
+
+    const withheldCard = articles[1]!;
+    expect(
+      within(withheldCard).getByText('Full details of this change are not available to review.')
+    ).toBeVisible();
+    expect(within(withheldCard).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(withheldCard).getByRole('button', { name: 'Reject' })).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('discloses every accepted card with its exact delivery on Goal completion acceptance', async () => {
+    const view = baseView({
+      cards: [
+        cardFixture('c_map', 'Draft trail map sheet', {
+          acceptedDelivery: {
+            itemId: DELIVERY_1,
+            threadId: GOAL_THREAD,
+            turnId: TURN_1,
+            cardRevision: 2,
+            requirementRevision: 1,
+            resultRefs: [{ artifactId: ARTIFACT_1, artifactVersion: 3, digest: DIGEST_A }],
+            acceptedBy: { kind: 'user', id: OWNER },
+            acceptedAt: AT,
+          },
+        }),
+        cardFixture('c_index', 'Proofread the index'),
+      ],
+      requests: [
+        {
+          requestId: 'req_complete',
+          turnId: TURN_1,
+          operation: 'goal.completion.accept',
+          state: 'pending',
+          resolution: null,
+          reason: null,
+          decidingActorId: null,
+          claim: 'unclaimed',
+          disposition: null,
+          exactIntent: {
+            candidate: {
+              intentRevision: 0,
+              intent: 'Publish the field guide',
+              summary: 'Map and index are ready for release',
+              acceptedCards: [
+                {
+                  cardId: 'c_map',
+                  cardRevision: 2,
+                  requirementRevision: 1,
+                  deliveryItemId: DELIVERY_1,
+                },
+                {
+                  cardId: 'c_index',
+                  cardRevision: 1,
+                  requirementRevision: 0,
+                  deliveryItemId: DELIVERY_2,
+                },
+              ],
+              unresolvedWork: [],
+              evidence: [{ kind: 'artifact', id: ARTIFACT_1, digest: DIGEST_B }],
+            },
+          },
+        },
+      ],
+    });
+
+    mountGoal(view);
+    const article = await screen.findByRole('article');
+    expect(within(article).getByText('Accepted cards (2):')).toBeVisible();
+    expect(within(article).getByText('Draft trail map sheet')).toBeVisible();
+    expect(within(article).getByText(DELIVERY_1)).toBeVisible();
+    expect(within(article).getByText('Proofread the index')).toBeVisible();
+    expect(within(article).getByText(DELIVERY_2)).toBeVisible();
+    expect(within(article).getByText(new RegExp(`${ARTIFACT_1} v3`))).toBeVisible();
+    expect(within(article).getByRole('button', { name: 'Accept completion' })).toBeEnabled();
+  });
+});
+
+describe('Goal Web — Board filter and line/parent progress (#12)', () => {
+  it('filters loaded cards by title, description, label, group, and line only, keeps archived opt-in, and excludes proposed cards from progress with no extra server call', async () => {
+    const user = userEvent.setup();
+    const view = baseView({
+      cards: [
+        cardFixture('c_parent', 'Trail map package', {
+          line: 'Maps',
+          labels: ['milestone'],
+          wave: 'Batch 1',
+        }),
+        cardFixture('c_child_done', 'Draw contour lines — include coastal elevation bands.', {
+          line: 'Maps',
+          parentCardId: 'c_parent',
+          labels: ['terrain'],
+        }),
+        cardFixture('c_child_open', 'Verify trail markers', {
+          line: 'Maps',
+          parentCardId: 'c_parent',
+          labels: ['qa'],
+        }),
+        cardFixture('c_child_proposed', 'Add decorative compass', {
+          line: 'Maps',
+          parentCardId: 'c_parent',
+          disposition: 'proposed',
+        }),
+        cardFixture('c_other_line', 'Proofread glossary', {
+          line: 'Editing',
+          labels: ['terrain'],
+        }),
+        cardFixture('c_archived', 'Old appendix draft', {
+          line: 'Editing',
+          labels: ['legacy'],
+          archived: { reason: 'Superseded', actorId: OWNER, at: AT },
+        }),
+      ],
+      board: {
+        cardStates: {
+          c_parent: { status: 'ready', blockedReasons: [], returnCount: 0, upstreamChanged: false },
+          c_child_done: {
+            status: 'done',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_child_open: {
+            status: 'ready',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_child_proposed: {
+            status: 'ready',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_other_line: {
+            status: 'ready',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_archived: {
+            status: 'done',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+        },
+        issues: [],
+      },
+    });
+
+    const { operations } = mountGoal(view, {
+      feedItems: [
+        ItemSchema.parse({
+          id: 'it_00000000-0000-7000-8000-000000000401',
+          owner: { kind: 'workspace', workspaceId: WS },
+          threadId: GOAL_THREAD,
+          turnId: TURN_1,
+          type: 'status',
+          status: 'completed',
+          level: 'info',
+          title: 'Goal summary',
+          summary: 'Elevation markers checked along ridge.',
+          goalEntry: {
+            kind: 'summary',
+            author: { kind: 'user', id: OWNER },
+            goalId: 'g1',
+            cardId: 'c_child_open',
+            cardRevision: 1,
+            requirementRevision: 0,
+            nodeOrder: 1,
+            taskSequence: 1,
+            supersedesItemId: null,
+            body: 'Elevation markers checked along ridge.',
+          },
+          createdAt: AT,
+          completedAt: AT,
+        }),
+        ItemSchema.parse({
+          id: 'it_00000000-0000-7000-8000-000000000402',
+          owner: { kind: 'workspace', workspaceId: WS },
+          threadId: GOAL_THREAD,
+          turnId: TURN_1,
+          type: 'status',
+          status: 'completed',
+          level: 'info',
+          title: 'Goal decision',
+          summary: 'Use metric units throughout glossary.',
+          goalEntry: {
+            kind: 'decision',
+            author: { kind: 'user', id: OWNER },
+            goalId: 'g1',
+            cardId: 'c_other_line',
+            cardRevision: 1,
+            scope: 'card',
+            body: 'Use metric units throughout glossary.',
+            rationale: 'Matches topographic map scale.',
+            replacesItemId: null,
+          },
+          createdAt: AT,
+          completedAt: AT,
+        }),
+      ],
+    });
+
+    const linesRegion = await screen.findByRole('region', { name: 'Lines' });
+    // Line progress for Maps: 3 accepted cards (c_parent, c_child_done, c_child_open), 1 done, 1 proposed excluded.
+    expect(within(linesRegion).getByText('1 of 3 done · 1 proposed (not counted)')).toBeVisible();
+    // Parent progress on c_parent: 2 accepted children (c_child_done, c_child_open), 1 done, 1 proposed excluded.
+    expect(
+      within(linesRegion).getByText('Sub-cards: 1 of 2 done · 1 proposed (not counted)')
+    ).toBeVisible();
+    // Group label shown without 'wave'.
+    expect(within(linesRegion).getByText('Group: Batch 1')).toBeVisible();
+
+    const readsBeforeFilter = operations['goal.read'].mock.calls.length;
+    const filterBox = within(linesRegion).getByRole('textbox', { name: 'Filter board' });
+    expect(filterBox).toHaveAttribute('placeholder', 'Title, description, label, group, or line');
+
+    // 1. Filter by label across lines -> matches c_child_done (Maps) and c_other_line (Editing).
+    await user.type(filterBox, 'terrain');
+    expect(
+      within(linesRegion).getByRole('heading', {
+        level: 3,
+        name: 'Draw contour lines — include coastal elevation bands.',
+      })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).getByRole('heading', { level: 3, name: 'Proofread glossary' })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).queryByRole('heading', { level: 3, name: 'Verify trail markers' })
+    ).toBeNull();
+
+    // 2. Filter by card description body -> matches c_child_done.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'coastal elevation');
+    expect(
+      within(linesRegion).getByRole('heading', {
+        level: 3,
+        name: 'Draw contour lines — include coastal elevation bands.',
+      })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).queryByRole('heading', { level: 3, name: 'Proofread glossary' })
+    ).toBeNull();
+
+    // 3. Filter by group -> matches c_parent.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'Batch 1');
+    expect(
+      within(linesRegion).getByRole('heading', { level: 3, name: 'Trail map package' })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).queryByRole('heading', {
+        level: 3,
+        name: 'Draw contour lines — include coastal elevation bands.',
+      })
+    ).toBeNull();
+
+    // 4. Filter by line -> matches c_other_line.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'Editing');
+    expect(
+      within(linesRegion).getByRole('heading', { level: 3, name: 'Proofread glossary' })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).queryByRole('heading', { level: 3, name: 'Trail map package' })
+    ).toBeNull();
+
+    // 5. Does NOT search partial loaded feed summaries or decisions.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'metric units');
+    expect(within(linesRegion).getByText(/No cards match the current filter\./)).toBeVisible();
+
+    // 6. Archived card stays excluded while searching until explicitly opted in.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'appendix');
+    expect(
+      within(linesRegion).queryByRole('heading', { level: 3, name: 'Old appendix draft' })
+    ).toBeNull();
+    expect(within(linesRegion).getByText(/Archived cards are hidden/)).toBeVisible();
+    await user.click(within(linesRegion).getByRole('button', { name: 'Show archived cards (1)' }));
+    expect(
+      within(linesRegion).getByRole('heading', { level: 3, name: 'Old appendix draft' })
+    ).toBeVisible();
+
+    // Filtering performs zero new server reads.
+    expect(operations['goal.read']).toHaveBeenCalledTimes(readsBeforeFilter);
+  });
+});
+
+describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
+  it('shows GoalView.mentionDeliveries on the Goal feed only to the sender and renders Received alone when agent ID is withheld', async () => {
+    const noteItemId = 'it_00000000-0000-7000-8000-000000000501';
+    const coordinatorMention = { kind: 'goal-holder' as const };
+    const holderMention = { kind: 'card-role' as const, cardId: 'c_map', role: 'holder' as const };
+    const reviewerMention = {
+      kind: 'card-role' as const,
+      cardId: 'c_map',
+      role: 'reviewer' as const,
+    };
+    const feedItem = ItemSchema.parse({
+      id: noteItemId,
+      owner: { kind: 'workspace', workspaceId: WS },
+      threadId: GOAL_THREAD,
+      turnId: TURN_1,
+      type: 'status',
+      status: 'completed',
+      level: 'info',
+      title: 'Goal note',
+      summary: 'Check coastal contour spacing before final export.',
+      goalEntry: {
+        kind: 'note',
+        author: { kind: 'user', id: OWNER },
+        goalId: 'g1',
+        cardId: 'c_map',
+        cardRevision: 1,
+        body: 'Check coastal contour spacing before final export.',
+        mentions: [coordinatorMention, holderMention, reviewerMention],
+      },
+      createdAt: AT,
+      completedAt: AT,
+    });
+
+    const deliveries: GoalMentionDelivery[] = [
+      { itemId: noteItemId, mention: coordinatorMention, state: 'received' },
+      {
+        itemId: noteItemId,
+        mention: holderMention,
+        state: 'received',
+        recipientAgentId: 'agent_pi',
+      },
+      { itemId: noteItemId, mention: reviewerMention, state: 'waiting' },
+    ];
+    const viewWithDeliveries = {
+      ...baseView(),
+      mentionDeliveries: deliveries,
+    } as GoalView;
+
+    const first = mountGoal(viewWithDeliveries, {
+      callerUserId: OWNER,
+      feedItems: [feedItem],
+      participants: [{ kind: 'agent', id: 'agent_pi', displayName: 'Pi Worker' }],
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Check coastal contour spacing before final export.')).toBeVisible();
+      expect(screen.getByText('Coordinator: Received')).toBeVisible();
+      expect(screen.getByText('Card holder: Received by Pi Worker')).toBeVisible();
+      expect(screen.getByText('Reviewer: Waiting')).toBeVisible();
+    });
+
+    first.unmount();
+
+    // Another member viewing the same Goal feed sees the note but never the sender's delivery lines.
+    mountGoal(viewWithDeliveries, {
+      callerUserId: OTHER_MEMBER,
+      feedItems: [feedItem],
+      participants: [{ kind: 'agent', id: 'agent_pi', displayName: 'Pi Worker' }],
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Check coastal contour spacing before final export.')).toBeVisible();
+    });
+    expect(screen.queryByText('Coordinator: Received')).toBeNull();
+    expect(screen.queryByText('Card holder: Received by Pi Worker')).toBeNull();
+    expect(screen.queryByText('Reviewer: Waiting')).toBeNull();
+  });
+
+  it('reuses the Goal view already read on a Goal Task Thread (no extra goal.read) to show sender role mention deliveries', async () => {
+    const taskThreadId = 'th_00000000-0000-70a0-9cde-4561f64881d1';
+    const noteItemId = 'it_00000000-0000-7000-8000-000000000502';
+    const reviewerMention = {
+      kind: 'card-role' as const,
+      cardId: 'c_map',
+      role: 'reviewer' as const,
+    };
+    const feedItem = ItemSchema.parse({
+      id: noteItemId,
+      owner: { kind: 'workspace', workspaceId: WS },
+      threadId: taskThreadId,
+      turnId: TURN_1,
+      type: 'status',
+      status: 'completed',
+      level: 'info',
+      title: 'Goal note',
+      summary: 'Verify legend colors on the task sheet.',
+      goalEntry: {
+        kind: 'note',
+        author: { kind: 'user', id: OWNER },
+        goalId: 'g1',
+        cardId: 'c_map',
+        cardRevision: 1,
+        body: 'Verify legend colors on the task sheet.',
+        mentions: [reviewerMention],
+      },
+      createdAt: AT,
+      completedAt: AT,
+    });
+    const goalView = {
+      ...baseView({
+        tasks: [
+          {
+            goalId: 'g1',
+            cardId: 'c_map',
+            cardRevision: 1,
+            intentRevision: 0,
+            requirementRevision: 0,
+            role: 'worker',
+            deliveryItemId: null,
+            cadenceTickAt: null,
+            threadId: taskThreadId,
+            taskSequence: 1,
+            admittedAt: AT,
+            missing: false,
+            agentId: 'agent_pi',
+            turns: [],
+          },
+        ],
+      }),
+      mentionDeliveries: [
+        { itemId: noteItemId, mention: reviewerMention, state: 'refused' },
+      ] satisfies GoalMentionDelivery[],
+    } as GoalView;
+    const goalRead = vi.fn(async () => goalView);
+    const taskThread = {
+      id: taskThreadId,
+      owner: { kind: 'workspace' as const, workspaceId: WS },
+      parentThreadId: GOAL_THREAD,
+      name: 'Draft trail map sheet',
+      preview: 'Draft trail map sheet',
+      status: 'active' as const,
+      visibility: 'workspace' as const,
+      entryPath: 'conversation' as const,
+      createdAt: AT,
+      updatedAt: AT,
+    };
+    const client = {
+      operations: {
+        'goal.read': goalRead,
+        'workspace.list': vi.fn(async () => ({
+          items: [
+            {
+              workspace: { id: WS, name: 'Field Guide', kind: 'general' },
+              membershipStatus: 'active',
+              accessCause: 'membership',
+              effectiveRole: 'owner',
+            },
+          ],
+          nextCursor: null,
+        })),
+        'thread.read': vi.fn(async () => taskThread),
+        'thread.items': vi.fn(async () => ({ items: [feedItem], nextCursor: null })),
+        'thread.timeline': vi.fn(async () =>
+          ThreadTimelineResponseSchema.parse({
+            workspaceId: WS,
+            threadId: taskThreadId,
+            view: 'runs',
+            runs: [
+              {
+                id: TURN_1,
+                admissionOrder: 1,
+                status: 'completed',
+                triggerActor: { kind: 'user', id: OWNER },
+                agentId: 'agent_pi',
+                triggerSource: null,
+                startedAt: AT,
+                completedAt: AT,
+                durationMs: 100,
+                error: null,
+                long: false,
+                narrative: [
+                  {
+                    id: feedItem.id,
+                    turnId: TURN_1,
+                    type: feedItem.type,
+                    placement: 'narrative',
+                    status: 'completed',
+                    createdAt: AT,
+                    completedAt: AT,
+                    actor: null,
+                    detail: { kind: 'complete', value: feedItem },
+                    steer: null,
+                  },
+                ],
+                plan: null,
+                noteItemIds: [],
+                finalItemId: null,
+                narrativeCursor: null,
+                statistics: {
+                  steps: 0,
+                  failedStepCount: 0,
+                  failedCommandCount: 0,
+                  filesChanged: 0,
+                  messages: 1,
+                  itemCounts: {},
+                  coverage: 'complete',
+                },
+                interruptedBy: { visibility: 'available', actor: null },
+                restrictedReferences: false,
+              },
+            ],
+            items: [],
+            beforeCursor: null,
+            afterCursor: null,
+            itemWindow: null,
+            anchor: null,
+            catchUpAnchor: null,
+            digest: { lines: [], coverage: 'complete' },
+            restrictedReferences: false,
+          })
+        ),
+        'thread.dashboard': vi.fn(async () => ({
+          turns: [],
+          pendingRequests: [],
+          artifacts: [],
+          taskInputs: [],
+          participants: [],
+          thread: taskThread,
+          viewerUserId: OWNER,
+          workStatus: null,
+          composer: { disabled: false, defaultAgentId: 'agent_pi' },
+          itemLog: { href: '/' },
+        })),
+        'thread.read-state': vi.fn(async () => ({
+          scope: 'window',
+          readItemIds: [],
+          unreadItemIds: [],
+        })),
+        'conversation.targets': vi.fn(async () => ({
+          targets: [],
+          defaultTargetRef: null,
+        })),
+        'artifact.list': vi.fn(async () => ({ items: [] })),
+        'attention.list': vi.fn(async () => ({ items: [] })),
+        'worker-environment.list': vi.fn(async () => ({ items: [], nextCursor: null })),
+      },
+    } as unknown as CoreClient;
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={[`/w/${WS}/t/${taskThreadId}`]}>
+            <Routes>
+              <Route path="/w/:workspaceId/t/:threadId" element={<ThreadScreen mode="task" />} />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Verify legend colors on the task sheet.')).toBeVisible();
+      expect(screen.getByText('Reviewer: Refused')).toBeVisible();
+    });
+    // Shared TanStack Query key with PartOfGoal means zero extra goal.read requests.
+    expect(goalRead).toHaveBeenCalledTimes(1);
+  });
+});
