@@ -41,14 +41,14 @@ export async function pendingIn(
     services.admission,
     actor,
     { workspaceId, policyOperation, mutating: true },
-    async () => {
+    async (reader) => {
       const actorAuthority = await authorityOf(services)({ actor, workspaceId, policyOperation });
       if (!actorAuthority.policyPermits) return [];
       return listGates(
         services.dataRoot,
         target,
         workspaceId,
-        { actorId: userId, actorAuthority },
+        { actorId: userId, actorAuthority, reader },
         { state: 'pending' }
       );
     }
@@ -69,7 +69,7 @@ async function withAccess<T>(
     policyOperation: 'approval.respond' as const,
     mutating: true,
   };
-  return admitRequest(services.admission, actor, access, async () => {
+  return admitRequest(services.admission, actor, access, async (reader) => {
     const actorAuthority = await authorityOf(services)({
       actor,
       workspaceId,
@@ -77,7 +77,7 @@ async function withAccess<T>(
     });
     if (!actorAuthority.policyPermits) return null;
     const target = await workspaceTarget(services.dataRoot, workspaceId, { access: 'read' });
-    return read(target, { actorId: userId, actorAuthority });
+    return read(target, { actorId: userId, actorAuthority, reader });
   });
 }
 

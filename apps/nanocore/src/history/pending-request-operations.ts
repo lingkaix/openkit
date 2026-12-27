@@ -126,7 +126,11 @@ export function createPendingRequestOperationImplementations({
           return current;
         };
         const actorAuthority = await authority();
-        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const caller: GateReadCaller = {
+          actorId: actor.userId,
+          actorAuthority,
+          reader: context.caller,
+        };
         const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new OperationError(
@@ -200,7 +204,11 @@ export function createPendingRequestOperationImplementations({
             WORKSPACE_ACCESS_DENIED.status
           );
         }
-        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const caller: GateReadCaller = {
+          actorId: actor.userId,
+          actorAuthority,
+          reader: context.caller,
+        };
         const lineage = await readGateLineage(dataRoot, target, input.userInputRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new PendingRequestCommandError(
@@ -210,6 +218,7 @@ export function createPendingRequestOperationImplementations({
           );
         }
         const { record } = await answerGate(dataRoot, target, {
+          reader: context.caller,
           channelProof: context.channelProof,
           userInputRequestId: input.userInputRequestId,
           workspaceId: input.workspaceId,
@@ -246,7 +255,11 @@ export function createPendingRequestOperationImplementations({
             WORKSPACE_ACCESS_DENIED.status
           );
         }
-        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const caller: GateReadCaller = {
+          actorId: actor.userId,
+          actorAuthority,
+          reader: context.caller,
+        };
         const lineage = await readGateLineage(dataRoot, target, input.pendingRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new PendingRequestCommandError(
@@ -256,6 +269,7 @@ export function createPendingRequestOperationImplementations({
           );
         }
         const { record } = await withdrawGate(dataRoot, target, {
+          reader: context.caller,
           pendingRequestId: input.pendingRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,

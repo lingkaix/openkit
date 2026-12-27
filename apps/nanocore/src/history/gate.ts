@@ -39,7 +39,11 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
-import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
+import {
+  mayReadThreadRecord,
+  parseStorageCaller,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { endingFields } from './gate-outcomes.js';
 import {
@@ -96,12 +100,15 @@ export type DecidingCredential = Pick<
 export interface GateReadCaller {
   readonly actorId: string;
   readonly actorAuthority: GateActorAuthority;
+  /** Loaded Thread reader visibility for this caller, never stored. */
+  readonly reader?: StorageCaller | undefined;
 }
 
 interface GateReadGrant {
   readonly workspaceId: string;
   readonly actorId: string;
   readonly isDeploymentAdministrator: boolean;
+  readonly reader?: StorageCaller | undefined;
 }
 
 interface GateWriteGrant {
@@ -288,6 +295,8 @@ export interface RespondGateInput {
 }
 
 export interface AnswerGateInput {
+  /** Current Thread visibility of the person answering, never part of the retained decision. */
+  readonly reader?: StorageCaller | undefined;
   readonly channelProof?: ChannelProof | undefined;
   readonly userInputRequestId: string;
   readonly workspaceId: string;
@@ -304,6 +313,8 @@ export interface AnswerGateInput {
 }
 
 export interface WithdrawGateInput {
+  /** Current Thread visibility of the person withdrawing, never part of the retained decision. */
+  readonly reader?: StorageCaller | undefined;
   readonly pendingRequestId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -444,6 +455,7 @@ function assertReadCaller(value: unknown): GateReadCaller {
   return {
     actorId: assertNonEmptyString(obj.actorId, 'caller.actorId'),
     actorAuthority: assertActorAuthority(obj.actorAuthority),
+    ...(obj.reader === undefined ? {} : { reader: parseStorageCaller(obj.reader) }),
   };
 }
 
@@ -579,7 +591,11 @@ function isThreadVisibleToCaller(
   tx: StorageReadTx,
   workspaceId: string,
   threadId: string,
-  caller: { readonly actorId: string }
+  caller: {
+    readonly actorId: string;
+    readonly isDeploymentAdministrator?: boolean | undefined;
+    readonly reader?: StorageCaller | undefined;
+  }
 ): boolean {
   const thread = tx.get<{ readonly record_json: string }>(
     `SELECT record_json FROM control_threads WHERE id = ? AND workspace_id = ?`,
@@ -589,6 +605,25 @@ function isThreadVisibleToCaller(
   if (!thread) return false;
   try {
     const parsed = JSON.parse(thread.record_json) as Record<string, unknown>;
+    if (caller.reader !== undefined) {
+      if (caller.reader.kind !== 'user' || caller.reader.userId !== caller.actorId) {
+        return false;
+      }
+      return mayReadThreadRecord(
+        {
+          id: threadId,
+          owner: { kind: 'workspace', workspaceId },
+          parentThreadId: typeof parsed.parentThreadId === 'string' ? parsed.parentThreadId : null,
+          visibility: parsed.visibility,
+          privateOwnerUserId: parsed.privateOwnerUserId,
+        },
+        {
+          ...caller.reader,
+          isDeploymentAdministrator:
+            caller.reader.isDeploymentAdministrator && caller.isDeploymentAdministrator === true,
+        }
+      );
+    }
     if (parsed.visibility === 'private') {
       return (
         typeof parsed.privateOwnerUserId === 'string' &&
@@ -948,6 +983,12 @@ function authorizeWorkspaceReadCaller(
   ) {
     return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
   }
+  if (
+    caller.reader !== undefined &&
+    (caller.reader.kind !== 'user' || caller.reader.userId !== caller.actorId)
+  ) {
+    return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+  }
   const permitted =
     caller.actorAuthority.isDeploymentAdministrator ||
     hasLiveWorkspaceMemberAuthority(ctx.tx, workspaceId, caller.actorId);
@@ -960,6 +1001,7 @@ function authorizeWorkspaceReadCaller(
       workspaceId,
       actorId: caller.actorId,
       isDeploymentAdministrator: caller.actorAuthority.isDeploymentAdministrator,
+      ...(caller.reader === undefined ? {} : { reader: caller.reader }),
     },
   };
 }
@@ -976,9 +1018,13 @@ function authorizeGateDecisionRequest(
   workspaceId: string,
   gateId: string,
   actorId: string,
-  actorAuthority: GateActorAuthority
+  actorAuthority: GateActorAuthority,
+  reader?: StorageCaller | undefined
 ): StorageAuthorityDecision<GateWriteGrant> {
   if (actorAuthority.policyPermits !== true || actorAuthority.policyVersionId.trim().length === 0) {
+    return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+  }
+  if (reader !== undefined && (reader.kind !== 'user' || reader.userId !== actorId)) {
     return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
   }
   const isMemberOrAdmin =
@@ -990,6 +1036,16 @@ function authorizeGateDecisionRequest(
   const row = selectGateRow(ctx.tx, gateId);
   if (row) {
     if (row.workspace_id !== workspaceId) {
+      return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+    }
+    if (
+      reader !== undefined &&
+      !isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, {
+        actorId,
+        isDeploymentAdministrator: actorAuthority.isDeploymentAdministrator,
+        reader,
+      })
+    ) {
       return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
     }
     if (
@@ -1889,7 +1945,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.workspaceId,
         input.approvalRequestId,
         input.actorId,
-        input.actorAuthority
+        input.actorAuthority,
+        input.reader
       );
     },
     validateOutput: validateGateRecordOutput,
@@ -1957,6 +2014,16 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           row.workspace_id !== input.workspaceId ||
           row.thread_id !== input.threadId ||
           row.raising_turn_id !== input.turnId
+        ) {
+          return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (
+          input.reader !== undefined &&
+          !isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, {
+            actorId: input.actorId,
+            isDeploymentAdministrator: input.actorAuthority.isDeploymentAdministrator,
+            reader: input.reader,
+          })
         ) {
           return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
         }
@@ -2232,6 +2299,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           stage: 'validate',
         });
       }
+      if (obj.reader !== undefined) parseStorageCaller(obj.reader);
       return payload as AnswerGateInput;
     },
     bindSubject: (input: AnswerGateInput) => `workspace:${input.workspaceId}`,
@@ -2242,7 +2310,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.workspaceId,
         input.userInputRequestId,
         input.actorId,
-        input.actorAuthority
+        input.actorAuthority,
+        input.reader
       );
     },
     validateOutput: validateGateRecordOutput,
@@ -2322,6 +2391,16 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           row.kind !== 'user-input' ||
           row.workspace_id !== input.workspaceId ||
           row.thread_id !== input.threadId
+        ) {
+          return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (
+          input.reader !== undefined &&
+          !isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, {
+            actorId: input.actorId,
+            isDeploymentAdministrator: input.actorAuthority.isDeploymentAdministrator,
+            reader: input.reader,
+          })
         ) {
           return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
         }
@@ -2530,6 +2609,7 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           stage: 'validate',
         });
       }
+      if (obj.reader !== undefined) parseStorageCaller(obj.reader);
       return payload as WithdrawGateInput;
     },
     bindSubject: (input: WithdrawGateInput) => `workspace:${input.workspaceId}`,
@@ -2539,7 +2619,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         input.workspaceId,
         input.pendingRequestId,
         input.actorId,
-        input.actorAuthority
+        input.actorAuthority,
+        input.reader
       ),
     validateOutput: validateGateRecordOutput,
     answer: {
@@ -2593,6 +2674,16 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
       ): StorageAuthorityDecision<GateWriteGrant> => {
         const row = selectGateRow(ctx.tx, input.pendingRequestId);
         if (!row || row.workspace_id !== input.workspaceId || row.thread_id !== input.threadId) {
+          return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
+        }
+        if (
+          input.reader !== undefined &&
+          !isThreadVisibleToCaller(ctx.tx, row.workspace_id, row.thread_id, {
+            actorId: input.actorId,
+            isDeploymentAdministrator: input.actorAuthority.isDeploymentAdministrator,
+            reader: input.reader,
+          })
+        ) {
           return { allowed: false, refusal: WORKSPACE_ACCESS_DENIED.code };
         }
         if (
