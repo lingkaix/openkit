@@ -31,6 +31,7 @@ import { CORE_CALLER, mayReadLess, type StorageCaller } from '../storage/storage
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { agentDeliveryOperations } from '../turns/agent-delivery-operations.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
+import { queryCardGraph } from './goal-board-check.js';
 import { goalOperations } from './goal-commands.js';
 import { projectGoalKnowledgePages } from './goal-knowledge-projection.js';
 import { goalActor } from './goal-owner.js';
@@ -449,8 +450,31 @@ export function createGoalCoordinator(
               signal: end,
             });
           }
+          if (id === 'goal.graph' && outputThreadId !== goal.threadId) {
+            const { cardId } = value as { cardId: string };
+            const caller = await readCaller(end);
+            const rawView = await getCoreStorageClient(dataRoot).read(
+              await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal: end }),
+              goalOperations.ops.read,
+              {
+                workspaceId,
+                threadId: goal.threadId,
+                goalId: goal.goalId,
+                caller,
+                outputThreadId,
+              },
+              { signal: end }
+            );
+            return queryCardGraph(rawView.cards, cardId);
+          }
           // A read has no request of its own.
-          return asCoordinator(id, value, request ?? requestId(id, 0), end);
+          const result = await asCoordinator(id, value, request ?? requestId(id, 0), end);
+          if (id === 'goal.graph' || outputThreadId === goal.threadId) return result;
+          return projectGoalKnowledgePages(dataRoot, result as GoalView, await readCaller(end), {
+            outputThreadId,
+            toModel: true,
+            signal: end,
+          });
         },
       });
     const knowledgeTool = (id: 'knowledge.ask' | 'knowledge.tell'): AgentTool =>
