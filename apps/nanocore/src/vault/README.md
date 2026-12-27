@@ -30,6 +30,14 @@ The owner writes `creation_request_json` with each new public Server, Workspace 
 
 A Workspace grant uses the same grant command owner as a Server grant. Only the grant command needs the extra Core and named User views to check a shared item. A personal share uses the User receipt and the current membership view. A repeat cannot grant fresh consent. See `../storage/vault-create-replay.contract.test.ts` and `../contract/worker-connector-delivery.test.ts`.
 
+## Retrying a Server MCP rotation
+
+Use the original request ID and reviewed version. The Server command checks current authority and looks up the original transition before fresh connector checks. Only the unlocked Vault compares submitted fields with the original version. A verified repeat returns current metadata with unknown original grant endings. A new stale request returns the current version with no endings. Investigate an uncertain outcome before acting again.
+
+The stopped upgrade requires known writer provenance, reconciled outstanding requests and a verified backup. Stop earlier clients and use fresh review and new IDs after cutover. Exclude any interval that accepted the versioned request without recording transitions. Keep both histories stopped if ancestry, writer exclusion, authorization or a live receipt cannot be established. Use a matching prior build and backup for rollback only after reconciling later writes. Never apply an older restore tool to a newer replaced root.
+
+The stopped restore owner passes one instant to `assertServerRotationHistory`, `readServerRotationSource` and `reconcileServerRotations`. The source is private to one process and one comparison. The receipt owner verifies and transfers the original still-live rows inside the staged transaction. Call `endRestoredGrants` separately in each authorized staged store. These Vault operations do not establish common ancestry or authorize publication.
+
 ## How a Change Is Decided
 
 The transaction in `vault-storage.ts` changes the reference and its encrypted value together. A refused commit leaves the previous version usable. After a lost answer Core reads what was committed. An unreadable result stays unknown. No publication follows a commit.

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   auditStorageOperations,
   listServerAuditEvents,
@@ -125,6 +125,7 @@ const WRITES = {
   referenceCreate: 'createVaultReferenceOffMain',
   referenceCreateCommand: 'runReferenceCommand',
   referenceAdvance: 'advanceVaultReferenceOffMain',
+  serverRotationCommand: 'advanceVaultReferenceOffMain',
   referenceRevoke: 'revokeVaultReferenceOffMain',
   referenceRebind: 'rebindWorkspaceVaultReferenceOffMain',
   referenceLoginState: 'setVaultLoginStateOffMain',
@@ -152,6 +153,10 @@ function loseStorageAnswer(write: VaultWrite, isMade: boolean): void {
   const client = getCoreStorageClient(fixture.dataRoot);
   const real = client.write.bind(client) as (...input: unknown[]) => Promise<never>;
   let isLost = false;
+  if (write === 'serverRotationCommand')
+    onTestFinished(() => {
+      expect(isLost).toBe(true);
+    });
   vi.spyOn(client, 'write').mockImplementation(async (...input: unknown[]) => {
     if (isLost || (input[1] as { readonly op: string }).op !== storageOp(write))
       return real(...input);
@@ -625,7 +630,7 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
   ['login-quarantine', 'referenceLoginState', 'keeps', 'after'],
   ['login-release', 'referenceLoginState', 'keeps', 'after'],
   ['server-mcp-secret-create', 'referenceCreateCommand', 'creates', 'inside, failures after'],
-  ['server-mcp-secret-rotate', 'referenceAdvance', 'replaces', 'inside, failures after'],
+  ['server-mcp-secret-rotate', 'serverRotationCommand', 'replaces', 'inside, failures after'],
   ['server-mcp-secret-revoke', 'referenceRevoke', 'withdraws', 'inside'],
   ['server-mcp-grant-create', 'grantCreateCommand', 'keeps', 'inside'],
   ['server-mcp-grant-revoke', 'grantRevoke', 'keeps', 'inside'],

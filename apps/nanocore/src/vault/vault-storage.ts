@@ -73,6 +73,14 @@ import {
   isServerMcpGrant,
   isServerMcpReference,
 } from './server-mcp-authority.js';
+import {
+  appendServerRotation,
+  checkRotationReceipt,
+  invalidHistory,
+  ROTATE_SERVER,
+  serverRotationEvidence,
+  serverRotationHistory,
+} from './server-rotation-history.js';
 import { notifyVaultEnding } from './vault-endings.js';
 import {
   type AdvanceActiveVaultReferenceVersionInput,
@@ -2917,6 +2925,12 @@ const vaultOperations = {
     bindSubject: (payload: z.infer<typeof ReferenceAdvanceInputSchema>) => ownerDbKey(payload),
     authorize: (ctx: StorageReadContext, payload: z.infer<typeof ReferenceAdvanceInputSchema>) => {
       assertTargetMatchesOwner(ctx, payload);
+      if (
+        payload.serverReplacement ||
+        (ctx.scope === 'core' &&
+          isServerMcpReference(readVaultReferenceInTx(ctx.tx, payload, payload.referenceId)))
+      )
+        refuse('invalid_request', 'server-rotation-command-required');
       return { allowed: true as const, grant: null };
     },
     validateOutput: (value: unknown) => value as RotationResult,
@@ -5370,8 +5384,143 @@ function referenceKey(input: ReferenceCommandInput) {
     responseId: input.referenceId,
   };
 }
+const ServerRotationCommand = ReferenceAdvanceInputSchema.omit({
+  now: true,
+  userId: true,
+  workspaceId: true,
+}).extend({
+  ...creationIdentity,
+  ownerScope: z.literal('server'),
+  serverReplacement,
+  fields: VaultFieldDeclarationsSchema,
+  sealed: StoredMaterialSchema.optional(),
+  currentVersion: z.number().int().positive().optional(),
+  expectedWriterGeneration: z.number().int().nonnegative().optional(),
+});
+type ServerRotationInput = z.infer<typeof ServerRotationCommand>;
+export type ServerRotationRequest = Omit<
+  ServerRotationInput,
+  'sealed' | 'audit' | 'currentVersion' | 'expectedWriterGeneration'
+>;
+type RotationAnswer = RotationResult & { originalVersion: number; receiptExpired: boolean };
+
+function rotationKey(input: ServerRotationInput) {
+  const { expectedVersion, confirmedAccounts } = input.serverReplacement;
+  return {
+    requestId: input.requestId,
+    scope: {
+      owner: ownerDbKey(input),
+      actorKind: input.actor.kind,
+      actorId: input.actor.id,
+      referenceId: input.referenceId,
+    },
+    semanticInput: {
+      expectedVersion,
+      confirmedAccounts: [...confirmedAccounts].sort((a, b) =>
+        a.grantId < b.grantId ? -1 : a.grantId > b.grantId ? 1 : 0
+      ),
+      fields: input.fields,
+      ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+      ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+      ...(input.destinations !== undefined
+        ? { destinations: input.destinations && [...input.destinations].sort() }
+        : {}),
+      ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+    },
+    responseKind: 'vault-reference',
+    responseId: input.referenceId,
+  };
+}
+
+function rotationResult(tx: StorageReadTx, input: ServerRotationInput) {
+  const proof = creationProof(ROTATE_SERVER, rotationKey(input));
+  const row = serverRotationHistory(tx, input.referenceId).find(
+    (row) => row.requestKey === proof.requestKey
+  );
+  if (!row?.createdAt || !row.inputHash) invalidHistory();
+  return row;
+}
+
+const serverRotationCommand = {
+  kind: 'write',
+  op: 'vault.reference.rotate-server-command',
+  families: ['core'],
+  validateInput: (value: unknown) => {
+    const input = ServerRotationCommand.parse(value);
+    assertActorIsCaller(input.actor, input.caller);
+    return input;
+  },
+  bindSubject: (input: ServerRotationInput) => ownerDbKey(input),
+  authorize: authorizeGrantCommand,
+  validateOutput: (value: unknown) => value as RotationAnswer,
+  answer: {
+    requested: (_ctx: StorageReadContext, input: ServerRotationInput) => input.referenceId,
+    key: (result: RotationAnswer) => result.referenceId,
+    freshWriteField: 'endedConnectorGrantIds',
+    project: (tx: StorageReadTx, input: ServerRotationInput, source: StorageAnswerSource) => {
+      const item = readVaultReferenceInTx(tx, input, input.referenceId);
+      if (!item) invalidHistory();
+      const row = rotationResult(tx, input);
+      return { ...item, originalVersion: row.version, receiptExpired: source.receipt === null };
+    },
+  },
+  receipt: {
+    mode: 'required',
+    commandName: ROTATE_SERVER,
+    keyFromInput: rotationKey,
+    authorizeReplay: (
+      ctx: StorageReadContext,
+      input: ServerRotationInput,
+      receipt: StoredIdempotencyReceipt | null
+    ) => {
+      const auth = authorizeGrantCommand(ctx, input);
+      if (auth.allowed && receipt) {
+        const row = rotationResult(ctx.tx, input);
+        checkRotationReceipt(ctx.tx, row, receipt);
+      }
+      return auth;
+    },
+    checkPriorEffectOnMiss: (
+      tx: StorageReadTx,
+      input: ServerRotationInput,
+      expired: StoredIdempotencyReceipt | null,
+      nowMs: number
+    ): EarlierRequest => {
+      if (!authorizeServerCaller(input.caller).allowed) refuse('forbidden', 'server-rotation');
+      const proof = creationProof(ROTATE_SERVER, rotationKey(input));
+      const { rows, receipts } = serverRotationEvidence(tx, input.referenceId, nowMs);
+      const row = rows.find((row) => row.requestKey === proof.requestKey);
+      if (!row) {
+        if (
+          expired ||
+          tx.get('SELECT 1 FROM vault_server_rotations WHERE request_key=?', proof.requestKey)
+        )
+          return 'unknown';
+        return 'never-happened';
+      }
+      if (receipts.some((r) => r.requestKey === proof.requestKey)) return 'unknown';
+      return row.inputHash === proof.inputHash ? { repeats: input.referenceId } : 'key-used';
+    },
+  },
+  handler: (ctx: StorageWriteContext, input: ServerRotationInput) => {
+    if (!input.audit || input.currentVersion !== input.serverReplacement.expectedVersion + 1)
+      refuse('invalid_request', 'server-rotation');
+    const payload = ReferenceAdvanceInputSchema.strip().parse({ ...input, now: ctx.now });
+    const stored = vaultOperations.referenceAdvance.handler(ctx, payload);
+    const proof = creationProof(ROTATE_SERVER, rotationKey(input));
+    appendServerRotation(ctx.tx, {
+      referenceId: input.referenceId,
+      version: stored.currentVersion,
+      ...proof,
+      createdAt: ctx.now,
+    });
+    return stored.endedConnectorGrantIds;
+  },
+} as const;
+
 export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
   ...vaultOperations,
+  serverRotationCommand,
   referenceCreateCommand: {
     kind: 'write',
     op: 'vault.reference.create-command',
@@ -5686,10 +5835,60 @@ export async function createVaultReferenceOffMain(
 }
 
 type RotationResult = VaultReferenceRecord & { readonly endedConnectorGrantIds?: string[] };
+export function findServerRotation(dataRoot: string, request: ServerRotationRequest) {
+  return getCoreStorageClient(dataRoot).findReplay(
+    coreTarget(dataRoot),
+    vaultOps.serverRotationCommand,
+    request
+  );
+}
+
+/** A competing commit won after the backend read. Only the unlocked Vault may decide equality. */
+export class ServerRotationReplay extends Error {
+  constructor(readonly answer: RotationAnswer) {
+    super('The original Server rotation needs a private comparison.');
+  }
+}
+
+async function commitServerRotation(
+  dataRoot: string,
+  request: ServerRotationRequest,
+  input: AdvanceActiveVaultReferenceVersionInput & {
+    readonly audit?: PreparedAuditEvent | undefined;
+  }
+) {
+  const target = coreTarget(dataRoot);
+  const client = getCoreStorageClient(dataRoot);
+  const result = await decidedWrite<{ value: RotationAnswer; replayed: boolean }>(
+    () =>
+      client.write(target, vaultOps.serverRotationCommand, {
+        ...request,
+        currentVersion: input.currentVersion,
+        expectedWriterGeneration: input.expectedWriterGeneration,
+        sealed: input.sealed,
+        audit: input.audit,
+      }),
+    async () => {
+      const prior = await findServerRotation(dataRoot, request);
+      const item = await readVaultItem(dataRoot, request, request.referenceId);
+      if (!prior) {
+        if (!item || item.reference.currentVersion !== request.serverReplacement.expectedVersion)
+          throw new Error('Unknown Server rotation result.');
+        return null;
+      }
+      if (!committedReference(item, input.currentVersion, input.sealed))
+        throw new Error('Unconfirmed Server rotation result.');
+      return { value: prior.value, replayed: false };
+    }
+  );
+  if (result.replayed) throw new ServerRotationReplay(result.value);
+  return result;
+}
+
 export async function advanceVaultReferenceOffMain(
   dataRoot: string,
   input: AdvanceActiveVaultReferenceVersionInput & {
-    readonly serverReplacement?: z.infer<typeof serverReplacement>;
+    readonly serverRotation?: ServerRotationRequest;
     readonly actor?: ActorRef | undefined;
     readonly owner?: VaultOwnerScopeTarget | undefined;
     readonly workersMayHold?: boolean | undefined;
@@ -5712,33 +5911,36 @@ export async function advanceVaultReferenceOffMain(
       : undefined;
   let value: RotationResult;
   try {
-    ({ value } = await decidedWrite(
-      () =>
-        getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
-          ...(input.serverReplacement ? { serverReplacement: input.serverReplacement } : {}),
-          ...(input.actor !== undefined ? { actor: input.actor } : {}),
-          ownerScope: owner.ownerScope,
-          ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
-          ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
-          referenceId: input.referenceId,
-          currentVersion: input.currentVersion,
-          expectedWriterGeneration: input.expectedWriterGeneration,
-          sealed: input.sealed,
-          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
-          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
-          ...(input.destinations !== undefined
-            ? { destinations: input.destinations === null ? null : [...input.destinations] }
-            : {}),
-          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
-          ...(nowStr !== undefined ? { now: nowStr } : {}),
-          ...(input.audit !== undefined ? { audit: input.audit } : {}),
-        }),
-      async () => {
-        const item = await readVaultItem(dataRoot, owner, input.referenceId);
-        const reference = committedReference(item, input.currentVersion, input.sealed);
-        return reference && { value: reference };
-      }
-    ));
+    ({ value } = input.serverRotation
+      ? await commitServerRotation(dataRoot, input.serverRotation, input)
+      : await decidedWrite(
+          () =>
+            getCoreStorageClient(dataRoot).write(target, vaultOps.referenceAdvance, {
+              ...(input.actor !== undefined ? { actor: input.actor } : {}),
+              ownerScope: owner.ownerScope,
+              ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
+              ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+              referenceId: input.referenceId,
+              currentVersion: input.currentVersion,
+              expectedWriterGeneration: input.expectedWriterGeneration,
+              sealed: input.sealed,
+              ...(input.workersMayHold !== undefined
+                ? { workersMayHold: input.workersMayHold }
+                : {}),
+              ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+              ...(input.destinations !== undefined
+                ? { destinations: input.destinations === null ? null : [...input.destinations] }
+                : {}),
+              ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+              ...(nowStr !== undefined ? { now: nowStr } : {}),
+              ...(input.audit !== undefined ? { audit: input.audit } : {}),
+            }),
+          async () => {
+            const item = await readVaultItem(dataRoot, owner, input.referenceId);
+            const reference = committedReference(item, input.currentVersion, input.sealed);
+            return reference && { value: reference };
+          }
+        ));
   } catch (error) {
     if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
       const dispatch = await notifyVaultEnding(dataRoot, {

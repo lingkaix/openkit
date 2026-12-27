@@ -8,6 +8,12 @@ import {
   type ProductAccessTarget,
 } from '../policy/workspace-access.js';
 
+export { assertServerRotationHistory } from './server-rotation-history.js';
+export {
+  readServerRotationSource,
+  reconcileServerRotations,
+  type ServerRotationSource,
+} from './server-rotation-restore.js';
 export {
   compareVaultReferenceMetadataSnapshots,
   endRestoredShares,
@@ -25,6 +31,7 @@ export {
   workspaceVaultRestoreId,
 } from './vault-restore-merge.js';
 export {
+  endRestoredGrants,
   inspectServerConnectorGrant,
   inspectServerConnectorGrantInTx,
   type ServerConnectorGrantCheck,

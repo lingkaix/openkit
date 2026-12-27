@@ -91,3 +91,26 @@ export const vaultUnreturnableEpochs = sqliteTable(
   },
   (table) => [primaryKey({ columns: [table.hostId, table.physicalEpoch] })]
 );
+
+/** Core only. An all-null request triple identifies the version at the stopped upgrade. */
+export const vaultServerRotations = sqliteTable(
+  'vault_server_rotations',
+  {
+    referenceId: text('reference_id').notNull(),
+    materialVersion: integer('material_version').notNull(),
+    requestKey: text('request_key').unique(),
+    inputHash: text('input_hash'),
+    createdAt: text('created_at'),
+  },
+  (table) => [
+    primaryKey({ columns: [table.referenceId, table.materialVersion] }),
+    check(
+      'rotation_version',
+      sql`typeof(${table.materialVersion}) = 'integer' AND ${table.materialVersion} BETWEEN 2 AND 9007199254740991`
+    ),
+    check(
+      'rotation_facts',
+      sql`(${table.requestKey} IS NULL) = (${table.inputHash} IS NULL) AND (${table.requestKey} IS NULL) = (${table.createdAt} IS NULL)`
+    ),
+  ]
+);

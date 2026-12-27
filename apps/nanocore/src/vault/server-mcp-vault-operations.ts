@@ -45,6 +45,7 @@ import { closeRevokedCredentialBindings } from './vault-operation-implementation
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantCommandOffMain,
+  findServerRotation,
   findVaultGrantCommandReplayOffMain,
   getVaultGrantOffMain,
   getVaultReferenceOffMain,
@@ -53,6 +54,8 @@ import {
   narrowVaultGrantCommandOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
+  ServerRotationReplay,
+  type ServerRotationRequest,
 } from './vault-storage.js';
 import type { VaultUnlockState } from './vault-unlock-state.js';
 
@@ -225,7 +228,10 @@ export function createServerMcpVaultOperationImplementations(
               : `The Server MCP credential was not ${done}. Nothing changed.`,
         });
       },
-      { isUnrecorded: (error) => isVaultRefusal(error) || staleVersion(error) }
+      {
+        isUnrecorded: (error) =>
+          isVaultRefusal(error) || staleVersion(error) || error instanceof ServerRotationReplay,
+      }
     );
 
   const requireReference = async (id: string) => {
@@ -402,125 +408,163 @@ export function createServerMcpVaultOperationImplementations(
 
     'vault.server-mcp-secret-rotate': async (input, context) => {
       try {
-        const { vault, value: current } = await requireCurrentBackendReference(input.referenceId);
-        assertCoreMayRotateCredentialFamily(current);
-        if (input.expectedVersion !== current.currentVersion) {
-          await context.recheckAdmission?.();
-          throw versionConflict(current.currentVersion);
-        }
-        const confirmedAccounts: {
-          grantId: string;
-          targetCapabilityId: string;
-          destination: string;
-        }[] = [];
-        for (const { grantId, connectorTarget } of input.confirmedAccounts ?? []) {
-          const target = { ...connectorTarget, expectedVersion: input.expectedVersion };
-          if (
-            !dependencies.hasServerConnectorVersion ||
-            !(await dependencies.hasServerConnectorVersion(
-              target,
-              callerFromContext(context),
-              context.signal
-            ))
-          )
-            throw new OperationError(
-              'invalid_request',
-              'The confirmed connector version is unavailable.',
-              400
-            );
-          confirmedAccounts.push({
+        const current = await requireReference(input.referenceId);
+        const vault = vaultUnlockState.backend();
+        if (!vault.withServerRotation) throw requiresInspection();
+        const confirmedAccounts = (input.confirmedAccounts ?? []).map(
+          ({ grantId, connectorTarget }) => ({
             grantId,
-            targetCapabilityId: serverConnectorCapability(target),
-            destination: originOfEndpoint(target.connection.endpoint),
-          });
-        }
-        let normalizedDestinations: readonly string[] | null | undefined;
+            targetCapabilityId: serverConnectorCapability({
+              ...connectorTarget,
+              expectedVersion: input.expectedVersion,
+            }),
+            destination: originOfEndpoint(connectorTarget.connection.endpoint),
+          })
+        );
+        let destinations: readonly string[] | null | undefined;
         if (input.destinations !== undefined) {
           try {
-            normalizedDestinations = normalizeItemDestinations(input.destinations);
+            destinations = normalizeItemDestinations(input.destinations);
           } catch (error) {
-            throw new OperationError(
-              'invalid_request',
-              error instanceof Error ? error.message : 'Invalid destination list.',
-              400,
-              { cause: error }
-            );
+            throw new OperationError('invalid_request', 'Invalid destination list.', 400, {
+              cause: error,
+            });
           }
         }
-        let expiresAtIso: string | null | undefined;
-        if (input.expiresAt !== undefined) {
-          if (input.expiresAt === null) {
-            expiresAtIso = null;
-          } else {
-            const expMs = Date.parse(input.expiresAt);
-            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+        const expiresAt =
+          input.expiresAt == null ? input.expiresAt : new Date(input.expiresAt).toISOString();
+        const request: ServerRotationRequest = {
+          ownerScope: 'server',
+          actor: context.actorRef,
+          caller: callerFromContext(context),
+          requestId: input.requestId,
+          referenceId: input.referenceId,
+          fields: [...vaultReferenceFieldsOf(current)],
+          serverReplacement: { expectedVersion: input.expectedVersion, confirmedAccounts },
+          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+          ...(destinations !== undefined
+            ? { destinations: destinations === null ? null : [...destinations] }
+            : {}),
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
+        };
+        await context.recheckAdmission?.();
+        return await vault.withServerRotation(async (rotate, compare) => {
+          const prior = await findServerRotation(dataRoot, request);
+          let prepared: ReturnType<typeof prepareRotateVaultFields>;
+          try {
+            prepared = prepareRotateVaultFields(request.fields, {
+              material: input.material,
+              fields: input.fields,
+            });
+          } catch (error) {
+            throw new OperationError('invalid_request', 'Invalid Vault replacement fields.', 400, {
+              cause: error,
+            });
+          }
+          const replay = async (answer: ServerRotationReplay['answer']) => {
+            let same: boolean | undefined;
+            try {
+              same = await compare(
+                {
+                  referenceId: input.referenceId,
+                  metadata: { ownerScope: 'server' },
+                  declarations: prepared.declarations,
+                  fields: prepared.values,
+                },
+                answer.originalVersion
+              );
+            } catch {
+              // A later version, a withdrawal or an unavailable key proves neither equality nor difference.
+            }
+            await context.recheckAdmission?.();
+            if (same === undefined && !answer.receiptExpired) throw requiresInspection();
+            if (!same)
+              throw new OperationError(
+                'idempotency_key_conflict',
+                'This request ID was already used.',
+                409
+              );
+            return { ...projectReference(answer), endedConnectorGrantIds: null };
+          };
+          try {
+            if (prior) return await replay(prior.value);
+            const { value: active } = await requireCurrentBackendReference(input.referenceId);
+            assertCoreMayRotateCredentialFamily(active);
+            if (input.expectedVersion !== active.currentVersion) {
+              await context.recheckAdmission?.();
+              throw versionConflict(active.currentVersion);
+            }
+            if (expiresAt && Date.parse(expiresAt) <= Date.now())
               throw new OperationError(
                 'invalid_request',
                 'Vault item expiry must be in the future.',
                 400
               );
+            for (const { connectorTarget } of input.confirmedAccounts ?? []) {
+              const target = { ...connectorTarget, expectedVersion: input.expectedVersion };
+              if (
+                !dependencies.hasServerConnectorVersion ||
+                !(await dependencies.hasServerConnectorVersion(
+                  target,
+                  request.caller,
+                  context.signal
+                ))
+              )
+                throw new OperationError(
+                  'invalid_request',
+                  'The confirmed connector version is unavailable.',
+                  400
+                );
             }
-            expiresAtIso = new Date(expMs).toISOString();
+            const event = auditEventOf(
+              context,
+              input.requestId,
+              'secret-rotate',
+              input.referenceId
+            );
+            let endedConnectorGrantIds: string[] | null = null;
+            const updated = await changeCredential(() =>
+              recordFailure(event, 'rotated', () =>
+                rotate(
+                  { reference: active, fields: prepared.values },
+                  async (currentVersion, sealed) => {
+                    await context.recheckAdmission?.();
+                    const result = await advanceVaultReferenceOffMain(dataRoot, {
+                      serverRotation: request,
+                      sealed,
+                      owner: { ownerScope: 'server' },
+                      referenceId: input.referenceId,
+                      currentVersion,
+                      expectedWriterGeneration: vaultCredentialWriterOf(active).generation,
+                      audit: prepareAuditEvent({
+                        ...event,
+                        outcome: 'succeeded',
+                        summary: 'Server MCP credential rotated.',
+                      }),
+                    });
+                    endedConnectorGrantIds = result.endedConnectorGrantIds ?? null;
+                    return result;
+                  }
+                )
+              )
+            );
+            return { ...projectReference(updated), endedConnectorGrantIds };
+          } catch (error) {
+            if (error instanceof ServerRotationReplay) return await replay(error.answer);
+            if (
+              staleVersion(error) ||
+              (error instanceof OperationError && error.code === 'vault_version_conflict')
+            ) {
+              const winner = await findServerRotation(dataRoot, request);
+              if (winner) return await replay(winner.value);
+            }
+            throw error;
+          } finally {
+            for (const entry of prepared.values)
+              if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
           }
-        }
-        let prepared: ReturnType<typeof prepareRotateVaultFields>;
-        try {
-          prepared = prepareRotateVaultFields(vaultReferenceFieldsOf(current), {
-            material: input.material,
-            fields: input.fields,
-          });
-        } catch (error) {
-          throw new OperationError(
-            'invalid_request',
-            error instanceof Error ? error.message : 'Invalid Vault replacement fields.',
-            400,
-            { cause: error }
-          );
-        }
-        await context.recheckAdmission?.();
-        const event = auditEventOf(context, input.requestId, 'secret-rotate', input.referenceId);
-        let endedConnectorGrantIds: string[] | null = null;
-        const commitRotate = async (
-          currentVersion: number,
-          sealed: Parameters<Parameters<typeof vault.rotate>[1]>[1]
-        ) => {
-          const result = await advanceVaultReferenceOffMain(dataRoot, {
-            serverReplacement: { expectedVersion: input.expectedVersion, confirmedAccounts },
-            sealed,
-            actor: context.actorRef,
-            owner: { ownerScope: 'server' },
-            referenceId: input.referenceId,
-            currentVersion,
-            expectedWriterGeneration: vaultCredentialWriterOf(current).generation,
-            ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
-            ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
-            ...(normalizedDestinations !== undefined
-              ? { destinations: normalizedDestinations }
-              : {}),
-            ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
-            audit: prepareAuditEvent({
-              ...event,
-              outcome: 'succeeded',
-              summary: 'Server MCP credential rotated.',
-            }),
-          });
-          endedConnectorGrantIds = result.endedConnectorGrantIds ?? null;
-          return result;
-        };
-        try {
-          const updated = await changeCredential(() =>
-            recordFailure(event, 'rotated', () =>
-              (input.fields !== undefined || prepared.declarations.length > 1) && vault.rotateFields
-                ? vault.rotateFields({ reference: current, fields: prepared.values }, commitRotate)
-                : vault.rotate({ reference: current, material: input.material! }, commitRotate)
-            )
-          );
-          return { ...projectReference(updated), endedConnectorGrantIds };
-        } finally {
-          for (const entry of prepared.values) {
-            if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
-          }
-        }
+        });
       } catch (error) {
         return failVersion(error, input.referenceId, context);
       }
