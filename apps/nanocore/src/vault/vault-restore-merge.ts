@@ -272,6 +272,10 @@ export interface WorkspaceSavedSecrets {
   readonly savedSecrets: 'current' | 'copy' | 'unknown';
   readonly usableCopyOnlySecretCount: number | null;
   readonly missingCopySecretContentCount: number | null;
+  readonly regainedSecretContentCount: number | null;
+  readonly withdrawnByCopySecretCount: number | null;
+  readonly replacedByCopySecretCount: number | null;
+  readonly missingCurrentSecretContentCount: number | null;
 }
 
 /** Pass verified private transactions. Null means confirmed unreadable under the existing damage review; undefined means no proof. */
@@ -283,6 +287,10 @@ export function projectWorkspaceSavedSecrets(input: {
     savedSecrets: 'unknown',
     usableCopyOnlySecretCount: null,
     missingCopySecretContentCount: null,
+    regainedSecretContentCount: null,
+    withdrawnByCopySecretCount: null,
+    replacedByCopySecretCount: null,
+    missingCurrentSecretContentCount: null,
   } as const;
   if (input.current === undefined) return unknown;
   try {
@@ -293,18 +301,38 @@ export function projectWorkspaceSavedSecrets(input: {
       return unknown;
     const copy = contentStates(input.copy);
     const current = input.current && contentStates(input.current);
-    let returned = 0;
-    let missing = 0;
-    for (const [id, item] of copy) {
-      if (ended(item) || current?.has(id)) continue;
-      if (item.material_version === null) missing++;
-      else if (item.status === 'active') returned++;
-    }
-    return {
-      savedSecrets: current ? 'current' : 'copy',
-      usableCopyOnlySecretCount: current ? returned : null,
-      missingCopySecretContentCount: missing,
+    const counts = {
+      usableCopyOnlySecretCount: 0,
+      missingCopySecretContentCount: 0,
+      regainedSecretContentCount: 0,
+      withdrawnByCopySecretCount: 0,
+      replacedByCopySecretCount: 0,
+      missingCurrentSecretContentCount: 0,
     };
+    for (const id of new Set([...copy.keys(), ...(current?.keys() ?? [])])) {
+      const saved = copy.get(id);
+      const live = current?.get(id);
+      const winner = live ? selectedItem(saved, live) : saved!;
+      if (ended(winner)) {
+        if (live && !ended(live)) counts.withdrawnByCopySecretCount++;
+      } else if (winner === live) {
+        // A tie keeps the live row even if its material is missing. No fallback to the copy.
+        if (live.status === 'active' && live.material_version === null)
+          counts.missingCurrentSecretContentCount++;
+      } else if (winner.status === 'unbound' || winner.material_version === null) {
+        if (live?.status !== 'unbound') counts.missingCopySecretContentCount++;
+      } else if (!live) counts.usableCopyOnlySecretCount++;
+      else if (live.status === 'unbound' || live.material_version === null)
+        counts.regainedSecretContentCount++;
+      else counts.replacedByCopySecretCount++;
+    }
+    return current
+      ? { savedSecrets: 'current', ...counts }
+      : {
+          ...unknown,
+          savedSecrets: 'copy',
+          missingCopySecretContentCount: counts.missingCopySecretContentCount,
+        };
   } catch {
     // A query failure is not proof that the owner accepted restoring from the copy.
     return unknown;

@@ -396,17 +396,25 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
       });
     const unknown = {
       savedSecrets: 'unknown',
+      regainedSecretContentCount: null,
+      replacedByCopySecretCount: null,
+      withdrawnByCopySecretCount: null,
+      missingCurrentSecretContentCount: null,
       usableCopyOnlySecretCount: null,
       missingCopySecretContentCount: null,
     };
     expect(inspect(undefined)).toEqual(unknown);
     expect(inspect(null)).toEqual({
+      ...unknown,
       savedSecrets: 'copy',
-      usableCopyOnlySecretCount: null,
       missingCopySecretContentCount: 2,
     });
     expect(inspect(live.tx)).toEqual({
       savedSecrets: 'current',
+      regainedSecretContentCount: 0,
+      replacedByCopySecretCount: 0,
+      withdrawnByCopySecretCount: 0,
+      missingCurrentSecretContentCount: 0,
       usableCopyOnlySecretCount: 1,
       missingCopySecretContentCount: 2,
     });
@@ -430,6 +438,150 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
     ).toEqual({ status: 'revoked' });
     live.sqlite.exec('DROP TABLE vault_material');
     expect(inspect(live.tx)).toEqual(unknown);
+  });
+
+  it.each([
+    [
+      'unbound after a restore without content',
+      1,
+      'unbound',
+      'active',
+      1,
+      { regainedSecretContentCount: 1 },
+    ],
+    [
+      'older after recovery from a previous copy',
+      2,
+      1,
+      'active',
+      2,
+      { replacedByCopySecretCount: 1 },
+    ],
+    ['withdrawn now', 1, 'revoked', 'revoked', null, {}],
+    ['withdrawn in the copy', 'revoked', 1, 'revoked', null, { withdrawnByCopySecretCount: 1 }],
+    ['current version is newer', 1, 2, 'active', 2, {}],
+    ['same version', 1, 1, 'active', 1, {}],
+    [
+      'same version without current material',
+      1,
+      'missing',
+      'unbound',
+      null,
+      { missingCurrentSecretContentCount: 1 },
+    ],
+    ['both unbound', 'unbound', 'unbound', 'unbound', null, {}],
+    [
+      'older current version without material',
+      2,
+      'missing',
+      'active',
+      2,
+      { regainedSecretContentCount: 1 },
+    ],
+    [
+      'higher copied version without material',
+      'missing-newer',
+      1,
+      'unbound',
+      null,
+      { missingCopySecretContentCount: 1 },
+    ],
+  ] as const)(
+    'reports a same-reference change separately from a copy-only return: %s (A-VLT-30)',
+    (_case, savedVersion, liveVersion, status, materialVersion, changes) => {
+      const id = allocateEntityId('vault');
+      const side = (version: number | 'unbound' | 'revoked' | 'missing' | 'missing-newer') => {
+        const db = makeWorkspaceVaultDb();
+        seedSecret(
+          db.sqlite,
+          id,
+          typeof version === 'number' ? version : version === 'missing-newer' ? 2 : 1,
+          typeof version === 'number'
+        );
+        if (version === 'revoked')
+          db.sqlite
+            .prepare(
+              "UPDATE vault_references SET status='revoked',ended_at=?,ended_by_json=?,ended_reason='withdrawn' WHERE reference_id=?"
+            )
+            .run(NOW, JSON.stringify({ kind: 'user', id: adminId }), id);
+        // A previous restore can produce an unbound reference. A missing active value is a different input.
+        if (version === 'unbound' || typeof version === 'number') {
+          const first = db.store.write((tx) =>
+            keepCurrentVault(tx, null, { restoreId: 'rest-first', now: AT })
+          );
+          expect(first).toEqual(version === 'unbound' ? [id] : []);
+        }
+        return db;
+      };
+      const copy = side(savedVersion);
+      const live = side(liveVersion);
+      const projected = projectWorkspaceSavedSecrets({ copy: copy.tx, current: live.tx });
+      const unbound = copy.store.write((tx) =>
+        keepCurrentVault(tx, live.tx, { restoreId: 'rest-second', now: NOW })
+      );
+      expect(unbound).toEqual(status === 'unbound' ? [id] : []);
+      expect(
+        copy.tx.get(
+          `SELECT r.status, m.material_version AS materialVersion FROM vault_references r LEFT JOIN vault_material m USING(reference_id) WHERE r.reference_id=?`,
+          id
+        )
+      ).toEqual({ status, materialVersion });
+      expect(projected).toEqual({
+        savedSecrets: 'current',
+        usableCopyOnlySecretCount: 0,
+        missingCopySecretContentCount: 0,
+        regainedSecretContentCount: 0,
+        replacedByCopySecretCount: 0,
+        withdrawnByCopySecretCount: 0,
+        missingCurrentSecretContentCount: 0,
+        ...changes,
+      });
+    }
+  );
+
+  it('can regain content only on a later restore after a tie left the item unbound (A-VLT-30)', () => {
+    const id = allocateEntityId('vault');
+    const original = makeWorkspaceVaultDb();
+    const first = makeWorkspaceVaultDb();
+    const second = makeWorkspaceVaultDb();
+    seedSecret(original.sqlite, id, 1, false);
+    seedSecret(first.sqlite, id, 1);
+    seedSecret(second.sqlite, id, 1);
+    expect(projectWorkspaceSavedSecrets({ copy: first.tx, current: original.tx })).toMatchObject({
+      missingCurrentSecretContentCount: 1,
+      regainedSecretContentCount: 0,
+    });
+    expect(
+      first.store.write((tx) =>
+        keepCurrentVault(tx, original.tx, { restoreId: 'rest-tie', now: AT })
+      )
+    ).toEqual([id]);
+    expect(first.tx.get('SELECT status,current_version FROM vault_references')).toEqual({
+      status: 'unbound',
+      current_version: 0,
+    });
+    expect(first.tx.get('SELECT material_version FROM vault_material')).toBeUndefined();
+    expect(projectWorkspaceSavedSecrets({ copy: second.tx, current: first.tx })).toEqual({
+      savedSecrets: 'current',
+      usableCopyOnlySecretCount: 0,
+      missingCopySecretContentCount: 0,
+      regainedSecretContentCount: 1,
+      withdrawnByCopySecretCount: 0,
+      replacedByCopySecretCount: 0,
+      missingCurrentSecretContentCount: 0,
+    });
+    expect(
+      second.store.write((tx) =>
+        keepCurrentVault(tx, first.tx, { restoreId: 'rest-regain', now: NOW })
+      )
+    ).toEqual([]);
+    expect(second.tx.get('SELECT status,current_version FROM vault_references')).toEqual({
+      status: 'active',
+      current_version: 1,
+    });
+    expect(second.tx.get('SELECT material_version FROM vault_material')).toEqual({
+      material_version: 1,
+    });
   });
 
   it('projects the same live-only item and live rotation as the actual Workspace merge (A-VLT-30)', () => {
