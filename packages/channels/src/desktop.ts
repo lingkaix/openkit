@@ -51,7 +51,7 @@ export type DesktopProblem =
   | { refused: Refusal }
   | { refused: 'pending'; uncollected: number; unknown: number };
 export type DesktopMessageState = 'waiting' | 'unknown' | 'refused' | 'received';
-export type DesktopMessageInput = Omit<AgentMessage, 'at' | 'state'>;
+export type DesktopMessageInput = Omit<AgentMessage, 'at' | 'state' | 'senderUser' | 'senderGrant'>;
 export type DesktopReceipt = { message: string; state: DesktopMessageState; used: number };
 
 export interface DesktopCalls {
@@ -353,7 +353,10 @@ function checkMessage(
   const prior = files.history.messages.get(input.message);
   if (prior) {
     const { receipt, claim, result } = prior;
+    const end = current.ends[input.sender === 'first' ? 0 : 1];
     if (
+      receipt.senderUser !== end.user ||
+      receipt.senderGrant !== end.grant ||
       !matches(prior, { id: current.id, binding: current.binding, sender: input.sender }) ||
       receipt.digest !== input.digest ||
       receipt.generation !== input.generation
@@ -434,7 +437,16 @@ export const desktopCommands: Commands = {
   'message-accept': ({ files, now }, input) => {
     const existing = checkMessage(files, input);
     if (existing) return existing;
-    files.append({ ...input, state: 'waiting', at: new Date(now()).toISOString() });
+    const pair = pairOf(files, { id: input.channel, binding: input.binding });
+    if (!pair) return refuse('changed');
+    const end = pair.ends[input.sender === 'first' ? 0 : 1];
+    files.append({
+      ...input,
+      senderUser: end.user,
+      senderGrant: end.grant,
+      state: 'waiting',
+      at: new Date(now()).toISOString(),
+    });
     return {
       message: input.message,
       state: 'waiting',
@@ -443,12 +455,16 @@ export const desktopCommands: Commands = {
   },
 
   'message-peek': ({ files }, input) => {
-    if (pairOf(files, input)?.pausedBy !== 'neither') return refuse('changed');
+    const pair = pairOf(files, input);
+    if (pair?.pausedBy !== 'neither') return refuse('changed');
+    const end = pair.ends[input.sender === 'first' ? 0 : 1];
     const limit = Math.max(1, Math.min(MAX_PAGE_MESSAGES, Math.trunc(input.limit)));
     const messages: AgentMessage[] = [];
     let uncertain = 0;
     for (const delivery of files.history.messages.values()) {
       if (!matches(delivery, input) || delivery.result) continue;
+      if (delivery.receipt.senderUser !== end.user || delivery.receipt.senderGrant !== end.grant)
+        return refuse('changed');
       if (delivery.claim) {
         uncertain += 1;
         continue;

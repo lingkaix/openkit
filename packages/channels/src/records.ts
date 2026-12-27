@@ -164,6 +164,8 @@ export const HistoryEntrySchema = z.union([
     binding,
     generation: z.int().nonnegative(),
     sender: z.enum(['first', 'second']),
+    senderUser: id,
+    senderGrant: id,
     digest,
     state: z.literal('waiting'),
     at,

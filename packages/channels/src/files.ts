@@ -24,6 +24,7 @@ import {
   HistoryEntrySchema,
   type HistoryHeader,
   HistoryHeaderSchema,
+  isProgramChannel,
 } from './records.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -51,6 +52,7 @@ export class ChannelFiles {
   private readonly configPath: string;
   private readonly historyPath: string;
   private failed = false;
+  private initialized = false;
   private header: HistoryHeader;
   private config: Configuration;
   private index = new History();
@@ -87,6 +89,16 @@ export class ChannelFiles {
     }
     // A newer reader may need every byte. Unsupported is not evidence of lost history.
     if (!loaded) throw new Error('Unsupported Channel history version');
+    const pairs = new Map(this.config.channels.map((pair) => [pair.id, pair]));
+    for (const { receipt } of loaded.history.messages.values()) {
+      const pair = pairs.get(receipt.channel);
+      if (!pair || pair.binding !== receipt.binding) continue;
+      if (isProgramChannel(pair)) throw new Error('Channel sender is not a desktop agent');
+      const end = pair.ends[receipt.sender === 'first' ? 0 : 1];
+      if (receipt.senderUser !== end.user || receipt.senderGrant !== end.grant)
+        throw new Error('Channel sender does not match the confirmed end');
+    }
+    this.initialized = true;
     this.index = loaded.history;
     this.header = loaded.header;
     if (loaded.end !== bytes.length)
@@ -115,6 +127,16 @@ export class ChannelFiles {
   private commit(write: () => void) {
     this.check();
     try {
+      // First use belongs to this worker's new set, never to the loss of a live file.
+      if (this.initialized) {
+        assertCanonicalRegularFile(this.configPath);
+        assertCanonicalRegularFile(this.historyPath);
+      } else if (
+        lstatSync(this.configPath, { throwIfNoEntry: false }) ||
+        lstatSync(this.historyPath, { throwIfNoEntry: false })
+      ) {
+        throw new Error('Channel files appeared before initialization');
+      }
       write();
     } catch {
       this.failed = true;
@@ -150,9 +172,11 @@ export class ChannelFiles {
     }
     this.commit(() => {
       ensureCanonicalDirectory(this.directory);
-      const first = !lstatSync(this.configPath, { throwIfNoEntry: false });
       replace(this.configPath, JSON.stringify(config));
-      if (first) replace(this.historyPath, `${JSON.stringify(this.header)}\n`);
+      if (!this.initialized) {
+        replace(this.historyPath, `${JSON.stringify(this.header)}\n`);
+        this.initialized = true;
+      }
       this.config = config;
     });
     this.onConfigured?.();
@@ -186,6 +210,8 @@ export class ChannelFiles {
   }
 
   compact(now: number, waiting: ReadonlySet<string>) {
+    this.check();
+    if (!this.initialized) return;
     const connections = new Set(this.configuration.connections.map((c) => c.id));
     const history = new History();
     const lines = [JSON.stringify(this.header)];

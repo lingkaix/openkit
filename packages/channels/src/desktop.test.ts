@@ -1,4 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
@@ -506,6 +514,153 @@ describe('serialized send allowance, deduplication, pages, loss, compaction and 
     expect(
       desktopCommands['pair-usage'](restarted.ctx, { id: pair.id, binding: pair.binding })
     ).toEqual({ used: 3, uncertain: 0 });
+  });
+
+  it.each(['channels.json', 'messages.jsonl', 'both'])(
+    'never initializes over a live set after loss of %s (A-COM-8)',
+    (lost) => {
+      const env = setup();
+      const pair = env.confirmPair(2);
+      const bound = { id: pair.id, binding: pair.binding };
+      const message = messageKey(END_A.grant, 'lost');
+      expect(
+        desktopCommands['message-accept'](env.ctx, {
+          channel: pair.id,
+          binding: pair.binding,
+          sender: 'first',
+          message,
+          generation: 1,
+          digest: digestOf('waiting'),
+        })
+      ).toMatchObject({ used: 1 });
+      expect(
+        desktopCommands['message-claim'](env.ctx, {
+          ...bound,
+          sender: 'first',
+          messages: [message],
+          page: digestOf('page'),
+        })
+      ).toBe(true);
+      const paths = ['channels.json', 'messages.jsonl'].map((file) => join(env.dir, file));
+      const snapshot = () =>
+        paths.map((path) => (existsSync(path) ? [statSync(path).ino, readFileSync(path)] : null));
+      const before = snapshot();
+      for (const path of paths)
+        if (lost === 'both' || path.endsWith(lost)) renameSync(path, `${path}.held`);
+      const damaged = snapshot();
+      expect(() =>
+        desktopCommands['pair-change'](env.ctx, {
+          current: pair,
+          next: { ...pair, pausedBy: 'first' },
+        })
+      ).toThrow();
+      expect(snapshot()).toEqual(damaged);
+      for (const path of paths) if (existsSync(`${path}.held`)) renameSync(`${path}.held`, path);
+      expect(snapshot()).toEqual(before);
+      const reopened = setup(env.dir);
+      expect(desktopCommands['pair-usage'](reopened.ctx, bound)).toEqual({ used: 1, uncertain: 1 });
+      expect(
+        desktopCommands['message-peek'](reopened.ctx, { ...bound, sender: 'first', limit: 2 })
+      ).toEqual({ messages: [], uncertain: 1 });
+    }
+  );
+
+  it('rebuilds claims before partial or complete settlement of a page (A-COM-8)', () => {
+    const env = setup();
+    const pair = env.confirmPair(3);
+    const page = digestOf('two');
+    const first = messageKey(END_B.grant, 'one');
+    const messages = [first, messageKey(END_B.grant, 'two')];
+    const direction = { id: pair.id, binding: pair.binding, sender: 'second' as const };
+    for (const message of messages)
+      expect(
+        desktopCommands['message-accept'](env.ctx, {
+          channel: pair.id,
+          binding: pair.binding,
+          sender: 'second',
+          message,
+          generation: 1,
+          digest: digestOf('text'),
+        })
+      ).toMatchObject({ state: 'waiting' });
+    expect(desktopCommands['message-claim'](env.ctx, { ...direction, page, messages })).toBe(true);
+    env.files.append({
+      message: first,
+      state: 'received',
+      at: new Date(env.ctx.now()).toISOString(),
+    });
+    env.files.compact(env.ctx.now(), new Set());
+    const next = setup(env.dir);
+    expect(desktopCommands['pair-usage'](next.ctx, direction)).toEqual({ used: 2, uncertain: 1 });
+    expect(desktopCommands['message-received'](next.ctx, { ...direction, page })).toEqual({
+      messages,
+      settled: true,
+    });
+    next.files.compact(next.ctx.now(), new Set());
+    const restarted = setup(env.dir);
+    expect(desktopCommands['pair-usage'](restarted.ctx, direction)).toEqual({
+      used: 2,
+      uncertain: 0,
+    });
+    expect(desktopCommands['message-received'](restarted.ctx, { ...direction, page })).toEqual({
+      messages,
+      settled: false,
+    });
+  });
+
+  it('retains both local senders after a new grant and closure, refusing swapped or absent attribution (A-COM-18)', () => {
+    const env = setup();
+    const pair = env.confirmPair(2);
+    for (const sender of ['first', 'second'] as const) {
+      const end = sender === 'first' ? END_A : END_B;
+      const message = messageKey(end.grant, 'original');
+      const direction = { id: pair.id, binding: pair.binding, sender };
+      const page = digestOf(sender);
+      expect(
+        desktopCommands['message-accept'](env.ctx, {
+          channel: pair.id,
+          binding: pair.binding,
+          sender,
+          message,
+          generation: 1,
+          digest: digestOf('original'),
+        })
+      ).toMatchObject({ state: 'waiting' });
+      expect(
+        desktopCommands['message-claim'](env.ctx, { ...direction, messages: [message], page })
+      ).toBe(true);
+      expect(desktopCommands['message-received'](env.ctx, { ...direction, page })).toEqual({
+        messages: [message],
+        settled: true,
+      });
+    }
+    const path = join(env.dir, 'messages.jsonl');
+    const healthy = readFileSync(path, 'utf8');
+    for (const changed of [
+      healthy.replace(`"senderUser":"${END_A.user}"`, `"senderUser":"${END_B.user}"`),
+      healthy.replace(`"senderGrant":"${END_A.grant}"`, `"senderGrant":"${END_B.grant}"`),
+      healthy.replace(`"senderGrant":"${END_A.grant}",`, ''),
+      healthy.replace(`"senderUser":"${END_A.user}",`, ''),
+    ]) {
+      expect(changed).not.toBe(healthy);
+      writeFileSync(path, changed);
+      expect(() => setup(env.dir)).toThrow();
+      expect(readFileSync(path, 'utf8')).toBe(changed);
+    }
+    writeFileSync(path, healthy);
+    const next: DesktopPair = {
+      ...pair,
+      binding: 'next',
+      ends: [END_A, { ...END_B, grant: 'tok_next' }],
+    };
+    expect(desktopCommands['pair-change'](env.ctx, { current: pair, next })).toBe(true);
+    expect(desktopCommands['pair-change'](env.ctx, { current: next, next: null })).toBe(true);
+    env.files.compact(env.ctx.now(), new Set());
+    const restored = setup(env.dir);
+    for (const end of [END_A, END_B])
+      expect(
+        restored.files.history.messages.get(messageKey(end.grant, 'original'))?.receipt
+      ).toMatchObject({ senderUser: end.user, senderGrant: end.grant, binding: pair.binding });
   });
 
   it('supports pre-claim and post-claim refusal and blocks cursor settlement of refused pages', () => {

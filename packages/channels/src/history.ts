@@ -153,11 +153,12 @@ export class History {
     waiting: ReadonlySet<string>
   ): Generator<HistoryEntry> {
     // Closing or changing a pair does not make an occurrence new or prove a lost response.
-    for (const { receipt, claim, result } of this.messages.values()) {
+    for (const { receipt, claim } of this.messages.values()) {
       yield receipt;
       if (claim) yield claim;
-      if (result) yield result;
     }
+    // Replay must see the whole page before any of its members can be settled.
+    for (const { result } of this.messages.values()) if (result) yield result;
     const threshold = now - 7 * 24 * 60 * 60_000;
     for (const { receipt, settlement } of this.inputs.values()) {
       if (!connections.has(receipt.in.slice(0, receipt.in.indexOf('/')))) continue;
