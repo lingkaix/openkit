@@ -440,7 +440,7 @@ This program connects a bot of Telegram. It needs Node.js 24 or newer and no oth
 
 It is also the form for every other platform. The parts "OpenKit", "One session" and "Sessions" follow the rules of this page and stay the same, with three exceptions: the name of the program and its `textLimit` in `start`, and the functions `ask` and `receive`. These, and the part "Telegram", belong to the platform. [For another platform](#for-another-platform) says what to put there.
 
-Connecting, confirming the account, answering a normal message and replacing the key were run with a real OpenKit and an imitated Telegram. The rest was tested against imitations of both. It was not run against Telegram itself.
+We tested connecting, confirming the account, answering a normal message, replacing the key and delivering inbox notices across a restart with a real OpenKit and an imitated Telegram. The rest was tested against imitations of both. It was not run against Telegram itself.
 
 ```js
 // Connects one Telegram bot to OpenKit. It needs Node.js 24 or newer and no other package.
