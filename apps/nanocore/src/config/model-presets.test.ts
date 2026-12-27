@@ -523,7 +523,7 @@ describe('edited cross-key subscription priority and presetEntries status', () =
       tierId: 'core',
       modelPresets: rawInvertedPresets,
       providers: registry,
-      isProfileConnected: () => true,
+      inspectProfileSupply: () => ({ state: 'available' }),
       isModelDispatchable: (profile, providerModel) =>
         resolveEffectiveModelMetadata(profile, providerModel).limit?.context !== undefined,
       doesModelFit: (profile, providerModel) => {
@@ -615,7 +615,8 @@ describe('edited cross-key subscription priority and presetEntries status', () =
       tierId: 'core',
       modelPresets: presets,
       providers: registry,
-      isProfileConnected: (profile) => connected(profile.secretRef),
+      inspectProfileSupply: (profile) =>
+        connected(profile.secretRef) ? { state: 'available' } : { state: 'unavailable' },
       isModelDispatchable: (profile, providerModel) =>
         resolveEffectiveModelMetadata(profile, providerModel).limit?.context !== undefined,
       doesModelFit: (profile, providerModel) => {

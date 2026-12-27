@@ -15,11 +15,19 @@ import {
 import type { ProviderRegistry } from '../providers/registry.js';
 import { matchesOfficialProviderBaseUrl } from './stock-providers.js';
 
+/** Single observed supply state of one eligible official profile for preset expansion. */
+export type PresetProfileSupply =
+  | { readonly state: 'available' }
+  | { readonly state: 'transient'; readonly unavailableReason: string }
+  | { readonly state: 'unavailable' };
+
 /** One concrete route member computed on read for `routes: "preset"`. */
 export interface PresetExpandedMember {
   readonly id: string;
   readonly providerProfileId: string;
   readonly providerModel: string;
+  readonly available: boolean;
+  readonly unavailableReason: string | null;
 }
 
 /** Per-entry status computed in the exact same pass that builds active preset routes. */
@@ -59,6 +67,7 @@ const UNUSED_REASON_RANK: Readonly<Record<PresetEntryUnusedReason, number>> = {
   model_not_listed: 3,
   model_context_unknown: 4,
   model_context_too_small: 5,
+  provider_temporarily_unavailable: 6,
 };
 
 function closerReason(
@@ -167,7 +176,7 @@ export function expandPresetTierRoutes(input: {
   readonly tierId: GatewayPresetTierId;
   readonly modelPresets: ModelPresetsConfig | null;
   readonly providers: ProviderRegistry;
-  readonly isProfileConnected: (profile: ProviderProfile) => boolean;
+  readonly inspectProfileSupply: (profile: ProviderProfile) => PresetProfileSupply;
   readonly isModelDispatchable: (profile: ProviderProfile, providerModel: string) => boolean;
   readonly doesModelFit?:
     | ((profile: ProviderProfile, providerModel: string) => boolean)
@@ -200,6 +209,7 @@ export function expandPresetTierRoutes(input: {
     readonly profile: ProviderProfile;
     readonly provider: string;
     readonly isSubscription: boolean;
+    readonly supply: Exclude<PresetProfileSupply, { readonly state: 'unavailable' }>;
   }> = [];
   const nonOfficialProviders = new Set<string>();
 
@@ -216,11 +226,13 @@ export function expandPresetTierRoutes(input: {
       }
       continue;
     }
-    if (!input.isProfileConnected(profile)) continue;
+    const supply = input.inspectProfileSupply(profile);
+    if (supply.state === 'unavailable') continue;
     eligibleProfiles.push({
       profile,
       provider: eligibility.provider,
       isSubscription: eligibility.isSubscription,
+      supply,
     });
   }
 
@@ -239,7 +251,9 @@ export function expandPresetTierRoutes(input: {
       readonly profile: ProviderProfile;
       readonly providerModel: string;
       readonly isSubscription: boolean;
+      readonly supply: Exclude<PresetProfileSupply, { readonly state: 'unavailable' }>;
     }> = [];
+    let hasServingMatch = false;
     let bestUnusedReason: PresetEntryUnusedReason = nonOfficialProviders.has(entry.provider)
       ? 'provider_non_official_endpoint'
       : 'provider_not_connected';
@@ -264,10 +278,16 @@ export function expandPresetTierRoutes(input: {
         }
         continue;
       }
+      if (candidate.supply.state === 'available') {
+        hasServingMatch = true;
+      } else {
+        bestUnusedReason = closerReason(bestUnusedReason, 'provider_temporarily_unavailable');
+      }
       matches.push({
         profile: candidate.profile,
         providerModel: matchedModel,
         isSubscription: candidate.isSubscription,
+        supply: candidate.supply,
       });
     }
 
@@ -280,7 +300,7 @@ export function expandPresetTierRoutes(input: {
       return compareCodeUnits(left.profile.id, right.profile.id);
     });
 
-    if (matches.length > 0) {
+    if (hasServingMatch) {
       presetEntries.push({
         provider: entry.provider,
         model: entry.model,
@@ -305,6 +325,9 @@ export function expandPresetTierRoutes(input: {
           id: `preset:${match.profile.id}:${match.providerModel}`,
           providerProfileId: match.profile.id,
           providerModel: match.providerModel,
+          available: match.supply.state === 'available',
+          unavailableReason:
+            match.supply.state === 'available' ? null : match.supply.unavailableReason,
         },
         isSubscription: match.isSubscription,
         billingKey: groupKey,

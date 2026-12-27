@@ -122,6 +122,7 @@ const ROUTE_REASON_CLASS: Record<string, string> = {
 /** Closed admin reason classes for unused preset entries; unknown future reasons render as "not used". */
 const PRESET_UNUSED_REASON_LABEL: Record<string, string> = {
   provider_not_connected: 'not used: provider not connected',
+  provider_temporarily_unavailable: 'not used: temporarily unavailable',
   provider_non_official_endpoint: 'not used: not at official address',
   model_not_listed: 'not used: model not listed by provider',
   model_context_unknown: 'not used: context size unknown',
