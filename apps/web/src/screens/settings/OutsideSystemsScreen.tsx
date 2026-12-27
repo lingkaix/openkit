@@ -622,6 +622,12 @@ export function OutsideSystemsScreen() {
     const rawSecret = secretInputRef.current?.value ?? '';
     clearSecretField();
 
+    const filteredConnValues: Record<string, string> = {};
+    for (const field of requiredConnectionFields) {
+      const val = connectionValues[field.name]?.trim();
+      if (val) filteredConnValues[field.name] = val;
+    }
+
     const handleStepFailure = (
       step: ActivationStepKey,
       error: unknown,
@@ -749,7 +755,7 @@ export function OutsideSystemsScreen() {
 
     // Step 3: Create destination-, version-, and audience-bound Vault grant (people audience only in step 1).
     if (
-      preview.authentication.kind !== 'none' &&
+      preview.authentication.kind === 'header' &&
       (current.steps.grant.status === 'pending' || current.steps.grant.status === 'failed')
     ) {
       const referenceId = current.secretReferenceId || selectedSecretRefId;
@@ -769,22 +775,25 @@ export function OutsideSystemsScreen() {
       });
       try {
         const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
-        const origin = new URL(preview.endpoint).origin;
-        const grantInput = {
+        const createdGrant = await client.operations['vault.server-mcp-grant-create']({
           requestId: grantRequestId,
           referenceId,
-          destination: origin,
-          // Structured target for general http-openapi connector grants (paired with M3 grant target support).
-          generalConnectorTarget: {
+          connectorTarget: {
             entryId: preview.entryId,
             versionDigest,
-            endpoint: preview.endpoint,
-            accountId: accountId.trim(),
-            workspaceIds: [...selectedWorkspaceIds],
-            audience: 'people' as const,
+            slot: 'secret',
+            audience: 'people',
+            authentication: preview.authentication,
+            connection: {
+              kind: 'http-openapi',
+              connectionId: connectionId.trim(),
+              endpoint: preview.endpoint,
+              accountId: accountId.trim(),
+              connectionValues: filteredConnValues,
+              workspaceIds: [...selectedWorkspaceIds],
+            },
           },
-        } as unknown as OperationInput<'vault.server-mcp-grant-create'>;
-        const createdGrant = await client.operations['vault.server-mcp-grant-create'](grantInput);
+        });
         updateStep(
           'grant',
           {
@@ -821,11 +830,6 @@ export function OutsideSystemsScreen() {
         detail: 'Turning on reviewed outside system…',
       });
       try {
-        const filteredConnValues: Record<string, string> = {};
-        for (const field of requiredConnectionFields) {
-          const val = connectionValues[field.name]?.trim();
-          if (val) filteredConnValues[field.name] = val;
-        }
         const selected = await client.operations['administration.connector-select']({
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
@@ -1454,9 +1458,10 @@ export function OutsideSystemsScreen() {
                         label={`Connection field: ${field.name}${field.required ? ' (required)' : ''}`}
                         description={field.description}
                         value={connectionValues[field.name] ?? ''}
-                        onChange={(value) =>
-                          setConnectionValues((prev) => ({ ...prev, [field.name]: value }))
-                        }
+                        onChange={(value) => {
+                          setConnectionValues((prev) => ({ ...prev, [field.name]: value }));
+                          invalidateUnsavedGrant();
+                        }}
                         isDisabled={runningStep || completedActivation}
                       />
                     ))}

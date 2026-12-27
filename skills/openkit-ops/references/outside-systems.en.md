@@ -244,7 +244,7 @@ Deployment administrators open **Settings → Administration → Outside systems
 
 ## Review And Turn On By Command
 
-Use the administrator CLI (`openkit`) with one JSON object on stdin and a unique `requestId` for each mutation. Keep secret material out of command arguments, shell history, files, and logs.
+Use the administrator CLI (`openkit`) with one JSON object on stdin and a unique `requestId` for each mutation (the CLI sends `requestId` in `x-openkit-request-id`; direct HTTP callers must send the same `requestId` as `x-openkit-request-id`). Keep secret material out of command arguments, shell history, files, and logs.
 
 ```bash
 # 1. Zero-contact check (ordinary Workspace caller or administrator)
@@ -261,6 +261,7 @@ openkit ops describe administration.connector-stage
 openkit ops call administration.connector-stage --input - < stage-input.json
 
 # 4. When authentication uses a header secret, store the secret via hidden stdin and create a Server Vault grant
+#    Pass connectorTarget with slot "secret", audience "people", authentication as staged, and connection without grants or audiences (omit destination).
 openkit ops describe vault.server-mcp-secret-create
 openkit ops describe vault.server-mcp-grant-create
 

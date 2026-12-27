@@ -495,10 +495,32 @@ describe('OutsideSystemsScreen', () => {
     expect(secretField.value).toBe('');
     expect(document.body.textContent).not.toContain(canarySecret);
 
-    // Every step called once in order with people-only audience (workers: false).
+    // Every step called once in order with real connectorTarget grant and people-only audience (workers: false).
     expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
     expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1);
     expect(operations['vault.server-mcp-grant-create']).toHaveBeenCalledTimes(1);
+    const grantPayload = operations['vault.server-mcp-grant-create']!.mock.calls[0]?.[0];
+    expect(grantPayload).toEqual(
+      expect.objectContaining({
+        referenceId: SECRET_REF_ID,
+        connectorTarget: {
+          entryId: 'issue-tracker',
+          versionDigest: DECLARATION_DIGEST,
+          slot: 'secret',
+          audience: 'people',
+          authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
+          connection: {
+            kind: 'http-openapi',
+            connectionId: 'issue-tracker-main',
+            endpoint: 'https://api.example.test',
+            accountId: 'acme-main',
+            connectionValues: {},
+            workspaceIds: [WORKSPACE_A.id],
+          },
+        },
+      })
+    );
+    expect(grantPayload).not.toHaveProperty('destination');
     expect(operations['administration.connector-select']).toHaveBeenCalledWith(
       expect.objectContaining({
         entryId: 'issue-tracker',
