@@ -1,15 +1,24 @@
-import { responsibleUserIdForActor } from '@openkit/protocol';
+import { PolicyResourceV1Schema, responsibleUserIdForActor } from '@openkit/protocol';
 import {
   GoalBoardChangeProposalSchema,
+  GoalCompletionCandidateSchema,
   type GoalRecord,
   type GoalUpstreamInput,
   type GoalView,
   GoalViewSchema,
 } from '@openkit/protocol/retained';
+import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import { findCapabilityCallByIdInTx } from '../capability/gateway-storage.js';
+import { artifactOriginThread } from '../history/artifact-version-records.js';
 import { rowToGateRecord } from '../history/gate.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
-import { listTurnRows, readItemDigest, readThreadRow } from '../history/history-records.js';
+import {
+  listTurnRows,
+  readItemDigest,
+  readThreadRow,
+  readTurnRow,
+} from '../history/history-records.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
   StorageOperationRefusalError,
@@ -26,7 +35,7 @@ import {
   readGoalConversationThreadIds,
   readTaskLinks,
 } from './goal-cards.js';
-import { verifyUpstreamInputInTx } from './goal-evidence.js';
+import { artifactHeadInfo, verifyUpstreamInputInTx } from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
 
@@ -49,6 +58,9 @@ export function visibleGoal(tx: StorageReadTx, address: GoalAddress, caller: Sto
   return row;
 }
 
+const normalizeKnowledgePageId = (pageRef: string): string =>
+  pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
+
 /** Join existing receipts once, only for entries the sender may still see. */
 function senderMentions(
   tx: StorageReadTx,
@@ -57,7 +69,10 @@ function senderMentions(
   tasks: GoalView['tasks'],
   links: ReturnType<typeof readTaskLinks>,
   userId: string
-): NonNullable<GoalView['mentionDeliveries']> {
+): {
+  readonly deliveries: NonNullable<GoalView['mentionDeliveries']>;
+  readonly withheld: boolean;
+} {
   type Mention = NonNullable<GoalView['mentionDeliveries']>[number];
   const sources = new Map<string, Pick<Mention, 'itemId' | 'mention'>>();
   for (const { id: itemId, goalEntry: entry } of entries) {
@@ -68,7 +83,7 @@ function senderMentions(
       sources.set(mentionOccurrenceId(itemId, mention), { itemId, mention });
     }
   }
-  if (!sources.size) return [];
+  if (!sources.size) return { deliveries: [], withheld: false };
   const receipts = readAgentDeliveriesInTx(tx, [...sources.keys()]);
   const readable = new Set([goal.threadId]);
   const visible = new Map(tasks.map((task) => [task.threadId, task]));
@@ -85,7 +100,8 @@ function senderMentions(
     )
       unprovenVacancies.add(`${link.cardId}:${link.role === 'reviewer' ? 'reviewer' : 'holder'}`);
   }
-  return Array.from(sources, ([key, source]): Mention => {
+  let withheld = false;
+  const deliveries = Array.from(sources, ([key, source]): Mention => {
     const receipt = receipts.get(key);
     const { itemId, mention } = source;
     if (!receipt) {
@@ -105,16 +121,17 @@ function senderMentions(
     if (receipt.state === 'delivered') {
       if (!receipt.recipientTurnId || !receipt.consumedInputDigest)
         return { ...source, state: 'unknown' };
+      const canSeeRecipient = readable.has(receipt.recipientThreadId);
+      if (!canSeeRecipient) withheld = true;
       return {
         ...source,
         state: 'received',
-        ...(readable.has(receipt.recipientThreadId)
-          ? { recipientAgentId: receipt.recipientAgentId }
-          : {}),
+        ...(canSeeRecipient ? { recipientAgentId: receipt.recipientAgentId } : {}),
       };
     }
     return { ...source, state: receipt.state === 'queued' ? 'waiting' : receipt.state };
   });
+  return { deliveries, withheld };
 }
 
 /** The Goal view projects stored records and derived board status under caller audience checks. */
@@ -142,8 +159,119 @@ export function projectGoal(
     return !!t && mayUseThreadForDestination(t, caller, destination ?? {});
   };
   if (!canReadThread(threadId)) throw new StorageOperationRefusalError('not_found');
+
+  let goalDetailsWithheld = false;
+  const cardWithheld = new Set<string>();
+  const markCardWithheld = (cardId: string) => {
+    cardWithheld.add(cardId);
+    goalDetailsWithheld = true;
+  };
+
+  const canReadDelegationResource = (resource: unknown): boolean => {
+    const parsed = PolicyResourceV1Schema.safeParse(resource);
+    if (!parsed.success) return false;
+    const res = parsed.data;
+    if (res.kind === 'mcp-tool') return res.workspaceId === workspaceId;
+    if (res.kind !== 'container') return false;
+    const { container } = res;
+    if (container.owner.kind !== 'workspace' || container.owner.workspaceId !== workspaceId)
+      return false;
+    if (container.kind === 'goal') return container.id === goalId;
+    if (container.kind === 'workspace') return container.id === workspaceId;
+    if (container.kind === 'thread') return canReadThread(container.id);
+    if (container.kind === 'turn') {
+      const tid = readTurnRow(tx, owner, container.id)?.turn.threadId;
+      return !!tid && canReadThread(tid);
+    }
+    return false;
+  };
+
+  const canReadCompletionCandidate = (
+    candidate: z.output<typeof GoalCompletionCandidateSchema>
+  ): boolean => {
+    for (const ref of candidate.acceptedCards) {
+      const item = readItemDigest(tx, ref.deliveryItemId);
+      if (!item || !canReadThread(item.threadId)) return false;
+    }
+    for (const ev of candidate.evidence) {
+      switch (ev.kind) {
+        case 'item': {
+          const item = readItemDigest(tx, ev.id);
+          if (!item || !canReadThread(item.threadId)) return false;
+          break;
+        }
+        case 'artifact': {
+          const head = artifactHeadInfo(tx, ev.id);
+          if (!head) return false;
+          if (head.threadId !== null && !canReadThread(head.threadId)) return false;
+          const origin = artifactOriginThread(tx, ev.id);
+          if (origin !== null && !(typeof origin === 'string' && canReadThread(origin)))
+            return false;
+          break;
+        }
+        case 'capability-call': {
+          const call = findCapabilityCallByIdInTx(tx, ev.id);
+          if (!call || (call.thread_id !== null && !canReadThread(call.thread_id))) return false;
+          break;
+        }
+        case 'evidence-bundle': {
+          const bundle = tx.get<{ thread_id: string | null }>(
+            `SELECT thread_id FROM evidence_bundles
+             WHERE evidence_bundle_id = ? AND import_status NOT IN ('quarantined', 'expired')`,
+            ev.id
+          );
+          if (!bundle || (bundle.thread_id !== null && !canReadThread(bundle.thread_id)))
+            return false;
+          break;
+        }
+        case 'knowledge-source':
+          return false;
+      }
+    }
+    return true;
+  };
+
+  // Withhold an entire protected delegation whenever any named resource is outside reader audience.
+  const projectedIntentHistory = goal.intentHistory.map((entry) => {
+    if (!entry.delegation) return entry;
+    if (entry.delegation.scope.resources.every(canReadDelegationResource)) return entry;
+    goalDetailsWithheld = true;
+    return { ...entry, delegation: null };
+  });
+
+  // Withhold the entire accepted completion candidate when any cited delivery or evidence is protected.
+  let projectedDisposition = goal.disposition;
+  if (goal.disposition?.kind === 'accepted') {
+    if (!canReadCompletionCandidate(goal.disposition.candidate)) {
+      goalDetailsWithheld = true;
+      projectedDisposition = {
+        ...goal.disposition,
+        candidate: {
+          intentRevision: goal.disposition.candidate.intentRevision,
+          intent: goal.disposition.candidate.intent,
+          evidence: [],
+          acceptedCards: [],
+          unresolvedWork: [],
+          summary: 'Details withheld.',
+        },
+      };
+    }
+  }
+
+  const suppressedPages = new Set(
+    tx
+      .all<{ page_id: string }>('SELECT page_id FROM notebook_suppressions WHERE lifted_at IS NULL')
+      .map((entry) => entry.page_id)
+  );
+  const mayShowPageInTx = (pageRef: string): boolean =>
+    !suppressedPages.has(normalizeKnowledgePageId(pageRef));
+
   const links = readTaskLinks(tx, goalId);
   const visible = links.filter((link) => canReadThread(link.threadId));
+  const visibleThreadSet = new Set(visible.map((link) => link.threadId));
+  for (const link of links) {
+    if (!visibleThreadSet.has(link.threadId)) markCardWithheld(link.cardId);
+  }
   const results = goalResults(tx, goal, rawCards, links, visible, contentRoot);
   const mayReadInput = (input: GoalUpstreamInput) => {
     const verified = verifyUpstreamInputInTx(tx, workspaceId, input, caller, {
@@ -162,29 +290,17 @@ export function projectGoal(
     const snapshot = card.inputRevisions.find(
       ({ throughRevision }) => inputAt.revision <= throughRevision
     );
-    return { ...inputAt, upstreamInputs: (snapshot ?? card).upstreamInputs.filter(mayReadInput) };
+    const sourceInputs = (snapshot ?? card).upstreamInputs;
+    const visibleInputs = sourceInputs.filter(mayReadInput);
+    if (visibleInputs.length < sourceInputs.length) markCardWithheld(inputAt.cardId);
+    return { ...inputAt, upstreamInputs: visibleInputs };
   })();
-  const cards = rawCards.map(({ inputRevisions: _history, ...card }) => {
-    // Withhold acceptedDelivery lineage if its producing Thread is not readable by this caller.
-    const result = results.acceptedResult(card.cardId);
-    const verdict = result && results.verdicts.get(result.itemId);
-    const acceptedDelivery =
-      result && verdict
-        ? {
-            itemId: result.itemId,
-            threadId: result.threadId,
-            turnId: result.attempt.turnId,
-            cardRevision: result.attempt.cardRevision,
-            requirementRevision: result.attempt.requirementRevision,
-            resultRefs: result.resultRefs,
-            acceptedBy: verdict.author,
-            acceptedAt: verdict.at,
-          }
-        : null;
-    // Point 25: an input never widens who may read it; withhold unreadable or missing inputs.
-    const upstreamInputs = card.upstreamInputs.filter(mayReadInput);
-    return { ...card, acceptedDelivery, upstreamInputs };
-  });
+
+  const board = checkGoalBoard(tx, row, Date.now(), caller, contentRoot, destination);
+  for (const [cardId, state] of Object.entries(board.cardStates)) {
+    if (state.blockedReasons.includes('waiting_restricted')) markCardWithheld(cardId);
+  }
+
   const tasks = visible.flatMap((link) => {
     const thread = readThreadRow(tx, owner, link.threadId)?.thread;
     if (!mayReadThreadRecord(thread ?? { id: link.threadId, owner }, caller)) return [];
@@ -204,18 +320,28 @@ export function projectGoal(
         turns: turns.map(({ id, status, completedAt }) => {
           const attempt = results.attempts.get(id)?.attempt;
           const delivery = results.delivery(id);
+          const visibleDependencies = attempt
+            ? attempt.dependencies.filter((dep) => {
+                const source = readItemDigest(tx, dep.deliveryItemId);
+                return !!source && canReadThread(source.threadId);
+              })
+            : undefined;
+          if (
+            attempt &&
+            visibleDependencies &&
+            visibleDependencies.length < attempt.dependencies.length
+          ) {
+            markCardWithheld(link.cardId);
+          }
           return {
             turnId: id,
             status,
             completedAt: completedAt ?? null,
-            ...(attempt
+            ...(attempt && visibleDependencies
               ? {
                   attempt: {
                     ...attempt,
-                    dependencies: attempt.dependencies.filter((dep) => {
-                      const source = readItemDigest(tx, dep.deliveryItemId);
-                      return source && canReadThread(source.threadId);
-                    }),
+                    dependencies: visibleDependencies,
                   },
                 }
               : {}),
@@ -234,20 +360,78 @@ export function projectGoal(
       },
     ];
   });
-  // An exact approval is not a filtered edit. Withhold the entire proposal, including its digest,
-  // if the reader cannot inspect every input it replaces and every input it would add.
-  const visibleIntent = (intent: Readonly<Record<string, unknown>> | null) => {
-    if (intent?.operation !== 'goal.change.propose') return intent ?? {};
-    const proposal = GoalBoardChangeProposalSchema.parse(intent);
-    for (const op of proposal.operations) {
-      if ((op.op !== 'card.create' && op.op !== 'card.edit') || op.upstreamInputs === undefined)
-        continue;
-      if (!op.upstreamInputs.every(mayReadInput)) return {};
-      if (op.op === 'card.edit' && !rawCardsById.get(op.cardId)?.upstreamInputs.every(mayReadInput))
-        return {};
+
+  const cards = rawCards.map(({ inputRevisions: _history, ...card }) => {
+    // Withhold acceptedDelivery lineage if its producing Thread is not readable by this caller.
+    const result = results.acceptedResult(card.cardId);
+    const verdict = result && results.verdicts.get(result.itemId);
+    const acceptedDelivery =
+      result && verdict
+        ? {
+            itemId: result.itemId,
+            threadId: result.threadId,
+            turnId: result.attempt.turnId,
+            cardRevision: result.attempt.cardRevision,
+            requirementRevision: result.attempt.requirementRevision,
+            resultRefs: result.resultRefs,
+            acceptedBy: verdict.author,
+            acceptedAt: verdict.at,
+          }
+        : null;
+    // Point 25: an input never widens who may read it; withhold unreadable or missing inputs.
+    const upstreamInputs = card.upstreamInputs.filter(mayReadInput);
+    if (upstreamInputs.length < card.upstreamInputs.length) markCardWithheld(card.cardId);
+    const designatedKnowledgePages = card.designatedKnowledgePages.filter(mayShowPageInTx);
+    if (designatedKnowledgePages.length < card.designatedKnowledgePages.length)
+      markCardWithheld(card.cardId);
+    return {
+      ...card,
+      acceptedDelivery,
+      upstreamInputs,
+      designatedKnowledgePages,
+      ...(cardWithheld.has(card.cardId) ? { detailsWithheld: true } : {}),
+    };
+  });
+
+  // An exact approval is not a filtered edit or result. Withhold the entire proposal or completion
+  // candidate whenever any referenced input, Knowledge page, delivery, or evidence is outside reader audience.
+  const visibleIntent = (
+    intent: Readonly<Record<string, unknown>> | null
+  ): { readonly visible: Readonly<Record<string, unknown>>; readonly withheld: boolean } => {
+    if (intent?.operation === 'goal.change.propose') {
+      const proposal = GoalBoardChangeProposalSchema.parse(intent);
+      for (const op of proposal.operations) {
+        if (op.op !== 'card.create' && op.op !== 'card.edit') continue;
+        if (op.upstreamInputs !== undefined) {
+          if (!op.upstreamInputs.every(mayReadInput)) return { visible: {}, withheld: true };
+          if (
+            op.op === 'card.edit' &&
+            !rawCardsById.get(op.cardId)?.upstreamInputs.every(mayReadInput)
+          )
+            return { visible: {}, withheld: true };
+        }
+        if (op.designatedKnowledgePages !== undefined) {
+          if (!op.designatedKnowledgePages.every(mayShowPageInTx))
+            return { visible: {}, withheld: true };
+          if (
+            op.op === 'card.edit' &&
+            !rawCardsById.get(op.cardId)?.designatedKnowledgePages.every(mayShowPageInTx)
+          )
+            return { visible: {}, withheld: true };
+        }
+      }
+      return { visible: intent, withheld: false };
     }
-    return intent;
+    if (intent?.operation === 'goal.completion.accept') {
+      const parsed = GoalCompletionCandidateSchema.safeParse(intent.candidate);
+      if (!parsed.success || !canReadCompletionCandidate(parsed.data)) {
+        return { visible: {}, withheld: true };
+      }
+      return { visible: intent, withheld: false };
+    }
+    return { visible: intent ?? {}, withheld: false };
   };
+
   const requests = tx
     .all<StoredGateRow>(
       `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE workspace_id=? AND thread_id=? AND json_extract(governed_intent_json,'$.goalId')=? ORDER BY created_at,request_id`,
@@ -256,41 +440,52 @@ export function projectGoal(
       goalId
     )
     .map(rowToGateRecord)
-    .map((gate) => ({
-      requestId: gate.requestId,
-      turnId: gate.raisingTurnId,
-      operation: String(gate.governedIntent?.operation ?? ''),
-      state: gate.state,
-      resolution: gate.resolution,
-      reason: gate.invalidatingEvent ?? gate.dispositionReason,
-      decidingActorId: gate.decidingActorId,
-      claim: gate.claim,
-      disposition: gate.disposition,
-      exactIntent:
+    .map((gate) => {
+      const canSeeExactIntent =
         caller.kind === 'core' ||
         caller.isDeploymentAdministrator ||
-        caller.userId === gate.responsibleUserId
-          ? visibleIntent(gate.governedIntent)
-          : {},
-    }));
-  const board = checkGoalBoard(tx, row, Date.now(), caller, contentRoot, destination);
-  const conversationThreadIds = readGoalConversationThreadIds(tx, threadId).filter(canReadThread);
+        caller.userId === gate.responsibleUserId;
+      const projected = visibleIntent(gate.governedIntent);
+      if (projected.withheld) goalDetailsWithheld = true;
+      return {
+        requestId: gate.requestId,
+        turnId: gate.raisingTurnId,
+        operation: String(gate.governedIntent?.operation ?? ''),
+        state: gate.state,
+        resolution: gate.resolution,
+        reason: gate.invalidatingEvent ?? gate.dispositionReason,
+        decidingActorId: gate.decidingActorId,
+        claim: gate.claim,
+        disposition: gate.disposition,
+        exactIntent: canSeeExactIntent ? projected.visible : {},
+      };
+    });
+
+  const allConversationThreadIds = readGoalConversationThreadIds(tx, threadId);
+  const conversationThreadIds = allConversationThreadIds.filter(canReadThread);
+  if (conversationThreadIds.length < allConversationThreadIds.length) goalDetailsWithheld = true;
+
+  const mentions =
+    caller.kind === 'user' && !outputThreadId
+      ? senderMentions(tx, goal, results.entries, tasks, links, caller.userId)
+      : undefined;
+  if (mentions?.withheld) goalDetailsWithheld = true;
+
   return GoalViewSchema.parse({
     goal: {
       ...goal,
+      intentHistory: projectedIntentHistory,
+      disposition: projectedDisposition,
       settings: {
         ...goal.settings,
         maxReturnsBeforeStop: returnAllowance(goal).maxReturnsBeforeStop,
       },
     },
+    ...(goalDetailsWithheld ? { detailsWithheld: true } : {}),
     cards,
     ...(inputsAtRevision ? { inputsAtRevision } : {}),
     conversationThreadIds,
-    ...(caller.kind === 'user' && !outputThreadId
-      ? {
-          mentionDeliveries: senderMentions(tx, goal, results.entries, tasks, links, caller.userId),
-        }
-      : {}),
+    ...(mentions ? { mentionDeliveries: mentions.deliveries } : {}),
     tasks,
     requests,
     board,

@@ -12,6 +12,7 @@ import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { MAX_ARTIFACT_MATERIAL_TEXT_BYTES } from '../files/file-records.js';
 import { goalOperations } from '../goals/goal-commands.js';
+import { projectGoalKnowledgePages } from '../goals/goal-knowledge-projection.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { answerTooLong } from '../knowledge/knowledge-answer.js';
@@ -302,7 +303,7 @@ export function createOpenkitWorkTools(
     parse(WorkGoalReadArgsSchema, value);
     const run = async (): Promise<ToolResult> => {
       const { client, target, request, goalCtx } = await requireWorkerGoalContext(worker, signal);
-      const view = await client.read(
+      const rawView = await client.read(
         target,
         goalOperations.ops.read,
         {
@@ -314,6 +315,11 @@ export function createOpenkitWorkTools(
         },
         { signal }
       );
+      const view = await projectGoalKnowledgePages(dataRoot, rawView, request.caller, {
+        outputThreadId: request.threadId,
+        toModel: true,
+        signal,
+      });
       return { ...view };
     };
     return { run };

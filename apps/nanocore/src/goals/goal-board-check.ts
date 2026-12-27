@@ -433,7 +433,23 @@ export function checkGoalBoard(
       })
     : allLinks;
 
+  const visibleSet = new Set(visibleLinks.map((link) => link.threadId));
+  const hiddenLinks = allLinks.filter((link) => !visibleSet.has(link.threadId));
   const results = goalResults(tx, goal, cards, allLinks, visibleLinks, contentRoot);
+  const fullResults =
+    caller && hiddenLinks.length > 0
+      ? goalResults(tx, goal, cards, allLinks, allLinks, contentRoot)
+      : results;
+  const visibleActiveCount = visibleLinks.filter(
+    (link) => readActiveTurnRow(tx, owner, link.threadId) !== null
+  ).length;
+  const hiddenActiveLinks = caller
+    ? hiddenLinks.filter((link) => readActiveTurnRow(tx, owner, link.threadId) !== null)
+    : [];
+  const hiddenActiveCards = hiddenActiveLinks
+    .map((link) => cardsById.get(link.cardId))
+    .filter((item): item is GoalCard => item !== undefined);
+  const totalActiveTaskCount = visibleActiveCount + hiddenActiveLinks.length;
   const issues: GoalBoardIssue[] = [];
   const relations = validateCardRelations(cards);
   if (relations.missingDependencies.length > 0) {
@@ -613,7 +629,14 @@ export function checkGoalBoard(
       const dep = cardsById.get(depId);
       if (!dep) blockedReasons.push(`missing_dependency:${depId}`);
       else if (isCardClosed(dep)) blockedReasons.push(`closed_dependency:${depId}`);
-      else if (!results.acceptedResult(depId)) blockedReasons.push(`waiting_dependency:${depId}`);
+      else if (!results.acceptedResult(depId)) {
+        if (caller && fullResults.acceptedResult(depId)) {
+          if (!blockedReasons.includes('waiting_restricted'))
+            blockedReasons.push('waiting_restricted');
+        } else {
+          blockedReasons.push(`waiting_dependency:${depId}`);
+        }
+      }
     }
     if (relations.dependencyCycleCardIds.includes(card.cardId))
       blockedReasons.push('dependency_cycle');
@@ -637,6 +660,56 @@ export function checkGoalBoard(
       });
     }
     if (goal.paused !== null) blockedReasons.push('goal_paused');
+
+    if (caller) {
+      const cardHiddenLinks = hiddenLinks.filter((link) => link.cardId === card.cardId);
+      const hasHiddenActiveTask = hiddenActiveLinks.some((link) => link.cardId === card.cardId);
+      const hasHiddenPendingQuestion = cardHiddenLinks.some(
+        (link) =>
+          tx.get(
+            `SELECT 1 FROM pending_requests
+             WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'user-input' LIMIT 1`,
+            workspaceId,
+            link.threadId
+          ) !== undefined
+      );
+      const hasHiddenDeliveryState =
+        fullResults.acceptedResult(card.cardId) !== null ||
+        (!results.cannotReadResult(card) && fullResults.cannotReadResult(card)) ||
+        (maxReturns !== null &&
+          returnCount < maxReturns &&
+          fullResults.returnCount(card.cardId) >= maxReturns);
+      const hasUnreadableInput = card.upstreamInputs.some((pin) => {
+        const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, {
+          cardsById,
+          contentRoot,
+          ...(destination ? { destination } : {}),
+        });
+        return !verified.readable;
+      });
+      const blockedByHiddenScope = hiddenActiveCards.some(
+        (activeCard) =>
+          activeCard.cardId !== card.cardId &&
+          card.claimedScopes.some((ls) =>
+            activeCard.claimedScopes.some((rs) => scopesOverlap(ls, rs))
+          )
+      );
+      const blockedByHiddenConcurrency =
+        goal.settings.maxConcurrentTasks !== null &&
+        totalActiveTaskCount >= goal.settings.maxConcurrentTasks &&
+        visibleActiveCount < goal.settings.maxConcurrentTasks;
+      if (
+        (hasHiddenActiveTask ||
+          hasHiddenPendingQuestion ||
+          hasHiddenDeliveryState ||
+          hasUnreadableInput ||
+          blockedByHiddenScope ||
+          blockedByHiddenConcurrency) &&
+        !blockedReasons.includes('waiting_restricted')
+      ) {
+        blockedReasons.push('waiting_restricted');
+      }
+    }
 
     const hasActiveReviewer = activeLinks.some((link) => link.role === 'reviewer');
     const hasActiveWorker = activeLinks.some((link) => link.role !== 'reviewer');
