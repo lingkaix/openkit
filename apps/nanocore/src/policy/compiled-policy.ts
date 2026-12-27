@@ -139,7 +139,14 @@ function compilePolicyDocumentIndex(document: PolicyDocumentV1): CompiledPolicyD
         statement.lifetime.notAfter !== undefined ? Date.parse(statement.lifetime.notAfter) : null;
       const indexed: CompiledIndexedPermission = { statement, notAfterMs };
       if (statement.effect === 'prohibit' || statement.effect === 'require_approval') {
-        for (const action of statement.scope.actions) {
+        const resource = statement.scope.resources[0];
+        const memberRestriction = resource?.kind === 'action' || resource?.kind === 'mcp-tool';
+        const rights = memberRestriction
+          ? statement.effect === 'prohibit'
+            ? ['action.read', 'action.execute', 'action.discover']
+            : ['action.read', 'action.execute']
+          : statement.scope.actions;
+        for (const action of rights) {
           if (
             action !== 'action.discover' &&
             action !== 'action.read' &&

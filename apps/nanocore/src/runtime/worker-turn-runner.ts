@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import type { StartWaitReason, TurnStartWait } from '@openkit/app-api-schemas';
 import {
+  AGENT_CONNECTORS_FEATURE,
   type AgentEnvironmentPackage,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
 } from '@openkit/config-schema';
@@ -259,7 +260,7 @@ function createDeferred<T>(): {
   return { promise, resolve, reject };
 }
 
-const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
+const DEFAULT_SUPPORTED_FEATURES = ['turn.steer', AGENT_CONNECTORS_FEATURE] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
 /**
  * Bounded head start given to a freshly started preparation so equally ready Turns enter placement
@@ -3936,7 +3937,7 @@ export function createWorkerTurnRunner(deps: {
     try {
       workerSupply = await whileYieldingPlacement(() =>
         readWorkerSupply(
-          { dataRoot, runtimeConfig },
+          { dataRoot, runtimeConfig, vault },
           {
             workspaceId,
             turn: storedTurn,
@@ -4337,7 +4338,7 @@ export function createWorkerTurnRunner(deps: {
         packageSnapshotId = nextPackageSnapshotId;
         deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
         workerSupply = await readWorkerSupply(
-          { dataRoot, runtimeConfig },
+          { dataRoot, runtimeConfig, vault },
           {
             workspaceId,
             turn: storedTurn,

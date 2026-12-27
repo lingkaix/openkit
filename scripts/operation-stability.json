@@ -43,6 +43,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "administration.connector-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "administration.connector-remove": {
       "stability": "release-coupled",
       "state": "active"
@@ -1796,7 +1800,7 @@
     "workspace.resource-access-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:0955708f00abc963b42f4105c77ae73f5abb9683e60dedfd4c0dc08c02e39696"
+      "digest": "sha256:66dc75ed8cfa2136233c64efada5978ec5127d9c149a291f7fe50c1c95550a6a"
     },
     "workspace.resources": {
       "stability": "settled",

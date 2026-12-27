@@ -48,9 +48,9 @@ function externalResource(
     kind: 'external-action',
     workspaceId,
     actionOrigin: 'connector',
-    connectionId: 'conn-crm',
-    actionId: 'contact.update',
-    actionVersion: '2026-12-01',
+    connectionId: `sha256:${'c'.repeat(64)}`,
+    actionId: 'contact_update',
+    actionVersion: `sha256:${'a'.repeat(64)}`,
     ...overrides,
   };
 }
@@ -62,10 +62,12 @@ function makeTarget(
   return {
     workspaceId,
     origin: 'connector',
-    connectionId: 'conn-crm',
+    sourceId: 'crm',
+    sourceScope: 'server',
+    connectionId: `sha256:${'c'.repeat(64)}`,
     connectionRevision: 1,
-    actionId: 'contact.update',
-    actionVersion: '2026-12-01',
+    actionId: 'contact_update',
+    actionVersion: `sha256:${'a'.repeat(64)}`,
     effect: 'write',
     accountId: 'acct-crm-1',
     credentialVersion: 1,
@@ -286,7 +288,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
 
     const writeTarget = makeTarget(workspaceId, { effect: 'write' });
     const readTarget = makeTarget(workspaceId, {
-      actionId: 'contact.read',
+      actionId: 'contact_read',
       effect: 'read',
     });
 
@@ -355,8 +357,17 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
           lifetime: { anchor: workspaceAnchor },
           scope: {
             subjects: [{ kind: 'human', id: aliceId }],
-            actions: ['action.read'],
-            resources: [externalResource(workspaceId, { actionId: 'contact.read' })],
+            actions: ['action.read', 'action.execute'],
+            resources: [
+              {
+                kind: 'action',
+                workspaceId,
+                sourceKind: 'connector',
+                sourceScope: 'server',
+                sourceId: 'crm',
+                memberName: 'contact_read',
+              },
+            ],
           },
         },
       ],

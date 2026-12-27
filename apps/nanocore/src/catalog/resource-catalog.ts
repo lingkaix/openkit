@@ -431,6 +431,7 @@ type ConnectorPublishInput = {
   | {
       kind: 'select';
       versionDigest: string;
+      expectedProposalDigest?: string | undefined;
       connection: AnyConnectorConnection;
       authorize: (selection: ConnectorSelection) => boolean;
       /** Optional Policy restriction facts for Answer §6.3 hold enforcement. */
@@ -507,12 +508,39 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
         validateGeneralConnectorConnection(version.declaration, connection, {
           allowLoopbackForTest: input.allowLoopbackForTest,
         });
+        if (
+          input.expectedProposalDigest !== undefined &&
+          input.expectedProposalDigest !==
+            computeConnectorProposalDigest({
+              entryId,
+              endpoint: connection.endpoint,
+              declaration: version.declaration,
+            })
+        ) {
+          throw new CatalogConflictError(
+            'Connector destination or declaration differs from the reviewed proposal.'
+          );
+        }
         const compiled = compileGeneralConnector(version.declaration);
         const requiredVersionHeaders = compiled.actions.flatMap((a) => a.versionHeaders);
-        if (requiredVersionHeaders.length > 0 && input.confirmedVersionHeaders !== undefined) {
+        if (
+          input.expectedProposalDigest !== undefined &&
+          requiredVersionHeaders.length &&
+          !input.confirmedVersionHeaders
+        ) {
+          throw new CatalogForbiddenError(
+            'Confirm the reviewed version headers before activation.'
+          );
+        }
+        if (input.confirmedVersionHeaders !== undefined) {
           const confirmedSet = new Set(
             input.confirmedVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
           );
+          const expected = new Set(
+            requiredVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+          );
+          if (confirmedSet.size !== expected.size)
+            throw new CatalogForbiddenError('Version headers differ from the reviewed proposal.');
           for (const vh of requiredVersionHeaders) {
             if (!confirmedSet.has(`${vh.name.toLowerCase()}=${vh.value}`)) {
               throw new CatalogForbiddenError(

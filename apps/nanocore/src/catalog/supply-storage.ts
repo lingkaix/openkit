@@ -22,6 +22,7 @@ import {
   AnyConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorIdSchema,
+  GeneralConnectorEndpointSchema,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import {
@@ -57,6 +58,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { policyWritesInTx } from '../policy/permission-decisions.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -434,6 +436,9 @@ const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
 });
 
 const SupplyServerConnectorStageInputSchema = z.strictObject({
+  expectedProposalDigest: digestSchema.optional(),
+  proposedEndpoint: GeneralConnectorEndpointSchema.optional(),
+  expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
@@ -442,6 +447,11 @@ const SupplyServerConnectorStageInputSchema = z.strictObject({
 });
 
 const SupplyServerConnectorSelectInputSchema = z.strictObject({
+  expectedProposalDigest: digestSchema.optional(),
+  expectedPolicyWrites: revisionSchema.optional(),
+  confirmedVersionHeaders: z
+    .array(z.strictObject({ name: z.string(), value: z.string() }))
+    .optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
@@ -1972,6 +1982,15 @@ function inspectSupplyAdmission(
   }
 }
 
+function checkReviewedPolicy(tx: StorageReadTx, expected: number | undefined) {
+  if (expected !== undefined && expected !== policyWritesInTx(tx))
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Supply',
+      check: 'connector-reviewed-policy',
+      stage: 'handler',
+    });
+}
+
 function inspectServerSupplyAdmission(
   ctx: StorageWriteContext,
   dataRoot: string,
@@ -1987,8 +2006,11 @@ function inspectServerSupplyAdmission(
   });
   switch (payload.commandName) {
     case 'administration.connector-stage': {
+      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       const checked = runSupplyCatalog('server-connector-stage-admit', () =>
         connectorCatalog.inspectConnectorPublish({
+          expectedProposalDigest: payload.input.expectedProposalDigest,
+          proposedEndpoint: payload.input.proposedEndpoint,
           dataRoot,
           owner,
           entryId: payload.input.entryId,
@@ -2000,8 +2022,11 @@ function inspectServerSupplyAdmission(
       return { resource: `catalog_connector:${payload.input.entryId}@${checked.versionDigest}` };
     }
     case 'administration.connector-select': {
+      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       runSupplyCatalog('server-connector-select-admit', () =>
         connectorCatalog.inspectConnectorPublish({
+          expectedProposalDigest: payload.input.expectedProposalDigest,
+          confirmedVersionHeaders: payload.input.confirmedVersionHeaders,
           dataRoot,
           owner,
           entryId: payload.input.entryId,
@@ -5730,8 +5755,11 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'server-connector-stage-prewrite',
       });
+      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const result = runSupplyCatalog('server-connector-stage', () =>
         connectorCatalog.publishConnector({
+          expectedProposalDigest: input.expectedProposalDigest,
+          proposedEndpoint: input.proposedEndpoint,
           dataRoot,
           owner,
           entryId: input.entryId,
@@ -5859,8 +5887,11 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         targets,
         check: 'server-connector-select-prewrite',
       });
+      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const result = runSupplyCatalog('server-connector-select', () =>
         connectorCatalog.publishConnector({
+          expectedProposalDigest: input.expectedProposalDigest,
+          confirmedVersionHeaders: input.confirmedVersionHeaders,
           dataRoot,
           owner,
           entryId: input.entryId,

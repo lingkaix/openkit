@@ -32,6 +32,8 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 - `src/contracts-port.ts`: one frozen object that groups the canonical encoder, the retained format check and the lifecycle contract.
 - `conformance/`: example records that a consumer in another language can test against.
 
+`src/models/policy-v1.ts` defines the Action identity domains shared with `@openkit/config-schema`. A Policy permission can restrict a literal member or a whole source. Only an exact version and Connection digest identify an outside-write exception. `PolicyResourceV1Schema` validates the resource, not the rights of its author.
+
 ## Change a schema
 
 - Use a discriminated union with a stable field such as `type`, `kind`, `status` or `event`. Give a record, its command and its event separate named schemas. Write timestamps as strings.

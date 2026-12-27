@@ -157,7 +157,7 @@ export function isPersonActionGrantEligible(
 }
 
 /** Checks current eligibility of every person-Action credential binding without reading secret bytes. */
-export async function arePersonActionGrantsCurrent(
+export async function inspectPersonActionGrants(
   dataRoot: string,
   vault: VaultUnlockState,
   input: {
@@ -166,10 +166,12 @@ export async function arePersonActionGrantsCurrent(
     readonly endpoint: string;
     readonly credentialBindings: McpPersonActions['credentialBindings'];
   }
-): Promise<boolean> {
-  if (input.credentialBindings.length === 0) return true;
+) {
+  const versions: { grantId: string; referenceId: string; field: string; secretVersion: number }[] =
+    [];
+  if (input.credentialBindings.length === 0) return versions;
   const backend = vault.backend();
-  if (backend.health().state !== 'available') return false;
+  if (backend.health().state !== 'available') return null;
   const owner =
     input.scope.kind === 'server'
       ? ({ ownerScope: 'server' } as const)
@@ -192,10 +194,16 @@ export async function arePersonActionGrantsCurrent(
       ) ||
       (input.scope.kind === 'server' && !isActiveServerMcpReference(backend, reference))
     ) {
-      return false;
+      return null;
     }
+    versions.push({
+      grantId: binding.vaultGrantId,
+      referenceId: reference.referenceId,
+      field: binding.slot,
+      secretVersion: reference.currentVersion,
+    });
   }
-  return true;
+  return versions;
 }
 
 /** One Server-scoped HTTP Connector read opening its bound Vault credentials without a Worker. */
@@ -574,19 +582,26 @@ async function requireCurrentServerConnectorSlot(
 }
 
 /** Checks current eligibility of both Server-scoped Connector Vault grants without reading secrets. */
-export async function areServerConnectorGrantsCurrent(
+export async function inspectServerConnectorGrants(
   dataRoot: string,
   vault: VaultUnlockState,
   pin: LegacyConnectorAction
-): Promise<boolean> {
-  if (pin.key.scope.kind !== 'server') return false;
+) {
+  if (pin.key.scope.kind !== 'server') return null;
+  const versions = [];
   const references = new Set<string>();
   for (const slot of ['appKey', 'secretKey'] as const) {
     const current = await requireCurrentServerConnectorSlot(dataRoot, vault, pin, slot);
-    if (!current) return false;
+    if (!current) return null;
+    versions.push({
+      grantId: pin.connection.grants[slot],
+      referenceId: current.reference.referenceId,
+      field: slot,
+      secretVersion: current.reference.currentVersion,
+    });
     references.add(current.reference.referenceId);
   }
-  return references.size === 2;
+  return references.size === 2 ? versions : null;
 }
 
 /**
@@ -657,7 +672,9 @@ export async function openConnectorActionCredentials(
 export async function inspectGeneralConnectorGrant(
   dataRoot: string,
   vault: VaultUnlockState | undefined,
-  pin: GeneralConnectorAction,
+  pin: Pick<GeneralConnectorAction, 'version' | 'connection' | 'authentication'> & {
+    key: Pick<GeneralConnectorAction['key'], 'scope' | 'entryId'>;
+  },
   audience: 'people' | 'workers'
 ): Promise<{
   readonly usable: boolean;
@@ -829,16 +846,6 @@ export async function inspectGeneralConnectorGrant(
     referenceId: reference.referenceId,
     secretVersion: reference.currentVersion,
   };
-}
-
-/** Checks whether a general HTTP-OpenAPI connector is currently granted for the exact audience. */
-export async function areGeneralConnectorGrantsCurrent(
-  dataRoot: string,
-  vault: VaultUnlockState | undefined,
-  pin: GeneralConnectorAction,
-  audience: 'people' | 'workers'
-): Promise<boolean> {
-  return (await inspectGeneralConnectorGrant(dataRoot, vault, pin, audience)).usable;
 }
 
 /** Opens the audience-bound Vault credential for one general HTTP-OpenAPI connector call. */

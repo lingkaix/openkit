@@ -676,6 +676,14 @@ function projectEffectivePolicyStatements(
     ) {
       continue;
     }
+    // Compare stable MCP rules on the supplied catalog and literal Tools below, not on namesakes.
+    if (
+      statement.kind === 'permission' &&
+      statement.scope.resources.every(
+        (resource) => resource.kind === 'action' && resource.sourceKind === 'mcp'
+      )
+    )
+      continue;
     const subjects = statement.scope.subjects;
     const applies =
       subjects.length === 0 ||
@@ -701,6 +709,7 @@ type PolicyStatement = PolicyDocumentV1['statements'][number];
 interface IndexedServerPolicyForWorkspace {
   readonly wildcardBindingStatements: PolicyStatement[];
   readonly byExactTool: ReadonlyMap<string, PolicyStatement[]>;
+  readonly byMcpSource: ReadonlyMap<string, PolicyStatement[]>;
   readonly policyProbes: readonly { readonly serverId: string; readonly toolName: string }[];
 }
 
@@ -726,6 +735,7 @@ function indexServerPolicyForWorkspace(
 
   const wildcardBindingStatements: PolicyStatement[] = [];
   const byExactTool = new Map<string, PolicyStatement[]>();
+  const byMcpSource = new Map<string, PolicyStatement[]>();
   const policyProbesMap = new Map<
     string,
     { readonly serverId: string; readonly toolName: string }
@@ -738,6 +748,21 @@ function indexServerPolicyForWorkspace(
 
   for (const statement of serverPolicy.statements) {
     if (statement.state === 'inactive' || !('scope' in statement)) continue;
+    if (statement.kind === 'permission' && statement.scope.resources[0]?.kind === 'action') {
+      const sources = new Set(
+        statement.scope.resources.flatMap((r) =>
+          r.kind === 'action' && r.sourceKind === 'mcp' && r.workspaceId === workspaceId
+            ? [r.sourceId]
+            : []
+        )
+      );
+      for (const id of sources) {
+        const bucket = byMcpSource.get(id);
+        if (bucket) bucket.push(statement);
+        else byMcpSource.set(id, [statement]);
+      }
+      continue;
+    }
     const isToolCondition =
       statement.kind === 'permission' &&
       statement.grant.kind === 'ordinary' &&
@@ -771,6 +796,7 @@ function indexServerPolicyForWorkspace(
   const indexed: IndexedServerPolicyForWorkspace = {
     wildcardBindingStatements,
     byExactTool,
+    byMcpSource,
     policyProbes: [...policyProbesMap.values()],
   };
   if (!byWorkspace) {
@@ -803,7 +829,13 @@ async function projectLiveServerPolicyToolDecisions(input: {
   if (input.serverPolicy.statements.length === 0) return [];
 
   const indexed = indexServerPolicyForWorkspace(input.serverPolicy, input.workspaceId);
-  if (indexed.wildcardBindingStatements.length === 0 && indexed.byExactTool.size === 0) return [];
+  if (
+    indexed.wildcardBindingStatements.length === 0 &&
+    indexed.byExactTool.size === 0 &&
+    indexed.byMcpSource.size === 0
+  )
+    return [];
+  const suppliedById = new Map(input.suppliedServers.map((server) => [server.id, server]));
 
   const probes = new Map<string, { readonly serverId: string; readonly toolName: string }>();
   const addProbe = (serverId: string, toolName: string) => {
@@ -849,7 +881,11 @@ async function projectLiveServerPolicyToolDecisions(input: {
   let evaluatedInSlice = 0;
   for (const { serverId, toolName } of sortedProbes) {
     const bucket = indexed.byExactTool.get(`${serverId}\0${toolName}`);
-    if (!bucket && indexed.wildcardBindingStatements.length === 0) continue;
+    const supplied = suppliedById.get(serverId);
+    const stable = supplied?.allowedTools.includes(toolName)
+      ? indexed.byMcpSource.get(serverId)
+      : undefined;
+    if (!stable && !bucket && indexed.wildcardBindingStatements.length === 0) continue;
     if (evaluatedInSlice >= PROBES_PER_MAIN_LOOP_SLICE) {
       evaluatedInSlice = 0;
       await yieldToEventLoop();
@@ -858,10 +894,7 @@ async function projectLiveServerPolicyToolDecisions(input: {
     const candidateDocument: PolicyDocumentV1 = {
       schemaVersion: 1,
       ...(input.serverPolicy.groups ? { groups: input.serverPolicy.groups } : {}),
-      statements:
-        bucket && indexed.wildcardBindingStatements.length > 0
-          ? [...indexed.wildcardBindingStatements, ...bucket]
-          : (bucket ?? indexed.wildcardBindingStatements),
+      statements: [...indexed.wildcardBindingStatements, ...(bucket ?? []), ...(stable ?? [])],
     };
     const conditions = selectHumanToolConditions({
       document: candidateDocument,
@@ -869,6 +902,7 @@ async function projectLiveServerPolicyToolDecisions(input: {
         workspaceId: input.workspaceId,
         serverId,
         toolName,
+        sourceScope: supplied?.bindingScope ?? undefined,
         subject,
         restrictingPrincipals,
       },

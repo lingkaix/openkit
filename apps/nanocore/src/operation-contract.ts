@@ -8,6 +8,11 @@ import type { ActorRef, AuditEvent, DelegatedBy } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from './auth/identity.js';
 import { OperationError } from './operation-error.js';
+import type {
+  ActionAuthorityCaller,
+  EvaluateActionAuthorityInput,
+} from './policy/action-conditions.js';
+import type { ActionAuthorityDecision } from './policy/policy-port.js';
 import type { SchedulerExecutionLineage } from './runtime/scheduler-records.js';
 import type { StorageCaller } from './storage/storage-caller.js';
 
@@ -58,6 +63,14 @@ export type OperationInvocationContext = OperationRequestFacts &
         readonly lineage: SchedulerExecutionLineage;
         /** Set by Core alone, for a call that a person approved and whose Turn can be over. */
         readonly turnMayBeOver?: boolean;
+        /** Only the captured Worker call can provide or request a decision on its raising Turn. */
+        readonly reviewAction?:
+          | ((proposal: {
+              digest: string;
+              required: boolean;
+              words: { title: string; description: string };
+            }) => Promise<void>)
+          | undefined;
         readonly requestId: string;
         /** Exact connector version/binding pins frozen in the Worker's accepted Turn package (`Design §11`). */
         readonly workerConnectorPins?:
@@ -107,6 +120,11 @@ export type AdmittedOperationContext = Exclude<
    * It is absent when nothing asks for an approval.
    */
   readonly approvalRequirement?: ApprovalRequirement | undefined;
+  /** Supplied by admission only, never by the operation or its input. */
+  readonly actionCaller?: ActionAuthorityCaller;
+  readonly checkAction?: (
+    input: Omit<EvaluateActionAuthorityInput, 'caller' | 'now'>
+  ) => Promise<ActionAuthorityDecision>;
   /** For a read that shows Actions: whether the caller may read them, as of the last check. */
   readonly mayReadActions?: boolean | undefined;
   /** For a read that shows Actions: whether the caller may call them, as of the last check. */

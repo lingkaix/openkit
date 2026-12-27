@@ -18,6 +18,10 @@ const workspaceAnchor = {
   id: workspaceA,
 };
 
+function digestOf(index: number) {
+  return `sha256:${index.toString(16).padStart(64, '0')}`;
+}
+
 function buildPopulated300StatementPolicy(): PolicyDocumentV1 {
   const statements: PolicyDocumentV1['statements'] = [];
   for (let i = 0; i < 100; i += 1) {
@@ -51,15 +55,15 @@ function buildPopulated300StatementPolicy(): PolicyDocumentV1 {
       lifetime: { anchor: workspaceAnchor },
       scope: {
         subjects: [{ kind: 'human', id: memberA }],
-        actions: ['action.read'],
+        actions: ['action.read', 'action.execute'],
         resources: [
           {
-            kind: 'external-action',
+            kind: 'action',
             workspaceId: workspaceA,
-            actionOrigin: 'mcp',
-            connectionId: `conn-${i}`,
-            actionId: 'records.read',
-            actionVersion: `v${i}`,
+            sourceKind: 'mcp',
+            sourceScope: 'server',
+            sourceId: `conn-${i}`,
+            memberName: 'records.read',
           },
         ],
       },
@@ -84,9 +88,9 @@ function buildPopulated300StatementPolicy(): PolicyDocumentV1 {
             kind: 'external-action',
             workspaceId: workspaceA,
             actionOrigin: 'mcp',
-            connectionId: `conn-${i}`,
+            connectionId: digestOf(i),
             actionId: 'records.write',
-            actionVersion: `v${i}`,
+            actionVersion: digestOf(i + 100),
           },
         ],
       },
@@ -116,11 +120,13 @@ describe('Populated 300-statement Policy validation reuse and safety (policy-val
           workspaceId: workspaceA,
           userIds: [memberA],
           action: 'action.read',
-          externalAction: {
-            actionOrigin: 'mcp',
-            connectionId: `conn-${idx}`,
-            actionId: 'records.read',
-            actionVersion: `v${idx}`,
+          member: {
+            kind: 'action',
+            workspaceId: workspaceA,
+            sourceKind: 'mcp',
+            sourceScope: 'server',
+            sourceId: `conn-${idx}`,
+            memberName: 'records.read',
           },
         });
         expect(readConds.map((c) => c.id)).toEqual([`ws-read-approval-${idx}`]);
@@ -130,9 +136,9 @@ describe('Populated 300-statement Policy validation reuse and safety (policy-val
           target: {
             workspaceId: workspaceA,
             actionOrigin: 'mcp',
-            connectionId: `conn-${idx}`,
+            connectionId: digestOf(idx),
             actionId: 'records.write',
-            actionVersion: `v${idx}`,
+            actionVersion: digestOf(idx + 100),
           },
           userIds: [memberA],
           authorCurrent: (id) => id === adminId,
@@ -156,9 +162,9 @@ describe('Populated 300-statement Policy validation reuse and safety (policy-val
           target: {
             workspaceId: workspaceA,
             actionOrigin: 'mcp',
-            connectionId: 'conn-42',
+            connectionId: digestOf(42),
             actionId: 'records.write',
-            actionVersion: 'v42',
+            actionVersion: digestOf(142),
           },
           userIds: [memberA],
           authorCurrent: (id) => id === adminId,

@@ -3,17 +3,14 @@ import {
   ACTION_APPROVAL_NAMESPACES,
   actionApprovalIds,
 } from '../history/action-approval-operations.js';
+import type { ActionAuthorityDecision as M2ActionAuthorityDecision } from '../policy/policy-port.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
   toolCallNeedsRunningTurn,
 } from '../runtime/built-in-tool-servers.js';
 import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.js';
 import { connectorActionApprovalWords } from './action-calls.js';
-import {
-  buildActionAuditLink,
-  type M2ActionAuthorityDecision,
-  projectActionDecisionForSurface,
-} from './action-decision.js';
+import { buildActionAuditLink, projectActionDecisionForSurface } from './action-decision.js';
 
 function sampleM2Decision(
   overrides: Partial<M2ActionAuthorityDecision> = {}
@@ -54,6 +51,8 @@ function sampleM2Decision(
     invalidatingFacts: {
       workspaceId: 'ws_demo',
       actionOrigin: 'connector',
+      sourceId: 'issue-tracker',
+      sourceScope: 'server',
       connectionId: 'conn-1',
       connectionRevision: 2,
       actionId: 'create_ticket',

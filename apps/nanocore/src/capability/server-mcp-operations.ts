@@ -14,6 +14,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { connectorGrants, requireConnectorReview } from '../catalog/connector-review.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -61,7 +62,6 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  generalConnectorCapability,
   isActionMcpCapabilityId,
   isActiveServerMcpReference,
   isServerMcpGrant,
@@ -124,59 +124,15 @@ export function createServerMcpOperationImplementations(
       isGeneralConnectorDeclaration(selection.version.declaration) &&
       isGeneralConnectorConnection(selection.connection)
     ) {
-      const auth = selection.version.declaration.authentication;
-      if (auth.kind === 'none') return true;
-      const vault = dependencies.vaultUnlockState?.backend();
-      if (!vault) return false;
-      const conn = selection.connection;
-      for (const audience of ['people', 'workers'] as const) {
-        const enabled = audience === 'people' ? conn.audiences.people : conn.audiences.workers;
-        if (!enabled) continue;
-        const grantId =
-          audience === 'people' ? conn.grants.people?.secret : conn.grants.workers?.secret;
-        if (!grantId) return false;
-        const grant = await getVaultGrantOffMain(dataRoot, { ownerScope: 'server' }, grantId);
-        const expectedCapability = generalConnectorCapability({
-          scope: selection.owner,
-          entryId: selection.entryId,
-          versionDigest: selection.version.digest,
-          connectionId: conn.connectionId,
-          connectionValues: conn.connectionValues,
-          endpoint: conn.endpoint,
-          accountId: conn.accountId,
-          workspaceIds: conn.workspaceIds,
-          audience,
-          headerName: auth.headerName,
-          scheme: auth.scheme,
-        });
-        if (
-          !isServerMcpGrant(grant) ||
-          grant.issuance !== 'target' ||
-          grant.status !== 'active' ||
-          grant.targetAgentId !== null ||
-          grant.targetLaunchId !== null ||
-          grant.targetCapabilityId !== expectedCapability
-        ) {
-          return false;
-        }
-        if (grant.expiresAt !== null) {
-          const expiry = Date.parse(grant.expiresAt);
-          if (
-            !Number.isFinite(expiry) ||
-            expiry <= Date.now() ||
-            new Date(expiry).toISOString() !== grant.expiresAt
-          ) {
-            return false;
-          }
-        }
-        const reference = await getVaultReferenceOffMain(
-          dataRoot,
-          { ownerScope: 'server' },
-          grant.vaultReferenceId
-        );
-        if (!reference || !isActiveServerMcpReference(vault, reference)) return false;
-      }
-      return true;
+      const grants = await connectorGrants(
+        dataRoot,
+        dependencies.vaultUnlockState,
+        selection.entryId,
+        selection.version.digest,
+        selection.version.declaration,
+        selection.connection
+      );
+      return grants.every((grant) => grant.usable);
     }
     if (
       isGeneralConnectorDeclaration(selection.version.declaration) ||
@@ -363,7 +319,7 @@ export function createServerMcpOperationImplementations(
 
   type Target = OperationInput<'administration.connector-inspect'>;
   async function checkConnector(
-    { catalogScope: catalogOwner }: Target,
+    { catalogScope: catalogOwner }: Pick<Target, 'catalogScope'>,
     context: AdmittedOperationContext,
     mutating: boolean
   ): Promise<string> {
@@ -469,6 +425,14 @@ export function createServerMcpOperationImplementations(
   }
 
   return {
+    'administration.connector-list': async (_input, context) => {
+      await checkConnector({ catalogScope: { kind: 'server' } }, context, false);
+      const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['connector'] });
+      return {
+        revision: catalog.revision,
+        entries: (catalog.connectors?.entries ?? []).filter((entry) => !entry.removed),
+      };
+    },
     'administration.connector-inspect': inspect,
     'administration.connector-stage': async (input, context) => {
       const dataRoot = await checkConnector(input, context, true);
@@ -481,6 +445,7 @@ export function createServerMcpOperationImplementations(
           command: input,
           onAfterAdmit: async () => {
             await onAfterAdmit();
+            await requireConnectorReview(dataRoot, context, input);
             await checkConnector(input, context, true);
           },
           signal: context.signal,
@@ -546,6 +511,12 @@ export function createServerMcpOperationImplementations(
           authorized,
           onAfterAdmit: async () => {
             await onAfterAdmit();
+            if (
+              isGeneralConnectorConnection(input.connection) &&
+              !(await evaluateConnectorSelectionAuthorization(dataRoot, input, context))
+            )
+              throw new OperationError('forbidden', 'Connector grant is no longer current.', 403);
+            await requireConnectorReview(dataRoot, context, input);
             await checkConnector(input, context, true);
           },
           signal: context.signal,
@@ -707,7 +678,7 @@ export function createServerMcpOperationImplementations(
                 400
               );
             }
-            const vault = backend();
+            backend();
             for (const binding of effectivePersonActions.credentialBindings) {
               const authority = await readServerGrant(binding.vaultGrantId);
               const { value: reference } = await currentBackendReference(

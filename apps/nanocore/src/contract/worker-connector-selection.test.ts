@@ -1,0 +1,222 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { arrangePolicy } from '../test-support/conversation-policy.js';
+import { disposeCores, ok } from '../test-support/core-process.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  accepted,
+  endOfTask,
+  openWorkers,
+  seedWorkers,
+  startTask,
+  type WorkerSeed,
+  workerTurn,
+} from '../test-support/outside-host.js';
+
+let seed: WorkerSeed;
+let provider: ModelProvider;
+const server = 'openkit-generative';
+const scope = { kind: 'server' } as const;
+const connector: GeneralConnectorDeclaration = {
+  kind: 'http-openapi',
+  authentication: { kind: 'none' },
+  actions: (['read', 'write'] as const).map((effect) => ({
+    id: effect === 'read' ? 'lookup' : 'submit',
+    effect,
+    purpose: 'Check one order.',
+    objectType: 'order',
+    targets: ['orderId'],
+    dataClass: 'workspace',
+    openapi: {
+      method: effect === 'read' ? 'GET' : 'POST',
+      path: '/orders/{orderId}',
+      parameters: [
+        { name: 'orderId', in: 'path', required: true, schema: { type: 'string', maxLength: 20 } },
+      ],
+      response: {
+        successStatus: [200],
+        schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
+      },
+    },
+  })),
+};
+let version: string;
+beforeAll(async () => {
+  provider = await startModelProvider();
+  seed = await seedWorkers(provider);
+  seed.needHost();
+  const { workspaceId, dataRoot, administrator, owner } = seed.team;
+  const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
+  let revision = 0;
+  try {
+    for (const entryId of ['orders', 'neighbour']) {
+      const staged = await stageConnectorOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        sender,
+        command: {
+          catalogScope: scope,
+          entryId,
+          declaration: connector,
+          expectedRevision: revision,
+          requestId: randomUUID(),
+        },
+      });
+      version = staged.value.versionDigest;
+      const selected = await selectConnectorOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        sender,
+        authorized: true,
+        command: {
+          catalogScope: scope,
+          entryId,
+          versionDigest: version,
+          expectedRevision: staged.value.revision,
+          requestId: randomUUID(),
+          connection: {
+            kind: 'http-openapi',
+            connectionId: 'shop',
+            endpoint: 'https://orders.example.test',
+            accountId: 'shop',
+            connectionValues: {},
+            workspaceIds: [workspaceId],
+            audiences: { people: false, workers: true },
+            grants: {},
+          },
+        },
+      });
+      revision = selected.value.revision;
+    }
+  } finally {
+    await shutdownCoreStorageClient(dataRoot);
+  }
+  const anchor = {
+    kind: 'workspace' as const,
+    owner: { kind: 'workspace' as const, workspaceId },
+    id: workspaceId,
+  };
+  await arrangePolicy(dataRoot, administrator.userId, [
+    {
+      id: 'review-reads',
+      effect: 'require_approval',
+      scope: {
+        subjects: [{ kind: 'human', id: owner.userId }],
+        actions: ['action.read'],
+        resources: [{ kind: 'container', container: anchor }],
+      },
+      lifetime: { anchor },
+    },
+  ]);
+}, 120_000);
+afterAll(async () => {
+  await disposeCores();
+  await provider?.close();
+});
+
+const target = (entryId: string, actionId: string) => ({
+  key: { origin: 'connector', scope, entryId, actionId },
+  version,
+  bindingRevision: 1,
+});
+async function worker(selection: string[] | null) {
+  const { workspaceId, owner } = seed.team;
+  let agentId: string | undefined;
+  const { core, host } = await openWorkers(seed, async (root) => {
+    const path = join(root, 'config', 'agents', 'codex.agent.jsonc');
+    const base = JSON.parse(await readFile(path, 'utf8'));
+    agentId = base.id;
+    base.connectors = selection ?? ['orders'];
+    if (selection)
+      base.requiredFeatures = [...(base.requiredFeatures ?? []), 'openkit.agent-connectors.v1'];
+    await writeFile(path, JSON.stringify(base));
+  });
+  const diagnostics = ok(await core.call('diagnostics.setup', {}, seed.team.administrator.session));
+  expect(diagnostics.agents.find((entry: { id: string }) => entry.id === agentId)).toMatchObject({
+    setup: { status: 'ready' },
+  });
+  host.worker = (turn) => turn.start();
+  const task = await startTask(core, workspaceId, owner);
+  const turn = await workerTurn(host, task);
+  accepted(await turn.tools(server));
+  const call = async (name: string, input: Record<string, unknown>, id: string) => {
+    const reply = await turn.tool(server, name, input, id);
+    accepted(reply);
+    return JSON.parse(reply.text).result;
+  };
+  const requests = async () => {
+    const { items } = ok(
+      await core.call('thread.items', { workspaceId, threadId: task.threadId }, owner.session)
+    );
+    return items
+      .filter(({ type }: { type: string }) => type === 'approval-request')
+      .map(({ approvalRequestId }: { approvalRequestId: string }) => approvalRequestId) as string[];
+  };
+  const finish = async () => {
+    accepted(await turn.finish());
+    await endOfTask(core, host, task, owner);
+  };
+  const refuse = async (approvalRequestId: string) => {
+    const requestId = randomUUID();
+    return core.call(
+      'approval.respond',
+      { ...task, decision: 'denied', requestId, approvalRequestId },
+      owner.session,
+      requestId
+    );
+  };
+  return { call, requests, finish, refuse };
+}
+
+it('A-SUP-4, A-POL-80: a legacy key does not expose either eligible connector', async () => {
+  const { call, finish } = await worker(null);
+  const search = await call('action_search', { query: '', limit: 50 }, 'search');
+  expect(
+    search.structuredContent.items.filter(
+      (item: { key: { origin: string } }) => item.key.origin === 'connector'
+    )
+  ).toEqual([]);
+  expect((await call('action_describe', target('orders', 'lookup'), 'read')).isError).toBe(true);
+  await finish();
+}, 120_000);
+
+it('A-POL-104, A-PRT-60: the selected connector uses the raising Turn, and only a write outlives it', async () => {
+  const { call, requests, finish, refuse } = await worker(['orders']);
+  const search = await call('action_search', { query: '', limit: 50 }, 'search');
+  const entries = search.structuredContent.items.filter(
+    (item: { key: { origin: string } }) => item.key.origin === 'connector'
+  );
+  expect(entries.map((item: { key: { entryId: string } }) => item.key.entryId)).toEqual([
+    'orders',
+    'orders',
+  ]);
+  const read = target('orders', 'lookup');
+  const write = target('orders', 'submit');
+  expect((await call('action_describe', target('neighbour', 'lookup'), 'neighbour')).isError).toBe(
+    true
+  );
+  expect((await call('action_describe', read, 'read-description')).structuredContent).toMatchObject(
+    { requiresApproval: true, authority: { decision: 'ask' } }
+  );
+  expect(
+    (await call('action_describe', write, 'write-description')).structuredContent
+  ).toMatchObject({ requiresApproval: true, authority: { decision: 'ask' } });
+  const args = { orderId: '42' };
+  await call('action_read', { ...read, arguments: args }, 'read');
+  const [readId] = await requests();
+  expect(readId).toBeTruthy();
+  await call('action_call', { ...write, arguments: args }, 'write');
+  await call('action_call', { ...write, arguments: args }, 'write');
+  expect(await requests()).toHaveLength(2);
+  await call('action_call', { ...write, arguments: args }, 'other-write');
+  const all = await requests();
+  expect(new Set(all).size).toBe(3);
+  await finish();
+  expect((await refuse(readId!)).status).toBe(409);
+  for (const id of all.filter((id) => id !== readId)) ok(await refuse(id));
+}, 120_000);

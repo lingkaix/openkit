@@ -4,6 +4,7 @@ import {
   isProtectedNativeEnvironmentName,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import { ConnectorIdSchema } from './action-declaration.js';
 import {
   AgentEnvironmentBinarySchema,
   AgentEnvironmentBuildEgressSchema,
@@ -19,7 +20,7 @@ import {
 import { SECRET_SHAPED_BUILD_ARGUMENT_PATTERN } from './build-argument-pattern.js';
 import { ProviderReadinessSchema } from './provider.js';
 import { ResourceDigestSchema } from './resource-catalog.js';
-import { isRegisteredRequiredFeature } from './schema-evolution.js';
+import { AGENT_CONNECTORS_FEATURE, isRegisteredRequiredFeature } from './schema-evolution.js';
 
 const BUILD_ARGUMENT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -252,7 +253,7 @@ export const AuthoredAgentSandboxSchema = z
 /**
  * v0.0.4 agent config schema loaded from JSONC files.
  */
-export const AuthoredAgentConfigSchema = z
+const agentConfig = z
   .object({
     // Placement and Provider routes are server-owned, never optional manifest metadata.
     mode: z.never().optional(),
@@ -272,6 +273,10 @@ export const AuthoredAgentConfigSchema = z
     id: z.string().min(1),
     lifecycle: z.record(z.string().min(1), z.unknown()).optional(),
     mcp: z.array(AuthoredAgentMcpEntrySchema).optional(),
+    connectors: z
+      .array(ConnectorIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length, 'Duplicate Server connector ID.')
+      .optional(),
     models: AuthoredAgentLogicalModelsSchema,
     observability: z.record(z.string().min(1), z.unknown()).optional(),
     permissions: z.record(z.string().min(1), z.unknown()).optional(),
@@ -297,6 +302,16 @@ export const AuthoredAgentConfigSchema = z
       }
     }
 
+    if (
+      value.requiredFeatures.includes(AGENT_CONNECTORS_FEATURE) &&
+      value.connectors === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['connectors'],
+        message: 'An explicit Server connector selection is required.',
+      });
+    }
     const profileIds = new Set<string>();
     for (const [index, profile] of (value.profiles ?? []).entries()) {
       if (profileIds.has(profile.id)) {
@@ -365,6 +380,30 @@ export const AuthoredAgentConfigSchema = z
       }
     }
   });
+
+/** Unmarked keys were descriptive extensions. Leave the source intact for diagnostics and JSONC edits. */
+export const AuthoredAgentConfigSchema = z.preprocess((raw, ctx) => {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const source = raw as Record<string, unknown>;
+  if (
+    !Array.isArray(source.requiredFeatures) ||
+    !source.requiredFeatures.includes(AGENT_CONNECTORS_FEATURE)
+  ) {
+    const { connectors: _ignored, ...rest } = source;
+    return rest;
+  }
+  if (Array.isArray(source.profiles))
+    for (const [index, profile] of source.profiles.entries()) {
+      if (profile && typeof profile === 'object' && Object.hasOwn(profile, 'connectors'))
+        ctx.issues.push({
+          code: 'custom',
+          input: profile,
+          path: ['profiles', index, 'connectors'],
+          message: 'Only the base Agent can select connectors.',
+        });
+    }
+  return raw;
+}, agentConfig);
 
 /**
  * v0.0.4 authored agent config.
