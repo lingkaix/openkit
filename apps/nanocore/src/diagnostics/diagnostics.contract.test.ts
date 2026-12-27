@@ -247,7 +247,11 @@ describe('Diagnostics contract (legacy:docs/specs/20260704-nanocore_bootstrap_re
       ok(
         await core.call(
           'vault.provider-api-key-set',
-          { providerId: 'vault-api', apiKey: 'fixture-provider-api-key-value' },
+          {
+            providerId: 'vault-api',
+            expectedSecretRef: `vault://${vaultRefId}`,
+            apiKey: 'fixture-provider-api-key-value',
+          },
           operator,
           randomUUID()
         )

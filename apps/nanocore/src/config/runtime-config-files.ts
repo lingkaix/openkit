@@ -75,6 +75,7 @@ import {
   fileWorkerSaveConfigFile,
 } from '../storage/file-worker-client.js';
 import { VaultBackendError, VaultChangeUnknownError } from '../vault/vault-backend.js';
+import { reserveProviderKeyWrite } from '../vault/vault-references.js';
 import { workspaceRepositorySource } from '../workspace/repository-source.js';
 import { parseJsoncObject } from './jsonc.js';
 import {
@@ -417,7 +418,10 @@ export class RuntimeConfigFileService {
         409
       );
     }
-    const diagnostics = this.validateSingleFile(spec, content, preloaded);
+    const diagnostics = [
+      ...this.validateSingleFile(spec, content, preloaded),
+      ...this.collectModelWorkerSaveWarnings(spec, content, preloaded),
+    ];
 
     if (hasBlockingDiagnostics(diagnostics)) {
       throw invalidConfigContentError(diagnostics);
@@ -485,7 +489,10 @@ export class RuntimeConfigFileService {
         409
       );
     }
-    const diagnostics = this.validateSingleFile(spec, input.content, preloaded);
+    const diagnostics = [
+      ...this.validateSingleFile(spec, input.content, preloaded),
+      ...this.collectModelWorkerSaveWarnings(spec, input.content, preloaded),
+    ];
 
     if (hasBlockingDiagnostics(diagnostics)) {
       throw invalidConfigContentError(diagnostics);
@@ -572,34 +579,46 @@ export class RuntimeConfigFileService {
         503
       );
     }
-    try {
-      await this.revokeProviderSecret(prepared.secretRef);
-    } catch (error) {
-      if (error instanceof RuntimeConfigFileServiceError) throw error;
-      if (error instanceof VaultChangeUnknownError)
-        throw new RuntimeConfigFileServiceError(error.code, error.message, error.status, {
-          cause: error,
-        });
+    const release = reserveProviderKeyWrite(this.dataRoot, prepared.secretRef);
+    if (!release) {
       throw new RuntimeConfigFileServiceError(
-        error instanceof VaultBackendError && error.code === 'vault-locked'
-          ? 'vault_backend_not_available'
-          : 'vault_mutation_failed',
-        'Vault mutation failed; inspect inventory before a new request.',
-        error instanceof VaultBackendError && error.code === 'vault-locked' ? 423 : 409,
-        { cause: error }
+        'provider_api_key_update_active',
+        'The provider key is being updated. Wait for the update to finish before removing the provider.',
+        409
       );
     }
-    // Recheck after revocation inside the shared worker so a concurrently saved revision survives.
-    const removed = await fileWorkerDeleteConfigFile({
-      dataRoot: this.dataRoot,
-      userId: this.userId,
-      workspaceIds: this.workspaceIds,
-      id: input.id,
-      kind: input.kind,
-      expectedRevision: input.expectedRevision,
-      phase: 'remove',
-    });
-    if (removed.kind === 'refused') throw refusalToServiceError(removed);
+    try {
+      try {
+        await this.revokeProviderSecret(prepared.secretRef);
+      } catch (error) {
+        if (error instanceof RuntimeConfigFileServiceError) throw error;
+        if (error instanceof VaultChangeUnknownError)
+          throw new RuntimeConfigFileServiceError(error.code, error.message, error.status, {
+            cause: error,
+          });
+        throw new RuntimeConfigFileServiceError(
+          error instanceof VaultBackendError && error.code === 'vault-locked'
+            ? 'vault_backend_not_available'
+            : 'vault_mutation_failed',
+          'Vault mutation failed; inspect inventory before a new request.',
+          error instanceof VaultBackendError && error.code === 'vault-locked' ? 423 : 409,
+          { cause: error }
+        );
+      }
+      // Recheck after revocation inside the shared worker so a concurrently saved revision survives.
+      const removed = await fileWorkerDeleteConfigFile({
+        dataRoot: this.dataRoot,
+        userId: this.userId,
+        workspaceIds: this.workspaceIds,
+        id: input.id,
+        kind: input.kind,
+        expectedRevision: input.expectedRevision,
+        phase: 'remove',
+      });
+      if (removed.kind === 'refused') throw refusalToServiceError(removed);
+    } finally {
+      release();
+    }
   }
 
   /**
@@ -1246,6 +1265,40 @@ export class RuntimeConfigFileService {
         range: null,
       },
     ];
+  }
+
+  /**
+   * Collects non-blocking Worker model metadata warnings for Gateway, Provider, and model-catalog
+   * saves using the off-Main preloaded config tree.
+   */
+  private collectModelWorkerSaveWarnings(
+    spec: RuntimeConfigFileSpec,
+    content: string,
+    preloaded: ConfigFileTreeSnapshot
+  ): RuntimeConfigFileDiagnostic[] {
+    if (spec.kind !== 'gateway' && spec.kind !== 'provider' && spec.kind !== 'model-catalog') {
+      return [];
+    }
+    try {
+      const overlaid = applyDraftsToConfigTree(this.dataRoot, preloaded, [
+        { file: { id: spec.relativePath, content }, spec },
+      ]);
+      const { snapshot } = this.runtimeConfigManager.prepareReloadCandidateFromTree(
+        overlaid,
+        'safe'
+      );
+      return snapshot.diagnostics
+        .filter(
+          (diagnostic) =>
+            (diagnostic.severity === 'info' || diagnostic.severity === 'warning') &&
+            (diagnostic.code === 'gateway.model_defaulted_output_limit' ||
+              diagnostic.code === 'gateway.model_defaulted_text_only_input' ||
+              diagnostic.code === 'gateway.model_incompatible_worker_inputs')
+        )
+        .map(runtimeDiagnosticToFileDiagnostic);
+    } catch {
+      return [];
+    }
   }
 
   /**
@@ -1915,6 +1968,9 @@ function applyDraftsToConfigTree(
     users,
     workspaces,
     workspaceSkillIds: base.workspaceSkillIds,
+    ...(base.layoutMarkerPresent !== undefined
+      ? { layoutMarkerPresent: base.layoutMarkerPresent }
+      : {}),
   };
 }
 

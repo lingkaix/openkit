@@ -272,7 +272,7 @@ export function ensureLayoutDirectories(
 }
 
 /**
- * Restores missing root files. Only the first initialization supplies providers and Agents.
+ * Supplies initial configuration templates only during first initialization before DATA_ROOT/server/layout.json exists.
  *
  * @param root Data root directory to prepare for config loading.
  */
@@ -290,8 +290,8 @@ export function ensureConfigTemplateSurface(
     ensureLayoutDirectory(path);
   }
 
-  copyRootConfigTemplates(configRoot);
   if (existsSync(dataRootLayoutMarkerPath(root))) return;
+  copyRootConfigTemplates(configRoot);
   copyFirstInitRootConfigTemplate(configRoot, 'model-presets.jsonc');
   copyConfigTemplates(providersRoot, 'providers');
   copyConfigTemplates(agentsRoot, 'agents', options?.releaseWorkerImage);

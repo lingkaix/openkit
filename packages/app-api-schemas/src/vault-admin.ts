@@ -60,6 +60,7 @@ export const VaultAdminBootstrapCodexAuthJsonRequestSchema = z
 /** Deployment-admin provider API-key input. */
 export const SetProviderApiKeyRequestSchema = z
   .object({
+    expectedSecretRef: z.string().min(1).nullable(),
     apiKey: z.string().min(1).max(65_536),
   })
   .strict();

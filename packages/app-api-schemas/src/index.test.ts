@@ -1643,9 +1643,11 @@ describe('app api schemas', () => {
         observations: null,
       }).referenceId
     ).toBe('vault_00000000-0000-72d1-b90a-e14fea8ea955');
-    expect(SetProviderApiKeyRequestSchema.parse({ apiKey: 'provider-secret' }).apiKey).toBe(
-      'provider-secret'
-    );
+    expect(SetProviderApiKeyRequestSchema.safeParse({ apiKey: 'fixture' }).success).toBe(false);
+    expect(
+      SetProviderApiKeyRequestSchema.parse({ expectedSecretRef: null, apiKey: 'provider-secret' })
+        .apiKey
+    ).toBe('provider-secret');
     expect(
       SetProviderApiKeyResponseSchema.parse({ configured: true, providerId: 'xai-api' })
     ).toEqual({ configured: true, providerId: 'xai-api' });

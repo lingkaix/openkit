@@ -1,5 +1,8 @@
 import { createRequire } from 'node:module';
-import type { ProviderModelDiagnostic } from '@openkit/app-api-schemas';
+import type {
+  ProviderModelDiagnostic,
+  RouteUnavailableReasonSchema,
+} from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentLlmModelParameters,
   AgentEnvironmentLlmModelParametersSchema,
@@ -15,7 +18,7 @@ import {
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import type { ProviderProfile } from '../config/providers-loader.js';
-import { type LocalBackendId, probeLocalSupply } from '../local-ai/supply.js';
+import { type LocalBackendId, type LocalSupply, probeLocalSupply } from '../local-ai/supply.js';
 import {
   gatewayCapabilitiesForProfile,
   isProviderProfileDispatchable,
@@ -31,6 +34,7 @@ import {
   type PresetEntryDiagnostic,
   type PresetTierExpansion,
 } from './preset-tier-expansion.js';
+import type { classifyProviderSubscriptionAccountPair } from './provider-subscription-account-record.js';
 import type { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
 
 interface ModelsDevModel {
@@ -162,12 +166,12 @@ export interface ResolvedLogicalModel {
   readonly id: string;
   readonly displayName: string;
   readonly capabilities: readonly string[];
-  /** Required OpenKit-owned context policy admitted against every known reachable leaf route. */
+  /** Required OpenKit-owned context policy admitted against every contributing reachable leaf route. */
   readonly contextManagement: {
     readonly type: 'compaction';
     readonly compactThreshold: number;
   };
-  /** Shared non-null family across known reachable leaves; otherwise null. */
+  /** Shared non-null family across contributing reachable leaves; otherwise null. */
   readonly modelFamilyId: string | null;
   /** Complete minimum-limit and intersected-modality inputs when required values are known. */
   readonly modelParameters?: AgentEnvironmentLlmModelParameters;
@@ -180,7 +184,7 @@ export interface ResolvedLogicalModel {
     readonly inputModalities: readonly string[] | null;
     readonly reasoning: boolean | null;
   };
-  /** Current available-member intersection in Core order; absent without reasoning, empty without declared levels. */
+  /** Contributing reachable-leaf effort intersection in Core order; absent without reasoning, empty without declared levels. */
   readonly reasoningEffortLevels?: readonly ReasoningEffort[];
   /** Direct ordered route members of this layer (concrete targets or nested logical references). */
   readonly routes: readonly ResolvedLogicalModelRoute[];
@@ -218,44 +222,125 @@ export function logicalModelRefusal(
   return null;
 }
 
+/** Closed route supply reason vocabulary derived directly from its schema owner. */
+type RouteUnavailableReason = (typeof RouteUnavailableReasonSchema)['options'][number];
+
+/** Closed concrete route supply reasons including native Codex harness login pending state. */
+type ConcreteRouteUnavailableReason = RouteUnavailableReason | 'harness_login_authority_pending';
+
+// Compile-time proof: every local-supply and subscription-record reason belongs to the closed union
+// and must be classified in CONCRETE_ROUTE_UNAVAILABLE_CLASS before this file compiles.
+const _exhaustiveConcreteRouteReasons: [
+  Exclude<LocalSupply['reason'], null>,
+  Exclude<ReturnType<typeof classifyProviderSubscriptionAccountPair>, null>,
+][number] extends RouteUnavailableReason
+  ? true
+  : never = true;
+void _exhaustiveConcreteRouteReasons;
+
+/**
+ * Exhaustive classification of every concrete route unavailable reason:
+ * - `'transient'`: member is only away for the moment and can recover during a running Worker
+ *   without settings changes (counts for limits, input kinds, and effort levels; not start-now).
+ * - `'settings'`: member cannot serve without a configuration, download, or sign-in change
+ *   (excluded from both contract properties and start-now).
+ * - `'harness'`: Codex native login mode where Gateway credentials do not govern supply.
+ */
+const CONCRETE_ROUTE_UNAVAILABLE_CLASS: Readonly<
+  Record<ConcreteRouteUnavailableReason, 'settings' | 'transient' | 'harness'>
+> = {
+  provider_profile_absent: 'settings',
+  provider_model_delisted: 'settings',
+  provider_not_dispatchable: 'settings',
+  provider_api_key_missing: 'settings',
+  provider_base_url_missing: 'settings',
+  gateway_disabled: 'settings',
+  subscription_account_absent: 'settings',
+  subscription_account_logged_out: 'settings',
+  subscription_account_integrity_unavailable: 'settings',
+  local_backend_disabled: 'settings',
+  local_model_not_downloaded: 'settings',
+  local_backend_starting: 'transient',
+  local_backend_unhealthy: 'transient',
+  subscription_vault_unavailable: 'transient',
+  harness_login_authority_pending: 'harness',
+};
+
+function unavailableReasonClass(
+  reason: string | null
+): 'settings' | 'transient' | 'harness' | null {
+  if (reason === null) return null;
+  return CONCRETE_ROUTE_UNAVAILABLE_CLASS[reason as ConcreteRouteUnavailableReason] ?? 'settings';
+}
+
+/** Selects the direct route members active under one layer's routing strategy. */
+export function selectLayerRouteMembers<T extends { readonly id: string }>(layer: {
+  readonly routing?:
+    | { readonly strategy?: GatewayRoutingStrategy; readonly pick?: string | undefined }
+    | undefined;
+  readonly routes: readonly T[];
+}): readonly T[] {
+  if (layer.routing?.strategy !== 'manual') return layer.routes;
+  const picked =
+    layer.routing.pick !== undefined
+      ? layer.routes.find((route) => route.id === layer.routing?.pick)
+      : layer.routes[0];
+  return picked ? [picked] : [];
+}
+
+/** Single recursive view of every node and concrete leaf reachable under strategy, pick, and allowlist. */
+interface ReachableRouteMembers {
+  readonly nodes: readonly Pick<ResolvedLogicalModel, 'id' | 'routing' | 'routes' | 'preset'>[];
+  readonly contractLeaves: readonly ResolvedLogicalModelConcreteRoute[];
+  readonly usableLeaves: readonly ResolvedLogicalModelConcreteRoute[];
+}
+
+function walkReachableRouteMembers(
+  model: Pick<ResolvedLogicalModel, 'id' | 'routing' | 'routes' | 'preset'>,
+  options?: {
+    readonly isLogicalModelAllowed?: ((logicalModelId: string) => boolean) | undefined;
+    readonly isConcreteReady?: ((route: ResolvedLogicalModelConcreteRoute) => boolean) | undefined;
+  }
+): ReachableRouteMembers {
+  const nodes: Pick<ResolvedLogicalModel, 'id' | 'routing' | 'routes' | 'preset'>[] = [];
+  const contractLeaves: ResolvedLogicalModelConcreteRoute[] = [];
+  const usableLeaves: ResolvedLogicalModelConcreteRoute[] = [];
+  const visited = new Set<string>();
+  const visit = (
+    current: Pick<ResolvedLogicalModel, 'id' | 'routing' | 'routes' | 'preset'>
+  ): void => {
+    if (visited.has(current.id)) return;
+    if (options?.isLogicalModelAllowed && !options.isLogicalModelAllowed(current.id)) return;
+    visited.add(current.id);
+    nodes.push(current);
+    for (const member of selectLayerRouteMembers(current)) {
+      if (isResolvedLogicalModelConcreteRoute(member)) {
+        const reasonClass = unavailableReasonClass(member.unavailableReason);
+        if (member.available || reasonClass === 'transient' || reasonClass === 'harness') {
+          contractLeaves.push(member);
+        }
+        if (member.available && (!options?.isConcreteReady || options.isConcreteReady(member))) {
+          usableLeaves.push(member);
+        }
+      } else {
+        visit(member.target);
+      }
+    }
+  };
+  visit(model);
+  return { nodes, contractLeaves, usableLeaves };
+}
+
 /** Returns true when a resolved logical model has at least one selectable available concrete leaf. */
 export function hasSelectableAvailableLeaf(
   model: ResolvedLogicalModel,
   isLogicalModelAllowed?: (logicalModelId: string) => boolean,
-  isConcreteReady?: (route: ResolvedLogicalModelConcreteRoute) => boolean,
-  visiting: ReadonlySet<string> = new Set()
+  isConcreteReady?: (route: ResolvedLogicalModelConcreteRoute) => boolean
 ): boolean {
-  if (visiting.has(model.id)) return false;
-  if (isLogicalModelAllowed && !isLogicalModelAllowed(model.id)) return false;
-  const nextVisiting = new Set(visiting);
-  nextVisiting.add(model.id);
-
-  const candidates =
-    model.routing.strategy === 'manual'
-      ? (() => {
-          const picked =
-            model.routing.pick !== undefined
-              ? model.routes.find((route) => route.id === model.routing.pick)
-              : model.routes[0];
-          return picked ? [picked] : [];
-        })()
-      : model.routes;
-
-  for (const member of candidates) {
-    if (isResolvedLogicalModelConcreteRoute(member)) {
-      if (member.available && (!isConcreteReady || isConcreteReady(member))) return true;
-    } else if (
-      hasSelectableAvailableLeaf(
-        member.target,
-        isLogicalModelAllowed,
-        isConcreteReady,
-        nextVisiting
-      )
-    ) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    walkReachableRouteMembers(model, { isLogicalModelAllowed, isConcreteReady }).usableLeaves
+      .length > 0
+  );
 }
 
 /**
@@ -264,47 +349,15 @@ export function hasSelectableAvailableLeaf(
  */
 export function collectEmptyPresetReasons(
   model: ResolvedLogicalModel,
-  isLogicalModelAllowed?: (logicalModelId: string) => boolean,
-  visiting: ReadonlySet<string> = new Set()
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
 ): string[] {
-  if (visiting.has(model.id)) return [];
-  if (isLogicalModelAllowed && !isLogicalModelAllowed(model.id)) return [];
-  const nextVisiting = new Set(visiting);
-  nextVisiting.add(model.id);
-
-  const reasons: string[] = [];
-  const seen = new Set<string>();
-  const push = (reason: string | undefined) => {
-    if (reason && reason.length > 0 && !seen.has(reason)) {
-      seen.add(reason);
-      reasons.push(reason);
-    }
-  };
-  push(model.preset?.emptyReason);
-
-  const candidates =
-    model.routing.strategy === 'manual'
-      ? (() => {
-          const picked =
-            model.routing.pick !== undefined
-              ? model.routes.find((route) => route.id === model.routing.pick)
-              : model.routes[0];
-          return picked ? [picked] : [];
-        })()
-      : model.routes;
-
-  for (const member of candidates) {
-    if (isResolvedLogicalModelNestedRoute(member)) {
-      for (const reason of collectEmptyPresetReasons(
-        member.target,
-        isLogicalModelAllowed,
-        nextVisiting
-      )) {
-        push(reason);
-      }
-    }
-  }
-  return reasons;
+  return [
+    ...new Set(
+      walkReachableRouteMembers(model, { isLogicalModelAllowed })
+        .nodes.map((node) => node.preset?.emptyReason)
+        .filter((reason): reason is string => Boolean(reason))
+    ),
+  ];
 }
 
 /**
@@ -324,13 +377,14 @@ function fitsContextManagement(
   return compactThreshold + reserve <= contextLimit;
 }
 
-/** Resolves retained logical IDs, authored contracts, ordered supply and the available-member effort intersection. */
+/** Resolves retained logical IDs, contracts, ordered supply, and effort levels from one reachable-members walk. */
 export function resolveLogicalModelCatalog(
   config: GatewayConfig,
   providers: ProviderRegistry,
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
   providerCredentialConfigured?: ProviderCredentialConfigured,
-  modelPresets: ModelPresetsConfig | null = null
+  modelPresets: ModelPresetsConfig | null = null,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
 ): ResolvedLogicalModel[] {
   return resolveLogicalModelCatalogForConnection(
     'gateway',
@@ -339,7 +393,8 @@ export function resolveLogicalModelCatalog(
     'all',
     subscriptionAccounts,
     providerCredentialConfigured,
-    modelPresets
+    modelPresets,
+    isLogicalModelAllowed
   );
 }
 
@@ -376,75 +431,7 @@ interface LeafContract {
   readonly reasoningEffortLevels: readonly ReasoningEffort[];
 }
 
-/** Collects every concrete leaf declared directly or transitively under one logical model. */
-function collectReachableConcreteLeaves(
-  logicalModel: GatewayLogicalModel,
-  byId: ReadonlyMap<string, GatewayLogicalModel>,
-  expandPreset: (
-    tierId: GatewayPresetTierId,
-    compactThreshold: number | undefined
-  ) => PresetTierExpansion,
-  visiting: ReadonlySet<string> = new Set()
-): { id: string; providerProfileId: string; providerModel: string; fromPreset: boolean }[] {
-  if (visiting.has(logicalModel.id)) {
-    throw new Error(`Cyclic logical model reference: ${logicalModel.id}.`);
-  }
-  const nextVisiting = new Set(visiting);
-  nextVisiting.add(logicalModel.id);
-
-  if (logicalModel.routes === 'preset') {
-    if (!isGatewayPresetTierId(logicalModel.id)) {
-      throw new Error(`Preset routes are not permitted for logical model: ${logicalModel.id}.`);
-    }
-    return expandPreset(
-      logicalModel.id,
-      logicalModel.contextManagement?.[0]?.compactThreshold
-    ).members.map((member) => ({ ...member, fromPreset: true }));
-  }
-
-  const leaves: {
-    id: string;
-    providerProfileId: string;
-    providerModel: string;
-    fromPreset: boolean;
-  }[] = [];
-  for (const member of logicalModel.routes) {
-    if (isGatewayConcreteRouteMember(member)) {
-      leaves.push({ ...member, fromPreset: false });
-      continue;
-    }
-    const target = byId.get(member.logicalModelId);
-    if (!target) {
-      throw new Error(
-        `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
-      );
-    }
-    leaves.push(...collectReachableConcreteLeaves(target, byId, expandPreset, nextVisiting));
-  }
-  return leaves;
-}
-
-/** Collects currently available concrete leaves reachable from one resolved logical model. */
-function collectAvailableConcreteLeaves(
-  model: ResolvedLogicalModel,
-  visiting: ReadonlySet<string> = new Set()
-): ResolvedLogicalModelConcreteRoute[] {
-  if (visiting.has(model.id)) return [];
-  const nextVisiting = new Set(visiting);
-  nextVisiting.add(model.id);
-
-  const leaves: ResolvedLogicalModelConcreteRoute[] = [];
-  for (const member of model.routes) {
-    if (isResolvedLogicalModelConcreteRoute(member)) {
-      if (member.available) leaves.push(member);
-    } else {
-      leaves.push(...collectAvailableConcreteLeaves(member.target, nextVisiting));
-    }
-  }
-  return leaves;
-}
-
-/** Shares static contract admission while keeping the two connection holders' supply criteria separate. */
+/** Shares contract derivation while keeping the two connection holders' supply criteria separate. */
 function resolveLogicalModelCatalogForConnection(
   mode: 'gateway' | 'harness',
   config: GatewayConfig,
@@ -452,7 +439,8 @@ function resolveLogicalModelCatalogForConnection(
   logicalModelIds: 'all' | readonly string[],
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
   providerCredentialConfigured?: ProviderCredentialConfigured,
-  modelPresets: ModelPresetsConfig | null = null
+  modelPresets: ModelPresetsConfig | null = null,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
 ): ResolvedLogicalModel[] {
   if (mode === 'gateway' && !config.enabled) {
     return [];
@@ -476,14 +464,17 @@ function resolveLogicalModelCatalogForConnection(
       modelPresets,
       providers,
       requireSubscriptionAccountSlot: mode !== 'harness',
-      isProfileConnected: (profile) =>
-        mode === 'harness'
-          ? profile.kind === 'oauth' && resolveSubscriptionFamily(profile) === 'openai-codex'
-          : credentialUnavailableReason(
-              profile,
-              subscriptionAccounts,
-              providerCredentialConfigured
-            ) === null,
+      isProfileConnected: (profile) => {
+        if (mode === 'harness') {
+          return profile.kind === 'oauth' && resolveSubscriptionFamily(profile) === 'openai-codex';
+        }
+        const reason = credentialUnavailableReason(
+          profile,
+          subscriptionAccounts,
+          providerCredentialConfigured
+        );
+        return reason === null || unavailableReasonClass(reason) === 'transient';
+      },
       isModelDispatchable: (profile, providerModel) =>
         hasKnownContext(resolveEffectiveModelMetadata(profile, providerModel)),
       ...(compactThreshold === undefined
@@ -514,85 +505,19 @@ function resolveLogicalModelCatalogForConnection(
     const nextVisiting = new Set(visiting);
     nextVisiting.add(logicalModel.id);
 
-    const leaves = collectReachableConcreteLeaves(logicalModel, byId, expandPreset);
-    if (mode === 'harness') {
-      if (leaves.length === 0) {
-        if (logicalModel.routes === 'preset') {
-          throw new Error(
-            modelPresets === null
-              ? `Preset logical model ${logicalModel.id} cannot resolve because DATA_ROOT/config/model-presets.jsonc is missing.`
-              : `Preset logical model ${logicalModel.id} has no OpenAI Codex profile that matches its preset tier.`
-          );
-        }
-        throw new Error(`Logical model has no admitted Codex native mapping: ${logicalModel.id}.`);
-      }
-      const nativeIds = new Set<string>();
-      for (const leaf of leaves) {
-        const profile = providers.get(leaf.providerProfileId);
-        if (
-          !profile ||
-          profile.kind !== 'oauth' ||
-          resolveSubscriptionFamily(profile) !== 'openai-codex' ||
-          !profile.models.includes(leaf.providerModel)
-        ) {
-          throw new Error(
-            `Logical model has no admitted Codex native mapping: ${logicalModel.id}.`
-          );
-        }
-        nativeIds.add(leaf.providerModel);
-      }
-      if (nativeIds.size !== 1) {
-        throw new Error(`Logical model has an ambiguous Codex native mapping: ${logicalModel.id}.`);
-      }
-    }
-
     const contextManagement = logicalModel.contextManagement?.[0];
     if (!contextManagement) {
       throw new Error(`Logical model context management is missing: ${logicalModel.id}.`);
     }
+    const routing: ResolvedLogicalModelRouting = {
+      strategy: logicalModel.routing?.strategy ?? 'order',
+      ...(logicalModel.routing?.pick === undefined ? {} : { pick: logicalModel.routing.pick }),
+    };
 
-    // Known reachable leaves: listed in profile.models AND carrying known positive context.
-    // Leaves without known context are marked provider_not_dispatchable and excluded from intersection.
-    const knownContracts: LeafContract[] = [];
-    for (const leaf of leaves) {
-      const profile = providers.get(leaf.providerProfileId);
-      if (!profile || !profile.models.includes(leaf.providerModel)) continue;
-      const effective = resolveEffectiveModelMetadata(profile, leaf.providerModel);
-      if (!hasKnownContext(effective)) continue;
-      const contract = modelContract(profile, leaf.providerModel);
-      if (
-        !fitsContextManagement(
-          { context: contract.contextLimit, output: contract.outputLimit },
-          contextManagement.compactThreshold
-        )
-      ) {
-        // Computed preset candidates that cannot fit a compaction policy never take down other members or models.
-        if (leaf.fromPreset) continue;
-        throw new Error(
-          `Logical model context management exceeds a route limit: ${logicalModel.id}.`
-        );
-      }
-      knownContracts.push(contract);
-    }
-
-    const families = knownContracts.map((contract) => contract.modelFamilyId);
-    const inputModalities =
-      knownContracts.length > 0 &&
-      knownContracts.every((contract) => contract.inputModalities !== undefined)
-        ? intersectCapabilities(knownContracts.map((contract) => contract.inputModalities!))
-        : undefined;
-    const limits = combineMemberLimits(knownContracts, contextManagement.compactThreshold);
-    const modelParameters = AgentEnvironmentLlmModelParametersSchema.safeParse({
-      contextWindow: limits.context,
-      maxOutputTokens: limits.output,
-      inputModalities,
-      reasoning:
-        knownContracts.length > 0 &&
-        knownContracts.every((contract) => contract.reasoning === true),
-    });
-    if (mode === 'harness' && !modelParameters.success) {
-      throw new Error(`Logical model has incomplete Codex native metadata: ${logicalModel.id}.`);
-    }
+    const harnessRouteState = {
+      available: false,
+      unavailableReason: 'harness_login_authority_pending',
+    } as const;
 
     let presetMeta: ResolvedLogicalModel['preset'];
     let routes: ResolvedLogicalModelRoute[];
@@ -608,25 +533,32 @@ function resolveLogicalModelCatalogForConnection(
         missingPreset: expanded.missingPreset,
         ...(expanded.emptyReason === undefined ? {} : { emptyReason: expanded.emptyReason }),
       };
-      routes = expanded.members.map((member) =>
-        mode === 'harness'
-          ? {
-              id: member.id,
-              providerProfileId: member.providerProfileId,
-              providerModel: member.providerModel,
-              available: false,
-              unavailableReason: 'harness_login_authority_pending',
-            }
-          : {
-              id: member.id,
-              providerProfileId: member.providerProfileId,
-              providerModel: member.providerModel,
-              available: true,
-              unavailableReason: null,
-            }
-      );
+      routes = expanded.members.map((member) => {
+        const profile = providers.get(member.providerProfileId);
+        const unavailableReason =
+          mode === 'harness'
+            ? harnessRouteState.unavailableReason
+            : profile === null
+              ? 'provider_profile_absent'
+              : credentialUnavailableReason(
+                  profile,
+                  subscriptionAccounts,
+                  providerCredentialConfigured
+                );
+        return {
+          id: member.id,
+          providerProfileId: member.providerProfileId,
+          providerModel: member.providerModel,
+          available: mode !== 'harness' && unavailableReason === null,
+          unavailableReason,
+        };
+      });
     } else {
-      routes = logicalModel.routes.map((member) => {
+      const membersToResolve =
+        mode === 'harness'
+          ? selectLayerRouteMembers({ routing, routes: logicalModel.routes })
+          : logicalModel.routes;
+      routes = membersToResolve.map((member) => {
         if (isGatewayLogicalRouteMember(member)) {
           const child = byId.get(member.logicalModelId);
           if (!child) {
@@ -640,11 +572,10 @@ function resolveLogicalModelCatalogForConnection(
               id: member.id,
               logicalModelId: member.logicalModelId,
               target,
-              available: false,
-              unavailableReason: 'harness_login_authority_pending',
+              ...harnessRouteState,
             };
           }
-          const available = hasSelectableAvailableLeaf(target);
+          const available = hasSelectableAvailableLeaf(target, isLogicalModelAllowed);
           return {
             id: member.id,
             logicalModelId: member.logicalModelId,
@@ -659,8 +590,7 @@ function resolveLogicalModelCatalogForConnection(
             id: member.id,
             providerProfileId: member.providerProfileId,
             providerModel: member.providerModel,
-            available: false,
-            unavailableReason: 'harness_login_authority_pending',
+            ...harnessRouteState,
           };
         }
 
@@ -690,24 +620,106 @@ function resolveLogicalModelCatalogForConnection(
       });
     }
 
-    const routing: ResolvedLogicalModelRouting = {
-      strategy: logicalModel.routing?.strategy ?? 'order',
-      ...(logicalModel.routing?.pick === undefined ? {} : { pick: logicalModel.routing.pick }),
-    };
+    const activeLeaves = walkReachableRouteMembers(
+      {
+        id: logicalModel.id,
+        routing,
+        routes,
+        ...(presetMeta === undefined ? {} : { preset: presetMeta }),
+      },
+      { isLogicalModelAllowed }
+    ).contractLeaves;
 
-    const provisional: ResolvedLogicalModel = {
+    if (mode === 'harness' && activeLeaves.length === 0) {
+      throw new Error(
+        logicalModel.routes === 'preset'
+          ? modelPresets === null
+            ? `Preset logical model ${logicalModel.id} cannot resolve because DATA_ROOT/config/model-presets.jsonc is missing.`
+            : `Preset logical model ${logicalModel.id} has no OpenAI Codex profile that matches its preset tier.`
+          : `Logical model has no admitted Codex native mapping: ${logicalModel.id}.`
+      );
+    }
+
+    const nativeIds = new Set<string>();
+    const activeContracts: LeafContract[] = [];
+    for (const leaf of activeLeaves) {
+      const profile = providers.get(leaf.providerProfileId);
+      if (mode === 'harness') {
+        if (
+          !profile ||
+          profile.kind !== 'oauth' ||
+          resolveSubscriptionFamily(profile) !== 'openai-codex' ||
+          !profile.models.includes(leaf.providerModel)
+        ) {
+          throw new Error(
+            `Logical model has no admitted Codex native mapping: ${logicalModel.id}.`
+          );
+        }
+        nativeIds.add(leaf.providerModel);
+      }
+      if (!profile || !profile.models.includes(leaf.providerModel)) continue;
+      if (!hasKnownContext(resolveEffectiveModelMetadata(profile, leaf.providerModel))) continue;
+      const contract = modelContract(profile, leaf.providerModel);
+      if (
+        !fitsContextManagement(
+          { context: contract.contextLimit, output: contract.outputLimit },
+          contextManagement.compactThreshold
+        )
+      ) {
+        throw new Error(
+          `Logical model context management exceeds a route limit: ${logicalModel.id}.`
+        );
+      }
+      activeContracts.push(contract);
+    }
+    if (mode === 'harness' && nativeIds.size !== 1) {
+      throw new Error(`Logical model has an ambiguous Codex native mapping: ${logicalModel.id}.`);
+    }
+
+    const hasContracts = activeContracts.length > 0;
+    const allReasoning = hasContracts && activeContracts.every((c) => c.reasoning === true);
+    const families = activeContracts.map((contract) => contract.modelFamilyId);
+    const declaredInputModalities =
+      hasContracts && activeContracts.every((contract) => contract.inputModalities !== undefined)
+        ? intersectCapabilities(activeContracts.map((contract) => contract.inputModalities!))
+        : undefined;
+    const workerInputModalities = hasContracts
+      ? intersectCapabilities(
+          activeContracts.map((contract) => contract.inputModalities ?? ['text'])
+        )
+      : undefined;
+    const limits = combineMemberLimits(activeContracts, contextManagement.compactThreshold);
+    const modelParameters = AgentEnvironmentLlmModelParametersSchema.safeParse({
+      contextWindow: limits.context,
+      maxOutputTokens: limits.output,
+      inputModalities:
+        workerInputModalities && workerInputModalities.length > 0
+          ? workerInputModalities
+          : undefined,
+      reasoning: allReasoning,
+    });
+    if (mode === 'harness' && !modelParameters.success) {
+      throw new Error(`Logical model has incomplete Codex native metadata: ${logicalModel.id}.`);
+    }
+
+    const reasoningEffortLevels = allReasoning
+      ? REASONING_EFFORT_LEVELS.filter((level) =>
+          activeContracts.every((contract) => contract.reasoningEffortLevels.includes(level))
+        )
+      : undefined;
+
+    const resolved: ResolvedLogicalModel = {
       id: logicalModel.id,
       displayName: logicalModel.displayName,
-      capabilities: intersectCapabilities(knownContracts.map((contract) => contract.capabilities)),
+      capabilities: intersectCapabilities(activeContracts.map((contract) => contract.capabilities)),
       contextManagement,
       contract: {
         context: limits.context ?? null,
         output: limits.output ?? null,
-        inputModalities: inputModalities ?? null,
+        inputModalities: declaredInputModalities ?? null,
         reasoning:
-          knownContracts.length > 0 &&
-          knownContracts.every((contract) => contract.reasoning !== undefined)
-            ? knownContracts.every((contract) => contract.reasoning === true)
+          hasContracts && activeContracts.every((contract) => contract.reasoning !== undefined)
+            ? allReasoning
             : null,
       },
       modelFamilyId:
@@ -715,35 +727,11 @@ function resolveLogicalModelCatalogForConnection(
           ? families[0]!
           : null,
       ...(modelParameters.success ? { modelParameters: modelParameters.data } : {}),
+      ...(reasoningEffortLevels !== undefined ? { reasoningEffortLevels } : {}),
       routing,
       routes,
       ...(presetMeta === undefined ? {} : { preset: presetMeta }),
     };
-
-    const availableLeafContracts =
-      mode === 'harness'
-        ? knownContracts
-        : collectAvailableConcreteLeaves(provisional)
-            .map((leaf) => {
-              const profile = providers.get(leaf.providerProfileId);
-              if (!profile || !profile.models.includes(leaf.providerModel)) return null;
-              const effective = resolveEffectiveModelMetadata(profile, leaf.providerModel);
-              return hasKnownContext(effective) ? modelContract(profile, leaf.providerModel) : null;
-            })
-            .filter((contract): contract is LeafContract => contract !== null);
-
-    const reasoningEffortLevels =
-      availableLeafContracts.length > 0 &&
-      availableLeafContracts.every((contract) => contract.reasoning)
-        ? REASONING_EFFORT_LEVELS.filter((level) =>
-            availableLeafContracts.every((contract) =>
-              contract.reasoningEffortLevels.includes(level)
-            )
-          )
-        : undefined;
-
-    const resolved: ResolvedLogicalModel =
-      reasoningEffortLevels !== undefined ? { ...provisional, reasoningEffortLevels } : provisional;
     resolvedCache.set(logicalModel.id, resolved);
     return resolved;
   };
@@ -798,21 +786,25 @@ export function summarizeGatewayModelSupply(
       providerCredentialConfigured,
       snapshot.modelPresets ?? null
     );
+    const walks = models.map((model) =>
+      walkReachableRouteMembers(model, {
+        isConcreteReady: (route) =>
+          snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !== 'degraded',
+      })
+    );
     const available =
-      snapshot.gatewayConfig.enabled &&
-      models.some((model) =>
-        hasSelectableAvailableLeaf(
-          model,
-          undefined,
-          (route) =>
-            snapshot.providerRegistry.get(route.providerProfileId)?.readiness?.status !== 'degraded'
-        )
-      );
+      snapshot.gatewayConfig.enabled && walks.some((walk) => walk.usableLeaves.length > 0);
     if (available || !snapshot.gatewayConfig.enabled) {
       return { available };
     }
     const emptyPresetReasons = [
-      ...new Set(models.flatMap((model) => collectEmptyPresetReasons(model))),
+      ...new Set(
+        walks.flatMap((walk) =>
+          walk.nodes
+            .map((node) => node.preset?.emptyReason)
+            .filter((reason): reason is string => Boolean(reason))
+        )
+      ),
     ];
     return {
       available: false,
@@ -1061,6 +1053,67 @@ function readMetadataLeaf(metadata: unknown, path: string): unknown {
 }
 
 /**
+ * Returns a plain refusal reason when contributing concrete members of a logical model share
+ * no common input kind or do not accept text input, reusing the single reachable-members walk.
+ * Momentarily away members that still count for a running Worker are named as such.
+ */
+export function workerModelInputRefusal(
+  model: ResolvedLogicalModel,
+  providers: ProviderRegistry,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
+): string | null {
+  const seen = new Set<string>();
+  const entries: {
+    readonly label: string;
+    readonly inputKinds: readonly string[];
+    readonly transient: boolean;
+  }[] = [];
+  for (const route of walkReachableRouteMembers(model, { isLogicalModelAllowed }).contractLeaves) {
+    const key = `${route.providerProfileId}\0${route.providerModel}`;
+    if (seen.has(key)) continue;
+    const profile = providers.get(route.providerProfileId);
+    if (!profile || !profile.models.includes(route.providerModel)) continue;
+    seen.add(key);
+    const effective = resolveEffectiveModelMetadata(profile, route.providerModel);
+    entries.push({
+      label: `${route.providerProfileId}/${route.providerModel}`,
+      inputKinds: effective.modalities?.input ?? ['text'],
+      transient:
+        !route.available && unavailableReasonClass(route.unavailableReason) === 'transient',
+    });
+  }
+  if (entries.length === 0) return null;
+  const commonInputKinds = intersectCapabilities(entries.map((entry) => entry.inputKinds));
+  if (commonInputKinds.includes('text')) return null;
+  const members = entries
+    .map((entry) => {
+      const kinds = entry.inputKinds.length > 0 ? entry.inputKinds.join(', ') : 'none';
+      return `${entry.label} (${entry.transient ? `${kinds}, momentarily away` : kinds})`;
+    })
+    .join(', ');
+  if (commonInputKinds.length === 0) {
+    return entries.length > 1
+      ? `Model ${model.id} cannot start a Worker because its reachable members have no input kinds in common: ${members}.`
+      : `Model ${model.id} cannot start a Worker because its reachable member accepts no input kinds: ${members}.`;
+  }
+  return `Model ${model.id} cannot start a Worker because its reachable members do not accept text input: ${members}.`;
+}
+
+/**
+ * Returns the bounded output cap OpenKit uses for one model that omits `limit.output`,
+ * keeping at least three quarters of its window (or the compaction threshold, bounded by
+ * the shared-window answer headroom) available for input.
+ */
+export function defaultUnstatedOutputLimit(contextLimit: number, compactThreshold: number): number {
+  const sharedReserve = modelOutputReserveTokens(contextLimit, contextLimit) ?? 0;
+  const input = Math.min(
+    contextLimit - sharedReserve,
+    Math.max(compactThreshold, contextLimit - Math.floor(contextLimit / 4))
+  );
+  return Math.min(UNSTATED_MODEL_OUTPUT_TOKENS, contextLimit - input);
+}
+
+/**
  * Returns whether effective metadata includes a sourced positive context limit.
  *
  * @param effective Merged catalog and authored metadata.
@@ -1116,22 +1169,8 @@ export function mergeAdapterCostRates(
   };
 }
 
-/** Closed transcription supply reasons. */
-export type TranscriptionUnavailableReason =
-  | 'provider_profile_absent'
-  | 'provider_model_delisted'
-  | 'provider_not_dispatchable'
-  | 'provider_api_key_missing'
-  | 'subscription_vault_unavailable'
-  | 'subscription_account_absent'
-  | 'subscription_account_logged_out'
-  | 'subscription_account_integrity_unavailable'
-  | 'gateway_disabled'
-  | 'provider_base_url_missing'
-  | 'local_backend_disabled'
-  | 'local_model_not_downloaded'
-  | 'local_backend_starting'
-  | 'local_backend_unhealthy';
+/** Closed transcription supply reasons, shared with `RouteUnavailableReasonSchema`. */
+export type TranscriptionUnavailableReason = RouteUnavailableReason;
 
 /** Resolved transcription chain. Absent when the Gateway file does not declare one. */
 export type ResolvedTranscriptionRoute =
@@ -1383,13 +1422,10 @@ function credentialUnavailableReason(
 /**
  * Derives the one context and output contract that every member can serve.
  *
- * A single member keeps its own limits. Of several, context is the smallest one. A member whose output
- * limit reaches its own context window shares that window between input and output, so its limit says
- * nothing about a separate answer size. When every member shares its window and
- * reserves the same, the contract shares its window too. Otherwise output is the smallest separate limit,
- * or the adapter's default when no such limit is stated.
- * It yields only when it would take the input room of the member with the smallest window: input keeps the
- * compaction threshold and three quarters of that window, but no more than every member keeps alone.
+ * A single member with an explicit output limit keeps its own limits. Otherwise context is the
+ * smallest one; a member whose output limit reaches its own context shares that window, and a
+ * member that states no output limit uses at most `UNSTATED_MODEL_OUTPUT_TOKENS`, bounded by the
+ * input room left after the compaction threshold and three quarters of the smallest window.
  */
 function combineMemberLimits(
   members: readonly Pick<LeafContract, 'contextLimit' | 'outputLimit'>[],
@@ -1397,7 +1433,9 @@ function combineMemberLimits(
 ): { readonly context: number | undefined; readonly output: number | undefined } {
   const context = minimumKnownLimit(members.map((member) => member.contextLimit));
   const output = minimumKnownLimit(members.map((member) => member.outputLimit));
-  if (context === undefined || members.length === 1) return { context, output };
+  if (context === undefined || (members.length === 1 && output !== undefined)) {
+    return { context, output };
+  }
   const separate = members.filter(
     ({ contextLimit, outputLimit }) =>
       contextLimit === null || outputLimit === null || outputLimit < contextLimit
@@ -1414,7 +1452,15 @@ function combineMemberLimits(
   )
     return { context, output: context };
   const separateOutput =
-    minimumKnownLimit(separate.map((member) => member.outputLimit)) ?? UNSTATED_MODEL_OUTPUT_TOKENS;
+    minimumKnownLimit(
+      separate.map(
+        ({ contextLimit, outputLimit }) =>
+          outputLimit ??
+          (contextLimit !== null
+            ? defaultUnstatedOutputLimit(contextLimit, compactThreshold)
+            : UNSTATED_MODEL_OUTPUT_TOKENS)
+      )
+    ) ?? UNSTATED_MODEL_OUTPUT_TOKENS;
   const inputOfEachMember = members.flatMap(({ contextLimit, outputLimit }) =>
     contextLimit === null
       ? []
@@ -1437,7 +1483,7 @@ function minimumKnownLimit(limits: readonly (number | null | undefined)[]): numb
 
 function intersectCapabilities(capabilitySets: readonly (readonly string[])[]): string[] {
   const [first, ...rest] = capabilitySets;
-  return (first ?? []).filter((capability) =>
+  return [...new Set(first ?? [])].filter((capability) =>
     rest.every((capabilities) => capabilities.includes(capability))
   );
 }

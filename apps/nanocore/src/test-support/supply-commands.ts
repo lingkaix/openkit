@@ -10,7 +10,9 @@ export function supplyCommands(workspaceId: string) {
     const base = publishedInput(published, {
       workspaceId,
       expectedRevision: 100_000,
-      ...(id === 'vault.provider-api-key-set' ? { providerId: 'openai', apiKey: 'fixture' } : {}),
+      ...(id === 'vault.provider-api-key-set'
+        ? { providerId: 'openai', expectedSecretRef: null, apiKey: 'fixture' }
+        : {}),
       ...(id === 'catalog.plugin-import'
         ? {
             tree: [

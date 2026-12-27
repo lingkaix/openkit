@@ -740,7 +740,7 @@ async function writeOneDerivedText(
       },
     });
   } catch (error) {
-    if (signal.aborted) throw signal.reason ?? error;
+    signal.throwIfAborted();
     if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
       throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.', {
         cause: error,
@@ -798,7 +798,7 @@ async function writeDerivedTexts(
       await writeOneDerivedText(request.directory, file, request.deadlineAt, signal);
       results.push({ ok: true });
     } catch (error) {
-      if (signal.aborted) throw signal.reason ?? error;
+      signal.throwIfAborted();
       if (error instanceof WorkerTaskError && error.code === 'storage_capacity_unavailable') {
         results.push({ ok: false, code: 'storage_capacity_unavailable' });
       } else {
@@ -1731,7 +1731,7 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
         });
         return { bytes: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength) };
       } catch (error) {
-        if (!request.mutating && signal.aborted) throw signal.reason ?? error;
+        if (!request.mutating) signal.throwIfAborted();
         logRedactedErrorCause('notebook_git_plumbing_failed', error);
         throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.', {
           cause: error,
@@ -1750,7 +1750,7 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
         });
         return { commits: Object.fromEntries(commits) };
       } catch (error) {
-        if (signal.aborted) throw signal.reason ?? error;
+        signal.throwIfAborted();
         logRedactedErrorCause('notebook_git_plumbing_failed', error);
         throw new WorkerTaskError('recovery_required', 'Notebook Git history walk failed.', {
           cause: error,

@@ -95,7 +95,13 @@ describe('an outside agent of a person', () => {
     async (mode) => {
       const { token } = await issue(shared, own());
       const agent = await connect(shared, token, mode);
-      expect(agent.client.getInstructions()).toMatch(/Skills/);
+      const instructions = agent.client.getInstructions() ?? '';
+      expect(instructions).toMatch(/Skills/);
+      expect(instructions).toContain('openkit_guide');
+      expect(instructions).toContain('knowledge.ask');
+      expect(instructions).toContain('visible to the team');
+      expect(instructions).toContain('read-only connection cannot record');
+      expect(instructions.length).toBeLessThan(700);
       const { tools } = await agent.client.listTools();
       expect(tools.map(({ name }) => name)).toEqual([
         'openkit_search',
@@ -107,7 +113,10 @@ describe('an outside agent of a person', () => {
           .filter(([, { remoteMcp }]) => remoteMcp === 'native')
           .map(([id]) => operationToolName(id)),
       ]);
-      expect((await agent.use('openkit_guide')).texts[0]).toContain('task_start');
+      const guideText = (await agent.use('openkit_guide')).texts[0] ?? '';
+      expect(guideText).toContain('task_start');
+      expect(guideText).toContain('Answer from team Knowledge');
+      expect(guideText).toContain('Find recorded work in a later session');
 
       const { workspaceId } = team;
       const { answer: listed } = await agent.use('workspace_list');

@@ -1214,7 +1214,11 @@ test('the catalog projects the bearer-reachable Workspace sharing subset', async
       'secret stdin'
     );
   }
-  const providerInput = { providerId: 'provider-b6', apiKey: 'synthetic-b6-key' };
+  const providerInput = {
+    providerId: 'provider-b6',
+    expectedSecretRef: null,
+    apiKey: 'synthetic-b6-key',
+  };
   const providerSchema = operationCatalog.find(
     (entry) => entry.id === 'vault.provider-api-key-set'
   )?.inputSchema;
@@ -4371,7 +4375,11 @@ test('the bundled CLI keeps discovery, typed failures, and local aborts truthful
       OPENKIT_NANOCORE_URL: 'http://secret-redaction.example',
       OPENKIT_NANOCORE_TOKEN: '',
     },
-    JSON.stringify({ providerId: 'redaction-fixture', apiKey: masterKeyBase64 }),
+    JSON.stringify({
+      providerId: 'redaction-fixture',
+      expectedSecretRef: null,
+      apiKey: masterKeyBase64,
+    }),
     [
       commandResponseModule(422, {
         code: 'vault_key_rejected',

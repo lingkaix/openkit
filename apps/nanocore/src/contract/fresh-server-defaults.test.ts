@@ -304,6 +304,12 @@ const NO_CORE_SUPPLY =
 const CONNECT_PROVIDER =
   'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.';
 
+async function xaiSecretRef(dataRoot: string): Promise<string> {
+  return parse(
+    await readFile(join(dataRoot, 'config/providers/xai-grok-default.provider.jsonc'), 'utf8')
+  ).secretRef;
+}
+
 describe('fresh server defaults (Standard 9)', () => {
   it('keeps a deleted supplied provider absent across restart and accepts a new connection', async () => {
     const { core, dataRoot, admin, operator } = await openFreshServer();
@@ -315,7 +321,11 @@ describe('fresh server defaults (Standard 9)', () => {
       ok(
         await server.call(
           'vault.provider-api-key-set',
-          { providerId: 'openrouter', apiKey },
+          {
+            providerId: 'openrouter',
+            expectedSecretRef: parse(await readFile(path, 'utf8')).secretRef,
+            apiKey,
+          },
           operator
         )
       );
@@ -417,7 +427,7 @@ describe('fresh server defaults (Standard 9)', () => {
     ok(
       await core.call(
         'vault.provider-api-key-set',
-        { providerId: 'xai', apiKey: secretKey },
+        { providerId: 'xai', expectedSecretRef: await xaiSecretRef(dataRoot), apiKey: secretKey },
         operator
       )
     );
@@ -633,7 +643,11 @@ describe('fresh server defaults (Standard 9)', () => {
     ok(
       await core.call(
         'vault.provider-api-key-set',
-        { providerId: 'xai', apiKey: `fixture-fresh-worker-key-${randomBytes(8).toString('hex')}` },
+        {
+          providerId: 'xai',
+          expectedSecretRef: await xaiSecretRef(dataRoot),
+          apiKey: `fixture-fresh-worker-key-${randomBytes(8).toString('hex')}`,
+        },
         operator
       )
     );
@@ -817,7 +831,7 @@ describe('fresh server defaults (Standard 9)', () => {
       ok(
         await core.call(
           'vault.provider-api-key-set',
-          { providerId: 'xai', apiKey: secretKey },
+          { providerId: 'xai', expectedSecretRef: await xaiSecretRef(dataRoot), apiKey: secretKey },
           operator
         )
       );
@@ -874,7 +888,7 @@ describe('fresh server defaults (Standard 9)', () => {
       ok(
         await core.call(
           'vault.provider-api-key-set',
-          { providerId: 'xai', apiKey: secretKey },
+          { providerId: 'xai', expectedSecretRef: await xaiSecretRef(dataRoot), apiKey: secretKey },
           operator
         )
       );
@@ -962,6 +976,7 @@ describe('fresh server defaults (Standard 9)', () => {
           'vault.provider-api-key-set',
           {
             providerId: 'xai',
+            expectedSecretRef: await xaiSecretRef(dataRoot),
             apiKey: `fixture-${randomBytes(8).toString('hex')}`,
           },
           operator
