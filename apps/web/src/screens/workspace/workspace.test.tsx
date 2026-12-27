@@ -13,6 +13,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
@@ -3127,9 +3128,14 @@ describe('Needs you (board 07)', () => {
       expect(screen.queryByRole('link', { name: 'Open thread' })).not.toBeInTheDocument();
     });
 
-    it.each(['desktop', 'phone'] as const)(
-      'shows first-use guidance from the signed-in personal-only %s landing',
-      async (layout) => {
+    it.each([
+      ['desktop', 'administrator'],
+      ['phone', 'administrator'],
+      ['desktop', 'member'],
+      ['phone', 'member'],
+    ] as const)(
+      'shows first-use guidance from the signed-in personal-only %s landing as %s',
+      async (layout, role) => {
         const originalMatchMedia = window.matchMedia;
         if (layout === 'phone') {
           window.matchMedia = ((query: string) => ({
@@ -3146,17 +3152,11 @@ describe('Needs you (board 07)', () => {
         try {
           const personal = { ...WORKSPACE_A, kind: 'personal' as const, name: 'Quick Chat' };
           const user = userEvent.setup();
-          renderApp(
-            '/',
-            makeClient({
-              operations: {
-                'workspace.list': vi.fn().mockResolvedValue(admissions([personal])),
-              },
-            })
-          );
+          const client = welcomeClient(role, admissions([personal]));
+          renderApp('/', client);
           const welcome = await screen.findByRole('link', { name: 'Welcome' });
           await user.click(welcome);
-          expect(await screen.findByText('Create a Worker agent')).toBeInTheDocument();
+          await expectWelcome(client, role);
         } finally {
           window.matchMedia = originalMatchMedia;
         }
@@ -7794,7 +7794,95 @@ describe('Knowledge (board 14)', () => {
   });
 });
 
+function welcomeClient(role: 'administrator' | 'member', workspaces: { items: unknown[] }) {
+  return makeClient({
+    operations: {
+      'workspace.list': vi.fn().mockResolvedValue(workspaces),
+      'credential.list': vi.fn().mockResolvedValue({
+        items: [],
+        canManageServerCredentials: role === 'administrator',
+        canManageOperationsDelegation: false,
+      }),
+      'runtime.file-create': vi.fn(),
+    },
+  });
+}
+
+async function expectWelcome(client: CoreClient, role: 'administrator' | 'member') {
+  const main = await screen.findByRole('main', { name: 'Workspace' });
+  const page = within(main);
+  const create = await page.findByRole('link', { name: 'Create workspace' });
+  expect(create).toHaveAttribute('href', '/settings/workspaces/new');
+  expect(page.getByRole('heading', { name: 'Set up OpenKit' })).toBeInTheDocument();
+  expect(main).toHaveTextContent('OpenKit is reachable');
+  expect(main).toHaveTextContent('Create your first workspace');
+  expect(page.queryByText(/^Ready$/i)).not.toBeInTheDocument();
+  expect(main).not.toHaveTextContent(/ready for real work|Agent runtime connected/i);
+  expect(main).not.toHaveTextContent(
+    /Create a Worker agent|runtime\.file-create|create (?:a|an|the) (?:Agent manifest|agent file)/i
+  );
+  expect(client.operations['runtime.file-create']).not.toHaveBeenCalled();
+
+  // The first Task path connects a provider and Host before activating the shipped environment.
+  for (const step of [
+    'Connect an AI provider',
+    'Connect a Host',
+    'Prepare and activate the Worker environment',
+    'agents/pi.agent.jsonc',
+  ]) {
+    if (role === 'administrator') expect(main).toHaveTextContent(step);
+    else expect(main).not.toHaveTextContent(step);
+  }
+  const links = page.getAllByRole('link');
+  if (role === 'member') {
+    expect(links).toHaveLength(1);
+    expect(main).not.toHaveTextContent(/Prepare candidate|Review activation|Activate candidate/);
+    return;
+  }
+
+  expect(links.map((link) => link.getAttribute('href'))).toEqual([
+    '/settings/gateway',
+    '/settings/hosts',
+    '/settings/administration',
+    '/settings/workspaces/new',
+  ]);
+  expect(links[0]).toHaveAccessibleName('Models and providers');
+  expect(links[1]).toHaveAccessibleName('Hosts');
+  expect(links[2]).toHaveAccessibleName('Open Administration');
+  expect(main).toHaveTextContent(/Prepare candidate.*Review activation.*Activate candidate/);
+}
+
 describe('First run (board 18)', () => {
+  it('keeps the four administrator links during refresh and removes them on a change of access', async () => {
+    const client = welcomeClient('administrator', { items: [] });
+    const queries = renderApp('/first-run', client);
+    await expectWelcome(client, 'administrator');
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    const links = within(main).getAllByRole('link');
+    const member = {
+      items: [],
+      canManageServerCredentials: false,
+      canManageOperationsDelegation: false,
+    };
+    let finish!: () => void;
+    const refresh = new Promise<typeof member>((resolve) => {
+      finish = () => resolve(member);
+    });
+    vi.mocked(client.operations['credential.list']).mockReturnValueOnce(refresh);
+    await act(async () => {
+      void queries.invalidateQueries({ queryKey: credentialsKey });
+    });
+    await waitFor(() => expect(queries.isFetching({ queryKey: credentialsKey })).toBe(1));
+    expect(within(main).getAllByRole('link')).toEqual(links);
+    expect(main).toHaveTextContent(
+      /Settings → Configuration.*defaults\.defaultAgentId.*agent_pi.*server\.jsonc/
+    );
+    await act(async () => finish());
+    await waitFor(() => expect(within(main).getAllByRole('link')).toHaveLength(1));
+    await expectWelcome(client, 'member');
+    expect(main).not.toHaveTextContent('defaults.defaultAgentId');
+  });
+
   it('shows a connect error with retry when the runtime is unreachable', async () => {
     const user = userEvent.setup();
     const meta = vi
@@ -7826,34 +7914,14 @@ describe('First run (board 18)', () => {
     await waitFor(() => expect(meta.mock.calls.length).toBeGreaterThan(2));
   });
 
-  it('shows welcome guidance when connected with no workspaces', async () => {
-    const client = makeClient({
-      operations: {
-        'workspace.list': vi.fn().mockResolvedValue({
-          items: [].map((workspace) => ({
-            membershipStatus: 'active' as const,
-            accessCause: 'membership' as const,
-            workspace,
-            isOwner: true,
-            membershipRevision: 1,
-            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-            registryRevision: 1,
-          })),
-        }),
-      },
-    });
-    renderApp('/first-run', client);
-    expect(await screen.findByText(/Your agent team/i)).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /Create workspace/i })).toHaveAttribute(
-      'href',
-      '/settings/workspaces/new'
-    );
-    expect(screen.getByText('Create a Worker agent')).toBeInTheDocument();
-    expect(screen.getAllByRole('link', { name: /Open Administration/i })[0]).toHaveAttribute(
-      'href',
-      '/settings/administration'
-    );
-  });
+  it.each(['administrator', 'member'] as const)(
+    'shows welcome guidance when connected with no workspaces as %s',
+    async (role) => {
+      const client = welcomeClient(role, { items: [] });
+      renderApp('/first-run', client);
+      await expectWelcome(client, role);
+    }
+  );
 
   it('offers a calm ready path when a workspace already exists', async () => {
     renderApp('/first-run', makeClient());

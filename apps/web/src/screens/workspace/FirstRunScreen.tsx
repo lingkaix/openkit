@@ -1,4 +1,3 @@
-import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import {
@@ -9,16 +8,11 @@ import {
   Page,
   PageHeader,
   Skeleton,
-  StatusLight,
 } from '../../primitives';
+import { useAccountCredentials } from '../account/session';
 import { useWorkspaces } from './data';
 
-/**
- * First-run welcome (WP-6, board 18) — the app-level empty / onboarding state.
- *
- * Surfaces connect/runtime readiness with retry, then workspace creation. When a
- * workspace already exists, offers a short "you're set" path back to Needs you.
- */
+/** The connection probe establishes reachability, not whether a Worker can run. */
 export function FirstRunScreen() {
   const { connected, checking, failed, retry } = useConnection();
   const workspaces = useWorkspaces();
@@ -52,7 +46,7 @@ export function FirstRunScreen() {
   if (workspaces.isError) {
     return (
       <Page>
-        <PageHeader eyebrow="Welcome" title="Your agent team, ready for real work" />
+        <PageHeader eyebrow="Welcome" title="Set up OpenKit" />
         <InlineAlert
           message="Couldn't load workspaces."
           onRetry={() => void workspaces.refetch()}
@@ -92,77 +86,84 @@ export function FirstRunScreen() {
 
   return (
     <Page>
-      <PageHeader
-        eyebrow="Welcome"
-        title="Your agent team, ready for real work"
-        subtitle="Delegate work, watch it move, step in when it matters. A few small things first."
-      />
-
-      <Card className="flex flex-col gap-0 p-0">
-        <SetupRow
-          done
-          title="Agent runtime connected"
-          help="Local NanoCore is reachable."
-          trailing={<StatusLight tone="positive">Ready</StatusLight>}
-        />
-        <SetupRow
-          step={2}
-          title="Create your first workspace"
-          help="A workspace holds the threads, files, and knowledge for one area of work."
-          trailing={
-            <Link
-              to="/settings/workspaces/new"
-              className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-            >
-              Create workspace
-            </Link>
-          }
-        />
-        <SetupRow
-          step={3}
-          title="Create a Worker agent"
-          help="In the private administration conversation, create the Agent manifest with runtime.file-create, prepare that exact file revision, then activate the Worker agent in Administration."
-          trailing={
-            <Link
-              to="/settings/administration"
-              className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-            >
-              Open Administration
-            </Link>
-          }
-        />
-      </Card>
+      <PageHeader eyebrow="Welcome" title="Set up OpenKit" subtitle="OpenKit is reachable." />
+      <SetupSteps />
     </Page>
   );
 }
 
-function SetupRow({
-  step,
-  done,
-  title,
-  help,
-  trailing,
-}: {
-  step?: number;
-  done?: boolean;
-  title: string;
-  help: string;
-  trailing: ReactNode;
-}) {
+const administratorSteps = [
+  {
+    title: 'Connect an AI provider',
+    help: 'Choose a provider and save its API key to use its models.',
+    to: '/settings/gateway',
+    link: 'Models and providers',
+  },
+  {
+    title: 'Connect a Host',
+    help: 'Enroll a Host, then ask the operator to connect it so Workers can run there.',
+    to: '/settings/hosts',
+    link: 'Hosts',
+  },
+  {
+    title: 'Prepare and activate the Worker environment',
+    help: 'Start the private conversation in Administration. In Server Agent configuration, choose agents/pi.agent.jsonc and select Prepare candidate. When preparation succeeds, select Review activation. Check the change before you select Activate candidate. If New Task has no default Worker, open Settings → Configuration, set defaults.defaultAgentId to agent_pi in server.jsonc, then save and apply the configuration.',
+    to: '/settings/administration',
+    link: 'Open Administration',
+  },
+];
+
+const workspaceStep = {
+  title: 'Create your first workspace',
+  help: 'Give the Workspace a name. You can start a Task from its menu.',
+  to: '/settings/workspaces/new',
+  link: 'Create workspace',
+};
+
+function SetupSteps() {
+  const { inventory } = useAccountCredentials(true);
+  if (inventory.isPending) return <Skeleton lines={4} />;
+  const steps =
+    !inventory.isError && inventory.data?.canManageServerCredentials
+      ? [...administratorSteps, workspaceStep]
+      : [workspaceStep];
   return (
-    <div className="flex items-center gap-3 border-b border-separator px-4 py-3 last:border-b-0">
-      <span
-        className={`flex size-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
-          done ? 'bg-positive-bg text-positive-fg' : 'bg-sunken text-fg-muted'
-        }`}
-      >
-        {done ? '✓' : step}
-      </span>
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-bold text-fg-strong">{title}</p>
-        <p className="text-xs text-fg-muted">{help}</p>
-      </div>
-      {trailing}
-    </div>
+    <>
+      {inventory.isError ? (
+        <InlineAlert
+          message="Couldn't check your access to server settings."
+          onRetry={() => void inventory.refetch()}
+        />
+      ) : null}
+      <Card>
+        <ol>
+          {steps.map(({ title, help, to, link }, index) => (
+            <li
+              key={to}
+              className="flex items-start gap-3 border-b border-separator py-3 first:pt-0 last:border-b-0 last:pb-0"
+            >
+              <span
+                aria-hidden="true"
+                className="flex size-7 shrink-0 items-center justify-center rounded-full bg-sunken text-xs font-bold text-fg-muted"
+              >
+                {index + 1}
+              </span>
+              <div className="flex min-w-0 flex-1 flex-col items-start gap-3 min-[800px]:flex-row min-[800px]:items-center">
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-bold text-fg-strong">{title}</p>
+                  <p className="text-xs text-fg-muted">{help}</p>
+                </div>
+                <Link
+                  to={to}
+                  className="inline-flex h-7 shrink-0 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                >
+                  {link}
+                </Link>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </Card>
+    </>
   );
 }

@@ -39,6 +39,8 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 `src/screens/automations/` shows the author and the person a schedule runs for. When a refresh hides the Thread, the timing editor remains available and the row closes its history.
 
+`src/screens/workspace/FirstRunScreen.tsx` shows the Workspace creation link and adds server setup steps only for a current administrator. The connection check confirms OpenKit is reachable, not that a Worker can run.
+
 ## Add or change something
 
 - The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
