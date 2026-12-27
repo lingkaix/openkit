@@ -156,7 +156,9 @@ export class Incoming {
     if (generation === null) return later;
     const current = this.files.configuration.channels.find((c) => c.id === target.id);
     if (
-      current?.state !== 'open' ||
+      !current ||
+      !isProgramChannel(current) ||
+      current.state !== 'open' ||
       current.binding !== target.binding ||
       current.since !== target.since
     )

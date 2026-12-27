@@ -5,13 +5,14 @@ import { dirname, join } from 'node:path';
 import { createChannelHost, type Manage, type ManagementCalls } from '@openkit/channels';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
 import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { createChannelManagementModule } from '../composition/channel-management.js';
+import * as sources from '../composition/channel-message-sources.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
@@ -86,7 +87,10 @@ function issueDesktopGrant(userId: string) {
   };
 }
 
-function setupHarness(onManage?: (op: keyof ManagementCalls) => Promise<void> | void) {
+function setupHarness(
+  onManage?: (op: keyof ManagementCalls) => Promise<void> | void,
+  beforeManage?: (op: keyof ManagementCalls) => Promise<void> | void
+) {
   const hostRoot = mkdtempSync(join(tmpdir(), 'channel-desktop-delivery-'));
   tempDirs.push(hostRoot);
   channelHost = createChannelHost(hostRoot, {
@@ -100,6 +104,7 @@ function setupHarness(onManage?: (op: keyof ManagementCalls) => Promise<void> | 
   });
   const baseManage = channelHost.manage;
   const wrappedManage: Manage = async (op, input) => {
+    await beforeManage?.(op);
     const result = await baseManage(op, input);
     await onManage?.(op);
     return result;
@@ -127,7 +132,12 @@ function setupHarness(onManage?: (op: keyof ManagementCalls) => Promise<void> | 
     actor: { kind: 'session', userId: PEER },
   };
 
-  async function confirmPair(grantOwnerId: string, grantPeerId: string, sendLimit = 5) {
+  async function preparePair(
+    grantOwnerId: string,
+    grantPeerId: string,
+    sendLimit: number,
+    replacesId?: string
+  ) {
     const { offer } = await invoke(
       'channel.pair-propose',
       {
@@ -135,6 +145,7 @@ function setupHarness(onManage?: (op: keyof ManagementCalls) => Promise<void> | 
         grantId: grantOwnerId,
         peerUserId: PEER,
         sendLimit,
+        ...(replacesId ? { replacesId } : {}),
       },
       asOwner
     );
@@ -151,26 +162,180 @@ function setupHarness(onManage?: (op: keyof ManagementCalls) => Promise<void> | 
       },
       asPeer
     );
-    const { pair } = await invoke(
-      'channel.pair-confirm',
-      {
-        id: offer.id,
-        binding: offer.binding,
-        workspaceId: fixture.workspaceId,
-        grantId: grantOwnerId,
-        peerUserId: PEER,
-        peerGrantId: grantPeerId,
-        sendLimit,
-      },
-      asOwner
-    );
-    return pair;
+    return () =>
+      invoke(
+        'channel.pair-confirm',
+        {
+          id: offer.id,
+          binding: offer.binding,
+          workspaceId: fixture.workspaceId,
+          grantId: grantOwnerId,
+          peerUserId: PEER,
+          peerGrantId: grantPeerId,
+          sendLimit,
+        },
+        asOwner
+      );
   }
 
-  return { invoke, confirmPair, manage: baseManage, hostRoot };
+  async function confirmPair(grantOwnerId: string, grantPeerId: string, sendLimit = 5) {
+    const confirm = await preparePair(grantOwnerId, grantPeerId, sendLimit);
+    return (await confirm()).pair;
+  }
+
+  return {
+    invoke,
+    preparePair,
+    confirmPair,
+    manage: baseManage,
+    hostRoot,
+    reconcile: module.reconcile,
+  };
 }
 
 describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () => {
+  it('does not discard a staged body when a program account changes before acceptance (A-STO-23)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    let observed = false;
+    const harness = setupHarness(undefined, async (op) => {
+      if (op !== 'message-accept') return;
+      expect(
+        fixture.workspace.prepare('SELECT body_text FROM channel_message_sources').get()
+      ).toEqual({ body_text: 'Staged body' });
+      // The program endpoint invokes the same reconciliation when an account changes.
+      await harness.reconcile();
+      observed = true;
+    });
+    const pair = await harness.confirmPair(a.tokenId, b.tokenId);
+    const sent = await harness.invoke(
+      'channel.send',
+      { channelId: pair.id, text: 'Staged body', requestId: randomUUID() },
+      a.ctx
+    );
+    expect(observed).toBe(true);
+    const delivery = await harness.invoke('channel.receive', { channelId: pair.id }, b.ctx);
+    expect(delivery.messages).toMatchObject([{ messageId: sent.messageId, text: 'Staged body' }]);
+  });
+
+  it('reports an unknown removal even if deletion committed before its reply was lost (A-STO-23)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    const { invoke, confirmPair } = setupHarness();
+    const { id } = await confirmPair(a.tokenId, b.tokenId);
+    await invoke(
+      'channel.send',
+      { channelId: id, text: 'Temporary text', requestId: randomUUID() },
+      a.ctx
+    );
+    const original = sources.deleteChannelMessageSourcesForPair;
+    let removed = 0;
+    const lost = vi
+      .spyOn(sources, 'deleteChannelMessageSourcesForPair')
+      .mockImplementationOnce(async (...args) => {
+        removed = await original(...args);
+        throw new Error('Lost removal reply');
+      });
+    try {
+      await expect(
+        invoke(
+          'channel.pair-close',
+          { id },
+          { kind: 'public', actor: { kind: 'session', userId: PEER } }
+        )
+      ).rejects.toMatchObject({ status: 503, code: 'channel_text_removal_unknown' });
+      expect(removed).toBe(1);
+      await expect(invoke('channel.receive', { channelId: id }, b.ctx)).rejects.toMatchObject({
+        status: 404,
+      });
+    } finally {
+      lost.mockRestore();
+    }
+  });
+
+  it('keeps both source states and the original Token when a new end is confirmed after two sends (A-COM-39)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    const other = issueDesktopGrant(PEER);
+    const { invoke, confirmPair, preparePair, manage } = setupHarness();
+    const pair = await confirmPair(a.tokenId, b.tokenId, 2);
+    const confirm = await preparePair(a.tokenId, other.tokenId, 3, pair.id);
+    const channelId = pair.id;
+    const send = (text: string, grant: typeof a) =>
+      invoke('channel.send', { channelId, text, requestId: randomUUID() }, grant.ctx);
+    const first = await send('First body', a);
+    const page = await invoke('channel.receive', { channelId }, b.ctx);
+    expect(page.messages[0]?.messageId).toBe(first.messageId);
+    const second = await send('Second body', b);
+    const sources = () =>
+      fixture.workspace
+        .prepare('SELECT source_id,body_text FROM channel_message_sources ORDER BY body_text')
+        .all();
+    const authority = () =>
+      fixture.core
+        .prepare(
+          'SELECT token_id,status,principal_ref_json FROM openkit_access_tokens WHERE principal_ref_json IS NOT NULL ORDER BY token_id'
+        )
+        .all();
+    const prior = authority();
+    expect(prior).toHaveLength(1);
+    await expect(confirm()).rejects.toMatchObject({
+      status: 409,
+      code: 'channel_messages_pending',
+      details: { uncollected: 1, unknown: 1 },
+    });
+    expect(authority()).toEqual(prior);
+    expect(sources()).toEqual([
+      { source_id: first.messageId, body_text: 'First body' },
+      { source_id: second.messageId, body_text: 'Second body' },
+    ]);
+    expect(await manage('pair-usage', { id: channelId, binding: pair.binding })).toEqual({
+      used: 2,
+      uncertain: 1,
+    });
+    const again = await invoke('channel.receive', { channelId }, b.ctx);
+    expect(again.messages).toEqual([]);
+    expect(again.uncertain).toBe(1);
+  });
+
+  it('cannot accept an old-binding send between replacement preparation and publication (A-COM-39)', async () => {
+    const a = issueDesktopGrant(OWNER);
+    const b = issueDesktopGrant(PEER);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<void>();
+    let replacing = false;
+    const { invoke, confirmPair, preparePair, manage } = setupHarness(async (op) => {
+      if (!replacing) return;
+      if (op === 'pair-offer-prepare-confirm') {
+        entered.resolve();
+        await release.promise;
+      }
+      if (op === 'configuration') read.resolve();
+    });
+    const pair = await confirmPair(a.tokenId, b.tokenId, 2);
+    const confirm = await preparePair(a.tokenId, b.tokenId, 4, pair.id);
+    replacing = true;
+    const renewed = confirm();
+    await entered.promise;
+    const send = invoke(
+      'channel.send',
+      { channelId: pair.id, text: 'Earlier binding', requestId: randomUUID() },
+      a.ctx
+    );
+    try {
+      await read.promise;
+    } finally {
+      release.resolve();
+    }
+    await expect(send).rejects.toMatchObject({ code: 'channel_changed' });
+    expect((await renewed).pair).toMatchObject({ used: 0, remaining: 4 });
+    expect(await manage('message-retained', null)).toEqual([]);
+    expect(
+      fixture.workspace.prepare('SELECT count(*) AS n FROM channel_message_sources').get()
+    ).toEqual({ n: 0 });
+  });
+
   it('refuses disclosure, marks claimed page refused, and deletes SQLite text when reader grant is withdrawn right after claim', async () => {
     const grantA = issueDesktopGrant(OWNER);
     const grantB = issueDesktopGrant(PEER);

@@ -25479,6 +25479,15 @@
                     "paused"
                   ]
                 },
+                "pausedBy": {
+                  "type": "string",
+                  "enum": [
+                    "neither",
+                    "you",
+                    "peer",
+                    "both"
+                  ]
+                },
                 "sendLimit": {
                   "type": "integer",
                   "exclusiveMinimum": 0,
@@ -25530,6 +25539,7 @@
                 "workspaceId",
                 "ends",
                 "state",
+                "pausedBy",
                 "sendLimit",
                 "used",
                 "remaining",
@@ -26075,6 +26085,15 @@
                   "paused"
                 ]
               },
+              "pausedBy": {
+                "type": "string",
+                "enum": [
+                  "neither",
+                  "you",
+                  "peer",
+                  "both"
+                ]
+              },
               "sendLimit": {
                 "type": "integer",
                 "exclusiveMinimum": 0,
@@ -26126,6 +26145,7 @@
               "workspaceId",
               "ends",
               "state",
+              "pausedBy",
               "sendLimit",
               "used",
               "remaining",
@@ -26261,6 +26281,15 @@
                   "paused"
                 ]
               },
+              "pausedBy": {
+                "type": "string",
+                "enum": [
+                  "neither",
+                  "you",
+                  "peer",
+                  "both"
+                ]
+              },
               "sendLimit": {
                 "type": "integer",
                 "exclusiveMinimum": 0,
@@ -26312,6 +26341,7 @@
               "workspaceId",
               "ends",
               "state",
+              "pausedBy",
               "sendLimit",
               "used",
               "remaining",
@@ -210139,5 +210169,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:c6834f1a25b9c91252ea57b41457be52e8fb09ad68d793931dd4f9c9d10be376"
+  "x-openkit-source-digest": "sha256:a1cb6f2202b407f34a72f5444f5d1213db529f6bb834963b7449f67df8430073"
 }

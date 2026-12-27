@@ -31,6 +31,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   deleteChannelMessageSources,
   deleteChannelMessageSourcesForPair,
+  hasChannelMessageSourcesForPair,
   readChannelMessageSources,
   stageChannelMessageSource,
 } from './channel-message-sources.js';
@@ -61,8 +62,23 @@ const notFound = (message = 'This Channel pair does not exist.') =>
 const changed = (message = 'This Channel pair changed meanwhile. Look at it and try again.') =>
   new OperationError('channel_changed', message, 409);
 
-function mapDesktopProblem(problem: DesktopProblem['refused']): OperationError {
-  switch (problem) {
+function mapDesktopProblem(problem: DesktopProblem): OperationError {
+  switch (problem.refused) {
+    case 'paused':
+      return new OperationError(
+        'channel_pair_paused',
+        'A member has paused this pair. Each member who paused it must resume it before either end or the send limit can change.',
+        409
+      );
+    case 'pending': {
+      const { uncollected, unknown } = problem;
+      return new OperationError(
+        'channel_messages_pending',
+        `Messages not collected: ${uncollected}. Deliveries with unknown outcomes: ${unknown}. Collect and acknowledge the messages, or close this pair and set it up again.`,
+        409,
+        { details: { uncollected, unknown } }
+      );
+    }
     case 'not-found':
       return notFound();
     case 'waiting':
@@ -84,7 +100,7 @@ function mapDesktopProblem(problem: DesktopProblem['refused']): OperationError {
 
 function unwrapDesktop<T>(result: T | DesktopProblem): T {
   if (typeof result === 'object' && result !== null && 'refused' in result) {
-    throw mapDesktopProblem(result.refused);
+    throw mapDesktopProblem(result);
   }
   return result;
 }
@@ -165,7 +181,15 @@ export function createDesktopPairOperations({
   settle,
 }: DesktopPairDeps) {
   const sendLocks = new Map<string, Promise<unknown>>();
-  const receiveQueues = new Map<string, Promise<unknown>>();
+  // Keep the confirmed binding stable from the pending-message check through Token and file publication.
+  const pairQueues = new Map<string, Promise<unknown>>();
+  function changePair<T>(
+    id: string,
+    context: AdmittedOperationContext,
+    work: (actor: Actor) => Promise<T>
+  ) {
+    return serialize(pairQueues, id, () => change(context, work));
+  }
 
   function serialize<T>(map: Map<string, Promise<unknown>>, key: string, work: () => Promise<T>) {
     const prev = map.get(key) ?? Promise.resolve();
@@ -327,6 +351,7 @@ export function createDesktopPairOperations({
       return { ok: false, definitive: false, status: 403, message: REFUSED_WORKSPACE };
     }
     const [end0, end1] = pair.ends;
+    const target = await workspaceTarget(dataRoot, workspaceId, { access, signal });
     const tokens = await readChannelTokens(dataRoot, { owner: pair.owner, channel: pair.id });
     const now = new Date();
     const tokenAuth = desktopTokenAuthority(pair, tokens, now);
@@ -368,8 +393,26 @@ export function createDesktopPairOperations({
       };
     }
 
-    const target = await workspaceTarget(dataRoot, workspaceId, { access, signal });
+    signal?.throwIfAborted();
     return { ok: true, generation: target.generation };
+  }
+
+  async function memberEnd(pair: DesktopPair, actor: Actor) {
+    const end = pair.ends.find((e) => e.user === actor.userId);
+    if (!end) return null;
+    return withWorkerWorkspaceMembership(
+      admission,
+      {
+        ...workspaceAuthority(admission, actor),
+        mode: 'workspace',
+        workspaceId: end.workspace,
+        memberUserIds: [end.user],
+      },
+      () => {
+        if (currentMembershipId(admission, end.workspace, end.user) !== end.membership) return null;
+        return end === pair.ends[0] ? ('first' as const) : ('second' as const);
+      }
+    );
   }
 
   async function projectPair(pair: DesktopPair, actor: Actor): Promise<DesktopPairView> {
@@ -379,7 +422,7 @@ export function createDesktopPairOperations({
       readChannelTokens(dataRoot, { owner: pair.owner, channel: pair.id }),
       ask('pair-usage', { id: pair.id, binding: pair.binding }),
     ]);
-    const usage = 'refused' in usageRaw ? { used: 0, uncertain: 0 } : usageRaw;
+    const usage = unwrapDesktop(usageRaw);
     const now = new Date();
     const tokenAuth = desktopTokenAuthority(pair, tokens, now);
     const endProblem = await withWorkerWorkspaceMembership(
@@ -402,8 +445,14 @@ export function createDesktopPairOperations({
       }
     );
     const problem = tokenAuth.problem ?? endProblem;
-    const state: 'open' | 'paused' =
-      pair.state === 'open' && tokenAuth.isUsable ? 'open' : 'paused';
+    const mine = pair.owner === actor.userId ? 'first' : 'second';
+    const pausedBy: DesktopPairView['pausedBy'] =
+      pair.pausedBy === 'neither' || pair.pausedBy === 'both'
+        ? pair.pausedBy
+        : pair.pausedBy === mine
+          ? 'you'
+          : 'peer';
+    const state = pausedBy === 'neither' && tokenAuth.isUsable ? 'open' : 'paused';
     return {
       id: pair.id,
       binding: pair.binding,
@@ -414,6 +463,7 @@ export function createDesktopPairOperations({
         { user: end1.user, grant: end1.grant },
       ],
       state,
+      pausedBy,
       sendLimit: pair.sendLimit,
       used: usage.used,
       remaining: Math.max(0, pair.sendLimit - usage.used),
@@ -453,35 +503,47 @@ export function createDesktopPairOperations({
     return null;
   }
 
+  async function refuseMessages(
+    pair: DesktopPair,
+    sender: DesktopDirection,
+    ids: string[],
+    page?: string
+  ): Promise<void> {
+    // A missing reply cannot authorize deleting the only copy of an unsettled message.
+    unwrapDesktop(
+      await ask('message-refuse', {
+        id: pair.id,
+        binding: pair.binding,
+        sender,
+        messages: ids,
+        page,
+      })
+    );
+    await deleteChannelMessageSources(dataRoot, {
+      workspaceId: pair.ends[0].workspace,
+      channelId: pair.id,
+      bindingId: pair.binding,
+      sourceIds: ids,
+    });
+  }
+
   async function refusePendingWaiting(
     pair: DesktopPair,
-    senderDirection: DesktopDirection,
+    sender: DesktopDirection,
     signal?: AbortSignal
-  ): Promise<void> {
-    const peeked = await ask('message-peek', {
-      id: pair.id,
-      binding: pair.binding,
-      sender: senderDirection,
-      limit: 20,
-    });
-    if ('refused' in peeked || peeked.messages.length === 0) return;
-    const ids = peeked.messages.map((m) => m.message);
-    await ask('message-refuse', {
-      id: pair.id,
-      binding: pair.binding,
-      sender: senderDirection,
-      messages: ids,
-    }).catch(() => undefined);
-    await deleteChannelMessageSources(
-      dataRoot,
-      {
-        workspaceId: pair.ends[0].workspace,
-        channelId: pair.id,
-        bindingId: pair.binding,
-        sourceIds: ids,
-      },
-      signal
-    ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
+  ) {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { messages } = unwrapDesktop(
+        await ask('message-peek', { id: pair.id, binding: pair.binding, sender, limit: 20 })
+      );
+      if (!messages.length) return;
+      await refuseMessages(
+        pair,
+        sender,
+        messages.map((m) => m.message)
+      );
+    }
   }
 
   return {
@@ -496,7 +558,13 @@ export function createDesktopPairOperations({
         ask('pair-offer-list', { user: actor.userId }),
       ]);
       return {
-        pairs: await Promise.all(pairs.map((pair) => projectPair(pair, actor))),
+        pairs: (
+          await Promise.all(
+            pairs.map(async (pair) =>
+              (await memberEnd(pair, actor)) ? projectPair(pair, actor) : null
+            )
+          )
+        ).filter((pair): pair is DesktopPairView => pair !== null),
         offers: offers.map(projectOffer),
       };
     },
@@ -553,7 +621,7 @@ export function createDesktopPairOperations({
       input: OperationInput<'channel.pair-confirm'>,
       context: AdmittedOperationContext
     ): Promise<OperationOutput<'channel.pair-confirm'>> =>
-      change(context, async (actor) => {
+      changePair(input.id, context, async (actor) => {
         if (runtimeConfig.refusesChannels(input.workspaceId)) throw invalid(REFUSED_WORKSPACE);
         const memberUserIds = [actor.userId, input.peerUserId];
         const extraTokenIds = [input.grantId, input.peerGrantId];
@@ -630,15 +698,6 @@ export function createDesktopPairOperations({
           throw error;
         }
 
-        if (prepared.current) {
-          // A new binding replaces the prior allowance and leaves no deliverable messages from the old binding.
-          await deleteChannelMessageSourcesForPair(
-            dataRoot,
-            { workspaceId: prepared.current.ends[0].workspace, channelId: prepared.current.id },
-            context.signal
-          ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
-        }
-
         return { pair: await projectPair(prepared.next, actor) };
       }),
 
@@ -646,24 +705,23 @@ export function createDesktopPairOperations({
       input: OperationInput<'channel.pair-update'>,
       context: AdmittedOperationContext
     ): Promise<OperationOutput<'channel.pair-update'>> =>
-      change(context, async (actor) => {
+      changePair(input.id, context, async (actor) => {
         const current = await findDesktopPairById(input.id);
-        if (
-          !current ||
-          (current.ends[0].user !== actor.userId && current.ends[1].user !== actor.userId)
-        ) {
-          throw notFound();
-        }
-        if (input.change.kind === 'pause') {
-          if (current.state === 'paused') return { pair: await projectPair(current, actor) };
-          const next: DesktopPair = { ...current, state: 'paused' };
+        if (!current) throw notFound();
+        const mine = await memberEnd(current, actor);
+        if (!mine) throw notFound();
+        const other = mine === 'first' ? 'second' : 'first';
+        const pause = input.change.kind === 'pause';
+        const heldByOther = current.pausedBy === other || current.pausedBy === 'both';
+        const pausedBy = pause ? (heldByOther ? 'both' : mine) : heldByOther ? other : 'neither';
+        if (pausedBy !== current.pausedBy) {
+          const next: DesktopPair = { ...current, pausedBy };
           unwrapDesktop(await ask('pair-change', { current, next }));
           return { pair: await projectPair(next, actor) };
         }
-        // Resume keeps exact binding and retained usage; only signed-in owner can re-grant an ended Token.
-        if (current.owner !== actor.userId) {
-          throw denied('Only the owner of this Channel pair can resume it.');
-        }
+        // Clearing a hold is never a Token grant. Only a separate owner resume can restore authority.
+        if (pause || heldByOther || current.owner !== actor.userId)
+          return { pair: await projectPair(current, actor) };
         const workspaceId = current.ends[0].workspace;
         if (runtimeConfig.refusesChannels(workspaceId)) throw invalid(REFUSED_WORKSPACE);
         await withWorkerWorkspaceMembership(
@@ -684,57 +742,65 @@ export function createDesktopPairOperations({
           }
         );
 
-        const next: DesktopPair = { ...current, state: 'open' };
         const existingTokens = await readChannelTokens(dataRoot, {
           owner: current.owner,
           channel: current.id,
         });
-        const keepsToken = desktopTokenAuthority(next, existingTokens).isUsable;
-        let grantedNew = false;
+        const keepsToken = desktopTokenAuthority(current, existingTokens).isUsable;
         if (!keepsToken) {
           const token = await grantChannelToken(dataRoot, {
             actor,
             operation: 'channel.update',
-            channel: channelBinding(next),
+            channel: channelBinding(current),
             scope: 'workspace-readonly',
             workspaceIds: [workspaceId],
             serverPolicy: readAdmittedServerPolicy(admission),
           });
           if (!token) throw denied();
-          grantedNew = true;
         }
-        if (current.state !== next.state) {
-          try {
-            unwrapDesktop(await ask('pair-change', { current, next }));
-          } catch (error) {
-            if (grantedNew) {
-              await settle(actor, [current.id], []).catch((cause) =>
-                logRedactedErrorCause('channel_token_not_ended', cause)
-              );
-            }
-            throw error;
-          }
-        }
-        return { pair: await projectPair(next, actor) };
+        return { pair: await projectPair(current, actor) };
       }),
 
     'channel.pair-close': (
       input: OperationInput<'channel.pair-close'>,
       context: AdmittedOperationContext
     ): Promise<OperationOutput<'channel.pair-close'>> =>
-      change(context, async (actor) => {
+      changePair(input.id, context, async (actor) => {
         const current = await findDesktopPairById(input.id);
         if (current) {
-          if (current.ends[0].user !== actor.userId && current.ends[1].user !== actor.userId) {
-            throw notFound();
+          if (!(await memberEnd(current, actor))) throw notFound();
+          const source = { workspaceId: current.ends[0].workspace, channelId: current.id };
+          const retained = await hasChannelMessageSourcesForPair(dataRoot, source, context.signal);
+          if (retained) {
+            try {
+              await workspaceTarget(dataRoot, source.workspaceId, {
+                access: 'write',
+                signal: context.signal,
+              });
+            } catch (error) {
+              if (error instanceof OperationError && error.code === 'workspace_frozen')
+                throw new OperationError(
+                  'channel_text_archived',
+                  'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.',
+                  409
+                );
+              throw error;
+            }
           }
           unwrapDesktop(await ask('pair-change', { current, next: null }));
           await settle(actor, [current.id]);
-          await deleteChannelMessageSourcesForPair(
-            dataRoot,
-            { workspaceId: current.ends[0].workspace, channelId: current.id },
-            context.signal
-          ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
+          if (retained) {
+            try {
+              await deleteChannelMessageSourcesForPair(dataRoot, source, context.signal);
+            } catch (cause) {
+              throw new OperationError(
+                'channel_text_removal_unknown',
+                'It is not known whether all remaining message text was removed.',
+                503,
+                { cause }
+              );
+            }
+          }
           return { id: input.id };
         }
         unwrapDesktop(await ask('pair-offer-cancel', { id: input.id, user: actor.userId }));
@@ -752,7 +818,7 @@ export function createDesktopPairOperations({
       if (!initial || !bound) {
         throw notFound('This Channel pair does not exist, or this agent is not bound to it.');
       }
-      if (initial.state !== 'open') {
+      if (initial.pausedBy !== 'neither') {
         throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
       }
 
@@ -760,112 +826,113 @@ export function createDesktopPairOperations({
       const sourceId = `sha256:${sha256CanonicalJson({ grant: bound.end.grant, requestId: input.requestId })}`;
       const contentDigest = `sha256:${sha256Hex(input.text)}`;
 
-      return serialize(sendLocks, sourceId, async () => {
-        const pair = await findDesktopPairById(input.channelId);
-        const liveBound = pair && findBoundEnd(pair, actor);
-        if (!pair || !liveBound || pair.binding !== initial.binding) throw changed();
-        if (pair.state !== 'open') {
-          throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
-        }
+      return serialize(sendLocks, sourceId, () =>
+        serialize(pairQueues, initial.id, async () => {
+          const pair = await findDesktopPairById(input.channelId);
+          const liveBound = pair && findBoundEnd(pair, actor);
+          if (!pair || !liveBound || pair.binding !== initial.binding) throw changed();
+          if (pair.pausedBy !== 'neither') {
+            throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
+          }
 
-        await context.recheckAdmission?.();
-        const auth = await checkPairLiveAuthority(
-          pair,
-          actor,
-          liveBound.index,
-          'write',
-          context.signal
-        );
-        if (!auth.ok)
-          throw new OperationError(WORKSPACE_ACCESS_DENIED.code, auth.message, auth.status);
-
-        const messageInput = {
-          message: sourceId,
-          channel: pair.id,
-          binding: pair.binding,
-          generation: auth.generation,
-          sender: direction,
-          digest: contentDigest,
-        };
-
-        const existing = await ask('message-check', messageInput);
-        if (existing !== null) {
-          const receipt = unwrapDesktop(existing);
-          return {
-            messageId: receipt.message,
-            channelId: pair.id,
-            binding: pair.binding,
-            state: receipt.state,
-            used: receipt.used,
-            sendLimit: pair.sendLimit,
-            remaining: Math.max(0, pair.sendLimit - receipt.used),
-          };
-        }
-
-        const workspaceId = pair.ends[0].workspace;
-        await stageChannelMessageSource(
-          dataRoot,
-          {
-            workspaceId,
-            sourceId,
-            channelId: pair.id,
-            bindingId: pair.binding,
-            generation: auth.generation,
-            contentDigest,
-            bodyText: input.text,
-          },
-          context.signal
-        );
-
-        const cleanupStaged = async () => {
-          await deleteChannelMessageSources(
-            dataRoot,
-            { workspaceId, channelId: pair.id, bindingId: pair.binding, sourceIds: [sourceId] },
-            context.signal
-          ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
-        };
-
-        try {
           await context.recheckAdmission?.();
-          const preAcceptAuth = await checkPairLiveAuthority(
+          const auth = await checkPairLiveAuthority(
             pair,
             actor,
             liveBound.index,
             'write',
             context.signal
           );
-          if (!preAcceptAuth.ok) {
-            await cleanupStaged();
-            throw new OperationError(
-              WORKSPACE_ACCESS_DENIED.code,
-              preAcceptAuth.message,
-              preAcceptAuth.status
-            );
-          }
-          if (preAcceptAuth.generation !== auth.generation) {
-            await cleanupStaged();
-            throw changed();
+          if (!auth.ok)
+            throw new OperationError(WORKSPACE_ACCESS_DENIED.code, auth.message, auth.status);
+
+          const messageInput = {
+            message: sourceId,
+            channel: pair.id,
+            binding: pair.binding,
+            generation: auth.generation,
+            sender: direction,
+            digest: contentDigest,
+          };
+
+          const existing = await ask('message-check', messageInput);
+          if (existing !== null) {
+            const receipt = unwrapDesktop(existing);
+            return {
+              messageId: receipt.message,
+              channelId: pair.id,
+              binding: pair.binding,
+              state: receipt.state,
+              used: receipt.used,
+              sendLimit: pair.sendLimit,
+              remaining: Math.max(0, pair.sendLimit - receipt.used),
+            };
           }
 
-          const acceptedRaw = await ask('message-accept', messageInput);
-          if ('refused' in acceptedRaw) {
-            await cleanupStaged();
-            throw mapDesktopProblem(acceptedRaw.refused);
-          }
-          return {
-            messageId: acceptedRaw.message,
-            channelId: pair.id,
-            binding: pair.binding,
-            state: acceptedRaw.state,
-            used: acceptedRaw.used,
-            sendLimit: pair.sendLimit,
-            remaining: Math.max(0, pair.sendLimit - acceptedRaw.used),
+          const workspaceId = pair.ends[0].workspace;
+          await stageChannelMessageSource(
+            dataRoot,
+            {
+              workspaceId,
+              sourceId,
+              channelId: pair.id,
+              bindingId: pair.binding,
+              generation: auth.generation,
+              contentDigest,
+              bodyText: input.text,
+            },
+            context.signal
+          );
+
+          const cleanupStaged = async () => {
+            await deleteChannelMessageSources(
+              dataRoot,
+              { workspaceId, channelId: pair.id, bindingId: pair.binding, sourceIds: [sourceId] },
+              context.signal
+            ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
           };
-        } catch (error) {
-          if (!(error instanceof OperationError)) await cleanupStaged();
-          throw error;
-        }
-      });
+
+          let attempted = false;
+          try {
+            await context.recheckAdmission?.();
+            const preAcceptAuth = await checkPairLiveAuthority(
+              pair,
+              actor,
+              liveBound.index,
+              'write',
+              context.signal
+            );
+            if (!preAcceptAuth.ok) {
+              throw new OperationError(
+                WORKSPACE_ACCESS_DENIED.code,
+                preAcceptAuth.message,
+                preAcceptAuth.status
+              );
+            }
+            if (preAcceptAuth.generation !== auth.generation) throw changed();
+
+            attempted = true;
+            const acceptedRaw = await ask('message-accept', messageInput);
+            if ('refused' in acceptedRaw) {
+              await cleanupStaged();
+              throw mapDesktopProblem(acceptedRaw);
+            }
+            return {
+              messageId: acceptedRaw.message,
+              channelId: pair.id,
+              binding: pair.binding,
+              state: acceptedRaw.state,
+              used: acceptedRaw.used,
+              sendLimit: pair.sendLimit,
+              remaining: Math.max(0, pair.sendLimit - acceptedRaw.used),
+            };
+          } catch (error) {
+            // A lost worker reply does not prove that the acceptance failed.
+            if (!attempted) await cleanupStaged();
+            throw error;
+          }
+        })
+      );
     },
 
     'channel.receive': async (
@@ -879,16 +946,15 @@ export function createDesktopPairOperations({
       if (!initial || !bound) {
         throw notFound('This Channel pair does not exist, or this agent is not bound to it.');
       }
-      if (initial.state !== 'open') {
+      if (initial.pausedBy !== 'neither') {
         throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
       }
 
-      const queueKey = `${initial.id}:${initial.binding}:${bound.index}`;
-      return serialize(receiveQueues, queueKey, async () => {
+      return serialize(pairQueues, initial.id, async () => {
         const pair = await findDesktopPairById(input.channelId);
         const liveBound = pair && findBoundEnd(pair, actor);
         if (!pair || !liveBound || pair.binding !== initial.binding) throw changed();
-        if (pair.state !== 'open') {
+        if (pair.pausedBy !== 'neither') {
           throw new OperationError('channel_paused', 'This Channel pair is paused.', 409);
         }
 
@@ -937,7 +1003,8 @@ export function createDesktopPairOperations({
         let candidates: AgentMessage[] = [];
 
         if (wantedLimit > 0) {
-          for (let attempt = 0; attempt < 20; attempt += 1) {
+          for (;;) {
+            context.signal?.throwIfAborted();
             const peeked = unwrapDesktop(
               await ask('message-peek', {
                 id: pair.id,
@@ -950,17 +1017,7 @@ export function createDesktopPairOperations({
             const staleGen = peeked.messages.filter((m) => m.generation !== auth.generation);
             if (staleGen.length > 0) {
               const staleIds = staleGen.map((m) => m.message);
-              await ask('message-refuse', {
-                id: pair.id,
-                binding: pair.binding,
-                sender: senderDirection,
-                messages: staleIds,
-              }).catch(() => undefined);
-              await deleteChannelMessageSources(
-                dataRoot,
-                { workspaceId, channelId: pair.id, bindingId: pair.binding, sourceIds: staleIds },
-                context.signal
-              ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
+              await refuseMessages(pair, senderDirection, staleIds);
               const valid = peeked.messages.filter((m) => m.generation === auth.generation);
               if (valid.length > 0) {
                 candidates = valid;
@@ -1024,17 +1081,7 @@ export function createDesktopPairOperations({
         if (!preClaimAuth.ok) {
           if (preClaimAuth.definitive) {
             const ids = candidates.map((m) => m.message);
-            await ask('message-refuse', {
-              id: pair.id,
-              binding: pair.binding,
-              sender: senderDirection,
-              messages: ids,
-            }).catch(() => undefined);
-            await deleteChannelMessageSources(
-              dataRoot,
-              { workspaceId, channelId: pair.id, bindingId: pair.binding, sourceIds: ids },
-              context.signal
-            ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
+            await refuseMessages(pair, senderDirection, ids);
           }
           throw new OperationError(
             WORKSPACE_ACCESS_DENIED.code,
@@ -1062,62 +1109,44 @@ export function createDesktopPairOperations({
           })
         );
 
-        // A-COM-8: final live check after claim and before any bytes leave Core.
-        const refuseClaimedBeforeDisclosure = async () => {
-          await ask('message-refuse', {
-            id: pair.id,
-            binding: pair.binding,
-            sender: senderDirection,
-            messages: claimedIds,
-            page,
-          }).catch(() => undefined);
-          await deleteChannelMessageSources(
-            dataRoot,
-            { workspaceId, channelId: pair.id, bindingId: pair.binding, sourceIds: claimedIds },
-            context.signal
-          ).catch((cause) => logRedactedErrorCause('channel_source_delete_failed', cause));
-        };
-
-        try {
-          await context.recheckAdmission?.();
-          const postPair = await findDesktopPairById(input.channelId);
-          if (
-            !postPair ||
-            postPair.binding !== pair.binding ||
-            postPair.state !== 'open' ||
-            !findBoundEnd(postPair, actor)
-          ) {
-            await refuseClaimedBeforeDisclosure();
-            throw changed();
-          }
-          const postClaimAuth = await checkPairLiveAuthority(
-            postPair,
-            actor,
-            senderIndex,
-            'read',
-            context.signal
-          );
-          if (!postClaimAuth.ok) {
-            await refuseClaimedBeforeDisclosure();
-            throw new OperationError(
-              WORKSPACE_ACCESS_DENIED.code,
-              postClaimAuth.message,
-              postClaimAuth.status
-            );
-          }
-          if (postClaimAuth.generation !== auth.generation) {
-            await refuseClaimedBeforeDisclosure();
-            throw changed();
-          }
-        } catch (error) {
-          if (!(error instanceof OperationError)) await refuseClaimedBeforeDisclosure();
-          throw error;
-        }
-
-        const bodiesById = new Map(loaded.items.map((item) => [item.sourceId, item]));
         const usage = unwrapDesktop(
           await ask('pair-usage', { id: pair.id, binding: pair.binding })
         );
+        // A-COM-8: final live check after claim and before any bytes leave Core.
+        const refuseClaimedBeforeDisclosure = () =>
+          refuseMessages(pair, senderDirection, claimedIds, page);
+        await context.recheckAdmission?.();
+        const postPair = await findDesktopPairById(input.channelId);
+        if (
+          !postPair ||
+          postPair.binding !== pair.binding ||
+          postPair.pausedBy !== 'neither' ||
+          !findBoundEnd(postPair, actor)
+        ) {
+          await refuseClaimedBeforeDisclosure();
+          throw changed();
+        }
+        const postClaimAuth = await checkPairLiveAuthority(
+          postPair,
+          actor,
+          senderIndex,
+          'read',
+          context.signal
+        );
+        if (!postClaimAuth.ok) {
+          if (postClaimAuth.definitive) await refuseClaimedBeforeDisclosure();
+          throw new OperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            postClaimAuth.message,
+            postClaimAuth.status
+          );
+        }
+        if (postClaimAuth.generation !== auth.generation) {
+          await refuseClaimedBeforeDisclosure();
+          throw changed();
+        }
+
+        const bodiesById = new Map(loaded.items.map((item) => [item.sourceId, item]));
         return {
           channelId: pair.id,
           binding: pair.binding,
