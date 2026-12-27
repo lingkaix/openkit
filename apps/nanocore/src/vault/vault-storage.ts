@@ -5154,7 +5154,14 @@ function checkCreationReceipt(
   receipt: StoredIdempotencyReceipt
 ) {
   const row = creationRow(tx, source, receipt.requestKey);
-  if (!row || row.id !== receipt.responseId || row.inputHash !== receipt.inputHash)
+  const receiptStart = Date.parse(receipt.createdAt);
+  if (
+    !row ||
+    row.id !== receipt.responseId ||
+    row.inputHash !== receipt.inputHash ||
+    !Number.isFinite(receiptStart) ||
+    row.createdAt !== receiptStart
+  )
     refuse('recovery_required', 'creation-receipt');
 }
 function earlierCreation(

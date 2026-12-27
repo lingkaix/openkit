@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
-import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   auditStorageOperations,
@@ -27,14 +26,9 @@ import {
 } from '../providers/vault-credential-resolver.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import {
-  createStorageOperationRegistry,
-  executeRegisteredStorageWrite,
-} from '../storage/core-write-operation-table.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureConfigTemplateSurface, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { createStorageFixture } from '../storage/test-support/storage-fixture.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
@@ -379,94 +373,6 @@ it.each([false, true])(
     expect(shares.map((row) => row.shareId)).toEqual([again.shareId]);
     expect(stored).toBe(1);
     expect.soft(await outcomes()).toEqual(['succeeded', 'unknown']);
-  }
-);
-
-it.each([false, true])(
-  'uses the transaction instant through a delayed owner scan and exact expiry (pruned: %s, A-PRT-105/109)',
-  async (pruned) => {
-    const home = createStorageFixture([userId]);
-    const registry = createStorageOperationRegistry([vaultStorageOperations]);
-    const start = Date.parse('2030-01-01T00:00:00.000Z');
-    const deadline = start + 7 * 86400000;
-    let delay = false,
-      delays = 0;
-    const db = new Database(home.core.name, {
-      verbose: (sql) => {
-        if (delay && String(sql).includes('FROM idempotency_requests')) {
-          delay = false;
-          delays++;
-          vi.setSystemTime(Date.now() + 25);
-        }
-      },
-    });
-    const referenceId = allocateEntityId('vault');
-    const input = {
-      ownerScope: 'server',
-      referenceId,
-      actor: context.actorRef,
-      caller: context.caller,
-      requestId: randomUUID(),
-      secretKind: 'api-key',
-      displayName: 'Clock',
-      sealed: fixtureMaterial({ ownerScope: 'server' }, referenceId, 1),
-    };
-    const run = () =>
-      executeRegisteredStorageWrite<{ referenceId: string }>(
-        registry,
-        db,
-        'core',
-        'core',
-        1,
-        ops.referenceCreateCommand.op,
-        input
-      );
-    try {
-      vi.useFakeTimers({ toFake: ['Date'], now: start });
-      delay = true;
-      expect(run().replayed).toBe(false);
-      expect(delays).toBe(1);
-      expect(Date.now()).toBe(start + 25);
-      const times = db
-        .prepare(
-          `SELECT r.created_at AS owner,k.created_at AS receipt,k.expires_at AS expiry FROM vault_references r JOIN idempotency_requests k ON k.response_id=r.reference_id WHERE r.reference_id=?`
-        )
-        .get(referenceId);
-      expect.soft(times).toEqual({
-        owner: new Date(start).toISOString(),
-        receipt: new Date(start).toISOString(),
-        expiry: new Date(deadline).toISOString(),
-      });
-      if (pruned)
-        expect(
-          home.core.prepare('DELETE FROM idempotency_requests WHERE response_id=?').run(referenceId)
-            .changes
-        ).toBe(1);
-      const verdict = () => {
-        try {
-          const reply = run();
-          return reply.replayed && reply.value.referenceId === referenceId ? 'same' : 'new';
-        } catch (error) {
-          return (error as { code: string }).code;
-        }
-      };
-      for (const offset of [-1, 0, 1]) {
-        vi.setSystemTime(deadline + offset);
-        expect
-          .soft(verdict(), String(offset))
-          .toBe(pruned && offset < 0 ? 'recovery_required' : 'same');
-      }
-      vi.setSystemTime(deadline - 1);
-      delay = true;
-      expect
-        .soft(verdict(), 'crossing the boundary during lookup')
-        .toBe(pruned ? 'recovery_required' : 'same');
-      expect(delays).toBe(2);
-    } finally {
-      vi.useRealTimers();
-      db.close();
-      await home.close();
-    }
   }
 );
 

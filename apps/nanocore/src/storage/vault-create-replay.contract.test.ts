@@ -3,8 +3,9 @@ import './db.js';
 import { randomUUID } from 'node:crypto';
 import { renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import {
   type Caller,
   type Core,
@@ -14,11 +15,18 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
 import { keepCurrentVault } from '../vault/vault-port.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
+import { vaultStorageOperations } from '../vault/vault-storage.js';
 import { controlStoreFor } from './control-store.js';
+import {
+  createStorageOperationRegistry,
+  executeRegisteredStorageWrite,
+} from './core-write-operation-table.js';
 import { coreDbPath, userDbPath, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { snapshotSqliteToPortableCopy, withReadOnlyTxInWorker } from './migrate.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let core: Core;
@@ -287,6 +295,101 @@ it('keeps later creations through an earlier Workspace restore without a Core ou
     expect
       .soft((await request.send(true)).body.code, route)
       .toBe(local ? 'recovery_required' : 'idempotency_key_conflict');
+  }
+});
+
+it('requires matching live creation instants before comparison on all five owners (A-PRT-105/106/109)', async () => {
+  const root = team.dataRoot;
+  await core.stop();
+  core = await startCore({ dataRoot: root, mode: 'server', identified: true });
+  const cases = [];
+  for (const route of ['share', 'grant', 'server', 'workspace', 'user'] as const) {
+    for (const earlier of [true, false]) {
+      const request = await creation(route);
+      const id = result(await request.send(), request.key);
+      expect(result(await request.send(), request.key)).toBe(id);
+      expect((await request.send(true)).body.code).toBe('idempotency_key_conflict');
+      cases.push({ request, route, earlier, id });
+    }
+  }
+  await core.stop();
+  const paths = {
+    server: coreDbPath(root),
+    workspace: workspaceDbPath(root, team.workspaceId),
+    user: userDbPath(root, team.member.userId),
+  };
+  for (const {
+    request: { scope, table, column, requestId },
+    id,
+    earlier,
+  } of cases) {
+    const owner = new Database(paths[scope]);
+    try {
+      const pair = owner.prepare(
+        `SELECT r.created_at AS owner,k.created_at AS receipt,k.expires_at AS expiry,k.response_id AS id,(json_extract(r.creation_request_json,'$.requestKey')=k.request_key AND json_extract(r.creation_request_json,'$.inputHash')=k.input_hash) AS aligned FROM ${table} r JOIN idempotency_requests k ON r.${column}=k.response_id WHERE k.request_id=?`
+      );
+      const before = pair.get(requestId) as {
+        owner: string;
+        receipt: string;
+        expiry: string;
+        id: string;
+        aligned: number;
+      };
+      expect(before).toMatchObject({ owner: before.receipt, id, aligned: 1 });
+      expect(Date.parse(before.expiry)).toBeGreaterThan(Date.now());
+      expect(Date.parse(before.expiry) - Date.parse(before.receipt)).toBe(7 * 86400000);
+      if (earlier) {
+        const instant = new Date(Date.parse(before.owner) - 8 * 86400000).toISOString();
+        expect(
+          owner.prepare(`UPDATE ${table} SET created_at=? WHERE ${column}=?`).run(instant, id)
+            .changes
+        ).toBe(1);
+        expect(pair.get(requestId)).toEqual({ ...before, owner: instant });
+      } else {
+        const equivalent = before.receipt.replace('Z', '+00:00');
+        expect(Date.parse(equivalent)).toBe(Date.parse(before.owner));
+        expect(
+          owner
+            .prepare('UPDATE idempotency_requests SET created_at=? WHERE request_id=?')
+            .run(equivalent, requestId).changes
+        ).toBe(1);
+        expect(pair.get(requestId)).toEqual({ ...before, receipt: equivalent });
+      }
+    } finally {
+      owner.close();
+    }
+  }
+  core = await startCore({ dataRoot: root, mode: 'server', identified: true });
+  for (const { request, route, earlier, id } of cases) {
+    const same = await request.send();
+    const changed = await request.send(true);
+    if (earlier) {
+      expect
+        .soft(same.body.code, `${route} matching (original ID: ${same.body[request.key] === id})`)
+        .toBe('recovery_required');
+      expect.soft(changed.body.code, `${route} changed`).toBe('recovery_required');
+    } else {
+      expect(result(same, request.key)).toBe(id);
+      expect(changed.body.code).toBe('idempotency_key_conflict');
+    }
+  }
+  await core.stop();
+  for (const {
+    request: { scope, table, column, requestId },
+    id,
+  } of cases) {
+    const owner = new Database(paths[scope], { readonly: true });
+    try {
+      expect(
+        owner
+          .prepare(
+            `SELECT ${column} AS id FROM ${table} WHERE json_extract(creation_request_json,'$.requestKey')=(SELECT request_key FROM idempotency_requests WHERE request_id=?)`
+          )
+          .all(requestId)
+      ).toEqual([{ id }]);
+    } finally {
+      owner.close();
+    }
   }
 });
 
@@ -757,3 +860,97 @@ it('refuses contradictory fixed share terms and grant references before projecti
         .toBe('recovery_required');
   }
 });
+
+it.each([false, true])(
+  'uses the transaction instant through a delayed owner scan and exact expiry (pruned: %s, A-PRT-105/109)',
+  async (pruned) => {
+    const { ops } = vaultStorageOperations;
+    const userId = allocateEntityId('usr');
+    const context = {
+      actorRef: { kind: 'user', id: userId },
+      caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+    } as const;
+    const home = createStorageFixture([userId]);
+    const registry = createStorageOperationRegistry([vaultStorageOperations]);
+    const start = Date.parse('2030-01-01T00:00:00.000Z');
+    const deadline = start + 7 * 86400000;
+    let delay = false,
+      delays = 0;
+    const db = new Database(home.core.name, {
+      verbose: (sql) => {
+        if (delay && String(sql).includes('FROM idempotency_requests')) {
+          delay = false;
+          delays++;
+          vi.setSystemTime(Date.now() + 25);
+        }
+      },
+    });
+    const referenceId = allocateEntityId('vault');
+    const input = {
+      ownerScope: 'server',
+      referenceId,
+      actor: context.actorRef,
+      caller: context.caller,
+      requestId: randomUUID(),
+      secretKind: 'api-key',
+      displayName: 'Clock',
+      sealed: fixtureMaterial({ ownerScope: 'server' }, referenceId, 1),
+    };
+    const run = () =>
+      executeRegisteredStorageWrite<{ referenceId: string }>(
+        registry,
+        db,
+        'core',
+        'core',
+        1,
+        ops.referenceCreateCommand.op,
+        input
+      );
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: start });
+      delay = true;
+      expect(run().replayed).toBe(false);
+      expect(delays).toBe(1);
+      expect(Date.now()).toBe(start + 25);
+      const times = db
+        .prepare(
+          `SELECT r.created_at AS owner,k.created_at AS receipt,k.expires_at AS expiry FROM vault_references r JOIN idempotency_requests k ON k.response_id=r.reference_id WHERE r.reference_id=?`
+        )
+        .get(referenceId);
+      expect.soft(times).toEqual({
+        owner: new Date(start).toISOString(),
+        receipt: new Date(start).toISOString(),
+        expiry: new Date(deadline).toISOString(),
+      });
+      if (pruned)
+        expect(
+          home.core.prepare('DELETE FROM idempotency_requests WHERE response_id=?').run(referenceId)
+            .changes
+        ).toBe(1);
+      const verdict = () => {
+        try {
+          const reply = run();
+          return reply.replayed && reply.value.referenceId === referenceId ? 'same' : 'new';
+        } catch (error) {
+          return (error as { code: string }).code;
+        }
+      };
+      for (const offset of [-1, 0, 1]) {
+        vi.setSystemTime(deadline + offset);
+        expect
+          .soft(verdict(), String(offset))
+          .toBe(pruned && offset < 0 ? 'recovery_required' : 'same');
+      }
+      vi.setSystemTime(deadline - 1);
+      delay = true;
+      expect
+        .soft(verdict(), 'crossing the boundary during lookup')
+        .toBe(pruned ? 'recovery_required' : 'same');
+      expect(delays).toBe(2);
+    } finally {
+      vi.useRealTimers();
+      db.close();
+      await home.close();
+    }
+  }
+);
