@@ -62,7 +62,7 @@ Each owner validates its file and journal. An unavailable service or extension b
   "schemaVersion": 1,
   "mode": "server",
   "defaults": {
-    "defaultAgentId": "codex"
+    "defaultAgentId": "agent_pi"
   },
   "server": {
     "bind": { "host": "0.0.0.0", "port": 3000 },
@@ -162,11 +162,11 @@ The Gateway maps stable logical model IDs to layered private Provider routes. A 
 {
   "schemaVersion": 1,
   "enabled": true,
-  "defaultLogicalModelId": "general",
+  "defaultLogicalModelId": "core",
   "logicalModels": [
     {
-      "id": "general",
-      "displayName": "General",
+      "id": "core",
+      "displayName": "Core",
       "contextManagement": [
         {
           "type": "compaction",
@@ -175,7 +175,7 @@ The Gateway maps stable logical model IDs to layered private Provider routes. A 
       ],
       "routes": [
         {
-          "id": "general-primary",
+          "id": "core-primary",
           "providerProfileId": "openai-primary",
           "providerModel": "gpt-5.1"
         }
@@ -195,13 +195,13 @@ This Server catalog configures NanoCore roles such as Assistant, Coordinator, Kn
 ```jsonc
 {
   "schemaVersion": 1,
-  "defaultLogicalModelId": "general",
+  "defaultLogicalModelId": "core",
   "profiles": [
     {
       "id": "assistant-default",
       "roleId": "assistant",
-      "preferredLogicalModelId": "general",
-      "compatibleLogicalModelIds": ["general"],
+      "preferredLogicalModelId": "core",
+      "compatibleLogicalModelIds": ["pro", "flash", "lite"],
       "requiredLogicalModelCapabilities": []
     }
   ]
@@ -234,13 +234,13 @@ Each Agent Manifest declares one reusable Worker Agent and its Harness configura
     ]
   },
   "models": {
-    "preferredLogicalModelId": "general",
+    "preferredLogicalModelId": "core",
     "allowedLogicalModelIds": "all"
   },
   "profiles": [
     {
       "id": "default",
-      "preferredLogicalModelId": "general",
+      "preferredLogicalModelId": "core",
       "skills": [],
       "mcp": []
     }
@@ -319,13 +319,13 @@ The Workspace file owns shared editable composition.
   "schemaVersion": 1,
   "workspace": {
     "name": "Product",
-    "defaultAgentId": "codex",
+    "defaultAgentId": "agent_pi",
     "agents": [
       {
-        "agentId": "codex",
+        "agentId": "agent_pi",
         "profileId": "default",
-        "preferredLogicalModelId": "general",
-        "allowedLogicalModelIds": ["general"],
+        "preferredLogicalModelId": "core",
+        "allowedLogicalModelIds": ["core"],
         "credentialBindings": [],
         "skills": [],
         "mcp": []
@@ -335,7 +335,7 @@ The Workspace file owns shared editable composition.
       {
         "roleId": "assistant",
         "profileId": "assistant-default",
-        "preferredLogicalModelId": "general"
+        "preferredLogicalModelId": "core"
       }
     ],
     "roots": []
@@ -379,14 +379,14 @@ User configuration stores personal preferences and never modifies shared Workspa
   "workspaces": [
     {
       "workspaceId": "ws_123e4567-e89b-57d3-a456-426614174000",
-      "agentId": "codex",
+      "agentId": "agent_pi",
       "profileId": "default",
-      "logicalModelId": "general",
+      "logicalModelId": "core",
       "internalRoles": [
         {
           "roleId": "assistant",
           "profileId": "assistant-default",
-          "logicalModelId": "general"
+          "logicalModelId": "core"
         }
       ]
     }
