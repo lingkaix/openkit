@@ -123,7 +123,7 @@ it.each([
           requiredFeatures: ['gateway.routing.v1'],
           transcription,
         }),
-        file: { revision: 'one' },
+        file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'one' },
       }),
     },
   } as unknown as CoreClient;
@@ -143,7 +143,7 @@ it.each([
 it('withholds Save when a reloaded source has transcription without routes', async () => {
   const user = userEvent.setup();
   let source = {
-    file: { revision: 'one' },
+    file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'one' },
     content: JSON.stringify({ schemaVersion: 1, requiredFeatures: ['gateway.routing.v1'] }),
   };
   const client = {
@@ -154,7 +154,7 @@ it('withholds Save when a reloaded source has transcription without routes', asy
   const save = { name: 'Save transcription chain' };
   expect(await screen.findByRole('button', save)).toBeEnabled();
   source = {
-    file: { revision: 'two' },
+    file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'two' },
     content: JSON.stringify({
       schemaVersion: 1,
       requiredFeatures: ['gateway.routing.v1'],

@@ -5,7 +5,7 @@ import {
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -168,6 +168,18 @@ const DIAGNOSTICS = {
   },
 };
 
+// The title picker reads gateway.jsonc independently of other files on this page.
+function withGateway(read: (id: string) => Promise<unknown>) {
+  return vi.fn(({ id }: { id: string }) =>
+    id === 'gateway.jsonc'
+      ? Promise.resolve({
+          file: { id, kind: 'gateway', revision: 'gateway-read' },
+          content: JSON.stringify({ schemaVersion: 1, logicalModels: [] }),
+        })
+      : read(id)
+  );
+}
+
 function makeClient(
   overrides: {
     app?: Record<string, unknown>;
@@ -184,18 +196,35 @@ function makeClient(
     app: { ...overrides.app },
     operations: {
       'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
-      'runtime.file-read': vi.fn().mockImplementation(() =>
-        Promise.resolve({
-          file: {
-            id: 'server.jsonc',
-            kind: 'server',
-            path: 'server.jsonc',
-            exists: true,
-            revision: currentServerRevision,
-            updatedAt: TIMESTAMP,
-          },
-          content: currentServerContent,
-        })
+      'runtime.file-list': vi.fn().mockResolvedValue({
+        // A custom source reader supplies its own files. Do not send provider reads to a gateway or catalog stub.
+        files: overrides.operations?.['runtime.file-read']
+          ? []
+          : ['provider_demo', 'provider_second'].map((id) => ({
+              kind: 'provider',
+              id: `providers/${id}.provider.jsonc`,
+            })),
+      }),
+      'runtime.file-read': withGateway((id) =>
+        id.startsWith('providers/')
+          ? Promise.resolve({
+              file: { id, kind: 'provider', revision: 'provider-1' },
+              content: JSON.stringify({
+                id: id.split('/')[1]!.split('.')[0],
+                secretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
+              }),
+            })
+          : Promise.resolve({
+              file: {
+                id: 'server.jsonc',
+                kind: 'server',
+                path: 'server.jsonc',
+                exists: true,
+                revision: currentServerRevision,
+                updatedAt: TIMESTAMP,
+              },
+              content: currentServerContent,
+            })
       ),
       'runtime.validate': vi.fn().mockResolvedValue({
         valid: true,
@@ -1394,6 +1423,7 @@ describe('Gateway deployment-admin workflow', () => {
     await waitFor(() =>
       expect(apiKeys['vault.provider-api-key-set']).toHaveBeenCalledWith({
         providerId: 'provider_demo',
+        expectedSecretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
         apiKey: API_KEY,
       })
     );
@@ -1425,6 +1455,541 @@ describe('Gateway deployment-admin workflow', () => {
     ).not.toContain(API_KEY);
     expect(screen.queryByRole('button', { name: 'Remove API key' })).not.toBeInTheDocument();
     expect('clearProviderApiKey' in client.app).toBe(false);
+  });
+
+  it.each(['ordinary save', 'first save after recovery'])(
+    'requires a reload when the provider changes before the %s',
+    async (attempt) => {
+      const user = userEvent.setup();
+      const providerId = 'provider_demo';
+      const id = 'providers/demo.provider.jsonc';
+      const file = { id, kind: 'provider', revision: 'original' };
+      const original = 'vault://vault_019f0000-0000-7000-8000-000000000001';
+      const other = 'vault://vault_019f0000-0000-7000-8000-000000000002';
+      let secretRef = original;
+      const read = vi.fn(async () => ({
+        file,
+        content: JSON.stringify({ id: providerId, secretRef }),
+      }));
+      const update = vi.fn().mockResolvedValue({ file: { ...file, revision: 'new' } });
+      const save = vi.fn();
+      const recovery = attempt === 'first save after recovery';
+      if (recovery)
+        save.mockRejectedValueOnce(
+          new ApiCallError(409, 'Removed reference', { code: 'provider_api_key_reference_removed' })
+        );
+      const conflict =
+        'The secret reference for provider "provider_demo" changed. Reload the provider before saving the API key.';
+      save
+        .mockRejectedValueOnce(
+          new ApiCallError(409, conflict, { code: 'provider_api_key_reference_changed' })
+        )
+        .mockResolvedValue({ providerId, configured: true });
+      const client = makeClient({
+        operations: {
+          'runtime.file-list': vi.fn().mockResolvedValue({ files: [file] }),
+          'runtime.file-read': read,
+          'runtime.file-update': update,
+          'vault.provider-api-key-set': save,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const input = await screen.findByLabelText('Provider API key');
+      const submit = () =>
+        user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+      await user.type(input, API_KEY);
+      if (recovery) {
+        await submit();
+        await screen.findByRole('button', { name: 'Save as a new key' });
+        await user.type(input, API_KEY);
+      }
+      secretRef = other;
+      if (recovery) {
+        await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+      } else {
+        await act(async () => {
+          await queryClient.invalidateQueries({
+            queryKey: [...settingsKeys.aiInterface, 'provider-sources'],
+          });
+        });
+        await submit();
+      }
+      expect(await screen.findByText(conflict)).toBeVisible();
+      const expected = recovery ? JSON.parse(update.mock.calls[0][0].content).secretRef : original;
+      expect(save.mock.calls.at(-1)![0].expectedSecretRef).toBe(expected);
+      expect(input).toHaveValue('');
+      expect(input).toBeDisabled();
+      expect(document.body.textContent).not.toContain(other);
+      expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'Reload provider' }));
+      await waitFor(() => expect(input).toBeEnabled());
+      await user.type(input, API_KEY);
+      await submit();
+      expect(await screen.findByText('API key saved.')).toBeVisible();
+      expect(save.mock.calls.at(-1)![0].expectedSecretRef).toBe(other);
+      expect(update).toHaveBeenCalledTimes(recovery ? 1 : 0);
+    }
+  );
+
+  it('recovers a removed provider key via Save as a new key, handles mid-flow failure without minting a second reference, and preserves CAS revision', async () => {
+    const user = userEvent.setup();
+    const providerContent = JSON.stringify(
+      {
+        schemaVersion: 1,
+        id: 'provider_demo',
+        kind: 'direct',
+        displayName: 'Demo provider',
+        secretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
+        models: ['gpt-4o-mini'],
+      },
+      null,
+      2
+    );
+    const observedRevision = 'rev-provider-demo-7';
+    let keyAttempt = 0;
+    const providerApiKeySet = vi.fn().mockImplementation(async () => {
+      keyAttempt += 1;
+      if (keyAttempt === 1) {
+        throw new ApiCallError(
+          409,
+          'This provider API-key Vault reference was removed and cannot be reused.',
+          { code: 'provider_api_key_reference_removed' }
+        );
+      }
+      if (keyAttempt === 2) {
+        // Middle case: file update succeeded, but saving the key fails / outcome is unknown.
+        throw new ApiCallError(503, 'Temporary storage timeout', {
+          code: 'provider_api_key_recovery_required',
+        });
+      }
+      return { providerId: 'provider_demo', configured: true };
+    });
+    const fileList = vi.fn().mockResolvedValue({
+      files: [
+        {
+          id: 'provider:provider-demo.provider.jsonc',
+          kind: 'provider',
+          path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+          revision: observedRevision,
+        },
+      ],
+    });
+    let savedContent = providerContent;
+    let savedRevision = observedRevision;
+    const fileRead = vi.fn().mockImplementation(async () => ({
+      file: {
+        id: 'provider:provider-demo.provider.jsonc',
+        kind: 'provider',
+        path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+        revision: savedRevision,
+      },
+      content: savedContent,
+    }));
+    const fileUpdate = vi.fn().mockImplementation(async (input: { content: string }) => {
+      savedContent = input.content;
+      savedRevision = 'rev-provider-demo-8';
+      return {
+        file: {
+          id: 'provider:provider-demo.provider.jsonc',
+          kind: 'provider',
+          revision: savedRevision,
+        },
+      };
+    });
+    const reload = vi.fn().mockResolvedValue({
+      status: 'applied',
+      runtimeConfig: { version: 2 },
+      plan: { applied: [], deferred: [], requiresRestart: [], rejected: [], warnings: [] },
+    });
+
+    const client = makeClient({
+      operations: {
+        'vault.provider-api-key-set': providerApiKeySet,
+        'runtime.file-list': fileList,
+        'runtime.file-read': fileRead,
+        'runtime.file-update': fileUpdate,
+        'runtime.reload': reload,
+      },
+    });
+    renderScreen(client);
+
+    // Step 1: initial save returns 409 provider_api_key_reference_removed -> UI reads file and offers Save as a new key.
+    const keyField = await screen.findByLabelText('Provider API key');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Save as a new key' })).toBeInTheDocument()
+    );
+    expect(keyField).toHaveValue('');
+    expect(screen.getByText(/was removed and cannot be reused/i)).toBeVisible();
+    expect(fileUpdate).not.toHaveBeenCalled();
+
+    // Step 2: middle case — file update succeeds with the observed revision, then key save fails.
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(
+          /saving the API key did not finish or its outcome is unknown.*without creating another reference/i
+        )
+      ).toBeVisible()
+    );
+    expect(fileUpdate).toHaveBeenCalledTimes(1);
+    const updateArg = fileUpdate.mock.calls[0]![0] as {
+      id: string;
+      kind: string;
+      expectedRevision: string;
+      content: string;
+    };
+    expect(updateArg.id).toBe('provider:provider-demo.provider.jsonc');
+    expect(updateArg.kind).toBe('provider');
+    expect(updateArg.expectedRevision).toBe(observedRevision);
+    const updatedSecretRef = (JSON.parse(updateArg.content) as { secretRef: string }).secretRef;
+    expect(updatedSecretRef).toMatch(/^vault:\/\/vault_/);
+    expect(updatedSecretRef).not.toBe('vault://vault_019f0000-0000-7000-8000-000000000001');
+    expect(keyField).toHaveValue('');
+    expect(reload).not.toHaveBeenCalled();
+
+    // Step 3: retry Save as a new key -> saves the key and reloads WITHOUT calling runtime.file-update again.
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/API key saved under a new Vault reference and configuration reloaded/i)
+      ).toBeVisible()
+    );
+    expect(fileUpdate).toHaveBeenCalledTimes(1);
+    expect(providerApiKeySet).toHaveBeenCalledTimes(3);
+    expect(reload).toHaveBeenCalledWith({ mode: 'safe' });
+    expect(keyField).toHaveValue('');
+    expect(document.body.textContent).not.toContain(API_KEY);
+  });
+
+  it('refuses Save as a new key before changing anything when runtime.file-update returns 403', async () => {
+    const user = userEvent.setup();
+    const providerApiKeySet = vi.fn().mockRejectedValue(
+      new ApiCallError(409, 'Removed reference', {
+        code: 'provider_api_key_reference_removed',
+      })
+    );
+    const fileList = vi.fn().mockResolvedValue({
+      files: [
+        {
+          id: 'provider:provider-demo.provider.jsonc',
+          kind: 'provider',
+          path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+          revision: 'rev-1',
+        },
+      ],
+    });
+    const fileRead = vi.fn().mockResolvedValue({
+      file: {
+        id: 'provider:provider-demo.provider.jsonc',
+        kind: 'provider',
+        path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+        revision: 'rev-1',
+      },
+      content: JSON.stringify({
+        schemaVersion: 1,
+        id: 'provider_demo',
+        kind: 'direct',
+        secretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
+        models: ['gpt-4o-mini'],
+      }),
+    });
+    const fileUpdate = vi
+      .fn()
+      .mockRejectedValue(new ApiCallError(403, 'Access denied to runtime.file-update'));
+    const reload = vi.fn();
+
+    const client = makeClient({
+      operations: {
+        'vault.provider-api-key-set': providerApiKeySet,
+        'runtime.file-list': fileList,
+        'runtime.file-read': fileRead,
+        'runtime.file-update': fileUpdate,
+        'runtime.reload': reload,
+      },
+    });
+    renderScreen(client);
+
+    const keyField = await screen.findByLabelText('Provider API key');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Save as a new key' })).toBeInTheDocument()
+    );
+
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/API key was not saved\. Access denied/i)).toBeVisible()
+    );
+    expect(providerApiKeySet).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(keyField).toHaveValue('');
+  });
+
+  it('retries only the intended reference and stops on conflict when another administrator changes the provider', async () => {
+    const user = userEvent.setup();
+    const providerId = 'provider_demo';
+    const revokedRef = 'vault://vault_019f0000-0000-7000-8000-000000000001';
+    const otherAdminRef = 'vault://vault_019f0000-0000-7000-8000-000000000099';
+    const file = {
+      id: 'provider:provider-demo.provider.jsonc',
+      kind: 'provider',
+      path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+      revision: 'rev-1',
+    };
+    const fileRead = vi.fn().mockResolvedValue({
+      file,
+      content: JSON.stringify({
+        schemaVersion: 1,
+        id: providerId,
+        kind: 'direct',
+        secretRef: revokedRef,
+        models: ['gpt-4o-mini'],
+      }),
+    });
+    const fileUpdate = vi.fn().mockResolvedValue({ file: { ...file, revision: 'rev-2' } });
+    const reload = vi.fn();
+    const providerApiKeySet = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiCallError(409, 'Removed reference', { code: 'provider_api_key_reference_removed' })
+      )
+      .mockRejectedValueOnce(
+        new ApiCallError(503, 'Storage timeout', { code: 'provider_api_key_recovery_required' })
+      )
+      .mockRejectedValueOnce(
+        new ApiCallError(
+          409,
+          'The secret reference for provider "provider_demo" changed. Reload the provider before saving the API key.',
+          { code: 'provider_api_key_reference_changed' }
+        )
+      );
+    const client = makeClient({
+      operations: {
+        'vault.provider-api-key-set': providerApiKeySet,
+        'runtime.file-list': vi.fn().mockResolvedValue({ files: [file] }),
+        'runtime.file-read': fileRead,
+        'runtime.file-update': fileUpdate,
+        'runtime.reload': reload,
+      },
+    });
+    renderScreen(client);
+
+    const keyField = await screen.findByLabelText('Provider API key');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    await screen.findByRole('button', { name: 'Save as a new key' });
+    expect(keyField).toHaveValue('');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+    expect(
+      await screen.findByText(/saving the API key did not finish|outcome is unknown/i)
+    ).toBeVisible();
+    expect(providerApiKeySet).toHaveBeenCalledTimes(2);
+    expect(keyField).toHaveValue('');
+    expect(fileUpdate).toHaveBeenCalledTimes(1);
+    const edit = fileUpdate.mock.calls[0][0];
+    expect(edit).toMatchObject({ id: file.id, kind: file.kind, expectedRevision: file.revision });
+    const replacement = JSON.parse(edit.content);
+    expect(replacement.secretRef).toMatch(/^vault:\/\/vault_/);
+    expect(replacement.secretRef).not.toBe(revokedRef);
+    expect(replacement.secretRef).not.toBe(otherAdminRef);
+
+    // The deciding operation must compare our reference even if the file changes before retry.
+    fileRead.mockResolvedValue({
+      file: { ...file, revision: 'other-admin' },
+      content: JSON.stringify({ ...replacement, secretRef: otherAdminRef }),
+    });
+    const readsBeforeRetry = fileRead.mock.calls.length;
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+    await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(3));
+    const changed = await screen.findByText(/provider_demo.*changed.*reload/i);
+    expect(changed).toBeVisible();
+    expect(changed).not.toHaveTextContent(otherAdminRef);
+    expect(providerApiKeySet.mock.calls.map(([request]) => request)).toEqual([
+      { providerId, apiKey: API_KEY, expectedSecretRef: revokedRef },
+      { providerId, apiKey: API_KEY, expectedSecretRef: replacement.secretRef },
+      { providerId, apiKey: API_KEY, expectedSecretRef: replacement.secretRef },
+    ]);
+    expect(fileRead).toHaveBeenCalledTimes(readsBeforeRetry);
+    expect(fileUpdate).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(keyField).toHaveValue('');
+    expect(document.body.textContent).not.toContain(API_KEY);
+    expect(screen.queryByText(/API key saved/i)).not.toBeInTheDocument();
+  });
+
+  it('reports held provider registry when safe reload returns applied with providers in requiresRestart and retries only reload', async () => {
+    const user = userEvent.setup();
+    let keyAttempt = 0;
+    const providerApiKeySet = vi.fn().mockImplementation(async () => {
+      keyAttempt += 1;
+      if (keyAttempt === 1) {
+        throw new ApiCallError(409, 'Removed reference', {
+          code: 'provider_api_key_reference_removed',
+        });
+      }
+      return { providerId: 'provider_demo', configured: true };
+    });
+    const fileList = vi.fn().mockResolvedValue({
+      files: [
+        {
+          id: 'provider:provider-demo.provider.jsonc',
+          kind: 'provider',
+          path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+          revision: 'rev-1',
+        },
+      ],
+    });
+    const fileRead = vi.fn().mockResolvedValue({
+      file: {
+        id: 'provider:provider-demo.provider.jsonc',
+        kind: 'provider',
+        path: 'DATA_ROOT/config/providers/provider-demo.provider.jsonc',
+        revision: 'rev-1',
+      },
+      content: JSON.stringify({
+        schemaVersion: 1,
+        id: 'provider_demo',
+        kind: 'direct',
+        secretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
+        models: ['gpt-4o-mini'],
+      }),
+    });
+    const fileUpdate = vi.fn().mockResolvedValue({
+      file: { id: 'provider:provider-demo.provider.jsonc', kind: 'provider', revision: 'rev-2' },
+    });
+    const reload = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: 'applied',
+        runtimeConfig: { version: 2 },
+        plan: {
+          applied: [],
+          deferred: [],
+          requiresRestart: [
+            {
+              path: 'providers',
+              category: 'restart-required',
+              action: 'requires-restart',
+              summary:
+                'The new Provider credential binding is not ready. Check supply and reload again.',
+            },
+          ],
+          rejected: [],
+          warnings: [],
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 'applied',
+        runtimeConfig: { version: 3 },
+        plan: { applied: [], deferred: [], requiresRestart: [], rejected: [], warnings: [] },
+      });
+
+    const client = makeClient({
+      operations: {
+        'vault.provider-api-key-set': providerApiKeySet,
+        'runtime.file-list': fileList,
+        'runtime.file-read': fileRead,
+        'runtime.file-update': fileUpdate,
+        'runtime.reload': reload,
+      },
+    });
+    renderScreen(client);
+
+    const keyField = await screen.findByLabelText('Provider API key');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Save as a new key' })).toBeInTheDocument()
+    );
+
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save as a new key' }));
+    await waitFor(() =>
+      expect(screen.getByText(/provider registry change is held/i)).toBeVisible()
+    );
+    expect(screen.queryByText(/configuration reloaded/i)).not.toBeInTheDocument();
+    const card = screen.getByRole('region', { name: 'Demo provider' });
+    const reloadButton = within(card).getByRole('button', { name: 'Reload configuration' });
+    await user.click(reloadButton);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText(/API key saved under a new Vault reference and configuration reloaded/i)
+      ).toBeVisible()
+    );
+    expect(fileUpdate).toHaveBeenCalledTimes(1);
+    expect(providerApiKeySet).toHaveBeenCalledTimes(2);
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it('surfaces non-blocking Worker model metadata warnings returned at Web route save', async () => {
+    const user = userEvent.setup();
+    const warning = {
+      fileId: 'gateway.jsonc',
+      severity: 'warning',
+      code: 'gateway.model_incompatible_worker_inputs',
+      message:
+        'Model provider_demo/gpt-demo declares modalities.input (image) without "text"; the Assistant can use it, but a Worker cannot start with it.',
+      source: 'DATA_ROOT/config/gateway.jsonc',
+      jsonPath: null,
+      range: null,
+    };
+    const gatewayDoc = {
+      schemaVersion: 1,
+      enabled: true,
+      requiredFeatures: ['gateway.routing.v1'],
+      defaultLogicalModelId: 'tier',
+      logicalModels: [
+        {
+          id: 'tier',
+          displayName: 'Tier',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+          routes: [
+            {
+              id: 'primary',
+              providerProfileId: 'provider_demo',
+              providerModel: 'gpt-demo',
+            },
+          ],
+        },
+      ],
+    };
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'runtime.file-read': vi.fn().mockResolvedValue({
+          file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'gw-rev-1' },
+          content: JSON.stringify(gatewayDoc, null, 2),
+        }),
+        'runtime.validate': vi.fn().mockResolvedValue({
+          valid: true,
+          diagnostics: [warning],
+          plan: { applied: [], deferred: [], requiresRestart: [], rejected: [], warnings: [] },
+        }),
+        'runtime.file-update': vi.fn().mockResolvedValue({
+          file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'gw-rev-2' },
+          diagnostics: [warning],
+        }),
+      },
+    });
+    renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: 'Edit route' }));
+    await user.click(await screen.findByRole('button', { name: 'Save routes' }));
+    expect(await screen.findByText('Persisted revision: gw-rev-2')).toBeVisible();
+    const notice = await screen.findByText(warning.message);
+    expect(notice).toBeVisible();
+    expect(notice.closest('[data-variant="notice"]')).toHaveAttribute('role', 'status');
   });
 
   it('does not refetch the account inventory in a loop after login status becomes terminal', async () => {
@@ -1951,6 +2516,150 @@ const GATEWAY_DIAGNOSTICS = {
   },
 };
 
+describe('Save diagnostics for Models and providers (DESIGN §9.12)', () => {
+  const location = {
+    fileId: 'gateway.jsonc',
+    source: 'DATA_ROOT/config/gateway.jsonc',
+    jsonPath: null,
+    range: null,
+  };
+  const cap = {
+    ...location,
+    severity: 'info',
+    code: 'gateway.model_defaulted_output_limit',
+    message: 'OpenKit caps replies at 2048 tokens. Set limit.output in modelMetadata.',
+  };
+  const input = {
+    ...location,
+    severity: 'info',
+    code: 'gateway.model_defaulted_text_only_input',
+    message: 'OpenKit assumes text-only input. Set modalities.input in modelMetadata.',
+  };
+  const warning = {
+    ...location,
+    severity: 'warning',
+    code: 'gateway.model_incompatible_worker_inputs',
+    message: 'The image model does not accept text. A Worker cannot start with it.',
+  };
+  const infoOnly = [cap, input, { ...cap }];
+  // The same message can arrive at either severity. Its position must not decide the result.
+  const duplicate = { ...warning, severity: 'info', code: 'another-source' };
+  const mixed = [...infoOnly, duplicate, warning, duplicate];
+
+  function expectFeedback(hasWarning: boolean) {
+    if (hasWarning) {
+      const notice = screen.getByText(warning.message);
+      expect(notice).toBeVisible();
+      expect(notice.closest('[data-variant="notice"]')).toHaveAttribute('role', 'status');
+    } else {
+      expect(screen.queryByText(warning.message)).not.toBeInTheDocument();
+    }
+    for (const { message } of [cap, input]) {
+      const matches = screen.queryAllByText(message);
+      expect.soft(matches, message).toHaveLength(1);
+      if (!matches.length) continue;
+      const [text] = matches;
+      expect(text).toBeVisible();
+      expect(text.closest('[role="status"]')).not.toBeNull();
+      expect(text.closest('.text-fg-muted')).not.toBeNull();
+      expect(text.closest('[role="alert"], [data-variant="notice"]')).toBeNull();
+    }
+  }
+
+  it.each([
+    { flow: 'guided setup', messages: 'info only', diagnostics: infoOnly, hasWarning: false },
+    { flow: 'guided setup', messages: 'info and warning', diagnostics: mixed, hasWarning: true },
+    { flow: 'provider creation', messages: 'info only', diagnostics: infoOnly, hasWarning: false },
+    {
+      flow: 'provider creation',
+      messages: 'info and warning',
+      diagnostics: mixed,
+      hasWarning: true,
+    },
+  ])(
+    'shows each message once after $flow with $messages',
+    async ({ flow, diagnostics, hasWarning }) => {
+      const user = userEvent.setup();
+      const file = { id: 'providers/sample.provider.jsonc', kind: 'provider', revision: 'created' };
+      const create = vi.fn().mockResolvedValue({ file, diagnostics });
+      const client = makeClient({ operations: { 'runtime.file-create': create } });
+      renderScreen(client);
+      if (flow === 'guided setup') {
+        await user.type(await screen.findByLabelText('Setup Provider id'), 'sample');
+        await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
+        await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+        await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+        expect(await screen.findByText('Profile persisted revision: created')).toBeVisible();
+        expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1);
+      } else {
+        await user.click(await screen.findByText('Add a Provider profile manually'));
+        await user.type(screen.getByLabelText('Provider id'), 'sample');
+        await user.type(screen.getByLabelText('Provider display name'), 'Sample');
+        await user.type(screen.getByLabelText('Vendor'), 'sample');
+        await user.type(screen.getByLabelText('Base URL'), 'https://example.org');
+        await user.type(screen.getByLabelText('Provider models'), 'example');
+        await user.type(screen.getByLabelText('Default model'), 'example');
+        await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+        expect(await screen.findByText(/Provider persisted revision: created/)).toBeVisible();
+      }
+      expect(create).toHaveBeenCalledTimes(1);
+      expectFeedback(hasWarning);
+    }
+  );
+
+  it.each([
+    { source: 'info-only write', diagnostics: infoOnly, hasWarning: false },
+    { source: 'mixed write', diagnostics: mixed, hasWarning: true },
+    { source: 'validation fallback', diagnostics: [], hasWarning: true },
+  ])(
+    'shows each message once after an editor save from $source',
+    async ({ diagnostics, hasWarning }) => {
+      const earlier = 'The validation preview used a different limit.';
+      const user = userEvent.setup();
+      const file = { id: 'gateway.jsonc', kind: 'gateway', revision: 'shown' };
+      const content = JSON.stringify({
+        schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
+        logicalModels: [
+          {
+            id: 'tier',
+            displayName: 'Tier',
+            contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+            routes: [
+              { id: 'primary', providerProfileId: 'provider_demo', providerModel: 'gpt-demo' },
+            ],
+          },
+        ],
+      });
+      const saved = { ...file, revision: 'saved' };
+      const update = vi.fn().mockResolvedValue({ file: saved, diagnostics });
+      const client = makeClient({
+        operations: {
+          'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+          'runtime.file-read': vi
+            .fn()
+            .mockResolvedValueOnce({ file, content })
+            .mockResolvedValue({ file: saved, content }),
+          'runtime.validate': vi.fn().mockResolvedValue({
+            valid: true,
+            diagnostics: diagnostics.length ? [{ ...cap, message: earlier }] : mixed,
+            plan: PLAN,
+            runtimeConfig: RUNTIME_CONFIG,
+          }),
+          'runtime.file-update': update,
+        },
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Edit route' }));
+      await user.click(await screen.findByRole('button', { name: 'Save routes' }));
+      expect(await screen.findByText('Persisted revision: saved')).toBeVisible();
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(earlier)).not.toBeInTheDocument();
+      expectFeedback(hasWarning);
+    }
+  );
+});
+
 describe('Unified Gateway acceptance', () => {
   it('composes cards and displays active model sources and ordered unavailable routes without promotion', async () => {
     const client = makeClient({
@@ -2022,8 +2731,92 @@ describe('Unified Gateway acceptance', () => {
     expect(await screen.findByText(/Profile persisted revision: profile-2/)).toBeInTheDocument();
     expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
     expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1);
-    expect(screen.getByText(/Provider activation: restart required/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Provider activation: reload configuration after device login completes/i)
+    ).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('private-canary');
+  });
+
+  // DESIGN 9.12. Show the action that is safe for the reported cause on the affected card.
+  it.each([
+    [
+      'config_revision_conflict',
+      'The provider settings changed. Reload the provider before removing it.',
+    ],
+    [
+      'provider_api_key_update_active',
+      'The provider key is being updated. Wait for the update to finish before removing the provider.',
+    ],
+    [
+      'vault_mutation_failed',
+      'Core could not verify or remove the provider key. Check the Vault before trying again.',
+    ],
+    [
+      'recovery_required',
+      'Core could not confirm whether the provider key was removed. Check the Vault before trying again.',
+    ],
+  ])(
+    'explains a refused provider removal for %s without claiming success',
+    async (code, message) => {
+      const user = userEvent.setup();
+      const remove = vi
+        .fn()
+        .mockRejectedValue(new ApiCallError(409, 'private diagnostic', { code }));
+      const client = makeClient({ operations: { 'runtime.file-delete': remove } });
+      renderScreen(client);
+      const card = await screen.findByRole('region', { name: 'Demo provider' });
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      await user.click(within(card).getByRole('button', { name: 'Remove Provider' }));
+      await waitFor(() => expect(remove).toHaveBeenCalledTimes(1));
+      expect(await within(card).findByRole('alert')).toHaveTextContent(message);
+      expect(screen.queryByText(/private diagnostic|Profile removed/)).not.toBeInTheDocument();
+      expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    [
+      409,
+      'provider_api_key_update_active',
+      'The provider key is being updated or removed. Reload the provider before saving the key.',
+    ],
+    [404, 'provider_not_found', 'The provider no longer exists. Reload Models and providers.'],
+  ] as const)(
+    'explains a refused key save for HTTP %i %s and clears the field',
+    async (status, code, message) => {
+      const user = userEvent.setup();
+      const save = vi
+        .fn()
+        .mockRejectedValue(new ApiCallError(status, 'private diagnostic', { code }));
+      renderScreen(makeClient({ operations: { 'vault.provider-api-key-set': save } }));
+      const card = await screen.findByRole('region', { name: 'Demo provider' });
+      const key = await within(card).findByLabelText('Provider API key');
+      await user.type(key, API_KEY);
+      await user.click(within(card).getByRole('button', { name: 'Save or Replace API key' }));
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(await within(card).findByRole('alert')).toHaveTextContent(message);
+      expect(key).toHaveValue('');
+      expect(document.body.textContent).not.toContain(API_KEY);
+      expect(screen.queryByText(/private diagnostic|API key saved/)).not.toBeInTheDocument();
+    }
+  );
+
+  // A-POL-102 and runtime.file-delete. Confirmation must name the irreversible key withdrawal.
+  it('explains key withdrawal before removing the provider and honors Cancel', async () => {
+    const user = userEvent.setup();
+    const remove = vi.fn().mockResolvedValue(null);
+    const client = makeClient({ operations: { 'runtime.file-delete': remove } });
+    renderScreen(client);
+    const card = await screen.findByRole('region', { name: 'Demo provider' });
+    const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValueOnce(false);
+    await user.click(within(card).getByRole('button', { name: 'Remove Provider' }));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Profile removed/)).not.toBeInTheDocument();
+    expect(confirm).toHaveBeenCalledWith(
+      'Remove Provider Demo provider? Its model routes will stay authored. Subscription slots are retained. ' +
+        'Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider file cannot bring that key back.'
+    );
   });
 
   it('removes a key profile through its source revision without rewriting routes', async () => {
@@ -2034,14 +2827,14 @@ describe('Unified Gateway acceptance', () => {
         'runtime.file-list': vi.fn().mockResolvedValue({
           files: [{ id: 'providers/provider_demo.provider.jsonc', kind: 'provider' }],
         }),
-        'runtime.file-read': vi.fn().mockResolvedValue({
+        'runtime.file-read': withGateway(async () => ({
           file: {
             id: 'providers/provider_demo.provider.jsonc',
             kind: 'provider',
             revision: 'profile-read',
           },
           content: '{"id":"provider_demo"}',
-        }),
+        })),
         'runtime.file-delete': vi.fn().mockResolvedValue(null),
       },
     });
@@ -2065,10 +2858,10 @@ describe('Unified Gateway acceptance', () => {
     const client = makeClient({
       operations: {
         'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-        'runtime.file-read': vi.fn().mockResolvedValue({
+        'runtime.file-read': withGateway(async () => ({
           file: { id: 'model-catalog.jsonc', kind: 'model-catalog', revision: 'catalog-read' },
           content: '{\n// preserve\n"schemaVersion":1,"providers":{}}',
-        }),
+        })),
         'runtime.file-update': vi.fn().mockResolvedValue({ file: { revision: 'catalog-saved' } }),
         'runtime.reload': vi.fn().mockResolvedValue({
           status: 'applied',
@@ -2205,7 +2998,7 @@ describe('Gateway save feedback during verification', () => {
     const rows = ['Demo provider', 'Second'];
     for (const name of rows) {
       const row = within(await screen.findByRole('region', { name }));
-      await user.type(row.getByLabelText('Provider API key'), 'synthetic-input');
+      await user.type(await row.findByLabelText('Provider API key'), 'synthetic-input');
       await user.click(row.getByRole('button', { name: 'Save or Replace API key' }));
     }
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
@@ -2287,7 +3080,13 @@ describe('Gateway save feedback during verification', () => {
   it.each(['retry reload', 'choose another model'])(
     'separates a saved title model from a refused reload: %s',
     async (next) => {
-      const update = vi.fn().mockResolvedValue({});
+      const update = vi.fn().mockImplementation(async () => ({
+        file: {
+          id: 'gateway.jsonc',
+          kind: 'gateway',
+          revision: `title-${update.mock.calls.length}`,
+        },
+      }));
       const reload = vi
         .fn()
         .mockRejectedValueOnce(new ApiCallError(403, 'private diagnostic'))
@@ -2356,7 +3155,9 @@ describe('Gateway save feedback during verification', () => {
       file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'title-read' },
       content: JSON.stringify({ schemaVersion: 1 }),
     });
-    const update = vi.fn().mockResolvedValue({});
+    const update = vi
+      .fn()
+      .mockResolvedValue({ file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'title-1' } });
     const reload = vi.fn();
     for (const status of answers) {
       if (status === 'refused')
@@ -2416,10 +3217,10 @@ describe('Gateway save feedback during verification', () => {
     const { user, verify } = setup({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
       'runtime.file-list': vi.fn().mockResolvedValue({ files: [{ id, kind: 'provider' }] }),
-      'runtime.file-read': vi.fn().mockResolvedValue({
+      'runtime.file-read': withGateway(async () => ({
         file: { id, kind: 'provider', revision: 'profile-read' },
         content: JSON.stringify({ id: 'provider_demo' }),
-      }),
+      })),
       'runtime.file-delete': remove,
     });
     const card = await screen.findByRole('region', { name: 'Demo provider' });
@@ -2453,6 +3254,180 @@ describe('Gateway save feedback during verification', () => {
     expect(screen.getByText(/Access denied/)).toBeVisible();
     expect(document.body.textContent).not.toContain('private diagnostic');
   });
+});
+
+describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
+  const model = {
+    id: 'tier',
+    displayName: 'Tier',
+    contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+  };
+  const gateway = { schemaVersion: 1, requiredFeatures: ['gateway.routing.v1'] };
+  const file = { id: 'gateway.jsonc', kind: 'gateway', revision: 'shown' };
+  const maskedModel = 'example/sk-model';
+
+  function openGateway(content: object, diagnostics: object = GATEWAY_DIAGNOSTICS.gateway) {
+    const read = vi.fn().mockResolvedValue({ file, content: JSON.stringify(content) });
+    const update = vi.fn().mockResolvedValue({ file: { ...file, revision: 'saved' } });
+    renderScreen(
+      makeClient({
+        operations: {
+          'diagnostics.app': vi
+            .fn()
+            .mockResolvedValue({ ...GATEWAY_DIAGNOSTICS, gateway: diagnostics }),
+          'runtime.file-read': read,
+          'runtime.file-update': update,
+        },
+      })
+    );
+    return { user: userEvent.setup(), read, update };
+  }
+
+  function expectMaskedSource(dialog: HTMLElement) {
+    expect(dialog).not.toHaveTextContent(maskedModel);
+    const fields = dialog.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      'input, textarea'
+    );
+    for (const field of Array.from(fields)) {
+      expect(field.value).not.toContain(maskedModel);
+      if (field.value.includes('[redacted]'))
+        expect.soft(field.disabled || field.readOnly).toBe(true);
+    }
+  }
+
+  it.each(['route', 'transcription chain'])(
+    'preserves the exact masked %s members when only routing controls change',
+    async (editor) => {
+      const routes = [
+        { id: 'primary', providerProfileId: 'provider_demo', providerModel: maskedModel },
+      ];
+      const original = {
+        ...gateway,
+        logicalModels: [{ ...model, routes, routing: { strategy: 'order' } }],
+        transcription: { routes, routing: { autoFailover: true } },
+      };
+      const { user, update } = openGateway(original);
+      await user.click(await screen.findByRole('button', { name: `Edit ${editor}` }));
+      const dialog = await screen.findByRole('dialog');
+      const expected = structuredClone(original);
+      if (editor === 'route') {
+        await user.click(await screen.findByRole('button', { name: /Routing strategy/ }));
+        await user.click(await screen.findByRole('option', { name: 'Manual' }));
+        expected.logicalModels[0].routing.strategy = 'manual';
+      } else {
+        await user.click(await screen.findByRole('switch', { name: 'Automatic failover' }));
+        expected.transcription.routing.autoFailover = false;
+      }
+      const save = editor === 'route' ? 'Save routes' : 'Save transcription chain';
+      expectMaskedSource(dialog);
+      expect.soft(dialog).toHaveTextContent(/Configuration/);
+      await user.click(screen.getByRole('button', { name: save }));
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      const request = update.mock.calls[0][0];
+      expect(request).toMatchObject({
+        id: file.id,
+        kind: file.kind,
+        expectedRevision: file.revision,
+      });
+      expect(JSON.parse(request.content)).toEqual(expected);
+    }
+  );
+
+  it('keeps masked metadata out of editable fields and directs the person to Configuration', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'runtime.file-read': withGateway(async () => ({
+          file: { id: 'model-catalog.jsonc', kind: 'model-catalog', revision: 'catalog' },
+          content: JSON.stringify({
+            schemaVersion: 1,
+            providers: { openai: { models: { 'gpt-demo': { family: maskedModel } } } },
+          }),
+        })),
+      },
+    });
+    renderScreen(client);
+    await user.click(
+      await screen.findByRole('button', { name: 'Edit metadata openai / gpt-demo' })
+    );
+    const dialog = await screen.findByRole('dialog');
+    await within(dialog).findByText(/Read revision: catalog/);
+    expectMaskedSource(dialog);
+    expect(dialog).toHaveTextContent(/Configuration/);
+    expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+  });
+
+  it('offers retry for missing routes and retains edits across an invalid refresh', async () => {
+    const invalid = { ...gateway, logicalModels: [model] };
+    const { user, read, update } = openGateway(invalid);
+    await user.click(await screen.findByRole('button', { name: 'Edit route' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    const error = /authored source is invalid|route is missing/i;
+    expect(await dialog.findByText(error)).toBeVisible();
+    expect(dialog.queryByLabelText('Ordered routes JSON')).not.toBeInTheDocument();
+    read.mockResolvedValue({
+      file: { ...file, revision: 'repaired' },
+      content: JSON.stringify({ ...gateway, logicalModels: [{ ...model, routes: [] }] }),
+    });
+    await user.click(dialog.getByRole('button', { name: 'Try again' }));
+    const draft = JSON.stringify([
+      { id: 'mine', providerProfileId: 'provider_demo', providerModel: 'gpt-demo' },
+    ]);
+    fireEvent.change(await dialog.findByLabelText('Ordered routes JSON'), {
+      target: { value: draft },
+    });
+    read.mockResolvedValue({
+      file: { ...file, revision: 'broken' },
+      content: JSON.stringify(invalid),
+    });
+    await user.click(dialog.getByRole('button', { name: 'Reload source revision' }));
+    expect(await dialog.findByText(error)).toBeVisible();
+    expect(dialog.getByLabelText('Ordered routes JSON')).toHaveValue(draft);
+    const save = dialog.queryByRole('button', { name: 'Save routes' });
+    if (save) expect(save).toBeDisabled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { authored: 'off', active: null, shown: 'Summarizer', next: 'Off' },
+    { authored: undefined, active: 'off', shown: 'Off', next: 'Summarizer' },
+  ])(
+    'distinguishes the title model named off from absence when the picker shows $shown',
+    async ({ authored, active, shown, next }) => {
+      const title = { ...model, id: 'off', displayName: 'Summarizer', routes: [] };
+      const original = { ...gateway, logicalModels: [title] };
+      const { user, update } = openGateway(
+        { ...original, titleLogicalModelId: authored },
+        {
+          ...GATEWAY_DIAGNOSTICS.gateway,
+          titleModelId: active,
+          defaultModelId: title.id,
+          models: [
+            {
+              ...GATEWAY_DIAGNOSTICS.gateway.models[0],
+              id: title.id,
+              displayName: title.displayName,
+            },
+          ],
+        }
+      );
+      const picker = await screen.findByRole('button', { name: /Title model/ });
+      expect(picker).toHaveTextContent(shown);
+      expect(screen.getByText(`Active title model: ${next}`)).toBeVisible();
+      const save = screen.getByRole('button', { name: 'Save title model' });
+      expect(save).toBeDisabled();
+      await user.click(picker);
+      await user.click(await screen.findByRole('option', { name: next }));
+      await user.click(save);
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      const request = update.mock.calls[0][0];
+      expect(request.expectedRevision).toBe(file.revision);
+      expect(JSON.parse(request.content)).toEqual(
+        authored ? original : { ...original, titleLogicalModelId: 'off' }
+      );
+    }
+  );
 });
 
 describe('Gateway dependency and routing completion', () => {
@@ -2527,7 +3502,7 @@ describe('Gateway dependency and routing completion', () => {
     }
   );
 
-  it('shows the shipped tier note, hides manual pick, and saves routes: "shipped" cleanly', async () => {
+  it('shows the preset tier note, hides manual pick, and saves routes: "preset" cleanly', async () => {
     const user = userEvent.setup();
     const original = {
       schemaVersion: 1,
@@ -2538,17 +3513,17 @@ describe('Gateway dependency and routing completion', () => {
           id: 'tier',
           displayName: 'Tier',
           contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
-          routes: 'shipped',
+          routes: 'preset',
           routing: { strategy: 'manual', pick: 'stale-member' },
         },
       ],
     };
-    const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'shipped-saved' } });
+    const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'preset-saved' } });
     const client = makeClient({
       operations: {
         'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
         'runtime.file-read': vi.fn().mockResolvedValue({
-          file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'shipped-read' },
+          file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'preset-read' },
           content: JSON.stringify(original),
         }),
         'runtime.file-update': updateFile,
@@ -2558,58 +3533,588 @@ describe('Gateway dependency and routing completion', () => {
     await user.click(await screen.findByRole('button', { name: 'Edit route' }));
     expect(
       await screen.findByText(
-        /OpenKit chooses the models for this name from the providers you connected/i
+        /OpenKit chooses the models for this name from the default model preset and the providers you connected/i
       )
     ).toBeInTheDocument();
     expect(screen.queryByLabelText('Pinned direct member id (optional)')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Save routes' }));
     await waitFor(() => expect(updateFile).toHaveBeenCalled());
     const saved = JSON.parse(updateFile.mock.calls[0]![0].content).logicalModels[0];
-    expect(saved.routes).toBe('shipped');
+    expect(saved.routes).toBe('preset');
     expect(saved.routing).toEqual({ strategy: 'manual' });
   });
 
-  it('retains the exact draft and original revision after conflict until explicit source reload', async () => {
+  it('shows preset entry active and unused reasons (including unknown future reason as "not used") and edits the preset tier structurally without a raw JSON editor', async () => {
     const user = userEvent.setup();
-    const read = vi.fn().mockResolvedValue({
-      file: { id: 'model-catalog.jsonc', kind: 'model-catalog', revision: 'read-1' },
-      content: '{"schemaVersion":1,"providers":{}}',
-    });
-    const write = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(409, 'private-conflict'))
-      .mockResolvedValue({ file: { revision: 'saved-3' } });
+    const diagnosticsWithPresets = {
+      ...GATEWAY_DIAGNOSTICS,
+      gateway: {
+        ...GATEWAY_DIAGNOSTICS.gateway,
+        models: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            capabilities: ['chat-completions', 'responses', 'tool-calling'],
+            routes: [
+              {
+                id: 'preset:openai:gpt-6.2-sol',
+                providerProfileId: 'openai',
+                providerModel: 'gpt-6.2-sol',
+                available: true,
+                unavailableReason: null,
+              },
+            ],
+            presetEntries: [
+              { provider: 'openai', model: 'gpt-6.2-sol', status: 'active' as const },
+              {
+                provider: 'anthropic',
+                model: 'claude-sonnet-4-6',
+                status: 'unused' as const,
+                reason: 'provider_not_connected',
+              },
+              {
+                provider: 'google',
+                model: 'gemini-3-flash',
+                status: 'unused' as const,
+                reason: 'future_unseen_reason',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const presetDoc = {
+      schemaVersion: 1,
+      tiers: {
+        pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
+        core: [
+          { provider: 'openai', model: 'gpt-6.2-sol' },
+          { provider: 'anthropic', model: 'claude-sonnet-4-6' },
+        ],
+        flash: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
+        lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
+      },
+    };
+    const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'preset-rev-2' } });
+    const reloadRuntime = vi.fn().mockResolvedValue({ status: 'applied' });
     const client = makeClient({
       operations: {
-        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-        'runtime.file-read': read,
-        'runtime.file-update': write,
+        'diagnostics.app': vi.fn().mockResolvedValue(diagnosticsWithPresets),
+        'runtime.file-read': withGateway(async () => ({
+          file: { id: 'model-presets.jsonc', kind: 'model-preset', revision: 'preset-rev-1' },
+          content: JSON.stringify(presetDoc, null, 2),
+        })),
+        'runtime.file-update': updateFile,
+        'runtime.reload': reloadRuntime,
       },
     });
     renderScreen(client);
+    expect(await screen.findByText(/openai · gpt-6\.2-sol — active/)).toBeInTheDocument();
+    expect(screen.getByText(/not used: provider not connected/)).toBeInTheDocument();
+    // Unknown future reason degrades cleanly to plain "not used"
+    expect(screen.getByText(/google · gemini-3-flash — not used$/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Edit preset' }));
+    expect(await screen.findByRole('button', { name: 'Add model' })).toBeInTheDocument();
+    // No raw JSON textarea inside the structured preset editor
+    expect(screen.queryByRole('textbox', { name: /JSON|source/i })).not.toBeInTheDocument();
+
+    // Reorder: move anthropic up above openai
+    await user.click(screen.getByRole('button', { name: 'Move up Backup 1' }));
+    // Add a new entry and remove the last entry to verify add/remove controls work
+    await user.click(screen.getByRole('button', { name: 'Add model' }));
+    await user.click(screen.getByRole('button', { name: 'Remove Backup 2' }));
+
+    await user.click(screen.getByRole('button', { name: 'Save preset' }));
+    await waitFor(() => expect(updateFile).toHaveBeenCalled());
+    expect(updateFile.mock.calls[0]![0]).toMatchObject({
+      id: 'model-presets.jsonc',
+      expectedRevision: 'preset-rev-1',
+    });
+    const savedPreset = JSON.parse(updateFile.mock.calls[0]![0].content);
+    expect(savedPreset.tiers.core).toEqual([
+      { provider: 'anthropic', model: 'claude-sonnet-4-6' },
+      { provider: 'openai', model: 'gpt-6.2-sol' },
+    ]);
+    expect(await screen.findByText('Persisted revision: preset-rev-2')).toBeInTheDocument();
+    const dialog = screen.getByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Reload configuration' }));
+    await waitFor(() => expect(reloadRuntime).toHaveBeenCalled());
+  });
+
+  it('offers Create default model preset when model-presets.jsonc is missing (404)', async () => {
+    const user = userEvent.setup();
+    const diagnosticsMissingPreset = {
+      ...GATEWAY_DIAGNOSTICS,
+      gateway: {
+        ...GATEWAY_DIAGNOSTICS.gateway,
+        models: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            capabilities: [],
+            routes: [],
+            presetEntries: [],
+          },
+        ],
+      },
+    };
+    const createdDoc = {
+      schemaVersion: 1,
+      tiers: {
+        pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
+        core: [{ provider: 'openai', model: 'gpt-6.2-sol' }],
+        flash: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
+        lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
+      },
+    };
+    const createFile = vi.fn().mockResolvedValue({ file: { revision: 'created-rev-1' } });
+    const readFile = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(404, 'Not found'))
+      .mockResolvedValueOnce({
+        file: { id: 'model-presets.jsonc', kind: 'model-preset', revision: 'created-rev-1' },
+        content: JSON.stringify(createdDoc, null, 2),
+      });
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(diagnosticsMissingPreset),
+        'runtime.file-read': withGateway(readFile),
+        'runtime.file-create': createFile,
+        'runtime.reload': vi.fn().mockResolvedValue({ status: 'applied' }),
+      },
+    });
+    renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: 'Edit preset' }));
+    const createButton = await screen.findByRole('button', { name: 'Create default model preset' });
+    await user.click(createButton);
+    await waitFor(() => expect(createFile).toHaveBeenCalled());
+    expect(createFile.mock.calls[0]![0]).toEqual({
+      id: 'model-presets.jsonc',
+      kind: 'model-preset',
+    });
+    expect(await screen.findByRole('button', { name: 'Save preset' })).toBeInTheDocument();
+  });
+
+  it('preserves untouched secret-like preset values on reorder without displaying raw private text or saving [redacted]', async () => {
+    const user = userEvent.setup();
+    const diagnostics = {
+      ...GATEWAY_DIAGNOSTICS,
+      gateway: {
+        ...GATEWAY_DIAGNOSTICS.gateway,
+        models: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            capabilities: [],
+            routes: [],
+            presetEntries: [
+              { provider: 'openai', model: 'gpt-6.2-sol', status: 'active' as const },
+              { provider: 'openrouter', model: 'example/sk-model', status: 'unused' as const },
+            ],
+          },
+        ],
+      },
+    };
+    const originalContent = `// Keep root comment\n${JSON.stringify(
+      {
+        schemaVersion: 1,
+        tiers: {
+          pro: [],
+          core: [
+            { provider: 'openai', model: 'gpt-6.2-sol' },
+            { provider: 'openrouter', model: 'example/sk-model' },
+          ],
+          flash: [],
+          lite: [],
+        },
+        extensions: { teamNote: 'keep-me' },
+      },
+      null,
+      2
+    )}\n`;
+    const updateFile = vi.fn().mockResolvedValue({ file: { revision: 'preset-rev-2' } });
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(diagnostics),
+        'runtime.file-read': withGateway(async () => ({
+          file: { id: 'model-presets.jsonc', kind: 'model-preset', revision: 'preset-rev-1' },
+          content: originalContent,
+        })),
+        'runtime.file-update': updateFile,
+      },
+    });
+    renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: 'Edit preset' }));
+    await screen.findByRole('button', { name: 'Move up Backup 1' });
+    // Raw secret-like string is never shown in the editable input value.
+    expect(screen.getByLabelText('Model, Backup 1')).not.toHaveValue('example/sk-model');
+
+    await user.click(screen.getByRole('button', { name: 'Move up Backup 1' }));
+    await user.click(screen.getByRole('button', { name: 'Save preset' }));
+    await waitFor(() => expect(updateFile).toHaveBeenCalledTimes(1));
+    const saved = JSON.parse(updateFile.mock.calls[0]![0].content.replace(/^\/\/.*\n/, ''));
+    expect(saved.tiers.core).toEqual([
+      { provider: 'openrouter', model: 'example/sk-model' },
+      { provider: 'openai', model: 'gpt-6.2-sol' },
+    ]);
+    expect(saved.extensions).toEqual({ teamNote: 'keep-me' });
+  });
+
+  it.each([
+    {
+      label: 'duplicate entry key',
+      content:
+        '{"schemaVersion":1,"tiers":{"pro":[],"core":[{"provider":"openai","model":"a","model":"b"}],"flash":[],"lite":[]}}',
+    },
+    {
+      label: 'extra entry field',
+      content:
+        '{"schemaVersion":1,"tiers":{"pro":[],"core":[{"provider":"openai","model":"a","endpoint":"https://x.test"}],"flash":[],"lite":[]}}',
+    },
+  ])(
+    'refuses structured preset editing on $label and directs to Configuration without silently rewriting',
+    async ({ content }) => {
+      const user = userEvent.setup();
+      const diagnostics = {
+        ...GATEWAY_DIAGNOSTICS,
+        gateway: {
+          ...GATEWAY_DIAGNOSTICS.gateway,
+          models: [
+            {
+              id: 'core',
+              displayName: 'Core',
+              capabilities: [],
+              routes: [],
+              presetEntries: [],
+            },
+          ],
+        },
+      };
+      const updateFile = vi.fn();
+      const client = makeClient({
+        operations: {
+          'diagnostics.app': vi.fn().mockResolvedValue(diagnostics),
+          'runtime.file-read': withGateway(async () => ({
+            file: { id: 'model-presets.jsonc', kind: 'model-preset', revision: 'preset-rev-1' },
+            content,
+          })),
+          'runtime.file-update': updateFile,
+        },
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Edit preset' }));
+      expect(
+        await screen.findByText(/Inspect model-presets\.jsonc in Configuration/i)
+      ).toBeVisible();
+      expect(screen.queryByRole('button', { name: 'Save preset' })).not.toBeInTheDocument();
+      expect(updateFile).not.toHaveBeenCalled();
+    }
+  );
+
+  // A-STO-43 and DESIGN.md §9.12. A read retry observes the file. It cannot authorize a second write.
+  it.each(['automatic read', 'Try again after 503'])(
+    'blocks saving the previous preset over an intervening edit on %s',
+    async (observation) => {
+      const user = userEvent.setup();
+      const first = { provider: 'openai', model: 'gpt-6.2-sol' };
+      const backup = { provider: 'anthropic', model: 'claude-sonnet-4-6' };
+      const other = { provider: 'google', model: 'gemini-3-flash' };
+      const diagnostics = {
+        ...GATEWAY_DIAGNOSTICS,
+        gateway: {
+          ...GATEWAY_DIAGNOSTICS.gateway,
+          models: [
+            {
+              id: 'core',
+              displayName: 'Core',
+              capabilities: [],
+              routes: [],
+              presetEntries: [
+                { ...first, status: 'active' },
+                { ...backup, status: 'unused' },
+              ],
+            },
+          ],
+        },
+      };
+      function preset(revision: string, core: (typeof first)[], pro: (typeof first)[] = []) {
+        return {
+          file: { id: 'model-presets.jsonc', kind: 'model-preset', revision },
+          content: JSON.stringify({ schemaVersion: 1, tiers: { pro, core, flash: [], lite: [] } }),
+        };
+      }
+      const latest = preset('rev-C', [other], [backup]);
+      const read = vi.fn().mockResolvedValueOnce(preset('rev-A', [first, backup]));
+      if (observation !== 'automatic read')
+        read.mockRejectedValueOnce(new ApiCallError(503, 'private-source-error'));
+      read.mockResolvedValue(latest);
+      const update = vi
+        .fn()
+        .mockResolvedValueOnce({ file: { ...latest.file, revision: 'rev-B' } })
+        .mockResolvedValue({ file: { ...latest.file, revision: 'rev-D' } });
+      renderScreen(
+        makeClient({
+          operations: {
+            'diagnostics.app': vi.fn().mockResolvedValue(diagnostics),
+            'runtime.file-read': withGateway(read),
+            'runtime.file-update': update,
+          },
+        })
+      );
+      await user.click(await screen.findByRole('button', { name: 'Edit preset' }));
+      await user.click(await screen.findByRole('button', { name: 'Move up Backup 1' }));
+      const save = () => screen.getByRole('button', { name: 'Save preset' });
+      await user.click(save());
+      if (observation !== 'automatic read') {
+        const dialog = within(screen.getByRole('dialog'));
+        await user.click(await dialog.findByRole('button', { name: 'Try again' }));
+      }
+      await waitFor(() =>
+        expect(read).toHaveBeenCalledTimes(observation === 'automatic read' ? 2 : 3)
+      );
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update.mock.calls[0][0].expectedRevision).toBe('rev-A');
+      expect(JSON.parse(update.mock.calls[0][0].content).tiers.core).toEqual([backup, first]);
+      // A second press after seeing the newer revision must send no write.
+      await waitFor(() => expect(screen.getByRole('dialog')).toHaveTextContent('rev-C'));
+      await user.click(save());
+      expect(update.mock.calls.map(([request]) => request.expectedRevision)).toEqual(['rev-A']);
+      expect(save()).toBeDisabled();
+      expect(screen.getByLabelText('Provider, Primary')).toHaveValue(backup.provider);
+      expect(screen.getByLabelText('Model, Primary')).toHaveValue(backup.model);
+      expect(screen.getByText('Read revision: rev-B')).toBeVisible();
+      expect(screen.getByRole('dialog')).toHaveTextContent(/file changed/i);
+      expect(screen.getByRole('dialog')).toHaveTextContent(other.model);
+      expect(document.body.textContent).not.toContain('private-source-error');
+
+      await user.click(screen.getByRole('button', { name: /discard edits and use latest/i }));
+      expect(await screen.findByText('Read revision: rev-C')).toBeVisible();
+      expect(screen.getByLabelText('Provider, Primary')).toHaveValue(other.provider);
+      const model = screen.getByLabelText('Model, Primary');
+      expect(model).toHaveValue(other.model);
+      await user.clear(model);
+      await user.type(model, 'gemini-4-neon');
+      await user.click(save());
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+      const saved = update.mock.calls[1][0];
+      expect(saved.expectedRevision).toBe('rev-C');
+      expect(JSON.parse(saved.content).tiers).toEqual({
+        core: [{ ...other, model: 'gemini-4-neon' }],
+        pro: [backup],
+        flash: [],
+        lite: [],
+      });
+    }
+  );
+
+  it('keeps a refused metadata draft separate from the latest source until explicit discard', async () => {
+    const user = userEvent.setup();
+    const source = (revision: string, context: number) => ({
+      file: { id: 'model-catalog.jsonc', kind: 'model-catalog', revision },
+      content: JSON.stringify({
+        schemaVersion: 1,
+        providers: {
+          openai: { models: { 'gpt-demo': { limit: { context } } } },
+          other: { models: { 'other-model': { limit: { context } } } },
+        },
+      }),
+    });
+    const read = vi.fn().mockResolvedValue(source('read-1', 150000));
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiCallError(409, 'private-conflict', { code: 'config_file_revision_conflict' })
+      )
+      .mockResolvedValue({ file: source('saved-3', 350000).file });
+    renderScreen(
+      makeClient({
+        operations: {
+          'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+          'runtime.file-read': withGateway(read),
+          'runtime.file-update': write,
+        },
+      })
+    );
     await user.click(
       await screen.findByRole('button', { name: 'Edit metadata openai / gpt-demo' })
     );
     const field = await screen.findByLabelText('Extension metadata JSON');
+    const draft = '{"limit":{"context":200000}}';
     await user.clear(field);
-    await user.paste('{"reasoning":false}');
-    await user.click(screen.getByRole('button', { name: 'Save extension' }));
-    expect(await screen.findByText(/source revision changed/)).toBeInTheDocument();
-    expect(field).toHaveValue('{"reasoning":false}');
-    expect(read).toHaveBeenCalledTimes(1);
-    read.mockResolvedValue({
-      file: { id: 'model-catalog.jsonc', kind: 'model-catalog', revision: 'read-2' },
-      content: '{"schemaVersion":1,"providers":{"other":{"models":{}}}}',
+    await user.paste(draft);
+    const save = () => screen.getByRole('button', { name: 'Save extension' });
+    read.mockResolvedValue(source('read-2', 350000));
+    await user.click(save());
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    expect(write.mock.calls[0][0].expectedRevision).toBe('read-1');
+    expect(JSON.parse(write.mock.calls[0][0].content).providers).toEqual({
+      openai: { models: { 'gpt-demo': JSON.parse(draft) } },
+      other: { models: { 'other-model': { limit: { context: 150000 } } } },
     });
+    expect(await screen.findByText(/file changed|source revision changed/i)).toBeVisible();
+    expect(screen.getByLabelText('Extension metadata JSON')).toHaveValue(draft);
     await user.click(screen.getByRole('button', { name: 'Reload source revision' }));
-    expect(await screen.findByText('Read revision: read-2')).toBeInTheDocument();
-    expect(field).toHaveValue('{"reasoning":false}');
-    await user.click(screen.getByRole('button', { name: 'Save extension' }));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog).toHaveTextContent('read-2'));
+    expect(screen.getByLabelText('Extension metadata JSON')).toHaveValue(draft);
+    expect(save()).toBeDisabled();
+    expect(dialog).toHaveTextContent('350000');
+    expect(screen.getByText('Read revision: read-1')).toBeVisible();
+    expect(write).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: /discard edits and use latest/i }));
+    expect(await screen.findByText('Read revision: read-2')).toBeVisible();
+    const latest = screen.getByLabelText('Extension metadata JSON') as HTMLTextAreaElement;
+    expect(JSON.parse(latest.value)).toEqual({ limit: { context: 350000 } });
+    await user.clear(latest);
+    await user.paste('{"reasoning":false}');
+    await user.click(save());
     await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
-    expect(write.mock.calls[1]![0].expectedRevision).toBe('read-2');
-    expect(JSON.parse(write.mock.calls[1]![0].content).providers.other).toEqual({ models: {} });
+    expect(write.mock.calls[1][0].expectedRevision).toBe('read-2');
+    expect(JSON.parse(write.mock.calls[1][0].content).providers).toEqual({
+      openai: { models: { 'gpt-demo': { reasoning: false } } },
+      other: { models: { 'other-model': { limit: { context: 350000 } } } },
+    });
     expect(document.body.textContent).not.toContain('private-conflict');
   });
+
+  it('shows the authored title choice even when a different choice is active', async () => {
+    const read = vi.fn().mockResolvedValue({
+      file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'authored' },
+      content: JSON.stringify({ schemaVersion: 1, titleLogicalModelId: 'tier' }),
+    });
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'runtime.file-read': read,
+      },
+    });
+    renderScreen(client);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Title model/ })).toHaveTextContent('Tier')
+    );
+    expect(screen.getByText(/active.*off/i)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Save title model' })).toBeDisabled();
+    expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+  });
+
+  it('submits the title edit against the file shown before another administrator changed it', async () => {
+    const user = userEvent.setup();
+    const source = (revision: string, titleLogicalModelId?: string) => ({
+      file: { id: 'gateway.jsonc', kind: 'gateway', revision },
+      content: JSON.stringify({
+        schemaVersion: 1,
+        titleLogicalModelId,
+        extensions: { note: revision },
+      }),
+    });
+    const read = vi.fn().mockResolvedValue(source('shown'));
+    const update = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiCallError(409, 'conflict', { code: 'config_file_revision_conflict' })
+      );
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'runtime.file-read': read,
+        'runtime.file-update': update,
+      },
+    });
+    renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: /Title model/ }));
+    await user.click(await screen.findByRole('option', { name: 'Tier' }));
+    read.mockResolvedValue(source('unseen', 'other'));
+    const save = screen.getByRole('button', { name: 'Save title model' });
+    await user.click(save);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    const submitted = update.mock.calls[0][0];
+    expect(submitted.expectedRevision).toBe('shown');
+    expect(JSON.parse(submitted.content)).toEqual({
+      schemaVersion: 1,
+      titleLogicalModelId: 'tier',
+      extensions: { note: 'shown' },
+    });
+    expect(await screen.findByText(/file changed/i)).toBeVisible();
+    expect(screen.getByRole('button', { name: /Title model/ })).toHaveTextContent('Tier');
+    expect(screen.getByRole('button', { name: 'Save title model' })).toBeDisabled();
+    expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
+  });
+
+  it.each(['route', 'transcription chain'])(
+    'keeps the %s controls together until the person discards their draft',
+    async (editor) => {
+      const user = userEvent.setup();
+      const route = (id: string) => ({
+        id,
+        providerProfileId: 'provider_demo',
+        providerModel: 'gpt-demo',
+      });
+      const source = (revision: string) => ({
+        file: { id: 'gateway.jsonc', kind: 'gateway', revision },
+        content: JSON.stringify({
+          schemaVersion: 1,
+          logicalModels: [
+            {
+              id: 'tier',
+              routes: [route(revision)],
+              routing: { strategy: 'manual', pick: revision },
+            },
+          ],
+          transcription: {
+            routes: [route(revision)],
+            routing: { autoFailover: revision === 'initial' },
+          },
+        }),
+      });
+      const read = vi.fn().mockResolvedValue(source('initial'));
+      const update = vi.fn().mockResolvedValue({ file: source('saved').file });
+      renderScreen(
+        makeClient({
+          operations: {
+            'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+            'runtime.file-read': read,
+            'runtime.file-update': update,
+          },
+        })
+      );
+      await user.click(await screen.findByRole('button', { name: `Edit ${editor}` }));
+      const routing = editor === 'route';
+      const save = () =>
+        screen.getByRole('button', { name: routing ? 'Save routes' : 'Save transcription chain' });
+      const field = () => screen.getByLabelText('Ordered routes JSON') as HTMLTextAreaElement;
+      await screen.findByLabelText('Ordered routes JSON');
+      const draft = JSON.stringify([route('mine')]);
+      fireEvent.change(field(), { target: { value: draft } });
+      read.mockResolvedValue(source('replacement'));
+      await user.click(screen.getByRole('button', { name: 'Reload source revision' }));
+      const dialog = screen.getByRole('dialog');
+      await waitFor(() => expect(dialog).toHaveTextContent('replacement'));
+      expect(field()).toHaveValue(draft);
+      expect(save()).toBeDisabled();
+      expect(update).not.toHaveBeenCalled();
+      expect(dialog).toHaveTextContent(/file changed/i);
+      await user.click(screen.getByRole('button', { name: /discard edits and use latest/i }));
+      await waitFor(() => expect(JSON.parse(field().value)).toEqual([route('replacement')]));
+      if (routing) {
+        expect(screen.getByRole('button', { name: /Routing strategy/ })).toHaveTextContent(
+          'Manual'
+        );
+        expect(screen.getByLabelText(/Pinned direct member id/)).toHaveValue('replacement');
+      } else {
+        expect(screen.getByRole('switch', { name: 'Automatic failover' })).not.toBeChecked();
+      }
+      const routes = [route('replacement'), route('extra')];
+      fireEvent.change(field(), { target: { value: JSON.stringify(routes) } });
+      await user.click(save());
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      const saved = update.mock.calls[0][0];
+      expect(saved.expectedRevision).toBe('replacement');
+      const expected = JSON.parse(source('replacement').content);
+      (routing ? expected.logicalModels[0] : expected.transcription).routes = routes;
+      expect(JSON.parse(saved.content)).toEqual(expected);
+    }
+  );
 
   it('keeps guided step evidence when the new retained slot appears and retries only a failed post-login observation', async () => {
     const user = userEvent.setup();
@@ -2738,7 +4243,7 @@ it('retries the source observation after a successful save without repeating the
   const client = makeClient({
     operations: {
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-      'runtime.file-read': getFile,
+      'runtime.file-read': withGateway(getFile),
       'runtime.file-update': updateFile,
     },
   });
