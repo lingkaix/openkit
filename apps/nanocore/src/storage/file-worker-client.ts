@@ -156,6 +156,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'install-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'find-notebook-introducing-commits' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'write-knowledge-package-format' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'copy-workspace-for-export' }>, 'id'>
@@ -1043,6 +1044,22 @@ export function fileWorkerExecNotebookGit(
   return sharedFileWorker
     .call<{ readonly bytes: Uint8Array }>({ kind: 'exec-notebook-git', ...input }, signal)
     .then((res) => Buffer.from(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength));
+}
+
+export function fileWorkerFindNotebookIntroducingCommits(
+  input: {
+    readonly repositoryPath: string;
+    readonly revision: string;
+    readonly expectedBlobs: Readonly<Record<string, string>>;
+  },
+  signal?: AbortSignal
+): Promise<Readonly<Record<string, string>>> {
+  return sharedFileWorker
+    .call<{ readonly commits: Readonly<Record<string, string>> }>(
+      { kind: 'find-notebook-introducing-commits', ...input },
+      signal
+    )
+    .then(({ commits }) => commits);
 }
 
 export function fileWorkerWriteKnowledgePackageFormat(

@@ -294,8 +294,11 @@ it('resolves introducing commits in batch, fails closed on missing or damaged co
     f.notebook.introducingRevisionsAsync(rev3, ['page-0.md', 'page-1.md'], aborted.signal)
   ).rejects.toMatchObject({ name: 'AbortError' });
 
-  // Removing a commit object fails closed for both one path and a batch.
+  // Removing a commit object fails closed for both one path and a batch, while a path introduced
+  // at the healthy tip can stop early before reaching the damaged ancestor.
   unlinkSync(join(f.repositoryPath, 'objects', f.revision.slice(0, 2), f.revision.slice(2)));
+  const tipOnly = await f.notebook.introducingRevisionsAsync(rev3, ['page-2.md']);
+  expect(tipOnly.get('page-2.md')?.revision).toBe(rev3);
   await expect(f.notebook.introducingRevisionAsync(rev3, 'page-0.md')).rejects.toMatchObject({
     code: 'recovery_required',
   });

@@ -1,9 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  formatReferenceUri,
+  KnowledgeContentReferenceSchema,
+} from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
@@ -14,6 +19,7 @@ import { createThread } from '../history/work-history-writes.js';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { serializeSourcePointer } from '../knowledge/source-pointers.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
@@ -2526,6 +2532,234 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'page-999-broken.md': '---\ntitle: [unterminated\n---\nUnparseable lantern body\n',
     });
     await expect(runSearch(ownerCtx, ownerId)).rejects.toMatchObject({
+      status: 503,
+      code: 'recovery_required',
+    });
+  });
+
+  it('batches distinct registered Source pointers across matched pages without a hidden-match timing spike', async () => {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ownerCtx = makeContext(fixture.workspaceId, ownerId);
+    const memberCtx = makeContext(fixture.workspaceId, memberId);
+    const ownerScope = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
+
+    const ownerHist = workspaceHistory(fixture.dataRoot, fixture.workspaceId, ownerCtx.caller);
+    const privateThread = await openThread(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      userId: ownerId,
+      visibility: 'private',
+      name: 'Private registered source thread',
+    });
+    const sharedThread = await openThread(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      userId: ownerId,
+      visibility: 'workspace',
+      name: 'Shared registered source thread',
+    });
+
+    const nb0 = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const repoPath = join(
+      fixture.dataRoot,
+      'workspaces',
+      fixture.workspaceId,
+      'knowledge',
+      'notebook.git'
+    );
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: repoPath,
+      selectedRevision: nb0.notebookRevision,
+    });
+    const scopeSchemaText = notebook.readScopeSchema(nb0.notebookRevision);
+    const now = '2026-12-01T00:00:00.000Z';
+
+    const changes: Record<string, string> = {};
+    const sourcePointers: Record<string, string> = {};
+    let firstPrivateSourceId = '';
+    for (let i = 0; i < 130; i++) {
+      const isPrivate = i < 120;
+      const sourceId = allocateEntityId('ks');
+      if (i === 0) firstPrivateSourceId = sourceId;
+      const raw = `Registered source content ${i}`;
+      const contentDigest = digestOf(raw);
+      const threadId = isPrivate ? privateThread.id : sharedThread.id;
+      sourcePointers[sourceId] = serializeSourcePointer({
+        ownerScope,
+        knowledgeBaseId: nb0.knowledgeBaseId,
+        scopeSchemaText,
+        source: {
+          id: sourceId,
+          kind: 'transcript',
+          title: `Source ${i}`,
+          uri: null,
+          contentDigest,
+          originatingThreadId: threadId,
+          originatingTurnId: null,
+          originatingFileId: null,
+          capturedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        fields: {
+          uri: null,
+          capturedAt: now,
+          originatingThreadId: threadId,
+          originatingTurnId: null,
+          originatingFileId: null,
+          contentRef: KnowledgeContentReferenceSchema.parse({
+            knowledgeBaseId: nb0.knowledgeBaseId,
+            contentDigest,
+            range: null,
+            availability: 'available',
+            locator: { ownerScope, mount: 'managed', path: `sources/${sourceId}.txt` },
+          }),
+          byteLength: Buffer.byteLength(raw, 'utf8'),
+          mediaType: 'text/plain',
+          sourceKind: 'transcript',
+          captureChannel: 'knowledge.source.register',
+        },
+      });
+      const id = `src-page-${String(i).padStart(3, '0')}`;
+      const marker = isPrivate ? 'obsidian vaultnote' : 'shared beacon vaultnote';
+      changes[`${id}.md`] = makePage(
+        `Registered Page ${i}`,
+        `Entry ${i} carrying ${marker}.`,
+        fixture.workspaceId
+      ).replace(
+        'sources: []',
+        `sources: ${JSON.stringify([{ resource: `source:${sourceId}@${contentDigest}` }])}`
+      );
+    }
+
+    const rev1 = notebook.prepareAndPublishSync({
+      baseRevision: nb0.notebookRevision,
+      changes,
+      sourcePointers,
+      metadata: {
+        summary: 'Seed 120 private + 10 shared distinct registered source pages',
+        changeRequest: { requestId: randomUUID(), inputDigest: digestOf(randomUUID()) },
+        producer: { kind: 'user', id: ownerId },
+        authority: { kind: 'direct', instructionReference: 'test:distinct-sources' },
+        sourceReferences: [],
+      },
+    });
+    fixture.workspace
+      .prepare('UPDATE notebook_heads SET notebook_commit = ? WHERE knowledge_base_id = ?')
+      .run(rev1, nb0.knowledgeBaseId);
+
+    const makeSnapshot = (actorUserId: string, sessionId: string) => ({
+      snapshots: [
+        {
+          dataRoot: fixture.dataRoot,
+          workspaceId: fixture.workspaceId,
+          generation: 1,
+          members: [ownerId, memberId].map((id) => ({
+            workspace_id: fixture.workspaceId,
+            user_id: id,
+            status: 'active' as const,
+            invitation_id: null,
+            joined_at: '2026-12-22T00:00:00.000Z',
+            removed_at: null,
+            revision: 1,
+            created_at: '2026-12-22T00:00:00.000Z',
+            updated_at: '2026-12-22T00:00:00.000Z',
+          })),
+          invitations: [],
+        },
+      ],
+      authority: {
+        dataRoot: fixture.dataRoot,
+        mode: 'workspace' as const,
+        targetWorkspaceId: fixture.workspaceId,
+        workspaces: {
+          [fixture.workspaceId]: {
+            workspaceId: fixture.workspaceId,
+            ownerUserId: ownerId,
+            status: 'active' as const,
+            lifecycleState: 'active' as const,
+            generation: 1,
+            deleteAfter: 0 as const,
+            revision: 1,
+          },
+        },
+        workspacesComplete: true,
+        actor: { kind: 'session' as const, userId: actorUserId, sessionId },
+        presentedSession: { userId: actorUserId, expiresAt: Date.now() + 60_000 },
+        users: {
+          [ownerId]: { active: true, kind: 'human' },
+          [memberId]: { active: true, kind: 'human' },
+        },
+        tokensById: {},
+      },
+    });
+
+    const search = searchWorkspaceKnowledge(fixture.dataRoot);
+    const runQuery = (ctx: AdmittedOperationContext, userId: string, query: string) =>
+      runInAdmission(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        async () =>
+          makeSnapshot(userId, ctx.actor.kind === 'session' ? (ctx.actor.sessionId ?? '') : ''),
+        () => search({ workspaceId: fixture.workspaceId, query, context: ctx })
+      );
+
+    // Warm the shared file worker once before alternating miss vs private-only match for member.
+    await runQuery(memberCtx, memberId, 'absent-warmup-token');
+
+    const measure = async (ctx: AdmittedOperationContext, userId: string, query: string) => {
+      const start = performance.now();
+      const result = await runQuery(ctx, userId, query);
+      return { result, ms: performance.now() - start };
+    };
+
+    const miss1 = await measure(memberCtx, memberId, 'nonexistent-quasar-term');
+    const priv1 = await measure(memberCtx, memberId, 'obsidian');
+    const miss2 = await measure(memberCtx, memberId, 'nonexistent-quasar-term');
+    const priv2 = await measure(memberCtx, memberId, 'obsidian');
+    const ownerPriv = await measure(ownerCtx, ownerId, 'obsidian');
+    const memberMixed = await measure(memberCtx, memberId, 'vaultnote');
+
+    expect(miss1.result).toEqual({ items: [] });
+    expect(priv1.result).toEqual({ items: [] });
+    expect(miss2.result).toEqual({ items: [] });
+    expect(priv2.result).toEqual({ items: [] });
+    expect(ownerPriv.result.items).toHaveLength(50);
+    expect(ownerPriv.result.truncated).toBe(true);
+    expect(memberMixed.result.items.map(({ id }) => id)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `src-page-${String(i + 120).padStart(3, '0')}`)
+    );
+    expect(memberMixed.result.truncated).toBeUndefined();
+
+    // Without per-source Git spawns, private-only match across 120 distinct registered Sources must
+    // stay well below a visible second-scale delay relative to an ordinary miss.
+    expect(priv1.ms - miss1.ms).toBeLessThan(1_000);
+    expect(priv2.ms - miss2.ms).toBeLessThan(1_000);
+
+    // Aborting a registered-source search still cancels cleanly without reporting recovery_required.
+    const cancelled = new AbortController();
+    cancelled.abort(new Error('registered-source-search-cancelled'));
+    await expect(
+      runQuery({ ...memberCtx, signal: cancelled.signal }, memberId, 'obsidian')
+    ).rejects.toThrow('registered-source-search-cancelled');
+
+    // A damaged registered Source pointer blob still fails closed with recovery_required.
+    const objects = await notebook.objectsAsync(rev1);
+    const targetBlob = objects[`@sources/${firstPrivateSourceId}.md`]!;
+    unlinkSync(join(repoPath, 'objects', targetBlob.slice(0, 2), targetBlob.slice(2)));
+    await expect(runQuery(ownerCtx, ownerId, 'obsidian')).rejects.toMatchObject({
       status: 503,
       code: 'recovery_required',
     });

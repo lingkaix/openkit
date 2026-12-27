@@ -75,7 +75,11 @@ import {
 } from '../knowledge/knowledge-package/format.js';
 import { remintKnowledgePackage } from '../knowledge/knowledge-package-remint.js';
 import { admitMemoryPageSources } from '../knowledge/memory-page-sources.js';
-import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
+import {
+  findIntroducingCommitsStreaming,
+  KnowledgeNotebook,
+  validateNotebookFiles,
+} from '../knowledge/notebook.js';
 import { attributeNotebookPages } from '../knowledge/notebook-edit.js';
 import { NotebookError } from '../knowledge/notebook-error.js';
 import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
@@ -1174,7 +1178,7 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
       const notebook = await new KnowledgeNotebook({
         repositoryPath: request.repoPath,
         selectedRevision: request.revision,
-      }).withPreparedReadsAsync([request.revision], { sources: false });
+      }).withPreparedReadsAsync([request.revision], { sources: true }, signal);
       signal.throwIfAborted();
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         sources: false,
@@ -1721,6 +1725,25 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
         if (!request.mutating && signal.aborted) throw signal.reason ?? error;
         logRedactedErrorCause('notebook_git_plumbing_failed', error);
         throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.', {
+          cause: error,
+        });
+      }
+    }
+
+    case 'find-notebook-introducing-commits': {
+      signal.throwIfAborted();
+      try {
+        const commits = await findIntroducingCommitsStreaming({
+          repositoryPath: request.repositoryPath,
+          revision: request.revision,
+          expectedBlobs: new Map(Object.entries(request.expectedBlobs)),
+          signal,
+        });
+        return { commits: Object.fromEntries(commits) };
+      } catch (error) {
+        if (signal.aborted) throw signal.reason ?? error;
+        logRedactedErrorCause('notebook_git_plumbing_failed', error);
+        throw new WorkerTaskError('recovery_required', 'Notebook Git history walk failed.', {
           cause: error,
         });
       }

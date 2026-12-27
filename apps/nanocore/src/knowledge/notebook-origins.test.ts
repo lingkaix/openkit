@@ -1,15 +1,17 @@
 // openkit-test-platform: posix
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, KnowledgeContentReferenceSchema } from '@openkit/protocol';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { page } from '../test-support/workspace-content.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { readNotebookOrigins } from './notebook-origins.js';
 import { createDefaultScopeKnowledgeSchemaText } from './okf.js';
+import { serializeSourcePointer } from './source-pointers.js';
 
 it('reads one revision when a writer replaces pages between groups of origins', async () => {
   const root = mkdtempSync(join(tmpdir(), 'notebook-origins-'));
@@ -129,4 +131,118 @@ it('batches multi-comparison content loads on one revision into a single Git rea
     readNotebookOrigins(notebook, identity, comparisons, { signal: controller.signal })
   ).rejects.toThrow('cancelled-origins-batch');
   expect(abortSpy).toHaveBeenCalledTimes(1);
+});
+
+it('batches distinct registered Source pointer reads across pages and preserves transitive references', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'notebook-origins-sources-batch-'));
+  onTestFinished(async () => {
+    await shutdownFileWorker();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const notebook = new KnowledgeNotebook({ repositoryPath: join(root, 'notebook.git') });
+  const workspaceId = allocateEntityId('ws');
+  const knowledgeBaseId = allocateEntityId('kb');
+  const ownerScope = { kind: 'workspace' as const, workspaceId };
+  const scopeSchemaText = createDefaultScopeKnowledgeSchemaText('2026-12-01T00:00:00.000Z');
+  const identity = { ownerScope, knowledgeBaseId, scopeSchemaText };
+  const privateThreadId = allocateEntityId('th');
+  const now = '2026-12-01T00:00:00.000Z';
+
+  const files: Record<string, string> = {};
+  const sourcePointers: Record<string, string> = {};
+  const paths: string[] = [];
+  for (let i = 0; i < 120; i++) {
+    const sourceId = allocateEntityId('ks');
+    const raw = `Private source body ${i}`;
+    const contentDigest = `sha256:${createHash('sha256').update(raw, 'utf8').digest('hex')}`;
+    sourcePointers[sourceId] = serializeSourcePointer({
+      ownerScope,
+      knowledgeBaseId,
+      scopeSchemaText,
+      source: {
+        id: sourceId,
+        kind: 'transcript',
+        title: `Source ${i}`,
+        uri: null,
+        contentDigest,
+        originatingThreadId: privateThreadId,
+        originatingTurnId: null,
+        originatingFileId: null,
+        capturedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      },
+      fields: {
+        uri: null,
+        capturedAt: now,
+        originatingThreadId: privateThreadId,
+        originatingTurnId: null,
+        originatingFileId: null,
+        contentRef: KnowledgeContentReferenceSchema.parse({
+          knowledgeBaseId,
+          contentDigest,
+          range: null,
+          availability: 'available',
+          locator: { ownerScope, mount: 'managed', path: `sources/${sourceId}.txt` },
+        }),
+        byteLength: Buffer.byteLength(raw, 'utf8'),
+        mediaType: 'text/plain',
+        sourceKind: 'transcript',
+        captureChannel: 'knowledge.source.register',
+      },
+    });
+    const path = `page-${String(i).padStart(3, '0')}.md`;
+    paths.push(path);
+    files[path] = page(`Note ${i}`, `Cites distinct source ${i}.`, ownerScope, [
+      `source:${sourceId}@${contentDigest}`,
+    ]);
+  }
+  // Add one transitive page citing page-000 (which itself cites a registered Source pointer).
+  const pageScopeId = `workspace/${workspaceId}/${knowledgeBaseId}`;
+  files['transitive.md'] = page('Transitive', 'Cites page-000.', ownerScope, [
+    `openkit:page/${pageScopeId}/page-000`,
+  ]);
+  const revision = notebook.initialize({
+    files,
+    sourcePointers,
+    scopeSchemaText,
+    metadata: {
+      summary: 'Seed 120 distinct registered source pointers',
+      changeRequest: { requestId: 'src-batch', inputDigest: `sha256:${'3'.repeat(64)}` },
+      producer: { kind: 'user', id: allocateEntityId('usr') },
+      authority: { kind: 'direct', instructionReference: 'fixture:src-batch' },
+      sourceReferences: [],
+    },
+  });
+
+  const readSpy = vi.spyOn(notebook, 'readContentAsync');
+  const [answer] = await readNotebookOrigins(notebook, identity, [
+    { before: null, after: revision, paths: [...paths, 'transitive.md'] },
+  ]);
+  expect(answer?.texts).toHaveLength(121);
+  for (const text of answer?.texts ?? []) {
+    expect(text.after?.threadIds).toEqual([privateThreadId]);
+  }
+  // One batched page read + one batched read for all 120 registered Source pointers (never 120 calls).
+  expect(readSpy.mock.calls.length).toBeLessThanOrEqual(2);
+  readSpy.mockRestore();
+
+  // When pages and sources are prepared together (as in app.search), readNotebookOrigins performs
+  // zero additional ls-tree or cat-file reads for the 120 distinct registered Source pointers.
+  const prepared = await notebook.withPreparedReadsAsync([revision], { sources: true });
+  const gitSpy = vi.spyOn(
+    prepared as unknown as { gitBytesAsync: (...args: unknown[]) => Promise<Buffer> },
+    'gitBytesAsync'
+  );
+  const [preparedAnswer] = await readNotebookOrigins(prepared, identity, [
+    { before: null, after: revision, paths: [...paths, 'transitive.md'] },
+  ]);
+  expect(preparedAnswer?.texts).toHaveLength(121);
+  for (const text of preparedAnswer?.texts ?? []) {
+    expect(text.after?.threadIds).toEqual([privateThreadId]);
+  }
+  const gitSubcommands = gitSpy.mock.calls.map(([args]) => (args as readonly string[])[0]);
+  expect(gitSubcommands).not.toContain('ls-tree');
+  expect(gitSubcommands).not.toContain('cat-file');
+  gitSpy.mockRestore();
 });

@@ -349,6 +349,13 @@ export type FileWorkerRequest =
     }
   | {
       readonly id: number;
+      readonly kind: 'find-notebook-introducing-commits';
+      readonly repositoryPath: string;
+      readonly revision: string;
+      readonly expectedBlobs: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly id: number;
       readonly kind: 'write-knowledge-package-format';
       readonly directory: string;
       readonly limits: KnowledgePackageLimits;
