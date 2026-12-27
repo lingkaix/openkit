@@ -335,6 +335,86 @@ export function verifyUpstreamInputInTx(
   };
 }
 
+function unavailableUpstreamInput(): StorageOperationRefusalError {
+  return new StorageOperationRefusalError('goal_evidence_unavailable', {
+    owner: 'History',
+    check: 'goal-upstream-input',
+    stage: 'execute',
+  });
+}
+
+function assertMayRemoveUpstreamInputInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  pin: GoalUpstreamInput,
+  caller: StorageCaller,
+  options?: UpstreamInputVerificationOptions
+): void {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  if (pin.kind === 'artifact') {
+    const versionRow = artifactVersionInfo(tx, pin.artifactId, pin.artifactVersion);
+    const originThreadId = artifactOriginThread(tx, pin.artifactId);
+    if (
+      versionRow?.threadId !== undefined &&
+      versionRow.threadId !== null &&
+      !canReadOrTransferThread(tx, workspaceId, versionRow.threadId, caller, options?.destination)
+    ) {
+      throw unavailableUpstreamInput();
+    }
+    if (
+      typeof originThreadId === 'string' &&
+      !canReadOrTransferThread(tx, workspaceId, originThreadId, caller, options?.destination)
+    ) {
+      throw unavailableUpstreamInput();
+    }
+    if (pin.sourceDeliveryItemId !== null) {
+      const delivery = readItemEntry(tx, owner, pin.sourceDeliveryItemId);
+      if (
+        delivery &&
+        !canReadOrTransferThread(tx, workspaceId, delivery.threadId, caller, options?.destination)
+      ) {
+        throw unavailableUpstreamInput();
+      }
+    }
+    return;
+  }
+
+  if (!canReadOrTransferThread(tx, workspaceId, pin.threadId, caller, options?.destination)) {
+    throw unavailableUpstreamInput();
+  }
+  const rawTurn = readTurnRow(tx, owner, pin.turnId);
+  if (!rawTurn) return;
+  let receiving = rawTurn;
+  const handoff = readItemEntry(tx, owner, handoffItemId(pin.turnId));
+  if (handoff) {
+    const item = 'value' in handoff.entry ? handoff.entry.value : null;
+    if (handoff.turnId !== pin.turnId || item?.type !== 'status' || !item.causationId) {
+      throw unavailableUpstreamInput();
+    }
+    const receiver = readTurnRow(tx, owner, item.causationId);
+    if (
+      !receiver ||
+      !canReadOrTransferThread(
+        tx,
+        workspaceId,
+        receiver.turn.threadId,
+        caller,
+        options?.destination
+      )
+    ) {
+      throw unavailableUpstreamInput();
+    }
+    receiving = receiver;
+  }
+  const named = receiving.stored.fileInputsTurn;
+  if (
+    named &&
+    !canReadOrTransferThread(tx, workspaceId, named.threadId, caller, options?.destination)
+  ) {
+    throw unavailableUpstreamInput();
+  }
+}
+
 /** Refuses any missing, digest-mismatched, or unreadable pinned upstream input. */
 export function assertValidUpstreamInputsInTx(
   tx: StorageReadTx,
@@ -346,11 +426,29 @@ export function assertValidUpstreamInputsInTx(
   for (const pin of inputs) {
     const result = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, options);
     if (!result.readable || !result.exists || !result.digestMatches) {
-      throw new StorageOperationRefusalError('goal_evidence_unavailable', {
-        owner: 'History',
-        check: 'goal-upstream-input',
-        stage: 'execute',
-      });
+      throw unavailableUpstreamInput();
+    }
+  }
+}
+
+/**
+ * Validates one card upstream-input replacement: every kept or newly added pin in `next` must pass
+ * full verification, while pins explicitly removed from `prior` only check caller readability so a
+ * pin whose backing file or version is gone can be removed without bypassing read boundaries.
+ */
+export function assertValidUpstreamInputChangeInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  prior: readonly GoalUpstreamInput[],
+  next: readonly GoalUpstreamInput[],
+  caller: StorageCaller,
+  options?: UpstreamInputVerificationOptions
+): void {
+  assertValidUpstreamInputsInTx(tx, workspaceId, next, caller, options);
+  const nextKeys = new Set(next.map((pin) => sha256CanonicalJson(pin)));
+  for (const pin of prior) {
+    if (!nextKeys.has(sha256CanonicalJson(pin))) {
+      assertMayRemoveUpstreamInputInTx(tx, workspaceId, pin, caller, options);
     }
   }
 }

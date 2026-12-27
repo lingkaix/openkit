@@ -111,6 +111,7 @@ import {
   resolveCurrentGoalDelegation,
 } from './goal-delegation.js';
 import {
+  assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
   sanitizeAuditOperationsForGoalThread,
@@ -1406,18 +1407,19 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     const existingCardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
     for (const op of input.operations) {
       if ((op.op === 'card.create' || op.op === 'card.edit') && op.upstreamInputs !== undefined) {
-        const prior =
-          op.op === 'card.edit' ? readCard(tx, goalId, op.cardId).record.upstreamInputs : [];
-        assertValidUpstreamInputsInTx(
-          tx,
-          workspaceId,
-          [...prior, ...op.upstreamInputs],
-          input.caller,
-          {
-            cardsById: existingCardsById,
-            contentRoot: input.contentRoot,
-          }
-        );
+        const options = { cardsById: existingCardsById, contentRoot: input.contentRoot };
+        if (op.op === 'card.create') {
+          assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, input.caller, options);
+        } else {
+          assertValidUpstreamInputChangeInTx(
+            tx,
+            workspaceId,
+            readCard(tx, goalId, op.cardId).record.upstreamInputs,
+            op.upstreamInputs,
+            input.caller,
+            options
+          );
+        }
       }
     }
     const affectedCardRevisions = collectAffectedCardRevisions(tx, goalId, input.operations);
@@ -1994,10 +1996,11 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         existingCardsBeforeEdit.map((c) => [c.cardId, c])
       );
       if (input.upstreamInputs !== undefined) {
-        assertValidUpstreamInputsInTx(
+        assertValidUpstreamInputChangeInTx(
           tx,
           workspaceId,
-          [...card.record.upstreamInputs, ...input.upstreamInputs],
+          card.record.upstreamInputs,
+          input.upstreamInputs,
           input.caller,
           {
             cardsById: existingCardsByIdBeforeEdit,
