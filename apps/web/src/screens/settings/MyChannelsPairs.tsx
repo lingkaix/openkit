@@ -15,12 +15,15 @@ import {
 } from '../../primitives';
 import { accountGeneration } from '../account/generation';
 import {
+  canPausePair,
+  canResumePair,
   type DesktopGrant,
   type DesktopOffer,
-  type DesktopPair,
+  type DesktopPairView,
   type Entered,
   grantLabel,
   grantsForWorkspace,
+  isPairPaused,
   named,
   offerLabel,
   type PairDialogTarget,
@@ -28,6 +31,8 @@ import {
   pairMyEnd,
   pairOtherEnd,
   parseSendLimit,
+  pausedByOf,
+  type ReSetupPrefill,
   type Target,
   type View,
   valuesOf,
@@ -136,7 +141,7 @@ export function DesktopPairFacts({
   view,
   viewerName,
 }: {
-  readonly pair: DesktopPair;
+  readonly pair: DesktopPairView;
   readonly view: View;
   readonly viewerName: string | null;
 }) {
@@ -144,16 +149,27 @@ export function DesktopPairFacts({
   const mine = pairMyEnd(pair, view.user);
   const other = pairOtherEnd(pair, view.user);
   const exhausted = pair.remaining === 0;
+  const hold = pausedByOf(pair);
+  const paused = isPairPaused(pair);
+  const statusLabel =
+    hold === 'both'
+      ? 'Paused by both'
+      : hold === 'you'
+        ? 'Paused by you'
+        : hold === 'peer'
+          ? 'Paused by other member'
+          : paused
+            ? 'Paused'
+            : exhausted
+              ? 'Limit reached'
+              : 'Open';
   return (
     <div className="flex min-w-0 flex-col gap-1.5 text-xs text-fg-muted">
       <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-fg-strong">
         <Tag>{number ? `Desktop agent pair ${number}` : 'Desktop agent pair'}</Tag>
         <WorkspaceText id={pair.workspaceId} view={view} />
-        <StatusLight
-          size="sm"
-          tone={pair.state === 'paused' ? 'neutral' : exhausted ? 'notice' : 'positive'}
-        >
-          {pair.state === 'paused' ? 'Paused' : exhausted ? 'Limit reached' : 'Open'}
+        <StatusLight size="sm" tone={paused ? 'neutral' : exhausted ? 'notice' : 'positive'}>
+          {statusLabel}
         </StatusLight>
       </div>
       <dl className="flex flex-col gap-1">
@@ -185,15 +201,34 @@ export function DesktopPairFacts({
       <p className="text-fg-strong">
         Sends remaining: {pair.remaining} of {pair.sendLimit}.
       </p>
+      {hold === 'you' ? (
+        <p className="text-fg-muted">
+          Paused by you. Resume when you are ready to allow messages or changes again.
+        </p>
+      ) : hold === 'peer' ? (
+        <p className="text-fg-muted">Paused by the other member. Only they can lift their pause.</p>
+      ) : hold === 'both' ? (
+        <p className="text-fg-muted">
+          Paused by both you and the other member. Each member who paused it must resume it before
+          either end or the send limit can change.
+        </p>
+      ) : null}
+      {paused && hold !== 'both' ? (
+        <p className="text-fg-muted">
+          A member has paused this pair. Each member who paused it must resume it before either end
+          or the send limit can change.
+        </p>
+      ) : null}
       {exhausted ? (
         <p className="text-notice-fg">
           The agents have used all the sends. Both members must confirm a new limit to continue.
+          Collecting pending messages is still allowed.
         </p>
       ) : null}
       {pair.uncertain > 0 ? (
         <p className="text-notice-fg">
-          Delivery is not known for {pair.uncertain} {pair.uncertain === 1 ? 'message' : 'messages'}
-          . OpenKit will not show the text again.
+          Delivery outcome is not known for {pair.uncertain}{' '}
+          {pair.uncertain === 1 ? 'message' : 'messages'}. OpenKit will not show the text again.
         </p>
       ) : null}
       {pair.expiresAt ? <p>Access valid until {when(pair.expiresAt)}</p> : null}
@@ -282,7 +317,7 @@ export function DesktopPairRow({
   offline,
   onStart,
 }: {
-  readonly pair: DesktopPair;
+  readonly pair: DesktopPairView;
   readonly view: View;
   readonly viewerName: string | null;
   readonly locked: boolean;
@@ -291,15 +326,16 @@ export function DesktopPairRow({
 }) {
   const label = pairLabel(pair, view);
   const isOwner = pair.owner === view.user;
+  const paused = isPairPaused(pair);
   const item = (key: string, text: string): MenuItem => ({
     id: key,
     label: text,
     isDisabled: locked,
   });
   const menuItems: MenuItem[] = [
-    ...(pair.state === 'open' ? [item('pair-pause', 'Pause')] : []),
-    ...(pair.state === 'paused' && isOwner ? [item('pair-resume', 'Resume')] : []),
-    ...(isOwner ? [item('pair-renew', 'Renew limit')] : []),
+    ...(canPausePair(pair) ? [item('pair-pause', 'Pause')] : []),
+    ...(canResumePair(pair, view.user) ? [item('pair-resume', 'Resume')] : []),
+    ...(!paused && isOwner ? [item('pair-renew', 'Renew limit')] : []),
     { id: 'pair-close', label: 'Close this pair', isDisabled: offline },
   ];
   return (
@@ -319,7 +355,7 @@ export function DesktopPairRow({
         />
       </div>
       {pair.problem ? <InlineAlert variant="notice" message={pair.problem} /> : null}
-      {pair.remaining === 0 && isOwner ? (
+      {pair.remaining === 0 && isOwner && !paused ? (
         <div className="flex flex-wrap items-center gap-3 text-xs text-fg-muted">
           <Button
             variant="primary"
@@ -399,15 +435,22 @@ export function DesktopOfferRow({
             Confirm this pair
           </Button>
         ) : null}
-        <Button
-          variant="secondary"
-          size="sm"
-          aria-label={`Cancel proposal: ${label}`}
-          isDisabled={offline}
-          onPress={() => onStart({ kind: 'pair-cancel', offer: offer.id })}
-        >
-          Cancel proposal
-        </Button>
+        {offer.replacesId === null ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label={`Cancel proposal: ${label}`}
+            isDisabled={offline}
+            onPress={() => onStart({ kind: 'pair-cancel', offer: offer.id })}
+          >
+            Cancel proposal
+          </Button>
+        ) : (
+          <span>
+            This renewal proposal expires if not confirmed. To stop the active pair, close the pair
+            below.
+          </span>
+        )}
         {!canAccept && !canConfirm ? (
           <span>
             {offer.second === null
@@ -480,6 +523,7 @@ export function DesktopPairFields({
   generation,
   viewerName,
   credentials,
+  reSetup,
   frozen,
   onEnter,
   onValidityChange,
@@ -490,6 +534,7 @@ export function DesktopPairFields({
   readonly generation: number;
   readonly viewerName: string | null;
   readonly credentials: CredentialsState;
+  readonly reSetup?: ReSetupPrefill | null;
   readonly frozen: boolean;
   readonly onEnter: (change: Entered) => void;
   readonly onValidityChange: (ready: boolean) => void;
@@ -553,7 +598,14 @@ export function DesktopPairFields({
             <DesktopPairFacts pair={pair} view={view} viewerName={viewerName} />
           </section>
         ) : null}
-        <p>Closing this pair stops both agents and removes any remaining message text.</p>
+        <p>Closing removes all remaining text, including messages whose delivery is unknown.</p>
+        {reSetup ? (
+          <p className="text-xs text-fg-muted">
+            After closing, OpenKit will prefill a new proposal with your agent, the other member
+            (previous agent <span className="font-mono">{reSetup.previousPeerGrantId}</span>), and
+            limit {reSetup.sendLimit}. Both members must confirm again.
+          </p>
+        ) : null}
       </>
     );
   }
@@ -621,10 +673,27 @@ export function DesktopPairFields({
   return (
     <>
       {kind === 'pair-propose' ? (
-        <p className="text-xs text-fg-muted">
-          Choose your agent and the other member. They choose their own agent. Both of you must
-          confirm the same pair and send limit.
-        </p>
+        <>
+          <p className="text-xs text-fg-muted">
+            Choose your agent and the other member. They choose their own agent. Both of you must
+            confirm the same pair and send limit.
+          </p>
+          {reSetup ? (
+            <section
+              aria-label="Prefilled from previous pair"
+              className="flex flex-col gap-1 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
+            >
+              <p className="font-bold text-fg-strong">Set up again from previous pair</p>
+              <p>
+                Prefilled with your previous agent (
+                <span className="font-mono">{reSetup.grantId}</span>), the other member, and limit{' '}
+                {reSetup.sendLimit}. Previous agent of the other member:{' '}
+                <span className="font-mono">{reSetup.previousPeerGrantId}</span>. Both members must
+                confirm again.
+              </p>
+            </section>
+          ) : null}
+        </>
       ) : pair ? (
         <section
           aria-label="Pair to renew"

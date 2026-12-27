@@ -202,15 +202,17 @@ const isPairDialogTarget = (target: Target): target is PairDialogTarget =>
   target.kind === 'pair-close';
 
 export function MyChannelsDialog({
-  draft: { target, basis, entered, refusal },
+  draft: { target, basis, entered, refusal, pendingMessages, reSetup },
   view,
   generation,
   viewerName,
   credentials,
   sending,
+  offline,
   blocked,
   onEnter,
   onReview,
+  onCloseAndReSetup,
   onCancel,
   onSend,
 }: {
@@ -220,10 +222,12 @@ export function MyChannelsDialog({
   readonly viewerName: string | null;
   readonly credentials: CredentialsState;
   readonly sending: boolean;
+  readonly offline: boolean;
   /** Why nothing can be sent now, or null. */
   readonly blocked: ReactNode;
   readonly onEnter: (change: Entered) => void;
   readonly onReview: () => void;
+  readonly onCloseAndReSetup?: () => void;
   readonly onCancel: () => void;
   readonly onSend: () => void;
 }) {
@@ -235,6 +239,18 @@ export function MyChannelsDialog({
   const changed = !gone && now !== basis;
   const frozen = sending || gone || changed || blocked !== null;
   const pairTarget = isPairDialogTarget(target);
+  const canCloseAndReSetup =
+    pendingMessages != null &&
+    onCloseAndReSetup != null &&
+    target.kind === 'pair-confirm' &&
+    (() => {
+      const offer = view.list.offers.find(({ id }) => id === target.offer);
+      return (
+        offer?.replacesId != null &&
+        offer.second !== null &&
+        view.list.pairs.some(({ id }) => id === offer.replacesId)
+      );
+    })();
   return (
     <Modal
       isOpen
@@ -267,6 +283,23 @@ export function MyChannelsDialog({
         ) : (
           blocked
         )}
+        {pendingMessages ? (
+          <InlineAlert
+            message={pendingMessages.message}
+            action={
+              canCloseAndReSetup ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  isDisabled={sending || offline}
+                  onPress={onCloseAndReSetup}
+                >
+                  Close and set up again
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : null}
         {refusal ? <InlineAlert message={refusal} /> : null}
         {gone ? null : pairTarget ? (
           <DesktopPairFields
@@ -276,6 +309,7 @@ export function MyChannelsDialog({
             generation={generation}
             viewerName={viewerName}
             credentials={credentials}
+            reSetup={reSetup}
             frozen={frozen}
             onEnter={onEnter}
             onValidityChange={setPairReady}

@@ -8,6 +8,8 @@ export type Channel = ChannelList['channels'][number];
 export type Connection = ChannelList['connections'][number];
 export type Owner = ChannelList['connectionOwners'][number];
 export type DesktopPair = PairList['pairs'][number];
+export type PairPauseHold = 'neither' | 'you' | 'peer' | 'both';
+export type DesktopPairView = DesktopPair & { readonly pausedBy?: PairPauseHold };
 export type DesktopOffer = PairList['offers'][number];
 export type CredentialList = Awaited<ReturnType<Operations['credential.list']>>;
 export type CredentialItem = CredentialList['items'][number];
@@ -73,12 +75,30 @@ export interface Entered {
   readonly sendLimit?: string;
 }
 
+/** Structured 409 channel_messages_pending refusal when renewal is blocked by remaining messages. */
+export interface PendingMessagesBlock {
+  readonly uncollected: number;
+  readonly unknown: number;
+  readonly message: string;
+}
+
+/** Carried into pair-close -> pair-propose after "Close and set up again". Both people still confirm. */
+export interface ReSetupPrefill {
+  readonly workspaceId: string;
+  readonly peerUserId: string;
+  readonly grantId: string;
+  readonly previousPeerGrantId: string;
+  readonly sendLimit: string;
+}
+
 /** The one open dialog: its action, the facts it was opened on, and what the person entered. */
 export interface Draft {
   readonly target: Target;
   readonly basis: string;
   readonly entered: Entered;
   readonly refusal: string | null;
+  readonly pendingMessages?: PendingMessagesBlock | null;
+  readonly reSetup?: ReSetupPrefill | null;
 }
 
 /** The newest list together with the numbers that keep equal names apart. */
@@ -177,6 +197,40 @@ export const pairOtherEnd = (pair: DesktopPair, user: string) =>
 
 export const offerOtherUser = (offer: DesktopOffer, user: string) =>
   offer.owner === user ? offer.peerUser : offer.owner;
+
+/** Reads Core's exact pause-hold projection (`neither`, `you`, `peer`, `both`), with safe fallback on older builds. */
+export function pausedByOf(pair: DesktopPairView): PairPauseHold {
+  if (
+    pair.pausedBy === 'neither' ||
+    pair.pausedBy === 'you' ||
+    pair.pausedBy === 'peer' ||
+    pair.pausedBy === 'both'
+  ) {
+    return pair.pausedBy;
+  }
+  return pair.state === 'paused' ? 'you' : 'neither';
+}
+
+export const isPairPaused = (pair: DesktopPairView) =>
+  pair.state === 'paused' || pausedByOf(pair) !== 'neither';
+
+/** Either member can add their own pause whenever they have not already paused the pair. */
+export const canPausePair = (pair: DesktopPairView) => {
+  const hold = pausedByOf(pair);
+  return hold === 'neither' || hold === 'peer';
+};
+
+/**
+ * Either member can lift their own pause (`you` or `both`). Separately, the owner can resume when
+ * no member holds a pause (`neither`) to re-grant a revoked or expired integration Token.
+ */
+export const canResumePair = (pair: DesktopPairView, user: string) => {
+  const hold = pausedByOf(pair);
+  if (hold === 'you' || hold === 'both') return true;
+  return (
+    hold === 'neither' && pair.owner === user && (pair.state === 'paused' || pair.problem !== null)
+  );
+};
 
 export function viewOf(
   list: ChannelsSnapshot,
@@ -336,10 +390,11 @@ export function basisOf(target: Target, view: View): string | null {
       covers: covered.map((id) => workspaceLabel(id, view)),
     };
   };
-  const pairRow = (pair: DesktopPair) => {
+  const pairRow = (pair: DesktopPairView) => {
     const { problem: _, expiresAt: __, ...facts } = pair;
     return {
       ...facts,
+      pausedBy: pausedByOf(pair),
       label: pairLabel(pair, view),
       workspace: workspaceLabel(pair.workspaceId, view),
     };
@@ -376,6 +431,8 @@ export function basisOf(target: Target, view: View): string | null {
         ? JSON.stringify(offerRow(offer))
         : null;
     }
+    // Replacement offers share the active pair's ID; never use channel.pair-close to cancel them.
+    if (offer.replacesId !== null) return null;
     return offer.owner === view.user || offer.peerUser === view.user
       ? JSON.stringify(offerRow(offer))
       : null;
@@ -387,13 +444,13 @@ export function basisOf(target: Target, view: View): string | null {
       case 'pair-close':
         return JSON.stringify(pairRow(pair));
       case 'pair-pause':
-        return pair.state === 'open' ? JSON.stringify(pairRow(pair)) : null;
+        return canPausePair(pair) ? JSON.stringify(pairRow(pair)) : null;
       case 'pair-resume':
-        return pair.state === 'paused' && pair.owner === view.user
+        return canResumePair(pair, view.user) ? JSON.stringify(pairRow(pair)) : null;
+      case 'pair-renew':
+        return !isPairPaused(pair) && pair.owner === view.user
           ? JSON.stringify(pairRow(pair))
           : null;
-      case 'pair-renew':
-        return pair.owner === view.user ? JSON.stringify(pairRow(pair)) : null;
     }
   }
   if ('connection' in target) {
@@ -613,6 +670,8 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
     if (!offer) return null;
     switch (target.kind) {
       case 'pair-cancel':
+        // Replacement offers share the active pair's ID; channel.pair-close would close the live pair.
+        if (offer.replacesId !== null) return null;
         return {
           done: 'Proposal cancelled.',
           run: (operations, options) => operations['channel.pair-close']({ id: offer.id }, options),
@@ -657,12 +716,14 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
     if (!pair) return null;
     switch (target.kind) {
       case 'pair-pause':
+        if (!canPausePair(pair)) return null;
         return {
           done: 'Pair paused.',
           run: (operations, options) =>
             operations['channel.pair-update']({ id: pair.id, change: { kind: 'pause' } }, options),
         };
       case 'pair-resume':
+        if (!canResumePair(pair, view.user)) return null;
         return {
           done: 'Pair resumed.',
           run: (operations, options) =>
@@ -675,7 +736,8 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
         };
       case 'pair-renew': {
         const sendLimit = parseSendLimit(values.sendLimit);
-        if (pair.owner !== view.user || !values.grantId || sendLimit === null) return null;
+        if (isPairPaused(pair) || pair.owner !== view.user || !values.grantId || sendLimit === null)
+          return null;
         const input = {
           workspaceId: pair.workspaceId,
           grantId: values.grantId,
@@ -777,6 +839,57 @@ export const refusalOf = (error: unknown) =>
   error instanceof ApiCallError && error.status >= 400 && error.status < 500 && error.status !== 408
     ? error.message.trim() || 'The server refused this change.'
     : null;
+
+/** Extracts structured 409 channel_messages_pending counts when renewal is blocked by pending messages. */
+export function pendingMessagesOf(error: unknown): PendingMessagesBlock | null {
+  if (
+    !(error instanceof ApiCallError) ||
+    error.status !== 409 ||
+    error.code !== 'channel_messages_pending'
+  ) {
+    return null;
+  }
+  const details =
+    typeof error.details === 'object' && error.details !== null
+      ? (error.details as { readonly uncollected?: unknown; readonly unknown?: unknown })
+      : null;
+  const uncollected =
+    typeof details?.uncollected === 'number' &&
+    Number.isSafeInteger(details.uncollected) &&
+    details.uncollected >= 0
+      ? details.uncollected
+      : null;
+  const unknown =
+    typeof details?.unknown === 'number' &&
+    Number.isSafeInteger(details.unknown) &&
+    details.unknown >= 0
+      ? details.unknown
+      : null;
+  if (uncollected === null || unknown === null) {
+    return {
+      uncollected: 0,
+      unknown: 0,
+      message:
+        error.message.trim() ||
+        'Collect and acknowledge the remaining messages, or close this pair and set it up again.',
+    };
+  }
+  return {
+    uncollected,
+    unknown,
+    message: `Messages not collected: ${uncollected}. Deliveries with unknown outcomes: ${unknown}. Collect and acknowledge the messages, or close this pair and set it up again.`,
+  };
+}
+
+/** Preserves Core's explicit unknown-outcome sentence on 503 channel_text_removal_unknown. */
+export function unknownOutcomeOf(error: unknown, fallback: string): string {
+  if (error instanceof ApiCallError && error.code === 'channel_text_removal_unknown') {
+    return (
+      error.message.trim() || 'It is not known whether all remaining message text was removed.'
+    );
+  }
+  return fallback;
+}
 
 export function when(iso: string) {
   return new Date(iso).toLocaleString(undefined, {

@@ -13,10 +13,13 @@ import {
   type Draft,
   eligibleDesktopGrants,
   isCloseAction,
+  pendingMessagesOf,
   type Request,
+  type ReSetupPrefill,
   refusalOf,
   requestOf,
   type Secret,
+  unknownOutcomeOf,
   viewOf,
   type Workspace,
 } from './my-channels-model';
@@ -152,25 +155,66 @@ function createSession({
     );
   }
 
-  async function perform(request: Request, kind: 'change' | 'close', fromDialog: boolean) {
+  async function perform(
+    request: Request,
+    kind: 'change' | 'close',
+    fromDialog: boolean,
+    reSetupAfterClose: ReSetupPrefill | null
+  ) {
     lock.set(new Set([...lock.get(), kind]));
     let settle: (now: Held) => Partial<Held>;
     try {
       const answer = await withinLimit((signal) => request.run(operations, { signal }));
+      const nextProposeBasis =
+        fromDialog && reSetupAfterClose
+          ? (() => {
+              const currentData = queryClient.getQueryState<ChannelsSnapshot>(listKey)?.data;
+              return currentData ? basisOf({ kind: 'pair-propose' }, view(currentData)) : null;
+            })()
+          : null;
       settle = ({ draft, secrets }) => ({
         secrets: answer && 'value' in answer ? [...secrets, answer] : secrets,
-        draft: fromDialog ? null : draft,
-        notice: { variant: 'positive', message: request.done },
+        draft:
+          fromDialog && reSetupAfterClose && nextProposeBasis
+            ? {
+                target: { kind: 'pair-propose' },
+                basis: nextProposeBasis,
+                entered: {
+                  workspaceId: reSetupAfterClose.workspaceId,
+                  peerUserId: reSetupAfterClose.peerUserId,
+                  grantId: reSetupAfterClose.grantId,
+                  sendLimit: reSetupAfterClose.sendLimit,
+                },
+                refusal: null,
+                pendingMessages: null,
+                reSetup: reSetupAfterClose,
+              }
+            : fromDialog
+              ? null
+              : draft,
+        notice: {
+          variant: 'positive',
+          message:
+            fromDialog && reSetupAfterClose && nextProposeBasis
+              ? 'Pair closed. Confirm the new proposal below; both members must confirm again.'
+              : request.done,
+        },
       });
     } catch (error) {
-      const refusal = refusalOf(error);
+      const pendingMessages = pendingMessagesOf(error);
+      const refusal = pendingMessages ? null : refusalOf(error);
       settle = ({ draft }) =>
-        refusal && fromDialog
-          ? { draft: draft && { ...draft, refusal } }
-          : {
-              draft: fromDialog ? null : draft,
-              notice: { variant: refusal ? 'negative' : 'notice', message: refusal ?? UNKNOWN },
-            };
+        pendingMessages && fromDialog
+          ? { draft: draft && { ...draft, refusal: null, pendingMessages } }
+          : refusal && fromDialog
+            ? { draft: draft && { ...draft, refusal, pendingMessages: null } }
+            : {
+                draft: fromDialog ? null : draft,
+                notice: {
+                  variant: refusal ? 'negative' : 'notice',
+                  message: refusal ?? unknownOutcomeOf(error, UNKNOWN),
+                },
+              };
     }
     // A list whose read is still running began before this answer and may not decide about it.
     await queryClient.cancelQueries({ queryKey: listKey, exact: true });
@@ -225,8 +269,10 @@ function createSession({
       }
       const request = requestOf(target, entered, newest);
       if (!request) return;
+      const reSetupAfterClose =
+        fromDialog && target.kind === 'pair-close' ? (held.get().draft?.reSetup ?? null) : null;
       update(({ draft, secrets }) => ({
-        draft: draft && { ...withoutCode(draft), refusal: null },
+        draft: draft && { ...withoutCode(draft), refusal: null, pendingMessages: null },
         // The previous key ends with the attempt to replace it, whatever the answer is.
         secrets:
           target.kind === 'key'
@@ -237,7 +283,7 @@ function createSession({
             : secrets,
         notice: null,
       }));
-      void perform(request, kind, fromDialog);
+      void perform(request, kind, fromDialog, reSetupAfterClose);
     },
   };
 }

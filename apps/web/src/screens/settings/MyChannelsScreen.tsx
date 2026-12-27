@@ -504,6 +504,7 @@ function MyChannels({
             viewerName={viewerName}
             credentials={credentialsState}
             sending={isCloseAction(draft.target.kind) ? closing : changing}
+            offline={offline}
             blocked={isCloseAction(draft.target.kind) && !offline ? null : blocked}
             onEnter={(entry) =>
               session.update(({ draft: open }) => ({
@@ -511,6 +512,7 @@ function MyChannels({
                   ...open,
                   entered: { ...open.entered, ...entry },
                   refusal: null,
+                  pendingMessages: null,
                 },
               }))
             }
@@ -518,6 +520,33 @@ function MyChannels({
               session.update(({ draft: open }) => {
                 const basis = open && basisOf(open.target, view);
                 return basis ? { draft: { ...withoutCode(open), basis } } : {};
+              })
+            }
+            onCloseAndReSetup={() =>
+              session.update(({ draft: open }) => {
+                if (!open || open.target.kind !== 'pair-confirm') return {};
+                const offerId = open.target.offer;
+                const offer = view.list.offers.find(({ id }) => id === offerId);
+                if (!offer?.replacesId || !offer.second) return {};
+                const closeTarget: Target = { kind: 'pair-close', pair: offer.replacesId };
+                const closeBasis = basisOf(closeTarget, view);
+                if (!closeBasis) return {};
+                return {
+                  draft: {
+                    target: closeTarget,
+                    basis: closeBasis,
+                    entered: {},
+                    refusal: null,
+                    pendingMessages: null,
+                    reSetup: {
+                      workspaceId: offer.workspaceId,
+                      peerUserId: offer.peerUser,
+                      grantId: offer.first.grant,
+                      previousPeerGrantId: offer.second.grant,
+                      sendLimit: String(offer.sendLimit),
+                    },
+                  },
+                };
               })
             }
             onCancel={() => session.update(() => ({ draft: null }))}

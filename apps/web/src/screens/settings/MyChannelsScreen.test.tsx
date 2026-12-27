@@ -19,6 +19,7 @@ import type {
   DesktopOffer,
   DesktopPair,
   PairList,
+  PairPauseHold,
   WorkspaceMemberList,
 } from './my-channels-model';
 
@@ -81,7 +82,9 @@ const acceptedOffer: DesktopOffer = {
   second: { user: SOMEBODY, grant: PEER_GRANT },
 };
 
-const openPair: DesktopPair = {
+type DesktopPairFixture = DesktopPair & { readonly pausedBy: PairPauseHold };
+
+const openPair: DesktopPairFixture = {
   id: 'pair-1',
   binding: 'bind-1',
   owner: ME,
@@ -91,6 +94,7 @@ const openPair: DesktopPair = {
     { user: SOMEBODY, grant: PEER_GRANT },
   ],
   state: 'open',
+  pausedBy: 'neither',
   sendLimit: 2,
   used: 0,
   remaining: 2,
@@ -1441,7 +1445,7 @@ describe('My channels', () => {
       ).toBeVisible();
       expect(
         screen.getByText(
-          /Delivery is not known for 1 message\. OpenKit will not show the text again\./
+          /Delivery outcome is not known for 1 message\. OpenKit will not show the text again\./
         )
       ).toBeVisible();
       expect(await axe(container)).toHaveNoViolations();
@@ -1472,16 +1476,209 @@ describe('My channels', () => {
         expect.anything()
       );
 
-      await page.become({ pairs: [{ ...exhaustedUncertain, state: 'paused' }] });
+      await page.become({
+        pairs: [{ ...exhaustedUncertain, state: 'paused', pausedBy: 'you' } as DesktopPairFixture],
+      });
       await choose(page, rowLabel, 'Close this pair');
       expect(
-        dialog().getByText(/Closing this pair stops both agents and removes any remaining message/)
+        dialog().getByText(
+          'Closing removes all remaining text, including messages whose delivery is unknown.'
+        )
       ).toBeVisible();
       await send(page, 'Close this pair');
       expect(page.core.pairClose).toHaveBeenCalledWith(
         { id: exhaustedUncertain.id },
         expect.anything()
       );
+    });
+
+    it('never offers Cancel proposal via channel.pair-close on a replacement offer sharing the active pair id', async () => {
+      const replacementOffer: DesktopOffer = {
+        ...pendingOffer,
+        id: openPair.id,
+        binding: 'bind-renewal',
+        sendLimit: 4,
+        replacesId: openPair.id,
+      };
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [openPair], offers: [replacementOffer] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+      });
+      page.show();
+      await unlocked();
+
+      expect(screen.getByText(/This renewal proposal expires if not confirmed/)).toBeVisible();
+      expect(screen.queryByRole('button', { name: /^Cancel proposal:/ })).toBeNull();
+      expect(page.core.pairClose).not.toHaveBeenCalled();
+    });
+
+    it('enforces dual-hold pausedBy rules, blocks renewal while paused, and allows owner token regrant when unpaused', async () => {
+      const rowLabel = `desktop pair with ${SOMEBODY} in Workspace named Alpha`;
+      const peerPaused: DesktopPairFixture = {
+        ...openPair,
+        state: 'paused',
+        pausedBy: 'peer',
+      };
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [peerPaused], offers: [] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+      });
+      page.show();
+      await unlocked();
+
+      // Paused by peer: can add own Pause or Close, cannot Resume or Renew.
+      expect(
+        screen.getByText(/Paused by the other member\. Only they can lift their pause\./)
+      ).toBeVisible();
+      expect(
+        screen.getByText(
+          /A member has paused this pair\. Each member who paused it must resume it before either end or the send limit can change\./
+        )
+      ).toBeVisible();
+      await page.user.click(button(`Actions for ${rowLabel}`));
+      expect(screen.getByRole('menuitem', { name: 'Pause' })).toBeVisible();
+      expect(screen.queryByRole('menuitem', { name: 'Resume' })).toBeNull();
+      expect(screen.queryByRole('menuitem', { name: 'Renew limit' })).toBeNull();
+      expect(screen.getByRole('menuitem', { name: 'Close this pair' })).toBeVisible();
+      await page.user.keyboard('{Escape}');
+
+      // Paused by both: can Resume own hold or Close, cannot Pause again or Renew.
+      await page.become({
+        pairs: [{ ...openPair, state: 'paused', pausedBy: 'both' } as DesktopPairFixture],
+      });
+      expect(screen.getByText(/Paused by both you and the other member/)).toBeVisible();
+      await page.user.click(button(`Actions for ${rowLabel}`));
+      expect(screen.queryByRole('menuitem', { name: 'Pause' })).toBeNull();
+      expect(screen.getByRole('menuitem', { name: 'Resume' })).toBeVisible();
+      expect(screen.queryByRole('menuitem', { name: 'Renew limit' })).toBeNull();
+      await page.user.keyboard('{Escape}');
+
+      // Owner with no member holds (`neither`) and a revoked-Token problem can Resume to re-grant.
+      await page.become({
+        pairs: [
+          {
+            ...openPair,
+            state: 'open',
+            pausedBy: 'neither',
+            problem: 'The access of this Channel was ended. Resume the Channel to use it again.',
+          } as DesktopPairFixture,
+        ],
+      });
+      await choose(page, rowLabel, 'Resume');
+      expect(page.core.pairUpdate).toHaveBeenCalledWith(
+        { id: openPair.id, change: { kind: 'resume' } },
+        expect.anything()
+      );
+    });
+
+    it('surfaces 409 channel_messages_pending counts on renewal confirm and guides Close and set up again with explicit text-loss confirmation', async () => {
+      const renewalAccepted: DesktopOffer = {
+        ...acceptedOffer,
+        id: openPair.id,
+        binding: 'bind-renewal',
+        sendLimit: 4,
+        replacesId: openPair.id,
+      };
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [openPair], offers: [renewalAccepted] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+        members: { [ALPHA!]: activeMembers(ALPHA!) },
+      });
+      page.core.pairConfirm.mockRejectedValueOnce(
+        new ApiCallError(409, 'Pending messages block renewal.', {
+          code: 'channel_messages_pending',
+          details: { uncollected: 2, unknown: 1 },
+        })
+      );
+      page.show();
+      await unlocked();
+
+      await press(page, /^Confirm this pair:/);
+      await send(page, 'Confirm this pair');
+
+      expect(
+        await dialog().findByText(
+          'Messages not collected: 2. Deliveries with unknown outcomes: 1. Collect and acknowledge the messages, or close this pair and set it up again.'
+        )
+      ).toBeVisible();
+
+      await send(page, 'Close and set up again');
+      expect(
+        dialog().getByText(
+          'Closing removes all remaining text, including messages whose delivery is unknown.'
+        )
+      ).toBeVisible();
+      expect(page.core.pairClose).not.toHaveBeenCalled();
+
+      // Confirm deliberate closure -> advances to prefilled Propose dialog (both people must confirm again).
+      page.core.nowPairs = { pairs: [], offers: [] };
+      await send(page, 'Close this pair');
+      expect(page.core.pairClose).toHaveBeenCalledWith({ id: openPair.id }, expect.anything());
+
+      expect(await dialog().findByText('Set up again from previous pair')).toBeVisible();
+      expect(dialog().getByText(new RegExp(PEER_GRANT))).toBeVisible();
+      expect(dialog().getByLabelText('Total sends before renewal')).toHaveValue('4');
+      await waitFor(() =>
+        expect(dialog().getByRole('button', { name: 'Propose pair' })).toBeEnabled()
+      );
+      await send(page, 'Propose pair');
+      expect(page.core.pairPropose).toHaveBeenCalledWith(
+        {
+          workspaceId: ALPHA,
+          grantId: MY_GRANT,
+          peerUserId: SOMEBODY,
+          sendLimit: 4,
+        },
+        expect.anything()
+      );
+    });
+
+    it('keeps archived Workspace close refusal in the dialog and surfaces 503 channel_text_removal_unknown wording', async () => {
+      const rowLabel = `desktop pair with ${SOMEBODY} in Workspace named Alpha`;
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [openPair], offers: [] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+      });
+      page.core.pairClose
+        .mockRejectedValueOnce(
+          new ApiCallError(
+            409,
+            'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.',
+            { code: 'channel_text_archived' }
+          )
+        )
+        .mockRejectedValueOnce(
+          new ApiCallError(503, 'It is not known whether all remaining message text was removed.', {
+            code: 'channel_text_removal_unknown',
+          })
+        );
+      page.show();
+      await unlocked();
+
+      await choose(page, rowLabel, 'Close this pair');
+      await send(page, 'Close this pair');
+      expect(
+        await dialog().findByText(
+          'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.'
+        )
+      ).toBeVisible();
+
+      await send(page, 'Close this pair');
+      expect(
+        await screen.findByText('It is not known whether all remaining message text was removed.')
+      ).toBeVisible();
     });
 
     it('fails closed if Core returns a pair that does not belong to the signed-in person', async () => {

@@ -429,7 +429,9 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await bobPage.getByRole('menuitem', { name: 'Close this pair' }).click();
     const closeDialog = bobPage.getByRole('dialog');
     await expect(
-      closeDialog.getByText(/Closing this pair stops both agents and removes any remaining message/)
+      closeDialog.getByText(
+        'Closing removes all remaining text, including messages whose delivery is unknown.'
+      )
     ).toBeVisible();
     await closeDialog.getByRole('button', { name: 'Close this pair' }).click();
     await expect(bobPage.getByText('Pair closed.')).toBeVisible();
