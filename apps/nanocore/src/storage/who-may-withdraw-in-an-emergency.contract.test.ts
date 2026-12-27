@@ -14,7 +14,11 @@ import {
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
 import { createVaultOperationImplementations } from '../vault/vault-operation-implementations.js';
-import { createVaultReferenceOffMain, listVaultReferencesOffMain } from '../vault/vault-storage.js';
+import {
+  createVaultReferenceOffMain,
+  getVaultReferenceOffMain,
+  listVaultReferencesOffMain,
+} from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { coreDbPath, ensureConfigTemplateSurface, workspaceGenerationPath } from './fs-layout.js';
@@ -107,7 +111,16 @@ function withdraw(entry: OperationInvocationContext) {
     {
       dataRoot,
       runtimeConfig: { current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never },
-      readers: {},
+      readers: {
+        vaultCreator: async (targetWorkspaceId, targetReferenceId) => {
+          const item = await getVaultReferenceOffMain(
+            dataRoot,
+            { ownerScope: 'workspace', workspaceId: targetWorkspaceId },
+            targetReferenceId
+          );
+          return item?.createdBy?.kind === 'user' ? item.createdBy.id : null;
+        },
+      },
     }
   );
   return invoke('vault.secret-emergency-revoke', { workspaceId, referenceId }, entry);

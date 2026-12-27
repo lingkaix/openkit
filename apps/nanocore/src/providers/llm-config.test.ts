@@ -297,6 +297,7 @@ describe('resolveLiveProviderProfileAuthority', () => {
     expect(active).toEqual({
       ok: true,
       baseUrl: 'https://api.openai.com/v1',
+      destination: 'https://api.openai.com',
       requiresApiKey: true,
       secretRef: 'vault://vault_00000000-0000-7f4f-89a1-f9a4db9f7d9d',
     });
