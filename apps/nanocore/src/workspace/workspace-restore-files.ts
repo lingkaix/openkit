@@ -1,13 +1,19 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
   ensureCanonicalDirectory,
+  readCanonicalTextFile,
   syncCanonicalDirectory,
   verifyPrivateFileCopy,
 } from '@openkit/storage';
+import {
+  enforceWorkspaceRestoreAuthorityInTx,
+  readWorkspaceMembershipForRestoreInTx,
+} from '../auth/membership-copy.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import type {
   FileWorkerRetireRestoreSlotInput,
@@ -52,6 +58,10 @@ import {
 } from './workspace-backup-bundle.js';
 import { requireReadableCopy, verifyReadableBackup } from './workspace-backup-files.js';
 import { verifyKeptWorkspace } from './workspace-damage.js';
+import {
+  capturedWorkspacePolicy,
+  type RestoreServerAuthority,
+} from './workspace-restore-inventory.js';
 
 /**
  * Builds the restore as a private tree beside the live Workspaces. It copies the backup, and then
@@ -65,6 +75,8 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   readonly previousGeneration: number;
   readonly nextGeneration: number;
   readonly ownerUserId: string;
+  readonly server: RestoreServerAuthority;
+  readonly accessChangesDigest: string | undefined;
   /** Checks that the replaced live Workspace failed; empty when healthy. */
   readonly failedChecks: readonly string[];
   readonly restoredBy: { readonly userId: string; readonly requestId: string };
@@ -176,6 +188,33 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         unboundReferences: undefined as string[] | undefined,
         knowledgeSchemaChange: undefined as WorkspaceRestoreKnowledgeSchemaChange | undefined,
       };
+      write((tx) => {
+        const projection = enforceWorkspaceRestoreAuthorityInTx(tx, {
+          ...input.server,
+          workspaceId: input.workspaceId,
+          currentMembers: replaced
+            ? readWorkspaceMembershipForRestoreInTx(replaced.tx, input.workspaceId).members
+            : null,
+          capturedWorkspacePolicy: capturedWorkspacePolicy(
+            readCanonicalTextFile(join(stageDir, 'config', 'workspace.jsonc'))
+          ),
+          capturedWorkspacePolicyReadable: true,
+          capturedThreadIds: new Set(
+            tx
+              .all<{ id: string }>(
+                'SELECT id FROM control_threads WHERE workspace_id = ?',
+                input.workspaceId
+              )
+              .map((row) => row.id)
+          ),
+          nowIso: params.now,
+        });
+        if (
+          input.accessChangesDigest !== undefined &&
+          input.accessChangesDigest !== `sha256:${sha256CanonicalJson(projection)}`
+        )
+          throw new WorkerTaskError('conflict', 'Workspace authority changed after review.');
+      });
       restoreWorkspaceRecords(WORKSPACE_RECORDS, write, params);
       restoreState.unboundReferences = params.unboundReferences;
       restoreState.knowledgeSchemaChange = params.knowledgeSchemaChange;

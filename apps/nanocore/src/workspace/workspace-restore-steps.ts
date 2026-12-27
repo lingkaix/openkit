@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type {
   WorkspaceRestoreKnowledgeSchemaChange,
   WorkspaceRestoreVault,
@@ -8,12 +10,18 @@ import {
   type ScopeAdmissionFailure,
   settleReplacedWorkspaceDatabaseScope,
 } from '../bootstrap/readiness.js';
+import { parseOpenKitConfigWithDiagnosticsFromText } from '../config/openkit-config.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
+import {
+  readAdmittedPolicyDocumentOffMain,
+  resolveLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindUnsupportedWorkspaceRecord,
   fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerReadConfigTree,
   fileWorkerReadWorkspaceConfigFiles,
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerStageWorkspaceRestoreTree,
@@ -37,11 +45,52 @@ import {
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
 
 /**
  * The steps of a Workspace restore that more than one path takes: the restore itself, the start of
  * Core after a crash, and a person who finishes or abandons a restore that stopped.
  */
+
+async function admittedServerPolicy(
+  dataRoot: string,
+  caller: UserStorageCaller,
+  signal?: AbortSignal
+): Promise<RestoreServerAuthority['currentServerPolicy']> {
+  try {
+    const loaded = resolveLoadedServerPolicy(dataRoot);
+    if (loaded?.invalidError) return { unreadable: true };
+    if (loaded) return await readAdmittedPolicyDocumentOffMain(dataRoot, loaded.document, loaded);
+    const { server } = await fileWorkerReadConfigTree(
+      { dataRoot, scope: 'scoped', userId: caller.userId, workspaceIds: [] },
+      signal
+    );
+    const document = server
+      ? parseOpenKitConfigWithDiagnosticsFromText(server.content, server.path).config.policy
+          ?.mediation
+      : undefined;
+    return await readAdmittedPolicyDocumentOffMain(dataRoot, document);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { unreadable: true };
+  }
+}
+
+export async function readRestoreServerAuthority(
+  dataRoot: string,
+  caller: UserStorageCaller,
+  ownerUserId: string,
+  users: readonly { userId: string; status: 'active' | 'disabled' }[],
+  signal?: AbortSignal
+): Promise<RestoreServerAuthority> {
+  const currentServerPolicy = await admittedServerPolicy(dataRoot, caller, signal);
+  return {
+    currentRegistryOwnerUserId: ownerUserId,
+    currentServerUsers: new Map(users.map((user) => [user.userId, user.status])),
+    currentServerPolicy,
+    nowIso: new Date().toISOString(),
+  };
+}
 
 const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
 const RESTORABLE_PURPOSES = ['backup', 'preservation'] as const;
@@ -130,6 +179,27 @@ export async function placeRestore(
   const nextGeneration = previousGeneration + 1;
   const place = { dataRoot, workspaceId, w7Revision };
   const restoredFor = input.finish?.requestedBy ?? input.caller.userId;
+  const { record, serverUsers } = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreInventoryRead,
+    { caller: input.caller, query: { workspaceId } },
+    { signal: budget.signal() }
+  );
+  if (
+    !record ||
+    record.registryRevision !== w7Revision ||
+    record.ownerUserId !== replaced.ownerUserId
+  )
+    throw new OperationError('conflict', 'Workspace authority changed before staging.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
+  const server = await readRestoreServerAuthority(
+    dataRoot,
+    input.caller,
+    replaced.ownerUserId,
+    serverUsers,
+    budget.signal()
+  );
 
   // The restore needs room for the backup and for the changes that its owners make.
   budget.check();
@@ -155,6 +225,8 @@ export async function placeRestore(
         nextGeneration,
         restoredBy: { userId: restoredFor, requestId },
         ownerUserId: replaced.ownerUserId,
+        server,
+        accessChangesDigest: command.confirmedChoice?.accessChangesDigest,
         failedChecks: input.failedChecks,
         expectedPurposes: RESTORABLE_PURPOSES,
         ...(reservation ? { maxAllowedBytes: verified.totalBytes + changesReserve } : {}),
@@ -183,6 +255,15 @@ export async function placeRestore(
     },
     budget.signal()
   );
+  const currentPolicy = await admittedServerPolicy(dataRoot, input.caller, budget.signal());
+  if (
+    !currentPolicy ||
+    'unreadable' in currentPolicy ||
+    !isDeepStrictEqual(currentPolicy, server.currentServerPolicy)
+  )
+    throw new OperationError('conflict', 'Server Policy changed before activation.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
   budget.check();
   const activated = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
@@ -193,6 +274,7 @@ export async function placeRestore(
         ...command,
         dataRoot,
         sourceManifestDigest: verified.manifestDigest,
+        authorityDigest: `sha256:${sha256CanonicalJson({ ownerUserId: replaced.ownerUserId, serverUsers })}`,
         preservationBackupId: input.preservationBackupId,
         preservationManifestDigest: input.preservationManifestDigest,
         restoreOriginalKey: workspaceRestoreW7OriginalKey(workspaceId, restoredFor, requestId),

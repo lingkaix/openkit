@@ -64,11 +64,12 @@ import type {
   listWorkspaceBackups,
   WorkspaceBackupPostureSummary,
 } from '../workspace/workspace-backup-shelf.js';
-import type { WorkspaceHistoricalSideInventory } from '../workspace/workspace-restore-evidence.js';
 import type {
   ClosedWorkspaceInput,
+  ClosedWorkspaceInventory,
+  InspectedRestoreCopy,
   RestoreCopyInput,
-  WorkspaceInventorySnapshot,
+  RestoreServerAuthority,
 } from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
 import type {
@@ -1153,14 +1154,14 @@ export function fileWorkerVerifyDataRootBackup(
 export function fileWorkerReadRestoreCopy(
   input: RestoreCopyInput,
   signal?: AbortSignal
-): Promise<WorkspaceHistoricalSideInventory> {
+): Promise<InspectedRestoreCopy> {
   return sharedFileWorker.call({ kind: 'read-workspace-restore-copy', input }, signal);
 }
 
 export function fileWorkerReadClosedWorkspaceInventory(
   input: ClosedWorkspaceInput,
   signal?: AbortSignal
-): Promise<WorkspaceInventorySnapshot> {
+): Promise<ClosedWorkspaceInventory> {
   return sharedFileWorker.call({ kind: 'read-closed-workspace-inventory', input }, signal);
 }
 
@@ -1209,6 +1210,8 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly previousGeneration: number;
     readonly nextGeneration: number;
     readonly ownerUserId: string;
+    readonly server: RestoreServerAuthority;
+    readonly accessChangesDigest: string | undefined;
     readonly failedChecks: readonly string[];
     readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];

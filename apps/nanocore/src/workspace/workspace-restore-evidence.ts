@@ -7,6 +7,7 @@ import type {
   WorkspaceRestoreVault,
   WorkspaceSnapshotReport,
 } from '@openkit/protocol/retained';
+import type { JoinedWorkspaceRestoreAccessProjection } from '../auth/membership-copy.js';
 import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
@@ -22,17 +23,20 @@ import {
 import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
-  type CoreWorkspaceRegistryRecord,
   type WorkspaceRestoreCanonicalChoice,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
 import {
   abandonWorkspaceRestoreAttemptCore,
   finishWorkspaceRestoreAttemptCore,
 } from './workspace-recovery-service.js';
 import type { WorkspaceInventorySnapshot } from './workspace-restore-inventory.js';
-import type { ReloadRestoredWorkspace } from './workspace-restore-steps.js';
+import {
+  type ReloadRestoredWorkspace,
+  readRestoreServerAuthority,
+} from './workspace-restore-steps.js';
 import {
   mapBackupWorkerError,
   requireAdministratorCaller,
@@ -90,204 +94,11 @@ export interface WorkspaceRestoreBlocker {
 }
 
 /** Effective access projection for a Workspace restore (M2 owns the policy/membership evaluator). */
-export interface WorkspaceRestoreAccessProjection {
-  readonly valid: boolean;
-  readonly ownerUserId: string | null;
-  readonly ownerActiveInCapturedMembership: boolean;
-  readonly ownerActiveOnServer: boolean;
-  readonly capturedActiveMemberIds: readonly string[];
-  readonly liveActiveMemberIds: readonly string[] | null;
-  readonly resultingActiveMemberIds: readonly string[];
-  readonly gainedMemberIds: readonly string[] | null;
-  readonly lostMemberIds: readonly string[] | null;
-  readonly droppedInactiveServerUserIds: readonly string[];
-  readonly pendingInvitationCount: number;
-  readonly policyChanged: boolean | 'unknown';
-  readonly knowledgeMaskChange: {
-    readonly capturedMaskPageIds: readonly string[];
-    readonly liveMaskPageIds: readonly string[] | null;
-    readonly lostLaterMaskPageIds: readonly string[] | null;
-    readonly restoredMaskPageIds: readonly string[] | null;
-  };
-  readonly blockingIssues: readonly WorkspaceRestoreBlocker[];
-}
+export type WorkspaceRestoreAccessProjection = Omit<
+  JoinedWorkspaceRestoreAccessProjection,
+  'authorityProjection'
+>;
 
-/** Pluggable M2 access projector so M2 supplies unified Policy/Identity evaluation when wired. */
-export type WorkspaceRestoreAccessProjector = (input: {
-  readonly workspaceId: string;
-  readonly record: CoreWorkspaceRegistryRecord;
-  readonly serverUsers: readonly { readonly userId: string; readonly status: string }[];
-  readonly backup: WorkspaceInventorySnapshot;
-  readonly live: WorkspaceInventorySnapshot;
-}) => WorkspaceRestoreAccessProjection | Promise<WorkspaceRestoreAccessProjection>;
-
-/**
- * M2's sole authority projection shape (`M2-interface.md` @ `8bfa55fdfd`, `auth/membership-copy.ts`).
- * M1 never creates a second authority engine when M2 is supplied; `'blocked'` and `'unknown'`
- * both stop publication.
- */
-export interface M2WorkspaceRestoreAuthorityProjection {
-  readonly scope: 'workspace';
-  readonly workspaceId: string;
-  readonly status: 'allowed' | 'blocked' | 'unknown';
-  readonly blockingIssues: readonly {
-    readonly code: string;
-    readonly workspaceId?: string | undefined;
-    readonly subjectId?: string | undefined;
-    readonly message: string;
-  }[];
-  readonly ownerTransfer: {
-    readonly ownerUserId: string | null;
-    readonly presentAtCapture: boolean;
-    readonly activeAtCapture: boolean;
-  };
-  readonly resultingMembers: readonly {
-    readonly userId: string;
-    readonly effectiveAccess: boolean;
-  }[];
-  readonly accessDiff: {
-    readonly gainedUserIds: readonly string[];
-    readonly lostUserIds: readonly string[];
-    readonly retainedUserIds: readonly string[];
-  } | null;
-  readonly revokedPendingInvitationIds: readonly string[];
-  readonly managedAudiences: readonly {
-    readonly threadId: string;
-    readonly managed: boolean;
-    readonly allowedHumanIds: readonly string[];
-  }[];
-}
-
-/**
- * Adapts M2's `projectWorkspaceRestoreAuthority` result into M1's `WorkspaceRestoreAccessProjection`
- * without overriding M2's decision. Both `'blocked'` and `'unknown'` from M2 produce `valid: false`
- * with explicit blockers so incomplete authority never releases publication.
- */
-export function adaptM2WorkspaceRestoreAuthority(input: {
-  readonly projection: M2WorkspaceRestoreAuthorityProjection;
-  readonly record: CoreWorkspaceRegistryRecord;
-  readonly serverUsers: readonly { readonly userId: string; readonly status: string }[];
-  readonly backup: WorkspaceInventorySnapshot;
-  readonly live: WorkspaceInventorySnapshot;
-}): WorkspaceRestoreAccessProjection {
-  const { projection, record, serverUsers, backup, live } = input;
-  const activeServerUsers = new Set(
-    serverUsers.filter((u) => u.status === 'active').map((u) => u.userId)
-  );
-  const ownerUserId =
-    projection.ownerTransfer.ownerUserId && projection.ownerTransfer.ownerUserId.trim().length > 0
-      ? projection.ownerTransfer.ownerUserId
-      : projection.status === 'allowed'
-        ? record.ownerUserId
-        : null;
-  const ownerActiveOnServer = ownerUserId !== null && activeServerUsers.has(ownerUserId);
-  const capturedActiveMemberIds = backup.membership.members
-    .filter((m) => m.status === 'active')
-    .map((m) => m.userId)
-    .sort(compareCodeUnits);
-  const liveActiveMemberIds = live.readable
-    ? live.membership.members
-        .filter((m) => m.status === 'active')
-        .map((m) => m.userId)
-        .sort(compareCodeUnits)
-    : null;
-  const resultingActiveMemberIds = projection.resultingMembers
-    .filter((m) => m.effectiveAccess)
-    .map((m) => m.userId)
-    .sort(compareCodeUnits);
-  const droppedInactiveServerUserIds = capturedActiveMemberIds.filter(
-    (userId) => !activeServerUsers.has(userId)
-  );
-  const capturedMasks = backup.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits);
-  const liveMasks = live.readable
-    ? live.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits)
-    : null;
-  const liveMaskSet = liveMasks ? new Set(liveMasks) : null;
-  const capturedMaskSet = new Set(capturedMasks);
-  const blockingIssues: WorkspaceRestoreBlocker[] = projection.blockingIssues.map((issue) => ({
-    code:
-      issue.code === 'owner_not_active_at_capture'
-        ? 'owner_not_active_in_captured_membership'
-        : issue.code === 'owner_inactive_on_server'
-          ? 'owner_inactive_on_server'
-          : 'access_reference_invalid',
-    message: issue.message,
-    details: {
-      m2Code: issue.code,
-      ...(issue.subjectId ? { subjectId: issue.subjectId } : {}),
-    },
-  }));
-  if (projection.status !== 'allowed' && blockingIssues.length === 0) {
-    blockingIssues.push({
-      code: 'access_reference_invalid',
-      message: `M2 restore authority returned ${projection.status}; publication is blocked.`,
-      details: { m2Status: projection.status },
-    });
-  }
-  return {
-    valid: projection.status === 'allowed' && blockingIssues.length === 0,
-    ownerUserId,
-    ownerActiveInCapturedMembership: projection.ownerTransfer.activeAtCapture,
-    ownerActiveOnServer,
-    capturedActiveMemberIds,
-    liveActiveMemberIds,
-    resultingActiveMemberIds,
-    gainedMemberIds: projection.accessDiff
-      ? [...projection.accessDiff.gainedUserIds].sort(compareCodeUnits)
-      : null,
-    lostMemberIds: projection.accessDiff
-      ? [...projection.accessDiff.lostUserIds].sort(compareCodeUnits)
-      : null,
-    droppedInactiveServerUserIds,
-    pendingInvitationCount: projection.revokedPendingInvitationIds.length,
-    policyChanged:
-      !live.readable || !backup.readable
-        ? 'unknown'
-        : backup.settings.policyStatementsDigest !== live.settings.policyStatementsDigest,
-    knowledgeMaskChange: {
-      capturedMaskPageIds: capturedMasks,
-      liveMaskPageIds: liveMasks,
-      lostLaterMaskPageIds: liveMasks
-        ? liveMasks.filter((pageId) => !capturedMaskSet.has(pageId))
-        : null,
-      restoredMaskPageIds: liveMaskSet
-        ? capturedMasks.filter((pageId) => !liveMaskSet.has(pageId))
-        : null,
-    },
-    blockingIssues,
-  };
-}
-
-/**
- * M3's sole catalog tool & connector reset projection shape (`M3-interface.md` @ `89037608f8`,
- * `catalog/supply-copy.ts`: `projectCatalogToolResetInTx`).
- */
-export interface M3CatalogToolResetProjection {
-  readonly available: boolean;
-  readonly reason: string;
-  readonly catalogRevision: number | null;
-  readonly enabledTargets: readonly {
-    readonly targetKind: 'mcp' | 'connector';
-    readonly targetId: string;
-    readonly audiences: { readonly workers: boolean; readonly people: boolean };
-    readonly action: 'disable' | 'keep';
-  }[];
-  readonly disabledTargets: readonly {
-    readonly targetKind: 'mcp' | 'connector';
-    readonly targetId: string;
-    readonly audiences: { readonly workers: boolean; readonly people: boolean };
-    readonly action: 'disable';
-  }[];
-}
-
-/** Pluggable M3 catalog reset provider so M3 supplies the sole catalog disable/keep projection. */
-export type WorkspaceRestoreCatalogResetProvider = (input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly backupId: string;
-}) => M3CatalogToolResetProjection | Promise<M3CatalogToolResetProjection>;
-
-/** Pluggable P Channel-refusal reader for one Workspace (keeps either refusal including unknown live). */
 export type WorkspaceRestoreChannelRefusalProvider = (input: {
   readonly dataRoot: string;
   readonly workspaceId: string;
@@ -392,6 +203,7 @@ export interface WorkspaceRestoreComparisonEvidence {
   };
   readonly coverage: WorkspaceRestoreCoverageFacts;
   readonly access: WorkspaceRestoreAccessProjection;
+  readonly vaultChanges: ReturnType<typeof vaultChanges>;
   readonly resets: WorkspaceRestoreResetFacts;
   /** Canonical choice bound into the existing command request hash (excludes elapsed age). */
   readonly canonicalChoice: WorkspaceRestoreCanonicalChoice | null;
@@ -517,6 +329,7 @@ export interface WorkspaceRestoreAttemptInventories {
   };
   readonly source: WorkspaceHistoricalSideInventory;
   readonly predecessor: WorkspaceHistoricalSideInventory;
+  readonly vaultChanges: ReturnType<typeof vaultChanges>;
 }
 
 /** Fact 5: separately sampled current Workspace availability and holds. */
@@ -548,130 +361,29 @@ export interface WorkspaceCurrentHoldsEvidence {
   readonly unreadableState: readonly string[];
 }
 
-/** Default M1 access projector enforcing P0 point-in-time membership + A-IDN-22 active owner check. */
-export function defaultProjectWorkspaceRestoreAccess(input: {
-  readonly workspaceId: string;
-  readonly record: CoreWorkspaceRegistryRecord;
-  readonly serverUsers: readonly { readonly userId: string; readonly status: string }[];
-  readonly backup: WorkspaceInventorySnapshot;
-  readonly live: WorkspaceInventorySnapshot;
-}): WorkspaceRestoreAccessProjection {
-  const { record, serverUsers, backup, live } = input;
-  const activeServerUsers = new Set(
-    serverUsers.filter((u) => u.status === 'active').map((u) => u.userId)
-  );
-  const ownerUserId = record.ownerUserId;
-  const ownerActiveOnServer = activeServerUsers.has(ownerUserId);
-
-  const blockingIssues: WorkspaceRestoreBlocker[] = [];
-  if (!backup.readable || backup.unreadableFamilies.includes('members and invitations')) {
-    blockingIssues.push({
-      code: 'access_reference_invalid',
-      message: 'Captured Workspace membership cannot be read from the backup.',
-    });
-  }
-
-  const capturedActiveMemberIds = backup.membership.members
-    .filter((m) => m.status === 'active')
-    .map((m) => m.userId)
-    .sort(compareCodeUnits);
-  const capturedActiveSet = new Set(capturedActiveMemberIds);
-  const ownerActiveInCapturedMembership = capturedActiveSet.has(ownerUserId);
-
-  if (!ownerActiveOnServer) {
-    blockingIssues.push({
-      code: 'owner_inactive_on_server',
-      message:
-        'The current Workspace owner is not an active Server User. Transfer ownership before restoring.',
-      details: { ownerUserId },
-    });
-  }
-  // M0 ownership counterexample (A-IDN-22): preserve present ownership ONLY if the current owner
-  // was already an active member at capture; never fabricate membership or restore an old owner.
-  if (!ownerActiveInCapturedMembership) {
-    blockingIssues.push({
-      code: 'owner_not_active_in_captured_membership',
-      message:
-        'The current Workspace owner was not an active member when this backup was captured. Transfer ownership to a captured active member before restoring.',
-      details: { ownerUserId },
-    });
-  }
-
-  const resultingActiveMemberIds = capturedActiveMemberIds.filter((id) =>
-    activeServerUsers.has(id)
-  );
-  const droppedInactiveServerUserIds = capturedActiveMemberIds.filter(
-    (id) => !activeServerUsers.has(id)
-  );
-
-  const liveMembersReadable =
-    live.readable && !live.unreadableFamilies.includes('members and invitations');
-  const liveActiveMemberIds = liveMembersReadable
-    ? live.membership.members
-        .filter((m) => m.status === 'active' && activeServerUsers.has(m.userId))
-        .map((m) => m.userId)
-        .sort(compareCodeUnits)
-    : null;
-  const liveActiveSet = liveActiveMemberIds ? new Set(liveActiveMemberIds) : null;
-  const resultingSet = new Set(resultingActiveMemberIds);
-  const gainedMemberIds = liveActiveSet
-    ? resultingActiveMemberIds.filter((id) => !liveActiveSet.has(id))
-    : null;
-  const lostMemberIds = liveActiveMemberIds
-    ? liveActiveMemberIds.filter((id) => !resultingSet.has(id))
-    : null;
-
-  const pendingInvitationCount = backup.membership.invitations.filter(
-    (inv) => inv.status === 'pending'
-  ).length;
-
-  const settingsReadableBoth =
-    backup.readable &&
-    live.readable &&
-    !backup.unreadableFamilies.includes('settings') &&
-    !live.unreadableFamilies.includes('settings');
-  const policyChanged: boolean | 'unknown' = settingsReadableBoth
-    ? backup.settings.policyStatementsDigest !== live.settings.policyStatementsDigest
-    : 'unknown';
-
-  const capturedMaskPageIds = backup.knowledge.activeMasks
-    .map((m) => m.pageId)
-    .sort(compareCodeUnits);
-  const liveMasksReadable = live.readable && !live.unreadableFamilies.includes('Knowledge masks');
-  const liveMaskPageIds = liveMasksReadable
-    ? live.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits)
-    : null;
-  const capturedMaskSet = new Set(capturedMaskPageIds);
-  const liveMaskSet = liveMaskPageIds ? new Set(liveMaskPageIds) : null;
-
+function vaultChanges(backup: WorkspaceInventorySnapshot, live: WorkspaceInventorySnapshot) {
+  if (
+    !backup.readable ||
+    !live.readable ||
+    backup.unreadableFamilies.includes('Vault history') ||
+    live.unreadableFamilies.includes('Vault history')
+  )
+    return null;
+  const {
+    addedAfterCaptureReferenceIds,
+    rotatedAfterCaptureReferenceIds,
+    withdrawnAfterCaptureReferenceIds,
+  } = compareVaultReferenceMetadataSnapshots({
+    backup: backup.vaultMetadata.references,
+    live: live.vaultMetadata.references,
+  });
   return {
-    valid: blockingIssues.length === 0,
-    ownerUserId,
-    ownerActiveInCapturedMembership,
-    ownerActiveOnServer,
-    capturedActiveMemberIds,
-    liveActiveMemberIds,
-    resultingActiveMemberIds,
-    gainedMemberIds,
-    lostMemberIds,
-    droppedInactiveServerUserIds,
-    pendingInvitationCount,
-    policyChanged,
-    knowledgeMaskChange: {
-      capturedMaskPageIds,
-      liveMaskPageIds,
-      lostLaterMaskPageIds: liveMaskPageIds
-        ? liveMaskPageIds.filter((pageId) => !capturedMaskSet.has(pageId))
-        : null,
-      restoredMaskPageIds: liveMaskSet
-        ? capturedMaskPageIds.filter((pageId) => !liveMaskSet.has(pageId))
-        : null,
-    },
-    blockingIssues,
+    addedAfterCaptureReferenceIds,
+    rotatedAfterCaptureReferenceIds,
+    withdrawnAfterCaptureReferenceIds,
   };
 }
 
-/** Computes the canonical choice bound into the existing command request hash (no elapsed age). */
 export function buildWorkspaceRestoreCanonicalChoice(input: {
   readonly workspaceId: string;
   readonly backupId: string;
@@ -682,7 +394,7 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
   readonly predecessorStatus: 'sound' | 'damaged';
   readonly backupInventory: WorkspaceInventorySnapshot;
   readonly liveInventory: WorkspaceInventorySnapshot;
-  readonly access: WorkspaceRestoreAccessProjection;
+  readonly accessChangesDigest: string;
   readonly coverage: WorkspaceRestoreCoverageFacts;
   readonly resets: WorkspaceRestoreResetFacts;
 }): WorkspaceRestoreCanonicalChoice {
@@ -701,26 +413,20 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
     liveAppData: input.liveInventory.appData,
     backupSettings: input.backupInventory.settings,
     liveSettings: input.liveInventory.settings,
+    backupMembership: input.backupInventory.membership,
+    liveMembership: input.liveInventory.membership,
     backupSchedules: input.backupInventory.schedules,
     liveSchedules: input.liveInventory.schedules,
     backupVaultMetadata: input.backupInventory.vaultMetadata,
     liveVaultMetadata: input.liveInventory.vaultMetadata,
   })}`;
-  const accessChangesDigest = `sha256:${sha256CanonicalJson({
-    ownerUserId: input.access.ownerUserId,
-    ownerActiveInCapturedMembership: input.access.ownerActiveInCapturedMembership,
-    resultingActiveMemberIds: input.access.resultingActiveMemberIds,
-    gainedMemberIds: input.access.gainedMemberIds,
-    lostMemberIds: input.access.lostMemberIds,
-    droppedInactiveServerUserIds: input.access.droppedInactiveServerUserIds,
-    pendingInvitationCount: input.access.pendingInvitationCount,
-    policyChanged: input.access.policyChanged,
-    knowledgeMaskChange: input.access.knowledgeMaskChange,
-  })}`;
+  const { accessChangesDigest } = input;
   const unknownsDigest = `sha256:${sha256CanonicalJson({
     backupReadable: input.backupInventory.readable,
     liveReadable: input.liveInventory.readable,
     omittedVolumes: input.coverage.omittedVolumes,
+    omittedProjections: input.coverage.omittedProjections,
+    externalDependencies: input.coverage.externalDependencies,
     lostWorkerFiles: input.coverage.lostWorkerFiles,
     backupUnreadableFamilies: input.coverage.backupUnreadableFamilies,
     liveUnreadableFamilies: input.coverage.liveUnreadableFamilies,
@@ -818,8 +524,6 @@ async function compareClosedWorkspace(
     readonly workspaceId: string;
     readonly backupId: string;
     readonly acceptDamagedState?: string | undefined;
-    readonly accessProjector?: WorkspaceRestoreAccessProjector | undefined;
-    readonly catalogResetProvider?: WorkspaceRestoreCatalogResetProvider | undefined;
     readonly channelRefusalProvider?: WorkspaceRestoreChannelRefusalProvider | undefined;
     readonly damageInspector?:
       | ((input: {
@@ -853,31 +557,57 @@ async function compareClosedWorkspace(
     }
     const { record } = read;
     const side = { dataRoot, workspaceId: input.workspaceId, caller: input.caller };
-    const backup = await fileWorkerReadRestoreCopy(
-      { ...side, backupId: input.backupId },
-      input.signal
-    );
-    if (backup.status === 'gone')
-      throw new OperationError('not_found', 'Workspace backup was not found.', 404);
-    if (backup.status === 'damaged' && backup.asFound) {
-      throw new OperationError(
-        'conflict',
-        'A sealed damaged original is not a restorable backup.',
-        409
-      );
-    }
-    if (backup.status !== 'verified')
-      throw new OperationError('recovery_required', 'Workspace backup could not be verified.', 409);
     const closed =
       record.lifecycleState === 'archived' ||
       (record.lifecycleState === 'restoring' && input.overrideTargetGeneration !== undefined);
     const effectiveGeneration = closed
       ? (input.overrideTargetGeneration ?? record.activeDbGeneration)
       : null;
-    const live = await fileWorkerReadClosedWorkspaceInventory(
+    const { inventory: live, liveAuthority } = await fileWorkerReadClosedWorkspaceInventory(
       { ...side, generation: effectiveGeneration },
       input.signal
     );
+    const server = await readRestoreServerAuthority(
+      dataRoot,
+      input.caller,
+      record.ownerUserId,
+      read.serverUsers,
+      input.signal
+    );
+    const inspected = await fileWorkerReadRestoreCopy(
+      {
+        ...side,
+        backupId: input.backupId,
+        preview: {
+          server,
+          live: liveAuthority,
+          liveMaskPageIds:
+            live.readable && !live.unreadableFamilies.includes('Knowledge masks')
+              ? live.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits)
+              : null,
+        },
+      },
+      input.signal
+    );
+    if (inspected.status === 'gone')
+      throw new OperationError('not_found', 'Workspace backup was not found.', 404);
+    if (inspected.status === 'damaged' && inspected.asFound) {
+      throw new OperationError(
+        'conflict',
+        'A sealed damaged original is not a restorable backup.',
+        409
+      );
+    }
+    if (inspected.status !== 'verified')
+      throw new OperationError('recovery_required', 'Workspace backup could not be verified.', 409);
+    const { projection, ...backup } = inspected;
+    if (!projection)
+      throw new OperationError(
+        'recovery_required',
+        'Workspace authority could not be verified.',
+        409
+      );
+    const { access } = projection;
     const effectiveRevision = input.overrideTargetRegistryRevision ?? record.registryRevision;
 
     let liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'] = {
@@ -921,15 +651,6 @@ async function compareClosedWorkspace(
       }
     }
 
-    const projector = input.accessProjector ?? defaultProjectWorkspaceRestoreAccess;
-    const access = await projector({
-      workspaceId: input.workspaceId,
-      record,
-      serverUsers: read.serverUsers,
-      backup: backup.inventory,
-      live,
-    });
-
     const channelFact = input.channelRefusalProvider
       ? await input.channelRefusalProvider({
           dataRoot,
@@ -948,14 +669,6 @@ async function compareClosedWorkspace(
       live.unreadableFamilies.includes('Vault history') ||
       liveDamage.failedChecks.includes('Vault history');
 
-    const catalogReset = input.catalogResetProvider
-      ? await input.catalogResetProvider({
-          dataRoot,
-          workspaceId: input.workspaceId,
-          backupId: input.backupId,
-        })
-      : null;
-
     const resets: WorkspaceRestoreResetFacts = {
       stage: 'planned',
       schedules: {
@@ -971,19 +684,14 @@ async function compareClosedWorkspace(
         unknownEffectsNote:
           'Restore interrupts captured in-flight work without replay; external calls sent before capture or after capture cannot be proved unsent from local backup bytes alone.',
       },
-      toolsAndConnectors: catalogReset
-        ? {
-            status: catalogReset.available ? 'planned' : 'unknown',
-            targetsToDisable: catalogReset.disabledTargets.map((target) => ({
-              targetKind: target.targetKind,
-              targetId: target.targetId,
-              hasPersonActions: target.audiences.people,
-            })),
-          }
-        : {
-            status: backup.inventory.readable ? 'planned' : 'unknown',
-            targetsToDisable: backup.inventory.settings.enabledSupplyTargets,
-          },
+      toolsAndConnectors: {
+        status:
+          backup.inventory.settings.catalogRevision !== null &&
+          !backup.inventory.unreadableFamilies.includes('catalog')
+            ? 'planned'
+            : 'unknown',
+        targetsToDisable: backup.inventory.settings.enabledSupplyTargets,
+      },
       vaultGrants: {
         status: backup.inventory.readable ? 'planned' : 'unknown',
         activeGrantCountToEnd: live.readable
@@ -1131,7 +839,7 @@ async function compareClosedWorkspace(
             predecessorStatus: liveDamage.damaged ? 'damaged' : 'sound',
             backupInventory: backup.inventory,
             liveInventory: live,
-            access,
+            accessChangesDigest: projection.digest,
             coverage,
             resets,
           })
@@ -1159,6 +867,7 @@ async function compareClosedWorkspace(
       },
       coverage,
       access,
+      vaultChanges: vaultHistoryUnreadable ? null : vaultChanges(backup.inventory, live),
       resets,
       canonicalChoice,
       canRestore: blockers.length === 0 && canonicalChoice !== null,
@@ -1466,6 +1175,10 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         },
         source,
         predecessor,
+        vaultChanges:
+          source.status === 'verified' && predecessor.status === 'verified'
+            ? vaultChanges(source.inventory, predecessor.inventory)
+            : null,
       };
     } catch (error) {
       mapBackupWorkerError(error);
@@ -1551,8 +1264,6 @@ export async function restoreWorkspaceWithChoice(
     readonly requestId: string;
     readonly confirmedChoice: WorkspaceRestoreCanonicalChoice;
     readonly acceptDamagedState?: string | undefined;
-    readonly accessProjector?: WorkspaceRestoreAccessProjector | undefined;
-    readonly catalogResetProvider?: WorkspaceRestoreCatalogResetProvider | undefined;
     readonly channelRefusalProvider?: WorkspaceRestoreChannelRefusalProvider | undefined;
     readonly damageInspector?:
       | ((input: {
@@ -1595,8 +1306,6 @@ export async function restoreWorkspaceWithChoice(
         workspaceId: input.workspaceId,
         backupId: input.backupId,
         acceptDamagedState: input.acceptDamagedState,
-        accessProjector: input.accessProjector,
-        catalogResetProvider: input.catalogResetProvider,
         channelRefusalProvider: input.channelRefusalProvider,
         damageInspector: input.damageInspector,
         signal: input.signal,
@@ -1670,8 +1379,6 @@ export async function finishWorkspaceRestoreAttempt(
     readonly restoreOriginalKey: string;
     readonly w7Revision: number;
     readonly requestId: string;
-    readonly accessProjector?: WorkspaceRestoreAccessProjector | undefined;
-    readonly catalogResetProvider?: WorkspaceRestoreCatalogResetProvider | undefined;
     readonly channelRefusalProvider?: WorkspaceRestoreChannelRefusalProvider | undefined;
     readonly damageInspector?:
       | ((input: {
@@ -1721,8 +1428,6 @@ export async function finishWorkspaceRestoreAttempt(
         workspaceId,
         backupId,
         acceptDamagedState,
-        accessProjector: input.accessProjector,
-        catalogResetProvider: input.catalogResetProvider,
         channelRefusalProvider: input.channelRefusalProvider,
         damageInspector: input.damageInspector,
         overrideTargetGeneration: fromGeneration,

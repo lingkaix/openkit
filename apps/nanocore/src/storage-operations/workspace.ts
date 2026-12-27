@@ -1562,8 +1562,15 @@ const WorkspaceRestorePlacementProofSchema = z.strictObject({
   predecessorDbIno: z.string().regex(/^\d+$/).nullable(),
 });
 
+function restoreServerUsers(tx: StorageReadTx) {
+  return tx.all<{ userId: string; status: 'active' | 'disabled' }>(
+    'SELECT id AS userId,status FROM users ORDER BY id'
+  );
+}
+
 const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   ...WORKSPACE_RESTORE_COMMAND,
+  authorityDigest: SealedBackupDigestSchema,
   dataRoot: z.string().min(1).optional(),
   sourceManifestDigest: SealedBackupDigestSchema,
   preservationBackupId: WorkspaceBackupIdSchema,
@@ -7370,7 +7377,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           serverUsers: z.array(
             z.strictObject({
               userId: UserIdSchema,
-              status: z.string().min(1),
+              status: z.enum(['active', 'disabled']),
             })
           ),
           activeRestoringRequestId: RequestIdSchema.nullable(),
@@ -7379,11 +7386,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     handler: (ctx, input: { readonly query: { readonly workspaceId: string } }) => {
       const { workspaceId } = input.query;
       const row = readRegistryRow(ctx.tx, workspaceId);
-      const serverUsers = ctx.tx
-        .all<{ readonly id: string; readonly status: string }>(
-          'SELECT id, status FROM users ORDER BY id'
-        )
-        .map((u) => ({ userId: u.id, status: u.status }));
+      const serverUsers = restoreServerUsers(ctx.tx);
       let activeRestoringRequestId: string | null = null;
       if (row?.lifecycle_state === 'restoring') {
         const latestW7 = ctx.tx.get<{
@@ -8222,6 +8225,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (row.revision !== activate.expectedRegistryRevision) {
         throw refusal('revision_conflict', 'workspace-restore-activate-rev', 'execute');
       }
+      const authorityDigest = `sha256:${sha256CanonicalJson({ ownerUserId: row.owner_user_id, serverUsers: restoreServerUsers(ctx.tx) })}`;
+      if (activate.authorityDigest !== authorityDigest)
+        throw refusal('conflict', 'workspace-restore-authority-changed', 'execute');
       if (activate.generation !== row.active_db_generation + 1) {
         throw refusal('conflict', 'workspace-restore-activate-gen-exact', 'execute');
       }

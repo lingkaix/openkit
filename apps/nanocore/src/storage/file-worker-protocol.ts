@@ -48,6 +48,7 @@ import type { WorkspaceClosureCoreRecords } from '../workspace/workspace-deletio
 import type {
   ClosedWorkspaceInput,
   RestoreCopyInput,
+  RestoreServerAuthority,
 } from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
 
@@ -469,6 +470,8 @@ export type FileWorkerRequest =
       readonly previousGeneration: number;
       readonly nextGeneration: number;
       readonly ownerUserId: string;
+      readonly server: RestoreServerAuthority;
+      readonly accessChangesDigest: string | undefined;
       /** Checks that the replaced live Workspace failed; empty when healthy. */
       readonly failedChecks: readonly string[];
       readonly restoredBy: { readonly userId: string; readonly requestId: string };

@@ -16,6 +16,13 @@ import {
   readCanonicalTextFile,
 } from '@openkit/storage';
 import { z } from 'zod';
+import {
+  type JoinedWorkspaceRestoreAccessProjection,
+  mapWorkspaceRestoreAuthorityToEvidence,
+  readWorkspaceMembershipForRestoreInTx,
+  type WorkspaceRestoreAuthorityProjectionInput,
+} from '../auth/membership-copy.js';
+import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
@@ -33,6 +40,7 @@ import {
 } from '../storage/migrate.js';
 import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
+import { readVaultRestoreSideMetadata } from '../vault/vault-port.js';
 import {
   DATABASE_CHECK,
   lostWorkerFilesOf,
@@ -168,7 +176,7 @@ export const WorkspaceInventorySnapshotSchema = z.strictObject({
         status: z.string().min(1),
         currentVersion: z.number().int().nonnegative(),
         endedAt: z.string().nullable(),
-        hasMaterial: z.boolean(),
+        updatedAt: z.string(),
       })
     ),
     activeGrantIds: z.array(z.string().min(1)),
@@ -266,12 +274,18 @@ function walkSubdirFilesCanonical(
   return results;
 }
 
+export function capturedWorkspacePolicy(text: string) {
+  const parsed = WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
+  return parsed.workspace.policy?.mediation ?? { schemaVersion: 1, statements: [] };
+}
+
 function extractWorkspaceInventoryFromTx(
   tx: StorageReadTx,
   rootDir: string,
   workspaceId: string,
-  caller: UserStorageCaller
-): WorkspaceInventorySnapshot {
+  caller: UserStorageCaller,
+  preview?: RestoreCopyInput['preview']
+) {
   // Probe database readability and identity before per-family reads so a corrupt SQLite file
   // reports `readable: false` instead of masking SQLITE_NOTADB/SQLITE_CORRUPT inside family catches.
   const wsRow = tx.get<{ readonly id: string }>(
@@ -511,14 +525,8 @@ function extractWorkspaceInventoryFromTx(
     if (existsSync(wsConfigPath)) {
       const text = readCanonicalTextFile(wsConfigPath);
       workspaceConfigDigest = `sha256:${sha256Hex(text)}`;
-      const parsed = WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
-      if (parsed.workspace.policy?.mediation) {
-        policyStatementsDigest = `sha256:${sha256CanonicalJson(parsed.workspace.policy.mediation)}`;
-        sideWorkspacePolicy = parsed.workspace.policy.mediation;
-      } else {
-        // Confirmed absence of mediation statements in valid workspace.jsonc.
-        sideWorkspacePolicy = { schemaVersion: 1, statements: [] };
-      }
+      sideWorkspacePolicy = capturedWorkspacePolicy(text);
+      policyStatementsDigest = `sha256:${sha256CanonicalJson(sideWorkspacePolicy)}`;
       sidePolicyReadable = true;
     } else {
       unreadableFamilies.push('settings');
@@ -586,43 +594,18 @@ function extractWorkspaceInventoryFromTx(
     if (existsSync(catalogPath)) {
       const text = readCanonicalTextFile(catalogPath);
       catalogDigest = `sha256:${sha256Hex(text)}`;
-      const parsed = JSON.parse(text) as {
-        readonly revision?: unknown;
-        readonly mcp?: {
-          readonly bindings?: readonly {
-            readonly entryId?: unknown;
-            readonly enabled?: unknown;
-            readonly personActions?: unknown;
-          }[];
-        };
-        readonly connectors?: {
-          readonly entries?: readonly {
-            readonly id?: unknown;
-            readonly binding?: { readonly enabled?: unknown } | undefined;
-          }[];
-        };
-      };
-      if (typeof parsed.revision === 'number') catalogRevision = parsed.revision;
-      for (const binding of parsed.mcp?.bindings ?? []) {
-        if (
-          typeof binding.entryId === 'string' &&
-          (binding.enabled === true || binding.personActions !== undefined)
-        ) {
-          enabledSupplyTargets.push({
-            targetKind: 'mcp',
-            targetId: binding.entryId,
-            hasPersonActions: binding.personActions !== undefined,
-          });
-        }
-      }
-      for (const entry of parsed.connectors?.entries ?? []) {
-        if (typeof entry.id === 'string' && entry.binding?.enabled === true) {
-          enabledSupplyTargets.push({
-            targetKind: 'connector',
-            targetId: entry.id,
-            hasPersonActions: false,
-          });
-        }
+      const projection = projectCatalogToolResetInTx(tx, catalogPath, {
+        kind: 'workspace',
+        workspaceId,
+      });
+      if (!projection.available) unreadableFamilies.push('catalog');
+      catalogRevision = projection.catalogRevision;
+      for (const target of projection.disabledTargets) {
+        enabledSupplyTargets.push({
+          targetKind: target.targetKind,
+          targetId: target.targetId,
+          hasPersonActions: target.audiences.people,
+        });
       }
       enabledSupplyTargets.sort(
         (a, b) =>
@@ -661,40 +644,24 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('schedules');
   }
 
+  let membership: WorkspaceRestoreAuthorityProjectionInput['captured'] | null = null;
   // 7. Membership & Invitations (never exposes invitation secrets/code_digest)
   const members: WorkspaceInventorySnapshot['membership']['members'] = [];
   const invitations: WorkspaceInventorySnapshot['membership']['invitations'] = [];
   try {
-    const memberRows = tx.all<{
-      readonly user_id: string;
-      readonly status: 'active' | 'removed';
-      readonly membership_id?: string | null;
-      readonly revision: number;
-    }>(
-      'SELECT membership_id, user_id, status, revision FROM workspace_members WHERE workspace_id = ? ORDER BY user_id',
-      workspaceId
-    );
+    membership = readWorkspaceMembershipForRestoreInTx(tx, workspaceId);
+    const { members: memberRows, invitations: invRows } = membership;
     for (const row of memberRows) {
       members.push({
         userId: row.user_id,
         status: row.status,
-        membershipId: row.membership_id ?? null,
+        membershipId:
+          'membership_id' in row && typeof row.membership_id === 'string'
+            ? row.membership_id
+            : null,
         revision: row.revision,
       });
     }
-    const invRows = tx.all<{
-      readonly invitation_id: string;
-      readonly invitee_user_id: string | null;
-      readonly inviter_user_id: string;
-      readonly status: string;
-      readonly revision: number;
-    }>(
-      `SELECT invitation_id, invitee_user_id, inviter_user_id, status, revision
-       FROM workspace_invitations
-       WHERE workspace_id = ?
-       ORDER BY invitation_id`,
-      workspaceId
-    );
     for (const row of invRows) {
       invitations.push({
         invitationId: row.invitation_id,
@@ -708,37 +675,14 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('members and invitations');
   }
 
-  // 8. Vault metadata (non-secret ONLY — boolean material presence only, never secret bytes or display_name)
+  // The Vault owner reads only non-secret reference and grant metadata.
   const references: WorkspaceInventorySnapshot['vaultMetadata']['references'] = [];
   const activeGrantIds: string[] = [];
   try {
-    const refRows = tx.all<{
-      readonly reference_id: string;
-      readonly secret_kind: string;
-      readonly status: string;
-      readonly current_version: number;
-      readonly ended_at: string | null;
-      readonly has_material: number;
-    }>(
-      `SELECT r.reference_id, r.secret_kind, r.status, r.current_version, r.ended_at,
-              EXISTS(SELECT 1 FROM vault_material m WHERE m.reference_id = r.reference_id) AS has_material
-       FROM vault_references r
-       ORDER BY r.reference_id`
-    );
-    for (const row of refRows) {
-      references.push({
-        referenceId: row.reference_id,
-        secretKind: row.secret_kind,
-        status: row.status,
-        currentVersion: row.current_version,
-        endedAt: row.ended_at,
-        hasMaterial: row.has_material === 1,
-      });
-    }
-    const grantRows = tx.all<{ readonly grant_id: string }>(
-      `SELECT grant_id FROM vault_grants WHERE status = 'active' ORDER BY grant_id`
-    );
-    for (const row of grantRows) activeGrantIds.push(row.grant_id);
+    const metadata = readVaultRestoreSideMetadata(tx);
+    for (const ref of metadata.references)
+      references.push({ ...ref, endedAt: ref.endedAt ?? null });
+    activeGrantIds.push(...metadata.activeGrantIds);
   } catch {
     unreadableFamilies.push('Vault history');
   }
@@ -800,7 +744,8 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('legal holds');
   }
 
-  return {
+  const policy = { readable: sidePolicyReadable, raw: sideWorkspacePolicy };
+  const inventory: WorkspaceInventorySnapshot = {
     readable: true,
     unreadableReason: null,
     unreadableFamilies: [...new Set(unreadableFamilies)].sort(compareCodeUnits),
@@ -832,7 +777,67 @@ function extractWorkspaceInventoryFromTx(
     inFlightWork: { unfinishedTurnIds, unknownEffectTurnIds },
     legalHoldRecordIds,
   };
+  const liveAuthority = { members: membership?.members ?? null, policy };
+  if (!preview) return { inventory, liveAuthority };
+  if (!membership) throw new Error('Captured Workspace membership is unreadable.');
+  const { authorityProjection, ...access } = mapWorkspaceRestoreAuthorityToEvidence({
+    authorityInput: {
+      workspaceId,
+      captured: membership,
+      capturedWorkspacePolicy: policy.raw,
+      capturedWorkspacePolicyReadable: policy.readable,
+      capturedThreadIds: new Set(parsedThreadsById.keys()),
+      currentMembers: preview.live.members,
+      ...preview.server,
+    },
+    liveWorkspacePolicy: preview.live.policy,
+    knowledgeMaskChange: maskChanges(inventory, preview.liveMaskPageIds),
+  });
+  // Managed audiences and invitation proofs are not report fields.
+  return {
+    inventory,
+    liveAuthority,
+    projection: { access, digest: `sha256:${sha256CanonicalJson(authorityProjection)}` },
+  };
 }
+
+function maskChanges(
+  backup: WorkspaceInventorySnapshot,
+  liveMaskPageIds: readonly string[] | null
+) {
+  const capturedMaskPageIds = backup.knowledge.activeMasks
+    .map((m) => m.pageId)
+    .sort(compareCodeUnits);
+  const captured = new Set(capturedMaskPageIds);
+  const live = liveMaskPageIds ? new Set(liveMaskPageIds) : null;
+  return {
+    capturedMaskPageIds,
+    liveMaskPageIds,
+    lostLaterMaskPageIds: liveMaskPageIds?.filter((id) => !captured.has(id)) ?? null,
+    restoredMaskPageIds: live ? capturedMaskPageIds.filter((id) => !live.has(id)) : null,
+  };
+}
+
+export type RestoreServerAuthority = Pick<
+  WorkspaceRestoreAuthorityProjectionInput,
+  'currentServerUsers' | 'currentServerPolicy' | 'currentRegistryOwnerUserId' | 'nowIso'
+>;
+interface LiveAuthority {
+  readonly members: WorkspaceRestoreAuthorityProjectionInput['currentMembers'];
+  readonly policy: { readonly readable: boolean; readonly raw: unknown };
+}
+export interface ClosedWorkspaceInventory {
+  readonly inventory: WorkspaceInventorySnapshot;
+  readonly liveAuthority: LiveAuthority;
+}
+export type InspectedRestoreCopy = WorkspaceHistoricalSideInventory & {
+  readonly projection?:
+    | {
+        readonly access: Omit<JoinedWorkspaceRestoreAccessProjection, 'authorityProjection'>;
+        readonly digest: string;
+      }
+    | undefined;
+};
 
 interface InventoryInput {
   readonly dataRoot: string;
@@ -841,6 +846,11 @@ interface InventoryInput {
 }
 
 export interface RestoreCopyInput extends InventoryInput {
+  readonly preview?: {
+    readonly server: RestoreServerAuthority;
+    readonly live: LiveAuthority;
+    readonly liveMaskPageIds: readonly string[] | null;
+  };
   readonly backupId: string;
   readonly expectedManifestDigest?: string | undefined;
   readonly predecessorGeneration?: number | undefined;
@@ -853,18 +863,22 @@ export interface ClosedWorkspaceInput extends InventoryInput {
 async function readInventory(
   rootDir: string,
   database: string,
-  input: InventoryInput,
+  input: InventoryInput & Pick<RestoreCopyInput, 'preview'>,
   closedOriginal: boolean
 ) {
-  let snapshot: WorkspaceInventorySnapshot;
+  let result: ReturnType<typeof extractWorkspaceInventoryFromTx>;
   try {
-    snapshot = await readWorkspaceCopyDatabase(database, async (tx) =>
-      extractWorkspaceInventoryFromTx(tx, rootDir, input.workspaceId, input.caller)
+    result = await readWorkspaceCopyDatabase(database, async (tx) =>
+      extractWorkspaceInventoryFromTx(tx, rootDir, input.workspaceId, input.caller, input.preview)
     );
   } catch (error) {
     if (!closedOriginal) throw error;
-    snapshot = emptyUnreadableInventory('The closed Workspace database could not be read.');
+    result = {
+      inventory: emptyUnreadableInventory('The closed Workspace database could not be read.'),
+      liveAuthority: { members: null, policy: { readable: false, raw: null } },
+    };
   }
+  const snapshot = result.inventory;
   const { unreadableFamilies } = snapshot;
   const files: WorkspaceInventorySnapshot['files'] = [];
   try {
@@ -877,17 +891,20 @@ async function readInventory(
     files.length = 0;
   }
 
-  return WorkspaceInventorySnapshotSchema.parse({ ...snapshot, files });
+  return { ...result, inventory: WorkspaceInventorySnapshotSchema.parse({ ...snapshot, files }) };
 }
 
 /** Only a closed generation may be read on the file worker. Never inspect an active store. */
 export async function readClosedWorkspaceInventory(
   input: ClosedWorkspaceInput
-): Promise<WorkspaceInventorySnapshot> {
+): Promise<ClosedWorkspaceInventory> {
   if (input.generation === null) {
     const missing = emptyUnreadableInventory('There is no closed Workspace generation to inspect.');
     missing.unreadableFamilies.push('files');
-    return missing;
+    return {
+      inventory: missing,
+      liveAuthority: { members: null, policy: { readable: false, raw: null } },
+    };
   }
   const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
   const root = workspaceLiveDir(input.dataRoot, workspaceId);
@@ -897,9 +914,7 @@ export async function readClosedWorkspaceInventory(
 }
 
 /** Verify the actual sealed identity before classifying a substitution. Never read the live side here. */
-export async function readRestoreCopy(
-  input: RestoreCopyInput
-): Promise<WorkspaceHistoricalSideInventory> {
+export async function readRestoreCopy(input: RestoreCopyInput): Promise<InspectedRestoreCopy> {
   const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
   const backupId = WorkspaceBackupIdSchema.parse(input.backupId);
   const { dataRoot, predecessorGeneration } = input;
@@ -963,7 +978,7 @@ export async function readRestoreCopy(
     }
     const pinned = { ...expected, expectedManifestDigest: manifestDigest };
     await verifyReadableBackup(pinned);
-    const inventory = await readInventory(
+    const { inventory, projection } = await readInventory(
       bundleDir,
       join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
       input,
@@ -987,6 +1002,7 @@ export async function readRestoreCopy(
         .map((o) => o.what.slice('projection:'.length)),
       lostWorkerFiles: [...lostWorkerFilesOf(manifest)],
       inventory,
+      ...(projection ? { projection } : {}),
     };
   } catch (error) {
     if (!provesDamage(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
