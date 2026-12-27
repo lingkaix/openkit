@@ -82,17 +82,53 @@ async function acceptInvitation(page: Page, webUrl: string): Promise<void> {
   });
 }
 
-async function adminSignInCookie(coreUrl: string): Promise<string> {
+async function signInCookie(coreUrl: string, email: string): Promise<string> {
   const response = await fetch(`${coreUrl}/api/auth/sign-in/email`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: coreUrl },
-    body: JSON.stringify({ email: ADMIN.email, password: PASSWORD }),
+    body: JSON.stringify({ email, password: PASSWORD }),
   });
-  expect(response.ok, `Admin sign-in failed (${response.status})`).toBe(true);
+  expect(response.ok, `Sign-in failed for ${email} (${response.status})`).toBe(true);
   const cookies = response.headers.getSetCookie();
   const cookieHeader = cookies.map((entry) => entry.split(';')[0]).join('; ');
   expect(cookieHeader.length).toBeGreaterThan(0);
   return cookieHeader;
+}
+
+async function callAppOperation<T>(
+  coreUrl: string,
+  cookie: string,
+  operation: string,
+  payload: Record<string, unknown>
+): Promise<T> {
+  const response = await fetch(`${coreUrl}/api/app/operations/${operation}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      cookie,
+      origin: coreUrl,
+      'x-openkit-request-id': randomUUID(),
+    },
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text();
+  expect(response.ok, `${operation} failed (${response.status}): ${text}`).toBe(true);
+  return JSON.parse(text) as T;
+}
+
+async function archiveWorkspace(
+  coreUrl: string,
+  cookie: string,
+  workspaceId: string
+): Promise<void> {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const result = await callAppOperation<{ state: string }>(coreUrl, cookie, 'workspace.archive', {
+      workspaceId,
+    });
+    if (result.state === 'archived') return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error(`Workspace ${workspaceId} did not reach archived state in time.`);
 }
 
 async function issueDesktopGrant(
@@ -173,13 +209,13 @@ async function callMcpTool<T>(
   return { isError: rpcPayload.result?.isError === true, body: body as T, rawText };
 }
 
-test('connects two desktop agents in My channels, handles lost confirm reply, exchanges messages over /mcp, renews and closes while hiding from a third member', async ({
+test('connects two desktop agents in My channels, handles lost confirm reply, exchanges messages over /mcp, enforces pending-message renewal holds, independent pauses, and archived-Workspace close while hiding from a third member', async ({
   browser,
 }) => {
   test.setTimeout(180_000);
   stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
   await completeServerBootstrap(stack, { ...ADMIN, password: PASSWORD });
-  const adminCookie = await adminSignInCookie(stack.coreUrl);
+  const adminCookie = await signInCookie(stack.coreUrl, ADMIN.email);
 
   const aliceContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const bobContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
@@ -353,23 +389,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     expect(sendB.isError, sendB.rawText).toBe(false);
     expect(sendB.body.remaining).toBe(0);
 
-    const recvA1 = await callMcpTool<{
-      cursor: string | null;
-      messages: Array<{ messageId: string; text: string }>;
-    }>(stack.coreUrl, grantA.token, 'channel_receive', { channelId: confirmedPairId });
-    expect(recvA1.isError, recvA1.rawText).toBe(false);
-    expect(recvA1.body.messages).toHaveLength(1);
-    expect(recvA1.body.messages[0]!.text).toBe('Reply from Bob desktop agent');
-    const ackA = await callMcpTool<{ acknowledged: string[] }>(
-      stack.coreUrl,
-      grantA.token,
-      'channel_receive',
-      { channelId: confirmedPairId, ackCursor: recvA1.body.cursor! }
-    );
-    expect(ackA.isError, ackA.rawText).toBe(false);
-    expect(ackA.body.acknowledged).toContain(sendB.body.messageId);
-
-    // Third send is refused because the limit is used up.
+    // Third send is refused because the limit is used up (even while Bob's message waits for collection).
     const blockedSend = await callMcpTool(stack.coreUrl, grantA.token, 'channel_send', {
       channelId: confirmedPairId,
       text: 'Over the limit',
@@ -377,7 +397,9 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     });
     expect(blockedSend.isError).toBe(true);
 
-    // 6. Alice sees the exhausted pair and renews it with a newly typed limit (3); Bob accepts; Alice confirms.
+    // 6. Alice proposes renewal (limit 3) and Bob accepts (no Cancel proposal on replacements).
+    // Renewal confirmation is blocked by 409 channel_messages_pending while waiting AND while claimed,
+    // then succeeds after Alice's agent collects and acknowledges Bob's message.
     await alicePage.getByRole('button', { name: 'Refresh' }).click();
     await expect(alicePage.getByText('Sends remaining: 0 of 2.')).toBeVisible();
     await expect(
@@ -398,6 +420,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
 
     await bobPage.getByRole('button', { name: 'Refresh' }).click();
     await expect(bobPage.getByText('Total sends before renewal: 3.')).toBeVisible();
+    await expect(bobPage.getByRole('button', { name: /^Cancel proposal:/ })).toHaveCount(0);
     await bobPage.getByRole('button', { name: /^Accept pair:/ }).click();
     await bobPage.getByRole('dialog').getByRole('button', { name: 'Accept pair' }).click();
     await expect(
@@ -406,11 +429,57 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
 
     await alicePage.getByRole('button', { name: 'Refresh' }).click();
     await alicePage.getByRole('button', { name: /^Confirm this pair:/ }).click();
-    await alicePage.getByRole('dialog').getByRole('button', { name: 'Confirm this pair' }).click();
+    const renewConfirmDialog = alicePage.getByRole('dialog');
+    const confirmRenewButton = renewConfirmDialog.getByRole('button', {
+      name: 'Confirm this pair',
+    });
+
+    // While waiting (uncollected: 1, unknown: 0): 409 channel_messages_pending blocks renewal.
+    await confirmRenewButton.click();
+    await expect(
+      renewConfirmDialog.getByText(
+        'Messages not collected: 1. Deliveries with unknown outcomes: 0. Collect and acknowledge the messages, or close this pair and set it up again.'
+      )
+    ).toBeVisible();
+    await expect(
+      renewConfirmDialog.getByRole('button', { name: 'Close and set up again' })
+    ).toBeVisible();
+
+    // A used-up send limit never blocks collection: Alice's agent claims Bob's message (not yet acked).
+    const recvA1 = await callMcpTool<{
+      cursor: string | null;
+      messages: Array<{ messageId: string; text: string }>;
+    }>(stack.coreUrl, grantA.token, 'channel_receive', { channelId: confirmedPairId });
+    expect(recvA1.isError, recvA1.rawText).toBe(false);
+    expect(recvA1.body.messages).toHaveLength(1);
+    expect(recvA1.body.messages[0]!.text).toBe('Reply from Bob desktop agent');
+    expect(recvA1.body.cursor).toBeTruthy();
+
+    // While claimed (uncollected: 0, unknown: 1): 409 channel_messages_pending still blocks renewal.
+    await expect(confirmRenewButton).toBeEnabled();
+    await confirmRenewButton.click();
+    await expect(
+      renewConfirmDialog.getByText(
+        'Messages not collected: 0. Deliveries with unknown outcomes: 1. Collect and acknowledge the messages, or close this pair and set it up again.'
+      )
+    ).toBeVisible();
+
+    // After acknowledgement, renewal confirmation succeeds cleanly.
+    const ackA = await callMcpTool<{ acknowledged: string[] }>(
+      stack.coreUrl,
+      grantA.token,
+      'channel_receive',
+      { channelId: confirmedPairId, ackCursor: recvA1.body.cursor! }
+    );
+    expect(ackA.isError, ackA.rawText).toBe(false);
+    expect(ackA.body.acknowledged).toContain(sendB.body.messageId);
+
+    await expect(confirmRenewButton).toBeEnabled();
+    await confirmRenewButton.click();
     await expect(alicePage.getByText('Sends remaining: 3 of 3.')).toBeVisible();
 
     // Send works again on the renewed limit.
-    const renewedSend = await callMcpTool<{ remaining: number }>(
+    const renewedSend = await callMcpTool<{ messageId: string; remaining: number }>(
       stack.coreUrl,
       grantA.token,
       'channel_send',
@@ -423,17 +492,125 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     expect(renewedSend.isError, renewedSend.rawText).toBe(false);
     expect(renewedSend.body.remaining).toBe(2);
 
-    // 7. Bob closes the pair from My channels; both members see it gone and /mcp stops immediately.
+    // 7. Independent pauses: Bob pauses, Alice adds her own pause (both), Bob lifts only his hold,
+    // sending/collecting/renewal stay stopped until Alice lifts hers too.
+    await bobPage.getByRole('button', { name: 'Refresh' }).click();
+    await bobPage.getByRole('button', { name: /^Actions for desktop pair/ }).click();
+    await bobPage.getByRole('menuitem', { name: 'Pause' }).click();
+    await expect(bobPage.getByText('Paused by you. Resume to lift your pause.')).toBeVisible();
+    await expect(
+      bobPage.getByText(/Sending, collecting messages, and changes are stopped while paused\./)
+    ).toBeVisible();
+
+    await alicePage.getByRole('button', { name: 'Refresh' }).click();
+    await expect(
+      alicePage.getByText('Paused by the other member. Only they can lift their pause.')
+    ).toBeVisible();
+
+    // Neither sending nor collecting works while paused.
+    const pausedSend = await callMcpTool(stack.coreUrl, grantA.token, 'channel_send', {
+      channelId: confirmedPairId,
+      text: 'Blocked while paused',
+      requestId: randomUUID(),
+    });
+    expect(pausedSend.isError).toBe(true);
+    const pausedRecv = await callMcpTool(stack.coreUrl, grantB.token, 'channel_receive', {
+      channelId: confirmedPairId,
+    });
+    expect(pausedRecv.isError).toBe(true);
+
+    // Alice cannot Resume Bob's pause or Renew while paused, and can add her own Pause.
+    await alicePage.getByRole('button', { name: /^Actions for desktop pair/ }).click();
+    await expect(alicePage.getByRole('menuitem', { name: 'Resume' })).toHaveCount(0);
+    await expect(alicePage.getByRole('menuitem', { name: 'Renew limit' })).toHaveCount(0);
+    await alicePage.getByRole('menuitem', { name: 'Pause' }).click();
+    await expect(
+      alicePage.getByText(
+        'Paused by both you and the other member. Each member can lift only their own pause.'
+      )
+    ).toBeVisible();
+
+    // Bob sees both paused and lifts only his own pause; Alice's pause still blocks collection.
+    await bobPage.getByRole('button', { name: 'Refresh' }).click();
+    await expect(
+      bobPage.getByText(
+        'Paused by both you and the other member. Each member can lift only their own pause.'
+      )
+    ).toBeVisible();
+    await bobPage.getByRole('button', { name: /^Actions for desktop pair/ }).click();
+    await expect(bobPage.getByRole('menuitem', { name: 'Pause' })).toHaveCount(0);
+    await bobPage.getByRole('menuitem', { name: 'Resume' }).click();
+    await expect(
+      bobPage.getByText('Paused by the other member. Only they can lift their pause.')
+    ).toBeVisible();
+
+    const stillPausedRecv = await callMcpTool(stack.coreUrl, grantB.token, 'channel_receive', {
+      channelId: confirmedPairId,
+    });
+    expect(stillPausedRecv.isError).toBe(true);
+
+    // Alice lifts her pause -> pair opens and Bob collects the pending message.
+    await alicePage.getByRole('button', { name: 'Refresh' }).click();
+    await expect(alicePage.getByText('Paused by you. Resume to lift your pause.')).toBeVisible();
+    await alicePage.getByRole('button', { name: /^Actions for desktop pair/ }).click();
+    await alicePage.getByRole('menuitem', { name: 'Resume' }).click();
+    await expect(alicePage.getByText('Pair resumed.')).toBeVisible();
+
+    const recvB2 = await callMcpTool<{
+      cursor: string | null;
+      messages: Array<{ messageId: string; text: string }>;
+    }>(stack.coreUrl, grantB.token, 'channel_receive', { channelId: confirmedPairId });
+    expect(recvB2.isError, recvB2.rawText).toBe(false);
+    expect(recvB2.body.messages).toHaveLength(1);
+    expect(recvB2.body.messages[0]!.text).toBe('First send after renewal');
+    const ackB2 = await callMcpTool<{ acknowledged: string[] }>(
+      stack.coreUrl,
+      grantB.token,
+      'channel_receive',
+      { channelId: confirmedPairId, ackCursor: recvB2.body.cursor! }
+    );
+    expect(ackB2.isError, ackB2.rawText).toBe(false);
+    expect(ackB2.body.acknowledged).toContain(renewedSend.body.messageId);
+
+    // Stage one pending message so the Workspace holds kept text when archived.
+    const keptTextSend = await callMcpTool<{ remaining: number }>(
+      stack.coreUrl,
+      grantA.token,
+      'channel_send',
+      {
+        channelId: confirmedPairId,
+        text: 'Kept text before archive',
+        requestId: randomUUID(),
+      }
+    );
+    expect(keptTextSend.isError, keptTextSend.rawText).toBe(false);
+    expect(keptTextSend.body.remaining).toBe(1);
+
+    // 8. Archived Workspace with kept text refuses close until reopened, then Bob closes the pair;
+    // both members see it gone and /mcp stops immediately.
+    const aliceCookie = await signInCookie(stack.coreUrl, ALICE.email);
+    await archiveWorkspace(stack.coreUrl, aliceCookie, workspaceId);
+
     await bobPage.getByRole('button', { name: 'Refresh' }).click();
     await bobPage.getByRole('button', { name: /^Actions for desktop pair/ }).click();
     await bobPage.getByRole('menuitem', { name: 'Close this pair' }).click();
     const closeDialog = bobPage.getByRole('dialog');
+    const closeButton = closeDialog.getByRole('button', { name: 'Close this pair' });
     await expect(
       closeDialog.getByText(
         'Closing removes all remaining text, including messages whose delivery is unknown.'
       )
     ).toBeVisible();
-    await closeDialog.getByRole('button', { name: 'Close this pair' }).click();
+    await closeButton.click();
+    await expect(
+      closeDialog.getByText(
+        'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.'
+      )
+    ).toBeVisible();
+
+    await callAppOperation(stack.coreUrl, aliceCookie, 'workspace.unarchive', { workspaceId });
+    await expect(closeButton).toBeEnabled();
+    await closeButton.click();
     await expect(bobPage.getByText('Pair closed.')).toBeVisible();
     await expect(bobPage.getByText('No channels yet')).toBeVisible();
 

@@ -19,7 +19,6 @@ import type {
   DesktopOffer,
   DesktopPair,
   PairList,
-  PairPauseHold,
   WorkspaceMemberList,
 } from './my-channels-model';
 
@@ -82,9 +81,7 @@ const acceptedOffer: DesktopOffer = {
   second: { user: SOMEBODY, grant: PEER_GRANT },
 };
 
-type DesktopPairFixture = DesktopPair & { readonly pausedBy: PairPauseHold };
-
-const openPair: DesktopPairFixture = {
+const openPair: DesktopPair = {
   id: 'pair-1',
   binding: 'bind-1',
   owner: ME,
@@ -206,7 +203,9 @@ function setup(
     pairPropose: vi.fn(async (): Promise<unknown> => ({ offer: pendingOffer })),
     pairAccept: vi.fn(async (): Promise<unknown> => ({ offer: acceptedOffer })),
     pairConfirm: vi.fn(async (): Promise<unknown> => ({ pair: openPair })),
-    pairUpdate: vi.fn(async (): Promise<unknown> => ({ pair: { ...openPair, state: 'paused' } })),
+    pairUpdate: vi.fn(
+      async (): Promise<unknown> => ({ pair: { ...openPair, state: 'paused', pausedBy: 'you' } })
+    ),
     pairClose: vi.fn(async (): Promise<unknown> => ({ id: openPair.id })),
   };
   const client = {
@@ -1477,7 +1476,7 @@ describe('My channels', () => {
       );
 
       await page.become({
-        pairs: [{ ...exhaustedUncertain, state: 'paused', pausedBy: 'you' } as DesktopPairFixture],
+        pairs: [{ ...exhaustedUncertain, state: 'paused', pausedBy: 'you' }],
       });
       await choose(page, rowLabel, 'Close this pair');
       expect(
@@ -1517,7 +1516,7 @@ describe('My channels', () => {
 
     it('enforces dual-hold pausedBy rules, blocks renewal while paused, and allows owner token regrant when unpaused', async () => {
       const rowLabel = `desktop pair with ${SOMEBODY} in Workspace named Alpha`;
-      const peerPaused: DesktopPairFixture = {
+      const peerPaused: DesktopPair = {
         ...openPair,
         state: 'paused',
         pausedBy: 'peer',
@@ -1538,7 +1537,7 @@ describe('My channels', () => {
       ).toBeVisible();
       expect(
         screen.getByText(
-          /A member has paused this pair\. Each member who paused it must resume it before either end or the send limit can change\./
+          /Sending, collecting messages, and changes are stopped while paused\. Each member who paused it must resume it before either end or the send limit can change\./
         )
       ).toBeVisible();
       await page.user.click(button(`Actions for ${rowLabel}`));
@@ -1550,26 +1549,33 @@ describe('My channels', () => {
 
       // Paused by both: can Resume own hold or Close, cannot Pause again or Renew.
       await page.become({
-        pairs: [{ ...openPair, state: 'paused', pausedBy: 'both' } as DesktopPairFixture],
+        pairs: [{ ...openPair, state: 'paused', pausedBy: 'both' }],
       });
-      expect(screen.getByText(/Paused by both you and the other member/)).toBeVisible();
+      expect(
+        screen.getByText(
+          /Paused by both you and the other member\. Each member can lift only their own pause\./
+        )
+      ).toBeVisible();
       await page.user.click(button(`Actions for ${rowLabel}`));
       expect(screen.queryByRole('menuitem', { name: 'Pause' })).toBeNull();
       expect(screen.getByRole('menuitem', { name: 'Resume' })).toBeVisible();
       expect(screen.queryByRole('menuitem', { name: 'Renew limit' })).toBeNull();
       await page.user.keyboard('{Escape}');
 
-      // Owner with no member holds (`neither`) and a revoked-Token problem can Resume to re-grant.
+      // Owner with no member holds (`neither`) and a revoked-Token problem can Resume or Renew without member-pause wording.
       await page.become({
         pairs: [
           {
             ...openPair,
-            state: 'open',
+            state: 'paused',
             pausedBy: 'neither',
             problem: 'The access of this Channel was ended. Resume the Channel to use it again.',
-          } as DesktopPairFixture,
+          },
         ],
       });
+      expect(
+        screen.queryByText(/Sending, collecting messages, and changes are stopped while paused/)
+      ).toBeNull();
       await choose(page, rowLabel, 'Resume');
       expect(page.core.pairUpdate).toHaveBeenCalledWith(
         { id: openPair.id, change: { kind: 'resume' } },

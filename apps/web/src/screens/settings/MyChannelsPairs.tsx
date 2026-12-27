@@ -19,10 +19,11 @@ import {
   canResumePair,
   type DesktopGrant,
   type DesktopOffer,
-  type DesktopPairView,
+  type DesktopPair,
   type Entered,
   grantLabel,
   grantsForWorkspace,
+  hasMemberPause,
   isPairPaused,
   named,
   offerLabel,
@@ -31,7 +32,6 @@ import {
   pairMyEnd,
   pairOtherEnd,
   parseSendLimit,
-  pausedByOf,
   type ReSetupPrefill,
   type Target,
   type View,
@@ -141,7 +141,7 @@ export function DesktopPairFacts({
   view,
   viewerName,
 }: {
-  readonly pair: DesktopPairView;
+  readonly pair: DesktopPair;
   readonly view: View;
   readonly viewerName: string | null;
 }) {
@@ -149,7 +149,8 @@ export function DesktopPairFacts({
   const mine = pairMyEnd(pair, view.user);
   const other = pairOtherEnd(pair, view.user);
   const exhausted = pair.remaining === 0;
-  const hold = pausedByOf(pair);
+  const hold = pair.pausedBy;
+  const memberPaused = hasMemberPause(pair);
   const paused = isPairPaused(pair);
   const statusLabel =
     hold === 'both'
@@ -202,21 +203,18 @@ export function DesktopPairFacts({
         Sends remaining: {pair.remaining} of {pair.sendLimit}.
       </p>
       {hold === 'you' ? (
-        <p className="text-fg-muted">
-          Paused by you. Resume when you are ready to allow messages or changes again.
-        </p>
+        <p className="text-fg-muted">Paused by you. Resume to lift your pause.</p>
       ) : hold === 'peer' ? (
         <p className="text-fg-muted">Paused by the other member. Only they can lift their pause.</p>
       ) : hold === 'both' ? (
         <p className="text-fg-muted">
-          Paused by both you and the other member. Each member who paused it must resume it before
-          either end or the send limit can change.
+          Paused by both you and the other member. Each member can lift only their own pause.
         </p>
       ) : null}
-      {paused && hold !== 'both' ? (
+      {memberPaused ? (
         <p className="text-fg-muted">
-          A member has paused this pair. Each member who paused it must resume it before either end
-          or the send limit can change.
+          Sending, collecting messages, and changes are stopped while paused. Each member who paused
+          it must resume it before either end or the send limit can change.
         </p>
       ) : null}
       {exhausted ? (
@@ -317,7 +315,7 @@ export function DesktopPairRow({
   offline,
   onStart,
 }: {
-  readonly pair: DesktopPairView;
+  readonly pair: DesktopPair;
   readonly view: View;
   readonly viewerName: string | null;
   readonly locked: boolean;
@@ -326,7 +324,7 @@ export function DesktopPairRow({
 }) {
   const label = pairLabel(pair, view);
   const isOwner = pair.owner === view.user;
-  const paused = isPairPaused(pair);
+  const memberPaused = hasMemberPause(pair);
   const item = (key: string, text: string): MenuItem => ({
     id: key,
     label: text,
@@ -335,7 +333,7 @@ export function DesktopPairRow({
   const menuItems: MenuItem[] = [
     ...(canPausePair(pair) ? [item('pair-pause', 'Pause')] : []),
     ...(canResumePair(pair, view.user) ? [item('pair-resume', 'Resume')] : []),
-    ...(!paused && isOwner ? [item('pair-renew', 'Renew limit')] : []),
+    ...(!memberPaused && isOwner ? [item('pair-renew', 'Renew limit')] : []),
     { id: 'pair-close', label: 'Close this pair', isDisabled: offline },
   ];
   return (
@@ -355,7 +353,7 @@ export function DesktopPairRow({
         />
       </div>
       {pair.problem ? <InlineAlert variant="notice" message={pair.problem} /> : null}
-      {pair.remaining === 0 && isOwner && !paused ? (
+      {pair.remaining === 0 && isOwner && !memberPaused ? (
         <div className="flex flex-wrap items-center gap-3 text-xs text-fg-muted">
           <Button
             variant="primary"

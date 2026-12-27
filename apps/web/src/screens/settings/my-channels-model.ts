@@ -8,8 +8,6 @@ export type Channel = ChannelList['channels'][number];
 export type Connection = ChannelList['connections'][number];
 export type Owner = ChannelList['connectionOwners'][number];
 export type DesktopPair = PairList['pairs'][number];
-export type PairPauseHold = 'neither' | 'you' | 'peer' | 'both';
-export type DesktopPairView = DesktopPair & { readonly pausedBy?: PairPauseHold };
 export type DesktopOffer = PairList['offers'][number];
 export type CredentialList = Awaited<ReturnType<Operations['credential.list']>>;
 export type CredentialItem = CredentialList['items'][number];
@@ -198,37 +196,26 @@ export const pairOtherEnd = (pair: DesktopPair, user: string) =>
 export const offerOtherUser = (offer: DesktopOffer, user: string) =>
   offer.owner === user ? offer.peerUser : offer.owner;
 
-/** Reads Core's exact pause-hold projection (`neither`, `you`, `peer`, `both`), with safe fallback on older builds. */
-export function pausedByOf(pair: DesktopPairView): PairPauseHold {
-  if (
-    pair.pausedBy === 'neither' ||
-    pair.pausedBy === 'you' ||
-    pair.pausedBy === 'peer' ||
-    pair.pausedBy === 'both'
-  ) {
-    return pair.pausedBy;
-  }
-  return pair.state === 'paused' ? 'you' : 'neither';
-}
+/** Whether either member currently holds a pause on this pair. */
+export const hasMemberPause = (pair: DesktopPair) => pair.pausedBy !== 'neither';
 
-export const isPairPaused = (pair: DesktopPairView) =>
-  pair.state === 'paused' || pausedByOf(pair) !== 'neither';
+export const isPairPaused = (pair: DesktopPair) =>
+  pair.state === 'paused' || pair.pausedBy !== 'neither';
 
 /** Either member can add their own pause whenever they have not already paused the pair. */
-export const canPausePair = (pair: DesktopPairView) => {
-  const hold = pausedByOf(pair);
-  return hold === 'neither' || hold === 'peer';
-};
+export const canPausePair = (pair: DesktopPair) =>
+  pair.pausedBy === 'neither' || pair.pausedBy === 'peer';
 
 /**
  * Either member can lift their own pause (`you` or `both`). Separately, the owner can resume when
  * no member holds a pause (`neither`) to re-grant a revoked or expired integration Token.
  */
-export const canResumePair = (pair: DesktopPairView, user: string) => {
-  const hold = pausedByOf(pair);
-  if (hold === 'you' || hold === 'both') return true;
+export const canResumePair = (pair: DesktopPair, user: string) => {
+  if (pair.pausedBy === 'you' || pair.pausedBy === 'both') return true;
   return (
-    hold === 'neither' && pair.owner === user && (pair.state === 'paused' || pair.problem !== null)
+    pair.pausedBy === 'neither' &&
+    pair.owner === user &&
+    (pair.state === 'paused' || pair.problem !== null)
   );
 };
 
@@ -390,11 +377,10 @@ export function basisOf(target: Target, view: View): string | null {
       covers: covered.map((id) => workspaceLabel(id, view)),
     };
   };
-  const pairRow = (pair: DesktopPairView) => {
+  const pairRow = (pair: DesktopPair) => {
     const { problem: _, expiresAt: __, ...facts } = pair;
     return {
       ...facts,
-      pausedBy: pausedByOf(pair),
       label: pairLabel(pair, view),
       workspace: workspaceLabel(pair.workspaceId, view),
     };
@@ -448,7 +434,7 @@ export function basisOf(target: Target, view: View): string | null {
       case 'pair-resume':
         return canResumePair(pair, view.user) ? JSON.stringify(pairRow(pair)) : null;
       case 'pair-renew':
-        return !isPairPaused(pair) && pair.owner === view.user
+        return !hasMemberPause(pair) && pair.owner === view.user
           ? JSON.stringify(pairRow(pair))
           : null;
     }
@@ -736,7 +722,12 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
         };
       case 'pair-renew': {
         const sendLimit = parseSendLimit(values.sendLimit);
-        if (isPairPaused(pair) || pair.owner !== view.user || !values.grantId || sendLimit === null)
+        if (
+          hasMemberPause(pair) ||
+          pair.owner !== view.user ||
+          !values.grantId ||
+          sendLimit === null
+        )
           return null;
         const input = {
           workspaceId: pair.workspaceId,
