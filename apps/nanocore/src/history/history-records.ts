@@ -473,6 +473,80 @@ function decodeEntry<T>(
   });
 }
 
+/**
+ * Strips protected card references (`upstreamInputs`, `designatedKnowledgePages`) from shared
+ * `goalBoardChange.operations` so neither new audit records nor existing stored history can
+ * disclose withheld inputs or Knowledge page IDs outside the per-reader Goal projection.
+ */
+export function stripProtectedBoardAuditOperations<T extends Readonly<Record<string, unknown>>>(
+  operations: readonly T[]
+): Omit<T, 'upstreamInputs' | 'designatedKnowledgePages'>[] {
+  return operations.map(
+    ({ upstreamInputs: _inputs, designatedKnowledgePages: _pages, ...op }) => op
+  );
+}
+
+/** Guards existing stored Goal board-change status Items on read so protected refs stay withheld. */
+function sanitizeGoalBoardChangeItem(item: Item): Item {
+  if (item.type !== 'status' || !item.goalBoardChange) return item;
+  const hasProtectedRef = item.goalBoardChange.operations.some(
+    (op) => 'designatedKnowledgePages' in op || 'upstreamInputs' in op
+  );
+  if (!hasProtectedRef) return item;
+  return {
+    ...item,
+    goalBoardChange: {
+      ...item.goalBoardChange,
+      operations: stripProtectedBoardAuditOperations(
+        item.goalBoardChange.operations as readonly Record<string, unknown>[]
+      ) as typeof item.goalBoardChange.operations,
+    },
+  };
+}
+
+/** Guards existing stored Goal board-change events on read so protected refs stay withheld. */
+function sanitizeGoalBoardChangeEvent(event: RetainedTurnEvent): RetainedTurnEvent {
+  const { data } = event;
+  if (data.type === 'item-created' || data.type === 'item-completed') {
+    const sanitized = sanitizeGoalBoardChangeItem(data.item);
+    if (sanitized === data.item) return event;
+    return { ...event, data: { ...data, item: sanitized } } as RetainedTurnEvent;
+  }
+  if (
+    data.type === 'item-delta' &&
+    data.deltaKind === 'snapshot-updated' &&
+    data.snapshot &&
+    typeof data.snapshot === 'object' &&
+    'goalBoardChange' in data.snapshot
+  ) {
+    const snap = data.snapshot as Record<string, unknown>;
+    const change = snap.goalBoardChange as {
+      operations?: readonly Record<string, unknown>[];
+    } | null;
+    if (
+      change &&
+      typeof change === 'object' &&
+      Array.isArray(change.operations) &&
+      change.operations.some((op) => 'designatedKnowledgePages' in op || 'upstreamInputs' in op)
+    ) {
+      return {
+        ...event,
+        data: {
+          ...data,
+          snapshot: {
+            ...snap,
+            goalBoardChange: {
+              ...change,
+              operations: stripProtectedBoardAuditOperations(change.operations),
+            },
+          },
+        },
+      } as RetainedTurnEvent;
+    }
+  }
+  return event;
+}
+
 /** Decodes the exact stored bytes of one Item and checks them against its row. */
 export function decodeItemBody(
   owner: ContentOwner,
@@ -490,7 +564,7 @@ export function decodeItemBody(
     ) {
       throw historyIntegrityError('item-lineage');
     }
-    return item as Item;
+    return sanitizeGoalBoardChangeItem(item as Item);
   });
 }
 
@@ -516,7 +590,7 @@ export function decodeEventBody(
     ) {
       throw historyIntegrityError('event-lineage');
     }
-    return event;
+    return sanitizeGoalBoardChangeEvent(event);
   });
 }
 

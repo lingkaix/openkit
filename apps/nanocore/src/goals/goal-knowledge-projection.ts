@@ -63,12 +63,14 @@ export async function projectGoalKnowledgePages<T extends GoalView>(
 
   let changed = false;
   let viewWithheld = Boolean(view.detailsWithheld);
+  const withheldCardIds = new Set<string>();
   const cards = view.cards.map((card) => {
     if (card.designatedKnowledgePages.length === 0) return card;
     const visiblePages = card.designatedKnowledgePages.filter(canReadPage);
     if (visiblePages.length === card.designatedKnowledgePages.length) return card;
     changed = true;
     viewWithheld = true;
+    withheldCardIds.add(card.cardId);
     return {
       ...card,
       designatedKnowledgePages: visiblePages,
@@ -82,7 +84,8 @@ export async function projectGoalKnowledgePages<T extends GoalView>(
     if (!parsed.success) return request;
     const allReadable = parsed.data.operations.every((op) => {
       if (op.op !== 'card.create' && op.op !== 'card.edit') return true;
-      if (!op.designatedKnowledgePages) return true;
+      if (op.designatedKnowledgePages === undefined) return true;
+      if (op.op === 'card.edit' && withheldCardIds.has(op.cardId)) return false;
       return op.designatedKnowledgePages.every(canReadPage);
     });
     if (allReadable) return request;

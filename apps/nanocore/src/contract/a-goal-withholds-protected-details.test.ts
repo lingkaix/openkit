@@ -11,7 +11,12 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { workerDelegation } from '../test-support/goal-work.js';
+import {
+  dispatchFor,
+  openGoal,
+  toolResource,
+  workerDelegation,
+} from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   type ModelProvider,
@@ -19,6 +24,8 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
+import { seedWorkers } from '../test-support/outside-host.js';
+import { useTool } from '../test-support/worker-tools.js';
 
 let core: Core;
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -384,3 +391,223 @@ it('withholds protected delegation resources, earlier input revisions, Knowledge
       .detailsWithheld
   ).toBe(true);
 }, 120_000);
+
+function sensitiveKnowledgePage(workspaceId: string, title: string, body: string) {
+  return [
+    '---',
+    'type: "Decision"',
+    `title: ${JSON.stringify(title)}`,
+    'status: "stable"',
+    'sources: []',
+    'generated: {"by":"human:fixture","at":"2026-12-27T15:00:00.000Z"}',
+    'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+    `x-openkit-scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
+    'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'x-openkit-review-state: "user-authored"',
+    'x-openkit-sensitivity: "confidential"',
+    'x-openkit-freshness: "unknown"',
+    '---',
+    body,
+    '',
+  ].join('\n');
+}
+
+function normalKnowledgePage(workspaceId: string, title: string, body: string) {
+  return [
+    '---',
+    'type: "Rule"',
+    'x-openkit-applies-to: ["goal.task.dispatch"]',
+    `title: ${JSON.stringify(title)}`,
+    'status: "stable"',
+    'sources: []',
+    'generated: {"by":"human:fixture","at":"2026-12-27T15:00:00.000Z"}',
+    'x-openkit-schema-version: "openkit-scope-knowledge-schema-v2"',
+    `x-openkit-scope: ${JSON.stringify({ kind: 'workspace', workspaceId })}`,
+    'x-openkit-required-features: ["openkit.knowledge-owner-scope.v1","openkit.knowledge-git-notebook.v1"]',
+    'x-openkit-review-state: "user-authored"',
+    'x-openkit-sensitivity: "normal"',
+    'x-openkit-freshness: "unknown"',
+    '---',
+    body,
+    '',
+  ].join('\n');
+}
+
+it('Blocker B: withholds a sensitive unsuppressed Knowledge page from Worker read/write tool results and shared board history', async () => {
+  const workerProvider = await startModelProvider();
+  try {
+    const seed = await seedWorkers(workerProvider);
+    const { workspaceId } = seed.team;
+    const resources = [
+      'work_goal_read',
+      'work_goal_graph',
+      'work_goal_entry_add',
+      'work_goal_card_propose',
+    ].map((name) => toolResource(workspaceId, name));
+
+    let dispatched = false;
+    const goal = await openGoal(
+      seed,
+      workerProvider,
+      ({ record }) => {
+        if (dispatched || record.cards.length === 0) return { text: 'Waiting.' };
+        dispatched = true;
+        const card = record.cards[0]!;
+        return dispatchFor(
+          record,
+          card.description,
+          { cardId: card.cardId, cardRevision: card.revision },
+          resources
+        );
+      },
+      seed.team.owner,
+      { resources }
+    );
+
+    const nb = openNotebook(goal.core, workspaceId, seed.team.owner);
+    ok(
+      await nb.create(
+        'open-manual',
+        normalKnowledgePage(workspaceId, 'Open manual', 'Public steps.')
+      )
+    );
+    ok(
+      await nb.create(
+        'sensitive-ledger',
+        sensitiveKnowledgePage(workspaceId, 'Sensitive ledger', 'Human-only payroll rules.')
+      )
+    );
+
+    const createdCardView = ok(
+      await goal.call('goal.card.create', {
+        ...goal.address,
+        description: 'Inspect sensitive work',
+        disposition: 'selected',
+        designatedKnowledgePages: ['open-manual', 'sensitive-ledger'],
+      })
+    );
+    const card = createdCardView.cards.find(
+      (c: { description: string }) => c.description === 'Inspect sensitive work'
+    );
+    expect(card).toBeDefined();
+    // Positive control: a human reader sees the unsuppressed sensitive page on goal.read and goal.card.create.
+    expect(card.designatedKnowledgePages).toEqual(['open-manual', 'sensitive-ledger']);
+
+    // Edit the card too so both card.create and card.edit board-change audit items exist in history.
+    ok(
+      await goal.call('goal.card.edit', {
+        ...goal.address,
+        cardId: card.cardId,
+        expectedRevision: card.revision,
+        description: 'Inspect sensitive work v2',
+        designatedKnowledgePages: ['open-manual', 'sensitive-ledger'],
+      })
+    );
+
+    // Worker tools: work_goal_read, work_goal_entry_add, work_goal_card_propose, and work_goal_graph
+    // must ALL drop the sensitive unsuppressed page and mark detailsWithheld: true!
+    const worker = await goal.worker();
+
+    const workerRead = (await useTool(worker, 'work_goal_read', {})) as Record<string, unknown>;
+    expect(JSON.stringify(workerRead)).not.toContain('sensitive-ledger');
+    expect(workerRead).toMatchObject({ detailsWithheld: true });
+    expect(
+      (
+        workerRead.cards as {
+          cardId: string;
+          designatedKnowledgePages: string[];
+          detailsWithheld?: boolean;
+        }[]
+      ).find((c) => c.cardId === card.cardId)
+    ).toMatchObject({
+      designatedKnowledgePages: ['open-manual'],
+      detailsWithheld: true,
+    });
+
+    const workerNote = (await useTool(worker, 'work_goal_entry_add', {
+      requestId: randomUUID(),
+      entry: {
+        goalId: goal.address.goalId,
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        kind: 'note',
+        body: 'Progress note from worker',
+      },
+    })) as Record<string, unknown>;
+    expect(workerNote).not.toHaveProperty('code');
+    expect(JSON.stringify(workerNote)).not.toContain('sensitive-ledger');
+    expect(workerNote).toMatchObject({ detailsWithheld: true });
+    expect(
+      (
+        workerNote.cards as {
+          cardId: string;
+          designatedKnowledgePages: string[];
+          detailsWithheld?: boolean;
+        }[]
+      ).find((c) => c.cardId === card.cardId)
+    ).toMatchObject({
+      designatedKnowledgePages: ['open-manual'],
+      detailsWithheld: true,
+    });
+
+    const workerProposal = (await useTool(worker, 'work_goal_card_propose', {
+      requestId: randomUUID(),
+      description: 'Follow-up worker proposal',
+    })) as Record<string, unknown>;
+    expect(workerProposal).not.toHaveProperty('code');
+    expect(JSON.stringify(workerProposal)).not.toContain('sensitive-ledger');
+    expect(workerProposal).toMatchObject({ detailsWithheld: true });
+    expect(
+      (
+        workerProposal.cards as {
+          cardId: string;
+          designatedKnowledgePages: string[];
+          detailsWithheld?: boolean;
+        }[]
+      ).find((c) => c.cardId === card.cardId)
+    ).toMatchObject({
+      designatedKnowledgePages: ['open-manual'],
+      detailsWithheld: true,
+    });
+
+    const workerGraph = (await useTool(worker, 'work_goal_graph', {})) as Record<string, unknown>;
+    expect(workerGraph).not.toHaveProperty('code');
+    expect(JSON.stringify(workerGraph)).not.toContain('sensitive-ledger');
+
+    // Shared Goal board history must never disclose designatedKnowledgePages or 'sensitive-ledger'.
+    for (const reader of [seed.team.member, seed.team.owner]) {
+      const items = ok(
+        await goal.as(reader)('thread.items', { threadId: goal.address.threadId })
+      ).items;
+      const audits = items.filter((item: { goalBoardChange?: unknown }) => item.goalBoardChange);
+      expect(audits.length).toBeGreaterThanOrEqual(2);
+      expect(JSON.stringify(audits)).not.toContain('designatedKnowledgePages');
+      expect(JSON.stringify(audits)).not.toContain('sensitive-ledger');
+
+      const timeline = ok(
+        await goal.as(reader)('thread.timeline', { threadId: goal.address.threadId })
+      );
+      expect(JSON.stringify(timeline)).not.toContain('sensitive-ledger');
+
+      const auditItem = audits[0]!;
+      const turn = ok(
+        await goal.as(reader)('turn.read', {
+          threadId: goal.address.threadId,
+          turnId: auditItem.turnId,
+        })
+      );
+      expect(JSON.stringify(turn)).not.toContain('sensitive-ledger');
+
+      const itemBody = ok(
+        await goal.as(reader)('thread.item-body', {
+          threadId: goal.address.threadId,
+          turnId: auditItem.turnId,
+          itemId: auditItem.id,
+        })
+      );
+      expect(JSON.stringify(itemBody)).not.toContain('sensitive-ledger');
+    }
+  } finally {
+    await workerProvider.close();
+  }
+}, 180_000);

@@ -28,15 +28,14 @@ import { type GoalRow, readGoal } from '../storage/lifecycle-bindings-agents.js'
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { readAgentDeliveriesInTx } from '../turns/agent-delivery-operations.js';
-import { checkGoalBoard } from './goal-board-check.js';
+import { computeCanonicalGoalBoard, projectGoalBoard } from './goal-board-check.js';
 import {
   mentionOccurrenceId,
-  readCards,
   readGoalConversationThreadIds,
-  readTaskLinks,
+  type readTaskLinks,
 } from './goal-cards.js';
 import { artifactHeadInfo, verifyUpstreamInputInTx } from './goal-evidence.js';
-import { goalResults } from './goal-results.js';
+import type { goalResults } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
 
 export interface GoalAddress {
@@ -67,7 +66,7 @@ function senderMentions(
   goal: Pick<GoalRecord, 'workspaceId' | 'threadId'>,
   entries: ReturnType<typeof goalResults>['entries'],
   tasks: GoalView['tasks'],
-  links: ReturnType<typeof readTaskLinks>,
+  links: readonly ReturnType<typeof readTaskLinks>[number][],
   userId: string
 ): {
   readonly deliveries: NonNullable<GoalView['mentionDeliveries']>;
@@ -152,16 +151,20 @@ export function projectGoal(
   if (outputThreadId && (!output || !mayReadThreadRecord(output, caller)))
     throw new StorageOperationRefusalError('not_found');
   const destination = output ? { output, isForEveryMember: false } : undefined;
-  const rawCards = readCards(tx, goalId);
-  const rawCardsById = new Map(rawCards.map((c) => [c.cardId, c]));
   const canReadThread = (tid: string): boolean => {
     const t = readThreadRow(tx, owner, tid)?.thread;
     return !!t && mayUseThreadForDestination(t, caller, destination ?? {});
   };
   if (!canReadThread(threadId)) throw new StorageOperationRefusalError('not_found');
 
-  let goalDetailsWithheld = false;
-  const cardWithheld = new Set<string>();
+  // Compute canonical board state once against the full board, then project for this reader.
+  const canonical = computeCanonicalGoalBoard(tx, row, Date.now(), contentRoot);
+  const projectedBoard = projectGoalBoard(tx, canonical, { caller, destination });
+  const { cards: rawCards, cardsById: rawCardsById, allLinks: links, results } = canonical;
+  const visible = projectedBoard.visibleLinks;
+
+  let goalDetailsWithheld = projectedBoard.goalDetailsWithheld;
+  const cardWithheld = new Set<string>(projectedBoard.withheldCardIds);
   const markCardWithheld = (cardId: string) => {
     cardWithheld.add(cardId);
     goalDetailsWithheld = true;
@@ -266,13 +269,6 @@ export function projectGoal(
   const mayShowPageInTx = (pageRef: string): boolean =>
     !suppressedPages.has(normalizeKnowledgePageId(pageRef));
 
-  const links = readTaskLinks(tx, goalId);
-  const visible = links.filter((link) => canReadThread(link.threadId));
-  const visibleThreadSet = new Set(visible.map((link) => link.threadId));
-  for (const link of links) {
-    if (!visibleThreadSet.has(link.threadId)) markCardWithheld(link.cardId);
-  }
-  const results = goalResults(tx, goal, rawCards, links, visible, contentRoot);
   const mayReadInput = (input: GoalUpstreamInput) => {
     const verified = verifyUpstreamInputInTx(tx, workspaceId, input, caller, {
       cardsById: rawCardsById,
@@ -296,10 +292,7 @@ export function projectGoal(
     return { ...inputAt, upstreamInputs: visibleInputs };
   })();
 
-  const board = checkGoalBoard(tx, row, Date.now(), caller, contentRoot, destination);
-  for (const [cardId, state] of Object.entries(board.cardStates)) {
-    if (state.blockedReasons.includes('waiting_restricted')) markCardWithheld(cardId);
-  }
+  const board = { cardStates: projectedBoard.cardStates, issues: projectedBoard.issues };
 
   const tasks = visible.flatMap((link) => {
     const thread = readThreadRow(tx, owner, link.threadId)?.thread;
@@ -362,22 +355,25 @@ export function projectGoal(
   });
 
   const cards = rawCards.map(({ inputRevisions: _history, ...card }) => {
-    // Withhold acceptedDelivery lineage if its producing Thread is not readable by this caller.
+    // Establish canonical acceptance on the full board first, then withhold if its producing
+    // Thread or verdict Thread is outside reader audience. Never fall back to an older result.
     const result = results.acceptedResult(card.cardId);
     const verdict = result && results.verdicts.get(result.itemId);
-    const acceptedDelivery =
-      result && verdict
-        ? {
-            itemId: result.itemId,
-            threadId: result.threadId,
-            turnId: result.attempt.turnId,
-            cardRevision: result.attempt.cardRevision,
-            requirementRevision: result.attempt.requirementRevision,
-            resultRefs: result.resultRefs,
-            acceptedBy: verdict.author,
-            acceptedAt: verdict.at,
-          }
-        : null;
+    const canSeeAccepted =
+      !!result && !!verdict && canReadThread(result.threadId) && canReadThread(verdict.threadId);
+    if (result && !canSeeAccepted) markCardWithheld(card.cardId);
+    const acceptedDelivery = canSeeAccepted
+      ? {
+          itemId: result.itemId,
+          threadId: result.threadId,
+          turnId: result.attempt.turnId,
+          cardRevision: result.attempt.cardRevision,
+          requirementRevision: result.attempt.requirementRevision,
+          resultRefs: result.resultRefs,
+          acceptedBy: verdict.author,
+          acceptedAt: verdict.at,
+        }
+      : null;
     // Point 25: an input never widens who may read it; withhold unreadable or missing inputs.
     const upstreamInputs = card.upstreamInputs.filter(mayReadInput);
     if (upstreamInputs.length < card.upstreamInputs.length) markCardWithheld(card.cardId);
@@ -465,9 +461,10 @@ export function projectGoal(
   const conversationThreadIds = allConversationThreadIds.filter(canReadThread);
   if (conversationThreadIds.length < allConversationThreadIds.length) goalDetailsWithheld = true;
 
+  const visibleEntries = results.entries.filter((entry) => canReadThread(entry.threadId));
   const mentions =
     caller.kind === 'user' && !outputThreadId
-      ? senderMentions(tx, goal, results.entries, tasks, links, caller.userId)
+      ? senderMentions(tx, goal, visibleEntries, tasks, links, caller.userId)
       : undefined;
   if (mentions?.withheld) goalDetailsWithheld = true;
 
