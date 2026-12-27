@@ -7,7 +7,8 @@ import * as auditEvents from '../audit-events.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { withNotebookGate } from '../knowledge/notebook-gate.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { copyRoot, disposeCores, seedTeam } from '../test-support/core-process.js';
+import { disposeCores } from '../test-support/core-process.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { createDataRootAdminOperationImplementations } from './data-root-admin-operations.js';
 
 vi.mock('../audit-events.js', async (original) => ({
@@ -17,10 +18,7 @@ vi.mock('../audit-events.js', async (original) => ({
 afterAll(disposeCores);
 
 it('A-STO-34: a deployment backup holds the whole change of a notebook that began before it', async () => {
-  const { dataRoot, owner } = await seedTeam().then(async (team) => ({
-    ...team,
-    dataRoot: await copyRoot(team.dataRoot),
-  }));
+  const { dataRoot, owner } = await copyTeam();
   const operations = createDataRootAdminOperationImplementations(
     dataRoot,
     new FileStorageAdmission(dataRoot, () => 0n)
@@ -61,10 +59,7 @@ it('A-STO-34: a deployment backup holds the whole change of a notebook that bega
 });
 
 it('preserves a sealed deployment backup when writing its Server Audit event fails', async () => {
-  const { dataRoot } = await seedTeam().then(async (team) => ({
-    ...team,
-    dataRoot: await copyRoot(team.dataRoot),
-  }));
+  const { dataRoot } = await copyTeam();
   const operations = createDataRootAdminOperationImplementations(
     dataRoot,
     new FileStorageAdmission(dataRoot, () => 0n)

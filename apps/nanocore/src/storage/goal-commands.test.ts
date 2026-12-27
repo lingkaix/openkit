@@ -6,7 +6,7 @@ import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { confirmCascade, expectGoalNotCancelling, whenIdle } from '../test-support/goal-work.js';
-import { copyGoalTeam } from '../test-support/goals.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
@@ -18,7 +18,7 @@ const recorded = <T extends { goal: object }>(view: T) => ({
 });
 
 it('A-POL-53: goal.create publishes one handoff on the origin without copying its history, including after restart', async () => {
-  const { workspaceId, dataRoot, owner } = await copyGoalTeam();
+  const { workspaceId, dataRoot, owner } = await copyTeam();
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
   const call = (op: string, body: object, requestId = randomUUID()) =>
     core.call(op, { workspaceId, ...body }, owner.session, requestId);
@@ -55,7 +55,7 @@ it('A-POL-53: goal.create publishes one handoff on the origin without copying it
 });
 
 it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards across a crash; cancellation seals the Goal', async () => {
-  const { workspaceId, dataRoot, owner, member, outsider } = await copyGoalTeam();
+  const { workspaceId, dataRoot, owner, member, outsider } = await copyTeam();
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
   const call = (name: string, input: object, requestId = randomUUID()) =>
     core.call(name, { workspaceId, ...input }, owner.session, requestId);
@@ -157,7 +157,7 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
 });
 
 async function goalTeam() {
-  const { workspaceId, dataRoot, owner, member } = await copyGoalTeam();
+  const { workspaceId, dataRoot, owner, member } = await copyTeam();
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const call = (
     name: string,
