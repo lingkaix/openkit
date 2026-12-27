@@ -32,7 +32,11 @@ import {
   WorkerMcpGatewayCallError,
   type WorkerMcpGatewayServerInput,
 } from '../capability/worker-mcp-gateway.js';
-import { ConnectorReadError, prepareConnectorRead } from '../catalog/action-http.js';
+import {
+  ConnectorReadError,
+  connectorOriginForRegion,
+  prepareConnectorRead,
+} from '../catalog/action-http.js';
 import { actionRegistry } from '../catalog/action-registry.js';
 import {
   compileGeneralConnector,
@@ -46,10 +50,11 @@ import {
 } from '../catalog/supply-storage.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import type { ActionAuthorityTarget } from '../policy/policy-port.js';
 import {
-  areGeneralConnectorGrantsCurrent,
-  arePersonActionGrantsCurrent,
-  areServerConnectorGrantsCurrent,
+  inspectGeneralConnectorGrant,
+  inspectPersonActionGrants,
+  inspectServerConnectorGrants,
   openConnectorActionCredentials,
   openGeneralConnectorCredentials,
   openPersonActionCredentials,
@@ -57,6 +62,7 @@ import {
 import { requireMcpToolArguments } from '../runtime/team-tools.js';
 import { toolDefinitionDigest } from '../runtime/tool-definition-review.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
+import { type CredentialPin, decideAction } from './action-decision.js';
 import type { ActionDescription } from './action-descriptions.js';
 
 type ActionSearchSummary = OperationOutput<'action.search'>['items'][number];
@@ -79,6 +85,7 @@ export interface ExternalActionRuntime {
 
 /** Resolved, currently-eligible pinned external MCP Action ready for describe or execution. */
 export interface ResolvedMcpPersonAction {
+  readonly credentials: readonly CredentialPin[];
   readonly scope: ResourceCatalogOwner;
   readonly serverId: string;
   readonly endpoint: string;
@@ -94,6 +101,7 @@ export interface ResolvedMcpPersonAction {
 
 /** Resolved, currently-eligible pinned HTTP connector Action ready for describe or read. */
 export interface ResolvedConnectorPersonAction {
+  readonly credentials: readonly CredentialPin[];
   readonly pin: ConnectorAction;
   readonly description: OperationOutput<'action.describe'>;
 }
@@ -229,7 +237,8 @@ function buildResolvedMcpAction(
   versionRecord: McpConfigVersionRecord,
   binding: McpBindingRecord,
   personActions: McpPersonActionsReader,
-  tool: McpPersonActionTool
+  tool: McpPersonActionTool,
+  credentials: readonly CredentialPin[]
 ): ResolvedMcpPersonAction | null {
   if (versionRecord.declaration.kind !== 'http') return null;
   const catalogDigest = mcpPersonActionCatalogDigest(
@@ -263,6 +272,7 @@ function buildResolvedMcpAction(
   return {
     scope,
     serverId: entryId,
+    credentials,
     endpoint: versionRecord.declaration.endpoint,
     catalogDigest,
     version,
@@ -365,15 +375,17 @@ async function collectMcpActionsFromCatalog(
     if (!versionRecord || versionRecord.declaration.kind !== 'http') continue;
     const personActions = binding.personActions;
     if (!slotsMatchServerBindings(binding, personActions)) continue;
+    let credentials: readonly CredentialPin[] = [];
     if (personActions.credentialBindings.length > 0) {
       if (!runtime.vault) continue;
-      const grantsOk = await arePersonActionGrantsCurrent(runtime.dataRoot, runtime.vault, {
+      const current = await inspectPersonActionGrants(runtime.dataRoot, runtime.vault, {
         scope,
         serverId: entry.id,
         endpoint: versionRecord.declaration.endpoint,
         credentialBindings: personActions.credentialBindings,
       });
-      if (!grantsOk) continue;
+      if (!current) continue;
+      credentials = current;
     }
     const allowedSet = new Set(binding.allowedTools);
     const nameCounts = new Map<string, number>();
@@ -403,7 +415,8 @@ async function collectMcpActionsFromCatalog(
         versionRecord,
         binding,
         personActions,
-        narrowedTool
+        narrowedTool,
+        credentials
       );
       if (resolved) results.push(resolved);
     }
@@ -412,6 +425,117 @@ async function collectMcpActionsFromCatalog(
 }
 
 /** Lists all currently visible external MCP and Server Connector Action summaries for one Workspace. */
+export type ResolvedExternalAction = ResolvedMcpPersonAction | ResolvedConnectorPersonAction;
+
+export function externalTarget(
+  workspaceId: string,
+  resolved: ResolvedExternalAction,
+  context: AdmittedOperationContext
+): ActionAuthorityTarget {
+  const {
+    credentials,
+    description: { version, bindingRevision, effect },
+  } = resolved;
+  const identity =
+    'pin' in resolved
+      ? {
+          origin: 'connector' as const,
+          scope: resolved.pin.key.scope,
+          sourceId: resolved.pin.key.entryId,
+          connection: resolved.pin.connection,
+          authentication: isGeneralConnectorAction(resolved.pin)
+            ? resolved.pin.authentication
+            : { kind: 'signature' },
+          endpoint: isGeneralConnectorAction(resolved.pin)
+            ? resolved.pin.connection.endpoint
+            : connectorOriginForRegion(resolved.pin.connection.region),
+          accountId: isGeneralConnectorAction(resolved.pin)
+            ? resolved.pin.connection.accountId
+            : null,
+        }
+      : {
+          origin: 'mcp' as const,
+          scope: resolved.scope,
+          sourceId: resolved.serverId,
+          catalogDigest: resolved.catalogDigest,
+          endpoint: resolved.endpoint,
+          accountId: null,
+        };
+  if (identity.scope.kind === 'workspace' && identity.scope.workspaceId !== workspaceId)
+    throw externalActionNotFound();
+  // These are the validated catalog settings and Vault identities, never opened values.
+  const source = { sourceId: identity.sourceId, sourceScope: identity.scope.kind };
+  return {
+    workspaceId,
+    origin: identity.origin,
+    ...source,
+    connectionId: `sha256:${sha256CanonicalJson({
+      ...identity,
+      revision: bindingRevision,
+      audience: context.kind === 'worker' ? 'workers' : 'people',
+      credentials,
+    })}`,
+    connectionRevision: bindingRevision,
+    actionId: 'tool' in resolved ? resolved.tool.name : resolved.pin.key.actionId,
+    actionVersion: version,
+    effect,
+    accountId: identity.accountId,
+    credentialVersion: credentials.length === 1 ? credentials[0]!.secretVersion : null,
+  };
+}
+
+async function resolveConnector(
+  runtime: ExternalActionRuntime,
+  pin: ConnectorAction,
+  context: AdmittedOperationContext
+): Promise<ResolvedConnectorPersonAction | null> {
+  const worker = isWorkerConnectorActionCaller(context);
+  if (isGeneralConnectorAction(pin)) {
+    if (worker && !workerTurnPinsConnector(context, pin)) return null;
+    const grant = await inspectGeneralConnectorGrant(
+      runtime.dataRoot,
+      runtime.vault,
+      pin,
+      worker ? 'workers' : 'people'
+    );
+    if (!grant.usable) return null;
+    const credentials: CredentialPin[] = [];
+    if (pin.authentication.kind === 'header') {
+      if (!grant.grantId || !grant.referenceId || grant.secretVersion === null) return null;
+      credentials.push({
+        grantId: grant.grantId,
+        referenceId: grant.referenceId,
+        field: pin.authentication.headerName,
+        secretVersion: grant.secretVersion,
+      });
+    }
+    return { pin, credentials, description: describeConnectorAction(pin) };
+  }
+  if (worker || !runtime.vault || pin.connection.shopIds === undefined) return null;
+  const credentials = await inspectServerConnectorGrants(runtime.dataRoot, runtime.vault, pin);
+  return credentials && { pin, credentials, description: describeConnectorAction(pin) };
+}
+
+async function visible(
+  runtimeTarget: ResolvedExternalAction,
+  workspaceId: string,
+  context: AdmittedOperationContext
+) {
+  const target = externalTarget(workspaceId, runtimeTarget, context);
+  try {
+    await decideAction(context, target, 'action.discover');
+    await decideAction(
+      context,
+      target,
+      target.effect === 'write' ? 'action.execute' : 'action.read'
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof OperationError && error.code === 'not_found') return false;
+    throw error;
+  }
+}
+
 export async function listExternalActionSummaries(
   runtime: ExternalActionRuntime,
   workspaceId: string,
@@ -455,6 +579,7 @@ export async function listExternalActionSummaries(
     for (const resolved of mcpActions) {
       if (resolved.tool.effect === 'read' && !canRead) continue;
       if (resolved.tool.effect === 'write' && !canCall) continue;
+      if (!(await visible(resolved, workspaceId, context))) continue;
       const { key, version, bindingRevision, purpose, effect, inputSummary, externallyInfluenced } =
         resolved.description;
       items.push({
@@ -470,32 +595,10 @@ export async function listExternalActionSummaries(
   }
 
   for (const pin of actionRegistry.connectorActions(serverCatalog, serverScope, workspaceId)) {
-    if (isGeneralConnectorAction(pin)) {
-      if (pin.action.effect === 'read' && !canRead) continue;
-      if (pin.action.effect === 'write' && !canCall) continue;
-      const audience = isWorker ? 'workers' : 'people';
-      if (isWorker && !workerTurnPinsConnector(context, pin)) continue;
-      if (
-        !(await areGeneralConnectorGrantsCurrent(runtime.dataRoot, runtime.vault, pin, audience))
-      ) {
-        continue;
-      }
-      const desc = describeConnectorAction(pin);
-      items.push({
-        key: desc.key,
-        version: desc.version,
-        bindingRevision: desc.bindingRevision,
-        purpose: desc.purpose,
-        effect: desc.effect,
-        inputSummary: desc.inputSummary,
-        ...(desc.externallyInfluenced ? { externallyInfluenced: true } : {}),
-      });
-      continue;
-    }
-    if (!isPerson || !canRead || !runtime.vault) continue;
-    if (pin.connection.shopIds === undefined) continue;
-    if (!(await areServerConnectorGrantsCurrent(runtime.dataRoot, runtime.vault, pin))) continue;
-    const desc = describeConnectorAction(pin);
+    if (pin.action.effect === 'read' ? !canRead : !canCall) continue;
+    const resolved = await resolveConnector(runtime, pin, context);
+    if (!resolved || !(await visible(resolved, workspaceId, context))) continue;
+    const desc = resolved.description;
     items.push({
       key: desc.key,
       version: desc.version,
@@ -503,6 +606,7 @@ export async function listExternalActionSummaries(
       purpose: desc.purpose,
       effect: desc.effect,
       inputSummary: desc.inputSummary,
+      ...(desc.externallyInfluenced ? { externallyInfluenced: true } : {}),
     });
   }
 
@@ -579,19 +683,7 @@ export async function findPinnedConnectorAction(
     });
   }
   const pin = actionRegistry.resolveConnectorAction(() => catalog, input);
-  if (!pin) return null;
-  if (isGeneralConnectorAction(pin)) {
-    const audience = isWorker ? 'workers' : 'people';
-    if (isWorker && !workerTurnPinsConnector(context, pin)) return null;
-    if (!(await areGeneralConnectorGrantsCurrent(runtime.dataRoot, runtime.vault, pin, audience))) {
-      return null;
-    }
-    return { pin, description: describeConnectorAction(pin) };
-  }
-  if (!isPerson || !runtime.vault) return null;
-  if (pin.connection.shopIds === undefined) return null;
-  if (!(await areServerConnectorGrantsCurrent(runtime.dataRoot, runtime.vault, pin))) return null;
-  return { pin, description: describeConnectorAction(pin) };
+  return pin ? resolveConnector(runtime, pin, context) : null;
 }
 
 /** Builds the gateway server input for a person-Action MCP call without fabricating a Worker. */
@@ -1408,7 +1500,7 @@ async function executeLegacyConnectorRead(
         { confirmedTargetKinds: ['connector'] }
       );
       if (!actionRegistry.connectorStillBound(() => catalog, pin)) return null;
-      if (!(await areServerConnectorGrantsCurrent(runtime.dataRoot, vault, pin))) return null;
+      if (!(await inspectServerConnectorGrants(runtime.dataRoot, vault, pin))) return null;
       const entry = catalog.connectors?.entries.find((item) => item.id === pin.key.entryId);
       const connection = entry?.binding?.connection;
       const shopIds =

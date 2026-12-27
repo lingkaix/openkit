@@ -155,7 +155,11 @@ export function createOpenkitGenerativeTools(
               definition.mutating &&
               error instanceof OperationError &&
               AFTER_THE_EFFECT.has(error.code);
-            if (mayHaveChanged) throw new UnknownToolOutcomeError({ cause: error });
+            if (
+              mayHaveChanged ||
+              (error instanceof OperationError && error.code === 'outcome_unknown')
+            )
+              throw new UnknownToolOutcomeError({ cause: error });
             throw error;
           }
         };

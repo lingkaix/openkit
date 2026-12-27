@@ -69,10 +69,28 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
     { accountId: 'west' },
   ];
   const operator = await openOperator(core, administrator);
+  const review = ok(
+    await core.call(
+      'action.connector-check',
+      { entryId, workspaceId, endpoint: target.endpoint, declaration },
+      operator
+    )
+  );
+  const reviewed = {
+    expectedProposalDigest: review.proposalDigest,
+    expectedPolicyWrites: review.policyWrites,
+  };
   const { revision, versionDigest } = ok(
     await core.call(
       'administration.connector-stage',
-      { catalogScope, entryId, expectedRevision: 0, declaration },
+      {
+        catalogScope,
+        entryId,
+        expectedRevision: review.catalogRevision,
+        declaration,
+        proposedEndpoint: target.endpoint,
+        ...reviewed,
+      },
       operator
     )
   );
@@ -112,7 +130,15 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
   const select = (value: GeneralConnectorConnection) =>
     core.call(
       'administration.connector-select',
-      { catalogScope, entryId, expectedRevision: revision, versionDigest, connection: value },
+      {
+        catalogScope,
+        entryId,
+        expectedRevision: revision,
+        versionDigest,
+        connection: value,
+        ...reviewed,
+        confirmedVersionHeaders: [],
+      },
       operator
     );
   for (const audience of ['people', 'workers'] as const) {

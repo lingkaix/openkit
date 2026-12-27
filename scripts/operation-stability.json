@@ -43,6 +43,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "administration.connector-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "administration.connector-remove": {
       "stability": "release-coupled",
       "state": "active"

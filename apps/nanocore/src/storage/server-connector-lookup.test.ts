@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { SERVER_MCP_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import type { GeneralConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,10 +11,12 @@ import {
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
+import { reviewConnectorProposal } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { generalConnectorCapability } from '../vault/server-mcp-authority.js';
 import { claimVaultValue } from '../vault/vault-claim.js';
@@ -143,46 +146,62 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       scheme: 'bearer',
     } as const;
     try {
+      const destination = 'https://issues.example.org';
+      const endpoint = `${destination}/api`;
+      const declaration: GeneralConnectorDeclaration = {
+        kind: 'http-openapi',
+        authentication,
+        connectionFields: [{ name: 'org', required: true, maxLength: 64 }],
+        actions: [
+          {
+            id: 'list_issues',
+            purpose: 'List issues',
+            effect: 'read',
+            objectType: 'Issue',
+            targets: ['org'],
+            dataClass: 'workspace',
+            openapi: {
+              method: 'GET',
+              path: '/orgs/{org}/issues',
+              parameters: [
+                { name: 'org', in: 'path', required: true, schema: { connectionField: 'org' } },
+              ],
+              response: {
+                successStatus: [200],
+                schema: {
+                  type: 'object',
+                  properties: { ok: { type: 'boolean' } },
+                  required: ['ok'],
+                },
+              },
+            },
+          },
+        ],
+      };
+      createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+      const review = await runVaultServer((ctx) =>
+        reviewConnectorProposal(
+          fixture.dataRoot,
+          ctx,
+          { entryId, endpoint, workspaceId: fixture.workspaceId, declaration },
+          unlockState
+        )
+      );
+      if (review.catalogRevision === null || review.policyWrites === null)
+        throw new Error('Server review unavailable.');
       const { versionDigest } = await serverOps['administration.connector-stage'](
         {
           catalogScope: scope,
           entryId,
-          expectedRevision: 0,
+          declaration,
           requestId: randomUUID(),
-          declaration: {
-            kind: 'http-openapi',
-            authentication,
-            connectionFields: [{ name: 'org', required: true, maxLength: 64 }],
-            actions: [
-              {
-                id: 'list_issues',
-                purpose: 'List issues',
-                effect: 'read',
-                objectType: 'Issue',
-                targets: ['org'],
-                dataClass: 'workspace',
-                openapi: {
-                  method: 'GET',
-                  path: '/orgs/{org}/issues',
-                  parameters: [
-                    { name: 'org', in: 'path', required: true, schema: { connectionField: 'org' } },
-                  ],
-                  response: {
-                    successStatus: [200],
-                    schema: {
-                      type: 'object',
-                      properties: { ok: { type: 'boolean' } },
-                      required: ['ok'],
-                    },
-                  },
-                },
-              },
-            ],
-          },
+          expectedRevision: review.catalogRevision,
+          expectedPolicyWrites: review.policyWrites,
+          expectedProposalDigest: review.proposalDigest,
+          proposedEndpoint: endpoint,
         },
         makeServerContext(admin)
       );
-      const destination = 'https://issues.example.org';
       const { referenceId } = await runVaultServer((ctx) =>
         secretCreate(
           { requestId: randomUUID(), material: randomUUID(), destinations: [destination] },

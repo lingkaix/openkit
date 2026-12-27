@@ -33,7 +33,9 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { type ImageEnvironment, resolveNativeEnvironment } from './native-environment.js';
+import { inspectGeneralConnectorGrant } from './team-tool-credentials.js';
 import { readTeamToolSupply } from './team-tools.js';
 import { type WorkerSandboxPolicy, workerSandboxPolicy } from './worker-sandbox-policy.js';
 import {
@@ -64,24 +66,54 @@ export interface WorkerSupply {
 export async function readWorkerConnectorSupply(
   dataRoot: string,
   workspaceId: string,
+  selected: readonly string[],
+  vault: VaultUnlockState | undefined,
   signal?: AbortSignal
 ): Promise<NonNullable<AgentEnvironmentPackage['supply']['connectors']>> {
+  if (!selected.length) return [];
+  const unavailable = () =>
+    new OperationError(
+      'worker_connector_unavailable',
+      'The Agent cannot use its selected Server connectors. Ask an administrator to review the setup.',
+      409
+    );
+  if (new Set(selected).size !== selected.length) throw unavailable();
   const catalog = await readServerCatalogOffMain(dataRoot, CORE_CALLER, signal, {
     confirmedTargetKinds: ['connector'],
   });
   const entries = catalog.connectors?.entries ?? [];
   const versions = catalog.connectors?.versions ?? [];
   const pins: NonNullable<AgentEnvironmentPackage['supply']['connectors']> = [];
-  for (const entry of entries) {
+  for (const id of selected) {
+    const matching = entries.filter((entry) => entry.id === id);
+    const entry = matching[0];
+    if (matching.length !== 1 || !entry || entry.removed || !entry.currentDigest)
+      throw unavailable();
     const binding = entry.binding;
-    if (!binding?.enabled || !entry.currentDigest) continue;
-    if (!isGeneralConnectorConnection(binding.connection)) continue;
-    if (!binding.connection.audiences.workers) continue;
-    if (!binding.connection.workspaceIds.includes(workspaceId)) continue;
-    const versionRecord = versions.find(
-      (version) => version.entryId === entry.id && version.digest === entry.currentDigest
+    if (
+      !binding?.enabled ||
+      !isGeneralConnectorConnection(binding.connection) ||
+      !binding.connection.workspaceIds.includes(workspaceId)
+    )
+      throw unavailable();
+    const records = versions.filter(
+      (version) => version.entryId === id && version.digest === entry.currentDigest
     );
-    if (!versionRecord || !isGeneralConnectorDeclaration(versionRecord.declaration)) continue;
+    const record = records[0];
+    if (records.length !== 1 || !record || !isGeneralConnectorDeclaration(record.declaration))
+      throw unavailable();
+    const grant = await inspectGeneralConnectorGrant(
+      dataRoot,
+      vault,
+      {
+        key: { scope: { kind: 'server' }, entryId: id },
+        version: entry.currentDigest,
+        connection: binding.connection,
+        authentication: record.declaration.authentication,
+      },
+      'workers'
+    );
+    if (!grant.usable) throw unavailable();
     pins.push({
       scope: 'server',
       entryId: entry.id,
@@ -102,6 +134,7 @@ export async function readWorkerSupply(
   owner: {
     readonly dataRoot: string;
     readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+    readonly vault?: VaultUnlockState | undefined;
   },
   run: {
     readonly workspaceId: string;
@@ -199,7 +232,13 @@ export async function readWorkerSupply(
 
   const selected = (manifest.mcp ?? []).map(({ id }) => id);
   const teamServers = await readTeamToolSupply(dataRoot, workspaceId, selected, signal);
-  const connectors = await readWorkerConnectorSupply(dataRoot, workspaceId, signal);
+  const connectors = await readWorkerConnectorSupply(
+    dataRoot,
+    workspaceId,
+    manifest.connectors ?? [],
+    owner.vault,
+    signal
+  );
   const config = owner.runtimeConfig.current();
   const policy = workerSandboxPolicy(
     manifest,

@@ -198,6 +198,7 @@ The following table mirrors the required features in the shared registry. The re
 | --- | --- | --- |
 | `runtime.evidence.v1` | active | Runtime evidence retains execution outcomes, backend summaries, and evidence bundle linkage. |
 | `worker.runtime-provenance.v1` | active | Worker runtime provenance links admitted Agent Environment Packages to retained transcript evidence. |
+| `openkit.agent-connectors.v1` | active | The base Agent configuration selects Server connectors by distinct entry IDs. |
 | `worker.harness-login.v1` | active | Workspace-bound Codex Login requirements and harness Login execution require explicit reader support. |
 | `evidence.bundle.v1` | active | Evidence bundles retain exact lineage, content digests, retention, sensitivity, and import disposition. |
 | `gateway.routing.v1` | active | Gateway logical models support layered routes (concrete or nested logical members, empty or shipped tier routes) and explicit per-layer routing strategies without autoFailover. |

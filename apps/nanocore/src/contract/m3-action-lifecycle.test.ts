@@ -45,13 +45,15 @@ import { cancelTurn, createThread, createTurn, endTurn } from '../history/work-h
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { createOperationEngine } from '../operation-invocation.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { workerEntry } from '../runtime/worker-operation-entry.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { copyRoot, disposeCores, seedTeam } from '../test-support/core-process.js';
+import { seedActionRequesters } from '../test-support/action-requester.js';
+import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**
@@ -175,10 +177,10 @@ function makeDeclaration(options: {
 let server: Server;
 let serverUrl: string;
 const serverState: SyntheticServerState = { mode: 'ok', calls: [] };
-let team: Awaited<ReturnType<typeof seedTeam>>;
+let team: Awaited<ReturnType<typeof seedActionRequesters>>;
 
 beforeAll(async () => {
-  team = await seedTeam();
+  team = await seedActionRequesters();
   server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -922,8 +924,10 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       connectorExchange: loopbackExchange,
     });
     const pendingRequestId = randomUUID();
+    const invoke = createOperationEngine({ 'action.call': actionCalls.call }, admissionOwner);
     await expect(
-      actionCalls.call(
+      invoke(
+        'action.call',
         {
           workspaceId: team.workspaceId,
           key: writeKey,
@@ -933,14 +937,9 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
           arguments: { projectId: 'proj-1', title: 'Needs consent', ifMatch: '"v1"' },
         },
         {
-          kind: 'public',
-          actor: { kind: 'session', userId: team.member.userId, sessionId: 'ses_consent' },
-          actorRef: { kind: 'user', id: team.member.userId },
-          caller: { kind: 'user', userId: team.member.userId, isDeploymentAdministrator: false },
+          ...team.requester(team.member.userId),
           delivery: 'model',
-          ingress: 'http',
-          approvalRequirement: { policyWrites: 0, conditions: [] },
-        } as unknown as AdmittedOperationContext
+        }
       )
     ).rejects.toMatchObject({ code: 'approval_required' });
     expect(serverState.calls.length).toBe(callsAtStart);
@@ -1084,8 +1083,26 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
 
+    // A selected but ineligible entry refuses the entire setup, even after an eligible one.
+    for (const selected of [
+      ['people-only-tracker'],
+      ['worker-pinned-tracker', 'people-only-tracker'],
+      ['worker-pinned-tracker', 'missing-tracker'],
+      ['worker-pinned-tracker', 'worker-pinned-tracker'],
+    ]) {
+      await expect(
+        readWorkerConnectorSupply(dataRoot, team.workspaceId, selected, undefined)
+      ).rejects.toMatchObject({ code: 'worker_connector_unavailable', status: 409 });
+    }
+    expect(await readWorkerConnectorSupply(dataRoot, team.workspaceId, [], undefined)).toEqual([]);
+
     // Real production supply producer selects ONLY the Worker-enabled connector with exact version & bindingRevision.
-    const producedPins = await readWorkerConnectorSupply(dataRoot, team.workspaceId);
+    const producedPins = await readWorkerConnectorSupply(
+      dataRoot,
+      team.workspaceId,
+      ['worker-pinned-tracker'],
+      undefined
+    );
     expect(producedPins).toEqual([
       {
         scope: 'server',
