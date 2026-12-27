@@ -283,24 +283,7 @@ export function insertOpenKitAccessTokenRecordInTx(
   tx: StorageWriteTx,
   input: InsertOpenKitAccessTokenRecordInput
 ): OpenKitAccessTokenRecord {
-  const runSubject: ControlAccessTokenRunSubject | null = input.runSubject
-    ? ControlAccessTokenRunSubjectSchema.parse(input.runSubject)
-    : null;
-  if (runSubject) {
-    if (
-      input.scope !== 'workspace' ||
-      input.workspaceIds.length !== 0 ||
-      input.principalRef ||
-      input.ownerUserId !== runSubject.responsibleUserId ||
-      input.issuerRef?.kind !== 'user' ||
-      input.issuerRef.id !== runSubject.responsibleUserId
-    ) {
-      throw new Error('Invalid run credential binding.');
-    }
-  }
-  const binding = runSubject
-    ? { scope: 'workspace' as const, workspaceIds: [] }
-    : normalizeOpenKitAccessTokenScope(input.scope, input.workspaceIds);
+  const binding = normalizeOpenKitAccessTokenScope(input.scope, input.workspaceIds);
   const issuerRef =
     input.issuerRef == null ? null : ControlAccessTokenIssuerRefSchema.parse(input.issuerRef);
   const principalRef =
@@ -324,7 +307,7 @@ export function insertOpenKitAccessTokenRecordInTx(
         predecessor_token_id,
         issuer_ref_json,
         principal_ref_json, run_subject_json
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)`,
     input.tokenId,
     input.tokenHash,
     input.ownerUserId,
@@ -335,8 +318,7 @@ export function insertOpenKitAccessTokenRecordInTx(
     input.expiresAt,
     input.predecessorTokenId ?? null,
     issuerRef === null ? null : JSON.stringify(issuerRef),
-    principalRef === null ? null : JSON.stringify(principalRef),
-    runSubject === null ? null : JSON.stringify(runSubject)
+    principalRef === null ? null : JSON.stringify(principalRef)
   );
   const record = getOpenKitAccessTokenRecordInTx(tx, input.tokenId);
   if (!record) {

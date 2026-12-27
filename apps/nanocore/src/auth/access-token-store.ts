@@ -96,7 +96,6 @@ export interface InsertOpenKitAccessTokenRecordInput {
   readonly predecessorTokenId?: string | null;
   readonly issuerRef?: ControlAccessTokenIssuerRef | null;
   readonly principalRef?: ControlAccessTokenPrincipalRef | null;
-  readonly runSubject?: ControlAccessTokenRunSubject;
 }
 
 /** Current non-secret deployment-administrator authority proved from durable Token state. */

@@ -15,12 +15,19 @@ export interface CompiledServerUserProhibition {
   readonly expandedOperations: readonly string[];
 }
 
+/** Pre-indexed active Workspace Action condition or external-write exception for O(1) lookup. */
+export interface CompiledIndexedPermission {
+  readonly statement: z.infer<typeof PolicyPermissionV1Schema>;
+  readonly notAfterMs: number | null;
+}
+
 /**
  * Static compilation index built once per immutable validated Policy document revision.
  *
  * Holds only static facts derived from the frozen document (exposure switches, pre-filtered user
- * prohibitions indexed by operation, author/human IDs, and lazy canonical digest). Live checks
- * (author authority, anchor state, expiry clock, admission snapshot) always run fresh per call.
+ * prohibitions indexed by operation, Workspace Action conditions, external-write exceptions,
+ * author/human IDs, and lazy canonical digest). Live checks (author authority, anchor state,
+ * expiry clock, admission snapshot) always run fresh per call.
  */
 export interface CompiledPolicyDocument {
   readonly document: PolicyDocumentV1;
@@ -31,6 +38,10 @@ export interface CompiledPolicyDocument {
     string,
     readonly CompiledServerUserProhibition[]
   >;
+  /** Active Workspace-anchored human Action conditions keyed by `${workspaceId}\0${action}`. */
+  readonly workspaceActionConditions: ReadonlyMap<string, readonly CompiledIndexedPermission[]>;
+  /** Active external-action write exceptions keyed by `${workspaceId}\0${origin}\0${connectionId}\0${actionId}\0${actionVersion}`. */
+  readonly externalActionWriteExceptions: ReadonlyMap<string, readonly CompiledIndexedPermission[]>;
   readonly authorIds: readonly string[];
   readonly referencedHumanIds: readonly string[];
   /** Computed lazily once on first digest read for this immutable frozen document. */
@@ -59,6 +70,8 @@ function compilePolicyDocumentIndex(document: PolicyDocumentV1): CompiledPolicyD
   let hasActiveStatements = false;
   const serverUserProhibitions: CompiledServerUserProhibition[] = [];
   const byOperation = new Map<string, CompiledServerUserProhibition[]>();
+  const workspaceActionConditions = new Map<string, CompiledIndexedPermission[]>();
+  const externalActionWriteExceptions = new Map<string, CompiledIndexedPermission[]>();
   const authors = new Set<string>();
   const referencedHumans = new Set<string>();
 
@@ -111,6 +124,64 @@ function compilePolicyDocumentIndex(document: PolicyDocumentV1): CompiledPolicyD
         bucket.push(compiled);
       }
     }
+    if (
+      statement.kind === 'permission' &&
+      statement.state === 'active' &&
+      statement.grant.kind === 'ordinary' &&
+      statement.authority.kind === 'human' &&
+      statement.author.kind === 'human' &&
+      statement.lifetime.anchor.owner.kind === 'workspace' &&
+      statement.lifetime.anchor.kind === 'workspace' &&
+      statement.lifetime.anchor.id === statement.lifetime.anchor.owner.workspaceId
+    ) {
+      const workspaceId = statement.lifetime.anchor.owner.workspaceId;
+      const notAfterMs =
+        statement.lifetime.notAfter !== undefined ? Date.parse(statement.lifetime.notAfter) : null;
+      const indexed: CompiledIndexedPermission = { statement, notAfterMs };
+      if (statement.effect === 'prohibit' || statement.effect === 'require_approval') {
+        for (const action of statement.scope.actions) {
+          if (
+            action !== 'action.discover' &&
+            action !== 'action.read' &&
+            action !== 'action.execute'
+          )
+            continue;
+          const key = `${workspaceId}\0${action}`;
+          let bucket = workspaceActionConditions.get(key);
+          if (!bucket) {
+            bucket = [];
+            workspaceActionConditions.set(key, bucket);
+          }
+          bucket.push(indexed);
+        }
+      } else if (
+        statement.effect === 'allow' &&
+        statement.author.id === statement.authority.userId &&
+        statement.lifetime.uses === undefined &&
+        statement.scope.actions.length === 1 &&
+        statement.scope.actions[0] === 'action.execute' &&
+        statement.scope.subjects.length > 0 &&
+        statement.scope.subjects.every((subject) => subject.kind === 'human') &&
+        statement.scope.resources.length === 1
+      ) {
+        const resource = statement.scope.resources[0];
+        if (resource?.kind === 'external-action' && resource.workspaceId === workspaceId) {
+          const key = [
+            workspaceId,
+            resource.actionOrigin,
+            resource.connectionId,
+            resource.actionId,
+            resource.actionVersion,
+          ].join('\0');
+          let bucket = externalActionWriteExceptions.get(key);
+          if (!bucket) {
+            bucket = [];
+            externalActionWriteExceptions.set(key, bucket);
+          }
+          bucket.push(indexed);
+        }
+      }
+    }
   }
 
   return {
@@ -119,6 +190,8 @@ function compilePolicyDocumentIndex(document: PolicyDocumentV1): CompiledPolicyD
     hasActiveStatements,
     serverUserProhibitions,
     serverUserProhibitionsByOperation: byOperation,
+    workspaceActionConditions,
+    externalActionWriteExceptions,
     authorIds: [...authors],
     referencedHumanIds: [...referencedHumans],
   };
