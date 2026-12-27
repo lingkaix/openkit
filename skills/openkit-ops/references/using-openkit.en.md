@@ -62,7 +62,7 @@ Read `thread.dashboard` for `taskInputs`: each `{ itemId, objective }` summarize
 
 - Use Chat Mode for a lightweight answer that does not need delegated execution or a negotiated plan.
 - Use Task Mode for one bounded delegated task that needs worker execution but not plan negotiation.
-- Goal work uses a living board of cards, human delegation on the Goal, optional board change proposals, and completion acceptance through Pending Requests; the Coordinator dispatches ordinary Tasks within the active delegation through the shared operations, and card edits do not steer a running worker.
+- Goal work uses a living board of cards, human delegation on the Goal, board change proposals, and completion acceptance through Pending Requests; the Coordinator dispatches ordinary Tasks within the active delegation through the shared operations, and card edits do not steer a running worker.
 
 Do not promote work to a heavier mode merely because that mode exists. Let NanoCore report when an accepted handoff or transition is required.
 
@@ -85,7 +85,7 @@ Use `usage.read` for durably recorded model usage; process-local diagnostics are
 A Task marked `completed` means its bounded Worker Turn ended normally. Check the reply, outputs, verification evidence and remaining blockers against your requested outcome. The label alone does not prove the objective, Artifact acceptance or an external effect succeeded. The label alone does not authorize another Turn. Further standalone work needs an authorized follow-up; delivery of an existing pending-request outcome retains its own admission rules.
 
 1. Search and describe the required operation when its contract is not already known.
-2. Goal work uses a living board, human delegation on the Goal, optional board change proposals, and completion acceptance through Pending Requests; the Coordinator dispatches ordinary Tasks within the active delegation through the shared operations, and card edits do not steer a running worker.
+2. Goal work uses a living board, human delegation on the Goal, board change proposals, and completion acceptance through Pending Requests; the Coordinator dispatches ordinary Tasks within the active delegation through the shared operations, and card edits do not steer a running worker.
 3. Invoke one operation with its described input.
 4. Re-read the thread, mode state, Action Center, artifacts, and evidence.
 5. Explain the durable result and any pending human decision.

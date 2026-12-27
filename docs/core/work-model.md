@@ -265,7 +265,8 @@ The current default workflow setup is:
 Goal Mode
   + a living board of cards and human delegation on the Goal
   + ordinary Tasks admitted within that delegation
-  + optional board change proposals and completion acceptance
+  + board change proposals for what lies outside that delegation
+  + completion only by a person's acceptance
   + Action Center projections for human attention
   + artifacts and evidence bundles
   + remote MCP guide as an entry. See Remote MCP Loop Projection.
@@ -273,7 +274,7 @@ Goal Mode
 
 This setup is recommended when the user wants reviewable worker-agent work without custom workflow configuration.
 
-The built-in default setup combines a living board of cards and human delegation on a Goal, ordinary Tasks admitted within that delegation, optional board change proposals, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). Granting delegation on the Goal does not require a separate approval of each Task, and work starts without upfront plan approval; sensitive external effects and board changes configured for human approval still require their own decisions.
+The built-in default setup combines a living board of cards and human delegation on a Goal, ordinary Tasks admitted within that delegation, board change proposals, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). The delegation is a person's decision, and no Task starts without it. A Task inside it needs no approval of its own. A change outside it, the completion of the Goal and each external effect that Policy reserves still need their own decision.
 
 That setup is a recommended composition of Core workflow mechanisms, not the definition of Agent Workflow itself.
 
