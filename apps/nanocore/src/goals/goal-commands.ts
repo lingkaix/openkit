@@ -66,6 +66,7 @@ import {
 } from '../storage/storage-caller.js';
 import { recordAgentDeliveryInTx } from '../turns/agent-delivery-operations.js';
 import {
+  activeGoalDecisionsInTx,
   checkGoalBoard,
   hasCardRelationViolation,
   nextCardSummaryOrderInTx,
@@ -153,6 +154,8 @@ const goalRead = lookup.extend({
   outputThreadId: ThreadIdSchema.optional(),
   inputAt: z.strictObject({ cardId: id, revision }).optional(),
 });
+const decisionLookup = lookup.extend({ goalId: id, outputThreadId: ThreadIdSchema });
+const decisionView = z.array(GoalEntryPayloadSchema.options[1].extend({ itemId: id }));
 const requestLookup = z.strictObject({
   ...scope,
   threadId: ThreadIdSchema,
@@ -2117,6 +2120,43 @@ export const goalOperations = defineOwnerStorageOperations('History', {
         input.inputAt,
         input.outputThreadId
       ),
+  },
+  decisions: {
+    kind: 'read',
+    op: 'history.goal.decisions',
+    families: ['workspace'],
+    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => decisionLookup.parse(payload),
+    validateOutput: (value: unknown) => decisionView.parse(value),
+    authorize: (ctx: StorageReadContext, input: Lookup) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: ({ tx }: StorageReadContext, input: z.output<typeof decisionLookup>) => {
+      const { workspaceId, goalId, threadId, caller, outputThreadId } = input;
+      const owner = { kind: 'workspace' as const, workspaceId };
+      const output = readThreadRow(tx, owner, outputThreadId)?.thread;
+      if (
+        !visibleGoal(tx, input, caller) ||
+        !output ||
+        !mayReadThreadRecord(output, caller) ||
+        (output.id !== threadId &&
+          (output.threadSource !== 'conversation' || output.parentThreadId !== threadId))
+      )
+        throw new StorageOperationRefusalError('not_found');
+      const visible = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
+        (id) => {
+          const source = readThreadRow(tx, owner, id)?.thread;
+          return source && mayUseThreadForDestination(source, caller, { output });
+        }
+      );
+      if (!visible.includes(threadId)) throw new StorageOperationRefusalError('not_found');
+      // Goal Thread entries are ordered by admission. Put new directions before Task decisions.
+      return activeGoalDecisionsInTx(tx, workspaceId, goalId, visible)
+        .reverse()
+        .sort((a, b) => Number(b.threadId === threadId) - Number(a.threadId === threadId))
+        .flatMap(({ id, goalEntry }) =>
+          goalEntry?.kind === 'decision' ? [{ ...goalEntry, itemId: id }] : []
+        );
+    },
   },
   check: {
     kind: 'read',

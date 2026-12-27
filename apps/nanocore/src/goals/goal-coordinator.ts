@@ -16,6 +16,7 @@ import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { createOperationTool } from '../internal-agents/operation-tool.js';
+import { activeGoalRules, readNotebookPages } from '../knowledge/notebook-pages.js';
 import { type AdmissionReaders, workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
@@ -139,6 +140,53 @@ export function createGoalCoordinator(
     );
   }
 
+  /** Both Coordinator inputs use the Worker selectors with the actual receiving Thread. */
+  async function guidance(
+    { workspaceId, threadId, goalId }: Pick<GoalTurn, 'workspaceId' | 'threadId' | 'goalId'>,
+    outputThreadId: string,
+    caller: StorageCaller,
+    signal: AbortSignal
+  ) {
+    const readRules = async (reader: StorageCaller) =>
+      activeGoalRules(
+        await readNotebookPages(
+          { ...workspaceHistory(dataRoot, workspaceId, reader), signal },
+          outputThreadId,
+          goalId
+        ),
+        goalId
+      );
+    const rules = (await readRules(caller)).map(({ id, content, contentDigest }) => ({
+      pageId: id,
+      content,
+      contentDigest,
+    }));
+    const activeDecisions = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
+      goalOperations.ops.decisions,
+      { workspaceId, threadId, goalId, outputThreadId, caller },
+      { signal }
+    );
+    return {
+      input: { activeDecisions, rules },
+      assertRules: async (reader: StorageCaller) => {
+        const current = new Map(
+          (await readRules(reader)).map((page) => [page.id, page.contentDigest])
+        );
+        if (
+          current.size !== rules.length ||
+          rules.some((rule) => current.get(rule.pageId) !== rule.contentDigest)
+        ) {
+          throw new OperationError(
+            'revision_conflict',
+            'The Goal Rules changed during this Turn.',
+            409
+          );
+        }
+      },
+    };
+  }
+
   async function answer(goal: GoalTurn, actor: Actor, run: AssistantRun) {
     const { workspaceId, threadId, turnId } = goal;
     const { signal } = run;
@@ -202,7 +250,8 @@ export function createGoalCoordinator(
       .sort(
         (a, b) => Number(b.source.actor.kind === 'user') - Number(a.source.actor.kind === 'user')
       );
-    const text = JSON.stringify({ ...view, deliveredMessages });
+    const context = await guidance(goal, threadId, reader, signal);
+    const text = JSON.stringify({ ...context.input, ...view, deliveredMessages });
     return answerWithModel(services, gateway, run, {
       name: NAME,
       actorRef: { kind: 'user', id: actor.userId },
@@ -246,7 +295,9 @@ export function createGoalCoordinator(
       ],
       limits: LIMITS,
       assertCurrent: async () => {
-        await requireRunning(goal, await currentReader(actor, workspaceId, reader));
+        const current = await currentReader(actor, workspaceId, reader);
+        await requireRunning(goal, current);
+        await context.assertRules(current);
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code
@@ -444,7 +495,14 @@ export function createGoalCoordinator(
       { workspaceId, threadId: goalThreadId, goalId, caller, outputThreadId: conversationThreadId },
       { signal }
     );
+    const context = await guidance(
+      { workspaceId, threadId: goalThreadId, goalId },
+      conversationThreadId,
+      caller,
+      signal
+    );
     const promptPayload = JSON.stringify({
+      ...context.input,
       mode: 'human-conversation',
       conversationThreadId,
       personMessage: userMessage,
@@ -497,7 +555,7 @@ export function createGoalCoordinator(
       ),
       limits: LIMITS,
       assertCurrent: async () => {
-        await currentReader(actor, workspaceId, caller);
+        await context.assertRules(await currentReader(actor, workspaceId, caller));
       },
       refusalOf: (error) =>
         error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code
