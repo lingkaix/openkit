@@ -12,7 +12,7 @@ import {
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { page } from '../test-support/workspace-content.js';
 import {
@@ -111,6 +111,7 @@ async function asker() {
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
   const turn = await startPrivateTurn(scope, userId);
   return {

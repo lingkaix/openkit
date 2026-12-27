@@ -858,16 +858,10 @@ function gateReadCallerForContext(
 }
 
 function historyCallerForContext(
-  owner: AuthorityDataRoot,
+  _owner: AuthorityDataRoot,
   context: AdmittedOperationContext
 ): StorageCaller {
-  if (context.kind === 'worker') return CORE_CALLER;
-  const actor = publicOperationActor(context);
-  return {
-    kind: 'user',
-    userId: actor.userId,
-    isDeploymentAdministrator: isCurrentDeploymentAdministrator(owner, actor),
-  };
+  return context.kind === 'worker' ? CORE_CALLER : context.caller;
 }
 
 /** Returns a fixed typed refusal without publishing captured input or backend exception content. */

@@ -7175,7 +7175,29 @@ export function createWorkerTurnRunner(deps: {
       if (isTurnTerminalStatus(storedTurn.status)) {
         return;
       }
-      const input = await readWorkerInput(history, storedTurn);
+      const reader = await readerOf(
+        { dataRoot, runtimeConfig },
+        {
+          workspaceId: turn.workspaceId,
+          turn: storedTurn,
+          agentId: storedTurn.agentId ?? 'agent_codex_host',
+          launchId: start.requestId,
+          packageSnapshotId: start.requestId,
+          requestId: start.requestId,
+          authority: {
+            workspaceId: turn.workspaceId,
+            triggerActor: storedTurn.triggerActor,
+            credentialRef: start.credential,
+            serverAdminTokenId: start.serverAdminTokenId,
+          },
+        }
+      );
+      const readerHistory = workspaceHistory(dataRoot, turn.workspaceId, reader.caller);
+      const input = await readWorkerInput(
+        readerHistory,
+        storedTurn,
+        reader.isOwnOpen ? readerHistory : history
+      );
       if (!input) {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
@@ -7716,7 +7738,35 @@ export function createWorkerTurnRunner(deps: {
                 }
                 const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
                 const storedTurn = await getTurn(history, row.turnId);
-                const input = await readWorkerInput(history, storedTurn);
+                const parsedCredential = attempt.credentialRefJson
+                  ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
+                  : null;
+                const parsedStorageChoice = attempt.workerStorageChoiceJson
+                  ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
+                  : null;
+                const reader = await readerOf(
+                  { dataRoot, runtimeConfig },
+                  {
+                    workspaceId: row.workspaceId,
+                    turn: storedTurn,
+                    agentId: storedTurn.agentId ?? 'agent_codex_host',
+                    launchId: attempt.launchId,
+                    packageSnapshotId: attempt.inputRef,
+                    requestId: attempt.requestId,
+                    authority: {
+                      workspaceId: row.workspaceId,
+                      triggerActor: storedTurn.triggerActor,
+                      credentialRef: parsedCredential,
+                      serverAdminTokenId: attempt.serverAdminTokenId,
+                    },
+                  }
+                );
+                const readerHistory = workspaceHistory(dataRoot, row.workspaceId, reader.caller);
+                const input = await readWorkerInput(
+                  readerHistory,
+                  storedTurn,
+                  reader.isOwnOpen ? readerHistory : history
+                );
                 if (!input) {
                   throw new OperationError(
                     'recovery_required',
@@ -7724,12 +7774,6 @@ export function createWorkerTurnRunner(deps: {
                     409
                   );
                 }
-                const parsedCredential = attempt.credentialRefJson
-                  ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
-                  : null;
-                const parsedStorageChoice = attempt.workerStorageChoiceJson
-                  ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
-                  : null;
                 const claim: WorkerTurnClaim = {
                   status: 'claimed',
                   queueEntryId: attempt.queueEntryId,

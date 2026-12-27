@@ -77,7 +77,8 @@ export interface WorkerInput {
  */
 export async function readWorkerInput(
   scope: WorkspaceHistoryScope,
-  { id: turnId, threadId, agentId, items, fileInputs }: Turn
+  { id: turnId, threadId, agentId, items, fileInputs }: Turn,
+  outcomesScope: WorkspaceHistoryScope = scope
 ): Promise<WorkerInput | null> {
   const target = (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>;
   const client = getCoreStorageClient(scope.dataRoot);
@@ -85,8 +86,8 @@ export async function readWorkerInput(
     client.read(
       target,
       turnCommandOperations.ops.outcomes,
-      { owner: scope.owner, caller: scope.caller, threadId, turnId },
-      { signal: scope.signal }
+      { owner: outcomesScope.owner, caller: outcomesScope.caller, threadId, turnId },
+      { signal: outcomesScope.signal }
     ),
     client.read(
       target,
@@ -181,9 +182,11 @@ export async function recordInputConsumed(
   scope: WorkspaceHistoryScope,
   turn: Turn,
   submission: Submission,
-  report: { readonly submissionId: string; readonly inputDigest: string }
+  report: { readonly submissionId: string; readonly inputDigest: string },
+  inputScope: WorkspaceHistoryScope = scope,
+  outcomesScope: WorkspaceHistoryScope = inputScope
 ): Promise<void> {
-  const input = await readWorkerInput(scope, turn);
+  const input = await readWorkerInput(inputScope, turn, outcomesScope);
   const occurrenceIds = input?.queuedDeliveryOccurrenceIds ?? [];
   const expectsReceipt =
     input !== null && (input.outcomesDigest !== null || occurrenceIds.length > 0);
@@ -212,7 +215,7 @@ export async function recordInputConsumed(
       agentDeliveryOperations.ops.markConsumed,
       {
         workspaceId: scope.owner.workspaceId,
-        caller: scope.caller,
+        caller: inputScope.caller,
         recipientThreadId: turn.threadId,
         recipientTurnId: turn.id,
         occurrenceIds: [...occurrenceIds],

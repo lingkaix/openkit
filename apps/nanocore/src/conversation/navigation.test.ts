@@ -9,7 +9,7 @@ import { openThread } from '../history/thread-commands.js';
 import { markItemsSeen } from '../history/thread-read-receipts.js';
 import { getTurn, workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
@@ -100,6 +100,7 @@ async function arrange() {
       kind: 'user',
       userId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     });
   const core = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   return {
@@ -201,7 +202,12 @@ it.each([
     const { items } = await getTurn(as(OWNER), turnId);
     await markItemsSeen(
       fixture.dataRoot,
-      { kind: 'user', userId: OWNER, isDeploymentAdministrator: false },
+      {
+        kind: 'user',
+        userId: OWNER,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
       { workspaceId: fixture.workspaceId, threadId, itemIds: items.map(({ id }) => id) }
     );
     expect(await list()).toMatchObject([{ unreadCount: sample.unread === null ? null : 0 }]);

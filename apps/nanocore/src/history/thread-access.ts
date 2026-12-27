@@ -292,24 +292,28 @@ export async function closedThreadsOf(
   entry: ThreadAccessEntry,
   workspaceIds: readonly string[],
   worker?: WorkerAgent | null
-): Promise<ClosedThreads | undefined> {
+): Promise<ClosedThreads> {
   const threadIds: string[] = [];
   const restrictedThreadIds: string[] = [];
+  const restrictedBoundaries: Record<string, readonly string[]> = {};
   const unreadable: string[] = [];
   for (const workspaceId of workspaceIds) {
     const managed = managedThreadIds(owner, workspaceId);
     if (!managed) unreadable.push(workspaceId);
     if (!managed?.length) continue;
+    const managedSet = new Set(managed);
     const history = workspaceHistory(owner.dataRoot, workspaceId, CORE_CALLER);
     for (const audience of await listThreadFamilyAudiences(history, managed)) {
-      restrictedThreadIds.push(audience.thread.id);
+      const id = audience.thread.id;
+      restrictedThreadIds.push(id);
+      restrictedBoundaries[id] = [id, ...audience.ancestorThreadIds].filter((candidate) =>
+        managedSet.has(candidate)
+      );
       if (!mayUseThread(owner, entry, workspaceId, audience, 'thread.read', worker))
-        threadIds.push(audience.thread.id);
+        threadIds.push(id);
     }
   }
-  return restrictedThreadIds.length || unreadable.length
-    ? { threadIds, restrictedThreadIds, workspaceIds: unreadable }
-    : undefined;
+  return { threadIds, restrictedThreadIds, workspaceIds: unreadable, restrictedBoundaries };
 }
 
 /** Threads that have a boundary of their own in the Policy of a Workspace; null if it cannot be read. */

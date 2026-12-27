@@ -11,7 +11,7 @@ import {
   workspaceHistory,
 } from '../history/work-history.js';
 import { cancelTurn, createTurn, endTurn, updateThread } from '../history/work-history-writes.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -30,6 +30,7 @@ const as = (userId: string) =>
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
 const core = () => workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
 const from = (userId: string) => ({

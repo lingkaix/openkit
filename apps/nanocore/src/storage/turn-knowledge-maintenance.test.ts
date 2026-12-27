@@ -20,13 +20,14 @@ import {
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = {
   kind: 'user' as const,
   userId: 'usr_00000000-0000-7000-8000-000000000001',
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 };
 
 let fixture: StorageFixture;

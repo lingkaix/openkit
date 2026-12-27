@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { getTurn, getTurnKnowledge, workspaceHistory } from '../history/work-history.js';
 import { endTurn, recordTurn } from '../history/work-history-writes.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 /* A Turn names what it was given of Knowledge. What nobody knows never reads as nothing given. */
@@ -12,6 +12,7 @@ const OWNER = {
   kind: 'user' as const,
   userId: 'usr_00000000-0000-7000-8000-000000000001',
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 };
 
 let fixture: StorageFixture;

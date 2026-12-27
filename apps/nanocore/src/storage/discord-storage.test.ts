@@ -15,13 +15,18 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createTurn } from '../history/work-history-writes.js';
 import { attentionStorage } from '../notifications/attention.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const userId = allocateEntityId('usr');
 const otherId = allocateEntityId('usr');
-const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+const caller = {
+  kind: 'user' as const,
+  userId,
+  isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
+};
 const externalAccountId = '4100';
 const ops = discordStorage.ops;
 const notifications = attentionStorage.ops;
@@ -45,6 +50,7 @@ it('A-IDN-13: revocation after admission fences the Gate write and a previously 
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
   const { id: threadId } = await openThread(history, {
     actor,

@@ -165,13 +165,7 @@ export function createResourcePolicyOperationImplementations(
             policyVersionId: 'resource-policy',
           },
         };
-        const historyCaller: StorageCaller = worker
-          ? CORE_CALLER
-          : {
-              kind: 'user',
-              userId: responsibleUserId,
-              isDeploymentAdministrator: isAdmin,
-            };
+        const historyCaller: StorageCaller = worker ? CORE_CALLER : context.caller;
         const origin = worker
           ? { kind: 'worker' as const, lineage: context.lineage }
           : {

@@ -14,7 +14,7 @@ import {
   createWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { openWorkspaceDbBesideCore } from './test-support/databases-beside-core.js';
 
 const owner = 'usr_00000000-0000-7000-8000-000000000001';
@@ -32,7 +32,12 @@ async function worker() {
   const { dataRoot, workspaceId } = fixture;
   const context = (userId: string) =>
     ({
-      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      caller: {
+        kind: 'user',
+        userId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
       scope: { kind: 'workspace', workspaceId },
     }) as AdmittedOperationContext;
   const { id: threadId } = await openThread(
