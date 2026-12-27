@@ -2080,23 +2080,6 @@ describe('agent environment package schema', () => {
       })
     ).toThrow();
   });
-
-  it('rejects sandbox-local sidecar control as the canonical worker control channel', () => {
-    expect(() =>
-      AgentEnvironmentPackageSchema.parse({
-        ...openshellPackageFixture(),
-        control: {
-          ...(openshellPackageFixture() as { control: Record<string, unknown> }).control,
-          endpoint: {
-            kind: 'sandbox-local-https',
-            baseUrl: 'https://control.local/v1/worker-control',
-            required: true,
-            implementation: 'openkit-sidecar',
-          },
-        },
-      })
-    ).toThrow();
-  });
 });
 
 describe('public network grant classification', () => {

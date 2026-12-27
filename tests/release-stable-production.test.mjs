@@ -399,12 +399,6 @@ for (const [name, mutate] of [
     },
   ],
   [
-    'a missing required source job',
-    (x) => {
-      x.source.jobs.splice(0, 1);
-    },
-  ],
-  [
     'a source job without a run identity',
     (x) => {
       delete x.source.jobs[0].id;

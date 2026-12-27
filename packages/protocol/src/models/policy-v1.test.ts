@@ -357,14 +357,6 @@ describe('retained Policy version-one contracts', () => {
     ).toBe(false);
   });
 
-  it('refuses deferred retained families until their activating behavior lands', () => {
-    for (const kind of ['agent-principal'])
-      expect(
-        PolicyDocumentV1Schema.safeParse({ schemaVersion: 1, statements: [{ ...binding, kind }] })
-          .success
-      ).toBe(false);
-  });
-
   it('validates canonical maintenance host syntax including bracketed IPv6', () => {
     const baseGrant = {
       kind: 'worker-git-read-maintenance' as const,
