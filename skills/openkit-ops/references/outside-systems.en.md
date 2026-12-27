@@ -274,7 +274,7 @@ openkit ops describe administration.connector-stage
 new_id && send administration.connector-stage "$request_id" < stage-input.json
 
 # 4. When authentication uses a header secret, store the secret via hidden stdin and create a Server Vault grant
-#    Pass connectorTarget with slot "secret", audience "people", authentication as staged, and connection without grants or audiences (omit destination).
+#    Use connectorTarget with slot "secret", audience "people", authentication as staged and connection without grants or audiences. Omit destination.
 openkit ops describe vault.server-mcp-secret-create
 # Use the reviewed HTTPS origin. Run in a private terminal with tracing off.
 new_id && (
@@ -283,7 +283,7 @@ new_id && (
   printf '\n' >&2
   printf '%s' "$material" | jq -Rs '{material: ., destinations: ["https://api.example.test"]}' | send vault.server-mcp-secret-create "$request_id"
 )
-# Use the returned or explicitly chosen referenceId in grant-input.json.
+# In grant-input.json use the chosen referenceId and its reviewed currentVersion as connectorTarget.expectedVersion.
 openkit ops describe vault.server-mcp-grant-create
 new_id && send vault.server-mcp-grant-create "$request_id" < grant-input.json
 
@@ -299,6 +299,18 @@ openkit ops call action.read --input - < read-input.json
 ```
 
 Use the catalog revision, proposal digest and Policy write count from the review. If the definition is already present, keep that revision. Otherwise check that staging returned the reviewed declaration digest and use only the revision from that answer for selection. Saving a secret or permission does not advance the catalog revision. Select the exact connection, Workspaces and version you reviewed, with the grant ID returned for that secret. A later inspection never supplies a replacement revision for this review.
+
+## Replace A Saved Server Secret
+
+In **Settings → Administration → Vault administration → Shared MCP secrets**, choose **Rotate** on the item you reviewed. Check its version. For each listed connection, compare the account, address, system version, authentication, Workspaces and audience with the replacement. Answer yes only if you know the new secret still reaches that same account. People and Workers have separate permissions. Enter the replacement privately and check the summary before you confirm **Save replacement**.
+
+No answer means the account may have changed. Replacement keeps the secret reference but ends every unconfirmed permission for a general outside system, including permissions not yet bound to a connection. The page cannot confirm a permission without a verified connection. Earlier approvals and Policy exceptions no longer apply. Unrelated permissions do not change.
+
+By command, read the active reference with `vault.server-mcp-reference-list`. Keep its `currentVersion` as the top-level `expectedVersion` of `vault.server-mcp-secret-rotate`. Pass `referenceId`, a new request ID and the replacement through private standard input. To preserve an exact permission, add one `{grantId, connectorTarget}` pair to `confirmedAccounts`. Use the complete original target for that permission without `expectedVersion` inside it. Check the grant reference and audience against the current connection and staged version. Omit `confirmedAccounts` to confirm none. Never infer the account from a name or a digest.
+
+- On success, `endedConnectorGrantIds` lists the permissions ended by this replacement. An empty list means none ended. `null` means the list is not known. Check IDs without a verified connection against Vault administration. For a connection that needs permission again, open **Outside systems**, check the proposal, select the saved secret at its new version and confirm the exact connection. By command, issue a fresh grant per audience with `connectorTarget.expectedVersion` and select the connection with the returned grant IDs. Do not pass a secret version to selection.
+- On `vault_version_conflict`, this request made no change. Review the reported `currentVersion` and the refreshed inventory. Decide again before entering a replacement. Do not silently use a newer version.
+- After a lost reply, keep the request ID and stop. Do not send another replacement. Check Audit and the current inventory. Neither a later refusal nor the current version establishes what happened to the earlier request.
 
 ## After An Interruption
 
