@@ -40,7 +40,11 @@ import {
 } from '../storage/migrate.js';
 import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
-import { readVaultRestoreSideMetadata } from '../vault/vault-port.js';
+import {
+  projectWorkspaceSavedSecrets,
+  readVaultRestoreSideMetadata,
+  type WorkspaceSavedSecrets,
+} from '../vault/vault-port.js';
 import {
   DATABASE_CHECK,
   lostWorkerFilesOf,
@@ -831,6 +835,7 @@ export interface ClosedWorkspaceInventory {
   readonly liveAuthority: LiveAuthority;
 }
 export type InspectedRestoreCopy = WorkspaceHistoricalSideInventory & {
+  readonly secrets?: WorkspaceSavedSecrets | undefined;
   readonly projection?:
     | {
         readonly access: Omit<JoinedWorkspaceRestoreAccessProjection, 'authorityProjection'>;
@@ -846,6 +851,17 @@ interface InventoryInput {
 }
 
 export interface RestoreCopyInput extends InventoryInput {
+  /** A null side is a proved Vault failure, not an absent or failed inspection. */
+  readonly vaultCurrent?:
+    | { readonly kind: 'closed'; readonly generation: number }
+    | {
+        readonly kind: 'preservation';
+        readonly backupId: string;
+        readonly manifestDigest: string;
+        readonly generation: number;
+      }
+    | null
+    | undefined;
   readonly preview?: {
     readonly server: RestoreServerAuthority;
     readonly live: LiveAuthority;
@@ -860,17 +876,66 @@ export interface ClosedWorkspaceInput extends InventoryInput {
   readonly generation: number | null;
 }
 
+/** Compare only the verified pair. Historical inspection cannot substitute an open generation. */
+async function savedSecretsForCopy(copy: StorageReadTx, input: RestoreCopyInput) {
+  const { dataRoot, workspaceId, vaultCurrent: side } = input;
+  if (side === null || side === undefined)
+    return projectWorkspaceSavedSecrets({ copy, current: side });
+  const compare = async (current: StorageReadTx) => projectWorkspaceSavedSecrets({ copy, current });
+  try {
+    if (side.kind === 'closed') {
+      if (input.expectedManifestDigest !== undefined || !input.preview)
+        throw new Error('An attempt cannot compare current Vault state.');
+      const root = workspaceLiveDir(dataRoot, workspaceId);
+      assertCanonicalDirectory(root);
+      return await readWorkspaceCopyDatabase(
+        workspaceGenerationPath(root, workspaceId, side.generation),
+        compare
+      );
+    }
+    const bundleDir = workspaceBackupDir(dataRoot, workspaceId, side.backupId);
+    const pinned = {
+      bundleDir,
+      expectedWorkspaceId: workspaceId,
+      expectedBackupId: side.backupId,
+      expectedSourceGeneration: side.generation,
+      expectedManifestDigest: side.manifestDigest,
+      expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+      expectedPurposes: ['preservation'] as const,
+    };
+    await verifyReadableBackup(pinned);
+    const facts = await readWorkspaceCopyDatabase(
+      join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
+      compare
+    );
+    verifyServerWorkspaceBackupSealSync(pinned);
+    return facts;
+  } catch {
+    // A missing or substituted side suppresses counts, not the independently verified copy.
+    return projectWorkspaceSavedSecrets({ copy, current: undefined });
+  }
+}
+
 async function readInventory(
   rootDir: string,
   database: string,
-  input: InventoryInput & Pick<RestoreCopyInput, 'preview'>,
+  input: RestoreCopyInput | ClosedWorkspaceInput,
   closedOriginal: boolean
 ) {
   let result: ReturnType<typeof extractWorkspaceInventoryFromTx>;
+  let secrets: WorkspaceSavedSecrets | undefined;
   try {
-    result = await readWorkspaceCopyDatabase(database, async (tx) =>
-      extractWorkspaceInventoryFromTx(tx, rootDir, input.workspaceId, input.caller, input.preview)
-    );
+    result = await readWorkspaceCopyDatabase(database, async (tx) => {
+      if ('backupId' in input && (input.preview || input.vaultCurrent !== undefined))
+        secrets = await savedSecretsForCopy(tx, input);
+      return extractWorkspaceInventoryFromTx(
+        tx,
+        rootDir,
+        input.workspaceId,
+        input.caller,
+        'preview' in input ? input.preview : undefined
+      );
+    });
   } catch (error) {
     if (!closedOriginal) throw error;
     result = {
@@ -891,7 +956,11 @@ async function readInventory(
     files.length = 0;
   }
 
-  return { ...result, inventory: WorkspaceInventorySnapshotSchema.parse({ ...snapshot, files }) };
+  return {
+    ...result,
+    secrets,
+    inventory: WorkspaceInventorySnapshotSchema.parse({ ...snapshot, files }),
+  };
 }
 
 /** Only a closed generation may be read on the file worker. Never inspect an active store. */
@@ -913,7 +982,7 @@ export async function readClosedWorkspaceInventory(
   return readInventory(root, database, input, true);
 }
 
-/** Verify the actual sealed identity before classifying a substitution. Never read the live side here. */
+/** Verify the actual sealed identity before classifying a substitution. */
 export async function readRestoreCopy(input: RestoreCopyInput): Promise<InspectedRestoreCopy> {
   const workspaceId = WorkspaceIdSchema.parse(input.workspaceId);
   const backupId = WorkspaceBackupIdSchema.parse(input.backupId);
@@ -978,7 +1047,7 @@ export async function readRestoreCopy(input: RestoreCopyInput): Promise<Inspecte
     }
     const pinned = { ...expected, expectedManifestDigest: manifestDigest };
     await verifyReadableBackup(pinned);
-    const { inventory, projection } = await readInventory(
+    const { inventory, projection, secrets } = await readInventory(
       bundleDir,
       join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH),
       input,
@@ -1003,6 +1072,7 @@ export async function readRestoreCopy(input: RestoreCopyInput): Promise<Inspecte
       lostWorkerFiles: [...lostWorkerFilesOf(manifest)],
       inventory,
       ...(projection ? { projection } : {}),
+      ...(secrets ? { secrets } : {}),
     };
   } catch (error) {
     if (!provesDamage(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {

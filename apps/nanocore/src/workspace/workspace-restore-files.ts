@@ -48,6 +48,8 @@ import {
   syncTreeBottomUpSync,
 } from '../storage/stored-trees.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from '../storage/workspace-copy.js';
+import { workspaceRestoreAccessDigest } from '../storage-operations/workspace.js';
+import { projectWorkspaceSavedSecrets } from '../vault/vault-port.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import {
@@ -189,6 +191,12 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         knowledgeSchemaChange: undefined as WorkspaceRestoreKnowledgeSchemaChange | undefined,
       };
       write((tx) => {
+        const secrets = projectWorkspaceSavedSecrets({
+          copy: tx,
+          current: replaced?.isReadable('Vault history') ? replaced.tx : null,
+        });
+        if (secrets.savedSecrets === 'unknown')
+          throw new WorkerTaskError('conflict', 'The saved secrets could not be verified.');
         const projection = enforceWorkspaceRestoreAuthorityInTx(tx, {
           ...input.server,
           workspaceId: input.workspaceId,
@@ -211,7 +219,8 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         });
         if (
           input.accessChangesDigest !== undefined &&
-          input.accessChangesDigest !== `sha256:${sha256CanonicalJson(projection)}`
+          input.accessChangesDigest !==
+            workspaceRestoreAccessDigest(`sha256:${sha256CanonicalJson(projection)}`, secrets)
         )
           throw new WorkerTaskError('conflict', 'Workspace authority changed after review.');
       });

@@ -1466,6 +1466,13 @@ const WORKSPACE_RESTORE_COMMAND = {
   confirmedChoice: WorkspaceRestoreCanonicalChoiceSchema.optional(),
 };
 
+export function workspaceRestoreAccessDigest(
+  authorityDigest: string,
+  secrets: import('../vault/vault-port.js').WorkspaceSavedSecrets
+): string {
+  return `sha256:${sha256CanonicalJson({ authorityDigest, secrets })}`;
+}
+
 export const workspaceRestoreCommand = ({
   workspaceId,
   backupId,

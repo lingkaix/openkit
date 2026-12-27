@@ -24,11 +24,16 @@ import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type WorkspaceRestoreCanonicalChoice,
+  workspaceRestoreAccessDigest,
   workspaceRestoreCommand,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
-import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
+import {
+  compareVaultReferenceMetadataSnapshots,
+  type WorkspaceSavedSecrets,
+} from '../vault/vault-port.js';
+import { DATABASE_CHECK } from './workspace-backup-bundle.js';
 import {
   abandonWorkspaceRestoreAttemptCore,
   finishWorkspaceRestoreAttemptCore,
@@ -88,6 +93,7 @@ export interface WorkspaceRestoreBlocker {
     | 'owner_not_active_in_captured_membership'
     | 'owner_inactive_on_server'
     | 'access_reference_invalid'
+    | 'saved_secrets_unknown'
     | 'live_damage_unaccepted'
     | 'live_damage_inspection_failed';
   readonly message: string;
@@ -182,7 +188,7 @@ export interface WorkspaceRestoreCoverageFacts {
 }
 
 /** Complete read-only comparison result supplied to P before the administrator confirms. */
-export interface WorkspaceRestoreComparisonEvidence {
+export interface WorkspaceRestoreComparisonEvidence extends WorkspaceSavedSecrets {
   readonly workspaceId: string;
   readonly backup: {
     readonly backupId: string;
@@ -223,6 +229,7 @@ export interface WorkspaceRestoreAttemptSelector {
 
 /** Fact 4: exact historical attempt outcome, separate from current availability. */
 export interface WorkspaceRestoreAttemptEvidence {
+  readonly savedSecrets: WorkspaceSavedSecrets['savedSecrets'];
   readonly workspaceId: string;
   readonly attempt: {
     readonly restoreOriginalKey: string;
@@ -320,7 +327,7 @@ export type WorkspaceHistoricalSideInventory =
     };
 
 /** Fact 4 public historical inventories for both verified source and kept predecessor of an exact attempt. */
-export interface WorkspaceRestoreAttemptInventories {
+export interface WorkspaceRestoreAttemptInventories extends WorkspaceSavedSecrets {
   readonly workspaceId: string;
   readonly attempt: {
     readonly restoreOriginalKey: string;
@@ -387,6 +394,31 @@ function vaultChanges(backup: WorkspaceInventorySnapshot, live: WorkspaceInvento
     addedAfterCaptureReferenceIds,
     rotatedAfterCaptureReferenceIds,
     withdrawnAfterCaptureReferenceIds,
+  };
+}
+
+// The W1 writer requires confirmation exactly on the unreadable database or Vault branch.
+// Neither absent rows nor an unbound reference prove that branch.
+function publishedSecrets(
+  w1: { matchesAdmission: boolean; vault?: WorkspaceRestoreVault | undefined } | null,
+  damaged: boolean
+): WorkspaceSavedSecrets['savedSecrets'] {
+  if (!w1?.matchesAdmission || !w1.vault) return 'unknown';
+  if (w1.vault.confirmation) return damaged ? 'copy' : 'unknown';
+  return 'current';
+}
+
+function unprovedCounts(
+  savedSecrets: WorkspaceSavedSecrets['savedSecrets']
+): WorkspaceSavedSecrets {
+  return {
+    savedSecrets,
+    usableCopyOnlySecretCount: null,
+    missingCopySecretContentCount: null,
+    regainedSecretContentCount: null,
+    withdrawnByCopySecretCount: null,
+    replacedByCopySecretCount: null,
+    missingCurrentSecretContentCount: null,
   };
 }
 
@@ -695,42 +727,6 @@ async function compareClosedWorkspace(
       read.serverUsers,
       input.signal
     );
-    const inspected = await fileWorkerReadRestoreCopy(
-      {
-        ...side,
-        backupId: input.backupId,
-        preview: {
-          server,
-          live: liveAuthority,
-          liveMaskPageIds:
-            live.readable && !live.unreadableFamilies.includes('Knowledge masks')
-              ? live.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits)
-              : null,
-        },
-      },
-      input.signal
-    );
-    if (inspected.status === 'gone')
-      throw new OperationError('not_found', 'Workspace backup was not found.', 404);
-    if (inspected.status === 'damaged' && inspected.asFound) {
-      throw new OperationError(
-        'conflict',
-        'A sealed damaged original is not a restorable backup.',
-        409
-      );
-    }
-    if (inspected.status !== 'verified')
-      throw new OperationError('recovery_required', 'Workspace backup could not be verified.', 409);
-    const { projection, ...backup } = inspected;
-    if (!projection)
-      throw new OperationError(
-        'recovery_required',
-        'Workspace authority could not be verified.',
-        409
-      );
-    const { access } = projection;
-    const effectiveRevision = input.overrideTargetRegistryRevision ?? record.registryRevision;
-
     let liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'] = {
       status: 'clean',
       damaged: false,
@@ -771,6 +767,51 @@ async function compareClosedWorkspace(
         };
       }
     }
+
+    const inspected = await fileWorkerReadRestoreCopy(
+      {
+        ...side,
+        backupId: input.backupId,
+        vaultCurrent:
+          liveDamage.status === 'inspection_failed' || effectiveGeneration === null
+            ? undefined
+            : liveDamage.failedChecks.includes(DATABASE_CHECK) ||
+                liveDamage.failedChecks.includes('Vault history')
+              ? null
+              : live.readable
+                ? { kind: 'closed', generation: effectiveGeneration }
+                : undefined,
+        preview: {
+          server,
+          live: liveAuthority,
+          liveMaskPageIds:
+            live.readable && !live.unreadableFamilies.includes('Knowledge masks')
+              ? live.knowledge.activeMasks.map((m) => m.pageId).sort(compareCodeUnits)
+              : null,
+        },
+      },
+      input.signal
+    );
+    if (inspected.status === 'gone')
+      throw new OperationError('not_found', 'Workspace backup was not found.', 404);
+    if (inspected.status === 'damaged' && inspected.asFound) {
+      throw new OperationError(
+        'conflict',
+        'A sealed damaged original is not a restorable backup.',
+        409
+      );
+    }
+    if (inspected.status !== 'verified')
+      throw new OperationError('recovery_required', 'Workspace backup could not be verified.', 409);
+    const { projection, secrets = unprovedCounts('unknown'), ...backup } = inspected;
+    if (!projection)
+      throw new OperationError(
+        'recovery_required',
+        'Workspace authority could not be verified.',
+        409
+      );
+    const { access } = projection;
+    const effectiveRevision = input.overrideTargetRegistryRevision ?? record.registryRevision;
 
     const channelFact = input.channelRefusalProvider
       ? await input.channelRefusalProvider({
@@ -852,6 +893,11 @@ async function compareClosedWorkspace(
       });
     }
 
+    if (secrets.savedSecrets === 'unknown')
+      blockers.push({
+        code: 'saved_secrets_unknown',
+        message: 'The saved secrets could not be verified.',
+      });
     const canonicalChoice =
       effectiveGeneration !== null &&
       backup.inventory.readable &&
@@ -866,7 +912,7 @@ async function compareClosedWorkspace(
             predecessorStatus: liveDamage.damaged ? 'damaged' : 'sound',
             backupInventory: backup.inventory,
             liveInventory: live,
-            accessChangesDigest: projection.digest,
+            accessChangesDigest: workspaceRestoreAccessDigest(projection.digest, secrets),
             coverage,
             resets,
           })
@@ -894,6 +940,7 @@ async function compareClosedWorkspace(
       },
       coverage,
       access,
+      ...secrets,
       // Reference rows can be readable even when other Vault records require owner review.
       vaultChanges: vaultChanges(backup.inventory, live),
       resets,
@@ -1016,6 +1063,7 @@ export async function inspectWorkspaceRestoreAttempt(
         workspaceId,
         attempt,
         state: 'completed',
+        savedSecrets: w2 ? 'unknown' : publishedSecrets(w1, !!w7.request?.acceptDamagedState),
         source,
         predecessor,
         outcome: {
@@ -1035,6 +1083,7 @@ export async function inspectWorkspaceRestoreAttempt(
         workspaceId,
         attempt,
         state: 'abandoned',
+        savedSecrets: 'unknown',
         source,
         predecessor,
         outcome: {
@@ -1076,6 +1125,7 @@ export async function inspectWorkspaceRestoreAttempt(
       workspaceId,
       attempt,
       state: isCurrentStopped ? 'stopped' : 'uncertain',
+      savedSecrets: 'unknown',
       source,
       predecessor,
       outcome: {
@@ -1102,6 +1152,7 @@ function provedDirectAccess(
   workspaceId: string,
   source: VerifiedSide,
   predecessor: VerifiedSide,
+  secrets: WorkspaceSavedSecrets,
   admission: { fromGeneration: number; fromRevision: number; inputHash: string }
 ): WorkspaceRestoreAttemptInventories['effectiveAccess'] {
   const backup = source.inventory;
@@ -1169,7 +1220,10 @@ function provedDirectAccess(
     predecessorStatus: 'sound',
     backupInventory: backup,
     liveInventory: live,
-    accessChangesDigest: `sha256:${sha256CanonicalJson(direct)}`,
+    accessChangesDigest: workspaceRestoreAccessDigest(
+      `sha256:${sha256CanonicalJson(direct)}`,
+      secrets
+    ),
     ...facts,
   });
   const command = workspaceRestoreCommand({
@@ -1229,29 +1283,6 @@ export async function inspectWorkspaceRestoreAttemptInventories(
       }
       const { w7, w1 } = lookup;
 
-      const sourceBackupId = w1?.sourceBackupId ?? w7.sourceBackupId;
-      const sourceExpectedDigest = w1?.sourceManifestDigest ?? w7.sourceManifestDigest;
-      let source: WorkspaceHistoricalSideInventory;
-      if (!sourceBackupId || !sourceExpectedDigest) {
-        source = {
-          status: 'unknown',
-          backupId: sourceBackupId,
-          expectedManifestDigest: sourceExpectedDigest,
-          reason: 'Recorded attempt does not name both a source backup identity and digest.',
-        };
-      } else {
-        source = await fileWorkerReadRestoreCopy(
-          {
-            dataRoot,
-            workspaceId,
-            caller: input.caller,
-            backupId: sourceBackupId,
-            expectedManifestDigest: sourceExpectedDigest,
-          },
-          signal
-        );
-      }
-
       const predecessorBackupId = w1?.preservationBackupId ?? w7.preservationBackupId;
       const predecessorRecordedDigest = w1?.preservationManifestDigest ?? null;
       let predecessor: WorkspaceHistoricalSideInventory;
@@ -1275,6 +1306,47 @@ export async function inspectWorkspaceRestoreAttemptInventories(
           signal
         );
       }
+      const savedSecrets = lookup.w2
+        ? 'unknown'
+        : publishedSecrets(w1, !!w7.request?.acceptDamagedState);
+      let secrets = unprovedCounts(savedSecrets);
+      const sourceBackupId = w1?.sourceBackupId ?? w7.sourceBackupId;
+      const sourceExpectedDigest = w1?.sourceManifestDigest ?? w7.sourceManifestDigest;
+      let source: WorkspaceHistoricalSideInventory;
+      if (!sourceBackupId || !sourceExpectedDigest) {
+        source = {
+          status: 'unknown',
+          backupId: sourceBackupId,
+          expectedManifestDigest: sourceExpectedDigest,
+          reason: 'Recorded attempt does not name both a source backup identity and digest.',
+        };
+      } else {
+        const result = await fileWorkerReadRestoreCopy(
+          {
+            dataRoot,
+            workspaceId,
+            caller: input.caller,
+            backupId: sourceBackupId,
+            expectedManifestDigest: sourceExpectedDigest,
+            vaultCurrent:
+              savedSecrets === 'copy'
+                ? null
+                : savedSecrets === 'current' && predecessor.status === 'verified'
+                  ? {
+                      kind: 'preservation',
+                      backupId: predecessor.backupId,
+                      manifestDigest: predecessor.manifestDigest,
+                      generation: w7.fromGeneration,
+                    }
+                  : undefined,
+          },
+          signal
+        );
+        const { secrets: observed, ...side } = result;
+        source = side;
+        if (observed && observed.savedSecrets === savedSecrets) secrets = observed;
+      }
+
       const current = await readAttempt();
       if (
         !isDeepStrictEqual(current.w7, w7) ||
@@ -1296,6 +1368,7 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         },
         source,
         predecessor,
+        ...secrets,
         effectiveAccess:
           w1?.matchesAdmission &&
           !lookup.w2 &&
@@ -1304,7 +1377,7 @@ export async function inspectWorkspaceRestoreAttemptInventories(
           w7.fromRevision !== null &&
           source.status === 'verified' &&
           predecessor.status === 'verified'
-            ? provedDirectAccess(workspaceId, source, predecessor, {
+            ? provedDirectAccess(workspaceId, source, predecessor, secrets, {
                 fromGeneration: w7.fromGeneration,
                 fromRevision: w7.fromRevision,
                 inputHash: w7.request.inputHash,
@@ -1454,6 +1527,10 @@ export async function restoreWorkspaceWithChoice(
           { details: { reason: 'live_damage_inspection_failed' } }
         );
       }
+      if (fresh.savedSecrets === 'unknown')
+        throw new OperationError('conflict', 'The saved secrets could not be verified.', 409, {
+          details: { reason: 'saved_secrets_unknown' },
+        });
       if (!fresh.access.valid) {
         const first = fresh.access.blockingIssues[0]!;
         throw new OperationError('conflict', first.message, 409, {
@@ -1578,6 +1655,10 @@ export async function finishWorkspaceRestoreAttempt(
           { details: { reason: 'live_damage_inspection_failed' } }
         );
       }
+      if (fresh.savedSecrets === 'unknown')
+        throw new OperationError('conflict', 'The saved secrets could not be verified.', 409, {
+          details: { reason: 'saved_secrets_unknown' },
+        });
       if (!fresh.access.valid) {
         const first = fresh.access.blockingIssues[0]!;
         throw new OperationError('conflict', first.message, 409, {
