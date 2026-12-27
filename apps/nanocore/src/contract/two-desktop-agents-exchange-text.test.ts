@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -41,7 +41,7 @@ async function activeTokens(core: Core, { session }: Person) {
   );
 }
 
-async function confirmDesktopPair(
+async function acceptedOffer(
   core: Core,
   owner: Person,
   peer: Person,
@@ -49,7 +49,7 @@ async function confirmDesktopPair(
   grantPeerId: string,
   sendLimit: number,
   replacesId?: string
-): Promise<OperationOutput<'channel.pair-confirm'>['pair']> {
+) {
   const proposed = ok(
     await core.call(
       'channel.pair-propose',
@@ -81,8 +81,8 @@ async function confirmDesktopPair(
   ) as OperationOutput<'channel.pair-accept'>;
   expect(accepted.offer.second).toEqual({ user: peer.userId, grant: grantPeerId });
 
-  const confirmed = ok(
-    await core.call(
+  return () =>
+    core.call(
       'channel.pair-confirm',
       {
         id: accepted.offer.id,
@@ -94,9 +94,14 @@ async function confirmDesktopPair(
         sendLimit,
       },
       owner.session
-    )
-  ) as OperationOutput<'channel.pair-confirm'>;
-  return confirmed.pair;
+    );
+}
+
+async function confirmDesktopPair(
+  ...args: Parameters<typeof acceptedOffer>
+): Promise<OperationOutput<'channel.pair-confirm'>['pair']> {
+  const confirm = await acceptedOffer(...args);
+  return ok(await confirm()).pair;
 }
 
 describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18, A-COM-39, A-IDN-13)', () => {
@@ -289,11 +294,13 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       text: 'Reply from B',
       trust: 'untrusted-channel-text',
     });
-    await agentA.use('channel_receive', {
+    const replyAck = await agentA.use('channel_receive', {
       channelId: pair.id,
       ackCursor: recv2.answer.cursor,
       limit: 0,
     });
+    expect(replyAck.refused).toBe(false);
+    expect(replyAck.answer.acknowledged).toEqual([send2.answer.messageId]);
 
     // Race opposite ends for the sole remaining send: exactly one wins, the other hits the limit.
     const [raceA, raceB] = await Promise.all([
@@ -347,6 +354,48 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       await core.call('channel.pair-list', {}, owner.session)
     ) as OperationOutput<'channel.pair-list'>;
     expect(listedAfterRestart.pairs[0]).toMatchObject({ id: pair.id, used: 3, remaining: 0 });
+
+    const recipient = await connectAgent(core, raceA.refused ? grantA.token : grantB.token);
+    const blocked = async (uncollected: number, unknown: number) => {
+      const confirm = await acceptedOffer(
+        core,
+        owner,
+        member,
+        grantA.tokenId,
+        grantB.tokenId,
+        2,
+        pair.id
+      );
+      const refused = await confirm();
+      expect(refused.status).toBe(409);
+      expect(refused.body).toMatchObject({
+        code: 'channel_messages_pending',
+        details: { uncollected, unknown },
+      });
+      expect(ok(await core.call('channel.pair-list', {}, owner.session)).pairs[0]).toMatchObject({
+        binding: pair.binding,
+        used: 3,
+        remaining: 0,
+        state: 'open',
+      });
+    };
+    await blocked(1, 0);
+    const finalPage = await recipient.use('channel_receive', { channelId: pair.id });
+    const winnerId = winners[0]!.answer.messageId;
+    expect(finalPage.answer.messages).toMatchObject([
+      { messageId: winnerId, text: raceA.refused ? 'Race B' : 'Race A' },
+    ]);
+    await blocked(0, 1);
+    expect(
+      (await recipient.use('channel_receive', { channelId: pair.id })).answer.messages
+    ).toEqual([]);
+    const finalAck = await recipient.use('channel_receive', {
+      channelId: pair.id,
+      ackCursor: finalPage.answer.cursor,
+      limit: 0,
+    });
+    expect(finalAck.answer.acknowledged).toEqual([winnerId]);
+    expect(finalAck.answer.remaining).toBe(0);
 
     // Two-party renewal gives a fresh binding and fresh allowance.
     const renewed = await confirmDesktopPair(
@@ -499,6 +548,172 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
     ) as OperationOutput<'channel.pair-list'>;
     expect(closedList.pairs.some((p) => p.id === pair2.id)).toBe(false);
   });
+
+  it('counts deliveries accepted after the offer and keeps the binding until both agents finish collecting', async () => {
+    const core = await start();
+    const { administrator, owner, member, workspaceId } = team;
+    const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
+    const a = await issueToken(core, administrator, owner, scope);
+    const b = await issueToken(core, administrator, member, scope);
+    const pair = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 2);
+    const first = await connectAgent(core, a.token);
+    const second = await connectAgent(core, b.token);
+    const replacement = await issueToken(core, administrator, member, scope);
+    const confirm = await acceptedOffer(
+      core,
+      owner,
+      member,
+      a.tokenId,
+      replacement.tokenId,
+      4,
+      pair.id
+    );
+    const channelId = pair.id;
+    for (const agent of [first, second]) {
+      expect(
+        (
+          await agent.use('channel_send', {
+            channelId,
+            requestId: randomUUID(),
+            text: 'Still owed',
+          })
+        ).refused
+      ).toBe(false);
+    }
+    const page = await second.use('channel_receive', { channelId });
+    expect(page.answer.messages).toHaveLength(1);
+    const refusal = await confirm();
+    expect(refusal.status).toBe(409);
+    expect(refusal.body).toMatchObject({
+      code: 'channel_messages_pending',
+      details: { uncollected: 1, unknown: 1 },
+    });
+    expect(refusal.body.message).toContain(
+      'Messages not collected: 1. Deliveries with unknown outcomes: 1.'
+    );
+    expect(JSON.stringify(refusal.body)).not.toContain('Still owed');
+    const other = await first.use('channel_receive', { channelId });
+    expect(other.answer.messages[0].text).toBe('Still owed');
+    expect((await confirm()).body.details).toEqual({ uncollected: 0, unknown: 2 });
+    for (const [agent, delivery] of [
+      [first, other],
+      [second, page],
+    ] as const) {
+      const ack = await agent.use('channel_receive', {
+        channelId,
+        ackCursor: delivery.answer.cursor,
+        limit: 0,
+      });
+      expect(ack.answer.acknowledged).toEqual([delivery.answer.messages[0].messageId]);
+      expect(ack.answer.remaining).toBe(0);
+    }
+    const renewed = ok(await confirm()).pair;
+    expect(renewed).toMatchObject({ id: pair.id, used: 0, remaining: 4 });
+    expect(renewed.ends[1].grant).toBe(replacement.tokenId);
+    expect(renewed.binding).not.toBe(pair.binding);
+    await closeAgents();
+  });
+
+  it('never settles unmatched authority on an interrupted file replacement, including with zero pairs (A-IDN-13, A-COM-8, A-STO-123)', async () => {
+    let core = await start();
+    const { administrator, owner, member, workspaceId } = team;
+    const scope = { scope: 'workspace' as const, workspaceIds: [workspaceId] };
+    const a = await issueToken(core, administrator, owner, scope);
+    const b = await issueToken(core, administrator, member, scope);
+    const tokens = async () =>
+      (await activeTokens(core, owner)).map((t: { id: string }) => t.id).sort();
+    const before = await tokens();
+    const pair = await confirmDesktopPair(core, owner, member, a.tokenId, b.tokenId, 2);
+    const active = await tokens();
+    expect(active.length).toBe(before.length + 1);
+    const sender = await connectAgent(core, a.token);
+    const reader = await connectAgent(core, b.token);
+    const channelId = pair.id;
+    const sent = await sender.use('channel_send', {
+      channelId,
+      requestId: randomUUID(),
+      text: 'Delivery unconfirmed',
+    });
+    const lost = await reader.use('channel_receive', { channelId });
+    expect(lost.answer.messages[0].messageId).toBe(sent.answer.messageId);
+    const next = await sender.use('channel_send', {
+      channelId,
+      requestId: randomUUID(),
+      text: 'Next message',
+    });
+    expect(next.refused).toBe(false);
+    await closeAgents();
+    await core.stop();
+    const config = join(channelDir(core), 'channels.json');
+    const history = join(channelDir(core), 'messages.jsonl');
+    const original = await readFile(config, 'utf8');
+    const recorded = await readFile(history, 'utf8');
+    const snapshot = async (path: string) => {
+      const stat = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      return (
+        stat && {
+          inode: stat.ino,
+          hash: createHash('sha256')
+            .update(await readFile(path))
+            .digest('hex'),
+        }
+      );
+    };
+    const files = () => Promise.all([config, history].map(snapshot));
+    const open = () => startCore({ dataRoot: core.dataRoot, mode: 'server' });
+    const empty = { ...JSON.parse(original), channels: [] };
+    // A valid empty configuration alone would end this Token. The old set still has an unknown send.
+    for (const fault of ['replacement', 'missing', 'corrupt', 'older version'] as const) {
+      await writeFile(
+        config,
+        JSON.stringify(fault === 'replacement' ? { ...empty, set: randomUUID() } : empty)
+      );
+      await writeFile(history, recorded);
+      if (fault === 'missing') await rename(history, `${history}.saved`);
+      if (fault === 'corrupt') await writeFile(history, recorded.replace('\n', '\n{\n'));
+      if (fault === 'older version')
+        await writeFile(history, recorded.replace('"version":2', '"version":1'));
+      const frozen = await files();
+      for (const boot of [1, 2]) {
+        core = await open();
+        expect(
+          (await core.call('channel.pair-list', {}, owner.session)).status,
+          `${fault} ${boot}`
+        ).toBe(503);
+        expect(await tokens()).toEqual(active);
+        ok(await core.call('workspace.list', {}, owner.session));
+        await core.stop();
+        expect(await files()).toEqual(frozen);
+      }
+      if (fault === 'missing') await rename(`${history}.saved`, history);
+    }
+    await writeFile(config, original);
+    await writeFile(history, recorded);
+    core = await open();
+    expect(await tokens()).toEqual(active);
+    const resumed = await connectAgent(core, b.token);
+    const delivery = await resumed.use('channel_receive', { channelId });
+    expect(delivery.answer).toMatchObject({
+      uncertain: 1,
+      remaining: 0,
+      messages: [{ messageId: next.answer.messageId, text: 'Next message' }],
+    });
+    const ack = await resumed.use('channel_receive', {
+      channelId,
+      ackCursor: lost.answer.cursor,
+      limit: 0,
+    });
+    expect(ack.answer.acknowledged).toEqual([sent.answer.messageId]);
+    await closeAgents();
+    ok(await core.call('channel.pair-close', { id: pair.id }, owner.session));
+    core = await restart(core);
+    expect(ok(await core.call('channel.pair-list', {}, owner.session)).pairs).toEqual([]);
+    expect(await tokens()).toEqual(before);
+    expect((await readFile(history, 'utf8')).includes(next.answer.messageId)).toBe(true);
+  }, 180_000);
 
   it('stops Channels without reconciling or revoking Tokens on missing, mismatched or damaged history, and recovers on exact repair', async () => {
     let core = await start();

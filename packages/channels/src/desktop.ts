@@ -46,9 +46,10 @@ interface StoredOffer {
 /** Core authorizes both parties. The worker serializes each decision with its durable evidence. */
 type Bound = Pick<DesktopPair, 'id' | 'binding'>;
 type Direction = Bound & { sender: DesktopDirection };
-export type DesktopProblem = {
-  refused: 'changed' | 'conflict' | 'limit' | 'cursor' | 'not-found' | 'waiting';
-};
+type Refusal = 'changed' | 'conflict' | 'limit' | 'cursor' | 'not-found' | 'waiting';
+export type DesktopProblem =
+  | { refused: Refusal }
+  | { refused: 'pending'; uncollected: number; unknown: number };
 export type DesktopMessageState = 'waiting' | 'unknown' | 'refused' | 'received';
 export type DesktopMessageInput = Omit<AgentMessage, 'at' | 'state'>;
 export type DesktopReceipt = { message: string; state: DesktopMessageState; used: number };
@@ -145,7 +146,23 @@ export interface DesktopContext {
 }
 
 const same = (a: unknown, b: unknown) => sha256CanonicalJson(a) === sha256CanonicalJson(b);
-const refuse = (refused: DesktopProblem['refused']): DesktopProblem => ({ refused });
+const refuse = (refused: Refusal): DesktopProblem => ({ refused });
+
+function outstanding(files: ChannelFiles, pair: Bound) {
+  let uncollected = 0;
+  let unknown = 0;
+  for (const { receipt, claim, result } of files.history.messages.values()) {
+    if (result || receipt.channel !== pair.id || receipt.binding !== pair.binding) continue;
+    if (claim) unknown++;
+    else uncollected++;
+  }
+  return { uncollected, unknown };
+}
+
+function replacementProblem(files: ChannelFiles, pair: Bound): DesktopProblem | null {
+  const counts = outstanding(files, pair);
+  return counts.uncollected || counts.unknown ? { refused: 'pending', ...counts } : null;
+}
 
 function pairOf(files: ChannelFiles, { id, binding }: Bound): DesktopPair | null {
   const record = files.configuration.channels.find(
@@ -280,6 +297,9 @@ export class PairOffers {
     if (offer.replacesId !== null) {
       current = desktopById(files, offer.replacesId);
       if (!current || current.owner !== offer.owner) return refuse('changed');
+      // Before Core replaces the integration Token, not when the offer was created.
+      const problem = replacementProblem(files, current);
+      if (problem) return problem;
     } else if (files.configuration.channels.some((c) => c.id === offer.id)) {
       return refuse('changed');
     }
@@ -384,6 +404,8 @@ export const desktopCommands: Commands = {
       if (!parsed.success || isProgramChannel(parsed.data)) return refuse('changed');
       const bindingChanged = !current || next.binding !== current.binding;
       if (bindingChanged) {
+        const problem = current && replacementProblem(files, current);
+        if (problem) return problem;
         if ((files.history.usage.get(next.binding) ?? 0) > 0) return refuse('changed');
         if (config.channels.some((c) => c.id !== current?.id && c.binding === next.binding))
           return refuse('changed');
@@ -400,17 +422,10 @@ export const desktopCommands: Commands = {
   'pair-usage': ({ files }, input) => {
     const stored = pairOf(files, input);
     if (!stored) return refuse('changed');
-    let uncertain = 0;
-    for (const delivery of files.history.messages.values()) {
-      if (
-        delivery.receipt.channel === stored.id &&
-        delivery.receipt.binding === stored.binding &&
-        delivery.claim &&
-        !delivery.result
-      )
-        uncertain += 1;
-    }
-    return { used: files.history.usage.get(stored.binding) ?? 0, uncertain };
+    return {
+      used: files.history.usage.get(stored.binding) ?? 0,
+      uncertain: outstanding(files, stored).unknown,
+    };
   },
 
   'message-check': ({ files }, input) => checkMessage(files, input),

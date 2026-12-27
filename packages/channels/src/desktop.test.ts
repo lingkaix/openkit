@@ -203,6 +203,47 @@ describe('desktop pair confirmation and pair-change guards', () => {
       })
     ).toEqual({ message: msg, state: 'waiting', used: 1 });
 
+    const offered = desktopCommands['pair-offer-propose'](env.ctx, {
+      owner: END_A.user,
+      workspace: END_A.workspace,
+      first: END_A,
+      peerUser: END_B.user,
+      sendLimit: 2,
+      replacesId: pair.id,
+    });
+    if ('refused' in offered) throw new Error(offered.refused);
+    const { id, binding, workspace, owner, sendLimit } = offered;
+    const terms = { id, binding, workspace, owner, sendLimit };
+    expect(
+      desktopCommands['pair-offer-accept'](env.ctx, {
+        ...terms,
+        ownerGrant: END_A.grant,
+        second: END_B,
+      })
+    ).toMatchObject({ second: END_B });
+    const prepare = () =>
+      desktopCommands['pair-offer-prepare-confirm'](env.ctx, {
+        ...terms,
+        firstGrant: END_A.grant,
+        firstMembership: END_A.membership,
+        peerUser: END_B.user,
+        peerGrant: END_B.grant,
+        peerMembership: END_B.membership,
+      });
+    expect(prepare()).toEqual({ refused: 'pending', uncollected: 1, unknown: 0 });
+    const proof = {
+      id: pair.id,
+      binding: pair.binding,
+      sender: 'first' as const,
+      page: pageDigest(pair.id, pair.binding, END_B.user, 'cursor'),
+    };
+    expect(desktopCommands['message-claim'](env.ctx, { ...proof, messages: [msg] })).toBe(true);
+    expect(prepare()).toEqual({ refused: 'pending', uncollected: 0, unknown: 1 });
+    expect(desktopCommands['pair-usage'](env.ctx, pair)).toEqual({ used: 1, uncertain: 1 });
+    expect(desktopCommands['message-received'](env.ctx, proof)).toEqual({
+      messages: [msg],
+      settled: true,
+    });
     const renewed = env.confirmPair(2, pair.id);
     expect(renewed.binding).not.toBe(pair.binding);
     expect(

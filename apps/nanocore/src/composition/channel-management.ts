@@ -168,6 +168,7 @@ export function createChannelManagementModule(
   let last: Promise<unknown> = Promise.resolve();
   /** Whether Core has compared every Token with the records, and no later ending has failed. */
   let isSettled = false;
+  let inspectedSources = false;
 
   function inTurn<T>(work: () => Promise<T>): Promise<T> {
     const result = last.then(work);
@@ -202,12 +203,14 @@ export function createChannelManagementModule(
     isSettled = false;
     const present = live ?? liveEnds(await ask('configuration', null));
     await settleChannelTokens(dataRoot, { actor, channels, live: present });
-    if (channels === null) {
+    // Only startup is quiescent. A later program account change can overlap a staged send.
+    if (channels === null && !inspectedSources) {
       const retained = await ask('message-retained', null);
       await pruneChannelMessageSources(
         dataRoot,
         retained.map(({ message }) => message)
       ).catch((cause) => logRedactedErrorCause('channel_source_prune_failed', cause));
+      inspectedSources = true;
     }
     isSettled = before || channels === null;
   }
@@ -610,7 +613,7 @@ export function createChannelManagementModule(
   const desktopOperations = createDesktopPairOperations({
     services: { admission, dataRoot, runtimeConfig } as CoreServices,
     ask,
-    settled,
+    settled: () => (isSettled ? Promise.resolve() : inTurn(settled)),
     change,
     settle,
   });
