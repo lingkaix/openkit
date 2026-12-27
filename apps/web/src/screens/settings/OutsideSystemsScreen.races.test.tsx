@@ -115,6 +115,35 @@ it('waits for a new review before accepting another confirmation', async () => {
   expect(operations['administration.connector-stage']).not.toHaveBeenCalled();
 });
 
+it('keeps a checked proposal and its source together when an earlier upload finishes', async () => {
+  const text = pendingReply();
+  const file = new File([], 'second.json');
+  const read = vi.fn().mockReturnValue(text.promise);
+  Object.defineProperty(file, 'text', { value: read });
+  const { operations } = setup({
+    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+  });
+  const proposal = sampleProposal('none');
+  const source = await screen.findByLabelText('Proposal JSON');
+  fireEvent.change(source, { target: { value: JSON.stringify(proposal) } });
+  fireEvent.change(screen.getByLabelText('Upload proposal JSON file'), {
+    target: { files: [file] },
+  });
+  expect(read).toHaveBeenCalledOnce();
+  await userEvent.click(button('Check proposal'));
+  await userEvent.click(await screen.findByRole('switch', { name: /compared https:/i }));
+  await userEvent.click(screen.getByRole('switch', { name: /confirmed each Action marked read/i }));
+  await userEvent.type(screen.getByLabelText('Account label'), 'team');
+  expect(button('Turn on outside system')).toBeEnabled();
+  await act(async () => text.resolve(JSON.stringify({ ...proposal, entryId: 'second' })));
+  expect(source).toHaveValue(JSON.stringify(proposal));
+  expect(screen.queryByText(/Loaded file second/)).not.toBeInTheDocument();
+  await userEvent.click(button('Turn on outside system'));
+  expect(operations['administration.connector-stage']).toHaveBeenCalledWith(
+    expect.objectContaining({ entryId: proposal.entryId })
+  );
+});
+
 it('allows a new check when an Artifact replaces an unfinished proposal check', async () => {
   const artifact = pendingReply();
   const check = pendingReply();
@@ -142,10 +171,56 @@ it('allows a new check when an Artifact replaces an unfinished proposal check', 
   expect(await screen.findByText(/What issue-tracker/)).toBeVisible();
 });
 
+function listedRead(version = DECLARATION_DIGEST, bindingRevision = 1) {
+  return vi.fn().mockResolvedValue({
+    revision: 2,
+    entries: [
+      {
+        id: 'issue-tracker',
+        currentDigest: version,
+        removed: false,
+        binding: {
+          enabled: true,
+          revision: bindingRevision,
+          connection: {
+            kind: 'http-openapi',
+            endpoint: 'https://api.example.test',
+            accountId: 'team',
+            workspaceIds: [WORKSPACE_A.id],
+            audiences: { people: true, workers: false },
+            connectionId: 'issue-tracker-main',
+            connectionValues: {},
+            grants: {},
+          },
+        },
+      },
+    ],
+  });
+}
+
+it.each(['version', 'binding'])(
+  'withholds a read when the listed %s differs from the search result',
+  async (change) => {
+    const { operations } = setup({
+      'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+      'administration.connector-list':
+        change === 'version'
+          ? listedRead(`sha256:${'c'.repeat(64)}`)
+          : listedRead(DECLARATION_DIGEST, 2),
+    });
+    await pasteAndCheck(sampleProposal('none'));
+    await userEvent.click(button('Find read Actions'));
+    expect(await screen.findByText(/could not verify the read destination/i)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Run read' })).not.toBeInTheDocument();
+    expect(operations['action.read']).not.toHaveBeenCalled();
+  }
+);
+
 it('discards a read from the earlier Workspace when selection finishes', async () => {
   const delayed = pendingReply();
   setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+    'administration.connector-list': listedRead(),
     'action.read': vi.fn().mockReturnValue(delayed.promise),
   });
   await review();
@@ -169,6 +244,7 @@ it.each(['search', 'result', 'denial'])('keeps a late %s out of another proposal
     .mockResolvedValue(samplePreview({ entryId: 'second' }));
   const { operations } = setup({
     'action.connector-check': check,
+    'administration.connector-list': listedRead(),
     [kind === 'search' ? 'action.search' : 'action.read']: vi.fn().mockReturnValue(delayed.promise),
   });
   await pasteAndCheck(sampleProposal('none'));

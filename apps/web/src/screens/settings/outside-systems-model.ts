@@ -774,8 +774,10 @@ export function createInitialActivationState(
           detail: 'Makes sure the secret can be used only for this address and these Workspaces.',
         };
 
+  // A selected connection can still name a revoked grant. Its replacement needs a new selection.
   const selectStep: ActivationStepRecord =
     connectionCheckedByCore &&
+    (!needsSecret || existingGrant !== null) &&
     preview.coreActivationSteps.some((s) => s.step === 'select' && s.status === 'committed')
       ? {
           step: 'select',

@@ -1164,6 +1164,92 @@ test.describe('Review and current state', () => {
     stack = { ...stack, client: observer };
   });
 
+  async function activateForPeople(page: Page, entryId: string) {
+    const proposal = makeSecretProposal(entryId);
+    const deliveries = await interrupt(page);
+    await beginReview(page, proposal);
+    await page.getByLabel('Connection field: tenant (required)').fill('north');
+    await page.getByLabel('Secret value', { exact: true }).fill(randomUUID());
+    await confirmReview(page);
+    await page.getByRole('button', { name: 'Turn on outside system' }).click();
+    await expect(page.getByText('Outside system turned on')).toBeVisible();
+    expect(deliveries.map(({ name }) => name)).toEqual(writes);
+    expect(recordedCalls).toHaveLength(0);
+    return { proposal, deliveries };
+  }
+
+  async function runProjectRead(page: Page) {
+    await page.getByLabel('Read arguments (JSON)').fill(JSON.stringify({ projectId: 'proj-live' }));
+    await page.getByRole('button', { name: 'Run read' }).click();
+    await expect(page.getByText(/tk_101/)).toBeVisible();
+    expect(recordedCalls).toHaveLength(1);
+    expect(recordedCalls[0]?.url).toBe('https://api.example.test/projects/proj-live/tickets');
+  }
+
+  test('reuses an active permission and selects its replacement before the next read', async ({
+    page,
+  }) => {
+    const entryId = 'permission-tracker';
+    const { deliveries } = await activateForPeople(page, entryId);
+    const check = page.getByRole('button', { name: 'Check proposal' });
+    await check.click();
+    const steps = page.getByRole('region', { name: 'Activation steps' });
+    await expect(steps.getByText('Already present', { exact: true })).toHaveCount(4);
+    expect(deliveries.map(({ name }) => name)).toEqual(writes);
+    const initial = await readEffects(entryId);
+    expect(initial.grants).toHaveLength(1);
+    const grantId = initial.grants[0]!.grantId;
+    await stack!.client.operations['vault.server-mcp-grant-revoke']({
+      grantId,
+      requestId: randomUUID(),
+    });
+    await check.click();
+    await expect(check).toBeEnabled();
+    await confirmReview(page);
+    await page.getByRole('button', { name: 'Turn on outside system' }).click();
+    await expect(steps.getByText('Saved', { exact: true }).first()).toBeVisible();
+    await expect(check).toBeEnabled();
+    const updated = await readEffects(entryId);
+    expect(updated.grants).toHaveLength(2);
+    const replacement = updated.grants.find((item) => item.status === 'active');
+    expect(replacement?.vaultReferenceId).toBe(initial.references[0]!.referenceId);
+    expect(replacement?.grantId).not.toBe(grantId);
+    const live = await stack!.client.operations['administration.connector-inspect']({
+      catalogScope: { kind: 'server' },
+      entryId,
+    });
+    expect(live.entry.binding).toMatchObject({
+      enabled: true,
+      connection: { grants: { people: { secret: replacement!.grantId } } },
+    });
+    expect(deliveries.map(({ name }) => name)).toEqual([...writes, writes[2], writes[3]]);
+    await page.getByRole('button', { name: 'Find read Actions' }).click();
+    await runProjectRead(page);
+  });
+
+  test('shows the destination of the live read when the proposal names another address', async ({
+    page,
+  }) => {
+    const { proposal, deliveries } = await activateForPeople(page, 'address-tracker');
+    const alternative = 'https://other.example.test';
+    await page
+      .getByLabel('Proposal JSON', { exact: true })
+      .fill(JSON.stringify({ ...proposal, endpoint: alternative }));
+    await page.getByRole('button', { name: 'Check proposal' }).click();
+    await expect(
+      page.getByRole('switch', { name: /compared https:\/\/other\.example\.test/i })
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Find read Actions' }).click();
+    await expect(page.getByRole('button', { name: 'Run read' })).toBeVisible();
+    const notice = page.getByText(/Running this read contacts/);
+    expect.soft(await notice.textContent()).toContain(proposal.endpoint);
+    expect.soft(await notice.textContent()).not.toContain(alternative);
+    expect(deliveries.map(({ name }) => name)).toEqual(writes);
+    expect(recordedCalls).toHaveLength(0);
+    await runProjectRead(page);
+    await expect(notice).not.toContainText('for the first time');
+  });
+
   for (const ownSave of [false, true]) {
     test(`another administrator selects a different version after ${ownSave ? 'a save with a lost reply' : 'saving the reviewed version'}`, async ({
       page,

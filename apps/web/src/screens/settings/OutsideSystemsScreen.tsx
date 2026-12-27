@@ -217,8 +217,12 @@ export function OutsideSystemsScreen() {
   const [readWorkspaceId, setReadWorkspaceId] = useState('');
   const [readSearchBusy, setReadSearchBusy] = useState(false);
   const [readSearchError, setReadSearchError] = useState<string | null>(null);
-  const [readActions, setReadActions] = useState<readonly ConnectorSearchItem[]>([]);
+  const [readActions, setReadActions] = useState<
+    readonly (ConnectorSearchItem & { endpoint: string })[]
+  >([]);
   const [selectedReadKey, setSelectedReadKey] = useState('');
+  const chosenRead = readActions.find((item) => readActionPinId(item) === selectedReadKey);
+  const [hasRunRead, setHasRunRead] = useState(false);
   const [readArgsText, setReadArgsText] = useState('{}');
   const [readRunBusy, setReadRunBusy] = useState(false);
   const [readRunError, setReadRunError] = useState<string | null>(null);
@@ -481,6 +485,8 @@ export function OutsideSystemsScreen() {
 
   function markInputsChanged() {
     if (unknownStepActive) return;
+    checkSeqRef.current += 1;
+    setSourceNotice(null);
     if (preview) setDirtySinceCheck(true);
     resetReadVerification();
     setParseError(null);
@@ -497,8 +503,8 @@ export function OutsideSystemsScreen() {
       setEndpoint(parsed.endpoint);
       setParseError(null);
     }
-    setSourceNotice(notice);
     markInputsChanged();
+    setSourceNotice(notice);
   }
 
   function buildCheckConnectionPayload(
@@ -1199,11 +1205,14 @@ export function OutsideSystemsScreen() {
     const seq = readSeqRef.current;
     setReadSearchBusy(true);
     try {
-      const found = await client.operations['action.search']({
-        workspaceId: targetWs,
-        query: targetEntryId,
-        limit: 50,
-      });
+      const [found, catalog] = await Promise.all([
+        client.operations['action.search']({
+          workspaceId: targetWs,
+          query: targetEntryId,
+          limit: 50,
+        }),
+        installedConnectors.refetch(),
+      ]);
       if (seq !== readSeqRef.current) return;
       const connectorReads = found.items.filter(
         (item): item is ConnectorSearchItem =>
@@ -1212,8 +1221,28 @@ export function OutsideSystemsScreen() {
           item.effect === 'read' &&
           (!targetEntryId || item.key.entryId === targetEntryId)
       );
-      setReadActions(connectorReads);
-      const first = connectorReads[0];
+      // A proposal is not the destination of a live Action. Join the same version and binding that Core checks on use.
+      const verified = connectorReads.flatMap((item) => {
+        const entry = catalog.data?.entries.find((candidate) => candidate.id === item.key.entryId);
+        const binding = entry?.binding;
+        if (
+          !binding?.enabled ||
+          entry?.removed ||
+          entry?.currentDigest !== item.version ||
+          binding.revision !== item.bindingRevision ||
+          !binding.connection.workspaceIds.includes(targetWs) ||
+          !('endpoint' in binding.connection)
+        )
+          return [];
+        return [{ ...item, endpoint: binding.connection.endpoint }];
+      });
+      if (verified.length !== connectorReads.length) {
+        setReadSearchError(
+          'OpenKit could not verify the read destination for some Actions. Find read Actions again.'
+        );
+      }
+      setReadActions(verified);
+      const first = verified[0];
       setSelectedReadKey(first ? readActionPinId(first) : '');
     } catch (error) {
       if (seq !== readSeqRef.current) return;
@@ -1225,8 +1254,7 @@ export function OutsideSystemsScreen() {
 
   async function handleRunRead() {
     const targetWs = readWorkspaceId || currentWorkspaceId || workspaceChoices[0]?.id || '';
-    const chosen = readActions.find((item) => readActionPinId(item) === selectedReadKey);
-    if (!targetWs || !chosen) {
+    if (!targetWs || !chosenRead) {
       setReadRunError('Search for and select a read Action first.');
       return;
     }
@@ -1243,15 +1271,16 @@ export function OutsideSystemsScreen() {
     }
 
     const seq = ++readSeqRef.current;
+    setHasRunRead(true);
     setReadRunBusy(true);
     setReadRunError(null);
     setReadResult(null);
     try {
       const response = await client.operations['action.read']({
         workspaceId: targetWs,
-        key: chosen.key,
-        version: chosen.version,
-        bindingRevision: chosen.bindingRevision,
+        key: chosenRead.key,
+        version: chosenRead.version,
+        bindingRevision: chosenRead.bindingRevision,
         arguments: parsedArgs as OperationInput<'action.read'>['arguments'],
       });
       if (seq !== readSeqRef.current) return;
@@ -1418,18 +1447,18 @@ export function OutsideSystemsScreen() {
                 event.currentTarget.value = '';
                 if (!file || sourceLocked) return;
                 const seq = ++sourceSeqRef.current;
+                const checkAtUpload = checkSeqRef.current;
+                const stillCurrent = () =>
+                  seq === sourceSeqRef.current && checkAtUpload === checkSeqRef.current;
                 void file.text().then(
                   (text) => {
-                    if (seq !== sourceSeqRef.current) return;
-                    checkSeqRef.current += 1;
+                    if (!stillCurrent()) return;
                     reconcileSeqRef.current += 1;
-                    setChecking(false);
                     setVerifyingState(false);
                     applyLoadedProposalText(text, `Loaded file ${file.name}.`);
                   },
                   () => {
-                    if (seq === sourceSeqRef.current)
-                      setParseError('Could not read that proposal file.');
+                    if (stillCurrent()) setParseError('Could not read that proposal file.');
                   }
                 );
               }}
@@ -2173,14 +2202,15 @@ export function OutsideSystemsScreen() {
                   />
                 </div>
                 <p className="text-xs text-fg-muted">
-                  {preview
-                    ? `Running this read contacts ${preview.endpoint} for the first time using your signed-in account.`
-                    : 'Running this read contacts the outside system for the first time using your signed-in account.'}
+                  {chosenRead &&
+                    (hasRunRead
+                      ? `Running this read contacts ${chosenRead.endpoint} using your signed-in account.`
+                      : `On this page: Running this read contacts ${chosenRead.endpoint} for the first time using your signed-in account.`)}
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="secondary"
-                    isDisabled={connection.failed || readRunBusy || !selectedReadKey}
+                    isDisabled={connection.failed || readRunBusy || !chosenRead}
                     onPress={() => void handleRunRead()}
                   >
                     {readRunBusy ? 'Running read…' : 'Run read'}
