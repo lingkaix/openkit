@@ -752,8 +752,9 @@ export interface FileWorkerReverseWorkspaceRestoreResult {
 export interface FileWorkerWorkspaceRestoreSlotEntry {
   readonly workspaceId: string;
   readonly w7Revision: number;
-  readonly hasCandidate: boolean;
-  readonly hasPredecessor: boolean;
+  /** A known slot can be listed even when a child cannot be inspected. */
+  readonly hasCandidate: boolean | null;
+  readonly hasPredecessor: boolean | null;
 }
 
 /** O(1) uninterrupted placement proof returned by the file worker for W1 publication. */

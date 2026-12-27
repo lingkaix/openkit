@@ -1,6 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -11,6 +19,7 @@ import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createVaultGrantOffMain,
@@ -24,7 +33,10 @@ import {
   createWorkspaceOffMain,
   recoverRestoringWorkspaces,
 } from '../workspace/workspace-provisioning.js';
+import { inspectWorkspaceRecovery } from '../workspace/workspace-recovery-service.js';
 import {
+  abandonWorkspaceRestoreAttempt,
+  finishWorkspaceRestoreAttempt,
   inspectWorkspaceCurrentHolds,
   inspectWorkspaceRestoreAttempt,
   inspectWorkspaceRestoreAttemptInventories,
@@ -32,7 +44,7 @@ import {
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import {
@@ -41,10 +53,12 @@ import {
   workspaceGenerationPath,
   workspaceLiveDir,
   workspaceRestorePredecessorDir,
+  workspaceRestoreSlotDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
+import { coreTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 async function stop() {
@@ -505,4 +519,94 @@ it('A-FLT-64: a failed restore slot inspection is not an empty directory', async
   await expect(recoverRestoringWorkspaces(dataRoot)).rejects.toMatchObject({
     code: 'recovery_required',
   });
+});
+
+// A-FLT-64. Only the exact slot is inaccessible. Its name and the W7 record remain readable.
+it('keeps the known slot, refuses both writes and reports unknown children until reinspection', async () => {
+  const { dataRoot, identity, workspaceId, backup, archive, choose } = await fixture();
+  await backup();
+  await archive();
+  const reviewed = await choose();
+  const { caller, actor } = identity;
+  const { requestId, confirmedChoice, backupId } = reviewed;
+  const command = { workspaceId, backupId, acknowledgeLostSafety: true as const, confirmedChoice };
+  const preservationBackupId = allocateEntityId('wsbak');
+  const client = getCoreStorageClient(dataRoot);
+  const { value } = await client.withWorkspaceFreeze(workspaceId, async (withinFreeze) => {
+    const kept = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      workspaceId,
+      backupId: preservationBackupId,
+      purpose: 'preservation',
+      withinFreeze,
+      requestBinding: {
+        command: 'workspace.backup-restore',
+        requestId,
+        actorId: caller.userId,
+        inputHash: sha256CanonicalJson(command),
+      },
+    });
+    return client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
+      caller,
+      actor,
+      start: {
+        ...command,
+        dataRoot,
+        requestId,
+        expectedRegistryRevision: confirmedChoice.targetRegistryRevision,
+        sourceManifestDigest: confirmedChoice.sourceManifestDigest,
+        preservationBackupId,
+        preservationManifestDigest: kept.capture!.manifestDigest,
+      },
+    });
+  });
+  const w7Revision = value.registryRevision;
+  const selector = {
+    restoreOriginalKey: `workspace-w7:${workspaceId}:${caller.userId}:${requestId}`,
+    w7Revision,
+  };
+  const inspect = () => inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector });
+  const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+  mkdirSync(join(slot, 'candidate'), { recursive: true });
+  const marker = join(slot, 'candidate', 'keep');
+  writeFileSync(marker, 'untouched');
+  chmodSync(slot, 0o000);
+  try {
+    expect((await inspect()).outcome).toMatchObject({
+      kind: 'stopped',
+      hasCandidateStage: null,
+      hasPredecessorStage: null,
+    });
+    expect(await inspectWorkspaceCurrentHolds(dataRoot, identity)).toMatchObject({
+      leftoverRestoreSlots: [{ w7Revision, hasCandidate: null, hasPredecessor: null }],
+      unreadableState: expect.arrayContaining(['Restore slot contents']),
+    });
+    expect(
+      await inspectWorkspaceRecovery(dataRoot, {
+        ...identity,
+        selection: { kind: 'admission', requestId },
+        w7Revision,
+      })
+    ).toMatchObject({
+      disposition: 'quarantined',
+      nextAction: 'inspect',
+      reason: expect.stringContaining('Everything is kept'),
+    });
+    for (const action of [finishWorkspaceRestoreAttempt, abandonWorkspaceRestoreAttempt]) {
+      await expect(
+        action(dataRoot, { ...identity, ...selector, requestId: randomUUID() })
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    }
+  } finally {
+    chmodSync(slot, 0o700);
+  }
+  expect(readFileSync(marker, 'utf8')).toBe('untouched');
+  expect((await inspect()).outcome).toMatchObject({
+    kind: 'stopped',
+    hasCandidateStage: true,
+    hasPredecessorStage: false,
+  });
+  expect((await inspectWorkspaceCurrentHolds(dataRoot, identity)).unreadableState).not.toContain(
+    'Restore slot contents'
+  );
 });

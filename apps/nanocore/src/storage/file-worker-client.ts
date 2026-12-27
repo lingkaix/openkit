@@ -1279,14 +1279,19 @@ export function fileWorkerRetireWorkspaceRestoreSlot(
     .then(() => undefined);
 }
 
-export function fileWorkerListWorkspaceRestoreSlots(
+export async function fileWorkerListWorkspaceRestoreSlots(
   input: { readonly dataRoot: string },
   signal?: AbortSignal
 ): Promise<readonly FileWorkerWorkspaceRestoreSlotEntry[]> {
-  return sharedFileWorker.call<readonly FileWorkerWorkspaceRestoreSlotEntry[]>(
-    { kind: 'list-workspace-restore-slots', ...input },
-    signal
-  );
+  try {
+    return await sharedFileWorker.call<readonly FileWorkerWorkspaceRestoreSlotEntry[]>(
+      { kind: 'list-workspace-restore-slots', ...input },
+      signal
+    );
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
 }
 
 export function fileWorkerVerifyPlacedWorkspaceRestore(

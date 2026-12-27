@@ -536,6 +536,15 @@ export async function retireWorkspaceRestoreSlot(
   }
 }
 
+function inspectSlotChild(path: string, device: number): boolean | null {
+  try {
+    return hasTree(path, device);
+  } catch {
+    // Only the child is unknown. An invalid or unreadable namespace is still an error.
+    return null;
+  }
+}
+
 export function listWorkspaceRestoreSlotsSync(input: {
   readonly dataRoot: string;
 }): readonly FileWorkerWorkspaceRestoreSlotEntry[] {
@@ -569,8 +578,8 @@ export function listWorkspaceRestoreSlotsSync(input: {
       slots.push({
         workspaceId: wsEntry.name,
         w7Revision,
-        hasCandidate: Boolean(lstatSync(join(slotDir, 'candidate'), { throwIfNoEntry: false })),
-        hasPredecessor: Boolean(lstatSync(join(slotDir, 'predecessor'), { throwIfNoEntry: false })),
+        hasCandidate: inspectSlotChild(join(slotDir, 'candidate'), rootStat.dev),
+        hasPredecessor: inspectSlotChild(join(slotDir, 'predecessor'), rootStat.dev),
       });
     }
   }

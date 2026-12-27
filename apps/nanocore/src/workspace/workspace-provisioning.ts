@@ -621,6 +621,8 @@ export async function recoverRestoringWorkspaces(
   const remainingSlots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot });
   for (const slot of remainingSlots) {
     try {
+      if (slot.hasCandidate === null || slot.hasPredecessor === null)
+        throw new Error('The contents of this restore slot cannot be inspected.');
       const lookup = await client.read(core, workspaceStorageOperations.ops.restoreOriginalLookup, {
         caller: CORE_CALLER,
         query: { workspaceId: slot.workspaceId, w7Revision: slot.w7Revision },

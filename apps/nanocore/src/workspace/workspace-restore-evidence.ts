@@ -275,8 +275,8 @@ export interface WorkspaceRestoreAttemptEvidence {
     | {
         readonly kind: 'stopped' | 'uncertain';
         readonly reason: string;
-        readonly hasCandidateStage: boolean;
-        readonly hasPredecessorStage: boolean;
+        readonly hasCandidateStage: boolean | null;
+        readonly hasPredecessorStage: boolean | null;
         readonly needsNewReview: {
           readonly required: boolean;
           readonly reason: 'legacy_choice_less' | 'evidence_unreadable' | null;
@@ -373,8 +373,8 @@ export interface WorkspaceCurrentHoldsEvidence {
   readonly activeRestoringRequestId: string | null;
   readonly leftoverRestoreSlots: readonly {
     readonly w7Revision: number;
-    readonly hasCandidate: boolean;
-    readonly hasPredecessor: boolean;
+    readonly hasCandidate: boolean | null;
+    readonly hasPredecessor: boolean | null;
   }[];
   readonly unreadableState: readonly string[];
 }
@@ -1158,8 +1158,8 @@ export async function inspectWorkspaceRestoreAttempt(
         reason: isCurrentStopped
           ? 'Restore stopped after W7 and before W1 or W2 committed; inspect, finish, or abandon explicitly.'
           : 'The recorded result disagrees with the request receipt. Recovery is required.',
-        hasCandidateStage: slot?.hasCandidate ?? false,
-        hasPredecessorStage: slot?.hasPredecessor ?? false,
+        hasCandidateStage: slot ? slot.hasCandidate : false,
+        hasPredecessorStage: slot ? slot.hasPredecessor : false,
         needsNewReview,
       },
     };
@@ -1487,7 +1487,11 @@ export async function inspectWorkspaceCurrentHolds(
       pendingVaultConfirmations: holds.pendingVaultConfirmations,
       activeRestoringRequestId: holds.activeRestoringRequestId,
       leftoverRestoreSlots: workspaceSlots,
-      unreadableState: holds.unreadableState,
+      unreadableState: workspaceSlots.some(
+        (slot) => slot.hasCandidate === null || slot.hasPredecessor === null
+      )
+        ? [...holds.unreadableState, 'Restore slot contents']
+        : holds.unreadableState,
     };
   } catch (error) {
     input.signal?.throwIfAborted();
@@ -1586,6 +1590,14 @@ export async function restoreWorkspaceWithChoice(
         throw new OperationError('conflict', first.message, 409, {
           details: { reason: first.code, ...first.details },
         });
+      }
+      // A reviewed comparison is not consent. Report the current damage only if that exact choice still holds.
+      if (isDeepStrictEqual(input.confirmedChoice, fresh.canonicalChoice)) {
+        const damage = fresh.blockers.find(({ code }) => code === 'live_damage_unaccepted');
+        if (damage)
+          throw new OperationError('workspace_damaged', damage.message, 409, {
+            details: damage.details,
+          });
       }
       assertRestoreUnblocked(fresh, false);
       if (!fresh.canonicalChoice) {

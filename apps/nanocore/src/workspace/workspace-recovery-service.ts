@@ -162,17 +162,30 @@ async function bindRestore(
         w7Revision: 1,
       };
   const earlier = await client.findReplay(core, operation, replayProbe, { signal });
-  if (earlier) {
-    return readRestore(dataRoot, {
-      ...restorePrincipal(input),
-      recheck: input.recheck,
-      workspaceId,
-      restoreOriginalKey: earlier.value.restoreOriginalKey,
-      w7Revision: earlier.value.w7Revision,
-      signal,
-    });
-  }
-  const restore = await readRestore(dataRoot, input);
+  const restore = earlier
+    ? await readRestore(dataRoot, {
+        ...restorePrincipal(input),
+        recheck: input.recheck,
+        workspaceId,
+        restoreOriginalKey: earlier.value.restoreOriginalKey,
+        w7Revision: earlier.value.w7Revision,
+        signal,
+      })
+    : await readRestore(dataRoot, input);
+  // A repeated action can still move files. Check the exact slot again under exclusion.
+  const { unreadable } = await inspectKnownSlot(
+    dataRoot,
+    workspaceId,
+    restore.w7.toRevision,
+    signal
+  );
+  if (unreadable)
+    throw new OperationError(
+      'recovery_required',
+      'The restore slot cannot be inspected. Everything is kept.',
+      409
+    );
+  if (earlier) return restore;
   await input.recheck();
   await client.write(core, operation, {
     ...restorePrincipal(input),
@@ -229,12 +242,34 @@ export async function inspectWorkspaceRecovery(
   });
 }
 
+async function inspectKnownSlot(
+  dataRoot: string,
+  workspaceId: string,
+  w7Revision: number,
+  signal?: AbortSignal
+) {
+  signal?.throwIfAborted();
+  const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, signal);
+  const slot = slots.find(
+    (entry) => entry.workspaceId === workspaceId && entry.w7Revision === w7Revision
+  );
+  return { slot, unreadable: slot?.hasCandidate === null || slot?.hasPredecessor === null };
+}
+
 async function describe(
   dataRoot: string,
   { workspaceId, signal }: RecoveryInput,
   restore: Restore
 ): Promise<Pick<WorkspaceRecoveryReport, 'disposition' | 'nextAction' | 'reason'>> {
   const { record, w7, w1, w2, isLatest, pendingVaultConfirmation, failure } = restore;
+  const { slot, unreadable } = await inspectKnownSlot(dataRoot, workspaceId, w7.toRevision, signal);
+  if (unreadable)
+    return {
+      disposition: 'quarantined',
+      nextAction: 'inspect',
+      reason:
+        'Core cannot inspect the restore slot. Everything is kept. Repair the storage and inspect again.',
+    };
   if (w1) {
     if (!failure) {
       if (record.lifecycleState === 'restoring') {
@@ -262,16 +297,13 @@ async function describe(
       return { disposition: 'restored', nextAction: 'none' };
     }
     try {
-      const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, signal);
-      const replaced = slots.find(
-        (slot) => slot.workspaceId === workspaceId && slot.w7Revision === w7.toRevision
-      );
-      if (replaced?.hasPredecessor)
+      if (slot?.hasPredecessor)
         await fileWorkerVerifyKeptWorkspace(
           { dataRoot, workspaceId, kept: keptWorkspaceOf(restore) },
           signal
         );
     } catch (error) {
+      signal?.throwIfAborted();
       console.warn('The state that a restore replaced cannot be removed.', error);
       return {
         disposition: 'quarantined',
@@ -311,6 +343,7 @@ async function describe(
       signal
     );
   } catch (error) {
+    signal?.throwIfAborted();
     console.warn('The files of a stopped restore cannot be told apart.', error);
     return {
       disposition: 'quarantined',
