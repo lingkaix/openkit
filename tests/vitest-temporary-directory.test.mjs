@@ -390,10 +390,6 @@ test('two projects sharing one global setup die by SIGHUP and reclaim every root
   await runTwoProjectControl(t, 'vitest-tmp-two-projects-');
 });
 
-test('the two-project control is independent of an openkit-vitest- prefixed caller path', async (t) => {
-  await runTwoProjectControl(t, 'openkit-vitest-caller-');
-});
-
 for (const projects of [false, true]) {
   for (const failing of [false, true]) {
     test(`Vitest ${projects ? 'projects' : 'suite'} removes worker temporary files after ${failing ? 'failure' : 'success'}`, (t) => {

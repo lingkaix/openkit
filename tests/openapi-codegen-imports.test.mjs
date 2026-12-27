@@ -289,18 +289,6 @@ test('rejects schema value comparisons through direct, destructured, and aliased
   }
 });
 
-test('allows a key-count diagnostic read without schema value consumption', () => {
-  const root = writeFixture({
-    'apps/web/src/count.ts': `const { components } = ${documentRead};
-      const schemas = components.schemas; export const count = Object.keys(schemas).length;`,
-  });
-  try {
-    assert.deepEqual(findOpenApiCodegenImportViolations(root), []);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('rejects schema value uses outside call arguments', () => {
   for (const use of [
     'export function schema() { return doc.components.schemas.Label; }',

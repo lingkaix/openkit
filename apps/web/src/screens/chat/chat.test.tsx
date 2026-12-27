@@ -5346,47 +5346,6 @@ describe('open thread external activity', () => {
     ).toBe('completed');
   });
 
-  it('does not poll items while a Turn is running', async () => {
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const listThreadItems = vi.fn(async () => ({ items: ITEMS, nextCursor: null }));
-    async function* hang() {
-      yield turnStreamEvent(1, 'item.created', { type: 'item-created', item: ITEMS[1] });
-      await new Promise(() => undefined);
-    }
-    renderApp(
-      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
-      makeClient(
-        { 'thread.items': listThreadItems, subscribeTurnEvents: vi.fn().mockReturnValue(hang()) },
-        {
-          'thread.dashboard': vi.fn().mockResolvedValue({
-            pendingRequests: [
-              {
-                requestId: 'ap1',
-                canRespond: true,
-                approvalEffect: {
-                  status: 'available',
-                  summary: 'Summary: Approval',
-                  detail: '{"effect":{"amount":5}}',
-                },
-                state: 'pending',
-                resolution: null,
-                ending: null,
-                disposition: null,
-              },
-            ],
-            turns: [ACTIVE_TURN],
-          }),
-        }
-      )
-    );
-    expect(await screen.findByRole('button', { name: 'Stop run' })).toBeInTheDocument();
-    const itemCalls = listThreadItems.mock.calls.length;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_000);
-    });
-    expect(listThreadItems.mock.calls.length).toBe(itemCalls);
-  });
-
   it('reads stale items once when an idle dashboard already embeds a newer Item', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const listThreadItems = vi

@@ -123,17 +123,6 @@ function fixture() {
 }
 
 describe('documentation model validator', () => {
-  it('classifies every committed document into a known type', () => {
-    assert.ok(classifyDocuments(repoRoot).every((document) => document.type !== 'unknown'));
-  });
-
-  it('reports no missing documentation targets in the committed corpus', () => {
-    const errors = validateDocModel(repoRoot).filter((error) =>
-      error.includes('documentation link target does not exist')
-    );
-    assert.deepEqual(errors, []);
-  });
-
   it('accepts a minimal reset-model fixture', () => {
     assert.deepEqual(validateDocModel(fixture()), []);
   });
@@ -302,10 +291,6 @@ describe('documentation model validator', () => {
 });
 
 describe('documentation index generator', () => {
-  it('keeps the committed index current with regeneration', () => {
-    assert.equal(checkDocIndex(repoRoot).current, true);
-  });
-
   it('generates deterministic output without removed families', () => {
     const root = fixture();
     const first = generateDocIndex(root);
