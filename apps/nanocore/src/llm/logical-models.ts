@@ -5,11 +5,12 @@ import {
   AgentEnvironmentLlmModelParametersSchema,
   type GatewayConfig,
   type GatewayLogicalModel,
+  type GatewayPresetTierId,
   type GatewayRoutingStrategy,
-  type GatewayShippedTierId,
   isGatewayConcreteRouteMember,
   isGatewayLogicalRouteMember,
-  isGatewayShippedTierId,
+  isGatewayPresetTierId,
+  type ModelPresetsConfig,
   resolveProviderSubscriptionFamily,
 } from '@openkit/config-schema';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
@@ -25,8 +26,12 @@ import {
   modelOutputReserveTokens,
   UNSTATED_MODEL_OUTPUT_TOKENS,
 } from './model-request-admission.js';
+import {
+  expandPresetTierRoutes,
+  type PresetEntryDiagnostic,
+  type PresetTierExpansion,
+} from './preset-tier-expansion.js';
 import type { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
-import { expandShippedTierRoutes, type ShippedTierExpansion } from './shipped-tier-expansion.js';
 
 interface ModelsDevModel {
   readonly family?: string;
@@ -179,10 +184,12 @@ export interface ResolvedLogicalModel {
   readonly reasoningEffortLevels?: readonly ReasoningEffort[];
   /** Direct ordered route members of this layer (concrete targets or nested logical references). */
   readonly routes: readonly ResolvedLogicalModelRoute[];
-  /** Present when this logical model uses `routes: "shipped"`, holding read-time tier metadata. */
-  readonly shipped?: {
-    readonly tierId: GatewayShippedTierId;
+  /** Present when this logical model uses `routes: "preset"`, holding read-time tier metadata. */
+  readonly preset?: {
+    readonly tierId: GatewayPresetTierId;
     readonly lookedForProviders: readonly string[];
+    readonly presetEntries: readonly PresetEntryDiagnostic[];
+    readonly missingPreset: boolean;
     readonly emptyReason?: string | undefined;
   };
 }
@@ -252,10 +259,10 @@ export function hasSelectableAvailableLeaf(
 }
 
 /**
- * Collects deduplicated human-readable empty shipped-tier explanations reachable from one
+ * Collects deduplicated human-readable empty preset-tier explanations reachable from one
  * resolved logical model (directly or transitively behind a nested logical model member).
  */
-export function collectEmptyShippedReasons(
+export function collectEmptyPresetReasons(
   model: ResolvedLogicalModel,
   isLogicalModelAllowed?: (logicalModelId: string) => boolean,
   visiting: ReadonlySet<string> = new Set()
@@ -273,7 +280,7 @@ export function collectEmptyShippedReasons(
       reasons.push(reason);
     }
   };
-  push(model.shipped?.emptyReason);
+  push(model.preset?.emptyReason);
 
   const candidates =
     model.routing.strategy === 'manual'
@@ -288,7 +295,7 @@ export function collectEmptyShippedReasons(
 
   for (const member of candidates) {
     if (isResolvedLogicalModelNestedRoute(member)) {
-      for (const reason of collectEmptyShippedReasons(
+      for (const reason of collectEmptyPresetReasons(
         member.target,
         isLogicalModelAllowed,
         nextVisiting
@@ -322,7 +329,8 @@ export function resolveLogicalModelCatalog(
   config: GatewayConfig,
   providers: ProviderRegistry,
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-  providerCredentialConfigured?: ProviderCredentialConfigured
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  modelPresets: ModelPresetsConfig | null = null
 ): ResolvedLogicalModel[] {
   return resolveLogicalModelCatalogForConnection(
     'gateway',
@@ -330,7 +338,8 @@ export function resolveLogicalModelCatalog(
     providers,
     'all',
     subscriptionAccounts,
-    providerCredentialConfigured
+    providerCredentialConfigured,
+    modelPresets
   );
 }
 
@@ -343,7 +352,8 @@ export function resolveLogicalModelCatalog(
 export function resolveHarnessLogicalModelCatalog(
   config: GatewayConfig,
   providers: ProviderRegistry,
-  logicalModelIds: 'all' | readonly string[]
+  logicalModelIds: 'all' | readonly string[],
+  modelPresets: ModelPresetsConfig | null = null
 ): ResolvedLogicalModel[] {
   return resolveLogicalModelCatalogForConnection(
     'harness',
@@ -351,7 +361,8 @@ export function resolveHarnessLogicalModelCatalog(
     providers,
     logicalModelIds,
     undefined,
-    undefined
+    undefined,
+    modelPresets
   );
 }
 
@@ -369,37 +380,37 @@ interface LeafContract {
 function collectReachableConcreteLeaves(
   logicalModel: GatewayLogicalModel,
   byId: ReadonlyMap<string, GatewayLogicalModel>,
-  expandShipped: (
-    tierId: GatewayShippedTierId,
+  expandPreset: (
+    tierId: GatewayPresetTierId,
     compactThreshold: number | undefined
-  ) => ShippedTierExpansion,
+  ) => PresetTierExpansion,
   visiting: ReadonlySet<string> = new Set()
-): { id: string; providerProfileId: string; providerModel: string; fromShipped: boolean }[] {
+): { id: string; providerProfileId: string; providerModel: string; fromPreset: boolean }[] {
   if (visiting.has(logicalModel.id)) {
     throw new Error(`Cyclic logical model reference: ${logicalModel.id}.`);
   }
   const nextVisiting = new Set(visiting);
   nextVisiting.add(logicalModel.id);
 
-  if (logicalModel.routes === 'shipped') {
-    if (!isGatewayShippedTierId(logicalModel.id)) {
-      throw new Error(`Shipped routes are not permitted for logical model: ${logicalModel.id}.`);
+  if (logicalModel.routes === 'preset') {
+    if (!isGatewayPresetTierId(logicalModel.id)) {
+      throw new Error(`Preset routes are not permitted for logical model: ${logicalModel.id}.`);
     }
-    return expandShipped(
+    return expandPreset(
       logicalModel.id,
       logicalModel.contextManagement?.[0]?.compactThreshold
-    ).members.map((member) => ({ ...member, fromShipped: true }));
+    ).members.map((member) => ({ ...member, fromPreset: true }));
   }
 
   const leaves: {
     id: string;
     providerProfileId: string;
     providerModel: string;
-    fromShipped: boolean;
+    fromPreset: boolean;
   }[] = [];
   for (const member of logicalModel.routes) {
     if (isGatewayConcreteRouteMember(member)) {
-      leaves.push({ ...member, fromShipped: false });
+      leaves.push({ ...member, fromPreset: false });
       continue;
     }
     const target = byId.get(member.logicalModelId);
@@ -408,7 +419,7 @@ function collectReachableConcreteLeaves(
         `Logical model ${logicalModel.id} references missing logical model: ${member.logicalModelId}.`
       );
     }
-    leaves.push(...collectReachableConcreteLeaves(target, byId, expandShipped, nextVisiting));
+    leaves.push(...collectReachableConcreteLeaves(target, byId, expandPreset, nextVisiting));
   }
   return leaves;
 }
@@ -440,7 +451,8 @@ function resolveLogicalModelCatalogForConnection(
   providers: ProviderRegistry,
   logicalModelIds: 'all' | readonly string[],
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-  providerCredentialConfigured?: ProviderCredentialConfigured
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  modelPresets: ModelPresetsConfig | null = null
 ): ResolvedLogicalModel[] {
   if (mode === 'gateway' && !config.enabled) {
     return [];
@@ -451,16 +463,17 @@ function resolveLogicalModelCatalogForConnection(
     byId.set(logicalModel.id, logicalModel);
   }
 
-  const shippedCache = new Map<string, ShippedTierExpansion>();
-  const expandShipped = (
-    tierId: GatewayShippedTierId,
+  const presetCache = new Map<string, PresetTierExpansion>();
+  const expandPreset = (
+    tierId: GatewayPresetTierId,
     compactThreshold: number | undefined
-  ): ShippedTierExpansion => {
+  ): PresetTierExpansion => {
     const cacheKey = `${tierId}:${compactThreshold ?? 'none'}`;
-    const cached = shippedCache.get(cacheKey);
+    const cached = presetCache.get(cacheKey);
     if (cached) return cached;
-    const expanded = expandShippedTierRoutes({
+    const expanded = expandPresetTierRoutes({
       tierId,
+      modelPresets,
       providers,
       requireSubscriptionAccountSlot: mode !== 'harness',
       isProfileConnected: (profile) =>
@@ -483,7 +496,7 @@ function resolveLogicalModelCatalogForConnection(
               ),
           }),
     });
-    shippedCache.set(cacheKey, expanded);
+    presetCache.set(cacheKey, expanded);
     return expanded;
   };
 
@@ -501,12 +514,14 @@ function resolveLogicalModelCatalogForConnection(
     const nextVisiting = new Set(visiting);
     nextVisiting.add(logicalModel.id);
 
-    const leaves = collectReachableConcreteLeaves(logicalModel, byId, expandShipped);
+    const leaves = collectReachableConcreteLeaves(logicalModel, byId, expandPreset);
     if (mode === 'harness') {
       if (leaves.length === 0) {
-        if (logicalModel.routes === 'shipped') {
+        if (logicalModel.routes === 'preset') {
           throw new Error(
-            `Shipped logical model ${logicalModel.id} has no OpenAI Codex profile that matches its shipped tier.`
+            modelPresets === null
+              ? `Preset logical model ${logicalModel.id} cannot resolve because DATA_ROOT/config/model-presets.jsonc is missing.`
+              : `Preset logical model ${logicalModel.id} has no OpenAI Codex profile that matches its preset tier.`
           );
         }
         throw new Error(`Logical model has no admitted Codex native mapping: ${logicalModel.id}.`);
@@ -551,8 +566,8 @@ function resolveLogicalModelCatalogForConnection(
           contextManagement.compactThreshold
         )
       ) {
-        // Computed shipped candidates that cannot fit a compaction policy never take down other members or models.
-        if (leaf.fromShipped) continue;
+        // Computed preset candidates that cannot fit a compaction policy never take down other members or models.
+        if (leaf.fromPreset) continue;
         throw new Error(
           `Logical model context management exceeds a route limit: ${logicalModel.id}.`
         );
@@ -579,16 +594,18 @@ function resolveLogicalModelCatalogForConnection(
       throw new Error(`Logical model has incomplete Codex native metadata: ${logicalModel.id}.`);
     }
 
-    let shippedMeta: ResolvedLogicalModel['shipped'];
+    let presetMeta: ResolvedLogicalModel['preset'];
     let routes: ResolvedLogicalModelRoute[];
-    if (logicalModel.routes === 'shipped') {
-      if (!isGatewayShippedTierId(logicalModel.id)) {
-        throw new Error(`Shipped routes are not permitted for logical model: ${logicalModel.id}.`);
+    if (logicalModel.routes === 'preset') {
+      if (!isGatewayPresetTierId(logicalModel.id)) {
+        throw new Error(`Preset routes are not permitted for logical model: ${logicalModel.id}.`);
       }
-      const expanded = expandShipped(logicalModel.id, contextManagement.compactThreshold);
-      shippedMeta = {
+      const expanded = expandPreset(logicalModel.id, contextManagement.compactThreshold);
+      presetMeta = {
         tierId: expanded.tierId,
         lookedForProviders: expanded.lookedForProviders,
+        presetEntries: expanded.presetEntries,
+        missingPreset: expanded.missingPreset,
         ...(expanded.emptyReason === undefined ? {} : { emptyReason: expanded.emptyReason }),
       };
       routes = expanded.members.map((member) =>
@@ -700,7 +717,7 @@ function resolveLogicalModelCatalogForConnection(
       ...(modelParameters.success ? { modelParameters: modelParameters.data } : {}),
       routing,
       routes,
-      ...(shippedMeta === undefined ? {} : { shipped: shippedMeta }),
+      ...(presetMeta === undefined ? {} : { preset: presetMeta }),
     };
 
     const availableLeafContracts =
@@ -763,9 +780,13 @@ export interface LogicalModelSupply {
   readonly registry: ProviderRegistry;
 }
 
-/** Summarizes whether Gateway logical models have live supply and explains empty shipped tiers. */
+/** Summarizes whether Gateway logical models have live supply and explains empty preset tiers. */
 export function summarizeGatewayModelSupply(
-  snapshot: { gatewayConfig: GatewayConfig; providerRegistry: ProviderRegistry },
+  snapshot: {
+    gatewayConfig: GatewayConfig;
+    providerRegistry: ProviderRegistry;
+    modelPresets?: ModelPresetsConfig | null | undefined;
+  },
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
   providerCredentialConfigured?: ProviderCredentialConfigured
 ): { readonly available: boolean; readonly unavailableReason?: string | undefined } {
@@ -774,7 +795,8 @@ export function summarizeGatewayModelSupply(
       snapshot.gatewayConfig,
       snapshot.providerRegistry,
       subscriptionAccounts,
-      providerCredentialConfigured
+      providerCredentialConfigured,
+      snapshot.modelPresets ?? null
     );
     const available =
       snapshot.gatewayConfig.enabled &&
@@ -789,14 +811,14 @@ export function summarizeGatewayModelSupply(
     if (available || !snapshot.gatewayConfig.enabled) {
       return { available };
     }
-    const emptyShippedReasons = [
-      ...new Set(models.flatMap((model) => collectEmptyShippedReasons(model))),
+    const emptyPresetReasons = [
+      ...new Set(models.flatMap((model) => collectEmptyPresetReasons(model))),
     ];
     return {
       available: false,
-      ...(emptyShippedReasons.length > 0
+      ...(emptyPresetReasons.length > 0
         ? {
-            unavailableReason: `Gateway supply is unavailable: ${emptyShippedReasons.join(' ')}`,
+            unavailableReason: `Gateway supply is unavailable: ${emptyPresetReasons.join(' ')}`,
           }
         : {}),
     };
@@ -807,7 +829,11 @@ export function summarizeGatewayModelSupply(
 
 /** Resolves one logical model and retains the exact registry for every attempt. */
 export function resolveLogicalModelSupply(
-  snapshot: { gatewayConfig: GatewayConfig; providerRegistry: ProviderRegistry },
+  snapshot: {
+    gatewayConfig: GatewayConfig;
+    providerRegistry: ProviderRegistry;
+    modelPresets?: ModelPresetsConfig | null | undefined;
+  },
   logicalModelId: string | undefined,
   subscriptions?: Parameters<typeof resolveLogicalModel>[3],
   credentialConfigured?: ProviderCredentialConfigured
@@ -817,7 +843,8 @@ export function resolveLogicalModelSupply(
     snapshot.providerRegistry,
     logicalModelId,
     subscriptions,
-    credentialConfigured
+    credentialConfigured,
+    snapshot.modelPresets ?? null
   );
   return logicalModel ? { logicalModel, registry: snapshot.providerRegistry } : null;
 }
@@ -828,7 +855,8 @@ export function resolveLogicalModel(
   providers: ProviderRegistry,
   logicalModelId?: string,
   subscriptionAccounts?: Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>,
-  providerCredentialConfigured?: ProviderCredentialConfigured
+  providerCredentialConfigured?: ProviderCredentialConfigured,
+  modelPresets: ModelPresetsConfig | null = null
 ): ResolvedLogicalModel | null {
   const selectedId = logicalModelId ?? config.defaultLogicalModelId;
   if (!selectedId) {
@@ -839,7 +867,8 @@ export function resolveLogicalModel(
       config,
       providers,
       subscriptionAccounts,
-      providerCredentialConfigured
+      providerCredentialConfigured,
+      modelPresets
     ).find((model) => model.id === selectedId) ?? null
   );
 }

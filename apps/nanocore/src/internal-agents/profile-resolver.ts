@@ -3,6 +3,7 @@ import {
   type GatewayConfig,
   InternalRoleExecutionProfileSchema,
   type InternalRoleProfilesConfig,
+  type ModelPresetsConfig,
   type UserConfig,
   type WorkspaceConfig,
 } from '@openkit/config-schema';
@@ -67,6 +68,7 @@ export interface InternalRoleModelInput {
   /** Absent for a Server-owned role; User Workspace preferences do not apply. */
   readonly workspaceId?: string;
   readonly gatewayConfig: GatewayConfig;
+  readonly modelPresets?: ModelPresetsConfig | null | undefined;
   readonly profilesConfig: InternalRoleProfilesConfig;
   readonly providerRegistry: ProviderRegistry;
   /** Current network-free subscription supply for this role call. */
@@ -111,7 +113,8 @@ export function inspectInternalRoleModel(input: InternalRoleModelInput) {
     input.gatewayConfig,
     input.providerRegistry,
     input.providerSubscriptionAccountManager,
-    input.providerCredentialConfigured
+    input.providerCredentialConfigured,
+    input.modelPresets ?? null
   );
   const hasExplicitRoleSetting =
     input.requestedLogicalModelId !== undefined ||
@@ -145,7 +148,9 @@ export function inspectInternalRoleModel(input: InternalRoleModelInput) {
     chosenModelId !== 'core'
   ) {
     const preferred = catalog.find((model) => model.id === chosenModelId);
-    if (preferred?.shipped && preferred.routes.length === 0) chosenModelId = 'core';
+    if (preferred?.preset && !preferred.preset.missingPreset && preferred.routes.length === 0) {
+      chosenModelId = 'core';
+    }
   }
   const logicalModel = logicalModels.find((model) => model.id === chosenModelId);
   const refusal = logicalModelRefusal(

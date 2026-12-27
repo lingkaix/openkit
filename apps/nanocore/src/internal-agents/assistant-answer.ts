@@ -145,6 +145,7 @@ export function inspectRoleModel(
     roleId,
     ...(workspaceId ? { workspaceId } : {}),
     gatewayConfig: snapshot.gatewayConfig,
+    modelPresets: snapshot.modelPresets,
     profilesConfig: snapshot.internalRoleProfiles,
     providerRegistry: snapshot.providerRegistry,
     providerSubscriptionAccountManager: gateway.providerSubscriptionAccountManager,

@@ -527,14 +527,16 @@ describe('runtime config loading and reload planning', () => {
       snapshot.gatewayConfig,
       snapshot.providerRegistry,
       undefined,
-      providerCredentialConfigured
+      providerCredentialConfigured,
+      snapshot.modelPresets
     );
     expect(catalog.map((model) => model.id)).toEqual(['pro', 'core', 'flash', 'lite']);
     expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('core');
     expect(snapshot.gatewayConfig.titleLogicalModelId).toBe('lite');
-    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'shipped')).toBe(
+    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'preset')).toBe(
       true
     );
+    expect(snapshot.modelPresets).not.toBeNull();
     expect(catalog.every((model) => model.routes.length === 0)).toBe(true);
   });
 

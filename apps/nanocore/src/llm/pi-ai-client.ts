@@ -62,7 +62,7 @@ import {
   type ReasoningAttribution,
   type ReasoningMember,
 } from './reasoning-attribution.js';
-import { createDefaultPiAiGatewayModels, PI_AI_PROVIDER_ALIASES } from './stock-providers.js';
+import { createDefaultPiAiGatewayModels, piAiProviderAliases } from './stock-providers.js';
 import {
   isWorkerAdditionalToolsItem,
   isWorkerInferenceToolList,
@@ -1231,9 +1231,9 @@ export class PiAiGatewayClient {
   private lookupProviderIds(provider: ResolvedLLMProviderConfig): string[] {
     return [
       provider.adapterId,
-      ...(PI_AI_PROVIDER_ALIASES[provider.adapterId] ?? []),
+      ...piAiProviderAliases(provider.adapterId),
       provider.id,
-      ...(PI_AI_PROVIDER_ALIASES[provider.id] ?? []),
+      ...piAiProviderAliases(provider.id),
     ].filter((value, index, values) => values.indexOf(value) === index);
   }
 

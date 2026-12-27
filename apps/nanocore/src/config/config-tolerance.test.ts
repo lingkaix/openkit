@@ -604,6 +604,19 @@ const descriptiveFixtures = {
       ['providers', 'vendor', 'models', 'native.model', 'modalities'],
     ],
   },
+  'model-preset': {
+    file: 'model-presets.jsonc',
+    value: {
+      schemaVersion: 1,
+      tiers: {
+        pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
+        core: [{ provider: 'openai', model: 'gpt-6.2-sol' }],
+        flash: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
+        lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
+      },
+    },
+    locations: [[]],
+  },
   'internal-role': {
     file: 'internal-role-profiles.jsonc',
     value: {
@@ -661,6 +674,8 @@ function effectiveConfig(snapshot: ReturnType<typeof loadRuntimeConfig>, kind: s
       return snapshot.providerRegistry.get('future');
     case 'model-catalog':
       return snapshot.modelCatalog;
+    case 'model-preset':
+      return snapshot.modelPresets;
     case 'internal-role':
       return snapshot.internalRoleProfiles;
     default:
@@ -857,6 +872,15 @@ describe('descriptive configuration extension loading', () => {
       value: 0,
     },
     { kind: 'model-catalog', location: [], field: 'schemaVersion', value: 2 },
+    { kind: 'model-preset', location: [], field: 'schemaVersion', value: 2 },
+    {
+      kind: 'model-preset',
+      location: [],
+      field: 'requiredFeatures',
+      value: ['preset.future.v99'],
+    },
+    { kind: 'model-preset', location: ['tiers'], field: 'ultra', value: [] },
+    { kind: 'model-preset', location: ['tiers', 'core', 0], field: 'baseUrl', value: 'https://x' },
     { kind: 'agent', location: ['models'], field: 'reasoningEffort', value: 'future' },
     { kind: 'agent', location: ['runtime', 'image'], field: 'pullPolicy', value: 'future' },
     { kind: 'agent', location: ['readiness'], field: 'status', value: 'future' },
@@ -877,7 +901,7 @@ describe('descriptive configuration extension loading', () => {
       atPath(draft, location)[field] = value;
       writeFileSync(path, JSON.stringify(draft));
       const result = await manager.reload({ mode: 'safe', dryRun: false });
-      expect(result.status).toBe('failed');
+      expect(result.status).toBe(kind === 'model-preset' ? 'rejected' : 'failed');
       expect(manager.current()).toBe(before);
       const files = new RuntimeConfigFileService({
         dataRoot,

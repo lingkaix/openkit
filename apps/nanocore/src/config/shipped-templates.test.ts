@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   AgentEnvironmentLlmModelParametersSchema,
-  GATEWAY_SHIPPED_TIER_IDS,
+  GATEWAY_PRESET_TIER_IDS,
 } from '@openkit/config-schema';
 import { parse } from 'jsonc-parser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -37,7 +37,6 @@ import {
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import { modelOutputReserveTokens } from '../llm/model-request-admission.js';
-import { SHIPPED_MODEL_TIERS } from '../llm/shipped-model-tiers.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createProviderCredentialConfigured } from '../providers/vault-credential-resolver.js';
 import { ensureConfigTemplateSurface } from '../storage/fs-layout.js';
@@ -63,7 +62,7 @@ afterEach(() => {
 });
 
 describe('shipped tier templates', () => {
-  it('ships routes: "shipped" tiers with zero unconnected warnings and coherent contracts per official provider', () => {
+  it('ships routes: "preset" tiers with zero unconnected warnings and coherent contracts per official provider', () => {
     const noKeys = createProviderCredentialConfigured({ fallback: () => null });
     const snapshot = loadRuntimeConfig(freshDataRoot(), { providerCredentialConfigured: noKeys });
 
@@ -74,22 +73,25 @@ describe('shipped tier templates', () => {
     expect(snapshot.gatewayConfig.titleLogicalModelId).toBe('lite');
     expect(snapshot.gatewayConfig.requiredFeatures).toContain('gateway.routing.v1');
     expect(snapshot.gatewayConfig.logicalModels.map((model) => model.id)).toEqual([
-      ...GATEWAY_SHIPPED_TIER_IDS,
+      ...GATEWAY_PRESET_TIER_IDS,
     ]);
-    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'shipped')).toBe(
+    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'preset')).toBe(
       true
     );
+    const presets = snapshot.modelPresets!;
+    expect(presets).not.toBeNull();
 
     const emptyCatalog = resolveLogicalModelCatalog(
       snapshot.gatewayConfig,
       snapshot.providerRegistry,
       undefined,
-      noKeys
+      noKeys,
+      presets
     );
     expect(emptyCatalog.every((model) => model.routes.length === 0)).toBe(true);
-    expect(emptyCatalog.every((model) => Boolean(model.shipped?.emptyReason))).toBe(true);
+    expect(emptyCatalog.every((model) => Boolean(model.preset?.emptyReason))).toBe(true);
 
-    // Connecting any single shipped official provider fills every tier from SHIPPED_MODEL_TIERS
+    // Connecting any single shipped official provider fills every tier from model-presets.jsonc
     // with zero warnings or unavailable entries from the remaining unconnected starter profiles.
     for (const providerId of ['openai', 'anthropic', 'google', 'xai', 'openrouter'] as const) {
       const profile = snapshot.providerRegistry.get(providerId)!;
@@ -99,18 +101,19 @@ describe('shipped tier templates', () => {
         snapshot.gatewayConfig,
         snapshot.providerRegistry,
         undefined,
-        singleConnected
+        singleConnected,
+        presets
       );
-      for (const tier of GATEWAY_SHIPPED_TIER_IDS) {
+      for (const tier of GATEWAY_PRESET_TIER_IDS) {
         const model = catalog.find((entry) => entry.id === tier)!;
-        const expectedModels = SHIPPED_MODEL_TIERS[tier]
+        const expectedModels = presets.tiers[tier]
           .filter((entry) => entry.provider === providerId)
           .map((entry) => entry.model);
         expect(expectedModels.length, `${providerId}/${tier}`).toBeGreaterThan(0);
         expect(
           model.routes.map((route) => {
             if (!isResolvedLogicalModelConcreteRoute(route)) {
-              throw new Error(`Expected concrete shipped route on ${model.id}`);
+              throw new Error(`Expected concrete preset route on ${model.id}`);
             }
             expect(route.providerProfileId).toBe(providerId);
             expect(route.available).toBe(true);
@@ -139,18 +142,24 @@ describe('shipped tier templates', () => {
       }
     }
 
-    // Disabling a connected provider removes it cleanly from computed shipped tiers.
+    // Disabling a connected provider removes it cleanly from computed preset tiers.
     const disabled = new ProviderRegistry(
       snapshot.providerRegistry.list().map((profile) => ({
         ...profile,
         readiness: { status: 'disabled' as const },
       }))
     );
-    const unavailable = resolveLogicalModelCatalog(snapshot.gatewayConfig, disabled);
+    const unavailable = resolveLogicalModelCatalog(
+      snapshot.gatewayConfig,
+      disabled,
+      undefined,
+      undefined,
+      presets
+    );
     expect(unavailable.every((model) => model.routes.length === 0)).toBe(true);
   });
 
-  it('fills every shipped tier with only the supplied ChatGPT subscription example', () => {
+  it('fills every preset tier with only the supplied ChatGPT subscription example', () => {
     const root = freshDataRoot();
     const file = join(root, 'config', 'providers', 'openai-codex-subscription.provider.jsonc');
     const profile = parse(readFileSync(file + '.example', 'utf8'));
@@ -159,6 +168,8 @@ describe('shipped tier templates', () => {
     const noKeys = createProviderCredentialConfigured({ fallback: () => null });
     const snapshot = loadRuntimeConfig(root, { providerCredentialConfigured: noKeys });
     expect(snapshot.diagnostics).toEqual([]);
+    const presets = snapshot.modelPresets!;
+    expect(presets).not.toBeNull();
     const catalog = resolveLogicalModelCatalog(
       snapshot.gatewayConfig,
       snapshot.providerRegistry,
@@ -168,13 +179,12 @@ describe('shipped tier templates', () => {
             ? null
             : 'subscription_account_absent',
       },
-      noKeys
+      noKeys,
+      presets
     );
-    for (const tier of GATEWAY_SHIPPED_TIER_IDS) {
+    for (const tier of GATEWAY_PRESET_TIER_IDS) {
       const model = catalog.find((entry) => entry.id === tier)!;
-      const expected = SHIPPED_MODEL_TIERS[tier].filter(
-        (entry) => entry.provider === 'openai-codex'
-      );
+      const expected = presets.tiers[tier].filter((entry) => entry.provider === 'openai-codex');
       expect(expected.length).toBeGreaterThan(0);
       expect.soft(model.modelParameters?.contextWindow, tier).toBe(256_000);
       expect.soft(model.modelParameters?.maxOutputTokens, tier).toBe(128_000);
@@ -188,7 +198,7 @@ describe('shipped tier templates', () => {
     }
   });
 
-  it('resolves every shipped Agent and internal-role profile against the shipped tiers', () => {
+  it('resolves every shipped Agent and internal-role profile against the preset tiers', () => {
     const snapshot = loadRuntimeConfig(freshDataRoot());
     const openaiSecretRef = snapshot.providerRegistry.get('openai')!.secretRef;
     const oneConnected = (secretRef: string | undefined) =>
@@ -209,12 +219,13 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
+        modelPresets: snapshot.modelPresets,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
       });
       expect(result.diagnostics).toEqual([]);
       expect(result.setup?.logicalModels.preferredLogicalModelId).toBe('core');
       expect(result.setup?.logicalModels.allowed.map((model) => model.id)).toEqual([
-        ...GATEWAY_SHIPPED_TIER_IDS,
+        ...GATEWAY_PRESET_TIER_IDS,
       ]);
       for (const model of result.setup!.logicalModels.allowed) {
         expect(model.modelParameters?.inputModalities).toContain('text');
@@ -241,6 +252,7 @@ describe('shipped tier templates', () => {
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: oneConnected,
+      modelPresets: snapshot.modelPresets,
     });
     expect(assistant?.profile?.id).toBe('assistant-default');
     expect(assistant?.logicalModel.id).toBe('core');
@@ -258,6 +270,7 @@ describe('shipped tier templates', () => {
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: oneConnected,
+      modelPresets: snapshot.modelPresets,
     });
     expect(knowledge?.profile?.id).toBe('knowledge-manager-default');
     expect(knowledge?.logicalModel.id).toBe('flash');
@@ -534,6 +547,7 @@ describe('shipped tier templates', () => {
       gatewayConfig: snapshot.gatewayConfig,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured: oneConnected,
+      modelPresets: snapshot.modelPresets,
     });
     expect(assistant?.logicalModel.id).toBe('core');
 
@@ -647,6 +661,7 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
+        modelPresets: snapshot.modelPresets,
         releaseWorkerImage: missingWorker,
       }).diagnostics
     ).toEqual([]);
@@ -655,6 +670,7 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
+        modelPresets: snapshot.modelPresets,
         releaseWorkerImage: repairedWorker,
       }).diagnostics
     ).toEqual([]);
@@ -663,6 +679,7 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
+        modelPresets: snapshot.modelPresets,
         releaseWorkerImage: sourceWorker,
       }).diagnostics
     ).toEqual([]);
@@ -679,6 +696,7 @@ describe('shipped tier templates', () => {
         gatewayConfig: snapshot.gatewayConfig,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
+        modelPresets: snapshot.modelPresets,
         releaseWorkerImage: missingWorker,
       });
       expect(setupBlocked.setup).toBeNull();
@@ -687,6 +705,7 @@ describe('shipped tier templates', () => {
         mode: 'server',
         openKitConfig: snapshot.openKitConfig,
         gatewayConfig: snapshot.gatewayConfig,
+        modelPresets: snapshot.modelPresets,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: oneConnected,
         agentManifests: snapshot.agentManifests,
@@ -742,9 +761,10 @@ describe('shipped tier templates', () => {
     expect(snapshot.openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
     expect(snapshot.openKitConfig.server?.publicBaseUrl).toBe('http://127.0.0.1:7089');
     expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('core');
-    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'shipped')).toBe(
+    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'preset')).toBe(
       true
     );
+    expect(snapshot.modelPresets).not.toBeNull();
 
     // Re-running run-app.sh preserves existing operator server.jsonc and provider files untouched.
     const serverPath = join(root, 'config', 'server.jsonc');

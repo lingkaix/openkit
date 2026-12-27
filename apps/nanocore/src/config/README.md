@@ -5,9 +5,9 @@ This directory reads the authored configuration, checks it, keeps the current sn
 ## Files
 
 - `runtime-config.ts` keeps the snapshot that the server uses, and reloads it. A reload that fails changes nothing.
-- Startup, reload and draft validation check `gateway.jsonc` against the same schema. An invalid file stays unchanged.
+- Startup, reload and draft validation check `gateway.jsonc` and `model-presets.jsonc` against their schemas. `model-presets.ts` rejects duplicate decoded JSONC control keys at the root, tier, and entry levels before object decoding. An invalid file stays unchanged; removing a loaded `model-presets.jsonc` fails reload and retains the live snapshot.
 - `runtime-config-files.ts` and `runtime-config-file-ops.ts` list, read, check and write the files. The operations are in `runtime-config-operation-implementations.ts`.
-- `openkit-config.ts`, `providers-loader.ts`, `agents-loader.ts` and `model-catalog.ts` load one kind of file each.
+- `openkit-config.ts`, `providers-loader.ts`, `agents-loader.ts`, `model-catalog.ts`, and `model-presets.ts` load one kind of file each.
 - `mode.ts`, `bind-host.ts` and `data-root.ts` read what must be known before the server starts.
 - `configuration-candidate.ts` and `configuration-apply.ts` prepare a change that an administrator discusses in a conversation, and apply it after the confirmation. `worker-git-read-repair.ts` and `worker-git-read-delegation.ts` do this for the repair of a Git read of an Agent.
 - `agent-native-environment.ts` gives an administrator the environment file of an Agent.

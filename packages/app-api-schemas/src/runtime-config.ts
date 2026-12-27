@@ -15,6 +15,7 @@ export const RuntimeConfigFileKindSchema = z.enum([
   'server',
   'gateway',
   'model-catalog',
+  'model-preset',
   'internal-role',
   'provider',
   'agent',
