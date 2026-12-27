@@ -25,11 +25,15 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
-import { GOAL_COORDINATOR_AGENT_ID, isCoordinatorTurn } from '../history/core-run-turns.js';
+import {
+  GOAL_COORDINATOR_AGENT_ID,
+  isAnsweredByCore,
+  isCoordinatorTurn,
+} from '../history/core-run-turns.js';
 import { createGateInTx, gateCreationEffects } from '../history/gate.js';
 import { selectGateRow } from '../history/gate-records.js';
 import { putItems } from '../history/history-items.js';
-import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
+import { readActiveTurnRow, readThreadRow, readTurnRow } from '../history/history-records.js';
 import { createThread, createTurn, endTurn } from '../history/history-turns.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
@@ -152,6 +156,7 @@ const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.o
 type Lookup = z.output<typeof lookup>;
 const goalRead = lookup.extend({
   outputThreadId: ThreadIdSchema.optional(),
+  coordinatorTurnId: TurnIdSchema.optional(),
   inputAt: z.strictObject({ cardId: id, revision }).optional(),
 });
 const decisionLookup = lookup.extend({ goalId: id, outputThreadId: ThreadIdSchema });
@@ -350,20 +355,43 @@ function current(tx: StorageReadTx, input: Change) {
 function coordinatorTurnOf(input: Change): string | null {
   return ('coordinatorTurnId' in input && input.coordinatorTurnId) || null;
 }
-/** Only the Turn that considers this Goal now may work on it in place of a person. */
-function requireRunningCoordinator(tx: StorageReadTx, { goal }: GoalRow, turnId: string) {
-  const turn = readActiveTurnRow(
-    tx,
-    { kind: 'workspace', workspaceId: goal.workspaceId },
-    goal.threadId
-  );
-  if (turn?.turn.id !== turnId || turn.state !== 'Running' || !isCoordinatorTurn(tx, turnId))
-    throw new StorageOperationRefusalError('forbidden', {
-      owner: 'History',
-      check: 'goal-coordinator-turn',
-      stage: 'execute',
-    });
+/** Prove the admitting Item and actual output, including on a concurrent linked Turn. */
+function requireRunningCoordinator(
+  tx: StorageReadTx,
+  { goal }: GoalRow,
+  turnId: string,
+  caller: StorageCaller,
+  writing = false
+): string {
+  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+  const turn = readTurnRow(tx, owner, turnId)?.turn;
+  const active = turn && readActiveTurnRow(tx, owner, turn.threadId);
+  if (turn && active?.turn.id === turnId && active.state === 'Running') {
+    if (turn.threadId === goal.threadId && isCoordinatorTurn(tx, turnId)) return goal.threadId;
+    const output = readThreadRow(tx, owner, turn.threadId)?.thread;
+    const source = readThreadRow(tx, owner, goal.threadId)?.thread;
+    if (
+      source &&
+      output?.status === 'active' &&
+      output.threadSource === 'conversation' &&
+      output.parentThreadId === goal.threadId &&
+      turn.agentId === GOAL_COORDINATOR_AGENT_ID &&
+      isAnsweredByCore(tx, turnId) &&
+      turn.triggerActor.kind === 'user' &&
+      (caller.kind === 'core' || turn.triggerActor.id === caller.userId) &&
+      mayReadThreadRecord(output, caller) &&
+      mayUseThreadForDestination(source, caller, { output }) &&
+      (!writing || mayUseThreadForDestination(output, caller, { output: source }))
+    )
+      return turn.threadId;
+  }
+  throw new StorageOperationRefusalError('forbidden', {
+    owner: 'History',
+    check: 'goal-coordinator-turn',
+    stage: 'execute',
+  });
 }
+
 type Creation = Extract<Change, { operation: 'goal.create' }>;
 function originHandoff(input: Creation) {
   if (!input.originThreadId) return null;
@@ -560,7 +588,13 @@ function hostTurnOnThread(
   coordinatorTurnId: string | null,
   fallbackTurnId: string
 ): { readonly turnId: string; readonly createNew: boolean } {
-  if (coordinatorTurnId) return { turnId: coordinatorTurnId, createNew: false };
+  // A linked conversation can direct the board but cannot host an Item on the Goal Thread.
+  if (
+    coordinatorTurnId &&
+    readTurnRow(tx, { kind: 'workspace', workspaceId }, coordinatorTurnId)?.turn.threadId ===
+      threadId
+  )
+    return { turnId: coordinatorTurnId, createNew: false };
   const active = readActiveTurnRow(tx, { kind: 'workspace', workspaceId }, threadId);
   if (active) return { turnId: active.turn.id, createNew: false };
   return { turnId: fallbackTurnId, createNew: true };
@@ -1211,7 +1245,15 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
   if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
   const { goalId, workspaceId, threadId, requestId } = input;
   const coordinatorTurnId = coordinatorTurnOf(input);
-  if (coordinatorTurnId) requireRunningCoordinator(tx, row, coordinatorTurnId);
+  const coordinatorOutput = coordinatorTurnId
+    ? requireRunningCoordinator(tx, row, coordinatorTurnId, input.caller, true)
+    : null;
+  if (
+    coordinatorOutput &&
+    coordinatorOutput !== threadId &&
+    input.operation === COMPLETION_ACCEPTANCE
+  )
+    throw new StorageOperationRefusalError('forbidden');
   if ('workerTurnId' in input && input.workerTurnId) {
     const owner = { kind: 'workspace' as const, workspaceId };
     const target = input.targetThreadId;
@@ -1250,7 +1292,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     ...goal,
     updatedAt: now,
     changeRevision,
-    ...((coordinatorTurnId || statusOnly) && goal.consideredRevision === goal.changeRevision
+    ...((coordinatorOutput === threadId || statusOnly) &&
+    goal.consideredRevision === goal.changeRevision
       ? { consideredRevision: changeRevision }
       : {}),
   };
@@ -2091,7 +2134,13 @@ function write<K extends GoalCommand>(operation: K) {
           input.contentRoot,
           undefined,
           coordinatorTurnOf(input)
-            ? addressOf(input).threadId
+            ? requireRunningCoordinator(
+                tx,
+                current(tx, input),
+                coordinatorTurnOf(input)!,
+                input.caller,
+                true
+              )
             : 'workerTurnId' in input && input.workerTurnId
               ? input.targetThreadId
               : undefined
@@ -2172,15 +2221,21 @@ export const goalOperations = defineOwnerStorageOperations('History', {
     validateOutput: (value: unknown) => GoalViewSchema.parse(value),
     authorize: (ctx: StorageReadContext, input: Lookup) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: z.output<typeof goalRead>) =>
-      projectGoal(
+    handler: (ctx: StorageReadContext, input: z.output<typeof goalRead>) => {
+      const row = visibleGoal(ctx.tx, input, input.caller);
+      const output =
+        row && input.coordinatorTurnId
+          ? requireRunningCoordinator(ctx.tx, row, input.coordinatorTurnId, input.caller)
+          : input.outputThreadId;
+      return projectGoal(
         ctx.tx,
-        visibleGoal(ctx.tx, input, input.caller),
+        row,
         input.caller,
         goalContentRoot(ctx.dataRoot, input.workspaceId),
         input.inputAt,
-        input.outputThreadId
-      ),
+        output
+      );
+    },
   },
   decisions: {
     kind: 'read',
@@ -2320,7 +2375,7 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       const row = visibleGoal(ctx.tx, input, input.caller);
       if (!row) throw new StorageOperationRefusalError('not_found');
       if (!isOpenGoal(row)) throw new StorageOperationRefusalError('goal_closed');
-      requireRunningCoordinator(ctx.tx, row, input.turnId);
+      requireRunningCoordinator(ctx.tx, row, input.turnId, input.caller);
       return null;
     },
   },

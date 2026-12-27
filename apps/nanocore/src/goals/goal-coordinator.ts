@@ -187,9 +187,8 @@ export function createGoalCoordinator(
     };
   }
 
-  async function answer(goal: GoalTurn, actor: Actor, run: AssistantRun) {
-    const { workspaceId, threadId, turnId } = goal;
-    const { signal } = run;
+  function coordinatorTools(goal: GoalTurn, actor: Actor, outputThreadId: string) {
+    const { workspaceId, turnId } = goal;
     const requestId = (id: string, occurrence: number) =>
       uuidv5(JSON.stringify(['goal-coordinator-tool', turnId, id, occurrence]));
     const asCoordinator = (
@@ -203,7 +202,16 @@ export function createGoalCoordinator(
     const goalTool = (id: JsonOperationId): AgentTool =>
       createOperationTool(id, {
         // The model hands in a result; the fields with which a person decides are not for it.
-        bound: ['workspaceId', 'threadId', 'goalId', 'requestId', 'pendingRequestId', 'decision'],
+        bound: [
+          'workspaceId',
+          'threadId',
+          'goalId',
+          'requestId',
+          'pendingRequestId',
+          'decision',
+          'targetThreadId',
+          'targetTurnId',
+        ],
         values: (_id, occurrence) => ({ requestId: requestId(id, occurrence) }),
         invoke: (_id, value, end) => {
           const { requestId: request } = value as { requestId?: string };
@@ -216,7 +224,7 @@ export function createGoalCoordinator(
         bound: ['workspaceId', 'threadId', 'turnId', 'requestId'],
         values: (_id, occurrence) => ({
           workspaceId,
-          threadId,
+          threadId: outputThreadId,
           turnId,
           requestId: requestId(id, occurrence),
         }),
@@ -226,10 +234,21 @@ export function createGoalCoordinator(
             actor,
             delivery: 'model',
             signal: end,
-            queryContext: { threadId, turnId },
+            queryContext: { threadId: outputThreadId, turnId },
           }),
       });
 
+    return { requestId, asCoordinator, goalTool, knowledgeTool };
+  }
+
+  async function answer(goal: GoalTurn, actor: Actor, run: AssistantRun) {
+    const { workspaceId, threadId, turnId } = goal;
+    const { signal } = run;
+    const { requestId, asCoordinator, goalTool, knowledgeTool } = coordinatorTools(
+      goal,
+      actor,
+      threadId
+    );
     const reader = await requireAuthority(actor, workspaceId);
     const view = await asCoordinator('goal.read', {}, requestId('goal.read', 0), signal);
     const client = getCoreStorageClient(dataRoot);
@@ -501,6 +520,11 @@ export function createGoalCoordinator(
       caller,
       signal
     );
+    const { goalTool, knowledgeTool } = coordinatorTools(
+      { workspaceId, threadId: goalThreadId, goalId, turnId },
+      actor,
+      conversationThreadId
+    );
     const promptPayload = JSON.stringify({
       ...context.input,
       mode: 'human-conversation',
@@ -534,25 +558,10 @@ export function createGoalCoordinator(
         'You are answering a person directly in a linked Goal conversation Thread beside the work loop. Answer from the current board projection and active decisions; do not wait for Worker traffic. To record a new direction or propose a board change, write a decision entry or board change batch with revision checks.',
       ].join(' '),
       text: promptPayload,
-      tools: KNOWLEDGE_OPERATIONS.map((id) =>
-        createOperationTool(id, {
-          bound: ['workspaceId', 'threadId', 'turnId', 'requestId'],
-          values: (_id, occurrence) => ({
-            workspaceId,
-            threadId: conversationThreadId,
-            turnId,
-            requestId: uuidv5(JSON.stringify(['goal-conv-tool', turnId, id, occurrence])),
-          }),
-          invoke: (_id, value, end) =>
-            invoke(id, value, {
-              kind: 'public',
-              actor,
-              delivery: 'model',
-              signal: end,
-              queryContext: { threadId: conversationThreadId, turnId },
-            }),
-        })
-      ),
+      tools: [
+        ...GOAL_OPERATIONS.filter((id) => id !== 'goal.completion.accept').map(goalTool),
+        ...KNOWLEDGE_OPERATIONS.map(knowledgeTool),
+      ],
       limits: LIMITS,
       assertCurrent: async () => {
         await context.assertRules(await currentReader(actor, workspaceId, caller));

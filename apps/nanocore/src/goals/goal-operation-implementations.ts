@@ -156,7 +156,7 @@ export function createGoalOperationImplementations(
         threadId,
         goalId,
         inputAt,
-        ...(context.kind === 'coordinator' ? { outputThreadId: threadId } : {}),
+        ...(context.kind === 'coordinator' ? { coordinatorTurnId: context.turnId } : {}),
         caller: context.caller,
       },
       { signal: context.signal }
