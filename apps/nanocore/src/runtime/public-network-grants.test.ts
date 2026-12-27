@@ -354,37 +354,6 @@ describe('public network route distinctions', () => {
     ).not.toThrow();
   });
 
-  it('refuses a retained stdio selection as unavailable', () => {
-    const mcpCatalog = WorkspaceMcpServerCatalogSchema.parse({
-      schemaVersion: 1,
-      servers: [
-        {
-          id: 'local-index',
-          enabled: true,
-          transport: { kind: 'stdio', command: 'node', args: [] },
-          allowedTools: ['search'],
-          componentVersionDigest: `sha256:${'6'.repeat(64)}`,
-          bindingRevision: 1,
-          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-          schemaPolicy: 'tracking',
-        },
-      ],
-    });
-    expect(() =>
-      assertPublicNetworkGrants(
-        { ...manifest(), mcp: [{ id: 'local-index' }] },
-        { ...facts(), mcpCatalog }
-      )
-    ).toThrow(/metadata/i);
-    mcpCatalog.servers[0]!.enabled = false;
-    expect(() =>
-      assertPublicNetworkGrants(
-        { ...manifest(), mcp: [{ id: 'local-index' }] },
-        { ...facts(), mcpCatalog }
-      )
-    ).toThrow(/metadata/i);
-  });
-
   it('proves disjoint literal paths despite a shared prefix', () => {
     expect(() =>
       assertPublicNetworkGrants(

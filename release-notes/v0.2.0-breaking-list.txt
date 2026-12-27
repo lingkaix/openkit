@@ -233,3 +233,7 @@
 - `vault.grant-request` `sha256:fe2cec0e8ef2164d3d0286bb3689abc66cb05ce70677defbe8a5cd04302d91d9` → `sha256:e37c71499043dd0a5ea4d56354404183fd5af3095192bd3f8c8b66cdb3cd68fc` — Add optional `field` and exact `destination` origin terms on Workspace grant requests. Include the exact share ID when asking for use of a personal item.
 - `vault.grant-request-list` `sha256:e2a50e5e15543c220849203779f9e1242cdb74b43a3135c0c5975a3ac7fbaabb` → `sha256:5389d8cde679f37297bf0a6827ac9049cc786777bbbea2a8cc90d740be869597` — Expose optional `field` and exact `destination` origin terms on listed Workspace grant requests. Show the share ID in the requested terms.
 - `vault.grant-revoke` `sha256:71196272bc1107e9bf038e3e67d583f7c194e13ca193f6c92db42ad824ecf022` → `sha256:61a224e67a66622a571215e49058dd02e4645ddf02332ee9630156dbc3541b51` — Expose optional grant metadata fields and optional `programs` on returned holder views. Return the share ID of the withdrawn Workspace grant.
+
+## Retired local-process MCP declarations (A-SUP-22)
+
+- `administration.server-mcp-read` `sha256:f964caa494e9f9cc6c83fd371824494671155669367ce7dd43de3fab7361780f` → `sha256:2784dad8bb7db28138b83fca80235346fe90aa2a721361c6262079ab817b7641` — Remove retired `env` credential sink from MCP credential bindings after retiring local-process (`stdio`) MCP declarations on read and write.

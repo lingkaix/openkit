@@ -213,6 +213,7 @@ function connectorStillBound(
     catalog.scope === pin.key.scope.kind &&
     !!entry &&
     !entry.removed &&
+    entry.currentDigest === pin.version &&
     !!entry.binding?.enabled &&
     entry.binding.revision === pin.bindingRevision &&
     canonicalJsonText(entry.binding.connection) === canonicalJsonText(pin.connection)

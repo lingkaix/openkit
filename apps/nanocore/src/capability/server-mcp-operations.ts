@@ -596,7 +596,6 @@ export function createServerMcpOperationImplementations(
           if (selected?.availability !== 'available') {
             throw new CatalogNotFoundError('Server MCP entry not found.');
           }
-          if (selected.inactive) throw new CatalogForbiddenError(selected.inactive.instruction);
           const previous = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
           const entry = catalog.mcp.entries.find((item) => item.id === input.mcpId);
           const version = catalog.mcp.versions.find(
