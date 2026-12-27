@@ -1579,6 +1579,7 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
     }
 
     case 'exec-notebook-git': {
+      if (!request.mutating) signal.throwIfAborted();
       const root = lstatSync(request.repositoryPath, { throwIfNoEntry: false });
       if (root && (!root.isDirectory() || root.isSymbolicLink())) {
         throw new WorkerTaskError(
@@ -1618,6 +1619,7 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
             {
               encoding: 'buffer',
               maxBuffer: request.maxBuffer,
+              ...(request.mutating ? {} : { signal }),
               env: {
                 PATH: process.env.PATH,
                 LANG: 'C',
@@ -1641,6 +1643,7 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
         });
         return { bytes: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength) };
       } catch (error) {
+        if (!request.mutating && signal.aborted) throw signal.reason ?? error;
         logRedactedErrorCause('notebook_git_plumbing_failed', error);
         throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.', {
           cause: error,

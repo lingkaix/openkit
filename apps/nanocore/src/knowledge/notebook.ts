@@ -320,26 +320,32 @@ export class KnowledgeNotebook {
     args: readonly string[],
     input?: string,
     author = 'OpenKit',
-    maxBuffer = GIT_OUTPUT_BYTES
+    maxBuffer = GIT_OUTPUT_BYTES,
+    signal?: AbortSignal
   ): Promise<Buffer> {
+    signal?.throwIfAborted();
     if (isMainThread) {
+      const subcommand = args[0];
+      const mutating =
+        subcommand === 'init' ||
+        subcommand === 'mktree' ||
+        subcommand === 'commit-tree' ||
+        subcommand === 'update-ref' ||
+        (subcommand === 'hash-object' && args.includes('-w'));
       try {
-        const subcommand = args[0];
-        const mutating =
-          subcommand === 'init' ||
-          subcommand === 'mktree' ||
-          subcommand === 'commit-tree' ||
-          subcommand === 'update-ref' ||
-          (subcommand === 'hash-object' && args.includes('-w'));
-        return await fileWorkerExecNotebookGit({
-          repositoryPath: this.repositoryPath,
-          args,
-          input,
-          author,
-          maxBuffer,
-          mutating,
-        });
+        return await fileWorkerExecNotebookGit(
+          {
+            repositoryPath: this.repositoryPath,
+            args,
+            input,
+            author,
+            maxBuffer,
+            mutating,
+          },
+          mutating ? undefined : signal
+        );
       } catch {
+        if (!mutating) signal?.throwIfAborted();
         throw new NotebookError('recovery_required');
       }
     }
@@ -349,7 +355,7 @@ export class KnowledgeNotebook {
         const child = execFile(
           'git',
           command.args,
-          { ...command.options, maxBuffer },
+          { ...command.options, maxBuffer, ...(signal ? { signal } : {}) },
           (error, stdout) => {
             if (error) reject(error);
             else resolve(stdout);
@@ -359,6 +365,7 @@ export class KnowledgeNotebook {
         child.stdin?.end(command.options.input);
       });
     } catch {
+      signal?.throwIfAborted();
       throw new NotebookError('recovery_required');
     }
   }
@@ -367,12 +374,14 @@ export class KnowledgeNotebook {
   private async gitAsync(
     args: readonly string[],
     input?: string,
-    author = 'OpenKit'
+    author = 'OpenKit',
+    signal?: AbortSignal
   ): Promise<string> {
     try {
-      const bytes = await this.gitBytesAsync(args, input, author);
+      const bytes = await this.gitBytesAsync(args, input, author, GIT_OUTPUT_BYTES, signal);
       return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch {
+      signal?.throwIfAborted();
       throw new NotebookError('recovery_required');
     }
   }
@@ -926,16 +935,21 @@ export class KnowledgeNotebook {
   }
 
   /** Pins strict metadata and tree identities through the same batch framing and pure decoders. */
-  async inspectRevisionAsync(revision: string): Promise<NotebookInspection['record']> {
-    return (await this.inspectRevisionTreeAsync(revision)).record;
+  async inspectRevisionAsync(
+    revision: string,
+    signal?: AbortSignal
+  ): Promise<NotebookInspection['record']> {
+    return (await this.inspectRevisionTreeAsync(revision, undefined, false, signal)).record;
   }
 
   /** Exactly one tree and one selected-object batch, with released per-blob decoding work. */
   private async inspectRevisionTreeAsync(
     revision: string,
     select?: Parameters<KnowledgeNotebook['inspectRevisionTree']>[1],
-    fresh = false
+    fresh = false,
+    signal?: AbortSignal
   ): Promise<NotebookInspection> {
+    signal?.throwIfAborted();
     if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('recovery_required');
     this.assertPreparedRoot();
     const cached = this.preparedReads?.revisions.get(revision);
@@ -950,7 +964,12 @@ export class KnowledgeNotebook {
       chosen?.objects.every((object) => this.preparedReads!.blobs.has(object))
     )
       return this.inspectRevisionTree(revision, select);
-    const tree = await this.gitAsync(['ls-tree', '-r', '-z', '--full-tree', revision]);
+    const tree = await this.gitAsync(
+      ['ls-tree', '-r', '-z', '--full-tree', revision],
+      undefined,
+      'OpenKit',
+      signal
+    );
     const { entries, schemaObject } = this.decodeTree(tree);
     const selected = select?.(entries, tree, schemaObject) ?? { objects: [] };
     const objects = [
@@ -963,7 +982,8 @@ export class KnowledgeNotebook {
       ['cat-file', '--batch'],
       objects.map(({ id }) => `${id}\n`).join(''),
       'OpenKit',
-      objects.length * (GIT_OUTPUT_BYTES + 128)
+      objects.length * (GIT_OUTPUT_BYTES + 128),
+      signal
     );
     const [commit, ...bodies] = this.decodeObjectsBatch(objects, bytes);
     let record: Omit<NotebookRevision, 'files'>;
@@ -978,7 +998,10 @@ export class KnowledgeNotebook {
     const blobs: string[] = [];
     for (let index = 0; index < bodies.length; index++) {
       blobs.push(this.decodeBlob(selected.objects[index]!, bodies[index]!));
-      if (index % 16 === 15) await yieldToMain();
+      if (index % 16 === 15) {
+        await yieldToMain();
+        signal?.throwIfAborted();
+      }
     }
     if (selected.missing) throw new NotebookError('invalid_request');
     this.assertPreparedRoot();
@@ -1530,23 +1553,137 @@ export class KnowledgeNotebook {
       .sort(compareCodeUnits);
   }
 
+  /**
+   * Reads the commit that gave each requested page the bytes that it has in this revision, in one
+   * history walk and one commit-object batch.
+   */
+  async introducingRevisionsAsync(
+    revision: string,
+    paths: readonly string[],
+    signal?: AbortSignal
+  ): Promise<ReadonlyMap<string, Omit<NotebookRevision, 'files'>>> {
+    signal?.throwIfAborted();
+    if (!HEX_64_PATTERN.test(revision)) throw new NotebookError('recovery_required');
+    const uniquePaths = [...new Set(paths)];
+    if (uniquePaths.length === 0) return new Map();
+    const inspected = await this.inspectRevisionAsync(revision, signal);
+    for (const path of uniquePaths) {
+      if (!Object.hasOwn(inspected.entries, path)) throw new NotebookError('invalid_request');
+    }
+    const log = await this.gitAsync(
+      [
+        '--literal-pathspecs',
+        'log',
+        '--root',
+        '--no-renames',
+        '--no-abbrev',
+        '--raw',
+        '-z',
+        '--format=%x01%H%x02',
+        revision,
+        '--',
+        'pages/',
+      ],
+      undefined,
+      'OpenKit',
+      signal
+    );
+    const remaining = new Set(uniquePaths);
+    const commitByPath = new Map<string, string>();
+    let commitsVisited = 0;
+    for (const chunk of log.split('\x01').slice(1)) {
+      if (commitsVisited++ % 16 === 15) {
+        await yieldToMain();
+        signal?.throwIfAborted();
+      }
+      const [changedAt = '', files = ''] = chunk.split('\x02');
+      if (!HEX_64_PATTERN.test(changedAt)) throw new NotebookError('recovery_required');
+      for (const [, object, path] of files.matchAll(CHANGED_FILE)) {
+        if (!object || !path) throw new NotebookError('recovery_required');
+        if (!remaining.has(path)) continue;
+        // The newest commit touching `pages/<path>` at or before `revision` must produce its
+        // exact current blob identity (a deletion or mismatched blob means damaged history).
+        if (object !== inspected.entries[path]) throw new NotebookError('recovery_required');
+        commitByPath.set(path, changedAt);
+        remaining.delete(path);
+        if (remaining.size === 0) break;
+      }
+      if (remaining.size === 0) break;
+    }
+    if (remaining.size > 0) throw new NotebookError('recovery_required');
+
+    const recordsByCommit = new Map<string, Omit<NotebookRevision, 'files'>>();
+    recordsByCommit.set(revision, {
+      revision: inspected.revision,
+      parentRevision: inspected.parentRevision,
+      metadata: inspected.metadata,
+    });
+    const missingCommitIds: string[] = [];
+    for (const commitId of new Set(commitByPath.values())) {
+      if (recordsByCommit.has(commitId)) continue;
+      const prepared = this.preparedReads?.revisions.get(commitId);
+      if (prepared) {
+        recordsByCommit.set(commitId, {
+          revision: prepared.record.revision,
+          parentRevision: prepared.record.parentRevision,
+          metadata: structuredClone(prepared.record.metadata),
+        });
+      } else {
+        missingCommitIds.push(commitId);
+      }
+    }
+    if (missingCommitIds.length > 0) {
+      const objects = missingCommitIds.map((id) => ({ id, type: 'commit' as const }));
+      const rawBytes = await this.gitBytesAsync(
+        ['cat-file', '--batch'],
+        objects.map(({ id }) => `${id}\n`).join(''),
+        'OpenKit',
+        objects.length * (GIT_OUTPUT_BYTES + 128),
+        signal
+      );
+      const commits = this.decodeObjectsBatch(objects, rawBytes);
+      const decoder = new TextDecoder('utf-8', { fatal: true });
+      for (let index = 0; index < commits.length; index++) {
+        const id = missingCommitIds[index]!;
+        const body = commits[index]!;
+        const observed = createHash('sha256')
+          .update(`commit ${body.length}\0`)
+          .update(body)
+          .digest('hex');
+        if (observed !== id) throw new NotebookError('recovery_required');
+        let text: string;
+        try {
+          text = decoder.decode(body);
+        } catch {
+          throw new NotebookError('recovery_required');
+        }
+        recordsByCommit.set(id, this.decodeCommit(id, text));
+        if (index % 16 === 15) {
+          await yieldToMain();
+          signal?.throwIfAborted();
+        }
+      }
+    }
+
+    const result = new Map<string, Omit<NotebookRevision, 'files'>>();
+    for (const path of uniquePaths) {
+      const commitId = commitByPath.get(path);
+      const record = commitId ? recordsByCommit.get(commitId) : undefined;
+      if (!record) throw new NotebookError('recovery_required');
+      result.set(path, record);
+    }
+    return result;
+  }
+
   /** Reads the commit that gave a page the bytes that it has in this revision. */
   async introducingRevisionAsync(
     revision: string,
-    path: string
+    path: string,
+    signal?: AbortSignal
   ): Promise<Omit<NotebookRevision, 'files'>> {
-    if (!(await this.inspectRevisionAsync(revision)).entries[path])
-      throw new NotebookError('invalid_request');
-    const introduced = await this.gitAsync([
-      '--literal-pathspecs',
-      'log',
-      '-1',
-      '--format=%H',
-      revision,
-      '--',
-      `pages/${path}`,
-    ]);
-    const { entries: _entries, ...record } = await this.inspectRevisionAsync(introduced.trim());
+    const found = await this.introducingRevisionsAsync(revision, [path], signal);
+    const record = found.get(path);
+    if (!record) throw new NotebookError('recovery_required');
     return record;
   }
 

@@ -389,6 +389,7 @@ async function selectPages(
   let more = false;
   for (const [index, candidate] of candidates.entries()) {
     if (index % 8 === 7) await yieldToMain();
+    scope.signal?.throwIfAborted();
     const { pageId } = candidate;
     const page = pinned.pages.get(pageId);
     if (!page) {
@@ -706,7 +707,10 @@ export function createKnowledgeRetrievalOperations({
   return {
     'knowledge.retrieval': async ({ workspaceId, ...request }, context) =>
       retrieveKnowledge(knowledgeAsker(dataRoot, serverId, workspaceId, context), request).catch(
-        mapRetrievalError
+        (error) => {
+          context.signal?.throwIfAborted();
+          return mapRetrievalError(error);
+        }
       ),
     'memory.search': async ({ workspaceId, ...request }, context) => {
       const memory = await admitMemoryUse(dataRoot, workspaceId, context);
@@ -714,13 +718,19 @@ export function createKnowledgeRetrievalOperations({
         knowledgeAsker(dataRoot, serverId, workspaceId, context),
         request,
         await readMemoryPages(memory)
-      ).catch(mapRetrievalError);
+      ).catch((error) => {
+        context.signal?.throwIfAborted();
+        return mapRetrievalError(error);
+      });
     },
     'knowledge.context.prepare': async ({ workspaceId, query, limit }, context) => {
       const { caller, excluded, retrievalTraceRef, selected } = await retrieveKnowledge(
         knowledgeAsker(dataRoot, serverId, workspaceId, context),
         { query, limit: limit ?? CONTEXT_PAGES }
-      ).catch(mapRetrievalError);
+      ).catch((error) => {
+        context.signal?.throwIfAborted();
+        return mapRetrievalError(error);
+      });
       return {
         operationId: randomUUID(),
         operation: 'prepare-context-material',
