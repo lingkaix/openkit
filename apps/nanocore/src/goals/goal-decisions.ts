@@ -39,6 +39,7 @@ import {
 } from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
 import {
+  assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
   goalEvidenceDigest,
@@ -288,10 +289,11 @@ export function applyBoardChangeOperations(
     if (op.op === 'card.edit') {
       const card = readCard(tx, goalId, op.cardId);
       if (op.upstreamInputs !== undefined) {
-        assertValidUpstreamInputsInTx(
+        assertValidUpstreamInputChangeInTx(
           tx,
           workspaceId,
-          [...card.record.upstreamInputs, ...op.upstreamInputs],
+          card.record.upstreamInputs,
+          op.upstreamInputs,
           caller,
           {
             cardsById: existingCardsById,
