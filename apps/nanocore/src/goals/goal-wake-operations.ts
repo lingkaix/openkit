@@ -104,7 +104,6 @@ function evaluateTimedTriggers(
   const { goal } = row;
   if (!isOpenGoal(row) || goal.paused !== null) return null;
   const nowMs = Date.parse(nowIso);
-  const lastUpdatedMs = Date.parse(goal.updatedAt);
   const reasons: string[] = [];
   let cadenceTickAt: string | null = null;
   let missedTicks = 0;
@@ -125,25 +124,54 @@ function evaluateTimedTriggers(
     }
   }
 
-  const cards = readCards(tx, goal.goalId);
-  const results = goalResults(tx, goal, cards, undefined, undefined, contentRoot);
-  for (const card of cards) {
-    if (isCardArchived(card) || isCardClosed(card) || results.acceptedResult(card.cardId)) continue;
-    if (card.disposition === 'selected' && card.startAt) {
-      const startMs = Date.parse(card.startAt);
-      if (Number.isFinite(startMs) && startMs <= nowMs && startMs > lastUpdatedMs) {
-        reasons.push(`card_start_due:${card.cardId}`);
+  // Compare card startAt/dueAt against the last Coordinator Turn that actually started considering
+  // the Goal (never goal.updatedAt, which unrelated status writes advance). When a wake is already
+  // pending (changeRevision > consideredRevision), coalesce repeated scans without re-bumping.
+  if (goal.changeRevision <= goal.consideredRevision) {
+    const lastConsidered = lastConsideredCoordinatorTurn(tx, row);
+    const parsedConsideredMs = lastConsidered?.turn.startedAt
+      ? Date.parse(lastConsidered.turn.startedAt)
+      : Number.NEGATIVE_INFINITY;
+    const consideredMs = Number.isFinite(parsedConsideredMs)
+      ? parsedConsideredMs
+      : Number.NEGATIVE_INFINITY;
+    const cards = readCards(tx, goal.goalId);
+    const results = goalResults(tx, goal, cards, undefined, undefined, contentRoot);
+    for (const card of cards) {
+      if (isCardArchived(card) || isCardClosed(card) || results.acceptedResult(card.cardId))
+        continue;
+      if (card.disposition === 'selected' && card.startAt) {
+        const startMs = Date.parse(card.startAt);
+        if (Number.isFinite(startMs) && startMs <= nowMs && startMs > consideredMs) {
+          reasons.push(`card_start_due:${card.cardId}`);
+        }
       }
-    }
-    if (card.dueAt) {
-      const dueMs = Date.parse(card.dueAt);
-      if (Number.isFinite(dueMs) && dueMs <= nowMs && dueMs > lastUpdatedMs) {
-        reasons.push(`card_overdue:${card.cardId}`);
+      if (card.dueAt) {
+        const dueMs = Date.parse(card.dueAt);
+        if (Number.isFinite(dueMs) && dueMs <= nowMs && dueMs > consideredMs) {
+          reasons.push(`card_overdue:${card.cardId}`);
+        }
       }
     }
   }
 
   return reasons.length > 0 ? { cadenceTickAt, missedTicks, reasons } : null;
+}
+
+/** The newest Coordinator Turn that actually started considering the Goal (ignoring server-stopped). */
+function lastConsideredCoordinatorTurn(tx: StorageReadTx, row: GoalRow): TurnRow | null {
+  const { workspaceId, threadId } = row.goal;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  return (
+    [...listThreadTurnRows(tx, owner, threadId)]
+      .reverse()
+      .find(
+        (turnRow) =>
+          turnRow.turn.agentId === GOAL_COORDINATOR_AGENT_ID &&
+          turnRow.turn.error?.code !== SERVER_STOPPED &&
+          isCoordinatorTurn(tx, turnRow.turn.id)
+      ) ?? null
+  );
 }
 
 /** The newest Turn of the Coordinator in a Thread, or the newest one that completed. */
