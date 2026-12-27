@@ -236,7 +236,7 @@ describe('host deployment writer exclusion evidence (A-FLT-74 / M1 & M5)', () =>
     });
   });
 
-  it('returns allRemoteWritersExcluded=true only when every target is fenced with zero live work, tokens, or contact', () => {
+  it('keeps a clean local fence distinct from deployment-wide exclusion', () => {
     const liveObserver: LiveHostExclusionObserver = {
       sessionAuthority: {
         authoritativeConnection: () => null,
@@ -311,7 +311,7 @@ describe('host deployment writer exclusion evidence (A-FLT-74 / M1 & M5)', () =>
     });
 
     expect(result.complete).toBe(true);
-    expect(result.allRemoteWritersExcluded).toBe(true);
+    expect(result.allRemoteWritersExcluded).toBe(false);
     expect(result.targets[0]).toMatchObject({
       targetId: 'nh_clean_1',
       exclusion: 'excluded_fenced',
@@ -319,4 +319,33 @@ describe('host deployment writer exclusion evidence (A-FLT-74 / M1 & M5)', () =>
       blockingReasons: [],
     });
   });
+});
+
+it('cannot exclude former remote writers from an empty local inventory', () => {
+  const result = evaluateHostDeploymentWriterExclusion(baseSnapshot(), {
+    observedAt: '2026-12-27T18:20:00.000Z',
+  });
+  expect(result.complete).toBe(true);
+  expect(result.targets).toEqual([]);
+  expect(result.allRemoteWritersExcluded).toBe(false);
+});
+
+it('does not infer a physical fence from a decommissioned identity with no target', () => {
+  const observedAt = '2026-12-27T18:20:00.000Z';
+  const result = evaluateHostDeploymentWriterExclusion(
+    baseSnapshot({
+      identities: [
+        {
+          identityId: 'former',
+          deploymentId: 'dep_m4_excl',
+          status: 'decommissioned',
+          createdAt: '2026-12-27T17:00:00.000Z',
+          decommissionedAt: observedAt,
+        },
+      ],
+    }),
+    { observedAt }
+  );
+  expect(result.targets[0]?.exclusion).toBe('unproved_disconnected');
+  expect(result.allRemoteWritersExcluded).toBe(false);
 });

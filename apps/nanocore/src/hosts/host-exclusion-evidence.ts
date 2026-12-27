@@ -10,14 +10,7 @@ import type { NanoHostCalls } from './nanohost-calls.js';
 import type { HostLifecycleState } from './nanohost-lifecycle.js';
 import type { NanoHostTransportSessionAuthority } from './nanohost-transport-session.js';
 
-/*
- * Deployment-wide Host and remote-writer exclusion evidence for M1 whole-deployment restore
- * (`A-FLT-74`) and M5 retained-volume writer exclusion.
- *
- * A disconnected Host, an enrolled Host with usable Tokens, an unstopped Sandbox, an active
- * participant, or an unreadable NanoHost store NEVER counts as excluded.
- */
-
+/** The verdict concerns only the target recorded in this Data Root (A-FLT-74). */
 export type RemoteTargetExclusionVerdict =
   | 'excluded_fenced'
   | 'unproved_online'
@@ -50,8 +43,8 @@ export interface HostDeploymentWriterExclusionEvidence {
   /** False when the NanoHost store could not be read completely. */
   readonly complete: boolean;
   readonly unreadableOwners: readonly string[];
-  /** True ONLY when complete, a live or explicit post-capture check confirms zero live/disconnected writers, and every target is `excluded_fenced`. */
-  readonly allRemoteWritersExcluded: boolean;
+  /** Neither this snapshot nor the live listener can establish continuous custody since capture. */
+  readonly allRemoteWritersExcluded: false;
   readonly targets: readonly HostTargetExclusionEvidence[];
 }
 
@@ -140,12 +133,8 @@ export function evaluateHostDeploymentWriterExclusion(
       blockingReasons.push('host_disconnected_not_fenced');
       exclusion = 'unproved_disconnected';
     } else if (lifecycleState === 'Unregistered') {
-      if (identity?.status === 'decommissioned' && blockingReasons.length === 0) {
-        exclusion = 'excluded_fenced';
-      } else {
-        blockingReasons.push('enrolled_identity_not_fenced');
-        exclusion = 'unproved_disconnected';
-      }
+      blockingReasons.push('enrolled_identity_not_fenced');
+      exclusion = 'unproved_disconnected';
     } else if (blockingReasons.length > 0) {
       exclusion = 'unproved_unknown';
     } else {
@@ -172,25 +161,17 @@ export function evaluateHostDeploymentWriterExclusion(
     };
   });
 
-  const allRemoteWritersExcluded = targets.every(
-    (target) => target.exclusion === 'excluded_fenced'
-  );
-
   return {
     deploymentId: snapshot.deploymentId,
     observedAt,
     complete: true,
     unreadableOwners: [],
-    allRemoteWritersExcluded,
+    allRemoteWritersExcluded: false,
     targets,
   };
 }
 
-/**
- * Reads complete deployment-wide NanoHost writer-exclusion evidence off-Main.
- * Never throws on an unreadable NanoHost store: returns `complete: false` and
- * `allRemoteWritersExcluded: false` so M1 and M5 always fail closed.
- */
+/** Reads the local Host inventory off-Main. A failed read leaves the inventory incomplete. */
 export async function inspectHostDeploymentWriterExclusion(input: {
   readonly dataRoot: string;
   readonly deploymentId: string;

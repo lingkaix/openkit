@@ -93,7 +93,7 @@ export interface HostFenceFacts {
   readonly hostRevision: string;
 }
 
-/** Complete deployment-wide NanoHost writer snapshot read inside one NanoHost read transaction (`A-FLT-74`). */
+/** Local writer records for one deployment read inside one NanoHost transaction (`A-FLT-74`). */
 export interface HostDeploymentWriterSnapshot {
   readonly deploymentId: string;
   readonly identities: readonly {

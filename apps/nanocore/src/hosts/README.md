@@ -1,6 +1,6 @@
 # Hosts
 
-This directory owns which Hosts may take part, per-target transport readiness and H1 leases, deterministic target placement, deployment-wide remote writer exclusion evidence, and what Core orders each Host to keep.
+This directory owns which Hosts may take part, per-target transport readiness and H1 leases, deterministic target placement, the local inventory of remote writers, and what Core orders each Host to keep.
 
 ## Entry files
 
@@ -8,7 +8,7 @@ This directory owns which Hosts may take part, per-target transport readiness an
 - `nanohost-transport-readiness.ts` tracks live per-target readiness, physical Epochs, connection generations, and independent per-target H1 leases (`readTargetReadiness`, `listReadyTargets`).
 - `nanohost-object-exchange.ts` reconciles desired objects per target, tracks per-target Sync session readiness and pressure tokens (`host:memory`, `host:disk`), and enforces `transportRevision: 6`.
 - `target-placement.ts` owns pure deterministic target selection (`selectPlacementTarget`) by pinned storage affinity, capability, health/pressure, warm shared Sandbox or settled image residence, and load ratio.
-- `host-exclusion-evidence.ts` and `host-fence-storage.ts` supply deployment-wide remote target and Epoch exclusion evidence (`inspectHostDeploymentWriterExclusion`, `A-FLT-74`) and fail closed when the NanoHost store is unreadable or any target is online, disconnected, or holds live work or active tokens.
+- `host-exclusion-evidence.ts` and `host-fence-storage.ts` report local targets, Epochs and outstanding claims through `inspectHostDeploymentWriterExclusion` (`A-FLT-74`). A complete read describes this Data Root. Even a clean local fence cannot exclude a writer absent from the snapshot or prove continuous custody since capture.
 - `nanohost-lifecycle.ts` transitions one or many runtime targets across online, unreachable, restart, and fenced states (`listNanoHostRuntimeTargetsOffMain`).
 
 Read the [source guide](../README.md) first.
