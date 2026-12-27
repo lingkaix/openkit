@@ -1,14 +1,7 @@
 // openkit-test-platform: posix
 import { createHash } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  readLiveFile,
-  startCore,
-  walkLiveTree,
-} from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CHANGED_FILE,
@@ -21,6 +14,7 @@ import {
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
+import { storedBytes } from '../test-support/vault-values.js';
 import {
   openWorkersWithSecret,
   type StoredSecret,
@@ -87,13 +81,6 @@ const runTask = async (core: Core, host: OutsideHost, threadId?: string) => {
   const task = await startTask(core, workspaceId, owner, threadId);
   return { task, end: await endOfTask(core, host, task, owner) };
 };
-
-/** Every byte that Core stores under its Data Root. */
-async function storedBytes(core: Core): Promise<Buffer> {
-  const files = (await walkLiveTree(core.dataRoot)).filter((entry) => entry.kind === 'file');
-  const contents = await Promise.all(files.map(({ path }) => readLiveFile(path)));
-  return Buffer.concat(contents.filter((bytes): bytes is Buffer => bytes !== null));
-}
 
 it('gives the Host exactly the credentials of this Worker, and keeps no value of them', async () => {
   const { core, host } = await openWorkersWithSecret(seed, secret);

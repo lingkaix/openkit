@@ -11,6 +11,7 @@ import {
   ok,
   type Reply,
   readLiveFile,
+  snapshotDataRoot,
   startCore,
   walkLiveTree,
 } from '../test-support/core-process.js';
@@ -341,7 +342,7 @@ describe('a backup of a Workspace that Core calls good', () => {
     const moved = await placeOf(other);
     await other.stop();
 
-    const core = await start(before.dataRoot);
+    let core = await start(before.dataRoot);
     const place = await placeOf(core);
     const leave = async () => {
       for (const path of [join(accepted, 'versions', '2'), join(fresh, 'versions', '1')])
@@ -351,9 +352,12 @@ describe('a backup of a Workspace that Core calls good', () => {
     };
     const holds = async (text: string) => {
       const found: string[] = [];
-      for (const path of await filesIn(core.dataRoot))
-        if ((await readFile(path)).includes(text)) found.push(relative(core.dataRoot, path));
-      return found;
+      for (const { path, bytes } of snapshotDataRoot(core).files) {
+        if (/-(?:wal|shm|journal)$/.test(path)) continue;
+        if (bytes.subarray(0, 15).toString() !== 'SQLite format 3' && bytes.includes(text))
+          found.push(relative(core.dataRoot, path));
+      }
+      return found.sort();
     };
     await leave();
     expect(await holds('Lost osprey')).not.toEqual([]);
@@ -370,7 +374,7 @@ describe('a backup of a Workspace that Core calls good', () => {
 
     await leave();
     await core.kill();
-    await start(core.dataRoot);
+    core = await start(core.dataRoot);
     expect(await holds('Lost osprey')).toEqual([]);
     expect(await holds('Accepted merlin')).not.toEqual([]);
   }, 120_000);
@@ -561,13 +565,10 @@ describe('the deletion of a Workspace', () => {
 const DAMAGE = 'What a failing disk left behind';
 
 /** The files of the Data Root that hold the damage. */
-async function filesWithDamage({ dataRoot }: Core): Promise<string[]> {
-  const found: string[] = [];
-  for (const entry of await walkLiveTree(dataRoot)) {
-    const { path } = entry;
-    if (entry.kind === 'file' && (await readLiveFile(path))?.includes(DAMAGE)) found.push(path);
-  }
-  return found;
+async function filesWithDamage(core: Core): Promise<string[]> {
+  return snapshotDataRoot(core)
+    .files.filter(({ bytes }) => bytes.includes(DAMAGE))
+    .map(({ path }) => path);
 }
 
 /** Writes the damage over a file, for good. */

@@ -1,9 +1,10 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
@@ -13,12 +14,23 @@ import {
   fixtureRoot,
   ok,
   seedTeam,
+  snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
+import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { installWorkspaceMoveCopy, storedBytes } from '../test-support/vault-values.js';
-import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
-import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import {
+  verifyServerWorkspaceBackupBundleSync,
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_SEAL_FILE,
+  workspaceBackupDir,
+} from '../workspace/workspace-backup-bundle.js';
+import { readClosedCopy } from '../workspace/workspace-backup-files.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { coreDbPath, readDataRootLayoutMarker, workspaceGenerationPath } from './fs-layout.js';
+import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH, verifyPortableSqliteIntegrity } from './migrate.js';
+import { activeWorkspaceTargets } from './workspace-target.js';
 
 // A-VLT-7, A-VLT-13, A-VLT-15 and A-VLT-16. Start with current owner records and one missing value.
 let core: Core;
@@ -300,12 +312,532 @@ function storedWorkspaceValues(dataRoot: string, workspaceId: string, generation
 function holdWorkspaceValues(dataRoot: string, workspaceId: string, generation: number) {
   const db = new Database(
     workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, generation),
-    { readonly: true }
+    { readonly: true, fileMustExist: true }
   );
   db.exec('BEGIN');
   db.prepare('SELECT ciphertext FROM vault_material').all();
-  return () => {
-    db.close();
+  const readRows = () =>
+    db.prepare('SELECT reference_id,ciphertext FROM vault_material').all() as {
+      readonly reference_id: string;
+      readonly ciphertext: Buffer;
+    }[];
+  return Object.assign(
+    () => {
+      db.close();
+    },
+    { readRows }
+  );
+}
+
+type SecretPhase = 'restored' | 'locked' | 'protected';
+
+interface DailyPhaseExpectation {
+  readonly generation: 1 | 2;
+  readonly retains: 'none' | SecretPhase;
+}
+
+interface TrackedSecretValue {
+  readonly phase: SecretPhase;
+  readonly generation: 1 | 2;
+  readonly referenceId: string;
+  readonly ciphertext: Buffer;
+  readonly plaintext: string;
+}
+
+interface RevokeBackupReply {
+  readonly backupInventoryComplete: boolean;
+  readonly backups: readonly {
+    readonly backupId: string;
+    readonly createdAt: string;
+    readonly kind: 'backup' | 'preservation' | 'asFound';
+  }[];
+}
+
+interface VerifiedCopyRecord {
+  readonly backupId: string;
+  readonly purpose: 'backup' | 'preservation';
+  readonly createdAt: string;
+  readonly manifestDigest: string;
+  readonly sourceGeneration: number;
+  readonly databasePath: string;
+  readonly databaseDigest: string;
+  readonly holdsItem: boolean;
+  readonly dailyDay: string | null;
+}
+
+interface ShelfSnapshot {
+  readonly copies: ReadonlyMap<string, VerifiedCopyRecord>;
+  readonly retainingPaths: ReadonlySet<string>;
+}
+
+const UTC_DAY_MS = 86_400_000;
+const UTC_SAFE_WINDOW_MS = 300_000;
+const UTC_CUTOFF_MS = UTC_DAY_MS - UTC_SAFE_WINDOW_MS;
+const UTC_GUARD_OFFSET_DAYS = 1 / 256;
+
+/**
+ * Selects one fixed forward offset at case start so all launches and daily checks stay inside one
+ * UTC day for the 120 s case budget plus margin: 0 before 23:55 UTC, 1/256 day (337,500 ms) from
+ * 23:55 UTC inclusive.
+ */
+function selectStableUtcOffsetDays(nowMs: number): number {
+  const msIntoDay = ((nowMs % UTC_DAY_MS) + UTC_DAY_MS) % UTC_DAY_MS;
+  return msIntoDay >= UTC_CUTOFF_MS ? UTC_GUARD_OFFSET_DAYS : 0;
+}
+
+/**
+ * A-VLT-7/23, A-STO-31/121. Independently enumerates the published Workspace backup directory,
+ * fixes prior generation and row expectations from the known phase before inspecting each copy,
+ * verifies every seal, digest, database and row count, compares the complete reply at a stable
+ * publication boundary, and counts physical byte occurrences across every regular file and side
+ * file using safe predicate and count diagnostics only.
+ */
+function createWorkspaceErasureVerifier(context: {
+  readonly currentCore: () => Core;
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly deploymentId: string;
+  readonly administratorUserId: string;
+  readonly manualBackupId: string;
+  readonly manualRequestId: string;
+  readonly restoreRequestId: string;
+  readonly expectedDay: string;
+  readonly currentUtcDay: () => string;
+  readonly liveGeneration: 2;
+}) {
+  const {
+    dataRoot,
+    workspaceId,
+    deploymentId,
+    administratorUserId,
+    manualBackupId,
+    manualRequestId,
+    restoreRequestId,
+    expectedDay,
+    currentUtcDay,
+    liveGeneration,
+  } = context;
+  const knownSeals = new Map<
+    string,
+    {
+      readonly purpose: 'backup' | 'preservation';
+      readonly createdAt: string;
+      readonly manifestDigest: string;
+      readonly sourceGeneration: number;
+      readonly dailyDay: string | null;
+    }
+  >();
+  let primaryDailyId: string | null = null;
+  const tracked: TrackedSecretValue[] = [];
+  const shelfDir = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId);
+  const liveDbPath = workspaceGenerationPath(
+    join(dataRoot, 'workspaces', workspaceId),
+    workspaceId,
+    liveGeneration
+  );
+  const liveWalPath = `${liveDbPath}-wal`;
+
+  function sameCopy(a: VerifiedCopyRecord | undefined, b: VerifiedCopyRecord): boolean {
+    return (
+      a !== undefined &&
+      a.backupId === b.backupId &&
+      a.purpose === b.purpose &&
+      a.createdAt === b.createdAt &&
+      a.manifestDigest === b.manifestDigest &&
+      a.sourceGeneration === b.sourceGeneration &&
+      a.databasePath === b.databasePath &&
+      a.holdsItem === b.holdsItem &&
+      a.dailyDay === b.dailyDay
+    );
+  }
+
+  function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+    if (a.size !== b.size) return false;
+    for (const value of a) if (!b.has(value)) return false;
+    return true;
+  }
+
+  function readExistingLiveValues(): Map<string, Buffer> {
+    expect(existsSync(liveDbPath), 'live-db-exists').toBe(true);
+    const db = new Database(liveDbPath, { readonly: true, fileMustExist: true });
+    try {
+      const rows = db.prepare('SELECT reference_id,ciphertext FROM vault_material').all() as {
+        readonly reference_id: string;
+        readonly ciphertext: Buffer;
+      }[];
+      return new Map(rows.map((row) => [row.reference_id, row.ciphertext]));
+    } finally {
+      db.close();
+    }
+  }
+
+  function enumeratePublishedBackupIds(): string[] {
+    expect(existsSync(shelfDir), 'backup-shelf-exists').toBe(true);
+    const entries = readdirSync(shelfDir, { withFileTypes: true });
+    let hiddenCount = 0;
+    let nonDirectoryCount = 0;
+    const ids: string[] = [];
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) {
+        hiddenCount += 1;
+        continue;
+      }
+      if (!entry.isDirectory()) {
+        nonDirectoryCount += 1;
+        continue;
+      }
+      ids.push(entry.name);
+    }
+    expect(hiddenCount, 'shelf-hidden-entries').toBe(0);
+    expect(nonDirectoryCount, 'shelf-non-directory-entries').toBe(0);
+    return ids.sort();
+  }
+
+  function readPublishedHeader(backupId: string): {
+    readonly purpose: unknown;
+    readonly command: unknown;
+    readonly requestId: unknown;
+    readonly createdAt: unknown;
+    readonly hasAsFound: boolean;
+  } {
+    const bundleDir = workspaceBackupDir(dataRoot, workspaceId, backupId);
+    const manifestPath = join(bundleDir, WORKSPACE_BACKUP_MANIFEST_FILE);
+    const sealPath = join(bundleDir, WORKSPACE_BACKUP_SEAL_FILE);
+    expect(existsSync(manifestPath), 'bundle-manifest-exists').toBe(true);
+    expect(existsSync(sealPath), 'bundle-seal-exists').toBe(true);
+    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      readonly purpose?: unknown;
+      readonly request?: { readonly command?: unknown; readonly requestId?: unknown } | null;
+      readonly createdAt?: unknown;
+      readonly asFound?: unknown;
+    };
+    return {
+      purpose: raw.purpose,
+      command: raw.request?.command,
+      requestId: raw.request?.requestId,
+      createdAt: raw.createdAt,
+      hasAsFound: raw.asFound !== undefined,
+    };
+  }
+
+  async function inspectShelf(
+    item: TrackedSecretValue,
+    expectedDaily: DailyPhaseExpectation | null
+  ): Promise<ShelfSnapshot> {
+    expect(currentUtcDay() === expectedDay, 'single-utc-day-active').toBe(true);
+    const publishedIds = enumeratePublishedBackupIds();
+    const copies = new Map<string, VerifiedCopyRecord>();
+    const retainingPaths = new Set<string>();
+    let manualCount = 0;
+    let preservationCount = 0;
+    let dailyCount = 0;
+
+    for (const backupId of publishedIds) {
+      const header = readPublishedHeader(backupId);
+      expect(header.hasAsFound, 'bundle-not-as-found').toBe(false);
+      const prior = knownSeals.get(backupId);
+      const isManual = backupId === manualBackupId;
+      const isPreservation = header.purpose === 'preservation';
+      const isDaily = header.command === 'workspace.backup-daily';
+      expect(
+        Number(isManual) + Number(isPreservation) + Number(isDaily),
+        'backup-kind-unique'
+      ).toBe(1);
+
+      let expectedPurposes: readonly ('backup' | 'preservation')[];
+      let expectedSourceGeneration: 1 | 2;
+      let expectedHoldsItem: boolean;
+      let dailyDay: string | null = null;
+      let expectedRequest: {
+        readonly command: string;
+        readonly requestId: string;
+        readonly actorId: string;
+        readonly inputHash: string;
+      };
+
+      if (isManual) {
+        manualCount += 1;
+        expectedPurposes = ['backup'];
+        expectedSourceGeneration = 1;
+        expectedHoldsItem = item.phase === 'restored';
+        expectedRequest = {
+          command: 'workspace.backup-capture',
+          requestId: manualRequestId,
+          actorId: administratorUserId,
+          inputHash: sha256CanonicalJson({
+            workspaceId,
+            backupId: manualBackupId,
+            purpose: 'backup',
+          }),
+        };
+      } else if (isPreservation) {
+        preservationCount += 1;
+        expectedPurposes = ['preservation'];
+        expectedSourceGeneration = 1;
+        expectedHoldsItem = item.phase === 'restored';
+        expectedRequest = {
+          command: 'workspace.backup-restore',
+          requestId: restoreRequestId,
+          actorId: administratorUserId,
+          inputHash: sha256CanonicalJson({
+            workspaceId,
+            backupId: manualBackupId,
+            acknowledgeLostSafety: true,
+          }),
+        };
+      } else {
+        const day = typeof header.requestId === 'string' ? header.requestId : '';
+        expect(day === expectedDay, 'daily-request-day-exact').toBe(true);
+        expect(
+          typeof header.createdAt === 'string' && header.createdAt.slice(0, 10) === expectedDay,
+          'daily-created-at-day-exact'
+        ).toBe(true);
+        expect(expectedDaily !== null, 'expected-daily-present').toBe(true);
+        if (primaryDailyId === null) {
+          primaryDailyId = backupId;
+        }
+        expect(backupId === primaryDailyId, 'primary-daily-id-stable').toBe(true);
+        dailyCount += 1;
+        dailyDay = expectedDay;
+        expectedPurposes = ['backup'];
+        expectedSourceGeneration = expectedDaily!.generation;
+        expectedHoldsItem = expectedDaily!.retains === item.phase;
+        expectedRequest = {
+          command: 'workspace.backup-daily',
+          requestId: expectedDay,
+          actorId: 'daily-backup',
+          inputHash: sha256CanonicalJson({ workspaceId, day: expectedDay }),
+        };
+      }
+
+      // Generation 1 copies can never hold a generation 2 item.
+      if (expectedSourceGeneration === 1) {
+        expect(item.generation === 1 || !expectedHoldsItem, 'gen1-cannot-hold-gen2').toBe(true);
+      }
+
+      const { manifest, bundleDir, manifestDigest } = verifyServerWorkspaceBackupBundleSync({
+        bundleDir: workspaceBackupDir(dataRoot, workspaceId, backupId),
+        expectedWorkspaceId: workspaceId,
+        expectedBackupId: backupId,
+        expectedDeploymentId: deploymentId,
+        expectedSourceGeneration,
+        expectedPurposes,
+        expectedRequest,
+        expectedManifestDigest: prior?.manifestDigest,
+        verifySqlite: verifyPortableSqliteIntegrity,
+      });
+      expect(manifest.sourceGeneration, 'verified-source-generation').toBe(
+        expectedSourceGeneration
+      );
+      expect(
+        manifest.purpose === 'backup' || manifest.purpose === 'preservation',
+        'verified-purpose'
+      ).toBe(true);
+      if (prior) {
+        const unchanged =
+          manifest.purpose === prior.purpose &&
+          manifest.createdAt === prior.createdAt &&
+          manifestDigest === prior.manifestDigest &&
+          manifest.sourceGeneration === prior.sourceGeneration &&
+          dailyDay === prior.dailyDay;
+        expect(unchanged, 'verified-seal-unchanged').toBe(true);
+      } else {
+        knownSeals.set(backupId, {
+          purpose: manifest.purpose as 'backup' | 'preservation',
+          createdAt: manifest.createdAt,
+          manifestDigest,
+          sourceGeneration: manifest.sourceGeneration,
+          dailyDay,
+        });
+      }
+
+      const databasePath = join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+      await readClosedCopy(
+        {
+          workspaceId,
+          root: bundleDir,
+          databasePath,
+          files: manifest.inventory.map((file) => file.path),
+        },
+        async (copy) => {
+          type Row = { readonly reference_id: string; readonly ciphertext: Uint8Array };
+          const matching = [...copy.rows<Row>('vault_material')].filter(
+            (row) => row.reference_id === item.referenceId
+          );
+          expect(matching.length, 'backup-row-count').toBe(expectedHoldsItem ? 1 : 0);
+          if (expectedHoldsItem) {
+            expect(
+              Buffer.from(matching[0]!.ciphertext).equals(item.ciphertext),
+              'backup-row-ciphertext-exact'
+            ).toBe(true);
+          }
+        }
+      );
+      if (expectedHoldsItem) retainingPaths.add(databasePath);
+      const database = manifest.inventory.find(
+        (file) => file.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH
+      );
+      if (!database) throw new Error('Missing verified backup database.');
+      copies.set(backupId, {
+        databaseDigest: database.sha256,
+        backupId,
+        purpose: manifest.purpose as 'backup' | 'preservation',
+        createdAt: manifest.createdAt,
+        manifestDigest,
+        sourceGeneration: manifest.sourceGeneration,
+        databasePath,
+        holdsItem: expectedHoldsItem,
+        dailyDay,
+      });
+    }
+
+    expect(manualCount, 'manual-backup-count').toBe(1);
+    expect(preservationCount, 'preservation-backup-count').toBe(1);
+    expect(dailyCount, 'primary-daily-count').toBe(expectedDaily ? 1 : 0);
+    return { copies, retainingPaths };
+  }
+
+  function scanRoot(
+    item: TrackedSecretValue,
+    shelf: ShelfSnapshot,
+    expectLiveMatch: boolean
+  ): void {
+    const allowedRetainingPaths = shelf.retainingPaths;
+    const encodedCiphertext = item.ciphertext.toString('base64');
+    const forbiddenPlainNeedles = tracked.flatMap(({ plaintext }) => [
+      plaintext,
+      Buffer.from(plaintext).toString('base64'),
+      Buffer.from(plaintext).toString('base64').replace(/=+$/, ''),
+      Buffer.from(plaintext).toString('hex'),
+    ]);
+    let plaintextHits = 0;
+    let encodedCiphertextHits = 0;
+    let retainingExactHits = 0;
+    let retainingWrongCountHits = 0;
+    let liveMatches = 0;
+    let unexpectedCiphertextFiles = 0;
+
+    for (const { path: filePath, bytes: data } of snapshotDataRoot(context.currentCore()).files) {
+      if (forbiddenPlainNeedles.some((needle) => data.includes(needle))) {
+        plaintextHits += 1;
+      }
+      if (data.includes(encodedCiphertext)) {
+        encodedCiphertextHits += 1;
+      }
+
+      let occurrences = 0;
+      for (
+        let offset = data.indexOf(item.ciphertext);
+        offset >= 0;
+        offset = data.indexOf(item.ciphertext, offset + 1)
+      ) {
+        occurrences += 1;
+      }
+
+      if (allowedRetainingPaths.has(filePath)) {
+        const copy = [...shelf.copies.values()].find((entry) => entry.databasePath === filePath);
+        const digest = `sha256:${createHash('sha256').update(data).digest('hex')}`;
+        expect(digest === copy?.databaseDigest, 'retaining-db-verified-bytes').toBe(true);
+        if (occurrences === 1) retainingExactHits += 1;
+        else retainingWrongCountHits += 1;
+      } else if (filePath === liveDbPath || filePath === liveWalPath) {
+        liveMatches += occurrences;
+      } else if (occurrences > 0) {
+        unexpectedCiphertextFiles += 1;
+      }
+    }
+
+    expect(plaintextHits, 'plaintext-or-encoded-hits').toBe(0);
+    expect(encodedCiphertextHits, 'encoded-ciphertext-hits').toBe(0);
+    expect(retainingWrongCountHits, 'retaining-db-wrong-multiplicity').toBe(0);
+    expect(retainingExactHits, 'retaining-db-exact-single-hit').toBe(allowedRetainingPaths.size);
+    expect(unexpectedCiphertextFiles, 'unexpected-ciphertext-files').toBe(0);
+    expect(liveMatches > 0, 'live-db-or-wal-presence').toBe(expectLiveMatch);
+  }
+
+  function assertReplyMatchesShelf(reply: RevokeBackupReply, shelf: ShelfSnapshot): void {
+    expect(reply.backupInventoryComplete, 'reply-inventory-complete').toBe(true);
+    expect(reply.backups.length, 'reply-backup-count').toBe(shelf.copies.size);
+    const seen = new Set<string>();
+    let duplicateIds = 0;
+    let matchedEntries = 0;
+    for (const reported of reply.backups) {
+      if (seen.has(reported.backupId)) {
+        duplicateIds += 1;
+        continue;
+      }
+      seen.add(reported.backupId);
+      const actual = shelf.copies.get(reported.backupId);
+      if (
+        actual !== undefined &&
+        reported.kind === actual.purpose &&
+        reported.createdAt === actual.createdAt
+      ) {
+        matchedEntries += 1;
+      }
+    }
+    expect(duplicateIds, 'reply-duplicate-ids').toBe(0);
+    expect(matchedEntries, 'reply-matched-entries').toBe(shelf.copies.size);
+  }
+
+  return {
+    async beforeWithdrawal(
+      item: TrackedSecretValue,
+      expectedDaily: DailyPhaseExpectation | null
+    ): Promise<ShelfSnapshot> {
+      tracked.push(item);
+      const snapshot = await inspectShelf(item, expectedDaily);
+      const liveValue = readExistingLiveValues().get(item.referenceId);
+      expect(liveValue?.equals(item.ciphertext) ?? false, 'live-row-present-before').toBe(true);
+      scanRoot(item, snapshot, true);
+      return snapshot;
+    },
+
+    async verifyPostRestartBeforeRepeat(
+      item: TrackedSecretValue,
+      beforeFirstWithdrawal: ShelfSnapshot,
+      expectedDaily: DailyPhaseExpectation | null
+    ): Promise<ShelfSnapshot> {
+      const snapshot = await inspectShelf(item, expectedDaily);
+      expect(snapshot.copies.size, 'post-restart-copy-count').toBe(
+        beforeFirstWithdrawal.copies.size
+      );
+      let unchangedPrior = 0;
+      for (const [id, prior] of beforeFirstWithdrawal.copies) {
+        if (sameCopy(snapshot.copies.get(id), prior)) unchangedPrior += 1;
+      }
+      expect(unchangedPrior, 'post-restart-prior-copies-unchanged').toBe(
+        beforeFirstWithdrawal.copies.size
+      );
+      expect(
+        sameSet(snapshot.retainingPaths, beforeFirstWithdrawal.retainingPaths),
+        'post-restart-retaining-set-unchanged'
+      ).toBe(true);
+      return snapshot;
+    },
+
+    async afterWithdrawal(
+      item: TrackedSecretValue,
+      expectedShelf: ShelfSnapshot,
+      reply: RevokeBackupReply,
+      phase: 'pinned' | 'erased',
+      expectedDaily: DailyPhaseExpectation | null
+    ): Promise<void> {
+      const current = await inspectShelf(item, expectedDaily);
+      expect(current.copies.size, 'shelf-copy-count-stable').toBe(expectedShelf.copies.size);
+      let unchanged = 0;
+      for (const [id, prior] of expectedShelf.copies) {
+        if (sameCopy(current.copies.get(id), prior)) unchanged += 1;
+      }
+      expect(unchanged, 'shelf-copies-unchanged').toBe(expectedShelf.copies.size);
+      expect(
+        sameSet(current.retainingPaths, expectedShelf.retainingPaths),
+        'retaining-set-stable'
+      ).toBe(true);
+      assertReplyMatchesShelf(reply, current);
+      expect(readExistingLiveValues().has(item.referenceId), 'live-row-absent-after').toBe(false);
+      scanRoot(item, expectedShelf, phase === 'pinned');
+    },
   };
 }
 
@@ -334,29 +866,57 @@ it('withdraws a Workspace item that has no value after a move', async () => {
 
 it('withdraws restored and locked values and waits for a reader before confirming erasure', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
-  let core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const daysLater = selectStableUtcOffsetDays(Date.now());
+  const shiftMs = daysLater * UTC_DAY_MS;
+  const currentUtcDay = () => new Date(Date.now() + shiftMs).toISOString().slice(0, 10);
+  const expectedDay = currentUtcDay();
+  const startCaseCore = () =>
+    startCore({
+      dataRoot,
+      mode: 'server',
+      identified: true,
+      ...(daysLater > 0 ? { daysLater } : {}),
+    });
+  let core = await startCaseCore();
   const { administrator, owner } = team;
   const createdWs = ok(
     await core.call('workspace.create', { name: 'Restore + lock check' }, owner.session)
   );
   const workspaceId = (createdWs.workspaceId ?? createdWs.id) as string;
+  const deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+
+  // Establish a decisive observed daily publication boundary for every active owner, including the
+  // target Workspace, before the first secret is created (no sleep or erasure polling).
+  await core.stop();
+  const activeOwners = (
+    await activeWorkspaceTargets(dataRoot).finally(() => shutdownCoreStorageClient(dataRoot))
+  ).map(({ dbKey }) => dbKey.slice('workspace:'.length));
+  expect(activeOwners.includes(workspaceId), 'target-workspace-active').toBe(true);
+  core = await startCaseCore();
+  for (const activeId of activeOwners) {
+    await dailyBackupIsMade(core, { workspaceId: activeId, administrator }, expectedDay);
+  }
+  const initialDailyExpectation: DailyPhaseExpectation = { generation: 1, retains: 'none' };
 
   // A backup keeps the encrypted value. The export leaves it out.
+  const restorePlain = `unbound-${randomUUID()}`;
   const restoreSecret = ok(
     await core.call(
       'vault.secret-create',
-      { workspaceId, secretKind: 'api-key', material: `unbound-${randomUUID()}` },
+      { workspaceId, secretKind: 'api-key', material: restorePlain },
       administrator.session
     )
   ) as { referenceId: string };
   const original = storedWorkspaceValues(dataRoot, workspaceId).get(restoreSecret.referenceId)!;
   expect(original).toBeDefined();
   const backupId = allocateEntityId('wsbak');
+  const captureRequestId = randomUUID();
   ok(
     await core.call(
       'workspace.backup-capture',
       { workspaceId, backupId, purpose: 'backup' },
-      administrator.session
+      administrator.session,
+      captureRequestId
     )
   );
   const { exportId } = ok(
@@ -370,11 +930,13 @@ it('withdraws restored and locked values and waits for a reader before confirmin
     expect(copy.includes(original.toString('base64'))).toBe(false);
   }
   ok(await core.call('workspace.archive', { workspaceId }, administrator.session));
+  const restoreRequestId = randomUUID();
   ok(
     await core.call(
       'workspace.backup-restore',
-      { workspaceId, backupId, acknowledgeLostSafety: true },
-      administrator.session
+      { workspaceId, backupId, acknowledgeLostSafety: true, requestId: restoreRequestId },
+      administrator.session,
+      restoreRequestId
     )
   );
   const refsAfterRestore = ok(
@@ -383,13 +945,36 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   expect(
     refsAfterRestore.find((item) => item.referenceId === restoreSecret.referenceId)?.status
   ).toBe('active');
+
+  const verifier = createWorkspaceErasureVerifier({
+    currentCore: () => core,
+    dataRoot,
+    workspaceId,
+    deploymentId,
+    administratorUserId: administrator.userId,
+    manualBackupId: backupId,
+    manualRequestId: captureRequestId,
+    restoreRequestId,
+    expectedDay,
+    currentUtcDay,
+    liveGeneration: 2,
+  });
+
+  const restoredItem: TrackedSecretValue = {
+    phase: 'restored',
+    generation: 1,
+    referenceId: restoreSecret.referenceId,
+    ciphertext: original,
+    plaintext: restorePlain,
+  };
+  const beforeRestored = await verifier.beforeWithdrawal(restoredItem, initialDailyExpectation);
   const revokedRestored = ok(
     await core.call(
       'vault.secret-revoke',
       { workspaceId, referenceId: restoreSecret.referenceId },
       owner.session
     )
-  );
+  ) as RevokeBackupReply & { readonly status: string; readonly storedValueErased: boolean };
   expect(revokedRestored).toMatchObject({
     status: 'revoked',
     storedValueErased: true,
@@ -398,42 +983,61 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   expect(revokedRestored.backups).toContainEqual(
     expect.objectContaining({ backupId, kind: 'backup' })
   );
-  const retained = revokedRestored.backups.map(({ backupId: id }: { backupId: string }) =>
-    workspaceBackupDir(dataRoot, workspaceId, id)
+  await verifier.afterWithdrawal(
+    restoredItem,
+    beforeRestored,
+    revokedRestored,
+    'erased',
+    initialDailyExpectation
   );
-  expect((await storedBytes(core, undefined, retained)).includes(original)).toBe(false);
   expect((await storedBytes(core, backupId)).includes(original)).toBe(true);
 
   // A locked Vault can remove an encrypted value without opening it.
+  const lockedPlain = `locked-${randomUUID()}`;
   const lockedSecret = ok(
     await core.call(
       'vault.secret-create',
-      { workspaceId, secretKind: 'api-key', material: `locked-${randomUUID()}` },
+      { workspaceId, secretKind: 'api-key', material: lockedPlain },
       administrator.session
     )
   ) as { referenceId: string };
   const bytes = storedWorkspaceValues(dataRoot, workspaceId, 2).get(lockedSecret.referenceId)!;
   expect(bytes).toBeDefined();
   ok(await core.call('vault.lock', {}, administrator.session));
+  const lockedItem: TrackedSecretValue = {
+    phase: 'locked',
+    generation: 2,
+    referenceId: lockedSecret.referenceId,
+    ciphertext: bytes,
+    plaintext: lockedPlain,
+  };
+  const beforeLocked = await verifier.beforeWithdrawal(lockedItem, initialDailyExpectation);
   const revokedLocked = ok(
     await core.call(
       'vault.secret-revoke',
       { workspaceId, referenceId: lockedSecret.referenceId },
       administrator.session
     )
-  );
+  ) as RevokeBackupReply & { readonly status: string; readonly storedValueErased: boolean };
   expect(revokedLocked).toMatchObject({
     status: 'revoked',
     storedValueErased: true,
   });
-  expect((await storedBytes(core)).includes(bytes)).toBe(false);
+  await verifier.afterWithdrawal(
+    lockedItem,
+    beforeLocked,
+    revokedLocked,
+    'erased',
+    initialDailyExpectation
+  );
   ok(await core.call('vault.unlock', {}, administrator.session));
 
   // Another reader may still have the old snapshot even when new reads cannot see it.
+  const protectedPlain = `unremovable-${randomUUID()}`;
   const protectedSecret = ok(
     await core.call(
       'vault.secret-create',
-      { workspaceId, secretKind: 'api-key', material: `unremovable-${randomUUID()}` },
+      { workspaceId, secretKind: 'api-key', material: protectedPlain },
       administrator.session
     )
   ) as { referenceId: string };
@@ -441,6 +1045,14 @@ it('withdraws restored and locked values and waits for a reader before confirmin
     protectedSecret.referenceId
   )!;
   expect(previous).toBeDefined();
+  const protectedItem: TrackedSecretValue = {
+    phase: 'protected',
+    generation: 2,
+    referenceId: protectedSecret.referenceId,
+    ciphertext: previous,
+    plaintext: protectedPlain,
+  };
+  const beforeProtected = await verifier.beforeWithdrawal(protectedItem, initialDailyExpectation);
   const release = holdWorkspaceValues(dataRoot, workspaceId, 2);
   const withdraw = async () =>
     ok(
@@ -449,15 +1061,56 @@ it('withdraws restored and locked values and waits for a reader before confirmin
         { workspaceId, referenceId: protectedSecret.referenceId },
         administrator.session
       )
-    );
+    ) as RevokeBackupReply & { readonly status: string; readonly storedValueErased: boolean };
   try {
-    expect(await withdraw()).toMatchObject({ status: 'revoked', storedValueErased: false });
+    const initial = await withdraw();
+    expect(initial).toMatchObject({ status: 'revoked', storedValueErased: false });
+    expect(
+      release
+        .readRows()
+        .some(
+          (row) =>
+            row.reference_id === protectedSecret.referenceId && row.ciphertext.equals(previous)
+        ),
+      'pinned-reader-sees-old-row-after-first-withdraw'
+    ).toBe(true);
+    await verifier.afterWithdrawal(
+      protectedItem,
+      beforeProtected,
+      initial,
+      'pinned',
+      initialDailyExpectation
+    );
     expect((await storedBytes(core)).includes(previous)).toBe(true);
     await core.kill();
+    expect(
+      release
+        .readRows()
+        .some(
+          (row) =>
+            row.reference_id === protectedSecret.referenceId && row.ciphertext.equals(previous)
+        ),
+      'pinned-reader-sees-old-row-after-kill'
+    ).toBe(true);
   } finally {
     release();
   }
-  core = await startCore({ dataRoot, mode: 'server', identified: true });
-  expect(await withdraw()).toMatchObject({ status: 'revoked', storedValueErased: true });
-  expect((await storedBytes(core)).includes(previous)).toBe(false);
+  expect(currentUtcDay() === expectedDay, 'single-utc-day-at-restart').toBe(true);
+  core = await startCaseCore();
+  await dailyBackupIsMade(core, { workspaceId, administrator }, expectedDay);
+  const beforeRepeat = await verifier.verifyPostRestartBeforeRepeat(
+    protectedItem,
+    beforeProtected,
+    initialDailyExpectation
+  );
+  const repeated = await withdraw();
+  expect(repeated).toMatchObject({ status: 'revoked', storedValueErased: true });
+  await verifier.afterWithdrawal(
+    protectedItem,
+    beforeRepeat,
+    repeated,
+    'erased',
+    initialDailyExpectation
+  );
+  expect(currentUtcDay() === expectedDay, 'single-utc-day-at-end').toBe(true);
 }, 120_000);

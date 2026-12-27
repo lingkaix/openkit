@@ -14,7 +14,7 @@
  */
 
 import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -35,6 +35,7 @@ import {
   ok,
   openSession,
   runRestoreCommand,
+  snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -155,14 +156,8 @@ function worktreePathOf(turn: WorkerTurn): string {
   return slot.path;
 }
 
-async function isStoredUnder(dataRoot: string, bytes: Buffer): Promise<boolean> {
-  const entries = await readdir(dataRoot, { recursive: true, withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.isFile() && (await readFile(join(entry.parentPath, entry.name))).includes(bytes)) {
-      return true;
-    }
-  }
-  return false;
+async function isStoredUnder(core: Core, bytes: Buffer): Promise<boolean> {
+  return snapshotDataRoot(core).files.some((file) => file.bytes.includes(bytes));
 }
 
 async function editJsonFile(
@@ -484,7 +479,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         PATIENCE
       )
       .toBe(true);
-    expect(await isStoredUnder(core.dataRoot, archiveA)).toBe(true);
+    expect(await isStoredUnder(core, archiveA)).toBe(true);
     expect((await readTask(core, taskB, owner)).status).toBe('running');
     expect(await countOpenSandboxes(core, seed)).toBe(1);
 
@@ -496,7 +491,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     ctrl.finish(taskB.turnId);
     const endedB = await endOfTask(core, host, taskB, owner);
     expect(endedB.status).toBe('completed');
-    expect(await isStoredUnder(core.dataRoot, archiveB)).toBe(true);
+    expect(await isStoredUnder(core, archiveB)).toBe(true);
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
   }, 180_000);

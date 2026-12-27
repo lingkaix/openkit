@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { Dirent } from 'node:fs';
+import { type Dirent, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import {
   cp,
   link,
@@ -57,6 +57,7 @@ export const WEB_ORIGIN = 'https://web.example.invalid';
 export const PASSWORD = 'correct-horse-battery-staple-7';
 
 const running = new Set<Core>();
+const liveChildren = new WeakMap<Core, ChildProcess>();
 /** The Cores that did not end in time after they were asked to stop. */
 const hung = new Set<Core>();
 const roots = new Set<string>();
@@ -653,6 +654,7 @@ export async function startCore(options: CoreStart) {
   // Core ends its own shutdown within nine seconds. After that Node writes the coverage reports.
   const limitMs = report ? 30_000 : 10_000;
   const end = async (signal: NodeJS.Signals): Promise<number | null> => {
+    liveChildren.delete(core);
     if (!ended) child.kill(signal);
     const overdue = setTimeout(() => {
       if (signal === 'SIGTERM') hung.add(core);
@@ -733,7 +735,10 @@ export async function startCore(options: CoreStart) {
           (response) => response.ok,
           () => false
         )));
-    if (ready) return core;
+    if (ready) {
+      liveChildren.set(core, child);
+      return core;
+    }
     if (ended && wrote.output.includes(`EADDRINUSE: address already in use 127.0.0.1:${port}`)) {
       running.delete(core);
       return startCore(options);
@@ -933,6 +938,123 @@ export async function seedTeam() {
 
 const isMissingEntry = (error: unknown): boolean =>
   typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+
+/** Read a process leader's parent and start time, not its executable name. */
+function ownedStart(pid: number, parent: number): string {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid)
+    throw new Error('Invalid Core process ID.');
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  // After the final ')' of comm, field 3 is state, field 4 is ppid and field 22 is starttime.
+  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  const start = fields[19];
+  if (Number(fields[1]) !== parent || !start || !/^\d+$/.test(start))
+    throw new Error('Lost ownership of a Core process.');
+  return start;
+}
+
+/** Only a fully stopped parent supplies the next level of subprocesses. */
+function confirmStopped(pid: number, deadline: number): number[] {
+  const tasks = `/proc/${pid}/task`;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  while (performance.now() < deadline) {
+    const ids = readdirSync(tasks).sort();
+    try {
+      if (
+        ids.length &&
+        ids.every((id) => {
+          const status = readFileSync(join(tasks, id, 'status'), 'utf8');
+          return (
+            /^State:\s+T\b/m.test(status) && Number(/^Tgid:\s+(\d+)/m.exec(status)?.[1]) === pid
+          );
+        }) &&
+        ids.join() === readdirSync(tasks).sort().join()
+      ) {
+        return ids.flatMap((id) => {
+          const children = readFileSync(join(tasks, id, 'children'), 'utf8').trim();
+          return children ? children.split(/\s+/).map(Number) : [];
+        });
+      }
+    } catch (error) {
+      // A thread may have exited during acknowledgement. Recheck membership before any file read.
+      if (!isMissingEntry(error)) throw error;
+    }
+    Atomics.wait(pause, 0, 0, 1);
+  }
+  throw new Error('Core did not stop all threads within two seconds.');
+}
+
+function resumeAll(resumes: (() => void)[]) {
+  const errors: unknown[] = [];
+  for (const resume of resumes.reverse()) {
+    try {
+      resume();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length)
+    throw new AggregateError(errors, 'Could not resume the entire Core process tree.');
+}
+
+/**
+ * Take one strict view of a private fixture whose only writer is this Core. The synchronous section
+ * cannot interleave with another capture, fixture writes or teardown. Resume before any assertion.
+ */
+export function snapshotDataRoot(core: Core) {
+  const child = liveChildren.get(core);
+  if (
+    process.platform !== 'linux' ||
+    !child?.pid ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  )
+    throw new Error('A Data Root snapshot requires its live Linux Core child.');
+  if (
+    startedWith.get(core)?.dataRoot !== core.dataRoot ||
+    realpathSync(core.dataRoot) !== core.dataRoot ||
+    [...running].some((other) => other !== core && other.dataRoot === core.dataRoot)
+  )
+    throw new Error('A Data Root snapshot requires one private physical root.');
+  const directories = [core.dataRoot];
+  const files: { path: string; bytes: Buffer }[] = [];
+  if (
+    readlinkSync('/proc/self') !== String(process.pid) ||
+    !['catatonit', 'docker-init', 'tini'].includes(readFileSync('/proc/1/comm', 'utf8').trim())
+  )
+    throw new Error('A Data Root snapshot requires the isolated test PID namespace.');
+  const deadline = performance.now() + 2_000;
+  const pending = [{ pid: child.pid, parent: process.pid }];
+  const resumes: (() => void)[] = [];
+  try {
+    // Keep each parent stopped until its descendants resume. It cannot fork or reap them in between.
+    for (const { pid, parent } of pending) {
+      const start = ownedStart(pid, parent);
+      const signal = (name: 'SIGSTOP' | 'SIGCONT') => {
+        if (ownedStart(pid, parent) !== start) throw new Error('Core process identity changed.');
+        if (pid === child.pid) {
+          if (!child.kill(name)) throw new Error(`Core did not receive ${name}.`);
+        } else process.kill(pid, name);
+      };
+      signal('SIGSTOP');
+      resumes.push(() => signal('SIGCONT'));
+      const children = confirmStopped(pid, deadline);
+      if (ownedStart(pid, parent) !== start)
+        throw new Error('Stopped Core process identity changed.');
+      for (const next of children) pending.push({ pid: next, parent: pid });
+    }
+    for (const dir of directories) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) directories.push(path);
+        else if (entry.isFile()) files.push({ path, bytes: readFileSync(path) });
+        else throw new Error(`Unexpected Data Root entry: ${path}`);
+      }
+    }
+    return { directories, files };
+  } finally {
+    resumeAll(resumes);
+  }
+}
 
 /** One entry observed while walking a Data Root that a running Core may still change. */
 export interface LiveTreeEntry {

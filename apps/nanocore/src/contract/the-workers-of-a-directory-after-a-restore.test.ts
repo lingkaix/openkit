@@ -5,10 +5,9 @@ import {
   type Core,
   disposeCores,
   ok,
-  readLiveFile,
+  snapshotDataRoot,
   startCore,
   stopCores,
-  walkLiveTree,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -186,9 +185,7 @@ async function restoreAfter(
 
 /** Whether Core stores this text anywhere under its Data Root. */
 async function isStored(core: Core, text: string): Promise<boolean> {
-  const files = (await walkLiveTree(core.dataRoot)).filter((entry) => entry.kind === 'file');
-  const contents = await Promise.all(files.map(({ path }) => readLiveFile(path)));
-  return contents.some((content) => content?.includes(text));
+  return snapshotDataRoot(core).files.some(({ bytes }) => bytes.includes(text));
 }
 
 const deliveries = [

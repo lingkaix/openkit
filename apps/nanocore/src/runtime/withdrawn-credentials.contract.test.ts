@@ -5,8 +5,7 @@ import {
   disposeCores,
   ok,
   type Reply,
-  readLiveFile,
-  walkLiveTree,
+  snapshotDataRoot,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -64,9 +63,7 @@ const workerAtWork = () => workerWithSecretAtWork(seed, secret);
 
 /** Whether Core stores these bytes anywhere under its Data Root. */
 async function isStored(core: Core, bytes: Buffer): Promise<boolean> {
-  for (const entry of await walkLiveTree(core.dataRoot))
-    if (entry.kind === 'file' && (await readLiveFile(entry.path))?.includes(bytes)) return true;
-  return false;
+  return snapshotDataRoot(core).files.some((file) => file.bytes.includes(bytes));
 }
 
 it('stops the Worker that has the credential before vault.secret-emergency-revoke reports no holders, and keeps its files', async () => {

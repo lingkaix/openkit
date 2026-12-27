@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,9 +11,8 @@ import {
   copyRoot,
   disposeCores,
   ok,
-  readLiveFile,
+  snapshotDataRoot,
   startCore,
-  walkLiveTree,
 } from '../test-support/core-process.js';
 import {
   lastToolResult,
@@ -128,10 +127,9 @@ function inThread(core: Core, threadId: string) {
 /** Every file of the deployment that holds a text, by its path. A database holds messages, not files. */
 async function filesWith(core: Core, text: string): Promise<string[]> {
   const found: string[] = [];
-  for (const entry of await walkLiveTree(core.dataRoot)) {
-    if (entry.kind !== 'file' || /\.sqlite|\.db/.test(entry.name)) continue;
-    const bytes = await readLiveFile(entry.path);
-    if (bytes?.includes(text)) found.push(entry.path.slice(core.dataRoot.length + 1));
+  for (const { path, bytes } of snapshotDataRoot(core).files) {
+    if (/\.sqlite|\.db/.test(basename(path))) continue;
+    if (bytes.includes(text)) found.push(path.slice(core.dataRoot.length + 1));
   }
   return found;
 }

@@ -324,11 +324,17 @@ it.each([
   120_000
 );
 
-it.each(['retry wait', 'stream with another provider', 'stream with reduced context'])(
+it.each([
+  'retry wait',
+  'stream with another provider',
+  'stream with reduced context',
+  'stream still open after context reduction',
+])(
   'the selected provider becomes unusable during a %s',
   async (when) => {
     const streaming = when !== 'retry wait';
-    const reducedContext = when === 'stream with reduced context';
+    const pending = when === 'stream still open after context reduction';
+    const reducedContext = pending || when === 'stream with reduced context';
     const backup = when === 'stream with another provider';
     const { core, host } = await openWorkers(seed, async (root) => {
       if (!streaming) return;
@@ -358,6 +364,14 @@ it.each(['retry wait', 'stream with another provider', 'stream with reduced cont
     provider.answer = streaming
       ? () => ({ text: 'Started.', hold: true })
       : () => ({ status: 429, message: 'rate_limit_exceeded: temporary limit' });
+    // Hold the first chunk until reload, then keep the native source open until Core cancels it.
+    const firstChunk = pending ? Promise.withResolvers<void>() : undefined;
+    if (firstChunk) {
+      provider.answer = async () => {
+        await firstChunk.promise;
+        return { text: 'Started.', hold: true as const };
+      };
+    }
     failedAfterInfer(host);
     const task = await startTask(core, workspaceId, owner);
     const turn = await workerTurn(host, task);
@@ -365,7 +379,8 @@ it.each(['retry wait', 'stream with another provider', 'stream with reduced cont
       await eventually(
         when,
         async () =>
-          (streaming ? provider.waiting() : provider.requests.length - before) || undefined,
+          (streaming && !pending ? provider.waiting() : provider.requests.length - before) ||
+          undefined,
         host
       );
       const profilePath = join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc');
@@ -386,7 +401,8 @@ it.each(['retry wait', 'stream with another provider', 'stream with reduced cont
         ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
       ).toBe('applied');
     } finally {
-      provider.settle('complete');
+      if (firstChunk) firstChunk.resolve();
+      else provider.settle('complete');
     }
     const end = await endOfTask(core, host, task, owner);
     expect(provider.requests.length - before).toBe(1);
@@ -398,6 +414,9 @@ it.each(['retry wait', 'stream with another provider', 'stream with reduced cont
           : 'This model no longer has a usable provider. Choose another model, or ask an administrator to check Models and providers.',
       },
     });
+    if (pending) {
+      expect(core.output().includes('"code":"worker_raw_output_stopped"')).toBe(false);
+    }
     const check = backup ? 'provider_profile' : 'no_usable_provider';
     expect(core.output().includes(`"check":"${check}"`)).toBe(true);
   },
