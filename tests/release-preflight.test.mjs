@@ -1312,6 +1312,72 @@ test('forward-migration preflight admits nested, mixed, future and code-unit-ord
   assert.equal(fx.run(freshSha, { tag: freshTag }).version, '0.2.0-rc.9');
 });
 
+test('forward-migration preflight admits literal nested-dot, root-like, suffix and U+FFFD folders', (t) => {
+  const scopes = [
+    'services/.internal',
+    'extensions/.hidden',
+    `${DRIZZLE_ROOT}/core`,
+    'core/meta/_journal.json',
+    '\uFFFD',
+  ];
+  const fx = makeTaggedDrizzleRepo(t, { scopes });
+  for (const scope of scopes) {
+    fx.resetToPredecessor();
+    fx.appendStep(scope);
+    const sha = fx.stageCandidate(fx.forward({ ledger: `drizzle.${scope}`, from: 1, to: 2 }));
+    assert.equal(fx.run(sha).version, '0.0.1-rc.2', scope);
+  }
+
+  const absent = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
+  absent.appendStep('core');
+  for (const scope of scopes) {
+    const sha = absent.stageCandidate(
+      absent.forward(
+        { ledger: 'drizzle.core', from: 1, to: 2 },
+        { ledger: `drizzle.${scope}`, from: 1, to: 2 }
+      )
+    );
+    assert.throws(
+      () => absent.run(sha),
+      /declared ledger .* does not match a journal folder at both tags/u,
+      scope
+    );
+  }
+});
+
+test('forward-migration preflight refuses invalid Git path encoding and a decoded SQL mismatch', (t) => {
+  const fffd = '\uFFFD';
+  const fx = makeTaggedDrizzleRepo(t, { scopes: [fffd, 'core'] });
+  fx.appendStep(fffd);
+  const matched = fx.stageCandidate(fx.forward({ ledger: `drizzle.${fffd}`, from: 1, to: 2 }));
+  assert.equal(fx.run(matched).version, '0.0.1-rc.2');
+
+  fx.resetToPredecessor();
+  const journalPath = join(fx.drizzle, fffd, 'meta/_journal.json');
+  const parsed = JSON.parse(readFileSync(journalPath, 'utf8'));
+  parsed.entries.push({ idx: 1, when: 2000, tag: '0001_add' });
+  writeJson(journalPath, parsed);
+  const ffDir = Buffer.concat([Buffer.from(`${fx.drizzle}/`), Buffer.from([0xff])]);
+  mkdirSync(ffDir, { recursive: true });
+  writeFileSync(Buffer.concat([ffDir, Buffer.from('/0001_add.sql')]), 'SELECT 2;\n');
+  const mismatched = fx.stageCandidate(fx.forward({ ledger: `drizzle.${fffd}`, from: 1, to: 2 }));
+  assert.throws(() => fx.run(mismatched), /Git path is not valid UTF-8/u);
+
+  const encoded = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
+  const encodedDir = Buffer.concat([Buffer.from(`${encoded.drizzle}/`), Buffer.from([0xff])]);
+  mkdirSync(Buffer.concat([encodedDir, Buffer.from('/meta')]), { recursive: true });
+  writeFileSync(
+    Buffer.concat([encodedDir, Buffer.from('/meta/_journal.json')]),
+    `${JSON.stringify({ dialect: 'sqlite', entries: [encoded.entry0] }, null, 2)}\n`
+  );
+  writeFileSync(Buffer.concat([encodedDir, Buffer.from('/0000_setup.sql')]), 'SELECT 1;\n');
+  encoded.appendStep('core');
+  const discovered = encoded.stageCandidate(
+    encoded.forward({ ledger: 'drizzle.core', from: 1, to: 2 })
+  );
+  assert.throws(() => encoded.run(discovered), /Git path is not valid UTF-8/u);
+});
+
 test('forward-migration preflight consumes one ledger prefix and keeps core and drizzle.core distinct', (t) => {
   const core = { ledger: 'drizzle.core', from: 1, to: 2 };
   const literal = { ledger: 'drizzle.drizzle.core', from: 1, to: 2 };
@@ -1504,6 +1570,11 @@ test('shared release callers preserve strict forward-migration syntax without re
     { ledger: 'drizzle.core', from: 1, to: 2 },
     { ledger: 'drizzle.drizzle.core', from: 1, to: 2 },
     { ledger: 'drizzle.workspace', from: 9, to: 10 },
+    { ledger: 'drizzle.services/.internal', from: 1, to: 2 },
+    { ledger: 'drizzle.extensions/.hidden', from: 1, to: 2 },
+    { ledger: 'drizzle.core/meta/_journal.json', from: 1, to: 2 },
+    { ledger: `drizzle.${DRIZZLE_ROOT}/core`, from: 1, to: 2 },
+    { ledger: `drizzle.${'\uFFFD'}`, from: 1, to: 2 },
   ];
   const tag = 'v0.0.16-p15.1';
   const stableTag = 'v0.0.16';
@@ -1679,11 +1750,8 @@ test('shared release callers preserve strict forward-migration syntax without re
     'drizzle../core',
     'drizzle.extensions/../core',
     'drizzle.extensions/./nanohost',
-    'drizzle.extensions/.hidden',
     'drizzle.extensions\\nanohost',
     'drizzle.core ',
-    'drizzle.core/meta/_journal.json',
-    `drizzle.${DRIZZLE_ROOT}/core`,
   ];
   for (const ledger of malformedLedgers) {
     const badAssessment = makeForwardMigrationAssessment({

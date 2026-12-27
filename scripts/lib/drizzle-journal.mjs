@@ -15,9 +15,9 @@ const JOURNAL_SUFFIX = '/meta/_journal.json';
 export function isValidJournalScope(scope) {
   if (
     typeof scope !== 'string' ||
-    scope === DRIZZLE_ROOT ||
-    scope.startsWith(`${DRIZZLE_ROOT}/`) ||
-    `/${scope}`.endsWith(JOURNAL_SUFFIX)
+    scope.length === 0 ||
+    scope.startsWith('.') ||
+    scope.includes('//')
   )
     return false;
   return scope
@@ -25,7 +25,8 @@ export function isValidJournalScope(scope) {
     .every(
       (part) =>
         part.length > 0 &&
-        !part.startsWith('.') &&
+        part !== '.' &&
+        part !== '..' &&
         part === part.trim() &&
         !/[\\:\p{Cc}]/u.test(part)
     );

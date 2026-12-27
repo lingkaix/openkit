@@ -425,6 +425,31 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     if (result.status !== 0) fail('required release Git evidence unavailable');
     return result.stdout.trim();
   };
+  const gitBytes = (...args) => {
+    const result = spawnSync('git', args, { cwd: repoRoot });
+    if (result.status !== 0) fail('required release Git evidence unavailable');
+    return result.stdout;
+  };
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  const decodeGitName = (bytes) => {
+    try {
+      return utf8.decode(bytes);
+    } catch {
+      fail('Git path is not valid UTF-8');
+    }
+  };
+  const splitNul = (buf) => {
+    const parts = [];
+    let start = 0;
+    for (let i = 0; i < buf.length; i += 1) {
+      if (buf[i] === 0) {
+        if (i > start) parts.push(buf.subarray(start, i));
+        start = i + 1;
+      }
+    }
+    if (start < buf.length) parts.push(buf.subarray(start));
+    return parts;
+  };
   const previous = git('rev-parse', '--verify', `refs/tags/${predecessor.tag}^{commit}`);
   if (previous !== predecessor.sourceCommit)
     fail('local predecessor tag differs from the published source');
@@ -435,7 +460,7 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
   const expectedSql = [];
   const scopesAt = (ref) =>
     journalScopesFromPaths(
-      git('ls-tree', '-rz', '--name-only', ref, '--', drizzleRoot).split('\0')
+      splitNul(gitBytes('ls-tree', '-rz', '--name-only', ref, '--', drizzleRoot)).map(decodeGitName)
     );
   const previousScopes = scopesAt(previous);
   const candidateScopes = scopesAt(candidate);
@@ -480,16 +505,18 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     for (const entry of after.entries.slice(from))
       expectedSql.push(`A\t${drizzleRoot}/${scope}/${entry.tag}.sql`);
   }
-  const sql = git(
-    'diff',
-    '--name-status',
-    '--no-renames',
-    '-z',
-    previous,
-    candidate,
-    '--',
-    `:(glob)${drizzleRoot}/**/*.sql`
-  ).split('\0');
+  const sql = splitNul(
+    gitBytes(
+      'diff',
+      '--name-status',
+      '--no-renames',
+      '-z',
+      previous,
+      candidate,
+      '--',
+      `:(glob)${drizzleRoot}/**/*.sql`
+    )
+  ).map(decodeGitName);
   // With renames disabled, Git emits a status and a literal path for each change.
   const actualSql = [];
   for (let i = 0; i < sql.length - 1; i += 2) actualSql.push(`${sql[i]}\t${sql[i + 1]}`);
