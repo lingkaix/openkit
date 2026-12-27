@@ -26,7 +26,10 @@ import {
 import { classifySendFailure, sendFailureCopy } from '../screens/chat/timeline/degraded';
 import { useGoalWorkspaceAgents } from '../screens/goal/data';
 import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
-import type { GoalDelegationProposal } from '../screens/goal/goal-authority';
+import {
+  type GoalDelegationProposal,
+  withCreatedGoalContainer,
+} from '../screens/goal/goal-authority';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -580,15 +583,23 @@ export function NewGoalDialog({
     setPending(true);
     setError(null);
     try {
-      const delegation =
+      const baseDelegation =
         permission.enabled && permission.delegation ? permission.delegation : undefined;
-      const signature = JSON.stringify({ workspaceId: origin, intent, delegation });
+      const signature = JSON.stringify({
+        workspaceId: origin,
+        intent,
+        delegation: baseDelegation,
+      });
       if (requestSlot.current?.signature !== signature) {
         requestSlot.current = { signature, id: crypto.randomUUID() };
       }
+      const requestId = requestSlot.current.id;
+      const delegation = baseDelegation
+        ? withCreatedGoalContainer(baseDelegation, origin, requestId)
+        : undefined;
       const result = await client.operations['goal.create']({
         workspaceId: origin,
-        requestId: requestSlot.current.id,
+        requestId,
         intent,
         ...(delegation ? { delegation } : {}),
       });

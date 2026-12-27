@@ -283,3 +283,39 @@ export function buildDelegationProposal(input: {
     ...(input.notAfter ? { notAfter: input.notAfter } : {}),
   };
 }
+
+/**
+ * Adds the deterministic created Goal container (`g_${requestId}`, matching Core's `createdGoalIds`)
+ * when an explicit permission is submitted on `goal.create`.
+ */
+export function withCreatedGoalContainer(
+  delegation: GoalDelegationProposal,
+  workspaceId: string,
+  requestId: string
+): GoalDelegationProposal {
+  const goalId = `g_${requestId}`;
+  const alreadyIncluded = delegation.scope.resources.some(
+    (resource) =>
+      resource.kind === 'container' &&
+      resource.container.kind === 'goal' &&
+      resource.container.id === goalId
+  );
+  if (alreadyIncluded) return delegation;
+  return {
+    ...delegation,
+    scope: {
+      ...delegation.scope,
+      resources: [
+        {
+          kind: 'container',
+          container: {
+            kind: 'goal',
+            id: goalId,
+            owner: { kind: 'workspace', workspaceId },
+          },
+        },
+        ...delegation.scope.resources,
+      ],
+    },
+  };
+}

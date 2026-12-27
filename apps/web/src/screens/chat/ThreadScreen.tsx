@@ -1,4 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
+import type { GoalView } from '@openkit/protocol/retained';
 import { useMutationState } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -24,6 +25,7 @@ import {
 } from '../../primitives';
 import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
+import { useGoalView } from '../goal/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
 import {
   CascadeImpactList,
@@ -46,6 +48,7 @@ import {
   useThreadDashboard,
   useWorkspaces,
 } from './data';
+import type { GoalMentionDelivery } from './ItemView';
 import { ThreadStream } from './ThreadStream';
 import { timelineCopy } from './timeline/copy';
 import { classifySendFailure } from './timeline/degraded';
@@ -128,6 +131,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const workspaces = useWorkspaces();
   const workspaceId = useCurrentWorkspaceId(routeWorkspaceId);
   const thread = useThread(workspaceId, threadId);
+  // Task Threads with a parent Thread already read that Goal for PartOfGoal; reuse the same query
+  // without issuing goal.read on Chat visits.
+  const parentGoalThreadId = mode === 'task' ? (thread.data?.parentThreadId ?? '') : '';
+  const parentGoalView = useGoalView(workspaceId, parentGoalThreadId);
+  const taskMentionDeliveries =
+    mode === 'task' &&
+    parentGoalView.data?.goal?.threadId === parentGoalThreadId &&
+    parentGoalView.data.tasks.some((entry) => entry.threadId === threadId)
+      ? (
+          parentGoalView.data as GoalView & {
+            readonly mentionDeliveries?: readonly GoalMentionDelivery[];
+          }
+        ).mentionDeliveries
+      : undefined;
   const draftKey = composerDraftKey(workspaceId ?? '', threadId);
   const dashboard = useThreadDashboard(workspaceId, threadId, true, true);
   const admissionMount = useRef<{ id: string; at: number; admitted: boolean } | null>(null);
@@ -716,6 +733,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   workspaceId={workspaceId}
                   threadId={threadId}
                   readOnly={disconnected}
+                  mentionDeliveries={taskMentionDeliveries}
                   focusTurnId={turnIdFromSearch(new URLSearchParams(location.search))}
                   focusItemId={new URLSearchParams(location.search).get('item')}
                   anchor={windowAnchor}

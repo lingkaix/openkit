@@ -1,4 +1,6 @@
+import { ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ItemSchema } from '@openkit/protocol';
 import type { GoalCard, GoalView } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
@@ -9,6 +11,8 @@ import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { NewGoalDialog } from '../../app/StartWorkDialogs';
 import { boardDefaults, selectedCard } from '../../test/goal-fixtures';
+import type { GoalMentionDelivery } from '../chat/ItemView';
+import { ThreadScreen } from '../chat/ThreadScreen';
 import { GoalScreen } from './GoalScreen';
 
 vi.mock('../../app/core-client', async (original) => ({
@@ -164,10 +168,27 @@ function mountGoal(
     readonly callerUserId?: string | null;
     readonly callerError?: boolean;
     readonly feedItems?: readonly Record<string, unknown>[];
+    readonly participants?: readonly {
+      readonly kind: 'agent' | 'user';
+      readonly id: string;
+      readonly displayName: string;
+    }[];
   } = {}
 ) {
   let currentView = initialView;
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const timelineItems = (options.feedItems ?? []).map((value) => ({
+    id: String(value.id),
+    turnId: typeof value.turnId === 'string' ? value.turnId : TURN_1,
+    type: typeof value.type === 'string' ? value.type : 'status',
+    placement: 'narrative' as const,
+    status: 'completed' as const,
+    createdAt: AT,
+    completedAt: AT,
+    actor: null,
+    detail: { kind: 'complete' as const, value },
+    steer: null,
+  }));
   const operations = {
     'goal.read': vi.fn(async () => currentView),
     'goal.intent.revise': vi.fn(async () => currentView),
@@ -186,23 +207,61 @@ function mountGoal(
           credential: { kind: 'local' as const, scope: null },
         })),
     'thread.items': vi.fn(async () => ({ items: options.feedItems ?? [], nextCursor: null })),
-    'thread.timeline': vi.fn(async () => ({
-      runs: [],
-      narrative: options.feedItems ?? [],
-      steps: [],
-      itemWindow: null,
-      beforeCursor: null,
-      afterCursor: null,
-      digest: null,
-      earlierUnread: null,
-      anchor: null,
-    })),
+    'thread.timeline': vi.fn(async () =>
+      ThreadTimelineResponseSchema.parse({
+        workspaceId: WS,
+        threadId: GOAL_THREAD,
+        view: 'runs',
+        runs:
+          timelineItems.length > 0
+            ? [
+                {
+                  id: TURN_1,
+                  admissionOrder: 1,
+                  status: 'completed',
+                  triggerActor: { kind: 'user', id: OWNER },
+                  agentId: null,
+                  triggerSource: null,
+                  startedAt: AT,
+                  completedAt: AT,
+                  durationMs: 100,
+                  error: null,
+                  long: false,
+                  narrative: timelineItems,
+                  plan: null,
+                  noteItemIds: [],
+                  finalItemId: null,
+                  narrativeCursor: null,
+                  statistics: {
+                    steps: 0,
+                    failedStepCount: 0,
+                    failedCommandCount: 0,
+                    filesChanged: 0,
+                    messages: timelineItems.length,
+                    itemCounts: {},
+                    coverage: 'complete',
+                  },
+                  interruptedBy: { visibility: 'available', actor: null },
+                  restrictedReferences: false,
+                },
+              ]
+            : [],
+        items: [],
+        beforeCursor: null,
+        afterCursor: null,
+        itemWindow: null,
+        anchor: null,
+        catchUpAnchor: null,
+        digest: { lines: [], coverage: 'complete' },
+        restrictedReferences: false,
+      })
+    ),
     'thread.dashboard': vi.fn(async () => ({
       turns: [],
       pendingRequests: [],
       artifacts: [],
       taskInputs: [],
-      participants: [],
+      participants: options.participants ?? [],
       thread: {
         id: GOAL_THREAD,
         owner: { kind: 'workspace', workspaceId: WS },
@@ -220,13 +279,12 @@ function mountGoal(
       itemLog: { href: '/' },
     })),
     'attention.list': vi.fn(async () => ({ items: [] })),
+    'thread.read-state': vi.fn(async () => ({
+      scope: 'window',
+      readItemIds: [],
+      unreadItemIds: [],
+    })),
   };
-  if (options.feedItems && options.feedItems.length > 0) {
-    queryClient.setQueryData(['thread-items', WS, GOAL_THREAD], {
-      items: options.feedItems,
-      nextCursor: null,
-    });
-  }
   const client = { operations } as unknown as CoreClient;
   const rendered = render(
     <QueryClientProvider client={queryClient}>
@@ -261,7 +319,7 @@ afterEach(cleanup);
 describe('Goal Web — Coordinator permission (#6)', () => {
   it('creates a Goal in NewGoalDialog with nothing preselected, warns no work starts without permission, and allows explicit permission opt-in', async () => {
     const user = userEvent.setup();
-    const goalCreate = vi.fn(async () => ({ goal: { threadId: GOAL_THREAD } }));
+    const goalCreate = vi.fn(async (_input: unknown) => ({ goal: { threadId: GOAL_THREAD } }));
     const client = {
       operations: {
         'goal.create': goalCreate,
@@ -313,6 +371,10 @@ describe('Goal Web — Coordinator permission (#6)', () => {
 
     await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
     await waitFor(() => expect(goalCreate).toHaveBeenCalledOnce());
+    const submitted = goalCreate.mock.calls[0]![0] as {
+      requestId: string;
+      delegation: { scope: { resources: unknown[] } };
+    };
     expect(goalCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         workspaceId: WS,
@@ -322,6 +384,14 @@ describe('Goal Web — Coordinator permission (#6)', () => {
           scope: {
             subjects: [{ kind: 'agent', id: 'agent_pi' }],
             resources: [
+              {
+                kind: 'container',
+                container: {
+                  kind: 'goal',
+                  id: `g_${submitted.requestId}`,
+                  owner: { kind: 'workspace', workspaceId: WS },
+                },
+              },
               {
                 kind: 'container',
                 container: {
@@ -569,9 +639,31 @@ describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', 
       ],
     });
     (view as GoalView & { detailsWithheld?: boolean }).detailsWithheld = true;
+    (view.cards[0] as GoalCard & { detailsWithheld?: boolean }).detailsWithheld = true;
+    view.board!.cardStates.c_map = {
+      status: 'blocked',
+      blockedReasons: ['waiting_restricted'],
+      returnCount: 0,
+      upstreamChanged: false,
+    };
 
     const { container } = mountGoal(view);
-    expect(await screen.findByText('Some details are not shown.')).toBeVisible();
+    expect(
+      await screen.findAllByText(
+        'Some details are not shown because you do not have access to them.'
+      )
+    ).toHaveLength(2);
+    const mapCardItem = container.querySelector('#goal-card-c_map') as HTMLElement;
+    expect(
+      within(mapCardItem).getByText(
+        'Some details are not shown because you do not have access to them.'
+      )
+    ).toBeVisible();
+    expect(
+      within(mapCardItem).getByText('Waiting for something that is not shown to you.')
+    ).toBeVisible();
+    expect(mapCardItem.textContent).not.toContain('waiting_restricted');
+    expect(within(mapCardItem).queryByText(/^Blocked:/)).toBeNull();
 
     const articles = screen.getAllByRole('article');
     const splitCard = articles[0]!;
@@ -663,7 +755,7 @@ describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', 
 });
 
 describe('Goal Web — Board filter and line/parent progress (#12)', () => {
-  it('filters by title, label, summary, and decision across lines, keeps archived opt-in, and excludes proposed cards from progress with no extra server call', async () => {
+  it('filters loaded cards by title, description, label, group, and line only, keeps archived opt-in, and excludes proposed cards from progress with no extra server call', async () => {
     const user = userEvent.setup();
     const view = baseView({
       cards: [
@@ -672,7 +764,7 @@ describe('Goal Web — Board filter and line/parent progress (#12)', () => {
           labels: ['milestone'],
           wave: 'Batch 1',
         }),
-        cardFixture('c_child_done', 'Draw contour lines', {
+        cardFixture('c_child_done', 'Draw contour lines — include coastal elevation bands.', {
           line: 'Maps',
           parentCardId: 'c_parent',
           labels: ['terrain'],
@@ -737,24 +829,55 @@ describe('Goal Web — Board filter and line/parent progress (#12)', () => {
 
     const { operations } = mountGoal(view, {
       feedItems: [
-        {
-          id: 'it_sum_1',
+        ItemSchema.parse({
+          id: 'it_00000000-0000-7000-8000-000000000401',
+          owner: { kind: 'workspace', workspaceId: WS },
+          threadId: GOAL_THREAD,
+          turnId: TURN_1,
+          type: 'status',
+          status: 'completed',
+          level: 'info',
+          title: 'Goal summary',
+          summary: 'Elevation markers checked along ridge.',
           goalEntry: {
             kind: 'summary',
+            author: { kind: 'user', id: OWNER },
+            goalId: 'g1',
             cardId: 'c_child_open',
+            cardRevision: 1,
+            requirementRevision: 0,
+            nodeOrder: 1,
+            taskSequence: 1,
+            supersedesItemId: null,
             body: 'Elevation markers checked along ridge.',
           },
-        },
-        {
-          id: 'it_dec_1',
+          createdAt: AT,
+          completedAt: AT,
+        }),
+        ItemSchema.parse({
+          id: 'it_00000000-0000-7000-8000-000000000402',
+          owner: { kind: 'workspace', workspaceId: WS },
+          threadId: GOAL_THREAD,
+          turnId: TURN_1,
+          type: 'status',
+          status: 'completed',
+          level: 'info',
+          title: 'Goal decision',
+          summary: 'Use metric units throughout glossary.',
           goalEntry: {
             kind: 'decision',
+            author: { kind: 'user', id: OWNER },
+            goalId: 'g1',
             cardId: 'c_other_line',
+            cardRevision: 1,
             scope: 'card',
             body: 'Use metric units throughout glossary.',
             rationale: 'Matches topographic map scale.',
+            replacesItemId: null,
           },
-        },
+          createdAt: AT,
+          completedAt: AT,
+        }),
       ],
     });
 
@@ -770,11 +893,15 @@ describe('Goal Web — Board filter and line/parent progress (#12)', () => {
 
     const readsBeforeFilter = operations['goal.read'].mock.calls.length;
     const filterBox = within(linesRegion).getByRole('textbox', { name: 'Filter board' });
+    expect(filterBox).toHaveAttribute('placeholder', 'Title, description, label, group, or line');
 
     // 1. Filter by label across lines -> matches c_child_done (Maps) and c_other_line (Editing).
     await user.type(filterBox, 'terrain');
     expect(
-      within(linesRegion).getByRole('heading', { level: 3, name: 'Draw contour lines' })
+      within(linesRegion).getByRole('heading', {
+        level: 3,
+        name: 'Draw contour lines — include coastal elevation bands.',
+      })
     ).toBeVisible();
     expect(
       within(linesRegion).getByRole('heading', { level: 3, name: 'Proofread glossary' })
@@ -783,27 +910,48 @@ describe('Goal Web — Board filter and line/parent progress (#12)', () => {
       within(linesRegion).queryByRole('heading', { level: 3, name: 'Verify trail markers' })
     ).toBeNull();
 
-    // 2. Filter by summary text -> matches c_child_open.
+    // 2. Filter by card description body -> matches c_child_done.
     await user.clear(filterBox);
-    await user.type(filterBox, 'ridge');
+    await user.type(filterBox, 'coastal elevation');
     expect(
-      within(linesRegion).getByRole('heading', { level: 3, name: 'Verify trail markers' })
+      within(linesRegion).getByRole('heading', {
+        level: 3,
+        name: 'Draw contour lines — include coastal elevation bands.',
+      })
     ).toBeVisible();
     expect(
-      within(linesRegion).queryByRole('heading', { level: 3, name: 'Draw contour lines' })
+      within(linesRegion).queryByRole('heading', { level: 3, name: 'Proofread glossary' })
     ).toBeNull();
 
-    // 3. Filter by decision text -> matches c_other_line.
+    // 3. Filter by group -> matches c_parent.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'Batch 1');
+    expect(
+      within(linesRegion).getByRole('heading', { level: 3, name: 'Trail map package' })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).queryByRole('heading', {
+        level: 3,
+        name: 'Draw contour lines — include coastal elevation bands.',
+      })
+    ).toBeNull();
+
+    // 4. Filter by line -> matches c_other_line.
+    await user.clear(filterBox);
+    await user.type(filterBox, 'Editing');
+    expect(
+      within(linesRegion).getByRole('heading', { level: 3, name: 'Proofread glossary' })
+    ).toBeVisible();
+    expect(
+      within(linesRegion).queryByRole('heading', { level: 3, name: 'Trail map package' })
+    ).toBeNull();
+
+    // 5. Does NOT search partial loaded feed summaries or decisions.
     await user.clear(filterBox);
     await user.type(filterBox, 'metric units');
-    expect(
-      within(linesRegion).getByRole('heading', { level: 3, name: 'Proofread glossary' })
-    ).toBeVisible();
-    expect(
-      within(linesRegion).queryByRole('heading', { level: 3, name: 'Verify trail markers' })
-    ).toBeNull();
+    expect(within(linesRegion).getByText(/No cards match the current filter\./)).toBeVisible();
 
-    // 4. Archived card stays excluded while searching until explicitly opted in.
+    // 6. Archived card stays excluded while searching until explicitly opted in.
     await user.clear(filterBox);
     await user.type(filterBox, 'appendix');
     expect(
@@ -817,5 +965,275 @@ describe('Goal Web — Board filter and line/parent progress (#12)', () => {
 
     // Filtering performs zero new server reads.
     expect(operations['goal.read']).toHaveBeenCalledTimes(readsBeforeFilter);
+  });
+});
+
+describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
+  it('shows GoalView.mentionDeliveries on the Goal feed only to the sender and renders Received alone when agent ID is withheld', async () => {
+    const noteItemId = 'it_00000000-0000-7000-8000-000000000501';
+    const coordinatorMention = { kind: 'goal-holder' as const };
+    const holderMention = { kind: 'card-role' as const, cardId: 'c_map', role: 'holder' as const };
+    const reviewerMention = {
+      kind: 'card-role' as const,
+      cardId: 'c_map',
+      role: 'reviewer' as const,
+    };
+    const feedItem = ItemSchema.parse({
+      id: noteItemId,
+      owner: { kind: 'workspace', workspaceId: WS },
+      threadId: GOAL_THREAD,
+      turnId: TURN_1,
+      type: 'status',
+      status: 'completed',
+      level: 'info',
+      title: 'Goal note',
+      summary: 'Check coastal contour spacing before final export.',
+      goalEntry: {
+        kind: 'note',
+        author: { kind: 'user', id: OWNER },
+        goalId: 'g1',
+        cardId: 'c_map',
+        cardRevision: 1,
+        body: 'Check coastal contour spacing before final export.',
+        mentions: [coordinatorMention, holderMention, reviewerMention],
+      },
+      createdAt: AT,
+      completedAt: AT,
+    });
+
+    const deliveries: GoalMentionDelivery[] = [
+      { itemId: noteItemId, mention: coordinatorMention, state: 'received' },
+      {
+        itemId: noteItemId,
+        mention: holderMention,
+        state: 'received',
+        recipientAgentId: 'agent_pi',
+      },
+      { itemId: noteItemId, mention: reviewerMention, state: 'waiting' },
+    ];
+    const viewWithDeliveries = {
+      ...baseView(),
+      mentionDeliveries: deliveries,
+    } as GoalView;
+
+    const first = mountGoal(viewWithDeliveries, {
+      callerUserId: OWNER,
+      feedItems: [feedItem],
+      participants: [{ kind: 'agent', id: 'agent_pi', displayName: 'Pi Worker' }],
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Check coastal contour spacing before final export.')).toBeVisible();
+      expect(screen.getByText('Coordinator: Received')).toBeVisible();
+      expect(screen.getByText('Card holder: Received by Pi Worker')).toBeVisible();
+      expect(screen.getByText('Reviewer: Waiting')).toBeVisible();
+    });
+
+    first.unmount();
+
+    // Another member viewing the same Goal feed sees the note but never the sender's delivery lines.
+    mountGoal(viewWithDeliveries, {
+      callerUserId: OTHER_MEMBER,
+      feedItems: [feedItem],
+      participants: [{ kind: 'agent', id: 'agent_pi', displayName: 'Pi Worker' }],
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Check coastal contour spacing before final export.')).toBeVisible();
+    });
+    expect(screen.queryByText('Coordinator: Received')).toBeNull();
+    expect(screen.queryByText('Card holder: Received by Pi Worker')).toBeNull();
+    expect(screen.queryByText('Reviewer: Waiting')).toBeNull();
+  });
+
+  it('reuses the Goal view already read on a Goal Task Thread (no extra goal.read) to show sender role mention deliveries', async () => {
+    const taskThreadId = 'th_00000000-0000-70a0-9cde-4561f64881d1';
+    const noteItemId = 'it_00000000-0000-7000-8000-000000000502';
+    const reviewerMention = {
+      kind: 'card-role' as const,
+      cardId: 'c_map',
+      role: 'reviewer' as const,
+    };
+    const feedItem = ItemSchema.parse({
+      id: noteItemId,
+      owner: { kind: 'workspace', workspaceId: WS },
+      threadId: taskThreadId,
+      turnId: TURN_1,
+      type: 'status',
+      status: 'completed',
+      level: 'info',
+      title: 'Goal note',
+      summary: 'Verify legend colors on the task sheet.',
+      goalEntry: {
+        kind: 'note',
+        author: { kind: 'user', id: OWNER },
+        goalId: 'g1',
+        cardId: 'c_map',
+        cardRevision: 1,
+        body: 'Verify legend colors on the task sheet.',
+        mentions: [reviewerMention],
+      },
+      createdAt: AT,
+      completedAt: AT,
+    });
+    const goalView = {
+      ...baseView({
+        tasks: [
+          {
+            goalId: 'g1',
+            cardId: 'c_map',
+            cardRevision: 1,
+            intentRevision: 0,
+            requirementRevision: 0,
+            role: 'worker',
+            deliveryItemId: null,
+            cadenceTickAt: null,
+            threadId: taskThreadId,
+            taskSequence: 1,
+            admittedAt: AT,
+            missing: false,
+            agentId: 'agent_pi',
+            turns: [],
+          },
+        ],
+      }),
+      mentionDeliveries: [
+        { itemId: noteItemId, mention: reviewerMention, state: 'refused' },
+      ] satisfies GoalMentionDelivery[],
+    } as GoalView;
+    const goalRead = vi.fn(async () => goalView);
+    const taskThread = {
+      id: taskThreadId,
+      owner: { kind: 'workspace' as const, workspaceId: WS },
+      parentThreadId: GOAL_THREAD,
+      name: 'Draft trail map sheet',
+      preview: 'Draft trail map sheet',
+      status: 'active' as const,
+      visibility: 'workspace' as const,
+      entryPath: 'conversation' as const,
+      createdAt: AT,
+      updatedAt: AT,
+    };
+    const client = {
+      operations: {
+        'goal.read': goalRead,
+        'workspace.list': vi.fn(async () => ({
+          items: [
+            {
+              workspace: { id: WS, name: 'Field Guide', kind: 'general' },
+              membershipStatus: 'active',
+              accessCause: 'membership',
+              effectiveRole: 'owner',
+            },
+          ],
+          nextCursor: null,
+        })),
+        'thread.read': vi.fn(async () => taskThread),
+        'thread.items': vi.fn(async () => ({ items: [feedItem], nextCursor: null })),
+        'thread.timeline': vi.fn(async () =>
+          ThreadTimelineResponseSchema.parse({
+            workspaceId: WS,
+            threadId: taskThreadId,
+            view: 'runs',
+            runs: [
+              {
+                id: TURN_1,
+                admissionOrder: 1,
+                status: 'completed',
+                triggerActor: { kind: 'user', id: OWNER },
+                agentId: 'agent_pi',
+                triggerSource: null,
+                startedAt: AT,
+                completedAt: AT,
+                durationMs: 100,
+                error: null,
+                long: false,
+                narrative: [
+                  {
+                    id: feedItem.id,
+                    turnId: TURN_1,
+                    type: feedItem.type,
+                    placement: 'narrative',
+                    status: 'completed',
+                    createdAt: AT,
+                    completedAt: AT,
+                    actor: null,
+                    detail: { kind: 'complete', value: feedItem },
+                    steer: null,
+                  },
+                ],
+                plan: null,
+                noteItemIds: [],
+                finalItemId: null,
+                narrativeCursor: null,
+                statistics: {
+                  steps: 0,
+                  failedStepCount: 0,
+                  failedCommandCount: 0,
+                  filesChanged: 0,
+                  messages: 1,
+                  itemCounts: {},
+                  coverage: 'complete',
+                },
+                interruptedBy: { visibility: 'available', actor: null },
+                restrictedReferences: false,
+              },
+            ],
+            items: [],
+            beforeCursor: null,
+            afterCursor: null,
+            itemWindow: null,
+            anchor: null,
+            catchUpAnchor: null,
+            digest: { lines: [], coverage: 'complete' },
+            restrictedReferences: false,
+          })
+        ),
+        'thread.dashboard': vi.fn(async () => ({
+          turns: [],
+          pendingRequests: [],
+          artifacts: [],
+          taskInputs: [],
+          participants: [],
+          thread: taskThread,
+          viewerUserId: OWNER,
+          workStatus: null,
+          composer: { disabled: false, defaultAgentId: 'agent_pi' },
+          itemLog: { href: '/' },
+        })),
+        'thread.read-state': vi.fn(async () => ({
+          scope: 'window',
+          readItemIds: [],
+          unreadItemIds: [],
+        })),
+        'conversation.targets': vi.fn(async () => ({
+          targets: [],
+          defaultTargetRef: null,
+        })),
+        'artifact.list': vi.fn(async () => ({ items: [] })),
+        'attention.list': vi.fn(async () => ({ items: [] })),
+        'worker-environment.list': vi.fn(async () => ({ items: [], nextCursor: null })),
+      },
+    } as unknown as CoreClient;
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={[`/w/${WS}/t/${taskThreadId}`]}>
+            <Routes>
+              <Route path="/w/:workspaceId/t/:threadId" element={<ThreadScreen mode="task" />} />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Verify legend colors on the task sheet.')).toBeVisible();
+      expect(screen.getByText('Reviewer: Refused')).toBeVisible();
+    });
+    // Shared TanStack Query key with PartOfGoal means zero extra goal.read requests.
+    expect(goalRead).toHaveBeenCalledTimes(1);
   });
 });
