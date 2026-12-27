@@ -1261,6 +1261,59 @@ function makeTaggedDrizzleRepo(
   };
 }
 
+/** Adds raw Git paths to a candidate commit without creating native filenames. */
+function commitRawGitPaths(fx, parentSha, files) {
+  const repoRoot = fx.git('rev-parse', '--show-toplevel').toString().trim();
+  const indexFile = join(repoRoot, '.git', 'raw-path-index');
+  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+  execFileSync('git', ['read-tree', parentSha], { cwd: repoRoot, env, stdio: 'pipe' });
+  for (const { path, content } of files) {
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: repoRoot,
+      input: content,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+      .toString()
+      .trim();
+    const record = Buffer.concat([Buffer.from(`100644 ${blob} 0\t`), path, Buffer.from([0])]);
+    execFileSync('git', ['update-index', '-z', '--index-info'], {
+      cwd: repoRoot,
+      env,
+      input: record,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }
+  const tree = execFileSync('git', ['write-tree'], { cwd: repoRoot, env, stdio: 'pipe' })
+    .toString()
+    .trim();
+  const sha = execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit-tree',
+      tree,
+      '-p',
+      parentSha,
+      '-m',
+      'raw path',
+    ],
+    { cwd: repoRoot, stdio: 'pipe' }
+  )
+    .toString()
+    .trim();
+  fx.git('update-ref', 'HEAD', sha);
+  const listing = execFileSync('git', ['ls-tree', '-rz', '--name-only', sha], {
+    cwd: repoRoot,
+    stdio: 'pipe',
+  });
+  for (const { path } of files) assert.equal(listing.includes(path), true);
+  rmSync(indexFile, { force: true });
+  return sha;
+}
+
 test('forward-migration preflight admits nested, mixed, future and code-unit-ordered journal advances', (t) => {
   const scopes = [
     'workspace',
@@ -1357,23 +1410,47 @@ test('forward-migration preflight refuses invalid Git path encoding and a decode
   const parsed = JSON.parse(readFileSync(journalPath, 'utf8'));
   parsed.entries.push({ idx: 1, when: 2000, tag: '0001_add' });
   writeJson(journalPath, parsed);
-  const ffDir = Buffer.concat([Buffer.from(`${fx.drizzle}/`), Buffer.from([0xff])]);
-  mkdirSync(ffDir, { recursive: true });
-  writeFileSync(Buffer.concat([ffDir, Buffer.from('/0001_add.sql')]), 'SELECT 2;\n');
-  const mismatched = fx.stageCandidate(fx.forward({ ledger: `drizzle.${fffd}`, from: 1, to: 2 }));
+  const mismatched = commitRawGitPaths(
+    fx,
+    fx.stageCandidate(fx.forward({ ledger: `drizzle.${fffd}`, from: 1, to: 2 })),
+    [
+      {
+        path: Buffer.concat([
+          Buffer.from(`${DRIZZLE_ROOT}/`),
+          Buffer.from([0xff]),
+          Buffer.from('/0001_add.sql'),
+        ]),
+        content: Buffer.from('SELECT 2;\n'),
+      },
+    ]
+  );
   assert.throws(() => fx.run(mismatched), /Git path is not valid UTF-8/u);
 
   const encoded = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
-  const encodedDir = Buffer.concat([Buffer.from(`${encoded.drizzle}/`), Buffer.from([0xff])]);
-  mkdirSync(Buffer.concat([encodedDir, Buffer.from('/meta')]), { recursive: true });
-  writeFileSync(
-    Buffer.concat([encodedDir, Buffer.from('/meta/_journal.json')]),
-    `${JSON.stringify({ dialect: 'sqlite', entries: [encoded.entry0] }, null, 2)}\n`
-  );
-  writeFileSync(Buffer.concat([encodedDir, Buffer.from('/0000_setup.sql')]), 'SELECT 1;\n');
   encoded.appendStep('core');
-  const discovered = encoded.stageCandidate(
-    encoded.forward({ ledger: 'drizzle.core', from: 1, to: 2 })
+  const discovered = commitRawGitPaths(
+    encoded,
+    encoded.stageCandidate(encoded.forward({ ledger: 'drizzle.core', from: 1, to: 2 })),
+    [
+      {
+        path: Buffer.concat([
+          Buffer.from(`${DRIZZLE_ROOT}/`),
+          Buffer.from([0xff]),
+          Buffer.from('/meta/_journal.json'),
+        ]),
+        content: Buffer.from(
+          `${JSON.stringify({ dialect: 'sqlite', entries: [encoded.entry0] }, null, 2)}\n`
+        ),
+      },
+      {
+        path: Buffer.concat([
+          Buffer.from(`${DRIZZLE_ROOT}/`),
+          Buffer.from([0xff]),
+          Buffer.from('/0000_setup.sql'),
+        ]),
+        content: Buffer.from('SELECT 1;\n'),
+      },
+    ]
   );
   assert.throws(() => encoded.run(discovered), /Git path is not valid UTF-8/u);
 });
