@@ -1,5 +1,6 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
 import { sha256Hex } from '@openkit/protocol/digest';
+import type { GoalView } from '@openkit/protocol/retained';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -31,6 +32,7 @@ import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-ta
 import { agentDeliveryOperations } from '../turns/agent-delivery-operations.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import { goalOperations } from './goal-commands.js';
+import { projectGoalKnowledgePages } from './goal-knowledge-projection.js';
 import { goalActor } from './goal-owner.js';
 import { goalSettleOperations } from './goal-settle-operations.js';
 import { createGoalTaskTools, type GoalTurn } from './goal-task-tools.js';
@@ -391,7 +393,12 @@ export function createGoalCoordinator(
     };
   }
 
-  function coordinatorTools(goal: GoalTurn, actor: Actor, outputThreadId: string) {
+  function coordinatorTools(
+    goal: GoalTurn,
+    actor: Actor,
+    outputThreadId: string,
+    readCaller: (end: AbortSignal) => Promise<StorageCaller>
+  ) {
     const { workspaceId, turnId } = goal;
     const requestId = (id: string, occurrence: number) =>
       uuidv5(JSON.stringify(['goal-coordinator-tool', turnId, id, occurrence]));
@@ -417,8 +424,31 @@ export function createGoalCoordinator(
           'targetTurnId',
         ],
         values: (_id, occurrence) => ({ requestId: requestId(id, occurrence) }),
-        invoke: (_id, value, end) => {
+        invoke: async (_id, value, end) => {
           const { requestId: request } = value as { requestId?: string };
+          if (id === 'goal.read') {
+            const caller = await readCaller(end);
+            const rawView =
+              outputThreadId === goal.threadId
+                ? ((await asCoordinator(id, value, request ?? requestId(id, 0), end)) as GoalView)
+                : await getCoreStorageClient(dataRoot).read(
+                    await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal: end }),
+                    goalOperations.ops.read,
+                    {
+                      workspaceId,
+                      threadId: goal.threadId,
+                      goalId: goal.goalId,
+                      caller,
+                      outputThreadId,
+                    },
+                    { signal: end }
+                  );
+            return await projectGoalKnowledgePages(dataRoot, rawView, caller, {
+              outputThreadId,
+              toModel: true,
+              signal: end,
+            });
+          }
           // A read has no request of its own.
           return asCoordinator(id, value, request ?? requestId(id, 0), end);
         },
@@ -467,14 +497,25 @@ export function createGoalCoordinator(
     const { requestId, asCoordinator, goalTool, knowledgeTool } = coordinatorTools(
       goal,
       actor,
-      threadId
+      threadId,
+      () => requireAuthority(actor, workspaceId)
     );
     const reader = await requireAuthority(actor, workspaceId);
     const [rights, liveDelegation] = await Promise.all([
       knowledgeRights(actor, workspaceId, [threadId], signal),
       hasLiveDelegation(goal, reader, signal),
     ]);
-    const view = await asCoordinator('goal.read', {}, requestId('goal.read', 0), signal);
+    const rawView = (await asCoordinator(
+      'goal.read',
+      {},
+      requestId('goal.read', 0),
+      signal
+    )) as GoalView;
+    const view = await projectGoalKnowledgePages(dataRoot, rawView, reader, {
+      outputThreadId: threadId,
+      toModel: true,
+      signal,
+    });
     const client = getCoreStorageClient(dataRoot);
     const recipient = { workspaceId, recipientThreadId: threadId, recipientTurnId: turnId };
     const queued = await client.read(
@@ -746,12 +787,17 @@ export function createGoalCoordinator(
     const liveDelegation = canWriteKnowledge
       ? await hasLiveDelegation({ workspaceId, threadId: goalThreadId, goalId }, caller, signal)
       : false;
-    const view = await getCoreStorageClient(dataRoot).read(
+    const rawView = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
       goalOperations.ops.read,
       { workspaceId, threadId: goalThreadId, goalId, caller, outputThreadId: conversationThreadId },
       { signal }
     );
+    const view = await projectGoalKnowledgePages(dataRoot, rawView, caller, {
+      outputThreadId: conversationThreadId,
+      toModel: true,
+      signal,
+    });
     const context = await guidance(
       { workspaceId, threadId: goalThreadId, goalId },
       conversationThreadId,
@@ -761,7 +807,17 @@ export function createGoalCoordinator(
     const { goalTool, knowledgeTool } = coordinatorTools(
       { workspaceId, threadId: goalThreadId, goalId, turnId },
       actor,
-      conversationThreadId
+      conversationThreadId,
+      (end) =>
+        currentConversationReader(
+          actor,
+          workspaceId,
+          conversationThreadId,
+          goalThreadId,
+          caller,
+          canWrite,
+          end
+        )
     );
     const promptPayload = JSON.stringify({
       ...context.input,
