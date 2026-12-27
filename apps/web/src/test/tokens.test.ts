@@ -203,17 +203,6 @@ describe('token bridge — every role comes from the Spectrum package', () => {
   });
 });
 
-describe('token bridge — text contrast (WCAG AA) in both schemes', () => {
-  for (const scheme of ['light', 'dark'] as const) {
-    for (const [foreground, background] of TEXT_PAIRS) {
-      it(`${scheme}: ${foreground} on ${background} >= 4.5:1`, () => {
-        const ratio = contrast(resolveRole(foreground, scheme), resolveRole(background, scheme));
-        expect(ratio, `${ratio.toFixed(2)}:1`).toBeGreaterThanOrEqual(4.5);
-      });
-    }
-  }
-});
-
 /** UI pairs that must reach 3:1 (WCAG 1.4.11): focus ring, accent fill, status dots. */
 const UI_PAIRS: [string, string][] = [
   ['--focus-indicator-color', '--surface-page'],

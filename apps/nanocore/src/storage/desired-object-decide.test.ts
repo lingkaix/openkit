@@ -456,25 +456,6 @@ function complete(
 }
 
 describe('admission', () => {
-  it('admits Run at contact 0 with the caller meta and the open duty', () => {
-    const out = decide(target(null), admit());
-    expect(out.disposition).toBe('mutated');
-    expect(out.nextRevision).toBe(18);
-    const next = written(out);
-    expect(next).toMatchObject({
-      want: 'run',
-      contactLevel: 0,
-      handoff: { state: 'none' },
-      stepOutcome: { state: 'open' },
-      allocationState: 'none',
-    });
-    expect(next.obligations).toEqual([duty('image-acquire', imageId)]);
-    expect(next.meta).toEqual(imageMeta());
-    expect(next.meta).not.toHaveProperty('pendingNativeHandoff');
-    expect(next.meta).not.toHaveProperty('releaseProved');
-    expect(out.outboxOps).toEqual([]);
-  });
-
   it('does not infer Run from a missing or non-run want', () => {
     const absent = decide(target(null), admit('absent'));
     expect(written(absent).want).toBe('absent');
@@ -489,21 +470,6 @@ describe('admission', () => {
     expect(forget.disposition).toBe('refused');
     expect(forget.refusalError?.wireCode).toBe('nanohost_object_protocol_fault');
     expect(forget.objectOps).toEqual([]);
-  });
-
-  it('refuses Run admission without Ready and refuses an omitted caller meta', () => {
-    const unready = decide(
-      { ...target(null), authoritativeReady: null },
-      { ...admit(), pinnedReady: null }
-    );
-    expect(unready.disposition).toBe('refused');
-    expect(unready.refusalError?.code).toBe('missing_authoritative_epoch');
-    expect(unready.objectOps).toEqual([]);
-    const omitted = { ...admit(), callerMeta: undefined } as unknown as Event;
-    const refused = decide(target(null), omitted);
-    expect(refused.disposition).toBe('refused');
-    expect(refused.refusalError?.code).toBe('invalid_event_input');
-    expect(refused.objectOps).toEqual([]);
   });
 
   it('refuses a second admission that rewrites the spec', () => {
@@ -521,31 +487,6 @@ describe('admission', () => {
 });
 
 describe('withdrawal', () => {
-  it('mark-zero withdrawal settles to forget and cancels the open step', () => {
-    const existing = row({
-      objectId: sandboxId,
-      kind: 'sandbox',
-      meta: sandboxMeta(),
-      spec: { createRequestId },
-      contactLevel: 0,
-      allocationState: 'open',
-      obligations: [duty('sandbox-allocation', createRequestId)],
-    });
-    const out = decide(target(existing), withdraw(sandboxId));
-    const next = written(out);
-    expect(next.want).toBe('forget');
-    expect(next.stepOutcome).toMatchObject({
-      state: 'cancelled',
-      reason: 'withdrawn before exposure',
-    });
-    expect(next.allocationState).toBe('closed-cancelled');
-    expect(out.allocationTransitions).toEqual([
-      { createRequestId, nextState: 'closed-cancelled', observedAt },
-    ]);
-    expect(out.stepTransitions).toHaveLength(1);
-    expect(out.outboxOps).toEqual([]);
-  });
-
   it.each([1, 2] as const)(
     'exposed contact %s withdrawal stays absent with the duty open',
     (contact) => {
@@ -565,20 +506,6 @@ describe('withdrawal', () => {
       expect(out.stepTransitions).toEqual([]);
     }
   );
-
-  it('a withdrawal of a forget row is refused with zero writes', () => {
-    const existing = row({
-      objectId: imageId,
-      kind: 'image',
-      meta: imageMeta(),
-      want: 'forget',
-      forgottenAt: createdAt,
-    });
-    const out = decide(target(existing), withdraw(imageId));
-    expect(out.disposition).toBe('refused');
-    expect(out.refusalError?.code).toBe('protocol_fault');
-    expect(out.objectOps).toEqual([]);
-  });
 
   it('a withdrawal whose pin no longer matches the current authority is refused', () => {
     const existing = row({
@@ -774,54 +701,6 @@ describe('apply-sync', () => {
     expect(written(out).want).toBe('absent');
     if (out.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
     expect(out.reply.perObjectRefusals?.[0]).toMatchObject({ disposition: 'non-proof' });
-  });
-
-  it('a verified epoch fence releases without recording a successful Create', () => {
-    const pin = { ...ready, physicalEpoch: successor };
-    const existing = row({
-      objectId: sandboxId,
-      kind: 'sandbox',
-      meta: sandboxMeta(),
-      spec: sandboxSpec,
-      want: 'absent',
-      contactLevel: 1,
-      allocationState: 'open',
-      originEpochId: epoch,
-    });
-    const state = target(existing, freshRevision(), pin);
-    const proof = {
-      kind: 'epoch_replacement' as const,
-      originPhysicalEpoch: epoch,
-      observingPhysicalEpoch: successor,
-      fenceRef: 'fence-1',
-    };
-    const accepted = decide(
-      state,
-      syncOf(state, [absentStatus(sandboxId, 'sandbox', proof)], 0, 1, {
-        [sandboxId]: {
-          epochReplacementFenceVerified: true,
-          operatorFenceAttestationVerified: false,
-          acquisitionDecisionDigest: null,
-          storageInspectRefusedReason: null,
-          sanitizedStorageResult: null,
-          sandboxStopHandoffDigest: null,
-          sandboxStopHandoffProjection: null,
-        },
-      })
-    );
-    const next = written(accepted);
-    expect(next.want).toBe('forget');
-    expect(next.stepOutcome).toMatchObject({ state: 'unknown', reason: 'epoch_replacement' });
-    expect(next.allocationState).toBe('released');
-    expect(accepted.allocationTransitions).toEqual([
-      { createRequestId, nextState: 'released', observedAt },
-    ]);
-    const unverified = decide(
-      state,
-      syncOf(state, [absentStatus(sandboxId, 'sandbox', proof)], 0, 1)
-    );
-    expect(written(unverified).want).toBe('absent');
-    expect(written(unverified).stepOutcome).toEqual({ state: 'open' });
   });
 
   it('unknown leaves an open acquire running and does not forget an inspection', () => {

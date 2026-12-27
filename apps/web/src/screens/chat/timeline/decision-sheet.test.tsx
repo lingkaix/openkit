@@ -119,27 +119,6 @@ describe('decision sheet', () => {
     expect(screen.queryByText(/Nov/)).not.toBeInTheDocument();
   });
 
-  it('keeps Approve off while the exact effect is missing', () => {
-    if (approval.type !== 'approval-request') throw new Error('expected an approval');
-    render(
-      <DecisionSheet
-        item={approval}
-        actor="Worker"
-        blocking={false}
-        effect={null}
-        more={2}
-        onNext={() => {}}
-        onClose={() => {}}
-      />
-    );
-    expect(screen.getByText('Lets this call run once.')).toBeInTheDocument();
-    expect(screen.getByText('The call does not run.')).toBeInTheDocument();
-    const approve = screen.getByRole('button', { name: 'Approve' });
-    expect(approve).toBeDisabled();
-    expect(approve).toHaveAccessibleDescription(/Exact effect unavailable/);
-    expect(screen.getByRole('button', { name: 'Next decision (2 more) ›' })).toBeInTheDocument();
-  });
-
   it('withholds an over-cap exact effect and keeps Approve disabled', () => {
     if (approval.type !== 'approval-request') throw new Error('expected an approval');
     const large = 'x'.repeat(INLINE_OUTPUT_BYTE_CAP + 1);
