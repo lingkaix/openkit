@@ -214,17 +214,18 @@ Use this procedure for a scoped member connection through the bundled CLI. It re
 
 1. Set `OPENKIT_NANOCORE_URL` to the exact endpoint used for issuance. Remote connections require HTTPS.
 2. Clear any `OPENKIT_NANOCORE_TOKEN` override from this process. A named selector and a non-empty override conflict.
-3. Run the following bounded caller read, replacing `member` with the non-secret destination used at issuance.
+3. Check the `token.create` result with the issuer. In the record under `data`, verify the member (`ownerUserId`), scope (`scope`) and Workspace IDs (`workspaceIds`). Stop if any value is unexpected or cannot be verified.
+4. List the Workspaces visible to the Token. Replace `member` with the `destination` used at issuance.
 
 ```sh
-printf '%s' '{}' | scripts/openkit ops call caller.read --input - --credential member
+printf '%s' '{}' | scripts/openkit ops call workspace.list --input - --credential member
 ```
 
-4. Check the returned actor and credential scope against the intended member. Stop if they differ.
-5. Discover the next operation with `ops search` and `ops describe`. These local commands need no selector.
-6. Submit the described JSON through stdin and append the same `--credential member` to every authenticated member call.
+5. Check the Workspace IDs in `data.items[].workspace.id`. Stop if an intended Workspace is missing or an unexpected Workspace appears.
+6. Discover the next operation with `ops search` and `ops describe`. These local commands need no selector.
+7. Submit the described JSON through stdin and append the same `--credential member` to every authenticated member call.
 
-For service diagnostics, use `scripts/openkit doctor --credential member`. Doctor can report unknown administrator-only readiness fields for a member. Use the caller read above to verify actor and scope. Connection success does not prove permission for a write.
+For service diagnostics, use `scripts/openkit doctor --credential member`. Doctor can report unknown administrator-only readiness fields for a member. Listing Workspaces confirms which ones are visible. It does not verify the Token owner or permission to write.
 
 The selector reads only the exact endpoint/name slot. Missing, unreadable or unsafe storage returns `credential_unavailable` before network contact. Invalid or reserved names fail locally. A revoked, expired or insufficiently scoped Token produces the server's refusal. Do not remove the selector or substitute the administrator credential to bypass it. Ask the administrator to inspect Token inventory and explicitly reissue or rotate when appropriate. Local selection neither changes the endpoint administrator slot nor persists as a default.
 
