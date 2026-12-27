@@ -583,7 +583,12 @@ export function evaluatePolicyKernel(
         readonly operation: string;
         readonly resource: z.infer<typeof PolicyResourceV1Schema>;
         /** Already current agent declaration; this scope grants no initiating-human authority. */
-        readonly domain: { readonly id: string; readonly scope: PolicyBindingV1['scope'] } | null;
+        readonly domain: {
+          readonly id: string;
+          readonly scope: Omit<PolicyBindingV1['scope'], 'resources'> & {
+            readonly resources: readonly z.infer<typeof PolicyResourceV1Schema>[];
+          };
+        } | null;
         readonly policy?: Omit<NonNullable<ProductPolicyInput['policy']>, 'subject'>;
       }
     | {
@@ -1673,7 +1678,7 @@ function compilePolicyGraphInternal(
     attributes.add(id);
     policy.elements = [...policy.elements, { id, kind: 'objectAttribute' }];
     let parent: z.infer<typeof PolicyResourceV1Schema> | null;
-    if (resource.kind === 'mcp-tool' || resource.kind === 'external-action') {
+    if (resource.kind !== 'container') {
       parent = {
         kind: 'container',
         container: {

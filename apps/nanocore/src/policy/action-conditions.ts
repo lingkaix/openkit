@@ -1,6 +1,8 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type ActorRef,
+  ConnectorDigestSchema,
+  PolicyActionResourceV1Schema,
   type PolicyDocumentV1,
   responsibleUserIdForActor,
   type ThreadSchema,
@@ -176,6 +178,7 @@ function matchesActionPrincipal(
       (!caller.starterActor || caller.starterActor.userId === caller.starterUserId)
     );
   }
+  if (caller.actor.kind === 'session' && !caller.actor.sessionId) return false;
   const expected =
     caller.actor.kind === 'token'
       ? currentAccessTokenActor(owner, caller.actor)
@@ -256,6 +259,8 @@ function baseInvalidatingFacts(
   return {
     workspaceId: input.target.workspaceId,
     actionOrigin: input.target.origin,
+    sourceId: input.target.sourceId,
+    sourceScope: input.target.sourceScope ?? null,
     connectionId: input.target.connectionId,
     connectionRevision: input.target.connectionRevision,
     actionId: input.target.actionId,
@@ -419,6 +424,20 @@ export function evaluateActionAuthority(
   };
 
   try {
+    const { target } = input;
+    const member = PolicyActionResourceV1Schema.parse({
+      kind: 'action',
+      workspaceId: target.workspaceId,
+      sourceKind: target.origin === 'light-app' ? 'app' : target.origin,
+      ...(target.sourceScope === undefined ? {} : { sourceScope: target.sourceScope }),
+      sourceId: target.sourceId,
+      memberName: target.actionId,
+    });
+    if (member.memberName === null) throw new Error('Action use requires an exact member.');
+    if (target.origin !== 'light-app') {
+      ConnectorDigestSchema.parse(target.connectionId);
+      ConnectorDigestSchema.parse(target.actionVersion);
+    }
     const evaluatedUserIds = actionPrincipals(owner, caller);
     subject = { ...subject, issuerUserIds: evaluatedUserIds };
     const current = currentActionSubject(
@@ -450,7 +469,8 @@ export function evaluateActionAuthority(
       workspaceId: input.target.workspaceId,
       userIds: evaluatedUserIds,
       action: conditionRight,
-      externalAction: exactExternal,
+      member,
+      agentId: isWorkerCaller(caller) ? caller.agentId : undefined,
       now: now.getTime(),
     });
     const writeExceptions =
@@ -618,17 +638,11 @@ export function actionConditions(
   entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
   workspaceId: string,
   action: ActionConditionRight,
-  workerPeople?: readonly string[],
-  externalAction?: Omit<ExactExternalActionTarget, 'workspaceId'>
+  workerPeople?: readonly string[]
 ): HumanCondition[] {
-  return actionConditionsWithDigests(
-    owner,
-    entry,
-    workspaceId,
-    action,
-    workerPeople,
-    externalAction
-  ).map(({ condition }) => condition);
+  return actionConditionsWithDigests(owner, entry, workspaceId, action, workerPeople).map(
+    ({ condition }) => condition
+  );
 }
 
 /**
@@ -640,8 +654,7 @@ export function actionConditionsWithDigests(
   entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
   workspaceId: string,
   action: ActionConditionRight,
-  workerPeople?: readonly string[],
-  externalAction?: Omit<ExactExternalActionTarget, 'workspaceId'>
+  workerPeople?: readonly string[]
 ): { readonly condition: HumanCondition; readonly digest: string }[] {
   const document = readAdmittedPolicyDocument(
     owner,
@@ -651,7 +664,6 @@ export function actionConditionsWithDigests(
     document,
     workspaceId,
     action,
-    externalAction,
     userIds:
       entry.kind === 'worker'
         ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])

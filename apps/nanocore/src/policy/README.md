@@ -16,6 +16,8 @@ This directory decides whether a subject may do something now, and records that 
 - A decision is stored in the database of its owner: server, person or Workspace. Its summaries hold no secret and no content.
 - A check runs again directly before the effect. An earlier allow does not cover a later change.
 
+`policy-port.ts` projects `selectActionRestrictions(document, nowMs)` from an admitted document for catalog switches. A source does not need to be present to have a restriction. At use, pass the verified source ID, scope for an external source, actual member, exact version and canonical binding digest to `evaluateActionAuthority`. Recheck it before returning results. A Workspace or Thread disclosure check alone does not authorize an Action.
+
 ## Verification
 
 Run `pnpm --filter @openkit/nanocore exec vitest run src/policy` and the tests of the operations that you changed, and then the package gates.
