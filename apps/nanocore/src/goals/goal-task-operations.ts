@@ -69,6 +69,7 @@ import {
 import {
   isCardArchived,
   isCardClosed,
+  mentionOccurrenceId,
   readCard,
   readCards,
   readTaskLink,
@@ -710,7 +711,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
             mention.role !== mentionRoleKey
           )
             continue;
-          const occurrenceId = `mention:${entryItem.id}:card-role:${cardId}:${mention.role}`;
+          const occurrenceId = mentionOccurrenceId(entryItem.id, mention);
           const existingDelivery = readAgentDeliveryInTx(tx, occurrenceId);
           if (existingDelivery?.state === 'delivered' || existingDelivery?.state === 'refused') {
             continue;
@@ -853,9 +854,11 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         return !!thread && mayUseThreadForDestination(thread, input.caller, { output: taskThread });
       };
       if (!canReadThread(goal.threadId)) throw new StorageOperationRefusalError('not_found');
-      const parentCard = card.parentCardId
+      const parent = card.parentCardId
         ? (tryReadCard(tx, link.goalId, card.parentCardId)?.record ?? null)
         : null;
+      // Recheck at packaging as well for links admitted before relation validation.
+      const parentCard = parent?.disposition === 'proposed' ? null : parent;
       const cardTaskThreads = readTaskLinks(tx, link.goalId)
         .filter((item) => item.cardId === card.cardId)
         .map((item) => item.threadId);
@@ -931,7 +934,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
           line: card.line,
           wave: card.wave,
           labels: card.labels,
-          parentCardId: card.parentCardId,
+          parentCardId: parentCard?.cardId ?? null,
           parentIntent: parentCard?.description ?? null,
           dependsOn: card.dependsOn,
           designatedKnowledgePages: card.designatedKnowledgePages,

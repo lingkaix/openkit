@@ -25,11 +25,15 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
-import { GOAL_COORDINATOR_AGENT_ID, isCoordinatorTurn } from '../history/core-run-turns.js';
+import {
+  GOAL_COORDINATOR_AGENT_ID,
+  isAnsweredByCore,
+  isCoordinatorTurn,
+} from '../history/core-run-turns.js';
 import { createGateInTx, gateCreationEffects } from '../history/gate.js';
 import { selectGateRow } from '../history/gate-records.js';
 import { putItems } from '../history/history-items.js';
-import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
+import { readActiveTurnRow, readThreadRow, readTurnRow } from '../history/history-records.js';
 import { createThread, createTurn, endTurn } from '../history/history-turns.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
@@ -66,6 +70,7 @@ import {
 } from '../storage/storage-caller.js';
 import { recordAgentDeliveryInTx } from '../turns/agent-delivery-operations.js';
 import {
+  activeGoalDecisionsInTx,
   checkGoalBoard,
   hasCardRelationViolation,
   nextCardSummaryOrderInTx,
@@ -77,6 +82,7 @@ import {
   changeCard,
   insertCard,
   isCardClosed,
+  mentionOccurrenceId,
   nextCardBoardOrder,
   readCard,
   readCards,
@@ -105,6 +111,7 @@ import {
   resolveCurrentGoalDelegation,
 } from './goal-delegation.js';
 import {
+  assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
   sanitizeAuditOperationsForGoalThread,
@@ -150,8 +157,11 @@ const lookup = z.strictObject({ ...scope, threadId: ThreadIdSchema, goalId: id.o
 type Lookup = z.output<typeof lookup>;
 const goalRead = lookup.extend({
   outputThreadId: ThreadIdSchema.optional(),
+  coordinatorTurnId: TurnIdSchema.optional(),
   inputAt: z.strictObject({ cardId: id, revision }).optional(),
 });
+const decisionLookup = lookup.extend({ goalId: id, outputThreadId: ThreadIdSchema });
+const decisionView = z.array(GoalEntryPayloadSchema.options[1].extend({ itemId: id }));
 const requestLookup = z.strictObject({
   ...scope,
   threadId: ThreadIdSchema,
@@ -346,20 +356,43 @@ function current(tx: StorageReadTx, input: Change) {
 function coordinatorTurnOf(input: Change): string | null {
   return ('coordinatorTurnId' in input && input.coordinatorTurnId) || null;
 }
-/** Only the Turn that considers this Goal now may work on it in place of a person. */
-function requireRunningCoordinator(tx: StorageReadTx, { goal }: GoalRow, turnId: string) {
-  const turn = readActiveTurnRow(
-    tx,
-    { kind: 'workspace', workspaceId: goal.workspaceId },
-    goal.threadId
-  );
-  if (turn?.turn.id !== turnId || turn.state !== 'Running' || !isCoordinatorTurn(tx, turnId))
-    throw new StorageOperationRefusalError('forbidden', {
-      owner: 'History',
-      check: 'goal-coordinator-turn',
-      stage: 'execute',
-    });
+/** Prove the admitting Item and actual output, including on a concurrent linked Turn. */
+function requireRunningCoordinator(
+  tx: StorageReadTx,
+  { goal }: GoalRow,
+  turnId: string,
+  caller: StorageCaller,
+  writing = false
+): string {
+  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+  const turn = readTurnRow(tx, owner, turnId)?.turn;
+  const active = turn && readActiveTurnRow(tx, owner, turn.threadId);
+  if (turn && active?.turn.id === turnId && active.state === 'Running') {
+    if (turn.threadId === goal.threadId && isCoordinatorTurn(tx, turnId)) return goal.threadId;
+    const output = readThreadRow(tx, owner, turn.threadId)?.thread;
+    const source = readThreadRow(tx, owner, goal.threadId)?.thread;
+    if (
+      source &&
+      output?.status === 'active' &&
+      output.threadSource === 'conversation' &&
+      output.parentThreadId === goal.threadId &&
+      turn.agentId === GOAL_COORDINATOR_AGENT_ID &&
+      isAnsweredByCore(tx, turnId) &&
+      turn.triggerActor.kind === 'user' &&
+      (caller.kind === 'core' || turn.triggerActor.id === caller.userId) &&
+      mayReadThreadRecord(output, caller) &&
+      mayUseThreadForDestination(source, caller, { output }) &&
+      (!writing || mayUseThreadForDestination(output, caller, { output: source }))
+    )
+      return turn.threadId;
+  }
+  throw new StorageOperationRefusalError('forbidden', {
+    owner: 'History',
+    check: 'goal-coordinator-turn',
+    stage: 'execute',
+  });
 }
+
 type Creation = Extract<Change, { operation: 'goal.create' }>;
 function originHandoff(input: Creation) {
   if (!input.originThreadId) return null;
@@ -431,34 +464,101 @@ function batchWithinSubtreeScope(
   return true;
 }
 
-/** Decide inside the mutation transaction. Only a live delegation can name the whole Goal. */
-function boardChangeDirectAllowed(
+/** Every command declares whether it binds the board, only records work, or belongs to a person. */
+function commandAuthority(input: Change) {
+  switch (input.operation) {
+    case 'goal.create':
+    case 'goal.intent.revise':
+    case 'goal.settings.update':
+    case 'goal.pause':
+    case 'goal.resume':
+    case 'goal.cancel':
+    case 'goal.conversation.link':
+      return { kind: 'person' } as const;
+    case COMPLETION_ACCEPTANCE:
+      // The command offers a result. Only the person who answers the request can accept.
+      return { kind: 'open' } as const;
+    case BOARD_CHANGE_APPROVAL:
+      return input.applyDirectly
+        ? ({ kind: 'binding', input } as const)
+        : ({ kind: 'open' } as const);
+    case 'goal.card.create':
+      return input.disposition === 'proposed'
+        ? ({ kind: 'open' } as const)
+        : ({ kind: 'binding', input } as const);
+    case 'goal.card.edit':
+    case 'goal.card.cancel':
+      return { kind: 'binding', input } as const;
+    case 'goal.entry.add':
+      switch (input.entry.kind) {
+        case 'note':
+          return { kind: 'open' } as const;
+        case 'measurement':
+        case 'summary':
+          return { kind: 'binding', input } as const;
+        case 'review':
+          return input.entry.outcome === 'finding'
+            ? ({ kind: 'open' } as const)
+            : ({ kind: 'binding', input } as const);
+        case 'decision':
+          return { kind: 'binding', input } as const;
+        default:
+          return input.entry satisfies never;
+      }
+    default:
+      return input satisfies never;
+  }
+}
+
+/** The board and grant used here are the ones inside the mutation transaction. */
+function directActionAllowed(
   tx: StorageReadTx,
   row: GoalRow,
-  input: Extract<
-    Change,
-    {
-      operation:
-        | typeof BOARD_CHANGE_APPROVAL
-        | 'goal.card.create'
-        | 'goal.card.edit'
-        | 'goal.card.cancel';
-    }
-  >,
+  command: Change,
   nowMs: number
 ): boolean {
-  if (input.operation === BOARD_CHANGE_APPROVAL && !input.applyDirectly) return false;
-  if (input.actor.userId !== row.goal.responsibleUserId) {
-    return (
-      input.operation === 'goal.card.create' &&
-      input.disposition === 'proposed' &&
-      !coordinatorTurnOf(input)
-    );
-  }
+  const action = commandAuthority(command);
+  if (action.kind === 'person') return !coordinatorTurnOf(command);
+  if (action.kind === 'open') return command.operation !== BOARD_CHANGE_APPROVAL;
+  const { input } = action;
+  if (input.actor.userId !== row.goal.responsibleUserId) return false;
   if (!coordinatorTurnOf(input)) return true;
   const grant = resolveCurrentGoalDelegation(row, nowMs);
   if (!grant) return false;
   const { rootCardId } = grant.delegation.source;
+  if (input.operation === 'goal.entry.add') {
+    const { entry } = input;
+    const { workspaceId, threadId, goalId } = row.goal;
+    const cards = new Map(readCards(tx, goalId).map((card) => [card.cardId, card]));
+    const inScope = (cardId: string | null) =>
+      rootCardId === null || (!!cardId && cardInsideSubtree(cards, cardId, rootCardId));
+    if (entry.kind === 'review' || entry.kind === 'summary' || entry.kind === 'measurement')
+      return inScope(entry.cardId);
+    if (
+      entry.kind !== 'decision' ||
+      !inScope(entry.cardId) ||
+      (rootCardId !== null && entry.scope !== 'card')
+    )
+      return false;
+    if (!entry.replacesItemId) return true;
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const output = readThreadRow(tx, owner, threadId)?.thread;
+    if (!output) return false;
+    const readable = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
+      (id) => {
+        const origin = readThreadRow(tx, owner, id)?.thread;
+        return origin && mayUseThreadForDestination(origin, input.caller, { output });
+      }
+    );
+    const prior = activeGoalDecisionsInTx(tx, workspaceId, goalId, readable).find(
+      (item) => item.id === entry.replacesItemId
+    )?.goalEntry;
+    return (
+      prior?.kind === 'decision' &&
+      (rootCardId === null || prior.scope === 'card') &&
+      inScope(prior.cardId)
+    );
+  }
   const operations =
     input.operation === BOARD_CHANGE_APPROVAL
       ? input.operations
@@ -491,7 +591,13 @@ function hostTurnOnThread(
   coordinatorTurnId: string | null,
   fallbackTurnId: string
 ): { readonly turnId: string; readonly createNew: boolean } {
-  if (coordinatorTurnId) return { turnId: coordinatorTurnId, createNew: false };
+  // A linked conversation can direct the board but cannot host an Item on the Goal Thread.
+  if (
+    coordinatorTurnId &&
+    readTurnRow(tx, { kind: 'workspace', workspaceId }, coordinatorTurnId)?.turn.threadId ===
+      threadId
+  )
+    return { turnId: coordinatorTurnId, createNew: false };
   const active = readActiveTurnRow(tx, { kind: 'workspace', workspaceId }, threadId);
   if (active) return { turnId: active.turn.id, createNew: false };
   return { turnId: fallbackTurnId, createNew: true };
@@ -753,7 +859,7 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: ['Active'] }];
   if (input.operation === BOARD_CHANGE_APPROVAL) {
     const { pendingRequestId, turnId, createNewTurn, itemId } = boardChangeIds(ctx.tx, input);
-    if (boardChangeDirectAllowed(ctx.tx, row, input, Date.now())) {
+    if (directActionAllowed(ctx.tx, row, input, Date.now())) {
       const cancels = input.operations.flatMap((op) =>
         op.op === 'card.cut'
           ? stopCardEffects(reader, row, op.cardId)
@@ -1142,7 +1248,15 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
   if (input.operation === 'goal.cancel') return cancel(ctx, input, row);
   const { goalId, workspaceId, threadId, requestId } = input;
   const coordinatorTurnId = coordinatorTurnOf(input);
-  if (coordinatorTurnId) requireRunningCoordinator(tx, row, coordinatorTurnId);
+  const coordinatorOutput = coordinatorTurnId
+    ? requireRunningCoordinator(tx, row, coordinatorTurnId, input.caller, true)
+    : null;
+  if (
+    coordinatorOutput &&
+    coordinatorOutput !== threadId &&
+    input.operation === COMPLETION_ACCEPTANCE
+  )
+    throw new StorageOperationRefusalError('forbidden');
   if ('workerTurnId' in input && input.workerTurnId) {
     const owner = { kind: 'workspace' as const, workspaceId };
     const target = input.targetThreadId;
@@ -1162,12 +1276,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       throw new StorageOperationRefusalError('forbidden');
     requireTaskGrant(tx, row, link.cardId, worker.agentId, Date.parse(now));
   }
-  if (
-    (input.operation === 'goal.card.create' ||
-      input.operation === 'goal.card.edit' ||
-      input.operation === 'goal.card.cancel') &&
-    !boardChangeDirectAllowed(tx, row, input, Date.parse(now))
-  ) {
+  const direct = directActionAllowed(tx, row, input, Date.parse(now));
+  if (!direct && input.operation !== BOARD_CHANGE_APPROVAL) {
     throw new StorageOperationRefusalError('forbidden', {
       owner: 'History',
       check: 'goal-board-authority',
@@ -1185,7 +1295,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     ...goal,
     updatedAt: now,
     changeRevision,
-    ...((coordinatorTurnId || statusOnly) && goal.consideredRevision === goal.changeRevision
+    ...((coordinatorOutput === threadId || statusOnly) &&
+    goal.consideredRevision === goal.changeRevision
       ? { consideredRevision: changeRevision }
       : {}),
   };
@@ -1298,18 +1409,19 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     const existingCardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
     for (const op of input.operations) {
       if ((op.op === 'card.create' || op.op === 'card.edit') && op.upstreamInputs !== undefined) {
-        const prior =
-          op.op === 'card.edit' ? readCard(tx, goalId, op.cardId).record.upstreamInputs : [];
-        assertValidUpstreamInputsInTx(
-          tx,
-          workspaceId,
-          [...prior, ...op.upstreamInputs],
-          input.caller,
-          {
-            cardsById: existingCardsById,
-            contentRoot: input.contentRoot,
-          }
-        );
+        const options = { cardsById: existingCardsById, contentRoot: input.contentRoot };
+        if (op.op === 'card.create') {
+          assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, input.caller, options);
+        } else {
+          assertValidUpstreamInputChangeInTx(
+            tx,
+            workspaceId,
+            readCard(tx, goalId, op.cardId).record.upstreamInputs,
+            op.upstreamInputs,
+            input.caller,
+            options
+          );
+        }
       }
     }
     const affectedCardRevisions = collectAffectedCardRevisions(tx, goalId, input.operations);
@@ -1329,7 +1441,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       affectedCardRevisions,
       assignedCardIds: {},
     });
-    if (boardChangeDirectAllowed(tx, row, input, Date.parse(now))) {
+    if (direct) {
       const { assignedCardIds } = applyBoardChangeOperations(
         ctx,
         row,
@@ -1701,7 +1813,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         if (mention.kind === 'person') continue;
         if (mention.kind === 'goal-holder') {
           deliverResolved({
-            occurrenceId: `mention:${itemId}:goal-holder`,
+            occurrenceId: mentionOccurrenceId(itemId, mention),
             sourceKind: 'mention',
             recipientThreadId: threadId,
             recipientAgentId: GOAL_COORDINATOR_AGENT_ID,
@@ -1723,7 +1835,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         const recipientAgentId = activeTurn?.turn.agentId ?? null;
         if (!recipientAgentId) continue;
         deliverResolved({
-          occurrenceId: `mention:${itemId}:card-role:${mention.cardId}:${mention.role}`,
+          occurrenceId: mentionOccurrenceId(itemId, mention),
           sourceKind: 'mention',
           recipientThreadId: activeRoleLink.threadId,
           recipientAgentId,
@@ -1886,10 +1998,11 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         existingCardsBeforeEdit.map((c) => [c.cardId, c])
       );
       if (input.upstreamInputs !== undefined) {
-        assertValidUpstreamInputsInTx(
+        assertValidUpstreamInputChangeInTx(
           tx,
           workspaceId,
-          [...card.record.upstreamInputs, ...input.upstreamInputs],
+          card.record.upstreamInputs,
+          input.upstreamInputs,
           input.caller,
           {
             cardsById: existingCardsByIdBeforeEdit,
@@ -2026,7 +2139,13 @@ function write<K extends GoalCommand>(operation: K) {
           input.contentRoot,
           undefined,
           coordinatorTurnOf(input)
-            ? addressOf(input).threadId
+            ? requireRunningCoordinator(
+                tx,
+                current(tx, input),
+                coordinatorTurnOf(input)!,
+                input.caller,
+                true
+              )
             : 'workerTurnId' in input && input.workerTurnId
               ? input.targetThreadId
               : undefined
@@ -2107,15 +2226,58 @@ export const goalOperations = defineOwnerStorageOperations('History', {
     validateOutput: (value: unknown) => GoalViewSchema.parse(value),
     authorize: (ctx: StorageReadContext, input: Lookup) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: z.output<typeof goalRead>) =>
-      projectGoal(
+    handler: (ctx: StorageReadContext, input: z.output<typeof goalRead>) => {
+      const row = visibleGoal(ctx.tx, input, input.caller);
+      const output =
+        row && input.coordinatorTurnId
+          ? requireRunningCoordinator(ctx.tx, row, input.coordinatorTurnId, input.caller)
+          : input.outputThreadId;
+      return projectGoal(
         ctx.tx,
-        visibleGoal(ctx.tx, input, input.caller),
+        row,
         input.caller,
         goalContentRoot(ctx.dataRoot, input.workspaceId),
         input.inputAt,
-        input.outputThreadId
-      ),
+        output
+      );
+    },
+  },
+  decisions: {
+    kind: 'read',
+    op: 'history.goal.decisions',
+    families: ['workspace'],
+    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => decisionLookup.parse(payload),
+    validateOutput: (value: unknown) => decisionView.parse(value),
+    authorize: (ctx: StorageReadContext, input: Lookup) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: ({ tx }: StorageReadContext, input: z.output<typeof decisionLookup>) => {
+      const { workspaceId, goalId, threadId, caller, outputThreadId } = input;
+      const owner = { kind: 'workspace' as const, workspaceId };
+      const output = readThreadRow(tx, owner, outputThreadId)?.thread;
+      if (
+        !visibleGoal(tx, input, caller) ||
+        !output ||
+        !mayReadThreadRecord(output, caller) ||
+        (output.id !== threadId &&
+          (output.threadSource !== 'conversation' || output.parentThreadId !== threadId))
+      )
+        throw new StorageOperationRefusalError('not_found');
+      const visible = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
+        (id) => {
+          const source = readThreadRow(tx, owner, id)?.thread;
+          return source && mayUseThreadForDestination(source, caller, { output });
+        }
+      );
+      if (!visible.includes(threadId)) throw new StorageOperationRefusalError('not_found');
+      // Goal Thread entries are ordered by admission. Put new directions before Task decisions.
+      return activeGoalDecisionsInTx(tx, workspaceId, goalId, visible)
+        .reverse()
+        .sort((a, b) => Number(b.threadId === threadId) - Number(a.threadId === threadId))
+        .flatMap(({ id, goalEntry }) =>
+          goalEntry?.kind === 'decision' ? [{ ...goalEntry, itemId: id }] : []
+        );
+    },
   },
   check: {
     kind: 'read',
@@ -2218,7 +2380,7 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       const row = visibleGoal(ctx.tx, input, input.caller);
       if (!row) throw new StorageOperationRefusalError('not_found');
       if (!isOpenGoal(row)) throw new StorageOperationRefusalError('goal_closed');
-      requireRunningCoordinator(ctx.tx, row, input.turnId);
+      requireRunningCoordinator(ctx.tx, row, input.turnId, input.caller);
       return null;
     },
   },

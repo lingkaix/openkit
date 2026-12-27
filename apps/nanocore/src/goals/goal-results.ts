@@ -172,10 +172,11 @@ export function goalResults(
   }
   const verdicts = new Map<string, Review & { at: string }>();
   const returns = new Map<string, Set<string>>();
-  for (const item of listGoalEntryItemsInTx(tx, goal.workspaceId, goal.goalId, [
+  const entries = listGoalEntryItemsInTx(tx, goal.workspaceId, goal.goalId, [
     goal.threadId,
     ...visible,
-  ])) {
+  ]);
+  for (const item of entries) {
     const review = item.goalEntry;
     if (
       review?.kind !== 'review' ||
@@ -291,6 +292,7 @@ export function goalResults(
     return pins;
   }
   return {
+    entries,
     attempts,
     latest,
     delivery,

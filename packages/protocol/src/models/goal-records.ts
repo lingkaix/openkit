@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   AccessTokenIdSchema,
+  AgentIdSchema,
   ArtifactIdSchema,
   ItemIdSchema,
   RequestIdSchema,
@@ -520,9 +521,37 @@ export const GoalBoardIssueSchema = z
   })
   .strict();
 
+/** A role stays on the entry even when a different Agent later receives it. */
+export const GoalRoleMentionSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('goal-holder'),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('card-role'),
+      cardId: goalId,
+      role: z.enum(['holder', 'reviewer']),
+    })
+    .strict(),
+]);
+
+const mentionSource = { itemId: ItemIdSchema, mention: GoalRoleMentionSchema };
+const mentionDelivery = z.discriminatedUnion('state', [
+  z.strictObject({ ...mentionSource, state: z.enum(['waiting', 'refused', 'unknown']) }),
+  z.strictObject({
+    ...mentionSource,
+    state: z.literal('received'),
+    recipientAgentId: AgentIdSchema.optional(),
+  }),
+]);
+
 /** One read journey joins records without creating a second Task lifecycle. */
 export const GoalViewSchema = z.object({
   goal: GoalRecordSchema.nullable(),
+  /** Sender-only projection of visible role mentions. A person mention has no receipt. */
+  mentionDeliveries: z.array(mentionDelivery).optional(),
   inputsAtRevision: z
     .strictObject({
       cardId: goalId,

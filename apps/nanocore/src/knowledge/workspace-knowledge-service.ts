@@ -520,11 +520,6 @@ async function initializeWorkspaceKnowledgeInsideWrite(
   signal?: AbortSignal,
   writeTarget?: StorageDbTarget<'workspace'>
 ): Promise<NotebookHeadRecord> {
-  const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
-  const repoPath = notebookRepoPath(workspaceRoot);
-  const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
-  // A repository that was in use needs its head. Without one, nobody can say what is published.
-  if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
   const target =
     writeTarget ?? (await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }));
   const existingNotebookState = await getCoreStorageClient(dataRoot).read(
@@ -533,6 +528,13 @@ async function initializeWorkspaceKnowledgeInsideWrite(
     { workspaceId, caller, includeAllSuppressions: true },
     { signal }
   );
+  // Another first reader may have published the head while this reader waited for the gate.
+  if (existingNotebookState.head) return existingNotebookState.head;
+  const workspaceRoot = workspaceRootPath(dataRoot, workspaceId);
+  const repoPath = notebookRepoPath(workspaceRoot);
+  const notebook = new KnowledgeNotebook({ repositoryPath: repoPath });
+  // A repository that was in use needs its head. Without one, nobody can say what is published.
+  if (!(await notebook.isUnfinishedStart())) throw new NotebookError('recovery_required');
   const preferredKnowledgeBaseId = existingNotebookState.suppressions[0]?.knowledgeBaseId;
   const { knowledgeBaseId } = await fileWorkerEnsureWorkspaceKnowledgeConfig(
     {

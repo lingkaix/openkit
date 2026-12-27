@@ -12,6 +12,6 @@ This directory owns living-board Goals, human-confirmed Goal delegations, three-
 - `goal-evidence.ts` resolves the original message, its receiving Task and its file keeper. Worker preparation and source reads use the current reader and output Thread. The notebook applies that same destination to Goal Rules and upkeep.
 - `goal-task-admission.ts` binds a follow-up from a person or a Worker outcome to a new attempt in the transaction that admits its Turn. The original handoff still limits what the Task may use.
 - `goal-task-operations.ts` and `goal-task-plan.ts` dispatch Worker Tasks, pin exact upstream inputs, assemble layered card context, and enforce Policy Kernel delegation boundaries on launch and effect.
-- `goal-coordinator.ts` runs the single-run Coordinator work loop alongside parallel human conversation Threads and timed cadence scans.
+- `goal-coordinator.ts` runs the single-run Coordinator work loop alongside parallel human conversation Threads and timed cadence scans. Both inputs include readable decisions and active Rules for their receiving Thread. Only the work Turn takes queued Worker messages.
 
 Read the [source guide](../README.md) first.

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { readRetainedV1 } from '@openkit/protocol';
+import type { GoalView } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import {
   StorageOperationRefusalError,
@@ -19,6 +20,16 @@ type StoredLink = z.output<typeof StoredGoalCardTaskV1Schema>;
 export type GoalAttempt = StoredLink['attempts'][number];
 export type GoalTaskLink = StoredLink & GoalAttempt;
 export type StoredGoalPart = { schemaVersion: number; payload: string; id: string };
+
+/** The same occurrence follows the role from entry through handoff and receipt. */
+export function mentionOccurrenceId(
+  itemId: string,
+  mention: NonNullable<GoalView['mentionDeliveries']>[number]['mention']
+) {
+  return mention.kind === 'goal-holder'
+    ? `mention:${itemId}:goal-holder`
+    : `mention:${itemId}:card-role:${mention.cardId}:${mention.role}`;
+}
 
 /** True when a card has permanently stopped its own execution (cut or replaced via `replacedBy`). */
 export const isCardClosed = (card: Pick<GoalCard, 'disposition' | 'replacedBy'>): boolean =>

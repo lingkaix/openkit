@@ -14,6 +14,7 @@ import {
   openGoal,
   patient,
   toolResource,
+  workerDelegation,
 } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -123,6 +124,25 @@ async function deliver(goal: OpenGoal, card: Card, text: string, previous?: Work
   return { worker, delivery };
 }
 
+function verdict(
+  goal: OpenGoal,
+  card: Card,
+  delivery: Delivery,
+  outcome: 'accept' | 'request-changes'
+) {
+  return {
+    kind: 'review',
+    goalId: goal.address.goalId,
+    cardId: card.cardId,
+    cardRevision: card.revision,
+    category: 'quality',
+    outcome,
+    deliveryItemId: delivery.deliveryItemId,
+    deliveryDigest: delivery.digest,
+    body: outcome === 'accept' ? 'Checked the wording.' : 'Please correct the wording.',
+  };
+}
+
 function review(
   goal: OpenGoal,
   card: Card,
@@ -132,20 +152,7 @@ function review(
 ) {
   return goal.call(
     'goal.entry.add',
-    {
-      ...goal.address,
-      entry: {
-        kind: 'review',
-        goalId: goal.address.goalId,
-        cardId: card.cardId,
-        cardRevision: card.revision,
-        category: 'quality',
-        outcome,
-        deliveryItemId: delivery.deliveryItemId,
-        deliveryDigest: delivery.digest,
-        body: outcome === 'accept' ? 'Checked the wording.' : 'Please correct the wording.',
-      },
-    },
+    { ...goal.address, entry: verdict(goal, card, delivery, outcome) },
     requestId
   );
 }
@@ -237,6 +244,88 @@ it('A-WRK-15/A-WRK-20: an Agent cannot accept its own delivery through another r
   expect((await goal.read()).board.cardStates[card.cardId].status).toBe('done');
   accepted(await reviewer.finish());
 }, 180_000);
+
+it.each([
+  ['named card', 'accept', true],
+  ['descendant', 'request-changes', true],
+  ['sibling', 'accept', false],
+  ['withdrawn delegation', 'request-changes', false],
+  ['moved descendant', 'accept', false],
+] as const)(
+  'A-MED-27/A-WRK-20: the current delegation decides a Coordinator verdict on a %s',
+  async (scenario, outcome, allowed) => {
+    const goal = await openGoal(seed, provider, idle);
+    const maps = await select(goal, 'Draw the maps');
+    const notes = await select(goal, 'Write the notes');
+    const child = (
+      await goal.selectCard('Draw the coast', { parentCardId: maps.cardId })
+    ).cards.find((card: Card) => card.description === 'Draw the coast') as Card;
+    let card = scenario === 'named card' ? maps : scenario === 'sibling' ? notes : child;
+    const { delivery } = await deliver(goal, card, 'The coast runs north.');
+    const { goal: original } = await goal.read();
+    const scope = {
+      ...workerDelegation(goal.workspaceId, goal.address.goalId),
+      rootCardId: maps.cardId,
+    };
+    const changed = ok(
+      await goal.call('goal.intent.revise', {
+        ...goal.address,
+        intent: original.intent,
+        expectedRevision: original.intentRevision,
+        delegation: scenario === 'withdrawn delegation' ? null : scope,
+      })
+    );
+    expect(changed.goal.intentHistory.at(-1).delegation?.source.rootCardId ?? null).toBe(
+      scenario === 'withdrawn delegation' ? null : maps.cardId
+    );
+    if (scenario === 'moved descendant') {
+      const moved = ok(
+        await goal.call('goal.card.edit', {
+          ...goal.address,
+          cardId: child.cardId,
+          expectedRevision: child.revision,
+          description: child.description,
+          parentCardId: notes.cardId,
+        })
+      );
+      card = moved.cards.find((item: Card) => item.cardId === child.cardId);
+      expect(card).toMatchObject({
+        parentCardId: notes.cardId,
+        requirementRevision: child.requirementRevision,
+      });
+      expect(moved.goal.intentHistory).toEqual(changed.goal.intentHistory);
+    }
+
+    const before = await goal.read();
+    const turns = [...goal.host.turns];
+    const entry = verdict(goal, card, delivery, outcome);
+    const reply = await ask(goal, () => ({
+      toolCalls: [{ name: 'goal_entry_add', arguments: { entry } }],
+    }));
+    const reviews = async () =>
+      (await goal.items(goal.address.threadId)).filter(
+        (item: { goalEntry?: { kind: string } }) => item.goalEntry?.kind === 'review'
+      );
+    if (!allowed) {
+      const after = await goal.read();
+      expect.soft(await reviews()).toHaveLength(0);
+      expect.soft(after.cards).toEqual(before.cards);
+      expect.soft(after.board.cardStates).toEqual(before.board.cardStates);
+      expect.soft(after.tasks).toEqual(before.tasks);
+      expect.soft(goal.host.turns).toEqual(turns);
+      expect(reply).toMatchObject({ code: 'forbidden' });
+      // The same delivery and verdict remain available to the responsible person.
+      ok(await review(goal, card, delivery, outcome));
+    }
+    expect(await reviews()).toMatchObject([
+      { goalEntry: { outcome, deliveryItemId: delivery.deliveryItemId } },
+    ]);
+    expect((await goal.read()).board.cardStates[card.cardId]).toMatchObject(
+      outcome === 'accept' ? { status: 'done', returnCount: 0 } : { returnCount: 1 }
+    );
+  },
+  180_000
+);
 
 it('A-WRK-16/A-WRK-18: a file-backed final answer supports review and indirect work; losing it blocks only its chain', async () => {
   const goal = await openGoal(seed, provider, idle);

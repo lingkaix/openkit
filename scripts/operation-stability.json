@@ -556,7 +556,7 @@
     "goal.completion.accept": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:77c9ddd66eead4714365f53670df0129dcd021677ff6477b2dcc0b71f8b8b309"
+      "digest": "sha256:39a460af9ea6d1d664f0a2744104a13b20340f94c3e6ed73356069a0235c944f"
     },
     "goal.conversation.link": {
       "stability": "release-coupled",
@@ -565,7 +565,7 @@
     "goal.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8e5686eb964b900d0b03a75a51517cef3bffb9999710c9a9c589a25c77a837a3"
+      "digest": "sha256:bae9db739067e82bef7ec7b567141de54920b8df24b48610c71c81222a969b14"
     },
     "goal.entry.add": {
       "stability": "release-coupled",
@@ -595,7 +595,7 @@
     "goal.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:4ecf8a46102d6eead217c647e8d9880aaeda902b72a76bdfbe7f2e324e0ab1e8"
+      "digest": "sha256:b900b08e09609c0c9b45ac65e61ba3da71b9c9226313cd8b4b1725c5d64aa0d5"
     },
     "goal.resume": {
       "stability": "release-coupled",

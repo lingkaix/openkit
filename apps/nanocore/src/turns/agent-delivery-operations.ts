@@ -46,6 +46,20 @@ function decodeDeliveryRow(row: DeliveryRow): AgentDeliveryReceipt {
   return receipt;
 }
 
+/** Resolve only the occurrences selected by the sender's current authorized projection. */
+export function readAgentDeliveriesInTx(
+  tx: StorageReadTx,
+  occurrenceIds: readonly string[]
+): ReadonlyMap<string, AgentDeliveryReceipt> {
+  const rows = tx.all<DeliveryRow>(
+    `SELECT schema_version AS schemaVersion, occurrence_id AS occurrenceId,
+            request_digest AS requestDigest, payload_json AS payloadJson
+     FROM agent_deliveries WHERE occurrence_id IN (SELECT value FROM json_each(?))`,
+    JSON.stringify(occurrenceIds)
+  );
+  return new Map(rows.map((row) => [row.occurrenceId, decodeDeliveryRow(row)]));
+}
+
 /** Reads one durable agent delivery receipt by producer `occurrenceId`. */
 export function readAgentDeliveryInTx(
   tx: StorageReadTx,
