@@ -357,8 +357,16 @@ export const pendingResult = (
 ): ToolResult => ({
   status: kind === 'approval' ? 'pending-approval' : 'pending-input',
   requestId,
-  nextStep: endsWithTurn ? THIS_TURN : LATER_TURN,
+  nextStep: `${WAITING_OPENING[kind]} ${endsWithTurn ? THIS_TURN : LATER_TURN}`,
 });
+
+/** The first thing the agent reads: nothing is done yet, and it must not say that it is. */
+const WAITING_OPENING = {
+  approval:
+    'OpenKit did not run this call. It sent the call to a person for approval first. Do not report the call as done; say that it was sent for approval. This result does not tell you what the person decided.',
+  'user-input':
+    'OpenKit sent this question to a person. This result is not the answer. Do not report the question as answered; say that you asked it.',
+} as const;
 
 const LATER_TURN =
   'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';

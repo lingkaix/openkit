@@ -236,14 +236,19 @@ export function listConversationTargets(
           },
         ]
       : [];
+  const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, userId);
+  const noWorkerReason =
+    defaultAgentId === null
+      ? 'No default Worker is set. Name one as the Workspace default (workspace.defaultAgentId) or the server default (defaults.defaultAgentId in server.jsonc).'
+      : `The default Worker '${defaultAgentId}' is not a known Agent. Check your own Agent choice for this Workspace, the Workspace default (workspace.defaultAgentId) and the server default (defaults.defaultAgentId in server.jsonc).`;
   const newTask: Target = {
     ...NOT_STEERABLE,
-    ...availability('No default Worker is ready.'),
+    ...availability(noWorkerReason),
     threadId: null,
     profileId: null,
     logicalModels: [],
     defaultLogicalModelId: null,
-    ...workerSupply(resolveDefaultAgentId(snapshot, workspaceId, userId))?.facts,
+    ...workerSupply(defaultAgentId)?.facts,
     targetRef: NEW_TASK_TARGET_REF,
     kind: 'new-task-worker',
     requiresFileHandoffConfirmation: true,

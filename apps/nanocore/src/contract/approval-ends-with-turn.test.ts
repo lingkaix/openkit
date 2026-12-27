@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { pendingResult } from '../runtime/openkit-work-tools.js';
 import { BirdApp } from '../test-support/app-actions.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -20,10 +21,6 @@ import {
 } from '../test-support/worker-tools.js';
 
 const GENERATIVE = 'openkit-generative';
-const THIS_TURN_NEXT_STEP =
-  'This request ends when this Turn ends. If a person approves it before then, OpenKit runs the call itself, and the result arrives as input of a later Turn. Continue with other work of this Turn. Do not wait for the decision, and do not call again. When no other work is left, finish this Turn; a later Turn can ask again.';
-const LATER_TURN_NEXT_STEP =
-  'The outcome arrives as input of a later Turn. Continue with other work or finish this Turn. Do not wait, and do not call again to get it.';
 const NOTES = {
   format: 'openkit.light-app',
   schemaVersion: 1,
@@ -56,6 +53,19 @@ afterAll(async () => {
 
 const moment = () => new Promise((resolve) => setTimeout(resolve, 1_500));
 
+it('a held receipt says first that the call did not run and does not tell what the person decided, in both variants', () => {
+  for (const endsWithTurn of [false, true]) {
+    const approval = pendingResult('approval', 'req-1', endsWithTurn).nextStep as string;
+    expect(approval.startsWith('OpenKit did not run this call.')).toBe(true);
+    expect(approval).toContain('Do not report the call as done');
+    expect(approval).toContain('does not tell you what the person decided');
+    const input = pendingResult('user-input', 'req-2', endsWithTurn).nextStep as string;
+    expect(input.startsWith('OpenKit sent this question to a person.')).toBe(true);
+    expect(input).toContain('This result is not the answer');
+    expect(input).toContain('Do not report the question as answered');
+  }
+});
+
 it('A-POL-106: ends an open openkit-work approval when its Turn completes normally, refuses later decisions, and does not relaunch the Worker', async () => {
   const { core, host, files, worker, task, owner, workspaceId, read } = await runWorker(
     await restrictTool(seed, SUBMIT, 'require_approval')
@@ -65,7 +75,7 @@ it('A-POL-106: ends an open openkit-work approval when its Turn completes normal
   expect(pending).toEqual({
     status: 'pending-approval',
     requestId: expect.any(String),
-    nextStep: THIS_TURN_NEXT_STEP,
+    nextStep: expect.stringContaining('This request ends when this Turn ends.'),
   });
   expect(await useTool(worker, SUBMIT, reportOf(worker), 1)).toEqual(pending);
   const approvalRequestId = pending.requestId as string;
@@ -128,7 +138,7 @@ it('A-POL-106: ends an open non-Action openkit-generative approval when its Turn
   expect(held).toEqual({
     status: 'pending-approval',
     requestId: expect.any(String),
-    nextStep: THIS_TURN_NEXT_STEP,
+    nextStep: expect.stringContaining('This request ends when this Turn ends.'),
   });
   const repeatedReply = await worker.tool(GENERATIVE, 'kernel_apps_create', NOTES, 1);
   accepted(repeatedReply);
@@ -193,7 +203,7 @@ it('A-POL-106: ends an open non-Action openkit-generative approval when its Turn
   expect(actionHeld).toEqual({
     status: 'pending-approval',
     requestId: expect.any(String),
-    nextStep: LATER_TURN_NEXT_STEP,
+    nextStep: expect.stringContaining('The outcome arrives as input of a later Turn.'),
   });
   const repeatedActionReply = await actionRun.worker.tool(
     GENERATIVE,
@@ -222,7 +232,7 @@ it('A-POL-106: ends an open non-Action openkit-generative approval when its Turn
   expect(questionHeld).toEqual({
     status: 'pending-input',
     requestId: questionInput.requestId,
-    nextStep: LATER_TURN_NEXT_STEP,
+    nextStep: expect.stringContaining('The outcome arrives as input of a later Turn.'),
   });
   expect(await useTool(actionRun.worker, 'work_input_request', questionInput, 2)).toEqual(
     questionHeld
