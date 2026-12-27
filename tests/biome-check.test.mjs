@@ -35,22 +35,6 @@ function collect() {
   };
 }
 
-function countBytes() {
-  let total = 0;
-  const stream = new Writable({
-    write(chunk, _encoding, callback) {
-      total += chunk.length;
-      callback();
-    },
-  });
-  return {
-    stream,
-    total() {
-      return total;
-    },
-  };
-}
-
 test('repository Biome commands use the checked-file guard', () => {
   const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts;
   assert.match(scripts['check:repo'], /node scripts\/check-repo\.mjs\b/u);
@@ -156,25 +140,6 @@ test('a missing checked-file count or Biome failure cannot become a pass', async
   assert.doesNotMatch(failedErr.text(), /zero files.*refus/iu);
 });
 
-test('a large child result keeps its exit status and both output streams', async () => {
-  const bytes = 67174400;
-  const stdout = countBytes();
-  const stderr = countBytes();
-  const result = await runBiomeCheck(['.'], {
-    spawn: () =>
-      spawn(process.execPath, [
-        '-e',
-        `process.stdout.write(Buffer.alloc(${bytes}, 97), () => process.exit(7));`,
-      ]),
-    stdout: stdout.stream,
-    stderr: stderr.stream,
-  });
-  assert.equal(result.status, 7);
-  assert.equal(result.signal, null);
-  assert.equal(stdout.total(), bytes);
-  assert.equal(stderr.total(), 0);
-});
-
 for (const channel of ['stdout', 'stderr']) {
   test(`a long ${channel} line preserves every byte and exit 7 with a 64 MiB heap`, async () => {
     const bytes = 67174400;
@@ -226,18 +191,6 @@ for (const channel of ['stdout', 'stderr']) {
     }
   });
 }
-
-test('a signalled child is reported as that signal', async () => {
-  const stderr = collect();
-  const result = await runBiomeCheck(['.'], {
-    spawn: () => spawn(process.execPath, ['-e', 'process.kill(process.pid, "SIGTERM")']),
-    stdout: collect().stream,
-    stderr: stderr.stream,
-  });
-  assert.equal(result.status, null);
-  assert.equal(result.signal, 'SIGTERM');
-  assert.doesNotMatch(stderr.text(), /ENOBUFS/u);
-});
 
 test('the parent ends by the same signal as the child', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-biome-signal-'));

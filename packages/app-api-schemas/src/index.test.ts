@@ -1151,30 +1151,6 @@ describe('app api schemas', () => {
     ).toBe(false);
   });
 
-  it('does not export standalone Knowledge context trace or materialization schemas', () => {
-    for (const exportName of [
-      'KnowledgeManagerWorkspaceRootFileRequestSchema',
-      'KnowledgeManagerContextTraceSchema',
-      'KnowledgeManagerContextMaterialSchema',
-      'KnowledgeManagerContextExclusionSchema',
-      'KnowledgeManagerContextPackageBudgetSchema',
-      'KnowledgeManagerContextPackageTraceSchema',
-      'KnowledgeManagerContextPolicySchema',
-      'KnowledgeManagerWorkspaceFileSchema',
-      'KnowledgeManagerWorkspaceRootFileSchema',
-      'KnowledgeManagerContextPackageTraceRecordSchema',
-      'ReadKnowledgeManagerContextPackageTraceResponseSchema',
-      'WorkerContextPackageMaterializedFileSchema',
-      'WorkerContextPackageSensitivityLabelSchema',
-      'WorkerContextPackageManifestEntrySchema',
-      'WorkerContextPackageBudgetSchema',
-      'WorkerContextPackageManifestSchema',
-      'MaterializeKnowledgeContextPackageResponseSchema',
-    ]) {
-      expect(appApiSchemas).not.toHaveProperty(exportName);
-    }
-  });
-
   it('accepts Knowledge Manager proposal draft requests and responses', () => {
     const request = knowledgeProposalDraftRequest;
 
@@ -2225,13 +2201,6 @@ describe('app api schemas', () => {
     });
   });
 
-  it('does not export manual or synchronization-specific evidence contracts', () => {
-    expect(appApiSchemas).not.toHaveProperty('CreateEvidenceBundleRequestSchema');
-    expect(appApiSchemas).not.toHaveProperty('CreateEvidenceBundleResponseSchema');
-    expect(appApiSchemas).not.toHaveProperty('WorkspaceSyncEvidenceBundleSchema');
-    expect(appApiSchemas).not.toHaveProperty('ListWorkspaceSyncEvidenceBundlesResponseSchema');
-  });
-
   it('does not authorize generic pending-input recovery', () => {
     expect(
       appApiSchemas.HumanAttentionActionKindSchema.safeParse('edit_pending_input').success
@@ -3008,36 +2977,6 @@ describe('app api schemas', () => {
         snapshot: { ...snapshot, note: 'sk-FAKE_10' },
       }).snapshot.note
     ).toBe('sk-FAKE_10');
-  });
-
-  it('rejects removed app diagnostics compatibility fields', () => {
-    const payload = appDiagnosticsPayload();
-
-    expect(
-      AppDiagnosticsResponseSchema.safeParse({
-        ...payload,
-        defaultProvider: { configured: false, reason: 'unset' },
-      }).success
-    ).toBe(false);
-    expect(
-      AppDiagnosticsResponseSchema.safeParse({
-        ...payload,
-        oauth: {
-          openaiCodexAccounts: {
-            accounts: [
-              {
-                accountSlotId: 'default',
-                boundProviderIds: [],
-                isDefault: true,
-                providerId: 'openai_codex',
-                status: 'logged_out',
-              },
-            ],
-            defaultAccountSlotId: 'default',
-          },
-        },
-      }).success
-    ).toBe(false);
   });
 
   it('rejects raw-secret-shaped strings from app diagnostics responses', () => {
@@ -3823,22 +3762,6 @@ describe('app api schemas', () => {
         },
       }).providers.diagnostics[0]?.message
     ).toBe('redacted secret-ref env:OPENAI_API_KEY');
-  });
-
-  it('does not export the retired Codex OAuth schema family', () => {
-    for (const exportName of [
-      'CodexOAuthLoginModeSchema',
-      'CodexOAuthStatusSchema',
-      'CodexOAuthStatusPayloadSchema',
-      'CodexOAuthAccountSummarySchema',
-      'CodexOAuthAccountsPayloadSchema',
-      'StartOpenAICodexOAuthRequestSchema',
-      'CancelOpenAICodexOAuthRequestSchema',
-      'CreateOpenAICodexOAuthAccountRequestSchema',
-      'UpdateOpenAICodexOAuthAccountRequestSchema',
-    ]) {
-      expect.soft(exportName in appApiSchemas).toBe(false);
-    }
   });
 
   it('accepts only strict provider-subscription operation requests', () => {

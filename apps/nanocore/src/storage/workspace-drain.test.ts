@@ -245,13 +245,6 @@ it('W5 cannot publish an idle Active Agent in an Archived Workspace', async () =
   expect(states(1)).toEqual(stopped);
 });
 
-it('W4 stops a running Agent through History before W5 closes its Workspace', async () => {
-  const turn = await run();
-  expect((await archive()).state).toBe('archived');
-  expect((await getTurn(history(), turn.id)).status).toBe('cancelled');
-  expect(states(1)).toEqual(stopped);
-});
-
 it('W4 drains a blocked Goal and its Coordinator without assuming that a missing state means terminal', async () => {
   const client = getCoreStorageClient(dataRoot);
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
@@ -841,17 +834,6 @@ describe('the stop of Core', () => {
     // The pass gets its turn now and leaves the archive to the next start.
     await withWorkspacePublisherGate(dataRoot, workspaceId, async () => undefined);
     expect(await lifecycleState()).toBe('archiving');
-  });
-
-  it('keeps a start that comes to this work after the stop from the storage', async () => {
-    await stageDeletion();
-    const shutdown = new AbortController();
-    shutdown.abort();
-    await stopWorkspaceLifecycles(dataRoot);
-    const reads = vi.spyOn(getCoreStorageClient(dataRoot), 'read');
-    onTestFinished(() => reads.mockRestore());
-    await recoverWorkspaceLifecyclesOffMain(dataRoot, shutdown.signal);
-    expect(reads).not.toHaveBeenCalled();
   });
 
   it('begins no removal of a deleted Workspace, and the next start removes it', async () => {

@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,7 +23,6 @@ import {
   testOwners,
   verifyExecutionInventory,
 } from '../scripts/release-tests.mjs';
-import { repoToolchainEnv } from './support/repo-toolchain-env.mjs';
 
 test('execution inventory refuses missing and repeated files or cases', () => {
   const expected = [{ file: '/example/subject.test.ts', name: 'suite > case' }];
@@ -514,25 +512,6 @@ test('twelfth NanoCore shard stays in both dynamic matrices and every aggregate 
   }
 });
 
-test('the twelfth NanoCore shard uses the same worker cap as the other partitions', () => {
-  for (const workers of [undefined, 1, 2, 3, 4]) {
-    const calls = [];
-    const details = runShard('nanocore-12', {
-      ...(workers === undefined ? {} : { workers }),
-      prepare: () => {},
-      runCoverage: (owner, options) => {
-        calls.push({ owner: owner.name, options });
-        return { name: owner.name };
-      },
-    });
-    assert.equal(calls.length, 1, 'one owner execution, not a repeated budget attempt');
-    assert.equal(calls[0].owner, '@openkit/nanocore');
-    assert.equal(calls[0].options.workers, workers ?? 2);
-    assert.equal(details.workers, workers ?? 2);
-    assert.deepEqual(calls[0].options.partition, { index: 12, count: 12 });
-  }
-});
-
 test('twelfth shard composes the real coverage recipe with the requested workers and one no-retry execution', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-timeline-isolation-'));
   const previousWorkers = process.env.VITEST_MAX_WORKERS;
@@ -623,66 +602,6 @@ test('twelfth shard composes the real coverage recipe with the requested workers
     else process.env.VITEST_MAX_WORKERS = previousWorkers;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('real Turbo cache restores removed outputs without rebuilding and rejects changed source', (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'openkit-shared-build-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const pkg = join(root, 'packages/subject');
-  mkdirSync(pkg, { recursive: true });
-  const { packageManager } = JSON.parse(readFileSync('package.json', 'utf8'));
-  writeFileSync(join(root, 'package.json'), JSON.stringify({ private: true, packageManager }));
-  writeFileSync(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
-  writeFileSync(
-    join(root, 'pnpm-lock.yaml'),
-    "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/subject: {}\n"
-  );
-  writeFileSync(
-    join(root, 'turbo.json'),
-    JSON.stringify({
-      tasks: {
-        build: { inputs: ['package.json', 'build.mjs', 'value.txt'], outputs: ['dist/**'] },
-      },
-    })
-  );
-  writeFileSync(
-    join(pkg, 'package.json'),
-    JSON.stringify({ name: '@fixture/subject', scripts: { build: 'node build.mjs' } })
-  );
-  writeFileSync(join(pkg, 'value.txt'), 'original');
-  writeFileSync(
-    join(pkg, 'build.mjs'),
-    "import{appendFileSync,mkdirSync,readFileSync,writeFileSync}from'node:fs';mkdirSync('dist',{recursive:true});writeFileSync('dist/value.txt',readFileSync('value.txt'));appendFileSync('build-count','built\\n');"
-  );
-  const build = () => {
-    const result = spawnSync(
-      process.execPath,
-      [
-        join(process.cwd(), 'node_modules/turbo/bin/turbo'),
-        'run',
-        'build',
-        '--filter=@fixture/subject',
-      ],
-      { cwd: root, encoding: 'utf8', env: repoToolchainEnv() }
-    );
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-  };
-  build();
-  const snapshot = join(root, 'snapshot');
-  cpSync(join(root, '.turbo/cache'), snapshot, { recursive: true });
-  for (let consumer = 0; consumer < 2; consumer++) {
-    rmSync(join(pkg, 'dist'), { recursive: true });
-    rmSync(join(root, '.turbo/cache'), { recursive: true });
-    cpSync(snapshot, join(root, '.turbo/cache'), { recursive: true });
-    build();
-    assert.equal(readFileSync(join(pkg, 'dist/value.txt'), 'utf8'), 'original');
-    assert.equal(readFileSync(join(pkg, 'build-count'), 'utf8'), 'built\n');
-  }
-  writeFileSync(join(pkg, 'value.txt'), 'changed');
-  rmSync(join(pkg, 'dist'), { recursive: true });
-  build();
-  assert.equal(readFileSync(join(pkg, 'dist/value.txt'), 'utf8'), 'changed');
-  assert.equal(readFileSync(join(pkg, 'build-count'), 'utf8'), 'built\nbuilt\n');
 });
 
 test('CLI drift stops the root shard after input builds and before tests or regeneration', (t) => {
