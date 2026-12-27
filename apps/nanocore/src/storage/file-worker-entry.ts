@@ -1183,7 +1183,11 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         sources: false,
       });
-      const matched: { readonly id: string; readonly title: string }[] = [];
+      const searchable: {
+        readonly id: string;
+        readonly title: string;
+        readonly matched: boolean;
+      }[] = [];
       const preloadedSources = new Map<string, readonly string[]>();
       let scanned = 0;
       for (const [pagePath, content] of Object.entries(snapshot.files)) {
@@ -1231,28 +1235,33 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
             : '';
         const title = rawTitle || id;
         const body = parsed.document.body;
-        if (!containsQueryInFields([title, id, body], parsedQuery.query)) {
-          continue;
-        }
-        matched.push({ id, title });
+        searchable.push({
+          id,
+          title,
+          matched: containsQueryInFields([title, id, body], parsedQuery.query),
+        });
       }
-      matched.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      if (matched.length === 0) {
+      searchable.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      if (searchable.length === 0) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
       signal.throwIfAborted();
+      // Search checks the same pages for every word before filtering by match.
       const [listed] = await readNotebookOrigins(
         notebook,
         request.identity,
-        [{ before: null, after: request.revision, paths: matched.map(({ id }) => `${id}.md`) }],
+        [{ before: null, after: request.revision, paths: searchable.map(({ id }) => `${id}.md`) }],
         { preloadedSources, signal }
       );
       const originsByPath = new Map((listed?.texts ?? []).map(({ path, after }) => [path, after]));
-      const matches: FileWorkerKnowledgeSearchMatch[] = matched.map(({ id, title }) => ({
-        id,
-        title,
-        origins: originsByPath.get(`${id}.md`) ?? NO_WORK,
-      }));
+      const matches: FileWorkerKnowledgeSearchMatch[] = searchable.map(
+        ({ id, title, matched }) => ({
+          id,
+          title,
+          matched,
+          origins: originsByPath.get(`${id}.md`) ?? NO_WORK,
+        })
+      );
       return { matches };
     }
 

@@ -45,15 +45,15 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
       );
       const view = viewOf(dataRoot, loaded, context);
       const revision = headRes.head.notebookCommit;
-      const matches = await fileWorkerSearchKnowledgePages(
+      const pages = await fileWorkerSearchKnowledgePages(
         { repoPath: view.repoPath, revision, query, identity: view.identity },
         context.signal
       );
       const readable = await mayRead(
         view.scope,
-        matches.map(({ origins }) => origins)
+        pages.map(({ origins }) => origins)
       );
-      const visible = matches.filter((_, index) => readable[index]);
+      const visible = pages.filter((entry, index) => readable[index] && entry.matched);
       const truncated = visible.length > APP_SEARCH_RESULT_LIMIT;
       return {
         items: visible

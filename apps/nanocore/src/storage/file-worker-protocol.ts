@@ -852,10 +852,11 @@ export interface FileWorkerInstallPackageFilesResult {
   readonly message?: string | undefined;
 }
 
-/** One Knowledge search match projected strictly inside the file worker (no page body on Main). */
+/** One searchable Knowledge page projected strictly inside the file worker (no page body on Main). */
 export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
+  readonly matched: boolean;
   readonly origins: WorkSources;
 }
 

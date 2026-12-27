@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import {
@@ -33,7 +32,11 @@ import {
   workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import { CoreStorageClient, getCoreStorageClient } from './core-write-entry.js';
-import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
+import {
+  fileWorkerExists,
+  fileWorkerSearchKnowledgePages,
+  shutdownFileWorker,
+} from './file-worker-client.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
@@ -2537,7 +2540,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     });
   });
 
-  it('batches distinct registered Source pointers across matched pages without a hidden-match timing spike', async () => {
+  it('search checks the same pages for every word with distinct registered Source pointers', async () => {
     const ownerId = allocateEntityId('usr');
     const memberId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, memberId]);
@@ -2716,50 +2719,75 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
         () => search({ workspaceId: fixture.workspaceId, query, context: ctx })
       );
 
-    // Warm the shared file worker once before alternating miss vs private-only match for member.
-    await runQuery(memberCtx, memberId, 'absent-warmup-token');
-
-    const measure = async (ctx: AdmittedOperationContext, userId: string, query: string) => {
-      const start = performance.now();
-      const result = await runQuery(ctx, userId, query);
-      return { result, ms: performance.now() - start };
+    // Search checks the same pages for every word before filtering by match.
+    const identity = {
+      ownerScope,
+      knowledgeBaseId: nb0.knowledgeBaseId,
+      scopeSchemaText,
     };
+    const absentRows = await fileWorkerSearchKnowledgePages({
+      repoPath,
+      revision: rev1,
+      query: 'nonexistent-quasar-term',
+      identity,
+    });
+    const presentRows = await fileWorkerSearchKnowledgePages({
+      repoPath,
+      revision: rev1,
+      query: 'obsidian',
+      identity,
+    });
+    expect(absentRows).toHaveLength(130);
+    expect(presentRows).toHaveLength(130);
+    expect(absentRows.map(({ id, origins }) => ({ id, origins }))).toEqual(
+      presentRows.map(({ id, origins }) => ({ id, origins }))
+    );
+    expect(absentRows.filter(({ matched }) => matched)).toHaveLength(0);
+    expect(presentRows.filter(({ matched }) => matched)).toHaveLength(120);
 
-    const miss1 = await measure(memberCtx, memberId, 'nonexistent-quasar-term');
-    const priv1 = await measure(memberCtx, memberId, 'obsidian');
-    const miss2 = await measure(memberCtx, memberId, 'nonexistent-quasar-term');
-    const priv2 = await measure(memberCtx, memberId, 'obsidian');
-    const ownerPriv = await measure(ownerCtx, ownerId, 'obsidian');
-    const memberMixed = await measure(memberCtx, memberId, 'vaultnote');
-
-    expect(miss1.result).toEqual({ items: [] });
-    expect(priv1.result).toEqual({ items: [] });
-    expect(miss2.result).toEqual({ items: [] });
-    expect(priv2.result).toEqual({ items: [] });
-    expect(ownerPriv.result.items).toHaveLength(50);
-    expect(ownerPriv.result.truncated).toBe(true);
-    expect(memberMixed.result.items.map(({ id }) => id)).toEqual(
+    expect(await runQuery(memberCtx, memberId, 'nonexistent-quasar-term')).toEqual({ items: [] });
+    expect(await runQuery(memberCtx, memberId, 'obsidian')).toEqual({ items: [] });
+    const ownerPriv = await runQuery(ownerCtx, ownerId, 'obsidian');
+    expect(ownerPriv.items).toHaveLength(50);
+    expect(ownerPriv.truncated).toBe(true);
+    const memberMixed = await runQuery(memberCtx, memberId, 'vaultnote');
+    expect(memberMixed.items.map(({ id }) => id)).toEqual(
       Array.from({ length: 10 }, (_, i) => `src-page-${String(i + 120).padStart(3, '0')}`)
     );
-    expect(memberMixed.result.truncated).toBeUndefined();
+    expect(memberMixed.truncated).toBeUndefined();
 
-    // Without per-source Git spawns, private-only match across 120 distinct registered Sources must
-    // stay well below a visible second-scale delay relative to an ordinary miss.
-    expect(priv1.ms - miss1.ms).toBeLessThan(1_000);
-    expect(priv2.ms - miss2.ms).toBeLessThan(1_000);
+    // Access rights are checked live on every search.
+    const closedSharedCtx: AdmittedOperationContext = {
+      ...memberCtx,
+      caller: {
+        kind: 'user',
+        userId: memberId,
+        isDeploymentAdministrator: false,
+        closed: {
+          threadIds: [sharedThread.id],
+          restrictedThreadIds: [sharedThread.id],
+          workspaceIds: [],
+        },
+      },
+    };
+    expect(await runQuery(closedSharedCtx, memberId, 'vaultnote')).toEqual({ items: [] });
 
-    // Aborting a registered-source search still cancels cleanly without reporting recovery_required.
+    // Aborting a search cancels cleanly without reporting recovery_required.
     const cancelled = new AbortController();
     cancelled.abort(new Error('registered-source-search-cancelled'));
     await expect(
       runQuery({ ...memberCtx, signal: cancelled.signal }, memberId, 'obsidian')
     ).rejects.toThrow('registered-source-search-cancelled');
 
-    // A damaged registered Source pointer blob still fails closed with recovery_required.
+    // A damaged registered Source pointer fails closed consistently across queries.
     const objects = await notebook.objectsAsync(rev1);
     const targetBlob = objects[`@sources/${firstPrivateSourceId}.md`]!;
     unlinkSync(join(repoPath, 'objects', targetBlob.slice(0, 2), targetBlob.slice(2)));
     await expect(runQuery(ownerCtx, ownerId, 'obsidian')).rejects.toMatchObject({
+      status: 503,
+      code: 'recovery_required',
+    });
+    await expect(runQuery(memberCtx, memberId, 'nonexistent-quasar-term')).rejects.toMatchObject({
       status: 503,
       code: 'recovery_required',
     });
