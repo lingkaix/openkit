@@ -14,11 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import {
-  DRIZZLE_ROOT,
-  isValidJournalScope,
-  journalScopesFromPaths,
-} from '../scripts/lib/drizzle-journal.mjs';
+import { DRIZZLE_ROOT, journalScopesFromPaths } from '../scripts/lib/drizzle-journal.mjs';
 import {
   admittedTransitionFacts,
   compatibleTransitionFacts,
@@ -1161,7 +1157,13 @@ function makeForwardMigrationAssessment({
 /** Creates an isolated tagged Git fixture repo seeded with the given Drizzle journal scopes. */
 function makeTaggedDrizzleRepo(
   t,
-  { scopes, previousTag = 'v0.0.1-rc.1', copyRealDrizzle = false }
+  {
+    scopes,
+    previousTag = 'v0.0.1-rc.1',
+    tag = 'v0.0.1-rc.2',
+    copyRealDrizzle = false,
+    previousEntries,
+  }
 ) {
   const repoRoot = makeReleaseFixture();
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
@@ -1202,8 +1204,10 @@ function makeTaggedDrizzleRepo(
     cpSync(join(process.cwd(), DRIZZLE_ROOT), drizzle, { recursive: true });
   } else {
     for (const scope of scopes) {
-      writeJournal(scope, [entry0]);
-      writeFileSync(join(drizzle, scope, '0000_setup.sql'), 'SELECT 1;\n');
+      const entries = previousEntries ?? [entry0];
+      writeJournal(scope, entries);
+      for (const entry of entries)
+        writeFileSync(join(drizzle, scope, `${entry.tag}.sql`), 'SELECT 1;\n');
     }
   }
   const previousCommit = commit('predecessor release');
@@ -1216,243 +1220,104 @@ function makeTaggedDrizzleRepo(
     git('reset', '--hard', previousTag);
     git('clean', '-fdx');
   };
-  const stageCandidate = (tag, assessment) => {
-    writeFileSync(join(repoRoot, 'release-notes', `${tag}.md`), notesTemplate);
-    writeJson(join(repoRoot, 'release-notes', `${tag}.manifest.json`), assessment);
-    return commit(`candidate ${tag}`);
+  const stageCandidate = (assessment, candidateTag = tag) => {
+    writeFileSync(join(repoRoot, 'release-notes', `${candidateTag}.md`), notesTemplate);
+    writeJson(join(repoRoot, 'release-notes', `${candidateTag}.manifest.json`), assessment);
+    return commit(`candidate ${candidateTag}`);
   };
-  const deps = {
-    predecessor: (observedRepo, observedTag) => {
-      assert.equal(observedRepo, repository);
-      assert.ok(observedTag.length > 0);
-      return { tag: previousTag, sourceCommit: previousCommit, appImageId };
-    },
+  const run = (sha, overrides = {}) =>
+    validateReleasePreflight(
+      { repoRoot, tag, sha, repository, requireReleaseManifestAssessment: true, ...overrides },
+      {
+        predecessor: (observedRepo, observedTag) => {
+          assert.equal(observedRepo, repository);
+          assert.equal(observedTag, tag);
+          return { tag: previousTag, sourceCommit: previousCommit, appImageId };
+        },
+      }
+    );
+  const forward = (...ledgers) => makeForwardMigrationAssessment({ previousTag, ledgers });
+  const migrationFree = {
+    previousAppImageId: appImageId,
+    migrationFree: true,
+    configurationCompatible: true,
+    retainedDataCompatible: true,
+    recovery: 'previous-image-compatible',
+    provenance: 'synthetic-reviewed-assessment',
   };
-
   return {
-    repoRoot,
     drizzle,
-    repository,
     previousTag,
-    previousCommit,
-    appImageId,
+    tag,
     entry0,
     git,
-    commit,
     writeJournal,
     appendStep,
     resetToPredecessor,
     stageCandidate,
-    deps,
+    run,
+    forward,
+    migrationFree,
   };
 }
 
 test('forward-migration preflight admits nested, mixed, future and code-unit-ordered journal advances', (t) => {
   const scopes = [
-    'app',
-    'core',
-    'user',
     'workspace',
     'extensions/nanohost',
     'services/server-knowledge',
     'services/billing',
     'services/a-b',
     'services/a_b',
+    'Services/meta/Café',
   ];
   const fx = makeTaggedDrizzleRepo(t, { scopes });
-  const tag = 'v0.0.1-rc.2';
+  for (const advancing of [
+    ['extensions/nanohost'],
+    ['services/server-knowledge'],
+    ['workspace', 'services/server-knowledge', 'extensions/nanohost'],
+    ['services/billing'],
+    ['services/a_b', 'services/a-b'],
+    ['Services/meta/Café'],
+  ]) {
+    fx.resetToPredecessor();
+    for (const scope of advancing) fx.appendStep(scope);
+    const ledgers = advancing.map((scope) => ({ ledger: `drizzle.${scope}`, from: 1, to: 2 }));
+    const sha = fx.stageCandidate(fx.forward(...ledgers));
+    assert.equal(fx.run(sha).version, '0.0.1-rc.2', advancing.join(', '));
+    if (advancing[0] === 'extensions/nanohost') {
+      assert.equal(
+        fx.run(sha, {
+          tag: 'v0.0.1',
+          promotionSourceTag: fx.tag,
+          authorization: `v0.0.1@${sha}`,
+        }).promotionSourceTag,
+        fx.tag
+      );
+    }
+  }
 
-  // 1. Nested extensions/nanohost advance alone + stable promotion admission.
-  fx.appendStep('extensions/nanohost', 'nanohost_step');
-  const nanohostSha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    })
-  );
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha: nanohostSha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).version,
-    '0.0.1-rc.2'
-  );
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag: 'v0.0.1',
-        sha: nanohostSha,
-        repository: fx.repository,
-        promotionSourceTag: tag,
-        authorization: `v0.0.1@${nanohostSha}`,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).promotionSourceTag,
-    tag
-  );
-
-  // 2. Nested services/server-knowledge advance alone.
   fx.resetToPredecessor();
-  fx.appendStep('services/server-knowledge', 'knowledge_step');
-  const knowledgeSha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.services/server-knowledge', from: 1, to: 2 }],
-    })
-  );
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha: knowledgeSha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).version,
-    '0.0.1-rc.2'
-  );
-
-  // 3. Mixed nested + top-level advances declared out of sorted order.
-  fx.resetToPredecessor();
-  fx.appendStep('extensions/nanohost', 'mixed_host');
-  fx.appendStep('services/server-knowledge', 'mixed_knowledge');
-  fx.appendStep('workspace', 'mixed_workspace');
-  const mixedSha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [
-        { ledger: 'drizzle.workspace', from: 1, to: 2 },
-        { ledger: 'drizzle.services/server-knowledge', from: 1, to: 2 },
-        { ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 },
-      ],
-    })
-  );
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha: mixedSha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).version,
-    '0.0.1-rc.2'
-  );
-
-  // 4. Valid future folder present at both revisions.
-  fx.resetToPredecessor();
-  fx.appendStep('services/billing', 'billing_step');
-  const futureSha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.services/billing', from: 1, to: 2 }],
-    })
-  );
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha: futureSha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).version,
-    '0.0.1-rc.2'
-  );
-
-  // 5. Consistent code-unit ordering across hyphen and underscore scopes (where localeCompare differs).
-  fx.resetToPredecessor();
-  fx.appendStep('services/a-b', 'hyphen_step');
-  fx.appendStep('services/a_b', 'underscore_step');
-  const orderedSha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [
-        { ledger: 'drizzle.services/a_b', from: 1, to: 2 },
-        { ledger: 'drizzle.services/a-b', from: 1, to: 2 },
-      ],
-    })
-  );
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha: orderedSha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).version,
-    '0.0.1-rc.2'
-  );
-
-  // 6. Migration-free path stays valid on the multi-scope tree when no journal changes.
-  fx.resetToPredecessor();
-  const migrationFreeSha = fx.stageCandidate(tag, {
-    previousAppImageId: fx.appImageId,
-    migrationFree: true,
-    configurationCompatible: true,
-    retainedDataCompatible: true,
-    recovery: 'previous-image-compatible',
-    provenance: 'synthetic-reviewed-assessment',
-  });
-  assert.equal(
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha: migrationFreeSha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    ).version,
-    '0.0.1-rc.2'
-  );
-
-  // 7. Fresh-install path stays valid for v0.2.0 candidates without predecessor binding.
-  fx.resetToPredecessor();
+  assert.equal(fx.run(fx.stageCandidate(fx.migrationFree)).version, '0.0.1-rc.2');
   const freshTag = 'v0.2.0-rc.9';
-  const freshSha = fx.stageCandidate(freshTag, {
-    migrationFree: false,
-    configurationCompatible: false,
-    retainedDataCompatible: false,
-    provenance: 'synthetic-reviewed-assessment',
-  });
-  assert.equal(
-    validateReleasePreflight({
-      repoRoot: fx.repoRoot,
-      tag: freshTag,
-      sha: freshSha,
-      repository: fx.repository,
-      requireReleaseManifestAssessment: true,
-    }).version,
-    '0.2.0-rc.9'
+  const freshSha = fx.stageCandidate(
+    {
+      migrationFree: false,
+      configurationCompatible: false,
+      retainedDataCompatible: false,
+      provenance: 'synthetic-reviewed-assessment',
+    },
+    freshTag
   );
+  assert.equal(fx.run(freshSha, { tag: freshTag }).version, '0.2.0-rc.9');
 });
 
 test('forward-migration preflight admits real current-candidate six-journal advances in tagged fixtures', (t) => {
-  const fx = makeTaggedDrizzleRepo(t, { previousTag: 'v0.2.1-rc.1', copyRealDrizzle: true });
+  const fx = makeTaggedDrizzleRepo(t, {
+    previousTag: 'v0.2.1-rc.1',
+    tag: 'v0.2.1-rc.2',
+    copyRealDrizzle: true,
+  });
   const discovered = journalScopesFromPaths(
     fx
       .git('ls-tree', '-r', '--name-only', fx.previousTag, '--', DRIZZLE_ROOT)
@@ -1460,318 +1325,147 @@ test('forward-migration preflight admits real current-candidate six-journal adva
       .trim()
       .split('\n')
   );
-  assert.deepEqual(discovered, [
+  for (const required of [
     'app',
     'core',
     'extensions/nanohost',
     'services/server-knowledge',
     'user',
     'workspace',
-  ]);
+  ])
+    assert.ok(discovered.includes(required), required);
 
-  const tag = 'v0.2.1-rc.2';
   const hostStep = fx.appendStep('extensions/nanohost', 'host_candidate_step');
   const knowledgeStep = fx.appendStep('services/server-knowledge', 'knowledge_candidate_step');
   const workspaceStep = fx.appendStep('workspace', 'workspace_candidate_step');
   const sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [
-        { ledger: 'drizzle.workspace', from: workspaceStep.from, to: workspaceStep.to },
-        {
-          ledger: 'drizzle.services/server-knowledge',
-          from: knowledgeStep.from,
-          to: knowledgeStep.to,
-        },
-        { ledger: 'drizzle.extensions/nanohost', from: hostStep.from, to: hostStep.to },
-      ],
-    })
-  );
-  assert.equal(
-    validateReleasePreflight(
+    fx.forward(
+      { ledger: 'drizzle.workspace', from: workspaceStep.from, to: workspaceStep.to },
       {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
+        ledger: 'drizzle.services/server-knowledge',
+        from: knowledgeStep.from,
+        to: knowledgeStep.to,
       },
-      fx.deps
-    ).version,
-    '0.2.1-rc.2'
+      { ledger: 'drizzle.extensions/nanohost', from: hostStep.from, to: hostStep.to }
+    )
   );
+  assert.equal(fx.run(sha).version, '0.2.1-rc.2');
 });
 
 test('forward-migration preflight refuses one-sided, unknown, malformed, unchanged, wrong-count, out-of-order and SQL-mismatched journals', (t) => {
-  const scopes = [
-    'app',
-    'core',
-    'user',
-    'workspace',
-    'extensions/nanohost',
-    'services/server-knowledge',
-  ];
-  const fx = makeTaggedDrizzleRepo(t, { scopes });
-  const tag = 'v0.0.1-rc.2';
-  const run = (sha) =>
-    validateReleasePreflight(
-      {
-        repoRoot: fx.repoRoot,
-        tag,
-        sha,
-        repository: fx.repository,
-        requireReleaseManifestAssessment: true,
-      },
-      fx.deps
-    );
-
-  // 1. One-sided addition (undeclared): refused with actual folder name.
-  fx.writeJournal('extensions/candidate-only', [fx.entry0]);
-  writeFileSync(join(fx.drizzle, 'extensions/candidate-only/0000_setup.sql'), 'SELECT 1;\n');
-  let sha = fx.stageCandidate(tag, {
-    previousAppImageId: fx.appImageId,
-    migrationFree: true,
-    configurationCompatible: true,
-    retainedDataCompatible: true,
-    recovery: 'previous-image-compatible',
-    provenance: 'synthetic-reviewed-assessment',
+  const fx = makeTaggedDrizzleRepo(t, {
+    scopes: ['core', 'extensions/nanohost', 'services/server-knowledge'],
   });
-  assert.throws(
-    () => run(sha),
-    /journal folder in only one of the two tags: apps\/nanocore\/drizzle\/extensions\/candidate-only/u
-  );
+  const host = { ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 };
+  const knowledge = { ledger: 'drizzle.services/server-knowledge', from: 1, to: 2 };
+  const refuse = (assessment, reason) => {
+    const sha = fx.stageCandidate(assessment);
+    assert.throws(() => fx.run(sha), reason);
+  };
 
-  // 2. Declared candidate-only scope (from: 1, to: 2): still refused with actual folder name.
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/candidate-only', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(
-    () => run(sha),
-    /journal folder in only one of the two tags: apps\/nanocore\/drizzle\/extensions\/candidate-only/u
-  );
+  // A one-sided folder is not an advance, even when declared.
+  fx.writeJournal('Services/meta/Café', [fx.entry0]);
+  writeFileSync(join(fx.drizzle, 'Services/meta/Café/0000_setup.sql'), 'SELECT 1;\n');
+  const added =
+    /journal folder in only one of the two tags: apps\/nanocore\/drizzle\/Services\/meta\/Café/u;
+  const candidateOnly = { ledger: 'drizzle.Services/meta/Café', from: 1, to: 2 };
+  refuse(fx.migrationFree, added);
+  refuse(fx.forward(candidateOnly), added);
+  refuse(fx.forward({ ...candidateOnly, from: 0, to: 1 }), /missing or unassessed/u);
 
-  // 3. Declared candidate-only scope with from: 0: refused without inferring from=0.
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/candidate-only', from: 0, to: 1 }],
-    })
-  );
-  assert.throws(() => run(sha), /missing or unassessed/u);
-
-  // 4. One-sided removal of nested scope: refused with actual folder name.
   fx.resetToPredecessor();
   rmSync(join(fx.drizzle, 'services/server-knowledge/meta/_journal.json'));
-  sha = fx.stageCandidate(tag, {
-    previousAppImageId: fx.appImageId,
-    migrationFree: true,
-    configurationCompatible: true,
-    retainedDataCompatible: true,
-    recovery: 'previous-image-compatible',
-    provenance: 'synthetic-reviewed-assessment',
-  });
-  assert.throws(
-    () => run(sha),
+  refuse(
+    fx.migrationFree,
     /journal folder in only one of the two tags: apps\/nanocore\/drizzle\/services\/server-knowledge/u
   );
 
-  // 5. Typo and unknown scope names refused at Git membership boundary.
+  // Well-formed names have to match the two trees exactly, including case.
   fx.resetToPredecessor();
-  fx.appendStep('extensions/nanohost', 'real_step');
-  for (const badLedger of ['drizzle.extensions/nanohos', 'drizzle.unknown']) {
-    sha = fx.stageCandidate(
-      tag,
-      makeForwardMigrationAssessment({
-        previousTag: fx.previousTag,
-        ledgers: [{ ledger: badLedger, from: 1, to: 2 }],
-      })
-    );
-    assert.throws(
-      () => run(sha),
+  fx.appendStep('extensions/nanohost');
+  for (const ledger of [
+    'drizzle.extensions/nanohos',
+    'drizzle.unknown',
+    'drizzle.Core',
+    'drizzle.extensions/NanoHost',
+    'drizzle.meta',
+    'drizzle.core/meta',
+    'drizzle.core-',
+    'drizzle.-core',
+  ]) {
+    refuse(
+      fx.forward({ ...host, ledger }),
       new RegExp(
-        `declared ledger ${badLedger.replaceAll('.', '\\.')} does not match a journal folder at both tags`
+        `declared ledger ${ledger.replaceAll('.', '\\.')} does not match a journal folder at both tags`
       )
     );
   }
 
-  // 6. Duplicate, zero, non-increasing counts, missing backup, and altered recoveryLimits refused.
-  for (const mutate of [
-    (a) => {
-      a.forwardMigration.ledgers = [
-        { ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 },
-        { ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 },
-      ];
-    },
-    (a) => {
-      a.forwardMigration.ledgers = [{ ledger: 'drizzle.extensions/nanohost', from: 0, to: 1 }];
-    },
-    (a) => {
-      a.forwardMigration.ledgers = [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 1 }];
-    },
-    (a) => {
-      a.forwardMigration.ledgers = [{ ledger: 'drizzle.extensions/nanohost', from: 2, to: 1 }];
-    },
-    (a) => {
-      a.forwardMigration.preUpdateBackupRequired = false;
-    },
-    (a) => {
-      a.forwardMigration.recoveryLimits.rollback = 'downgrade-in-place';
-    },
-  ]) {
-    const assessment = makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    });
-    mutate(assessment);
-    sha = fx.stageCandidate(tag, assessment);
-    assert.throws(() => run(sha), /missing or unassessed/u);
+  const invalid = /missing or unassessed/u;
+  refuse(fx.forward(host, host), invalid);
+  for (const [from, to] of [
+    [0, 1],
+    [1, 1],
+    [2, 1],
+  ])
+    refuse(fx.forward({ ...host, from, to }), invalid);
+  const noBackup = fx.forward(host);
+  noBackup.forwardMigration.preUpdateBackupRequired = false;
+  refuse(noBackup, invalid);
+  for (const field of Object.keys(FORWARD_MIGRATION_RECOVERY_LIMITS)) {
+    const altered = fx.forward(host);
+    altered.forwardMigration.recoveryLimits[field] = 'downgrade-in-place';
+    refuse(altered, invalid);
   }
 
-  // 7. Unchanged extra ledger, missing advancing ledger, and wrong counts refused.
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [
-        { ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 },
-        { ledger: 'drizzle.services/server-knowledge', from: 1, to: 2 },
-      ],
-    })
-  );
-  assert.throws(() => run(sha), /declared from\/to counts differ/u);
+  const counts = /declared from\/to counts differ/u;
+  refuse(fx.forward(host, knowledge), counts);
+  refuse(fx.forward({ ...host, to: 3 }), counts);
+  fx.appendStep('services/server-knowledge');
+  refuse(fx.forward(host), counts);
 
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 3 }],
-    })
-  );
-  assert.throws(() => run(sha), /declared from\/to counts differ/u);
-
-  fx.appendStep('services/server-knowledge', 'undeclared_step');
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(() => run(sha), /declared from\/to counts differ/u);
-
-  // 8. Out-of-order nested journal in candidate refused.
+  // Invalid candidate order and a rewritten prefix are separate failures.
   fx.resetToPredecessor();
   fx.writeJournal('services/server-knowledge', [
     fx.entry0,
     { idx: 1, when: 500, tag: '0001_bad_order' },
   ]);
   writeFileSync(join(fx.drizzle, 'services/server-knowledge/0001_bad_order.sql'), 'SELECT 2;\n');
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.services/server-knowledge', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(() => run(sha), /must strictly increase/u);
+  refuse(fx.forward(knowledge), /must strictly increase/u);
 
-  // 9. Altered original prefix in nested journal refused.
   fx.resetToPredecessor();
   fx.writeJournal('extensions/nanohost', [
     { idx: 0, when: 1001, tag: '0000_setup' },
     { idx: 1, when: 2000, tag: '0001_add' },
   ]);
   writeFileSync(join(fx.drizzle, 'extensions/nanohost/0001_add.sql'), 'SELECT 2;\n');
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(() => run(sha), /does not preserve its existing prefix/u);
+  refuse(fx.forward(host), /does not preserve its existing prefix/u);
 
-  // 10. Changed historic SQL in nested scope refused.
-  fx.resetToPredecessor();
-  fx.appendStep('extensions/nanohost', 'valid_step');
-  writeFileSync(join(fx.drizzle, 'extensions/nanohost/0000_setup.sql'), 'SELECT 999;\n');
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(() => run(sha), /SQL changes differ/u);
+  for (const path of [
+    'extensions/nanohost/0000_setup.sql',
+    'extensions/nanohost/0002_unmatched.sql',
+    'stray.sql',
+  ]) {
+    fx.resetToPredecessor();
+    fx.appendStep('extensions/nanohost');
+    writeFileSync(join(fx.drizzle, path), 'SELECT 999;\n');
+    refuse(fx.forward(host), /SQL changes differ/u);
+  }
 
-  // 11. Unmatched extra SQL file (nested and root) refused.
-  fx.resetToPredecessor();
-  fx.appendStep('extensions/nanohost', 'valid_step');
-  writeFileSync(join(fx.drizzle, 'extensions/nanohost/0002_unmatched.sql'), 'SELECT 3;\n');
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(() => run(sha), /SQL changes differ/u);
-
-  fx.resetToPredecessor();
-  fx.appendStep('extensions/nanohost', 'valid_step');
-  writeFileSync(join(fx.drizzle, 'stray.sql'), 'SELECT 4;\n');
-  sha = fx.stageCandidate(
-    tag,
-    makeForwardMigrationAssessment({
-      previousTag: fx.previousTag,
-      ledgers: [{ ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 }],
-    })
-  );
-  assert.throws(() => run(sha), /SQL changes differ/u);
-
-  // 12. Out-of-order nested journal at the predecessor tag is also refused.
-  const badPred = makeTaggedDrizzleRepo(t, { scopes });
-  badPred.writeJournal('extensions/nanohost', [
-    { idx: 0, when: 2000, tag: '0000_setup' },
-    { idx: 1, when: 1000, tag: '0001_earlier' },
-  ]);
-  writeFileSync(join(badPred.drizzle, 'extensions/nanohost/0001_earlier.sql'), 'SELECT 2;\n');
-  const badPredCommit = badPred.commit('corrupt predecessor');
-  badPred.git('tag', '-f', badPred.previousTag);
-  const badCandSha = badPred.stageCandidate(tag, {
-    previousAppImageId: badPred.appImageId,
-    migrationFree: true,
-    configurationCompatible: true,
-    retainedDataCompatible: true,
-    recovery: 'previous-image-compatible',
-    provenance: 'synthetic-reviewed-assessment',
+  // Only the predecessor violates journal ordering. Prefix refusal would not prove this check.
+  const badPred = makeTaggedDrizzleRepo(t, {
+    scopes: ['extensions/nanohost'],
+    previousEntries: [
+      { idx: 0, when: 2000, tag: '0000_setup' },
+      { idx: 1, when: 1000, tag: '0001_earlier' },
+    ],
   });
-  assert.throws(
-    () =>
-      validateReleasePreflight(
-        {
-          repoRoot: badPred.repoRoot,
-          tag,
-          sha: badCandSha,
-          repository: badPred.repository,
-          requireReleaseManifestAssessment: true,
-        },
-        {
-          predecessor: () => ({
-            tag: badPred.previousTag,
-            sourceCommit: badPredCommit,
-            appImageId: badPred.appImageId,
-          }),
-        }
-      ),
-    /must strictly increase/u
-  );
+  badPred.writeJournal('extensions/nanohost', [
+    badPred.entry0,
+    { idx: 1, when: 2000, tag: '0001_earlier' },
+  ]);
+  const sha = badPred.stageCandidate(badPred.migrationFree);
+  assert.throws(() => badPred.run(sha), /must strictly increase/u);
 });
 
 test('shared release callers preserve strict forward-migration syntax without reading an unrelated checkout', async (t) => {
@@ -1783,6 +1477,7 @@ test('shared release callers preserve strict forward-migration syntax without re
     { ledger: 'drizzle.extensions/nanohost', from: 6, to: 7 },
     { ledger: 'drizzle.services/server-knowledge', from: 3, to: 4 },
     { ledger: 'drizzle.services/billing', from: 1, to: 2 },
+    { ledger: 'drizzle.Services/meta/Café', from: 1, to: 2 },
     { ledger: 'drizzle.workspace', from: 9, to: 10 },
   ];
   const tag = 'v0.0.16-p15.1';
@@ -1961,21 +1656,12 @@ test('shared release callers preserve strict forward-migration syntax without re
     'drizzle.extensions/./nanohost',
     'drizzle.extensions/.hidden',
     'drizzle.extensions\\nanohost',
-    'drizzle.Core',
-    'drizzle.extensions/NanoHost',
     'drizzle.core ',
-    'drizzle.meta',
-    'drizzle.core/meta',
     'drizzle.core/meta/_journal.json',
     'drizzle.drizzle.core',
     `drizzle.${DRIZZLE_ROOT}/core`,
-    'drizzle.core-',
-    'drizzle.-core',
   ];
   for (const ledger of malformedLedgers) {
-    if (ledger.startsWith('drizzle.')) {
-      assert.equal(isValidJournalScope(ledger.slice('drizzle.'.length)), false, ledger);
-    }
     const badAssessment = makeForwardMigrationAssessment({
       previousTag,
       ledgers: [{ ledger, from: 1, to: 2 }],

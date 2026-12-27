@@ -25,14 +25,14 @@ export { isDirectStableTag, isFreshInstallCandidateTag, parseVersionTag };
 
 const drizzleRoot = DRIZZLE_ROOT;
 const drizzleLedgerPrefix = 'drizzle.';
-const compareCodeUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-/** Extracts the repository-relative Drizzle scope from a declared ledger identifier. */
-function parseDrizzleLedgerScope(ledger) {
-  if (typeof ledger !== 'string' || !ledger.startsWith(drizzleLedgerPrefix)) return null;
+/** Standalone readers can check spelling, but only preflight has both release trees. */
+function validDrizzleLedger(ledger) {
+  if (typeof ledger !== 'string' || !ledger.startsWith(drizzleLedgerPrefix)) return false;
   const scope = ledger.slice(drizzleLedgerPrefix.length);
-  return isValidJournalScope(scope) ? scope : null;
+  return !scope.startsWith(drizzleLedgerPrefix) && isValidJournalScope(scope);
 }
+
 const hasExactKeys = (value, keys) =>
   value &&
   typeof value === 'object' &&
@@ -198,7 +198,7 @@ function validForwardMigration(migration) {
     migration.ledgers.every(
       (entry) =>
         hasExactKeys(entry, ['ledger', 'from', 'to']) &&
-        parseDrizzleLedgerScope(entry.ledger) !== null &&
+        validDrizzleLedger(entry.ledger) &&
         Number.isSafeInteger(entry.from) &&
         entry.from > 0 &&
         Number.isSafeInteger(entry.to) &&
@@ -436,7 +436,7 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
   const expectedSql = [];
   const scopesAt = (ref) =>
     journalScopesFromPaths(
-      git('ls-tree', '-r', '--name-only', ref, '--', drizzleRoot).split('\n').filter(Boolean)
+      git('ls-tree', '-rz', '--name-only', ref, '--', drizzleRoot).split('\0')
     );
   const previousScopes = scopesAt(previous);
   const candidateScopes = scopesAt(candidate);
@@ -446,11 +446,10 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     fail(
       `journal folder in only one of the two tags: ${onlyOne.map((scope) => `${drizzleRoot}/${scope}`).join(', ')}`
     );
-  const knownScopes = new Set(unionScopes);
-  for (const entry of migration?.ledgers ?? []) {
-    const scope = parseDrizzleLedgerScope(entry.ledger);
-    if (!scope || !knownScopes.has(scope))
-      fail(`declared ledger ${entry.ledger} does not match a journal folder at both tags`);
+  const knownLedgers = new Set(unionScopes.map((scope) => `${drizzleLedgerPrefix}${scope}`));
+  for (const { ledger } of migration?.ledgers ?? []) {
+    if (!knownLedgers.has(ledger))
+      fail(`declared ledger ${ledger} does not match a journal folder at both tags`);
   }
   for (const scope of unionScopes) {
     const journal = (ref) => {
@@ -458,11 +457,8 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
       let parsed;
       try {
         parsed = JSON.parse(raw);
-      } catch (cause) {
-        throw new Error(
-          `Release Management: migration ledger mismatch: ${drizzleRoot}/${scope}: journal is not readable JSON`,
-          { cause }
-        );
+      } catch {
+        fail(`${drizzleRoot}/${scope}: journal is not readable JSON`);
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
         fail(`${drizzleRoot}/${scope}: journal is not a JSON object`);
@@ -489,20 +485,22 @@ function checkMigrationLedgers(repoRoot, tag, sha, predecessor, migration) {
     'diff',
     '--name-status',
     '--no-renames',
+    '-z',
     previous,
     candidate,
     '--',
     `:(glob)${drizzleRoot}/**/*.sql`
-  );
-  const actualSql = sql ? sql.split('\n').sort(compareCodeUnits) : [];
-  expectedSql.sort(compareCodeUnits);
-  if (canonical(actualSql) !== canonical(expectedSql))
+  ).split('\0');
+  // With renames disabled, Git emits a status and a literal path for each change.
+  const actualSql = [];
+  for (let i = 0; i < sql.length - 1; i += 2) actualSql.push(`${sql[i]}\t${sql[i + 1]}`);
+  if (canonical(actualSql.sort()) !== canonical(expectedSql.sort()))
     fail('SQL changes differ from the appended journal entries');
   if (!migration && ledgers.length) fail('migration-free assessment has a nonempty migration diff');
+  // Match the code-unit order of unionJournalScopes, independent of the host locale.
   const declared = (migration?.ledgers ?? []).toSorted((a, b) =>
-    compareCodeUnits(a.ledger, b.ledger)
+    a.ledger < b.ledger ? -1 : a.ledger > b.ledger ? 1 : 0
   );
-  ledgers.sort((a, b) => compareCodeUnits(a.ledger, b.ledger));
   if (canonical(declared) !== canonical(ledgers))
     fail('declared from/to counts differ from the tagged source range');
 }
