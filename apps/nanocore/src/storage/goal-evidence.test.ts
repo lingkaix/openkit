@@ -4,21 +4,18 @@ import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { commitArtifactVersion, importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
+import { goalOperations } from '../goals/goal-commands.js';
+import { goalTaskOperations } from '../goals/goal-task-operations.js';
+import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { workerInputId } from '../history/core-run-turns.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { endTurn, recordTurn } from '../history/work-history-writes.js';
-import { contentMount } from '../storage/content-body.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { goalOperations } from './goal-commands.js';
-import { goalTaskOperations } from './goal-task-operations.js';
-import { goalWakeOperations } from './goal-wake-operations.js';
+import { contentMount } from './content-body.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const USER_ID = 'usr_00000000-0000-7000-8000-000000000201';
 const WORKER_AGENT_ID = 'agent_codex_host';
@@ -203,7 +200,6 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
       threadId: task.threadId,
       turnId: task.turnId,
       type: 'assistant-message',
-      actor: { kind: 'agent', id: WORKER_AGENT_ID },
       status: 'completed',
       text: 'Delivered specification Artifact v1.',
       createdAt: now,

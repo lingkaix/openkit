@@ -1,19 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { goalOperations } from '../goals/goal-commands.js';
+import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { SERVER_STOPPED } from '../history/core-run-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
-import { contentMount } from '../storage/content-body.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import {
-  createStorageFixture,
-  type StorageFixture,
-} from '../storage/test-support/storage-fixture.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
-import { goalOperations } from './goal-commands.js';
-import { goalWakeOperations } from './goal-wake-operations.js';
+import { contentMount } from './content-body.js';
+import { getCoreStorageClient } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const USER_ID = 'usr_00000000-0000-7000-8000-000000000091';
 const CAPTURE_COVERAGE = { scope: 'server' as const, value: 'off' as const };
