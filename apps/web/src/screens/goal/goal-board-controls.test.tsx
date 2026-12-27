@@ -317,12 +317,22 @@ function mountGoal(
 afterEach(cleanup);
 
 describe('Goal Web — Coordinator permission (#6)', () => {
-  it('creates a Goal in NewGoalDialog with nothing preselected, warns no work starts without permission, and allows explicit permission opt-in', async () => {
+  it('creates a Goal in NewGoalDialog without delegation first, then grants explicit permission with Core’s returned Goal ID', async () => {
     const user = userEvent.setup();
-    const goalCreate = vi.fn(async (_input: unknown) => ({ goal: { threadId: GOAL_THREAD } }));
+    const createdView = baseView({
+      goal: {
+        ...baseView().goal!,
+        goalId: 'g_assigned_by_core',
+        intent: 'Build field guide',
+        intentRevision: 0,
+      },
+    });
+    const goalCreate = vi.fn(async (_input: unknown) => createdView);
+    const goalRevise = vi.fn(async (_input: unknown) => createdView);
     const client = {
       operations: {
         'goal.create': goalCreate,
+        'goal.intent.revise': goalRevise,
         'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
       },
     } as unknown as CoreClient;
@@ -370,15 +380,23 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     expect(await axe(container)).toHaveNoViolations();
 
     await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
-    await waitFor(() => expect(goalCreate).toHaveBeenCalledOnce());
-    const submitted = goalCreate.mock.calls[0]![0] as {
-      requestId: string;
-      delegation: { scope: { resources: unknown[] } };
-    };
-    expect(goalCreate).toHaveBeenCalledWith(
+    await waitFor(() => expect(goalRevise).toHaveBeenCalledOnce());
+    expect(goalCreate).toHaveBeenCalledOnce();
+    const createCall = goalCreate.mock.calls[0]![0] as Record<string, unknown>;
+    expect(createCall).toMatchObject({
+      workspaceId: WS,
+      intent: 'Build field guide',
+    });
+    expect(createCall).not.toHaveProperty('delegation');
+
+    // Second step uses the authoritative Goal ID returned by Core, never a Web-synthesized ID.
+    expect(goalRevise).toHaveBeenCalledWith(
       expect.objectContaining({
         workspaceId: WS,
+        threadId: GOAL_THREAD,
+        goalId: 'g_assigned_by_core',
         intent: 'Build field guide',
+        expectedRevision: 0,
         delegation: {
           rootCardId: null,
           scope: {
@@ -388,7 +406,7 @@ describe('Goal Web — Coordinator permission (#6)', () => {
                 kind: 'container',
                 container: {
                   kind: 'goal',
-                  id: `g_${submitted.requestId}`,
+                  id: 'g_assigned_by_core',
                   owner: { kind: 'workspace', workspaceId: WS },
                 },
               },
@@ -406,6 +424,174 @@ describe('Goal Web — Coordinator permission (#6)', () => {
         },
       })
     );
+    expect(await screen.findByText('Goal created route')).toBeVisible();
+  });
+
+  it('reuses the exact create requestId on repeat and opens the created Goal with a notice when the second permission step fails', async () => {
+    const user = userEvent.setup();
+    let currentView = baseView({
+      goal: {
+        ...baseView().goal!,
+        goalId: 'g_assigned_by_core',
+        intent: 'Build field guide',
+        intentRevision: 0,
+      },
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    });
+    const goalCreate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network error'))
+      .mockResolvedValueOnce(currentView);
+    const goalRevise = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
+      .mockImplementationOnce(async () => {
+        const granted = makeDelegation({
+          rootCardId: null,
+          actions: ['turn.run'],
+          agentIds: ['agent_pi'],
+          revision: 1,
+        });
+        currentView = {
+          ...currentView,
+          goal: {
+            ...currentView.goal!,
+            intentRevision: 1,
+            delegationRevision: 1,
+            intentHistory: [
+              ...currentView.goal!.intentHistory,
+              {
+                revision: 1,
+                intent: 'Build field guide',
+                actorId: OWNER,
+                at: AT,
+                commandRequestId: '00000000-0000-7000-8000-000000000099',
+                delegation: granted,
+              },
+            ],
+          },
+        };
+        return currentView;
+      });
+    const client = {
+      operations: {
+        'goal.create': goalCreate,
+        'goal.intent.revise': goalRevise,
+        'goal.read': vi.fn(async () => currentView),
+        'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
+        'caller.read': vi.fn(async () => ({
+          userId: OWNER,
+          credential: { kind: 'local' as const, scope: null },
+        })),
+        'thread.items': vi.fn(async () => ({ items: [], nextCursor: null })),
+        'thread.timeline': vi.fn(async () =>
+          ThreadTimelineResponseSchema.parse({
+            workspaceId: WS,
+            threadId: GOAL_THREAD,
+            view: 'runs',
+            runs: [],
+            items: [],
+            beforeCursor: null,
+            afterCursor: null,
+            itemWindow: null,
+            anchor: null,
+            catchUpAnchor: null,
+            digest: { lines: [], coverage: 'complete' },
+            restrictedReferences: false,
+          })
+        ),
+        'thread.dashboard': vi.fn(async () => ({
+          turns: [],
+          pendingRequests: [],
+          artifacts: [],
+          taskInputs: [],
+          participants: [],
+          thread: {
+            id: GOAL_THREAD,
+            owner: { kind: 'workspace', workspaceId: WS },
+            name: 'Build field guide',
+            preview: 'Build field guide',
+            status: 'active',
+            visibility: 'workspace',
+            entryPath: 'conversation',
+            createdAt: AT,
+            updatedAt: AT,
+          },
+          viewerUserId: OWNER,
+          workStatus: null,
+          composer: { disabled: true, defaultAgentId: null },
+          itemLog: { href: '/' },
+        })),
+        'attention.list': vi.fn(async () => ({ items: [] })),
+        'thread.read-state': vi.fn(async () => ({
+          scope: 'window',
+          readItemIds: [],
+          unreadItemIds: [],
+        })),
+      },
+    } as unknown as CoreClient;
+
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route path="/" element={<NewGoalDialog workspaceId={WS} />} />
+              <Route path="/w/:workspaceId/t/:threadId" element={<GoalScreen />} />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    await user.click(screen.getByRole('button', { name: 'New Goal' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New Goal' });
+    await user.type(within(dialog).getByLabelText('Goal intent'), 'Build field guide');
+    await user.click(
+      within(dialog).getByRole('checkbox', {
+        name: 'Give the Coordinator permission to start Workers now',
+      })
+    );
+    await user.click(await within(dialog).findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(
+      within(dialog).getByRole('checkbox', { name: /Start and continue Worker runs/ })
+    );
+
+    // First attempt fails at goal.create; retrying sends the exact same requestId (no second Goal).
+    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+    expect(await within(dialog).findByText("Couldn't create that Goal. Try again.")).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+
+    // Goal opens even though step 2 (goal.intent.revise) failed, and explains how to grant on page.
+    const permSection = await screen.findByRole('region', { name: 'Coordinator permission' });
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+    expect(goalCreate.mock.calls[0]![0]).toEqual(goalCreate.mock.calls[1]![0]);
+    expect(goalCreate.mock.calls[0]![0]).not.toHaveProperty('delegation');
+    expect(goalRevise).toHaveBeenCalledOnce();
+    expect(screen.getByText('No active permission')).toBeVisible();
+    expect(
+      within(permSection).getByText(
+        'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.'
+      )
+    ).toBeVisible();
+
+    // Person can grant permission directly on the opened Goal page and the notice clears.
+    await user.click(within(permSection).getByRole('button', { name: 'Grant permission' }));
+    await user.click(within(permSection).getByRole('radio', { name: 'Whole Goal' }));
+    await user.click(await within(permSection).findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(
+      within(permSection).getByRole('checkbox', { name: /Start and continue Worker runs/ })
+    );
+    await user.click(within(permSection).getByRole('button', { name: 'Save permission' }));
+
+    expect(await within(permSection).findByText('Coordinator permission granted.')).toBeVisible();
+    expect(
+      within(permSection).queryByText(/The Goal was created without Coordinator permission/)
+    ).toBeNull();
+    expect(goalCreate).toHaveBeenCalledTimes(2);
   });
 
   it('grants permission for one card by title, shows plain-English scope, detects concurrent changes without overwriting, and takes back in one step', async () => {

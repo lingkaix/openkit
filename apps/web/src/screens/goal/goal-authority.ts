@@ -284,16 +284,18 @@ export function buildDelegationProposal(input: {
   };
 }
 
+export const GOAL_CREATED_WITHOUT_PERMISSION_NOTICE =
+  'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.';
+
 /**
- * Adds the deterministic created Goal container (`g_${requestId}`, matching Core's `createdGoalIds`)
- * when an explicit permission is submitted on `goal.create`.
+ * Adds the authoritative Goal container using the `goalId` returned by Core on `goal.create`
+ * before submitting an initial permission through `goal.intent.revise`.
  */
-export function withCreatedGoalContainer(
+export function withGoalContainer(
   delegation: GoalDelegationProposal,
   workspaceId: string,
-  requestId: string
+  goalId: string
 ): GoalDelegationProposal {
-  const goalId = `g_${requestId}`;
   const alreadyIncluded = delegation.scope.resources.some(
     (resource) =>
       resource.kind === 'container' &&

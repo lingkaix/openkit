@@ -24,12 +24,9 @@ import {
   useSendTurn,
 } from '../screens/chat/data';
 import { classifySendFailure, sendFailureCopy } from '../screens/chat/timeline/degraded';
-import { useGoalWorkspaceAgents } from '../screens/goal/data';
+import { createGoalWithOptionalPermission, useGoalWorkspaceAgents } from '../screens/goal/data';
 import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
-import {
-  type GoalDelegationProposal,
-  withCreatedGoalContainer,
-} from '../screens/goal/goal-authority';
+import type { GoalDelegationProposal } from '../screens/goal/goal-authority';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -534,7 +531,8 @@ export function NewGoalDialog({
     readonly valid: boolean;
   }>({ enabled: false, delegation: undefined, valid: true });
   const [pickerKey, setPickerKey] = useState(0);
-  const requestSlot = useRef<{ signature: string; id: string } | null>(null);
+  const createSlot = useRef<{ signature: string; id: string } | null>(null);
+  const reviseSlot = useRef<{ signature: string; id: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [boundWorkspace, setBoundWorkspace] = useState(workspaceId);
@@ -546,7 +544,8 @@ export function NewGoalDialog({
     setError(null);
     setPending(false);
     setOwnOpen(false);
-    requestSlot.current = null;
+    createSlot.current = null;
+    reviseSlot.current = null;
   }
 
   const workspaceAgents = useGoalWorkspaceAgents(workspaceId, open);
@@ -585,26 +584,27 @@ export function NewGoalDialog({
     try {
       const baseDelegation =
         permission.enabled && permission.delegation ? permission.delegation : undefined;
-      const signature = JSON.stringify({
+      const createSignature = JSON.stringify({ workspaceId: origin, intent });
+      if (createSlot.current?.signature !== createSignature) {
+        createSlot.current = { signature: createSignature, id: crypto.randomUUID() };
+      }
+      const reviseSignature = JSON.stringify({
         workspaceId: origin,
         intent,
         delegation: baseDelegation,
       });
-      if (requestSlot.current?.signature !== signature) {
-        requestSlot.current = { signature, id: crypto.randomUUID() };
+      if (reviseSlot.current?.signature !== reviseSignature) {
+        reviseSlot.current = { signature: reviseSignature, id: crypto.randomUUID() };
       }
-      const requestId = requestSlot.current.id;
-      const delegation = baseDelegation
-        ? withCreatedGoalContainer(baseDelegation, origin, requestId)
-        : undefined;
-      const result = await client.operations['goal.create']({
+      const result = await createGoalWithOptionalPermission(client, {
         workspaceId: origin,
-        requestId,
         intent,
-        ...(delegation ? { delegation } : {}),
+        createRequestId: createSlot.current.id,
+        reviseRequestId: reviseSlot.current.id,
+        ...(baseDelegation ? { delegation: baseDelegation } : {}),
       });
       if (!stillHere(origin)) return;
-      const threadId = result.goal?.threadId;
+      const threadId = result.view.goal?.threadId;
       if (!threadId) {
         setError("Couldn't create that Goal. Try again.");
         return;
@@ -612,9 +612,14 @@ export function NewGoalDialog({
       setIntent('');
       setPermission({ enabled: false, delegation: undefined, valid: true });
       setPickerKey((key) => key + 1);
-      requestSlot.current = null;
+      createSlot.current = null;
+      reviseSlot.current = null;
       setOpen(false);
-      navigate(threadPath(origin, threadId), { state: threadRouteState('goal') });
+      navigate(threadPath(origin, threadId), {
+        state: result.permissionGrantFailed
+          ? { ...threadRouteState('goal'), permissionGrantFailed: true }
+          : threadRouteState('goal'),
+      });
     } catch {
       if (!stillHere(origin)) return;
       setError("Couldn't create that Goal. Try again.");

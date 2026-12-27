@@ -370,6 +370,7 @@ export function GoalPermissionSection({
   onSubmitDelegation,
   onRefresh,
   feedback,
+  initialNotice,
   conflictNotice,
   onClearFeedback,
 }: {
@@ -391,6 +392,7 @@ export function GoalPermissionSection({
   ) => void;
   readonly onRefresh: () => void;
   readonly feedback: string | null;
+  readonly initialNotice?: string | null;
   readonly conflictNotice: string | null;
   readonly onClearFeedback: () => void;
 }) {
@@ -549,6 +551,7 @@ export function GoalPermissionSection({
       </div>
 
       {feedback ? <InlineAlert variant="positive" message={feedback} /> : null}
+      {initialNotice ? <InlineAlert variant="notice" message={initialNotice} /> : null}
       {conflictNotice ? (
         <InlineAlert variant="notice" message={conflictNotice} onRetry={onRefresh} />
       ) : null}

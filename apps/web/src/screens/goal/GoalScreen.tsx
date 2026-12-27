@@ -32,6 +32,7 @@ import { looksLikeIdentifier } from '../chat/timeline/present';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import { anchorFromSearch, timelineJump } from '../chat/timeline/window';
 import {
+  useCreateGoal,
   useCurrentWorkspaceId,
   useGoalCommand,
   useGoalView,
@@ -40,7 +41,12 @@ import {
 } from './data';
 import { GoalCreatePermissionPicker, GoalPermissionSection } from './GoalPermissionPanel';
 import { BoardChangeProposalDetails, CompletionAcceptanceDetails } from './GoalProposalDetails';
-import { type GoalDelegationProposal, permissionStatusBadge } from './goal-authority';
+import {
+  activeCoordinatorPermission,
+  GOAL_CREATED_WITHOUT_PERMISSION_NOTICE,
+  type GoalDelegationProposal,
+  permissionStatusBadge,
+} from './goal-authority';
 import {
   computeProgress,
   descendantCardsOf,
@@ -663,6 +669,7 @@ export function GoalScreen() {
   const [searchParams, setSearchParams] = useSearchParams();
   const view = useGoalView(workspaceId, threadId);
   const command = useGoalCommand(workspaceId ?? '', threadId);
+  const createGoal = useCreateGoal(workspaceId ?? '', threadId);
   const connection = useConnection();
   const [intent, setIntent] = useState('');
   const [description, setDescription] = useState('');
@@ -744,7 +751,8 @@ export function GoalScreen() {
     focusGoalCard(cardAnchor);
   }, [cardAnchor, view.data]);
 
-  const disabled = connection.checking || connection.failed || command.isPending;
+  const disabled =
+    connection.checking || connection.failed || command.isPending || createGoal.isPending;
   if (!workspaceId || view.isLoading)
     return (
       <div aria-busy="true">
@@ -774,7 +782,21 @@ export function GoalScreen() {
         }
       />
     ) : null;
-  if (!goal)
+  if (!goal) {
+    const createError = createGoal.error ? (
+      <InlineAlert
+        message={
+          createGoal.error instanceof ApiCallError
+            ? `Goal command rejected: ${createGoal.error.code ?? createGoal.error.status}.`
+            : "Couldn't update this Goal."
+        }
+        onRetry={
+          disabled || !createGoal.variables
+            ? undefined
+            : () => createGoal.mutate(createGoal.variables!)
+        }
+      />
+    ) : null;
     return (
       <main className="mx-auto max-w-3xl space-y-4 px-6 py-8">
         <h1>Create Goal</h1>
@@ -788,28 +810,26 @@ export function GoalScreen() {
           disabled={disabled}
           onChange={handleCreatePermissionChange}
         />
-        {error}
+        {createError}
         <Button
           isDisabled={disabled || !intent.trim() || !createPermission.valid}
           onPress={() =>
-            command.mutate(
+            createGoal.mutate(
               {
-                operation: 'goal.create',
-                input: {
-                  workspaceId,
-                  intent,
-                  originThreadId: threadId,
-                  ...(createPermission.enabled && createPermission.delegation
-                    ? { delegation: createPermission.delegation }
-                    : {}),
-                },
+                intent,
+                ...(createPermission.enabled && createPermission.delegation
+                  ? { delegation: createPermission.delegation }
+                  : {}),
               },
               {
                 onSuccess: (result) => {
-                  if (result?.goal)
-                    void navigate(threadPath(workspaceId, result.goal.threadId), {
-                      state: threadRouteState('goal'),
+                  if (result.view.goal) {
+                    void navigate(threadPath(workspaceId, result.view.goal.threadId), {
+                      state: result.permissionGrantFailed
+                        ? { ...threadRouteState('goal'), permissionGrantFailed: true }
+                        : threadRouteState('goal'),
                     });
+                  }
                 },
               }
             )
@@ -819,10 +839,18 @@ export function GoalScreen() {
         </Button>
       </main>
     );
+  }
 
   const scope = { workspaceId, threadId: goal.threadId, goalId: goal.goalId };
   const closed = Boolean(goal.disposition);
   const writesDisabled = disabled || closed;
+  const routePermissionGrantFailed =
+    (location.state as { readonly permissionGrantFailed?: boolean } | null)
+      ?.permissionGrantFailed === true;
+  const permissionInitialNotice =
+    routePermissionGrantFailed && !activeCoordinatorPermission(goal) && !permissionFeedback
+      ? GOAL_CREATED_WITHOUT_PERMISSION_NOTICE
+      : null;
   const detailsWithheld =
     (data as GoalView & { readonly detailsWithheld?: boolean }).detailsWithheld === true;
   const mentionDeliveries = (
@@ -1127,6 +1155,7 @@ export function GoalScreen() {
           canManage={isResponsible && !closed}
           disabled={writesDisabled}
           feedback={permissionFeedback}
+          initialNotice={permissionInitialNotice}
           conflictNotice={permissionConflict}
           onClearFeedback={() => {
             setPermissionFeedback(null);

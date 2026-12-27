@@ -8,7 +8,11 @@ import { useCoreClient } from '../../app/core-client';
 import { accountGeneration } from '../account/generation';
 import { useAccountIdentity } from '../account/session';
 import { workspaceKeys } from '../workspace/data';
-import { type GoalAgentChoice, withCreatedGoalContainer } from './goal-authority';
+import {
+  type GoalAgentChoice,
+  type GoalDelegationProposal,
+  withGoalContainer,
+} from './goal-authority';
 
 export { useCurrentWorkspaceId } from '../chat/data';
 /** One server-owned, version-keyed Artifact Review projection. */
@@ -102,8 +106,106 @@ export function useGoalView(workspaceId: string | null, threadId: string) {
     refetchIntervalInBackground: false,
   });
 }
+export interface CreateGoalResult {
+  readonly view: GoalView;
+  readonly permissionGrantFailed: boolean;
+}
+
+/**
+ * Creates a Goal without delegation first so Core assigns the authoritative Goal ID, then applies
+ * any explicitly chosen Coordinator permission via `goal.intent.revise` using Core's returned ID.
+ * If the permission step fails, returns the created Goal view with `permissionGrantFailed: true`
+ * so the caller opens the Goal and directs the person to grant permission on the page.
+ */
+export async function createGoalWithOptionalPermission(
+  client: CoreClient,
+  input: {
+    readonly workspaceId: string;
+    readonly intent: string;
+    readonly originThreadId?: string;
+    readonly createRequestId: string;
+    readonly reviseRequestId: string;
+    readonly delegation?: GoalDelegationProposal;
+  }
+): Promise<CreateGoalResult> {
+  const created = await client.operations['goal.create']({
+    workspaceId: input.workspaceId,
+    requestId: input.createRequestId,
+    intent: input.intent,
+    ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
+  });
+  const goal = created.goal;
+  if (!goal || !input.delegation) {
+    return { view: created, permissionGrantFailed: false };
+  }
+  if (!goal.goalId) {
+    return { view: created, permissionGrantFailed: true };
+  }
+  try {
+    const revised = await client.operations['goal.intent.revise']({
+      workspaceId: input.workspaceId,
+      threadId: goal.threadId,
+      goalId: goal.goalId,
+      intent: goal.intent,
+      expectedRevision: goal.intentRevision,
+      delegation: withGoalContainer(input.delegation, input.workspaceId, goal.goalId),
+      requestId: input.reviseRequestId,
+    });
+    return { view: revised, permissionGrantFailed: false };
+  } catch {
+    return { view: created, permissionGrantFailed: true };
+  }
+}
+
+/** Two-step Goal creation with stable retry identity so repeats never create a second Goal. */
+export function useCreateGoal(workspaceId: string, originThreadId?: string) {
+  const client = useCoreClient();
+  const cache = useQueryClient();
+  const createSlot = useRef<{ signature: string; id: string } | null>(null);
+  const reviseSlot = useRef<{ signature: string; id: string } | null>(null);
+  return useMutation({
+    mutationFn: async (input: {
+      readonly intent: string;
+      readonly delegation?: GoalDelegationProposal;
+    }): Promise<CreateGoalResult> => {
+      const createSignature = JSON.stringify({
+        workspaceId,
+        intent: input.intent,
+        originThreadId,
+      });
+      if (createSlot.current?.signature !== createSignature) {
+        createSlot.current = { signature: createSignature, id: createRequestId() };
+      }
+      const reviseSignature = JSON.stringify({
+        workspaceId,
+        intent: input.intent,
+        originThreadId,
+        delegation: input.delegation,
+      });
+      if (reviseSlot.current?.signature !== reviseSignature) {
+        reviseSlot.current = { signature: reviseSignature, id: createRequestId() };
+      }
+      return createGoalWithOptionalPermission(client, {
+        workspaceId,
+        intent: input.intent,
+        ...(originThreadId ? { originThreadId } : {}),
+        createRequestId: createSlot.current.id,
+        reviseRequestId: reviseSlot.current.id,
+        ...(input.delegation ? { delegation: input.delegation } : {}),
+      });
+    },
+    onSuccess: (result) => {
+      createSlot.current = null;
+      reviseSlot.current = null;
+      if (result.view.goal) {
+        cache.setQueryData(goalKeys.view(workspaceId, result.view.goal.threadId), result.view);
+      }
+    },
+  });
+}
+
 type Command =
-  | Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read' | 'goal.graph'>
+  | Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read' | 'goal.graph' | 'goal.create'>
   | 'approval.respond';
 type GoalCommandInput = {
   [K in Command]: { operation: K; input: Omit<OperationInput<K>, 'requestId'> };
@@ -118,20 +220,10 @@ export function useGoalCommand(workspaceId: string, threadId: string) {
       const signature = JSON.stringify(command);
       if (pending.current?.signature !== signature)
         pending.current = { signature, requestId: createRequestId() };
-      const requestId = pending.current.requestId;
-      const payload =
-        command.operation === 'goal.create' && command.input.delegation
-          ? {
-              ...command.input,
-              delegation: withCreatedGoalContainer(
-                command.input.delegation,
-                command.input.workspaceId,
-                requestId
-              ),
-              requestId,
-            }
-          : { ...command.input, requestId };
-      const result = await client.operations[command.operation](payload as never);
+      const result = await client.operations[command.operation]({
+        ...command.input,
+        requestId: pending.current.requestId,
+      } as never);
       return command.operation === 'approval.respond' ? null : (result as GoalView);
     },
     onSuccess: (view) => {
