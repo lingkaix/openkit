@@ -3,7 +3,6 @@ import { z } from 'zod';
 
 const MCP_SERVER_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const MCP_SLOT_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
-const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const SDK_MANAGED_HTTP_HEADERS = new Set(['accept', 'content-type']);
 
@@ -97,11 +96,8 @@ export const WorkspaceMcpHttpCredentialSinkSchema = z.discriminatedUnion('kind',
   z.object({ kind: z.literal('query'), name: z.string().min(1).max(128) }).strict(),
 ]);
 
-/** Retained bindings also describe the original stdio environment slots. */
-export const WorkspaceMcpCredentialSinkSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('env'), name: z.string().regex(ENVIRONMENT_NAME) }).strict(),
-  ...WorkspaceMcpHttpCredentialSinkSchema.options,
-]);
+/** Credential destinations for managed HTTP MCP connections. */
+export const WorkspaceMcpCredentialSinkSchema = WorkspaceMcpHttpCredentialSinkSchema;
 
 /** One logical Vault grant binding for an MCP transport sink. */
 export const WorkspaceMcpCredentialBindingSchema = z

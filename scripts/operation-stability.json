@@ -5,6 +5,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "action.connector-check": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "action.describe": {
       "stability": "release-coupled",
       "state": "active"
@@ -81,7 +85,7 @@
     "administration.server-mcp-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:f964caa494e9f9cc6c83fd371824494671155669367ce7dd43de3fab7361780f"
+      "digest": "sha256:2784dad8bb7db28138b83fca80235346fe90aa2a721361c6262079ab817b7641"
     },
     "administration.server-mcp-remove": {
       "stability": "release-coupled",

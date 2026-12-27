@@ -3,7 +3,11 @@ import type {
   OperationInput,
   SERVER_MCP_OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import type { ConnectorSelection } from '@openkit/config-schema/action-declaration';
+import {
+  type ConnectorSelection,
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
+} from '@openkit/config-schema/action-declaration';
 import { z } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
@@ -52,7 +56,10 @@ import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
-import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
+import {
+  generalConnectorCapability,
+  isPersonActionGrantEligible,
+} from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -113,9 +120,72 @@ export function createServerMcpOperationImplementations(
   ) => readServerCatalogOffMain(root(), context.caller, context.signal, options);
 
   async function canSelectServerConnector(selection: ConnectorSelection): Promise<boolean> {
-    const vault = dependencies.vaultUnlockState?.backend();
-    if (!vault || selection.owner.kind !== 'server') return false;
+    if (selection.owner.kind !== 'server') return false;
     const dataRoot = root();
+    if (
+      isGeneralConnectorDeclaration(selection.version.declaration) &&
+      isGeneralConnectorConnection(selection.connection)
+    ) {
+      const auth = selection.version.declaration.authentication;
+      if (auth.kind === 'none') return true;
+      const vault = dependencies.vaultUnlockState?.backend();
+      if (!vault) return false;
+      const conn = selection.connection;
+      for (const audience of ['people', 'workers'] as const) {
+        const enabled = audience === 'people' ? conn.audiences.people : conn.audiences.workers;
+        if (!enabled) continue;
+        const grantId =
+          audience === 'people' ? conn.grants.people?.secret : conn.grants.workers?.secret;
+        if (!grantId) return false;
+        const grant = await getVaultGrantOffMain(dataRoot, { ownerScope: 'server' }, grantId);
+        const expectedCapability = generalConnectorCapability({
+          scope: selection.owner,
+          entryId: selection.entryId,
+          versionDigest: selection.version.digest,
+          endpoint: conn.endpoint,
+          accountId: conn.accountId,
+          workspaceIds: conn.workspaceIds,
+          audience,
+          headerName: auth.headerName,
+          scheme: auth.scheme,
+        });
+        if (
+          !isServerMcpGrant(grant) ||
+          grant.issuance !== 'target' ||
+          grant.status !== 'active' ||
+          grant.targetAgentId !== null ||
+          grant.targetLaunchId !== null ||
+          grant.targetCapabilityId !== expectedCapability
+        ) {
+          return false;
+        }
+        if (grant.expiresAt !== null) {
+          const expiry = Date.parse(grant.expiresAt);
+          if (
+            !Number.isFinite(expiry) ||
+            expiry <= Date.now() ||
+            new Date(expiry).toISOString() !== grant.expiresAt
+          ) {
+            return false;
+          }
+        }
+        const reference = await getVaultReferenceOffMain(
+          dataRoot,
+          { ownerScope: 'server' },
+          grant.vaultReferenceId
+        );
+        if (!reference || !isActiveServerMcpReference(vault, reference)) return false;
+      }
+      return true;
+    }
+    if (
+      isGeneralConnectorDeclaration(selection.version.declaration) ||
+      isGeneralConnectorConnection(selection.connection)
+    ) {
+      return false;
+    }
+    const vault = dependencies.vaultUnlockState?.backend();
+    if (!vault) return false;
     const { grants, ...connection } = selection.connection;
     const references = new Set<string>();
     for (const slot of ['appKey', 'secretKey'] as const) {
@@ -596,7 +666,6 @@ export function createServerMcpOperationImplementations(
           if (selected?.availability !== 'available') {
             throw new CatalogNotFoundError('Server MCP entry not found.');
           }
-          if (selected.inactive) throw new CatalogForbiddenError(selected.inactive.instruction);
           const previous = catalog.mcp.bindings.find((item) => item.entryId === input.mcpId);
           const entry = catalog.mcp.entries.find((item) => item.id === input.mcpId);
           const version = catalog.mcp.versions.find(

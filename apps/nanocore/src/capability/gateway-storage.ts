@@ -1,6 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { TimelineRunEntry } from '@openkit/app-api-schemas';
-import { CatalogScopeSchema } from '@openkit/config-schema/action-declaration';
+import {
+  ActionIdSchema,
+  CatalogScopeSchema,
+  ConnectorDigestSchema,
+  ConnectorIdSchema,
+} from '@openkit/config-schema/action-declaration';
 import {
   WorkspaceMcpServerIdSchema,
   WorkspaceMcpToolNameSchema,
@@ -81,13 +86,21 @@ export const ACTION_RECEIPT_EXTENSION_KEY = 'openkit.action/receipt' as const;
 /** Maximum UTF-8 serialized bytes kept for an external MCP Action write result inside the receipt. */
 export const ACTION_RECEIPT_RESULT_MAX_BYTES = 16 * 1024;
 
-/** Exact MCP Action target key recorded in a unified write receipt. */
-export const ActionReceiptTargetKeySchema = z.strictObject({
-  origin: z.literal('mcp'),
-  scope: CatalogScopeSchema,
-  serverId: WorkspaceMcpServerIdSchema,
-  toolName: WorkspaceMcpToolNameSchema,
-});
+/** Exact external Action target key recorded in a unified write receipt (MCP tool or HTTP connector). */
+export const ActionReceiptTargetKeySchema = z.discriminatedUnion('origin', [
+  z.strictObject({
+    origin: z.literal('mcp'),
+    scope: CatalogScopeSchema,
+    serverId: WorkspaceMcpServerIdSchema,
+    toolName: WorkspaceMcpToolNameSchema,
+  }),
+  z.strictObject({
+    origin: z.literal('connector'),
+    scope: CatalogScopeSchema,
+    entryId: ConnectorIdSchema,
+    actionId: ActionIdSchema,
+  }),
+]);
 
 function checkActionReceiptResultInvariants(
   receipt: {
@@ -117,6 +130,8 @@ export const ActionReceiptExtensionSchema = z
     actorRef: ActorRefSchema,
     argumentsDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     targetKey: ActionReceiptTargetKeySchema,
+    version: ConnectorDigestSchema.optional(),
+    bindingRevision: z.int().nonnegative().optional(),
     result: z.json().optional(),
     resultOmitted: z.literal(true).optional(),
     resultOmittedReason: z.literal('result_too_large').optional(),
@@ -141,6 +156,8 @@ const ActionReceiptExtensionReaderSchema = z
     actorRef: ActorRefSchema,
     argumentsDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     targetKey: ActionReceiptTargetKeySchema,
+    version: ConnectorDigestSchema.optional(),
+    bindingRevision: z.int().nonnegative().optional(),
     result: z.json().optional(),
     resultOmitted: z.literal(true).optional(),
     resultOmittedReason: z.literal('result_too_large').optional(),
