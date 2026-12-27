@@ -1466,7 +1466,7 @@ const WORKSPACE_RESTORE_COMMAND = {
   confirmedChoice: WorkspaceRestoreCanonicalChoiceSchema.optional(),
 };
 
-const workspaceRestoreCommand = ({
+export const workspaceRestoreCommand = ({
   workspaceId,
   backupId,
   acknowledgeLostSafety,
@@ -7021,6 +7021,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           w1: z
             .strictObject({
               originalKey: z.string(),
+              matchesAdmission: z.boolean(),
               fromGeneration: z.number().int().positive(),
               toGeneration: z.number().int().positive(),
               toRevision: z.number().int().positive(),
@@ -7223,6 +7224,61 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         return request.success ? request.data : null;
       };
       const w7Actor = w7Intent?.actor as { readonly id?: unknown } | undefined;
+      const request = selection || restoreOriginalKey ? readRequest() : null;
+      // The W1 original survives receipt expiry. A present receipt must agree with it.
+      const matchesAdmission = () => {
+        if (!request || !w7Intent || !w1Intent || !w1Row || !w7Row) return false;
+        const { requestedBy, requestId, inputHash } = request;
+        const expectedKey = workspaceRestoreW7OriginalKey(workspaceId, requestedBy, requestId);
+        if (
+          w7Row.original_key !== expectedKey ||
+          w1Intent.restoreOriginalKey !== expectedKey ||
+          w1Intent.requestId !== requestId ||
+          (w1Intent.actor as { id?: unknown } | undefined)?.id !== requestedBy ||
+          w1Intent.inputHash !== inputHash ||
+          w1Intent.subjectId !== workspaceId ||
+          w7Intent.subjectId !== workspaceId ||
+          w1Intent.sourceBackupId !== w7Intent.sourceBackupId ||
+          w1Intent.sourceManifestDigest !== request.sourceManifestDigest ||
+          w1Intent.preservationBackupId !== w7Intent.preservationBackupId ||
+          w1Intent.fromGeneration !== w7Intent.fromGeneration ||
+          typeof w1Intent.fromGeneration !== 'number' ||
+          w1Intent.toGeneration !== w1Intent.fromGeneration + 1 ||
+          typeof w7Intent.toRevision !== 'number' ||
+          w1Intent.fromRevision !== w7Intent.toRevision ||
+          w1Intent.w7Revision !== w7Intent.toRevision ||
+          w1Intent.toRevision !== w7Intent.toRevision + 1 ||
+          w1Row.original_key !==
+            workspaceRestoreW1OriginalKey(
+              workspaceId,
+              w1Intent.toGeneration,
+              requestedBy,
+              requestId
+            ) ||
+          !SealedBackupDigestSchema.safeParse(w1Intent.placedInventoryDigest).success
+        )
+          return false;
+        const key = storageIdempotencyKey('workspace.restore', requestId, {
+          workspaceId,
+          actorId: requestedBy,
+        });
+        const receipt = ctx.tx.get<{
+          input_hash: string;
+          command_name: string;
+          response_kind: string;
+          response_id: string;
+        }>(
+          'SELECT input_hash,command_name,response_kind,response_id FROM idempotency_requests WHERE request_key=?',
+          key
+        );
+        return (
+          !receipt ||
+          (receipt.command_name === 'workspace.restore' &&
+            receipt.response_kind === 'workspace_registry' &&
+            receipt.response_id === workspaceId &&
+            receipt.input_hash === inputHash)
+        );
+      };
       const w1FinishedBy = w1Intent?.finishedBy as
         | { readonly id?: unknown; readonly requestId?: unknown }
         | undefined;
@@ -7262,7 +7318,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
                   typeof w7Intent.preservationBackupId === 'string'
                     ? w7Intent.preservationBackupId
                     : null,
-                request: selection || restoreOriginalKey ? readRequest() : null,
+                request,
               }
             : null,
         w1:
@@ -7272,6 +7328,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           typeof w1Intent?.toRevision === 'number'
             ? {
                 originalKey: w1Row.original_key,
+                matchesAdmission: matchesAdmission(),
                 fromGeneration: w1Intent.fromGeneration,
                 toGeneration: w1Intent.toGeneration,
                 toRevision: w1Intent.toRevision,
@@ -8246,6 +8303,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         throw refusal('recovery_required', 'workspace-restore-w7-missing', 'execute');
       }
       const w7Intent = JSON.parse(w7OriginalRow.intent_json) as {
+        readonly inputHash?: unknown;
         readonly toRevision?: unknown;
         readonly fromGeneration?: unknown;
         readonly sourceBackupId?: unknown;
@@ -8449,6 +8507,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
       }
       const restoreInputHash = sha256CanonicalJson(workspaceRestoreCommand(activate));
+      if (w7Intent.inputHash !== restoreInputHash)
+        throw refusal('conflict', 'workspace-restore-admission-changed', 'execute');
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',

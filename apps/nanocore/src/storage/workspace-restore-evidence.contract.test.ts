@@ -779,6 +779,78 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(holds.currentGeneration).toBe(2);
   });
 
+  it('A-IDN-22: proves Jo and Lee at W1 across a restart, not from later Server Users or a mismatched receipt', async () => {
+    const fx = await createRestoreFixture();
+    const { dataRoot, workspaceId, caller1: caller, member1: jo, newcomer: lee } = fx;
+    async function joinMember(userId: string, removed?: string) {
+      await shutdownAllCoreStorageClients({ drain: true });
+      const database = new Database(fx.liveDbPath(1));
+      try {
+        const now = new Date().toISOString();
+        if (removed) {
+          expect(
+            database
+              .prepare(
+                "UPDATE workspace_members SET status='removed', removed_at=? WHERE workspace_id=? AND user_id=?"
+              )
+              .run(now, workspaceId, removed).changes
+          ).toBe(1);
+        }
+        database
+          .prepare(
+            "INSERT INTO workspace_members (workspace_id,user_id,status,joined_at,revision,created_at,updated_at) VALUES (?,?,'active',?,1,?,?)"
+          )
+          .run(workspaceId, userId, now, now, now);
+      } finally {
+        database.close();
+      }
+    }
+    await joinMember(jo);
+    const target = { caller, workspaceId, backupId: await fx.backupNow() };
+    await joinMember(lee, jo);
+    await fx.archiveNow();
+    const reviewed = await inspectWorkspaceRestoreComparison(dataRoot, target);
+    const requestId = randomUUID();
+    const { attemptKey } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...target,
+      requestId,
+      confirmedChoice: reviewed.canonicalChoice!,
+    });
+    const inspect = () =>
+      inspectWorkspaceRestoreAttemptInventories(dataRoot, { caller, ...attemptKey });
+    await shutdownAllCoreStorageClients({ drain: true });
+    await shutdownFileWorker();
+    const core = new Database(coreDbPath(dataRoot));
+    try {
+      expect(core.prepare("UPDATE users SET status='disabled' WHERE id=?").run(jo).changes).toBe(1);
+    } finally {
+      core.close();
+    }
+    expect((await inspect()).effectiveAccess).toEqual({
+      resultingActiveMemberIds: [fx.admin1, jo].sort(),
+      gainedMemberIds: [jo],
+      lostMemberIds: [lee],
+    });
+    await shutdownAllCoreStorageClients({ drain: true });
+    const altered = new Database(coreDbPath(dataRoot));
+    try {
+      expect(
+        altered
+          .prepare(
+            "UPDATE idempotency_requests SET input_hash=? WHERE command_name='workspace.restore' AND request_id=?"
+          )
+          .run(sha256CanonicalJson({}), requestId).changes
+      ).toBe(1);
+    } finally {
+      altered.close();
+    }
+    expect(await inspect()).toMatchObject({
+      source: { status: 'verified' },
+      predecessor: { status: 'verified' },
+      effectiveAccess: null,
+    });
+  });
+
   it('reports exact stopped attempt evidence across restart after an interrupted switch and transitions to abandoned after reversal', async () => {
     const fx = await createRestoreFixture();
     const { dataRoot, workspaceId, caller1 } = fx;

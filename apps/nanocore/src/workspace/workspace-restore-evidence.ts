@@ -24,6 +24,7 @@ import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type WorkspaceRestoreCanonicalChoice,
+  workspaceRestoreCommand,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -329,6 +330,11 @@ export interface WorkspaceRestoreAttemptInventories {
   };
   readonly source: WorkspaceHistoricalSideInventory;
   readonly predecessor: WorkspaceHistoricalSideInventory;
+  readonly effectiveAccess: {
+    readonly resultingActiveMemberIds: readonly string[];
+    readonly gainedMemberIds: readonly string[] | null;
+    readonly lostMemberIds: readonly string[] | null;
+  } | null;
   readonly vaultChanges: ReturnType<typeof vaultChanges>;
 }
 
@@ -382,6 +388,121 @@ function vaultChanges(backup: WorkspaceInventorySnapshot, live: WorkspaceInvento
     rotatedAfterCaptureReferenceIds,
     withdrawnAfterCaptureReferenceIds,
   };
+}
+
+type VerifiedSide = Extract<WorkspaceHistoricalSideInventory, { status: 'verified' }>;
+const unknownChannelState = {
+  sourceRefused: 'unknown' as const,
+  liveRefused: 'unknown' as const,
+  effectiveRefused: true,
+  addedRefusal: false,
+} as const;
+
+function comparisonFacts(
+  backup: VerifiedSide,
+  live: WorkspaceInventorySnapshot,
+  liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'],
+  channelFact: Awaited<ReturnType<WorkspaceRestoreChannelRefusalProvider>>,
+  hasChannelEvidence: boolean
+) {
+  const vaultHistoryUnreadable =
+    !live.readable ||
+    live.unreadableFamilies.includes('Vault history') ||
+    liveDamage.failedChecks.includes('Vault history');
+
+  const resets: WorkspaceRestoreResetFacts = {
+    stage: 'planned',
+    schedules: {
+      status: backup.inventory.readable ? 'planned' : 'unknown',
+      activeScheduleIdsToPause: backup.inventory.schedules
+        .filter((s) => s.status === 'active')
+        .map((s) => s.scheduleId),
+    },
+    inFlightWork: {
+      status: backup.inventory.readable ? 'planned' : 'unknown',
+      interruptedTurnIds: backup.inventory.inFlightWork.unfinishedTurnIds,
+      unknownEffectTurnIds: backup.inventory.inFlightWork.unknownEffectTurnIds,
+      unknownEffectsNote:
+        'Restore interrupts captured in-flight work without replay; external calls sent before capture or after capture cannot be proved unsent from local backup bytes alone.',
+    },
+    toolsAndConnectors: {
+      status:
+        backup.inventory.settings.catalogRevision !== null &&
+        !backup.inventory.unreadableFamilies.includes('catalog')
+          ? 'planned'
+          : 'unknown',
+      targetsToDisable: backup.inventory.settings.enabledSupplyTargets,
+    },
+    vaultGrants: {
+      status: backup.inventory.readable ? 'planned' : 'unknown',
+      activeGrantCountToEnd: live.readable
+        ? live.vaultMetadata.activeGrantIds.length +
+          backup.inventory.vaultMetadata.activeGrantIds.length
+        : null,
+      requiresOwnerReview: vaultHistoryUnreadable,
+      unknownSince: vaultHistoryUnreadable ? backup.capturedAt : null,
+    },
+    channelRefusal: {
+      status: hasChannelEvidence ? 'planned' : 'unknown',
+      ...channelFact,
+      reconnectRequiresPerson: true,
+    },
+  };
+
+  const unknowns: string[] = [];
+  if (backup.omittedVolumes.length > 0) {
+    unknowns.push(
+      `Worker retained volumes are outside the backup and may hold older or newer files: ${backup.omittedVolumes.join(', ')}.`
+    );
+  }
+  if (backup.lostWorkerFiles.length > 0) {
+    unknowns.push(
+      `${backup.lostWorkerFiles.length} kept Worker file(s) were already missing or damaged at capture and will not return.`
+    );
+  }
+  if (!live.readable) {
+    unknowns.push(
+      'The live Workspace database cannot be read, so later changes, access differences, masks, and Vault withdrawals after capture are unknown.'
+    );
+  } else if (live.unreadableFamilies.length > 0) {
+    unknowns.push(
+      `Some live Workspace records could not be read (${live.unreadableFamilies.join(', ')}), so differences in those records are unknown.`
+    );
+  }
+  if (!hasChannelEvidence) {
+    unknowns.push(
+      'Channel refusal state was not supplied to this read-only comparison; Channels stay blocked until the Channels owner confirms.'
+    );
+  }
+
+  const coverage: WorkspaceRestoreCoverageFacts = {
+    omittedVolumes: backup.omittedVolumes,
+    omittedProjections: backup.omittedProjections,
+    lostWorkerFiles: backup.lostWorkerFiles,
+    externalDependencies: [
+      {
+        kind: 'vault',
+        reference: 'workspace-vault',
+        availability: 'encrypted-without-key',
+      },
+      {
+        kind: 'channels',
+        reference: 'channel-connections',
+        availability: 'excluded',
+      },
+      ...backup.omittedVolumes.map((volumeRef) => ({
+        kind: 'worker-volume' as const,
+        reference: volumeRef,
+        availability: 'omitted' as const,
+      })),
+    ],
+    backupUnreadableFamilies: backup.inventory.unreadableFamilies,
+    liveUnreadableFamilies: live.unreadableFamilies,
+    liveDamage,
+    unknowns,
+  };
+
+  return { coverage, resets };
 }
 
 export function buildWorkspaceRestoreCanonicalChoice(input: {
@@ -657,109 +778,15 @@ async function compareClosedWorkspace(
           workspaceId: input.workspaceId,
           backupId: input.backupId,
         })
-      : {
-          sourceRefused: 'unknown' as const,
-          liveRefused: 'unknown' as const,
-          effectiveRefused: true,
-          addedRefusal: false,
-        };
+      : unknownChannelState;
 
-    const vaultHistoryUnreadable =
-      !live.readable ||
-      live.unreadableFamilies.includes('Vault history') ||
-      liveDamage.failedChecks.includes('Vault history');
-
-    const resets: WorkspaceRestoreResetFacts = {
-      stage: 'planned',
-      schedules: {
-        status: backup.inventory.readable ? 'planned' : 'unknown',
-        activeScheduleIdsToPause: backup.inventory.schedules
-          .filter((s) => s.status === 'active')
-          .map((s) => s.scheduleId),
-      },
-      inFlightWork: {
-        status: backup.inventory.readable ? 'planned' : 'unknown',
-        interruptedTurnIds: backup.inventory.inFlightWork.unfinishedTurnIds,
-        unknownEffectTurnIds: backup.inventory.inFlightWork.unknownEffectTurnIds,
-        unknownEffectsNote:
-          'Restore interrupts captured in-flight work without replay; external calls sent before capture or after capture cannot be proved unsent from local backup bytes alone.',
-      },
-      toolsAndConnectors: {
-        status:
-          backup.inventory.settings.catalogRevision !== null &&
-          !backup.inventory.unreadableFamilies.includes('catalog')
-            ? 'planned'
-            : 'unknown',
-        targetsToDisable: backup.inventory.settings.enabledSupplyTargets,
-      },
-      vaultGrants: {
-        status: backup.inventory.readable ? 'planned' : 'unknown',
-        activeGrantCountToEnd: live.readable
-          ? live.vaultMetadata.activeGrantIds.length +
-            backup.inventory.vaultMetadata.activeGrantIds.length
-          : null,
-        requiresOwnerReview: vaultHistoryUnreadable,
-        unknownSince: vaultHistoryUnreadable ? backup.capturedAt : null,
-      },
-      channelRefusal: {
-        status: input.channelRefusalProvider ? 'planned' : 'unknown',
-        ...channelFact,
-        reconnectRequiresPerson: true,
-      },
-    };
-
-    const unknowns: string[] = [];
-    if (backup.omittedVolumes.length > 0) {
-      unknowns.push(
-        `Worker retained volumes are outside the backup and may hold older or newer files: ${backup.omittedVolumes.join(', ')}.`
-      );
-    }
-    if (backup.lostWorkerFiles.length > 0) {
-      unknowns.push(
-        `${backup.lostWorkerFiles.length} kept Worker file(s) were already missing or damaged at capture and will not return.`
-      );
-    }
-    if (!live.readable) {
-      unknowns.push(
-        'The live Workspace database cannot be read, so later changes, access differences, masks, and Vault withdrawals after capture are unknown.'
-      );
-    } else if (live.unreadableFamilies.length > 0) {
-      unknowns.push(
-        `Some live Workspace records could not be read (${live.unreadableFamilies.join(', ')}), so differences in those records are unknown.`
-      );
-    }
-    if (!input.channelRefusalProvider) {
-      unknowns.push(
-        'Channel refusal state was not supplied to this read-only comparison; Channels stay blocked until the Channels owner confirms.'
-      );
-    }
-
-    const coverage: WorkspaceRestoreCoverageFacts = {
-      omittedVolumes: backup.omittedVolumes,
-      omittedProjections: backup.omittedProjections,
-      lostWorkerFiles: backup.lostWorkerFiles,
-      externalDependencies: [
-        {
-          kind: 'vault',
-          reference: 'workspace-vault',
-          availability: 'encrypted-without-key',
-        },
-        {
-          kind: 'channels',
-          reference: 'channel-connections',
-          availability: 'excluded',
-        },
-        ...backup.omittedVolumes.map((volumeRef) => ({
-          kind: 'worker-volume' as const,
-          reference: volumeRef,
-          availability: 'omitted' as const,
-        })),
-      ],
-      backupUnreadableFamilies: backup.inventory.unreadableFamilies,
-      liveUnreadableFamilies: live.unreadableFamilies,
+    const { coverage, resets } = comparisonFacts(
+      backup,
+      live,
       liveDamage,
-      unknowns,
-    };
+      channelFact,
+      !!input.channelRefusalProvider
+    );
 
     const blockers: WorkspaceRestoreBlocker[] = [...access.blockingIssues];
     if (backup.asFound || (backup.purpose !== 'backup' && backup.purpose !== 'preservation')) {
@@ -1067,6 +1094,99 @@ export async function inspectWorkspaceRestoreAttempt(
 }
 
 /**
+ * Prove only the direct membership change between two sound sides. The one common active
+ * member is the only possible unchanged owner in this case. Never consult today's Server
+ * Users or Policy. Any other authority outcome, missing field or old command stays unknown.
+ */
+function provedDirectAccess(
+  workspaceId: string,
+  source: VerifiedSide,
+  predecessor: VerifiedSide,
+  admission: { fromGeneration: number; fromRevision: number; inputHash: string }
+): WorkspaceRestoreAttemptInventories['effectiveAccess'] {
+  const backup = source.inventory;
+  const live = predecessor.inventory;
+  if (
+    !backup.readable ||
+    !live.readable ||
+    [backup, live].some((side) => side.unreadableFamilies.includes('members and invitations'))
+  )
+    return null;
+  const active = (side: WorkspaceInventorySnapshot) =>
+    new Set(
+      side.membership.members.filter((row) => row.status === 'active').map((row) => row.userId)
+    );
+  const before = active(live);
+  const after = active(backup);
+  const retainedUserIds = [...after].filter((id) => before.has(id));
+  if (retainedUserIds.length !== 1 || after.size !== backup.membership.members.length) return null;
+  const ownerUserId = retainedUserIds[0]!;
+  const gainedUserIds = [...after].filter((id) => !before.has(id)).sort();
+  const lostUserIds = [...before].filter((id) => !after.has(id)).sort();
+  // Check this single proposition against the complete, actor-bound command. W1 also
+  // checked the staged authority projection against this digest before publication.
+  const direct: JoinedWorkspaceRestoreAccessProjection['authorityProjection'] = {
+    scope: 'workspace',
+    workspaceId,
+    status: 'allowed',
+    blockingIssues: [],
+    ownerTransfer: { ownerUserId, presentAtCapture: true, activeAtCapture: true },
+    resultingMembers: backup.membership.members.map((member) => ({
+      userId: member.userId,
+      membershipId: member.membershipId,
+      capturedStatus: member.status,
+      currentServerUserStatus: 'active',
+      isRegistryOwner: member.userId === ownerUserId,
+      effectiveAccess: true,
+    })),
+    accessDiff: { gainedUserIds, lostUserIds, retainedUserIds },
+    revokedPendingInvitationIds: backup.membership.invitations
+      .filter((inv) => inv.status === 'pending')
+      .map((inv) => inv.invitationId)
+      .sort(),
+    managedAudiences: [],
+  };
+  const facts = comparisonFacts(
+    source,
+    live,
+    {
+      status: 'clean',
+      damaged: false,
+      damageDigest: null,
+      failedChecks: [],
+      inspectionFailureReason: null,
+    },
+    unknownChannelState,
+    false
+  );
+  const confirmedChoice = buildWorkspaceRestoreCanonicalChoice({
+    workspaceId,
+    backupId: source.backupId,
+    sourceManifestDigest: source.manifestDigest,
+    backupCapturedAt: source.capturedAt,
+    targetGeneration: admission.fromGeneration,
+    targetRegistryRevision: admission.fromRevision,
+    predecessorStatus: 'sound',
+    backupInventory: backup,
+    liveInventory: live,
+    accessChangesDigest: `sha256:${sha256CanonicalJson(direct)}`,
+    ...facts,
+  });
+  const command = workspaceRestoreCommand({
+    workspaceId,
+    backupId: source.backupId,
+    acknowledgeLostSafety: true,
+    confirmedChoice,
+  });
+  if (sha256CanonicalJson(command) !== admission.inputHash) return null;
+  return {
+    resultingActiveMemberIds: [...after].sort(),
+    gainedMemberIds: gainedUserIds,
+    lostMemberIds: lostUserIds,
+  };
+}
+
+/**
  * Fact 4 public historical inventory read for one exact `(workspaceId, restoreOriginalKey, w7Revision)`
  * restore attempt. Independently verifies and extracts both the source backup and the kept
  * predecessor against their recorded identities and digests, separating `gone`, `damaged`,
@@ -1176,6 +1296,20 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         },
         source,
         predecessor,
+        effectiveAccess:
+          w1?.matchesAdmission &&
+          !lookup.w2 &&
+          w7.request &&
+          !w7.request.acceptDamagedState &&
+          w7.fromRevision !== null &&
+          source.status === 'verified' &&
+          predecessor.status === 'verified'
+            ? provedDirectAccess(workspaceId, source, predecessor, {
+                fromGeneration: w7.fromGeneration,
+                fromRevision: w7.fromRevision,
+                inputHash: w7.request.inputHash,
+              })
+            : null,
         vaultChanges:
           source.status === 'verified' && predecessor.status === 'verified'
             ? vaultChanges(source.inventory, predecessor.inventory)
