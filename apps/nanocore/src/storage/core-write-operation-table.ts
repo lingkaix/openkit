@@ -725,9 +725,15 @@ export function defineOwnerStorageOperations<
         'vault.grant.create',
         'vault.grant.narrow',
       ].includes(spec.op);
+    const grantCommand =
+      owner === 'Vault' &&
+      spec.kind === 'write' &&
+      spec.receipt.mode === 'required' &&
+      spec.op === 'vault.grant.create-command';
     if (
       spec.readsCore &&
       !isVaultDecision &&
+      !grantCommand &&
       (spec.families.length !== 1 || !['workspace', 'nanohost'].includes(spec.families[0]))
     ) {
       throw new Error(
@@ -740,6 +746,7 @@ export function defineOwnerStorageOperations<
     if (
       spec.readsOwnerOf &&
       !isVaultDecision &&
+      !grantCommand &&
       (spec.families.length !== 1 || spec.families[0] !== 'core')
     ) {
       throw new Error(`Only a Core operation reads a record owner as well, not "${spec.op}".`);

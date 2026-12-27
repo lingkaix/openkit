@@ -10,6 +10,7 @@ import {
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
@@ -24,7 +25,9 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
+  type EarlierRequest,
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
@@ -32,6 +35,7 @@ import {
   type StorageWriteContext,
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
+  storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
 import {
   assertActorIsCaller,
@@ -135,7 +139,7 @@ export interface VaultHomesInventory {
   readonly userIds: readonly string[];
 }
 
-function isUuidV7EntityId(prefix: 'grant', value: string): boolean {
+function isUuidV7EntityId(prefix: 'grant' | 'vault', value: string): boolean {
   return isEntityId(prefix, value) && value.split('_')[1]?.[14] === '7';
 }
 
@@ -199,6 +203,17 @@ const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
+
+const creationIdentity = {
+  caller: StorageCallerSchema,
+  actor: ActorRefSchema,
+  requestId: z.uuid(),
+};
+const ReferenceCommand = ReferenceCreateInputSchema.omit({ login: true, now: true }).extend({
+  ...creationIdentity,
+  sealed: StoredMaterialSchema.optional(),
+});
+type ReferenceCommandInput = z.infer<typeof ReferenceCommand>;
 
 const ReferenceAdvanceInputSchema = VaultOwnerTargetSchema.extend({
   actor: ActorRefSchema.optional(),
@@ -1075,9 +1090,10 @@ function commandActorId(payload: {
 }
 
 const ShareCreate = z.strictObject({
+  ...creationIdentity,
   userId: UserIdSchema,
   workspaceId: WorkspaceIdSchema,
-  shareId: z.uuid(),
+  shareId: z.union([z.uuid(), z.literal('pending')]),
   referenceId: VaultReferenceIdSchema,
   audience: z.enum(['own-work', 'workspace']),
   workersMayHold: z.boolean(),
@@ -1227,10 +1243,12 @@ const shareAnswer = {
 function insertGrantRecordInTx(
   ctx: StorageWriteContext,
   payload: Omit<z.infer<typeof GrantCreateInputSchema>, 'grantId'>,
-  grantId: string
+  grantId: string,
+  creation?: CreationProof
 ): VaultGrantRecord {
   const existing = readVaultGrantInTx(ctx.tx, payload, grantId);
   if (existing) {
+    if (creation) refuse('recovery_required', 'creation-collision');
     assertGrantMatchesCreatePayload(existing, payload);
     return existing;
   }
@@ -1302,8 +1320,9 @@ function insertGrantRecordInTx(
       field,
       destination,
       connection_id,
-      share_id
-    ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
+      share_id,
+      creation_request_json
+    ) VALUES (?, ?, 'target', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)`,
           writeRetainedV1({}).schemaVersion,
           grantId,
           payload.vaultReferenceId,
@@ -1323,7 +1342,8 @@ function insertGrantRecordInTx(
           payload.field ?? null,
           normalizedDestination,
           payload.connectionId ?? null,
-          payload.shareId ?? null
+          payload.shareId ?? null,
+          creation ? JSON.stringify(creation) : null
         )
       : ctx.tx.run(
           `INSERT INTO vault_grants (
@@ -2473,7 +2493,7 @@ function keyCheck(tx: StorageReadTx) {
 
 const coreActor: ActorRef = { kind: 'system', id: 'core', responsibleUserId: null };
 
-export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
+const vaultOperations = {
   keyRead: {
     kind: 'read',
     op: 'vault.key.read',
@@ -2695,7 +2715,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
     receipt: { mode: 'none' },
     handler: (
       ctx: StorageWriteContext,
-      payload: z.infer<typeof ReferenceCreateInputSchema>
+      payload: z.infer<typeof ReferenceCreateInputSchema> & { creation?: CreationProof }
     ): CreateVaultReferenceResult => {
       const prior = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (prior) {
@@ -2748,8 +2768,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           login_quarantined,
           created_by_json,
           created_at,
-          updated_at
-        ) VALUES (?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          updated_at,
+          creation_request_json
+        ) VALUES (?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         payload.referenceId,
         payload.displayName,
         payload.secretKind,
@@ -2763,7 +2784,8 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         payload.login ? Number(payload.login.quarantined) : null,
         JSON.stringify(payload.actor),
         timestamp,
-        timestamp
+        timestamp,
+        payload.creation ? JSON.stringify(payload.creation) : null
       );
       putMaterial(ctx.tx, payload.referenceId, 1, payload.sealed, timestamp);
       if (payload.audit) {
@@ -3416,14 +3438,76 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       scope: 'workspace' as const,
       workspaceId: input.workspaceId,
     }),
-    validateInput: (input: unknown) => ShareCreate.parse(input),
+    validateInput: (input: unknown) => {
+      const parsed = ShareCreate.parse(input);
+      assertActorIsCaller(parsed.actor, parsed.caller);
+      return parsed;
+    },
     bindSubject: shareSubject,
-    authorize: shareAuthority,
-    validateOutput: (value: unknown) => value as ShareRecord,
-    answer: shareAnswer,
-    receipt: { mode: 'none' },
+    authorize: (ctx: StorageReadContext, input: z.infer<typeof ShareCreate>) => {
+      const owner = { ownerScope: 'user' as const, userId: input.userId };
+      return authorizeGrantCommand(ctx, { ...owner, caller: input.caller });
+    },
+    validateOutput: (value: unknown) => value as string,
+    answer: {
+      requested: shareAnswer.requested,
+      key: (id: string) => id,
+      project: (tx: StorageReadTx, input: z.infer<typeof ShareCreate>) => {
+        if (
+          !tx.get(
+            'SELECT 1 FROM vault_shares WHERE share_id=? AND workspace_id=? AND vault_reference_id=?',
+            input.shareId,
+            input.workspaceId,
+            input.referenceId
+          )
+        )
+          refuse('recovery_required', 'share-create-proof');
+        return input.shareId;
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'vault.share-create',
+      allocatedIdField: 'shareId',
+      keyFromInput: (input: z.infer<typeof ShareCreate>) => ({
+        requestId: input.requestId,
+        scope: {
+          userId: input.userId,
+          workspaceId: input.workspaceId,
+          actorKind: input.actor.kind,
+          actorId: input.actor.id,
+        },
+        semanticInput: {
+          referenceId: input.referenceId,
+          audience: input.audience,
+          workersMayHold: input.workersMayHold,
+          expiresAt: input.expiresAt ?? null,
+        },
+        responseKind: 'vault-share',
+        responseId: input.shareId,
+      }),
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: z.infer<typeof ShareCreate>,
+        receipt: StoredIdempotencyReceipt | null
+      ) => {
+        const decision = authorizeGrantCommand(ctx, {
+          ownerScope: 'user',
+          userId: input.userId,
+          caller: input.caller,
+        });
+        if (decision.allowed && receipt) checkCreationReceipt(ctx.tx, 'share', receipt);
+        return decision;
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: z.infer<typeof ShareCreate>,
+        expired: StoredIdempotencyReceipt | null
+      ): EarlierRequest => earlierCreation(tx, 'share', shareProof(input), expired),
+    },
     handler: (ctx: StorageWriteContext, input: z.infer<typeof ShareCreate>) => {
       const { workspaceId, userId, referenceId, shareId } = input;
+      if (shareId === 'pending') refuse('invalid_request', 'share-create-id');
       const member = membershipId(ctx.ownerTx, workspaceId, userId);
       if (!member) refuse('workspace_access_denied', 'share-membership', 'authorize');
       const now = new Date();
@@ -3437,7 +3521,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       )
         refuse('invalid_request', 'share-limits');
       ctx.tx.run(
-        'INSERT INTO vault_shares (share_id,vault_reference_id,workspace_id,audience,workers_may_hold,membership_id,created_at,expires_at) VALUES (?,?,?,?,?,?,?,?)',
+        'INSERT INTO vault_shares (share_id,vault_reference_id,workspace_id,audience,workers_may_hold,membership_id,created_at,expires_at,creation_request_json) VALUES (?,?,?,?,?,?,?,?,?)',
         shareId,
         referenceId,
         workspaceId,
@@ -3445,13 +3529,10 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
         Number(input.workersMayHold),
         member,
         now.toISOString(),
-        input.expiresAt ? new Date(input.expiresAt).toISOString() : null
+        input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
+        JSON.stringify(shareProof(input))
       );
-      return shareRecord(
-        ctx.tx.get<ShareRow>('SELECT * FROM vault_shares WHERE share_id=?', shareId)!,
-        userId,
-        'active'
-      );
+      return shareId;
     },
   },
   shareRevoke: {
@@ -3562,6 +3643,11 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
   grantCreateCommand: {
     kind: 'write',
     op: 'vault.grant.create-command',
+    readsCore: true,
+    readsOwnerOf: (payload: z.infer<typeof GrantCreateCommandInputSchema>) =>
+      payload.ownerScope === 'workspace' && payload.referenceOrigin?.scope === 'user'
+        ? { scope: 'user' as const, userId: payload.referenceOrigin.id }
+        : null,
     families: ['core', 'workspace', 'user'],
     validateInput: (payload: unknown): z.infer<typeof GrantCreateCommandInputSchema> => {
       const parsed = GrantCreateCommandInputSchema.parse(payload);
@@ -3616,7 +3702,9 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           scope: {
             commandName: payload.commandName,
             owner: ownerKey,
-            actorId,
+            ...(payload.commandName === 'vault.grant-create'
+              ? { actorKind: payload.actor.kind, actorId: payload.actor.id }
+              : { actorId }),
           },
           semanticInput: {
             commandName: payload.commandName,
@@ -3642,12 +3730,23 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           responseId: payload.grantId,
         };
       },
-      authorizeReplay: authorizeGrantCommand,
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: z.infer<typeof GrantCreateCommandInputSchema>,
+        receipt: StoredIdempotencyReceipt | null
+      ) => {
+        const decision = authorizeGrantCommand(ctx, input);
+        if (decision.allowed && input.commandName === 'vault.grant-create' && receipt)
+          checkCreationReceipt(ctx.tx, 'grant', receipt);
+        return decision;
+      },
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: z.infer<typeof GrantCreateCommandInputSchema>,
         expiredReceipt: StoredIdempotencyReceipt | null
       ) => {
+        if (payload.commandName === 'vault.grant-create')
+          return earlierCreation(tx, 'grant', grantProof(payload), expiredReceipt);
         if (expiredReceipt && readVaultGrantInTx(tx, payload, expiredReceipt.responseId)) {
           refuse('recovery_required', 'grant-create-command-prior-expired');
         }
@@ -3685,7 +3784,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           refuse('recovery_required', 'grant-create-command-prior-decision');
         }
 
-        return 'never-happened';
+        return 'never-happened' as const;
       },
     },
     handler: (
@@ -3698,7 +3797,12 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           refuse('invalid_request', 'grant-expiry-not-future', 'validate');
         }
       }
-      insertGrantRecordInTx(ctx, payload, payload.grantId);
+      insertGrantRecordInTx(
+        ctx,
+        payload,
+        payload.grantId,
+        payload.commandName === 'vault.grant-create' ? grantProof(payload) : undefined
+      );
     },
   },
 
@@ -3859,7 +3963,7 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
           refuse('recovery_required', 'grant-narrow-command-prior-audit');
         }
 
-        return 'never-happened';
+        return 'never-happened' as const;
       },
     },
     handler: (
@@ -4923,6 +5027,172 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
       return grantId;
     },
   },
+} as const;
+
+function referenceCommand(owner: VaultOwnerScopeTarget) {
+  if (owner.ownerScope === 'server') return 'vault.server-mcp-secret-create';
+  if (owner.ownerScope === 'user') return 'vault.user-secret-create';
+  return 'vault.secret-create';
+}
+
+/** Only the non-secret descriptor used by the ordinary receipt contributes to these two facts. */
+const creationDigest = z.string().regex(/^[0-9a-f]{64}$/);
+const CreationProof = z.object({ requestKey: creationDigest, inputHash: creationDigest }).strict();
+type CreationProof = z.infer<typeof CreationProof>;
+function creationProof(
+  commandName: string,
+  descriptor: {
+    requestId: string;
+    scope: Readonly<Record<string, unknown>>;
+    semanticInput: unknown;
+  }
+): CreationProof {
+  return {
+    requestKey: storageIdempotencyKey(commandName, descriptor.requestId, descriptor.scope),
+    inputHash: sha256CanonicalJson(descriptor.semanticInput),
+  };
+}
+function shareProof(input: z.infer<typeof ShareCreate>): CreationProof {
+  const receipt = vaultOperations.shareCreate.receipt;
+  return creationProof(receipt.commandName, receipt.keyFromInput(input));
+}
+function grantProof(input: z.infer<typeof GrantCreateCommandInputSchema>): CreationProof {
+  const receipt = vaultOperations.grantCreateCommand.receipt;
+  return creationProof(receipt.commandName, receipt.keyFromInput(input));
+}
+function referenceProof(input: ReferenceCommandInput): CreationProof {
+  return creationProof('vault.reference.create', referenceKey(input));
+}
+const creationSources = {
+  reference:
+    'SELECT reference_id AS id,created_at,creation_request_json FROM vault_references WHERE creation_request_json IS NOT NULL',
+  grant:
+    'SELECT grant_id AS id,created_at,creation_request_json FROM vault_grants WHERE creation_request_json IS NOT NULL',
+  share:
+    'SELECT share_id AS id,created_at,creation_request_json FROM vault_shares WHERE creation_request_json IS NOT NULL',
+};
+type CreationKind = keyof typeof creationSources;
+/** A malformed key could name this request. A second match cannot elect a winner. */
+function creationRow(tx: StorageReadTx, kind: CreationKind, key: string) {
+  let found: { id: string; createdAt: number; inputHash: string } | undefined;
+  for (const row of tx.all<{ id: string; created_at: string; creation_request_json: string }>(
+    creationSources[kind]
+  )) {
+    let proof: CreationProof;
+    try {
+      proof = CreationProof.parse(JSON.parse(row.creation_request_json));
+    } catch {
+      refuse('recovery_required', 'creation-evidence');
+    }
+    if (proof.requestKey !== key) continue;
+    const createdAt = Date.parse(row.created_at);
+    if (found || !Number.isFinite(createdAt)) refuse('recovery_required', 'creation-identity');
+    found = { id: row.id, createdAt, inputHash: proof.inputHash };
+  }
+  return found;
+}
+function checkCreationReceipt(
+  tx: StorageReadTx,
+  kind: CreationKind,
+  receipt: StoredIdempotencyReceipt
+) {
+  const row = creationRow(tx, kind, receipt.requestKey);
+  if (!row || row.id !== receipt.responseId || row.inputHash !== receipt.inputHash)
+    refuse('recovery_required', 'creation-receipt');
+}
+function earlierCreation(
+  tx: StorageReadTx,
+  kind: CreationKind,
+  proof: CreationProof,
+  expired: StoredIdempotencyReceipt | null
+): EarlierRequest {
+  const row = creationRow(tx, kind, proof.requestKey);
+  if (!row) return expired ? 'unknown' : 'never-happened';
+  if (row.createdAt + DEFAULT_IDEMPOTENCY_TTL_MS > Date.now()) return 'unknown';
+  return row.inputHash === proof.inputHash ? { repeats: row.id } : 'key-used';
+}
+
+function referenceKey(input: ReferenceCommandInput) {
+  return {
+    requestId: input.requestId,
+    scope: {
+      commandName: referenceCommand(input),
+      owner: ownerDbKey(input),
+      actorKind: input.actor.kind,
+      actorId: input.actor.id,
+    },
+    semanticInput: {
+      displayName: input.displayName,
+      secretKind: input.secretKind,
+      fields: input.fields ?? SINGLE_CONCEALED_VALUE_FIELDS,
+      workersMayHold: input.workersMayHold ?? input.ownerScope === 'workspace',
+      peopleMaySee: input.peopleMaySee ?? false,
+      destinations: input.destinations ?? null,
+      expiresAt: input.expiresAt ?? null,
+    },
+    responseKind: 'vault-reference',
+    responseId: input.referenceId,
+  };
+}
+export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
+  ...vaultOperations,
+  referenceCreateCommand: {
+    kind: 'write',
+    op: 'vault.reference.create-command',
+    families: ['core', 'workspace', 'user'],
+    validateInput: (value: unknown) => {
+      const input = ReferenceCommand.parse(value);
+      assertActorIsCaller(input.actor, input.caller);
+      return input;
+    },
+    bindSubject: (input: ReferenceCommandInput) => ownerDbKey(input),
+    authorize: authorizeGrantCommand,
+    validateOutput: (value: unknown) => value as VaultReferenceRecord,
+    answer: {
+      requested: (_ctx: StorageReadContext, input: ReferenceCommandInput) => input.referenceId,
+      key: (result: VaultReferenceRecord) => result.referenceId,
+      project: (tx: StorageReadTx, input: ReferenceCommandInput) => {
+        const item = readVaultReferenceInTx(tx, input, input.referenceId);
+        if (!item) refuse('recovery_required', 'creation-reference');
+        return item;
+      },
+    },
+    receipt: {
+      mode: 'required',
+      commandName: 'vault.reference.create',
+      allocatedIdField: 'referenceId',
+      keyFromInput: referenceKey,
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: ReferenceCommandInput,
+        receipt: StoredIdempotencyReceipt | null
+      ) => {
+        const auth = authorizeGrantCommand(ctx, input);
+        if (auth.allowed && receipt) checkCreationReceipt(ctx.tx, 'reference', receipt);
+        return auth;
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: ReferenceCommandInput,
+        expired: StoredIdempotencyReceipt | null
+      ): EarlierRequest => earlierCreation(tx, 'reference', referenceProof(input), expired),
+    },
+    handler: (ctx: StorageWriteContext, input: ReferenceCommandInput) => {
+      if (!input.sealed || !isUuidV7EntityId('vault', input.referenceId))
+        refuse('invalid_request', 'creation-reference');
+      const payload = vaultOperations.referenceCreate.validateInput(
+        ReferenceCreateInputSchema.strip().parse(input)
+      );
+      assertTargetMatchesOwner(ctx, payload);
+      if (
+        !vaultOperations.referenceCreate.handler(ctx, {
+          ...payload,
+          creation: referenceProof(input),
+        }).inserted
+      )
+        refuse('recovery_required', 'creation-collision');
+    },
+  },
 });
 
 const vaultOps = vaultStorageOperations.ops;
@@ -5105,6 +5375,38 @@ export async function findVaultReferenceOffMain(
     }
   }
   return null;
+}
+
+export type VaultReferenceCommand = Omit<
+  CreateVaultReferenceInput,
+  'referenceId' | 'sealed' | 'now' | 'login'
+> & {
+  readonly caller: StorageCaller;
+  readonly requestId: string;
+  readonly actor: z.infer<typeof ActorRefSchema>;
+};
+export async function runReferenceCommand(
+  dataRoot: string,
+  command: VaultReferenceCommand,
+  write?: {
+    referenceId: string;
+    sealed: CreateVaultReferenceInput['sealed'];
+    audit?: PreparedAuditEvent;
+  }
+) {
+  const target = await resolveVaultTarget(dataRoot, command, write ? 'write' : 'read');
+  const input = {
+    ...command,
+    fields: command.fields ? [...command.fields] : undefined,
+    destinations: command.destinations ? [...command.destinations] : command.destinations,
+    referenceId: write?.referenceId ?? 'pending',
+    ...write,
+  };
+  const client = getCoreStorageClient(dataRoot);
+  const replay = () => client.findReplay(target, vaultOps.referenceCreateCommand, input);
+  return write
+    ? decidedWrite(() => client.write(target, vaultOps.referenceCreateCommand, input), replay)
+    : replay();
 }
 
 export async function createVaultReferenceOffMain(
@@ -5652,6 +5954,30 @@ export async function findVaultGrantOffMain(
   return null;
 }
 
+async function currentConsent(
+  dataRoot: string,
+  input: Omit<z.infer<typeof ShareCreate>, 'shareId'>,
+  shareId: string
+) {
+  const [stored] = await getCoreStorageClient(dataRoot).read(
+    userTarget(dataRoot, input.userId),
+    vaultOps.shareList,
+    { userId: input.userId, shareId, workspaceId: input.workspaceId }
+  );
+  if (!stored) refuse('recovery_required', 'share-create-readback');
+  return stored;
+}
+export async function findShareCreation(
+  dataRoot: string,
+  input: Omit<z.infer<typeof ShareCreate>, 'shareId'>
+) {
+  const result = await getCoreStorageClient(dataRoot).findReplay(
+    userTarget(dataRoot, input.userId),
+    vaultOps.shareCreate,
+    { ...input, shareId: 'pending' }
+  );
+  return result ? currentConsent(dataRoot, input, result.value) : null;
+}
 export async function createVaultShareOffMain(
   dataRoot: string,
   input: z.infer<typeof ShareCreate>
@@ -5660,16 +5986,9 @@ export async function createVaultShareOffMain(
   const target = userTarget(dataRoot, input.userId);
   const { value } = await decidedWrite(
     () => client.write(target, vaultOps.shareCreate, input),
-    async () => {
-      const [stored] = await client.read(target, vaultOps.shareList, {
-        userId: input.userId,
-        shareId: input.shareId,
-        workspaceId: input.workspaceId,
-      });
-      return stored ? { value: stored } : null;
-    }
+    () => client.findReplay(target, vaultOps.shareCreate, input)
   );
-  return value;
+  return currentConsent(dataRoot, input, value);
 }
 export async function revokeVaultShareOffMain(
   dataRoot: string,

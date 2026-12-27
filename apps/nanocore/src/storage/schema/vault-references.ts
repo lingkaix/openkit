@@ -50,6 +50,7 @@ export const vaultReferences = sqliteTable(
     peopleMaySee: integer('people_may_see', { mode: 'boolean' }).notNull().default(false),
     destinationsJson: text('destinations_json'),
     expiresAt: text('expires_at'),
+    creationRequestJson: text('creation_request_json'),
     createdByJson: text('created_by_json'),
     endedAt: text('ended_at'),
     endedByJson: text('ended_by_json'),

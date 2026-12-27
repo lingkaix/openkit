@@ -1362,6 +1362,9 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       sealed: fixtureMaterial(owner, referenceId, 1),
     });
     const { shareId } = await createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,

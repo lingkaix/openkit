@@ -94,6 +94,9 @@ async function setup(expiresAt?: string) {
   const referenceId = await add(owner);
   const share = () =>
     createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,
@@ -547,6 +550,9 @@ it.each(['worker', 'person'] as const)(
     // A-VLT-9, A-VLT-33, A-VLT-34
     const { owner, workspace, workspaceId, referenceId, dataRoot, vault } = await setup();
     const { shareId } = await createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,
@@ -638,6 +644,9 @@ it.each(['Login', 'helper'] as const)(
     const login = kind === 'Login';
     const referenceId = await add(owner, login);
     const { shareId } = await createVaultShareOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      actor: { kind: 'user', id: userId },
       userId,
       workspaceId,
       referenceId,
