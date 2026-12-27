@@ -141571,6 +141571,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -142310,6 +142313,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -144402,6 +144408,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -145141,6 +145150,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -146919,6 +146931,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -147658,6 +147673,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -149371,6 +149389,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -150110,6 +150131,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -151817,6 +151841,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -152556,6 +152583,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -154505,6 +154535,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -155244,6 +155277,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -157205,6 +157241,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -157944,6 +157983,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -159667,6 +159709,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -160406,6 +160451,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -163109,6 +163157,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -163848,6 +163899,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -166309,6 +166363,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -167048,6 +167105,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -168758,6 +168818,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -169497,6 +169560,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -171214,6 +171280,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -171953,6 +172022,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -174015,6 +174087,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -174754,6 +174829,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -176474,6 +176552,9 @@
               }
             ]
           },
+          "detailsWithheld": {
+            "type": "boolean"
+          },
           "mentionDeliveries": {
             "type": "array",
             "items": {
@@ -177213,6 +177294,9 @@
                     "minLength": 1,
                     "maxLength": 512
                   }
+                },
+                "detailsWithheld": {
+                  "type": "boolean"
                 },
                 "stopping": {
                   "anyOf": [
@@ -268248,5 +268332,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2225ceedc6482e5c07de77c54757633f98791cf30d1fb7b87970405a6f3daa97"
+  "x-openkit-source-digest": "sha256:5c04a97378d79737a464274453780a4f70ff2e568ebeea8397f099ebba6e6ba6"
 }
