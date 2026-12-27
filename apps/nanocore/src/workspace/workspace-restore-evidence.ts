@@ -867,7 +867,8 @@ async function compareClosedWorkspace(
       },
       coverage,
       access,
-      vaultChanges: vaultHistoryUnreadable ? null : vaultChanges(backup.inventory, live),
+      // Reference rows can be readable even when other Vault records require owner review.
+      vaultChanges: vaultChanges(backup.inventory, live),
       resets,
       canonicalChoice,
       canRestore: blockers.length === 0 && canonicalChoice !== null,
