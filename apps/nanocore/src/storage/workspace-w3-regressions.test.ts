@@ -1469,12 +1469,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A 'move' backup cannot satisfy workspace.backup-restore.
     const moveBackupId = allocateEntityId('wsbak');
-    await captureWorkspaceBackupOffMain(dataRoot, {
+    const moved = await captureWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
       workspaceId,
       backupId: moveBackupId,
       purpose: 'move',
       requestId: randomUUID(),
+    });
+    expect(moved.capture?.coverage.externalDependencies).toContainEqual({
+      kind: 'vault',
+      reference: 'workspace-vault',
+      availability: 'omitted',
     });
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
@@ -2461,16 +2466,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     for (const report of [captured, verified, replayed]) {
       expect(report.capture?.coverage.omittedVolumes).toEqual([volumeRef]);
-      expect(report.capture?.coverage.externalDependencies).toContainEqual({
-        kind: 'worker-volume',
-        reference: volumeRef,
-        availability: 'omitted',
-      });
-      expect(report.capture?.coverage.externalDependencies).toContainEqual({
-        kind: 'vault',
-        reference: 'workspace-vault',
-        availability: 'omitted',
-      });
+      expect(report.capture?.coverage.externalDependencies).toEqual([
+        { kind: 'worker-volume', reference: volumeRef, availability: 'omitted' },
+      ]);
     }
   });
 

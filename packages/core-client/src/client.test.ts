@@ -5616,6 +5616,8 @@ describe('workspace secret client', () => {
           ...reference,
           status: 'revoked',
           storedValueErased: true,
+          backups: [],
+          backupInventoryComplete: true,
           providerRevocationUrl: 'https://github.com/settings/tokens',
           keptByTurns: emptyHolders,
         },
