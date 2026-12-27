@@ -492,9 +492,10 @@ function commandAuthority(input: Change) {
     case 'goal.entry.add':
       switch (input.entry.kind) {
         case 'note':
+          return { kind: 'open' } as const;
         case 'measurement':
         case 'summary':
-          return { kind: 'open' } as const;
+          return { kind: 'binding', input } as const;
         case 'review':
           return input.entry.outcome === 'finding'
             ? ({ kind: 'open' } as const)
@@ -531,7 +532,8 @@ function directActionAllowed(
     const cards = new Map(readCards(tx, goalId).map((card) => [card.cardId, card]));
     const inScope = (cardId: string | null) =>
       rootCardId === null || (!!cardId && cardInsideSubtree(cards, cardId, rootCardId));
-    if (entry.kind === 'review') return inScope(entry.cardId);
+    if (entry.kind === 'review' || entry.kind === 'summary' || entry.kind === 'measurement')
+      return inScope(entry.cardId);
     if (
       entry.kind !== 'decision' ||
       !inScope(entry.cardId) ||
