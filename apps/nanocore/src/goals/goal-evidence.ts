@@ -8,6 +8,8 @@ import { artifactOriginThread } from '../history/artifact-version-records.js';
 import { conversationMessageId, handoffItemId, workerInputId } from '../history/core-run-turns.js';
 import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
 import {
+  listThreadTurnRows,
+  listTurnItems,
   readItemDigest,
   readItemEntry,
   readThreadRow,
@@ -19,9 +21,9 @@ import {
   StorageOperationRefusalError,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import type { GoalFact } from '../storage/lifecycle-bindings-agents.js';
+import { type GoalFact, readGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { type GoalCard, readTaskLink } from './goal-cards.js';
+import { type GoalAttempt, type GoalCard, readTaskLink, readTaskLinks } from './goal-cards.js';
 
 type EvidenceName = Pick<z.output<typeof GoalEvidenceSchema>, 'kind' | 'id'>;
 export type GoalUpstreamInput = z.output<typeof GoalUpstreamInputSchema>;
@@ -192,6 +194,129 @@ function canReadOrTransferThread(
   return !!thread && mayUseThreadForDestination(thread, caller, destination ?? {});
 }
 
+interface VerifiedWorkerDelivery {
+  readonly itemId: string;
+  readonly digest: string;
+  readonly resultRefs: readonly {
+    readonly artifactId: string;
+    readonly artifactVersion: number;
+    readonly digest: string;
+  }[];
+}
+
+/** Resolves the completed Worker Turn's exact final delivery Item and Artifact result refs. */
+function resolveWorkerDeliveryInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  attempt: GoalAttempt,
+  contentRoot: string | null = null
+): VerifiedWorkerDelivery | null {
+  if (attempt.role !== 'worker') return null;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const turn = readTurnRow(tx, owner, attempt.turnId)?.turn;
+  if (!turn?.agentId || turn.threadId !== threadId || turn.status !== 'completed') return null;
+  let answer: Item | undefined;
+  let artifact: Item | undefined;
+  const resultRefs: {
+    readonly artifactId: string;
+    readonly artifactVersion: number;
+    readonly digest: string;
+  }[] = [];
+  let after = 0;
+  for (;;) {
+    const page = listTurnItems(tx, owner, turn.id, after);
+    for (const entry of page.items) {
+      let item: Item | null;
+      if ('value' in entry) {
+        if (entry.value.type !== 'assistant-message' && entry.value.type !== 'artifact-reference') {
+          continue;
+        }
+        item = entry.value;
+      } else {
+        const row = tx.get<{ type: string }>(
+          `SELECT json_extract(identity_json, '$.type') AS type FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1`,
+          entry.file.id
+        );
+        if (row && row.type !== 'assistant-message' && row.type !== 'artifact-reference') {
+          continue;
+        }
+        item = readGoalItemFile(tx, workspaceId, entry.file.id, contentRoot);
+        if (!item || item.type !== row?.type) return null;
+      }
+      if (item.status !== 'completed') continue;
+      if (item.type === 'assistant-message') answer = item;
+      if (item.type === 'artifact-reference') {
+        const version = artifactVersionInfo(tx, item.artifactId, item.artifactVersion);
+        if (!version) return null;
+        resultRefs.push({
+          artifactId: item.artifactId,
+          artifactVersion: item.artifactVersion,
+          digest: version.contentDigest,
+        });
+        artifact = item;
+      }
+    }
+    if (page.next === null) break;
+    after = page.next;
+  }
+  const final = answer ?? artifact;
+  if (!final) return null;
+  return {
+    itemId: final.id,
+    digest: `sha256:${sha256CanonicalJson(final)}`,
+    resultRefs,
+  };
+}
+
+/** Verifies that one exact historical Worker delivery has a unique readable acceptance verdict. */
+function hasAcceptedDeliveryVerdictInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  goalId: string,
+  cardId: string,
+  attempt: GoalAttempt,
+  delivery: VerifiedWorkerDelivery,
+  caller: StorageCaller,
+  destination?: { readonly output: Thread; readonly isForEveryMember: boolean }
+): boolean {
+  const goal = readGoal(tx, { workspaceId, goalId })?.goal;
+  if (!goal) return false;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const threadIds = [goal.threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)];
+  const outcomes: string[] = [];
+  for (const threadId of new Set(threadIds)) {
+    if (!canReadOrTransferThread(tx, workspaceId, threadId, caller, destination)) continue;
+    for (const { turn } of listThreadTurnRows(tx, owner, threadId)) {
+      let after = 0;
+      for (;;) {
+        const page = listTurnItems(tx, owner, turn.id, after);
+        for (const entry of page.items) {
+          if (!('value' in entry) || entry.value.type !== 'status') continue;
+          const review = entry.value.goalEntry;
+          if (
+            review?.kind !== 'review' ||
+            review.outcome === 'finding' ||
+            review.goalId !== goalId ||
+            review.cardId !== cardId ||
+            review.deliveryItemId !== delivery.itemId ||
+            review.cardRevision !== attempt.cardRevision ||
+            review.requirementRevision !== attempt.requirementRevision ||
+            review.deliveryDigest !== delivery.digest ||
+            !isDeepStrictEqual(review.artifactRefs ?? [], delivery.resultRefs)
+          ) {
+            continue;
+          }
+          outcomes.push(review.outcome);
+        }
+        if (page.next === null) break;
+        after = page.next;
+      }
+    }
+  }
+  return outcomes.length === 1 && outcomes[0] === 'accept';
+}
+
 /**
  * Verifies one Point 25 pinned upstream input (exact Artifact version or conversation/card Item)
  * for existence, digest integrity, caller readability, and optional destination audience transfer.
@@ -224,23 +349,82 @@ export function verifyUpstreamInputInTx(
     ) {
       return { readable: false, exists: true, digestMatches: false, text: null, turn: null };
     }
-    if (pin.sourceCardId !== null && options?.cardsById) {
-      const sourceCard = options.cardsById.get(pin.sourceCardId);
-      const delivery =
-        pin.sourceDeliveryItemId && readItemEntry(tx, owner, pin.sourceDeliveryItemId);
-      const link = delivery && readTaskLink(tx, delivery.threadId);
+    if (pin.sourceCardId !== null || pin.sourceDeliveryItemId !== null) {
+      const closed = {
+        readable: false,
+        exists: true,
+        digestMatches: false,
+        text: null,
+        turn: null,
+      };
+      if (pin.sourceCardId === null || pin.sourceDeliveryItemId === null) {
+        return closed;
+      }
+      const sourceCard = options?.cardsById?.get(pin.sourceCardId);
+      const deliveryEntry = readItemEntry(tx, owner, pin.sourceDeliveryItemId);
+      const link = deliveryEntry && readTaskLink(tx, deliveryEntry.threadId);
+      const attempt = link?.attempts.find(
+        (candidate) => candidate.turnId === deliveryEntry?.turnId && candidate.role === 'worker'
+      );
       if (
-        !sourceCard ||
-        !delivery ||
+        (options?.cardsById && !sourceCard) ||
+        !deliveryEntry ||
         !link ||
-        link.cardId !== sourceCard.cardId ||
-        link.goalId !== sourceCard.goalId ||
-        !link.attempts.some(
-          (attempt) => attempt.turnId === delivery.turnId && attempt.role === 'worker'
-        ) ||
-        !canReadOrTransferThread(tx, workspaceId, delivery.threadId, caller, options.destination)
+        !attempt ||
+        link.cardId !== pin.sourceCardId ||
+        (sourceCard && link.goalId !== sourceCard.goalId) ||
+        !canReadOrTransferThread(
+          tx,
+          workspaceId,
+          deliveryEntry.threadId,
+          caller,
+          options?.destination
+        )
       ) {
-        return { readable: false, exists: true, digestMatches: false, text: null, turn: null };
+        return closed;
+      }
+      const delivery = resolveWorkerDeliveryInTx(
+        tx,
+        workspaceId,
+        deliveryEntry.threadId,
+        attempt,
+        options?.contentRoot ?? null
+      );
+      if (
+        !delivery ||
+        delivery.itemId !== pin.sourceDeliveryItemId ||
+        !delivery.resultRefs.some(
+          (ref) =>
+            ref.artifactId === pin.artifactId &&
+            ref.artifactVersion === pin.artifactVersion &&
+            ref.digest === versionRow.contentDigest
+        )
+      ) {
+        return closed;
+      }
+      const destLink = options?.destination
+        ? readTaskLink(tx, options.destination.output.id)
+        : null;
+      const isReviewTarget =
+        destLink !== null &&
+        destLink.goalId === link.goalId &&
+        destLink.cardId === link.cardId &&
+        destLink.role === 'reviewer' &&
+        destLink.deliveryItemId === delivery.itemId;
+      if (
+        !isReviewTarget &&
+        !hasAcceptedDeliveryVerdictInTx(
+          tx,
+          workspaceId,
+          link.goalId,
+          link.cardId,
+          attempt,
+          delivery,
+          caller,
+          options?.destination
+        )
+      ) {
+        return closed;
       }
     }
     return {
