@@ -933,7 +933,10 @@ export async function readRestoreCopy(
       (predecessorGeneration !== undefined &&
         (manifest.purpose !== 'preservation' ||
           manifest.sourceGeneration !== predecessorGeneration)) ||
-      (manifest.purpose !== 'backup' && manifest.purpose !== 'preservation')
+      // Preview can explain why a MOVE is ineligible. A historical side must be restorable.
+      (manifest.purpose !== 'backup' &&
+        manifest.purpose !== 'preservation' &&
+        !(manifest.purpose === 'move' && expectedManifestDigest === null))
     ) {
       return {
         ...identity,
@@ -943,11 +946,13 @@ export async function readRestoreCopy(
       };
     }
     if (manifest.asFound) {
-      await verifyKeptWorkspace({
-        dataRoot,
-        workspaceId,
-        kept: { backupId, sourceGeneration: manifest.sourceGeneration, manifestDigest },
-      });
+      if (expectedManifestDigest !== null) {
+        await verifyKeptWorkspace({
+          dataRoot,
+          workspaceId,
+          kept: { backupId, sourceGeneration: manifest.sourceGeneration, manifestDigest },
+        });
+      }
       return {
         ...identity,
         status: 'damaged',

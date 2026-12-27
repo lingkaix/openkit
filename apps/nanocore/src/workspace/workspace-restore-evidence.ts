@@ -859,6 +859,13 @@ async function compareClosedWorkspace(
     );
     if (backup.status === 'gone')
       throw new OperationError('not_found', 'Workspace backup was not found.', 404);
+    if (backup.status === 'damaged' && backup.asFound) {
+      throw new OperationError(
+        'conflict',
+        'A sealed damaged original is not a restorable backup.',
+        409
+      );
+    }
     if (backup.status !== 'verified')
       throw new OperationError('recovery_required', 'Workspace backup could not be verified.', 409);
     const closed =

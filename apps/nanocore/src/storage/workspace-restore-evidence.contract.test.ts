@@ -516,6 +516,37 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(holds.lifecycleState).toBe('active');
   });
 
+  it('A-STO-37: identifies a MOVE without admitting it as a restore source', async () => {
+    const fx = await createRestoreFixture();
+    const { dataRoot, workspaceId, caller1: caller } = fx;
+    const target = { caller, workspaceId, backupId: allocateEntityId('wsbak') };
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      ...target,
+      purpose: 'move',
+      requestId: randomUUID(),
+    });
+    await fx.archiveNow();
+    const move = await inspectWorkspaceRestoreComparison(dataRoot, target);
+    expect(move.canRestore).toBe(false);
+    expect(move.blockers).toContainEqual(
+      expect.objectContaining({ code: 'backup_not_restorable' })
+    );
+    expect(move.canonicalChoice).toMatchObject({ workspaceId, backupId: target.backupId });
+    await expect(
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...target,
+        confirmedChoice: move.canonicalChoice!,
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({
+      code: 'invalid_request',
+      status: 400,
+      message: expect.stringMatching(/purpose.*move/i),
+    });
+    const after = await inspectWorkspaceRestoreComparison(dataRoot, target);
+    expect(after.live).toEqual(move.live);
+  });
+
   it('A-FLT-64: measures surviving file bytes independently of an unreadable database', async () => {
     const fx = await createRestoreFixture();
     const { dataRoot, workspaceId, caller1 } = fx;
@@ -1358,6 +1389,14 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(restored.report.disposition).toBe('restored');
     expect(readFileSync(file1Abs, 'utf8')).toBe(content1);
     expect(readFileSync(file2Abs, 'utf8')).toBe(content2);
+    await fx.archiveNow();
+    await expect(
+      inspectWorkspaceRestoreComparison(dataRoot, {
+        caller: caller1,
+        workspaceId,
+        backupId: restored.attempt.predecessor.preservationBackupId!,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
   });
 
   it('Fact 4 historical inventory read: verifies source and predecessor independently by exact attempt + digest and separates gone, damaged, and digest_mismatch', async () => {
