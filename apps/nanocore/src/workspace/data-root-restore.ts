@@ -28,9 +28,9 @@ import {
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { measurePeakSqliteFamilyBytes } from '../storage/migrate.js';
 import {
-  assertDatabasesAdmitted,
   assertTargetOwnersCovered,
   DATA_ROOT_BACKUP_MANIFEST_FILE,
+  prepareStagedDatabases,
   type VerifiedDataRootBackup,
   verifyDataRootInventory,
 } from './data-root-backup.js';
@@ -307,7 +307,7 @@ export async function restoreDataRootBackup(
         readDataRootLayoutMarker(stagingRoot).deploymentId !== verified.manifest.sourceDeploymentId
       )
         throw new Error('Backup manifest deployment does not match the staged Data Root.');
-      await assertDatabasesAdmitted(stagingRoot, verified.manifest.contentInventory);
+      await prepareStagedDatabases(stagingRoot, verified.manifest.contentInventory);
       if (replacesSource.mode === 'target') {
         await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
       }
