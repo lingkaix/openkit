@@ -21,9 +21,9 @@ For an existing deployment, inspect it and use the operations reference. For mai
 
 For a release installation, follow [Install From Published Assets](#install-from-published-assets) below. Retain the exact App digest, source identity and matching asset checksums. A package or image download alone is not a working installation.
 
-## Upgrade From 0.1.x By Fresh Installation
+## Upgrade From 0.1.x Or A Release Candidate By Fresh Installation
 
-A 0.1.x installation does not upgrade in place to v0.2.0. Install v0.2.0 as a fresh installation with an empty Data Root: follow [Install From Published Assets](#install-from-published-assets). Nothing from the 0.1.x Data Root is carried over, so keep it until you no longer need its content.
+A 0.1.x installation, or a v0.2.0 release candidate up to rc.7, does not upgrade in place to this release. Install this release as a fresh installation with an empty Data Root: follow [Install From Published Assets](#install-from-published-assets). Nothing from the earlier Data Root is carried over, so keep it until you no longer need its content. If the address does not answer after the start, read the last lines of `docker logs <container>`.
 
 ## Install From Published Assets
 

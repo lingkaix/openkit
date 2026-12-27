@@ -332,7 +332,7 @@ export function readDataRootLayoutMarker(root: string): DataRootLayoutMarker {
 
   throw new BootConfigError(
     'data_root_layout_unsupported',
-    `Unsupported DATA_ROOT layout version in ${markerPath}. A fresh v0.2.0 installation is required.`
+    `The deployment marker at ${markerPath} cannot be read by this release: it is malformed or uses an unsupported format. Nothing in it was changed. If this deployment was started with a different release, stop this container and start the release used before. If not, the marker or the Data Root content may be damaged: keep the deployment stopped and restore the latest backup, as "Backup And Restore" in the operations reference describes.`
   );
 }
 

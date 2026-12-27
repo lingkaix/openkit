@@ -56,7 +56,13 @@ describe('a Data Root that an older release wrote', () => {
       const before = await digests(dataRoot);
       expect(Object.keys(before)).toContain('/server/db/core.sqlite');
 
-      await expect(startCore({ dataRoot })).rejects.toThrow(/unsupported/i);
+      const bootErr = await startCore({ dataRoot }).catch((error: unknown) => error);
+      expect(bootErr).toBeInstanceOf(Error);
+      expect((bootErr as Error).message).toContain('cannot open the Core database');
+      expect((bootErr as Error).message).toContain('database was not changed');
+      expect((bootErr as Error).message).toContain('0.1.x');
+      expect((bootErr as Error).message).toContain('empty Data Root');
+      expect((bootErr as Error).message).toContain('may be damaged');
       expect(await digests(dataRoot)).toEqual(before);
     }
   );

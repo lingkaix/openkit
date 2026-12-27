@@ -302,7 +302,7 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
       );
     throw new BootConfigError(
       'migration_unsupported_core',
-      'Unsupported Core database. A fresh v0.2.0 installation is required.',
+      `OpenKit cannot open the Core database: its files are not ordinary files in the expected place. Core did not change them. ${RESTORE_GUIDANCE}`,
       { cause: error }
     );
   }
@@ -360,20 +360,11 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
 
 /** Checks whether this root can be seeded or booted before either caller may write. */
 export async function admitDataRootForBoot(dataRoot: string): Promise<boolean> {
-  try {
-    if (isFreshCoreInitializationScope(dataRoot)) return true;
-    await verifyExistingCoreBaseline(dataRoot);
-    assertCanonicalDirectory(resolveDataRootPath(dataRoot, 'server'));
-    readDataRootLayoutMarker(dataRoot);
-    return false;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (!message.includes('A fresh v0.2.0 installation is required.')) throw error;
-    throw new Error(
-      `${message} Follow the v0.2.0 Storage Reinstall procedure in docs/cookbooks/persistent-live-acceptance.md#v020-storage-reinstall.`,
-      { cause: error }
-    );
-  }
+  if (isFreshCoreInitializationScope(dataRoot)) return true;
+  await verifyExistingCoreBaseline(dataRoot);
+  assertCanonicalDirectory(resolveDataRootPath(dataRoot, 'server'));
+  readDataRootLayoutMarker(dataRoot);
+  return false;
 }
 
 /** Durable Workspace state owned by the Core Instance Manager. */

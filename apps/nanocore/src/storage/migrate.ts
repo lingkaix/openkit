@@ -320,10 +320,7 @@ export function assertNativeBaseline(
     : [];
   if (rows.length !== 1 || rows[0]?.hash !== hash)
     throw tagMismatch(
-      new BootConfigError(
-        `migration_unsupported_${scope}`,
-        `Unsupported ${scope} baseline. A fresh v0.2.0 installation is required.`
-      ),
+      new BootConfigError(`migration_unsupported_${scope}`, unopenableDatabaseRefusal(scope)),
       'unsupported-baseline'
     );
   return shipped ? shipped.baselineTables : parseBaselineTableNames(baselineMigration?.sql);
@@ -422,6 +419,41 @@ function inspectNativeJournalPrefix(
   };
 }
 
+/**
+ * The owner-facing guidance at every boundary where this release cannot open a database.
+ * The code cannot tell data of an earlier release from a damaged database, so the text claims neither:
+ * it says only that this database was not changed, then the way back for data of 0.1.x or a release
+ * candidate up to rc.7, then the restore path for anything else. The manual owns both procedures.
+ */
+const UNOPENABLE_DATABASE_GUIDANCE =
+  'This database was not changed. ' +
+  'If the data is from 0.1.x or a v0.2.0 release candidate up to rc.7, stop this container and start the release you used before, or install this release with an empty Data Root, as "Upgrade From 0.1.x Or A Release Candidate By Fresh Installation" in Getting Started describes. ' +
+  'If it is not, the database may be damaged: keep the deployment stopped and restore the latest backup, as "Backup And Restore" in the operations reference describes.';
+
+/** The database of each migration scope as the owner knows it. */
+const DATABASE_NAME: Record<NativeMigrationScope, string> = {
+  core: 'the Core database',
+  user: 'the User database',
+  workspace: 'a Workspace database',
+  app: 'the App database',
+  'services/server-knowledge': 'the Knowledge database',
+  'extensions/nanohost': 'the NanoHost database',
+};
+
+/**
+ * Owner-facing refusal for a database whose migration baseline this release cannot open.
+ * One text from one place at every boundary; the scope names which database is meant.
+ */
+export function unopenableDatabaseRefusal(scope: NativeMigrationScope): string {
+  return `OpenKit cannot open ${DATABASE_NAME[scope]}. ${UNOPENABLE_DATABASE_GUIDANCE}`;
+}
+
+/**
+ * Owner-facing refusal when the Core database carries no migration ledger.
+ * The missing ledger is named as what was found; the guidance stays the shared one.
+ */
+export const MISSING_CORE_LEDGER_REFUSAL = `OpenKit cannot open the Core database: it has no migration ledger. ${UNOPENABLE_DATABASE_GUIDANCE}`;
+
 function coreMismatchError(kind: JournalPrefixMismatch): BootConfigError {
   switch (kind) {
     case 'predecessor':
@@ -434,18 +466,12 @@ function coreMismatchError(kind: JournalPrefixMismatch): BootConfigError {
       );
     case 'missing-ledger':
       return tagMismatch(
-        new BootConfigError(
-          'migration_unsupported_core',
-          'Unsupported Core database: missing native migration ledger. A fresh v0.2.0 installation is required.'
-        ),
+        new BootConfigError('migration_unsupported_core', MISSING_CORE_LEDGER_REFUSAL),
         kind
       );
     case 'unsupported-baseline':
       return tagMismatch(
-        new BootConfigError(
-          'migration_unsupported_core',
-          'Unsupported Core baseline. A fresh v0.2.0 installation is required.'
-        ),
+        new BootConfigError('migration_unsupported_core', unopenableDatabaseRefusal('core')),
         kind
       );
     case 'newer-version':

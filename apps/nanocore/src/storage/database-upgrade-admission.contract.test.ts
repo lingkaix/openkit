@@ -396,6 +396,104 @@ describe('database upgrade admission at start, restore, and serving boundaries (
     }
   });
 
+  it('answers a foreign-baseline or ledger-less Core database at boot, migration, and restore with the owner text, without writing a byte', async () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly prepare: (dataRoot: string) => void;
+      readonly expectedPhrases: readonly string[];
+    }> = [
+      {
+        label: 'foreign baseline (data of an earlier release)',
+        prepare: (dataRoot) => {
+          const core = new Database(coreDbPath(dataRoot));
+          try {
+            const first = core
+              .prepare(
+                'SELECT created_at AS createdAt FROM __drizzle_migrations ORDER BY created_at ASC LIMIT 1'
+              )
+              .get() as { createdAt: number };
+            const changed = core
+              .prepare('UPDATE __drizzle_migrations SET hash = ? WHERE created_at = ?')
+              .run('e'.repeat(64), first.createdAt);
+            expect(changed.changes).toBe(1);
+            core.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            core.close();
+          }
+        },
+        expectedPhrases: [
+          'cannot open the Core database',
+          'was not changed',
+          '0.1.x',
+          'rc.7',
+          'empty Data Root',
+          'may be damaged',
+          'Backup And Restore',
+        ],
+      },
+      {
+        label: 'missing migration ledger',
+        prepare: (dataRoot) => {
+          const core = new Database(coreDbPath(dataRoot));
+          try {
+            core.exec('DROP TABLE __drizzle_migrations;');
+            core.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            core.close();
+          }
+        },
+        expectedPhrases: [
+          'cannot open the Core database',
+          'no migration ledger',
+          'was not changed',
+          '0.1.x',
+          'rc.7',
+          'empty Data Root',
+          'may be damaged',
+          'Backup And Restore',
+        ],
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { dataRoot } = await seedVersionNDeployment();
+      testCase.prepare(dataRoot);
+      const before = readFileSync(coreDbPath(dataRoot));
+
+      const assertPhrases = (message: string) => {
+        for (const phrase of testCase.expectedPhrases)
+          expect(message, `${testCase.label}: ${phrase}`).toContain(phrase);
+        expect(message, testCase.label).not.toContain('docs/cookbooks');
+        expect(message, testCase.label).not.toContain('A fresh v0.2.0 installation is required.');
+        expect(message, testCase.label).not.toContain('Storage Reinstall');
+        expect(message, testCase.label).not.toContain('did not start');
+        expect(message, testCase.label).not.toContain('is from an earlier release');
+      };
+
+      const bootErr = await admitDataRootForBoot(dataRoot).catch((error: unknown) => error);
+      expect(bootErr, testCase.label).toBeInstanceOf(Error);
+      assertPhrases((bootErr as Error).message);
+
+      const prepErr = await prepareDatabases(dataRoot, {
+        freshInitialization: false,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      }).catch((error: unknown) => error);
+      expect(prepErr, testCase.label).toBeInstanceOf(Error);
+      assertPhrases((prepErr as Error).message);
+
+      let restoreErr: unknown;
+      try {
+        verifyCoreRestoreCopy(coreDbPath(dataRoot));
+      } catch (error) {
+        restoreErr = error;
+      }
+      expect(restoreErr, testCase.label).toBeInstanceOf(Error);
+      assertPhrases((restoreErr as Error).message);
+
+      expect(readFileSync(coreDbPath(dataRoot)).equals(before), testCase.label).toBe(true);
+    }
+  });
+
   it('refuses unknown, changed, gapped, schema-mismatched, and later-version NanoHost databases at boot and restore without writing a byte', async () => {
     const v2Workdir = makeUpgradedWorkdir([STEP1, STEP2]);
     const v1Workdir = makeUpgradedWorkdir([STEP1]);
