@@ -329,6 +329,42 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-select']).not.toHaveBeenCalled();
   });
 
+  it('uses the reviewed version of the chosen saved secret for the new permission', async () => {
+    const { operations } = setup({
+      'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({
+        items: [
+          { referenceId: SECRET_REF_ID, currentVersion: 3, status: 'active' },
+          { referenceId: SECRET_REF_2, currentVersion: 7, status: 'active' },
+        ],
+      }),
+    });
+    await pasteAndCheck();
+    await userEvent.click(
+      await screen.findByRole('button', { name: /reuse an existing Server Vault secret/i })
+    );
+    await userEvent.click(await screen.findByRole('option', { name: `${SECRET_REF_2} (v7)` }));
+    await userEvent.type(screen.getByLabelText('Account label'), 'acme-main');
+    for (const name of [
+      /compared https:\/\/api\.example\.test/i,
+      /confirmed each Action marked read/i,
+      /declared version header/i,
+    ])
+      await userEvent.click(screen.getByRole('switch', { name }));
+    await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
+    expect(await screen.findByText('Outside system turned on')).toBeVisible();
+    expect(operations['vault.server-mcp-secret-create']).not.toHaveBeenCalled();
+    expect(operations['vault.server-mcp-grant-create']).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        referenceId: SECRET_REF_2,
+        connectorTarget: expect.objectContaining({
+          expectedVersion: 7,
+          slot: 'secret',
+          audience: 'people',
+        }),
+      })
+    );
+  });
+
   it('sends reviewed stage/select fields, real connectorTarget grant, clears secret from DOM, and runs one person read', async () => {
     const list = vi.fn().mockResolvedValue({ revision: 2, entries: [] });
     const { operations } = setup({
@@ -397,6 +433,7 @@ describe('OutsideSystemsScreen', () => {
       expect.objectContaining({
         referenceId: SECRET_REF_ID,
         connectorTarget: {
+          expectedVersion: 1,
           entryId: 'issue-tracker',
           versionDigest: DECLARATION_DIGEST,
           slot: 'secret',
