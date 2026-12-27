@@ -14,7 +14,7 @@
  */
 
 import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -38,6 +38,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -156,13 +157,7 @@ function worktreePathOf(turn: WorkerTurn): string {
 }
 
 async function isStoredUnder(dataRoot: string, bytes: Buffer): Promise<boolean> {
-  const entries = await readdir(dataRoot, { recursive: true, withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.isFile() && (await readFile(join(entry.parentPath, entry.name))).includes(bytes)) {
-      return true;
-    }
-  }
-  return false;
+  return findLiveFiles(dataRoot, (content) => content.includes(bytes)).length > 0;
 }
 
 async function editJsonFile(

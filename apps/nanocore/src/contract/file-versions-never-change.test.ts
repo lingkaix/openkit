@@ -9,11 +9,10 @@ import {
   fixtureRoot,
   ok,
   type Reply,
-  readLiveFile,
   runningCore,
   startCore,
-  walkLiveTree,
 } from '../test-support/core-process.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import { contentDigest, downloadFile, importFile } from '../test-support/workspace-content.js';
 
 let core: Core;
@@ -108,14 +107,12 @@ describe('a version of a stored file', () => {
   it('is refused, not delivered, when its stored bytes changed', async () => {
     // A-FLT-58, A-STO-43
     const artifactId = await importBytes('Original plan 8812');
-    let changed = 0;
-    for (const entry of await walkLiveTree(core.dataRoot)) {
-      if (entry.kind !== 'file') continue;
-      if ((await readLiveFile(entry.path, 'latin1')) !== 'Original plan 8812') continue;
-      await writeFile(entry.path, 'Tampered plan 8812');
-      changed += 1;
-    }
-    expect(changed).toBeGreaterThan(0);
+    const originals = findLiveFiles(
+      core.dataRoot,
+      (bytes) => bytes.toString('latin1') === 'Original plan 8812'
+    );
+    expect(originals.length).toBeGreaterThan(0);
+    for (const path of originals) await writeFile(path, 'Tampered plan 8812');
     const reply = await downloadFile(core, { workspaceId, artifactId, artifactVersion: 1 }, {});
     expect(reply.raw).not.toContain('Tampered');
     expect(reply.status).toBeGreaterThanOrEqual(400);

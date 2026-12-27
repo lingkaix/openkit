@@ -16,9 +16,14 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
-import { installWorkspaceMoveCopy, storedBytes } from '../test-support/vault-values.js';
+import {
+  checkStoredBytes,
+  installWorkspaceMoveCopy,
+  storedBytes,
+} from '../test-support/vault-values.js';
 import {
   verifyServerWorkspaceBackupBundleSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
@@ -701,56 +706,27 @@ function createWorkspaceErasureVerifier(context: {
       Buffer.from(plaintext).toString('base64').replace(/=+$/, ''),
       Buffer.from(plaintext).toString('hex'),
     ]);
-    let plaintextHits = 0;
-    let encodedCiphertextHits = 0;
-    let retainingExactHits = 0;
-    let retainingWrongCountHits = 0;
-    let liveMatches = 0;
-    let unexpectedCiphertextFiles = 0;
-
-    function walk(dir: string): void {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const filePath = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(filePath);
-          continue;
-        }
-        if (!entry.isFile()) continue;
-        const data = readFileSync(filePath);
-        if (forbiddenPlainNeedles.some((needle) => data.includes(needle))) {
-          plaintextHits += 1;
-        }
-        if (data.includes(encodedCiphertext)) {
-          encodedCiphertextHits += 1;
-        }
-
-        let occurrences = 0;
-        for (
-          let offset = data.indexOf(item.ciphertext);
-          offset >= 0;
-          offset = data.indexOf(item.ciphertext, offset + 1)
-        ) {
-          occurrences += 1;
-        }
-
-        if (allowedRetainingPaths.has(filePath)) {
-          if (occurrences === 1) retainingExactHits += 1;
-          else retainingWrongCountHits += 1;
-        } else if (filePath === liveDbPath || filePath === liveWalPath) {
-          liveMatches += occurrences;
-        } else if (occurrences > 0) {
-          unexpectedCiphertextFiles += 1;
-        }
+    const matches = findLiveFiles(dataRoot, (data, filePath) => {
+      expect(
+        forbiddenPlainNeedles.some((needle) => data.includes(needle)),
+        'plaintext-or-encoded-hits'
+      ).toBe(false);
+      expect(data.includes(encodedCiphertext), 'encoded-ciphertext-hits').toBe(false);
+      const first = data.indexOf(item.ciphertext);
+      if (allowedRetainingPaths.has(filePath)) {
+        expect(first, 'retaining-db-exact-single-hit').toBeGreaterThanOrEqual(0);
+        expect(data.indexOf(item.ciphertext, first + 1), 'retaining-db-wrong-multiplicity').toBe(
+          -1
+        );
+      } else if (!expectLiveMatch || (filePath !== liveDbPath && filePath !== liveWalPath)) {
+        expect(first, 'unexpected-ciphertext-files').toBe(-1);
       }
-    }
-
-    walk(dataRoot);
-    expect(plaintextHits, 'plaintext-or-encoded-hits').toBe(0);
-    expect(encodedCiphertextHits, 'encoded-ciphertext-hits').toBe(0);
-    expect(retainingWrongCountHits, 'retaining-db-wrong-multiplicity').toBe(0);
-    expect(retainingExactHits, 'retaining-db-exact-single-hit').toBe(allowedRetainingPaths.size);
-    expect(unexpectedCiphertextFiles, 'unexpected-ciphertext-files').toBe(0);
-    expect(liveMatches > 0, 'live-db-or-wal-presence').toBe(expectLiveMatch);
+      return first >= 0;
+    });
+    const retained = matches.filter((path) => allowedRetainingPaths.has(path));
+    expect(retained.length, 'retaining-db-exact-single-hit').toBe(allowedRetainingPaths.size);
+    const live = matches.some((path) => path === liveDbPath || path === liveWalPath);
+    expect(live, 'live-db-or-wal-presence').toBe(expectLiveMatch);
   }
 
   function assertReplyMatchesShelf(reply: RevokeBackupReply, shelf: ShelfSnapshot): void {
@@ -1078,7 +1054,7 @@ it('withdraws restored and locked values and waits for a reader before confirmin
       'pinned',
       initialDailyExpectation
     );
-    expect((await storedBytes(core)).includes(previous)).toBe(true);
+    checkStoredBytes(core, { present: previous });
     await core.kill();
     expect(
       release

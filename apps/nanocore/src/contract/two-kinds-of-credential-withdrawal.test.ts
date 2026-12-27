@@ -24,7 +24,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { storedBytes } from '../test-support/vault-values.js';
+import { checkStoredBytes } from '../test-support/vault-values.js';
 import {
   countOpenSandboxes,
   type DeclaredSecret,
@@ -736,7 +736,7 @@ describe('two kinds of credential withdrawal', () => {
       administrator.session
     );
     expect(archive.raw).not.toContain(secretVal);
-    expect((await storedBytes(core)).includes(secretVal)).toBe(false);
+    checkStoredBytes(core, { forbidden: [secretVal] });
     expect(core.output()).not.toContain(secretVal);
   }, 120_000);
 
@@ -812,7 +812,7 @@ describe('two kinds of credential withdrawal', () => {
         expect(await endOfTask(restarted, host, repaired, owner)).toMatchObject({
           status: 'completed',
         });
-        expect((await storedBytes(restarted)).includes(CLEAN)).toBe(true);
+        checkStoredBytes(restarted, { present: CLEAN });
       } else {
         expect(blockedEnd.error.message).toContain('Make a new Task');
         expect(
@@ -854,7 +854,7 @@ describe('two kinds of credential withdrawal', () => {
       });
       await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
       expect(host.checks).toHaveLength(2);
-      expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
+      checkStoredBytes(core, { present: CLEAN });
     }
 
     const withdrawnSecret = await storeSecret(seed, `short-outage-${randomUUID()}`, 'runtime-file');
@@ -891,7 +891,7 @@ describe('two kinds of credential withdrawal', () => {
     // Retry saw the secret was withdrawn, did not ask the Host again, logged the reason, and left files uncollected.
     expect(core.output()).toContain('no longer has a credential');
     expect(host.checks).toHaveLength(1);
-    expect((await storedBytes(core)).includes(CLEAN)).toBe(false);
+    checkStoredBytes(core, { forbidden: [CLEAN] });
     expect(SECRET_FILE).toBe('/sandbox/secrets/github-token');
   }, 180_000);
 

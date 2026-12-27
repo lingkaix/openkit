@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { WorkspaceDeletionState } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
@@ -30,6 +30,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { dailyBackupIsMade, eventually } from '../test-support/outside-host.js';
 import {
@@ -39,7 +40,7 @@ import {
   type RegisteredTool,
   registerTool,
 } from '../test-support/stored-credentials.js';
-import { storedBytes } from '../test-support/vault-values.js';
+import { checkStoredBytes } from '../test-support/vault-values.js';
 import {
   type ContentRead,
   writeKnowledge,
@@ -258,10 +259,7 @@ async function beforeDeletion(core: Core) {
   expect(bytes.includes(values.earlier)).toBe(true);
   expect(bytes.includes(values.later)).toBe(true);
   await checkCopy(core.dataRoot);
-  const all = await storedBytes(core);
-  expect(all.includes(values.later)).toBe(true);
-  expect(all.includes(earlier.material)).toBe(false);
-  expect(all.includes(laterMaterial)).toBe(false);
+  checkStoredBytes(core, { present: values.later, forbidden: [earlier.material, laterMaterial] });
 }
 
 /** W8: check the reply immediately. No directory, other backup or disappearing file is exempt. */
@@ -278,25 +276,33 @@ async function afterDeletion(core: Core, requestId: string, deletion: WorkspaceD
   expect(deletion.remainingBackupIds?.includes(final.backupId)).toBe(true);
 
   const values = storedValues();
-  const entries = await readdir(core.dataRoot, { recursive: true, withFileTypes: true });
-  let foundDaily = false;
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    const bytes = await readFile(path);
-    expect(bytes.includes(earlier.material)).toBe(false);
-    expect(bytes.includes(laterMaterial)).toBe(false);
-    expect(bytes.includes(values.later)).toBe(false);
-    if (path === retained.databasePath) {
-      const first = bytes.indexOf(values.earlier);
-      expect(first).toBeGreaterThanOrEqual(0);
-      expect(bytes.indexOf(values.earlier, first + 1)).toBe(-1);
-      foundDaily = true;
-    } else {
+  const foundDaily = findLiveFiles(
+    core.dataRoot,
+    (bytes, path) => {
+      expect(bytes.includes(earlier.material)).toBe(false);
+      expect(bytes.includes(laterMaterial)).toBe(false);
+      expect(bytes.includes(values.later)).toBe(false);
+      if (path === retained.databasePath) {
+        const first = bytes.indexOf(values.earlier);
+        expect(first).toBeGreaterThanOrEqual(0);
+        expect(bytes.indexOf(values.earlier, first + 1)).toBe(-1);
+        return true;
+      }
       expect(bytes.includes(values.earlier)).toBe(false);
+      return false;
+    },
+    {
+      emptyStageParent: join(
+        core.dataRoot,
+        'server',
+        'backups',
+        '.staging',
+        'workspaces',
+        team.workspaceId
+      ),
     }
-  }
-  expect(foundDaily).toBe(true);
+  );
+  expect(foundDaily).toEqual([retained.databasePath]);
 }
 
 beforeAll(async () => {

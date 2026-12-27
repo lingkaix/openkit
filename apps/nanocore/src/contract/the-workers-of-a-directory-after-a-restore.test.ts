@@ -1,15 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
-import {
-  type Core,
-  disposeCores,
-  ok,
-  readLiveFile,
-  startCore,
-  stopCores,
-  walkLiveTree,
-} from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore, stopCores } from '../test-support/core-process.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -185,10 +178,13 @@ async function restoreAfter(
 }
 
 /** Whether Core stores this text anywhere under its Data Root. */
-async function isStored(core: Core, text: string): Promise<boolean> {
-  const files = (await walkLiveTree(core.dataRoot)).filter((entry) => entry.kind === 'file');
-  const contents = await Promise.all(files.map(({ path }) => readLiveFile(path)));
-  return contents.some((content) => content?.includes(text));
+function checkStored(core: Core, text: string, expected: boolean) {
+  const found = findLiveFiles(core.dataRoot, (bytes) => {
+    const hit = bytes.includes(text);
+    if (!expected) expect(hit).toBe(false);
+    return hit;
+  });
+  expect(found.length > 0).toBe(expected);
 }
 
 const deliveries = [
@@ -215,7 +211,7 @@ it.each(deliveries)(
     };
     expect((await runInEarlierDirectory()).end).toMatchObject(closed);
     expect(host.turns).toHaveLength(before);
-    expect(await isStored(core, `TOKEN=${secret}`)).toBe(false);
+    checkStored(core, `TOKEN=${secret}`, false);
     expect((await runTask(core, host)).end).toMatchObject({ status: 'completed' });
   },
   180_000
@@ -286,7 +282,7 @@ it.each(deliveries)(
     expect(started.lineage).toMatchObject({ threadId, turnId });
     expect(directoryOf(started)).toEqual(directory);
     expect(end).toMatchObject({ status: 'failed', error: { code: 'worker_files_contain_secret' } });
-    expect(await isStored(core, `TOKEN=${secret}`)).toBe(false);
+    checkStored(core, `TOKEN=${secret}`, false);
   },
   180_000
 );
@@ -297,5 +293,5 @@ it('goes on in the directory when no Worker after the backup got a secret', asyn
   ]);
   expect((await runInEarlierDirectory()).end).toMatchObject({ status: 'completed' });
   expect(host.checks.at(-1)?.runtimeEnv).toEqual([]);
-  expect(await isStored(core, 'TOKEN=a name')).toBe(true);
+  checkStored(core, 'TOKEN=a name', true);
 }, 180_000);

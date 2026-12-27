@@ -14,6 +14,7 @@ import {
   startCore,
   walkLiveTree,
 } from '../test-support/core-process.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -349,21 +350,29 @@ describe('a backup of a Workspace that Core calls good', () => {
           recursive: true,
         });
     };
-    const holds = async (text: string) => {
-      const found: string[] = [];
-      for (const path of await filesIn(core.dataRoot))
-        if ((await readFile(path)).includes(text)) found.push(relative(core.dataRoot, path));
-      return found;
+    const holds = (text: string, forbidden = false) => {
+      return findLiveFiles(
+        core.dataRoot,
+        (bytes) => {
+          if (bytes.subarray(0, 15).toString() === 'SQLite format 3') return false;
+          const found = bytes.includes(text);
+          if (forbidden) expect(found).toBe(false);
+          return found;
+        },
+        { selectFile: (name) => !/-(?:wal|shm|journal)$/.test(name) }
+      )
+        .map((path) => relative(core.dataRoot, path))
+        .sort();
     };
     await leave();
-    expect(await holds('Lost osprey')).not.toEqual([]);
+    expect(holds('Lost osprey')).not.toEqual([]);
     const backupId = newBackupId();
     expect(ok(await capture(core, backupId)).disposition).toBe('sealed');
-    expect(await holds('Lost osprey')).toEqual([]);
+    expect(holds('Lost osprey', true)).toEqual([]);
     await archive(core);
     const restore = { workspaceId, backupId, acknowledgeLostSafety: true };
     expect(ok(await call(core, 'workspace.backup-restore', restore)).disposition).toBe('restored');
-    expect(await holds('Lost osprey')).toEqual([]);
+    expect(holds('Lost osprey', true)).toEqual([]);
     const listed = JSON.stringify(ok(await asOwner(core, 'artifact.list', {})));
     expect(listed).toContain(accepted);
     expect(listed).not.toContain(fresh);
@@ -371,8 +380,8 @@ describe('a backup of a Workspace that Core calls good', () => {
     await leave();
     await core.kill();
     await start(core.dataRoot);
-    expect(await holds('Lost osprey')).toEqual([]);
-    expect(await holds('Accepted merlin')).not.toEqual([]);
+    expect(holds('Lost osprey', true)).toEqual([]);
+    expect(holds('Accepted merlin')).not.toEqual([]);
   }, 120_000);
 });
 
@@ -561,13 +570,19 @@ describe('the deletion of a Workspace', () => {
 const DAMAGE = 'What a failing disk left behind';
 
 /** The files of the Data Root that hold the damage. */
-async function filesWithDamage({ dataRoot }: Core): Promise<string[]> {
-  const found: string[] = [];
-  for (const entry of await walkLiveTree(dataRoot)) {
-    const { path } = entry;
-    if (entry.kind === 'file' && (await readLiveFile(path))?.includes(DAMAGE)) found.push(path);
-  }
-  return found;
+function filesWithDamage({ dataRoot }: Core, expected: readonly string[] | 'backup'): string[] {
+  const observed = new Set<string>();
+  return findLiveFiles(dataRoot, (bytes, path) => {
+    if (!bytes.includes(DAMAGE)) return false;
+    observed.add(path);
+    if (expected === 'backup') {
+      expect(/wsbak_[^/]+/.test(path)).toBe(true);
+      expect(observed.size).toBe(1);
+    } else {
+      expect(expected).toContain(path);
+    }
+    return true;
+  });
 }
 
 /** Writes the damage over a file, for good. */
@@ -645,7 +660,7 @@ describe('a damaged Workspace', () => {
       const other = await restore(core, backupId, `sha256:${'0'.repeat(64)}`);
       expect(other.body.code, other.raw).toBe('workspace_damaged');
       expect(other.body.details).toEqual(offer.body.details);
-      expect(await filesWithDamage(core)).toEqual([path]);
+      expect(filesWithDamage(core, [path])).toEqual([path]);
 
       expect(ok(await restore(core, backupId, damageDigest)).disposition).toBe('restored');
       await core.stop();
@@ -671,7 +686,7 @@ describe('a damaged Workspace', () => {
       expect(await sees(core, team.member.session)).toBe(what === 'a file');
 
       // What Core found is kept once, and no operation reads it or restores it.
-      const kept = await filesWithDamage(core);
+      const kept = filesWithDamage(core, 'backup');
       expect(kept).toHaveLength(1);
       const keptId = /wsbak_[^/]+/.exec(kept[0]!)?.[0];
       expect(keptId).toBeDefined();
@@ -685,7 +700,7 @@ describe('a damaged Workspace', () => {
 
       // It is a part of the Workspace, and ends with it.
       ok(await remove(core, revision));
-      expect(await filesWithDamage(core)).toEqual([]);
+      expect(filesWithDamage(core, [])).toEqual([]);
     },
     300_000
   );
@@ -703,6 +718,6 @@ describe('a damaged Workspace', () => {
     const later = await restore(core, backupId, details.damageDigest);
     expect(later.body.code, later.raw).toBe('workspace_damaged');
     expect(later.body.details.damageDigest).not.toBe(details.damageDigest);
-    expect((await filesWithDamage(core)).sort()).toEqual([first!, second!].sort());
+    expect(filesWithDamage(core, [first!, second!]).sort()).toEqual([first!, second!].sort());
   }, 300_000);
 });

@@ -6,15 +6,8 @@ import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import {
-  type Core,
-  copyRoot,
-  disposeCores,
-  ok,
-  readLiveFile,
-  startCore,
-  walkLiveTree,
-} from '../test-support/core-process.js';
+import { type Core, copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { findLiveFiles } from '../test-support/live-data-root.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -126,14 +119,22 @@ function inThread(core: Core, threadId: string) {
 }
 
 /** Every file of the deployment that holds a text, by its path. A database holds messages, not files. */
-async function filesWith(core: Core, text: string): Promise<string[]> {
-  const found: string[] = [];
-  for (const entry of await walkLiveTree(core.dataRoot)) {
-    if (entry.kind !== 'file' || /\.sqlite|\.db/.test(entry.name)) continue;
-    const bytes = await readLiveFile(entry.path);
-    if (bytes?.includes(text)) found.push(entry.path.slice(core.dataRoot.length + 1));
-  }
-  return found;
+function filesWith(core: Core, text: string, forbiddenPrefix?: string): string[] {
+  const relative = (path: string) => path.slice(core.dataRoot.length + 1);
+  return findLiveFiles(
+    core.dataRoot,
+    (bytes, path) => {
+      if (!bytes.includes(text)) return false;
+      if (forbiddenPrefix !== undefined)
+        expect(relative(path).startsWith(forbiddenPrefix)).toBe(false);
+      return true;
+    },
+    { selectFile: (name) => !/\.sqlite|\.db/.test(name) }
+  ).map(relative);
+}
+
+function expectNoFilesWith(core: Core, text: string, prefix = '') {
+  expect(filesWith(core, text, prefix).filter((path) => path.startsWith(prefix))).toEqual([]);
 }
 
 /** Where Core keeps a file of a message. An export and a backup have it at the same place. */
@@ -292,7 +293,7 @@ describe('a Worker', () => {
       const requestId = randomUUID();
       expect((await ask(confirmed, files, requestId)).body.code).toBe('file_input_bytes_required');
       expect(await items()).toEqual([]);
-      expect(await filesWith(core, 'lapwing')).toEqual([]);
+      expectNoFilesWith(core, 'lapwing');
 
       const reply = await send(confirmed, files, requestId);
       expect(reply).toMatchObject({
@@ -414,7 +415,7 @@ describe('a transfer that is not complete and exact', () => {
 
     expect(await items()).toEqual([]);
     expect(ok(await call('thread.timeline', { threadId })).runs).toEqual([]);
-    expect(await filesWith(core, 'osprey')).toEqual([]);
+    expectNoFilesWith(core, 'osprey');
     expect(provider.requests).toHaveLength(asked);
     // The same request is still open: the person sends it again.
     expect((await send(input, files, requestId)).status).toBe(200);
@@ -435,12 +436,12 @@ describe('a transfer that is not complete and exact', () => {
       },
     });
     const lost = post(waiting, requestId).catch(() => null);
-    await eventually('the first file', async () => (await filesWith(core, 'First osprey'))[0]);
+    await eventually('the first file', async () => filesWith(core, 'First osprey')[0]);
     await core.kill();
     await lost;
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     expect(await unfinishedUploads(next)).toEqual([]);
-    expect(await filesWith(next, 'osprey')).toEqual([]);
+    expectNoFilesWith(next, 'osprey');
     expect(await inThread(next, threadId).items()).toEqual([]);
   });
 });
@@ -590,7 +591,7 @@ describe('the files of a message', () => {
     // Every message keeps its own files here, so an older reader still understands this export.
     expect(await readFile(manifestOf(core, exportId), 'utf8')).not.toContain(GIVEN_FILES);
     for (const { bytes } of files)
-      expect(await filesWith(core, String(bytes))).toContainEqual(
+      expect(filesWith(core, String(bytes))).toContainEqual(
         expect.stringMatching(new RegExp(`${exportId}.*/inputs/[01]/payload$`))
       );
 
@@ -617,9 +618,9 @@ describe('the files of a message', () => {
       acknowledgeLostSafety: true,
     });
     expect(ok(restored).disposition).toBe('restored');
-    const inWorkspaces = async (text: string) =>
-      (await filesWith(core, text)).filter((path) => path.startsWith('workspaces/'));
-    for (const { bytes } of files) expect(await inWorkspaces(String(bytes))).not.toEqual([]);
+    const inWorkspaces = (text: string) =>
+      filesWith(core, text).filter((path) => path.startsWith('workspaces/'));
+    for (const { bytes } of files) expect(inWorkspaces(String(bytes))).not.toEqual([]);
 
     const expectedRegistryRevision = await archive();
     ok(
@@ -628,7 +629,7 @@ describe('the files of a message', () => {
         confirmation: `permanently-delete-workspace:${workspaceId}:${expectedRegistryRevision}`,
       })
     );
-    for (const { bytes } of files) expect(await inWorkspaces(String(bytes))).toEqual([]);
+    for (const { bytes } of files) expectNoFilesWith(core, String(bytes), 'workspaces/');
   });
 
   it('are in no copy, and gone after a start, when Core did not accept their message', async () => {
@@ -646,15 +647,13 @@ describe('the files of a message', () => {
     const [exported, sealed] = await copies(core, backupId);
     expect(ok(sealed!).disposition).toBe('sealed');
     for (const copy of [ok(exported!).exportId, backupId])
-      expect(await filesWith(core, 'Only merlin.')).toContainEqual(expect.stringContaining(copy));
-    expect((await filesWith(core, 'A lost osprey')).filter((path) => /^server/.test(path))).toEqual(
-      []
-    );
+      expect(filesWith(core, 'Only merlin.')).toContainEqual(expect.stringContaining(copy));
+    expectNoFilesWith(core, 'A lost osprey', 'server');
 
     for (const path of left) await putFile(path, 'A lost osprey');
     await core.kill();
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-    expect(await filesWith(next, 'A lost osprey')).toEqual([]);
+    expectNoFilesWith(next, 'A lost osprey');
     expect(String(await readFile(accepted))).toBe('Only merlin.');
   });
 
@@ -703,10 +702,8 @@ describe('the files of a message', () => {
     const [exported, sealed] = await copies(next, backupId);
     expect(ok(sealed!).disposition).toBe('sealed');
     for (const copy of [ok(exported!).exportId, backupId])
-      expect(await filesWith(next, 'Only merlin.')).toContainEqual(expect.stringContaining(copy));
-    expect((await filesWith(next, 'A lost osprey')).filter((path) => /^server/.test(path))).toEqual(
-      []
-    );
+      expect(filesWith(next, 'Only merlin.')).toContainEqual(expect.stringContaining(copy));
+    expectNoFilesWith(next, 'A lost osprey', 'server');
   });
 
   it.each([
@@ -792,6 +789,6 @@ describe('the files of a message', () => {
     expect(reply).toMatchObject({ status: 200, body: { turn: { id: turn.id } } });
     expect(provider.requests).toHaveLength(asked + 1);
     expect(provider.requests.at(-1)?.raw).toContain('The right merlin');
-    expect(await filesWith(core, 'A wrong merlin')).toEqual([]);
+    expectNoFilesWith(core, 'A wrong merlin');
   });
 });
