@@ -139,16 +139,7 @@ function isUuidV7EntityId(prefix: 'grant', value: string): boolean {
   return isEntityId(prefix, value) && value.split('_')[1]?.[14] === '7';
 }
 
-const StorageCallerSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('core') }).strict(),
-  z
-    .object({
-      kind: z.literal('user'),
-      userId: z.string().min(1),
-      isDeploymentAdministrator: z.boolean(),
-    })
-    .strict(),
-]);
+const StorageCallerSchema = z.unknown().transform(parseStorageCaller);
 
 const VaultOwnerScopeSchema = z.enum(['server', 'workspace', 'user']);
 

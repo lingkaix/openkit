@@ -468,9 +468,9 @@ export function createOpenkitWorkTools(
           access: 'read',
           signal,
         });
-        const ctx = await client.read(
+        const scope = await client.read(
           target,
-          goalTaskOperations.ops.context,
+          goalTaskOperations.ops.scope,
           {
             workspaceId: environment.scope.workspaceId,
             threadId: environment.scope.threadId,
@@ -479,7 +479,7 @@ export function createOpenkitWorkTools(
           },
           { signal }
         );
-        return ctx !== null;
+        return scope !== null;
       } catch {
         return false;
       }
