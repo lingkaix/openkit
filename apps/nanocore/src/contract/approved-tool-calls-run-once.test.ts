@@ -543,7 +543,7 @@ describe('a call that adds an entry to an App and is approved after its Turn', (
   it.each<readonly [string, string, (core: Core) => Promise<void>]>([
     [
       'the Tool was prohibited',
-      'The rules or the Plan do not allow this Tool any more.',
+      'The rules or current delegation do not allow this Tool any more.',
       (core) => rule(core, 'prohibit'),
     ],
     [
