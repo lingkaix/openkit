@@ -782,7 +782,8 @@ export function createDesktopPairOperations({
                 throw new OperationError(
                   'channel_text_archived',
                   'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.',
-                  409
+                  409,
+                  { cause: error }
                 );
               throw error;
             }
