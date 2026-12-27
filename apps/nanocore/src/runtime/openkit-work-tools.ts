@@ -11,6 +11,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { MAX_ARTIFACT_MATERIAL_TEXT_BYTES } from '../files/file-records.js';
+import { queryCardGraph } from '../goals/goal-board-check.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { projectGoalKnowledgePages } from '../goals/goal-knowledge-projection.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
@@ -299,6 +300,18 @@ export function createOpenkitWorkTools(
     return { client, target, request, goalCtx };
   };
 
+  const projectWorkerGoalView = <T extends Parameters<typeof projectGoalKnowledgePages>[1]>(
+    view: T,
+    caller: CallingWorker['caller'],
+    outputThreadId: string,
+    signal: AbortSignal
+  ) =>
+    projectGoalKnowledgePages(dataRoot, view, caller, {
+      outputThreadId,
+      toModel: true,
+      signal,
+    });
+
   const goalRead: Tool = (worker, value, { signal }) => {
     parse(WorkGoalReadArgsSchema, value);
     const run = async (): Promise<ToolResult> => {
@@ -315,11 +328,7 @@ export function createOpenkitWorkTools(
         },
         { signal }
       );
-      const view = await projectGoalKnowledgePages(dataRoot, rawView, request.caller, {
-        outputThreadId: request.threadId,
-        toModel: true,
-        signal,
-      });
+      const view = await projectWorkerGoalView(rawView, request.caller, request.threadId, signal);
       return { ...view };
     };
     return { run };
@@ -329,18 +338,20 @@ export function createOpenkitWorkTools(
     const { cardId } = parse(WorkGoalGraphArgsSchema, value);
     const run = async (): Promise<ToolResult> => {
       const { client, target, request, goalCtx } = await requireWorkerGoalContext(worker, signal);
-      const graph = await client.read(
+      const rawView = await client.read(
         target,
-        goalOperations.ops.graph,
+        goalOperations.ops.read,
         {
+          outputThreadId: request.threadId,
           workspaceId: request.workspaceId,
           threadId: goalCtx.goalThreadId,
           goalId: goalCtx.goalId,
-          cardId: cardId ?? goalCtx.card.cardId,
           caller: request.caller,
         },
         { signal }
       );
+      const view = await projectWorkerGoalView(rawView, request.caller, request.threadId, signal);
+      const graph = queryCardGraph(view.cards, cardId ?? goalCtx.card.cardId);
       return { ...graph };
     };
     return { run };
@@ -381,7 +392,13 @@ export function createOpenkitWorkTools(
         },
         { signal }
       );
-      return { ...result };
+      const projected = await projectWorkerGoalView(
+        result,
+        current.caller,
+        request.threadId,
+        signal
+      );
+      return { ...projected };
     };
     return { run };
   };
@@ -420,7 +437,7 @@ export function createOpenkitWorkTools(
         },
         { signal }
       );
-      return result;
+      return projectWorkerGoalView(result, current.caller, request.threadId, signal);
     };
     return { run };
   };

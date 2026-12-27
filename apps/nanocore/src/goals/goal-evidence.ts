@@ -14,6 +14,7 @@ import {
   readItemEntry,
   readThreadRow,
   readTurnRow,
+  stripProtectedBoardAuditOperations,
 } from '../history/history-records.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import { contentMount } from '../storage/content-body.js';
@@ -637,12 +638,12 @@ export function assertValidUpstreamInputChangeInTx(
   }
 }
 
-/** A shared Item identifies the card revision. Its audience never gets the protected pin list. */
+/** A shared Item identifies the card revision. Its audience never gets protected pins or page IDs. */
 export function sanitizeAuditOperationsForGoalThread(
   operations: readonly Record<string, unknown>[]
 ) {
   return GoalBoardChangeAuditSchema.shape.operations.parse(
-    operations.map(({ upstreamInputs: _inputs, ...op }) => op)
+    stripProtectedBoardAuditOperations(operations)
   );
 }
 

@@ -6,10 +6,12 @@ import type {
   GoalDerivedCardStatusSchema,
 } from '@openkit/protocol/retained';
 import type { z } from 'zod';
+import { artifactOriginThread } from '../history/artifact-version-records.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import {
   listThreadTurnRows,
   readActiveTurnRow,
+  readItemDigest,
   readThreadRow,
 } from '../history/history-records.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
@@ -22,6 +24,7 @@ import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   type GoalCard,
+  type GoalTaskLink,
   isCardArchived,
   isCardClosed,
   readCards,
@@ -408,50 +411,199 @@ export function queryCardGraph(
   return { blockers, ancestors, descendants, replacedChain };
 }
 
+/** Canonical full-board facts computed once per read, independent of caller visibility. */
+export interface CanonicalGoalBoard {
+  readonly row: GoalRow;
+  readonly nowMs: number;
+  readonly contentRoot: string | null;
+  readonly cards: readonly GoalCard[];
+  readonly cardsById: ReadonlyMap<string, GoalCard>;
+  readonly allLinks: readonly GoalTaskLink[];
+  readonly results: ReturnType<typeof goalResults>;
+  readonly relations: CardRelationValidation;
+  readonly delegation: ReturnType<typeof resolveCurrentGoalDelegation>;
+  readonly activeLinkThreads: ReadonlySet<string>;
+  readonly pendingUserInputsByThread: ReadonlyMap<string, readonly StoredGateRow[]>;
+  readonly canonicalOpenSelectedIds: readonly string[];
+  readonly canonicalHasNoNextStep: boolean;
+}
+
+/** Reader-projected board state plus withheld-detail markers derived from one canonical board. */
+export interface ProjectedGoalBoard extends GoalBoardCheckResult {
+  readonly visibleLinks: readonly GoalTaskLink[];
+  readonly visibleThreadSet: ReadonlySet<string>;
+  readonly withheldCardIds: ReadonlySet<string>;
+  readonly goalDetailsWithheld: boolean;
+}
+
 /**
- * Shared board projection and health check used by both `goal.read`/`goal.check` and
- * `goal.task.dispatch` (inside the write transaction). Never discloses unreadable Threads.
+ * Computes canonical board state once against the full Goal board (all cards, all Task links,
+ * and full-board attempts/deliveries/verdicts). Never drops hidden links before selecting the
+ * latest attempt or validating dependency pins.
  */
-export function checkGoalBoard(
+export function computeCanonicalGoalBoard(
   tx: StorageReadTx,
   row: GoalRow,
   nowMs: number,
-  caller?: StorageCaller,
-  contentRoot: string | null = null,
-  destination?: { output: Thread; isForEveryMember: boolean }
-): GoalBoardCheckResult {
+  contentRoot: string | null = null
+): CanonicalGoalBoard {
   const { goal } = row;
   const { workspaceId, goalId } = goal;
   const owner = { kind: 'workspace' as const, workspaceId };
   const cards = readCards(tx, goalId);
   const cardsById = new Map(cards.map((card) => [card.cardId, card]));
   const allLinks = readTaskLinks(tx, goalId);
-  const visibleLinks = caller
-    ? allLinks.filter((link) => {
-        const thread = readThreadRow(tx, owner, link.threadId)?.thread;
-        return !!thread && mayUseThreadForDestination(thread, caller, destination ?? {});
-      })
-    : allLinks;
+  const results = goalResults(tx, goal, cards, allLinks, undefined, contentRoot);
+  const relations = validateCardRelations(cards);
+  const delegation = resolveCurrentGoalDelegation(row, nowMs);
 
-  const visibleSet = new Set(visibleLinks.map((link) => link.threadId));
-  const hiddenLinks = allLinks.filter((link) => !visibleSet.has(link.threadId));
-  const results = goalResults(tx, goal, cards, allLinks, visibleLinks, contentRoot);
-  const fullResults =
-    caller && hiddenLinks.length > 0
-      ? goalResults(tx, goal, cards, allLinks, allLinks, contentRoot)
-      : results;
-  const visibleActiveCount = visibleLinks.filter(
-    (link) => readActiveTurnRow(tx, owner, link.threadId) !== null
+  const activeLinkThreads = new Set<string>();
+  const pendingUserInputsByThread = new Map<string, readonly StoredGateRow[]>();
+  for (const link of allLinks) {
+    if (readActiveTurnRow(tx, owner, link.threadId) !== null) {
+      activeLinkThreads.add(link.threadId);
+    }
+    const pending = tx.all<StoredGateRow>(
+      `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+       WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'user-input'`,
+      workspaceId,
+      link.threadId
+    );
+    if (pending.length > 0) pendingUserInputsByThread.set(link.threadId, pending);
+  }
+
+  const canonicalOpenSelectedIds: string[] = [];
+  let canonicalAllOpenBlocked = true;
+  for (const card of cards) {
+    if (
+      isCardArchived(card) ||
+      isCardClosed(card) ||
+      card.disposition !== 'selected' ||
+      results.acceptedResult(card.cardId)
+    ) {
+      continue;
+    }
+    canonicalOpenSelectedIds.push(card.cardId);
+    const cardLinks = allLinks.filter((link) => link.cardId === card.cardId);
+    const hasActive = cardLinks.some((link) => activeLinkThreads.has(link.threadId));
+    if (hasActive) {
+      canonicalAllOpenBlocked = false;
+      continue;
+    }
+    const hasPendingQuestion = cardLinks.some(
+      (link) => (pendingUserInputsByThread.get(link.threadId)?.length ?? 0) > 0
+    );
+    const maxReturns = returnAllowance(goal, card.cardId).maxReturnsBeforeStop;
+    const hitStagnation = maxReturns !== null && results.returnCount(card.cardId) >= maxReturns;
+    const hasDepBlock = card.dependsOn.some((depId) => {
+      const dep = cardsById.get(depId);
+      return !dep || isCardClosed(dep) || !results.acceptedResult(depId);
+    });
+    const hasCycle = relations.dependencyCycleCardIds.includes(card.cardId);
+    const hasFutureStart =
+      card.startAt !== null &&
+      (!Number.isFinite(Date.parse(card.startAt)) || Date.parse(card.startAt) > nowMs);
+    const blocked =
+      results.cannotReadResult(card) ||
+      hasDepBlock ||
+      hasCycle ||
+      hasFutureStart ||
+      hasPendingQuestion ||
+      hitStagnation ||
+      goal.paused !== null;
+    if (!blocked) canonicalAllOpenBlocked = false;
+  }
+
+  return {
+    row,
+    nowMs,
+    contentRoot,
+    cards,
+    cardsById,
+    allLinks,
+    results,
+    relations,
+    delegation,
+    activeLinkThreads,
+    pendingUserInputsByThread,
+    canonicalOpenSelectedIds,
+    canonicalHasNoNextStep: canonicalOpenSelectedIds.length > 0 && canonicalAllOpenBlocked,
+  };
+}
+
+/**
+ * Projects one canonical Goal board for `(caller, destination)` in a single place.
+ * Establishes attempts and pin validity from `canonical` first, withholds inaccessible evidence
+ * and derived change signals, marks `withheldCardIds` / `goalDetailsWithheld`, and never falls
+ * back to an older visible acceptance.
+ */
+export function projectGoalBoard(
+  tx: StorageReadTx,
+  canonical: CanonicalGoalBoard,
+  options: {
+    readonly caller?: StorageCaller | undefined;
+    readonly destination?: { output: Thread; isForEveryMember: boolean } | undefined;
+  } = {}
+): ProjectedGoalBoard {
+  const { caller, destination } = options;
+  const {
+    row,
+    nowMs,
+    contentRoot,
+    cards,
+    cardsById,
+    allLinks,
+    results,
+    relations,
+    delegation,
+    activeLinkThreads,
+    pendingUserInputsByThread,
+  } = canonical;
+  const { goal } = row;
+  const { workspaceId } = goal;
+  const owner = { kind: 'workspace' as const, workspaceId };
+
+  const threadAccessCache = new Map<string, boolean>();
+  const canReadThread = (threadId: string): boolean => {
+    if (!caller) return true;
+    const cached = threadAccessCache.get(threadId);
+    if (cached !== undefined) return cached;
+    const thread = readThreadRow(tx, owner, threadId)?.thread;
+    const allowed = !!thread && mayUseThreadForDestination(thread, caller, destination ?? {});
+    threadAccessCache.set(threadId, allowed);
+    return allowed;
+  };
+
+  const withheldCardIds = new Set<string>();
+  let goalDetailsWithheld = false;
+  const markCardWithheld = (cardId: string) => {
+    withheldCardIds.add(cardId);
+    goalDetailsWithheld = true;
+  };
+
+  const visibleLinks = caller ? allLinks.filter((link) => canReadThread(link.threadId)) : allLinks;
+  const visibleThreadSet = new Set(visibleLinks.map((link) => link.threadId));
+  const hiddenLinks = caller ? allLinks.filter((link) => !visibleThreadSet.has(link.threadId)) : [];
+  for (const link of hiddenLinks) markCardWithheld(link.cardId);
+
+  const visibleActiveCount = visibleLinks.filter((link) =>
+    activeLinkThreads.has(link.threadId)
   ).length;
-  const hiddenActiveLinks = caller
-    ? hiddenLinks.filter((link) => readActiveTurnRow(tx, owner, link.threadId) !== null)
-    : [];
+  const hiddenActiveLinks = hiddenLinks.filter((link) => activeLinkThreads.has(link.threadId));
   const hiddenActiveCards = hiddenActiveLinks
     .map((link) => cardsById.get(link.cardId))
     .filter((item): item is GoalCard => item !== undefined);
   const totalActiveTaskCount = visibleActiveCount + hiddenActiveLinks.length;
+
+  const isAcceptedVisible = (cardId: string): boolean => {
+    const accepted = results.acceptedResult(cardId);
+    if (!accepted) return false;
+    if (!caller) return true;
+    const verdict = results.verdicts.get(accepted.itemId);
+    return canReadThread(accepted.threadId) && (!verdict || canReadThread(verdict.threadId));
+  };
+
   const issues: GoalBoardIssue[] = [];
-  const relations = validateCardRelations(cards);
   if (relations.missingDependencies.length > 0) {
     issues.push({
       code: 'dependency_missing',
@@ -517,7 +669,6 @@ export function checkGoalBoard(
     });
   }
 
-  const delegation = resolveCurrentGoalDelegation(row, nowMs);
   if (!delegation && goal.disposition === null && !goal.stopping) {
     issues.push({
       code: 'delegation_missing_or_expired',
@@ -533,19 +684,85 @@ export function checkGoalBoard(
 
   for (const card of cards) {
     const links = visibleLinks.filter((link) => link.cardId === card.cardId);
-    const taskThreadIds = links.map((link) => link.threadId);
-    const activeLinks = links.filter(
-      (link) => readActiveTurnRow(tx, owner, link.threadId) !== null
+    const activeLinks = links.filter((link) => activeLinkThreads.has(link.threadId));
+    const pendingUserInputs = links.flatMap(
+      (link) => pendingUserInputsByThread.get(link.threadId) ?? []
     );
-    const pendingUserInputs = taskThreadIds.flatMap((tid) =>
-      tx.all<StoredGateRow>(
-        `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-         WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'user-input'`,
-        workspaceId,
-        tid
-      )
-    );
-    const returnCount = results.returnCount(card.cardId);
+
+    const canonicalReturnCount = results.returnCount(card.cardId);
+    const returnCount = caller
+      ? results
+          .returnRecords(card.cardId)
+          .filter(
+            (record) =>
+              canReadThread(record.deliveryThreadId) && canReadThread(record.verdictThreadId)
+          ).length
+      : canonicalReturnCount;
+
+    const latestAttempt = results.latest.get(card.cardId);
+    const latestLink = results.latestLink(card.cardId);
+    const latestAttemptVisible = !latestLink || canReadThread(latestLink.threadId);
+
+    // Establish dependency change against the canonical board first, then withhold derived change
+    // signals whenever the attempt or any changed dependency evidence is outside reader audience.
+    const canonicalDepChanged = results.upstreamChanged(card);
+    let visibleDepChanged = false;
+    let hasWithheldUpstreamChange = false;
+    if (canonicalDepChanged) {
+      if (!caller) {
+        visibleDepChanged = true;
+      } else if (!latestAttempt || !latestAttemptVisible) {
+        hasWithheldUpstreamChange = true;
+        markCardWithheld(card.cardId);
+      } else {
+        let observableMismatch = false;
+        let allPinsReadable = true;
+        for (const dep of latestAttempt.dependencies) {
+          const pinItem = readItemDigest(tx, dep.deliveryItemId);
+          if (!pinItem || !canReadThread(pinItem.threadId)) {
+            allPinsReadable = false;
+            break;
+          }
+        }
+        if (allPinsReadable && latestAttempt.dependencies.length !== card.dependsOn.length) {
+          observableMismatch = true;
+        }
+        if (!observableMismatch) {
+          for (const depId of card.dependsOn) {
+            const pin = latestAttempt.dependencies.find((dep) => dep.cardId === depId);
+            if (!pin) {
+              observableMismatch = true;
+              break;
+            }
+            const pinItem = readItemDigest(tx, pin.deliveryItemId);
+            if (!pinItem || !canReadThread(pinItem.threadId)) continue;
+            const depAccepted = results.acceptedResult(depId);
+            if (depAccepted) {
+              if (
+                (pin.deliveryItemId !== depAccepted.itemId || pin.digest !== depAccepted.digest) &&
+                isAcceptedVisible(depId)
+              ) {
+                observableMismatch = true;
+                break;
+              }
+            } else {
+              const depLatestLink = results.latestLink(depId);
+              if (!depLatestLink || canReadThread(depLatestLink.threadId)) {
+                observableMismatch = true;
+                break;
+              }
+            }
+          }
+        }
+        if (observableMismatch) {
+          visibleDepChanged = true;
+        } else {
+          hasWithheldUpstreamChange = true;
+          markCardWithheld(card.cardId);
+        }
+      }
+    }
+
     const hasNewerPinnedArtifact = card.upstreamInputs.some((pin) => {
       if (pin.kind !== 'artifact') return false;
       if (caller) {
@@ -558,14 +775,15 @@ export function checkGoalBoard(
       }
       const head = artifactHeadInfo(tx, pin.artifactId);
       if (!head) return false;
-      if (caller && head.threadId !== null) {
-        const headThread = readThreadRow(tx, owner, head.threadId)?.thread;
-        if (!headThread || !mayUseThreadForDestination(headThread, caller, destination ?? {}))
-          return false;
+      if (caller) {
+        if (head.threadId !== null && !canReadThread(head.threadId)) return false;
+        const origin = artifactOriginThread(tx, pin.artifactId);
+        if (origin !== null && !(typeof origin === 'string' && canReadThread(origin))) return false;
       }
       return head.latestVersion > pin.artifactVersion;
     });
-    const upstreamChanged = results.upstreamChanged(card) || hasNewerPinnedArtifact;
+
+    const upstreamChanged = visibleDepChanged || hasNewerPinnedArtifact;
     if (upstreamChanged && !isCardClosed(card) && !isCardArchived(card)) {
       issues.push({
         code: 'upstream_changed',
@@ -576,7 +794,8 @@ export function checkGoalBoard(
     }
 
     const blockedReasons: string[] = [];
-    if (results.cannotReadResult(card)) {
+    const canonicalCannotRead = results.cannotReadResult(card);
+    if (canonicalCannotRead && latestAttemptVisible) {
       blockedReasons.push('delivery_unreadable');
       issues.push({
         code: 'delivery_unreadable',
@@ -585,9 +804,13 @@ export function checkGoalBoard(
         message: `The delivery for card ${card.cardId} cannot be read.`,
       });
     }
-    if (results.acceptedResult(card.cardId)) {
+
+    if (isAcceptedVisible(card.cardId)) {
       cardStates[card.cardId] = { status: 'done', blockedReasons, returnCount, upstreamChanged };
       continue;
+    }
+    if (results.acceptedResult(card.cardId) !== null) {
+      markCardWithheld(card.cardId);
     }
     if (isCardArchived(card)) {
       blockedReasons.push('card_archived');
@@ -629,8 +852,14 @@ export function checkGoalBoard(
       const dep = cardsById.get(depId);
       if (!dep) blockedReasons.push(`missing_dependency:${depId}`);
       else if (isCardClosed(dep)) blockedReasons.push(`closed_dependency:${depId}`);
-      else if (!results.acceptedResult(depId)) {
-        if (caller && fullResults.acceptedResult(depId)) {
+      else if (!isAcceptedVisible(depId)) {
+        const depLatestLink = results.latestLink(depId);
+        const depHidden =
+          !!caller &&
+          (results.acceptedResult(depId) !== null ||
+            (depLatestLink !== undefined && !canReadThread(depLatestLink.threadId)));
+        if (depHidden) {
+          markCardWithheld(card.cardId);
           if (!blockedReasons.includes('waiting_restricted'))
             blockedReasons.push('waiting_restricted');
         } else {
@@ -665,20 +894,13 @@ export function checkGoalBoard(
       const cardHiddenLinks = hiddenLinks.filter((link) => link.cardId === card.cardId);
       const hasHiddenActiveTask = hiddenActiveLinks.some((link) => link.cardId === card.cardId);
       const hasHiddenPendingQuestion = cardHiddenLinks.some(
-        (link) =>
-          tx.get(
-            `SELECT 1 FROM pending_requests
-             WHERE workspace_id = ? AND thread_id = ? AND state = 'pending' AND kind = 'user-input' LIMIT 1`,
-            workspaceId,
-            link.threadId
-          ) !== undefined
+        (link) => (pendingUserInputsByThread.get(link.threadId)?.length ?? 0) > 0
       );
+      const hasHiddenLatestAttempt = latestLink !== undefined && !latestAttemptVisible;
       const hasHiddenDeliveryState =
-        fullResults.acceptedResult(card.cardId) !== null ||
-        (!results.cannotReadResult(card) && fullResults.cannotReadResult(card)) ||
-        (maxReturns !== null &&
-          returnCount < maxReturns &&
-          fullResults.returnCount(card.cardId) >= maxReturns);
+        results.acceptedResult(card.cardId) !== null ||
+        (canonicalCannotRead && !latestAttemptVisible) ||
+        (maxReturns !== null && returnCount < maxReturns && canonicalReturnCount >= maxReturns);
       const hasUnreadableInput = card.upstreamInputs.some((pin) => {
         const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, caller, {
           cardsById,
@@ -699,15 +921,19 @@ export function checkGoalBoard(
         totalActiveTaskCount >= goal.settings.maxConcurrentTasks &&
         visibleActiveCount < goal.settings.maxConcurrentTasks;
       if (
-        (hasHiddenActiveTask ||
-          hasHiddenPendingQuestion ||
-          hasHiddenDeliveryState ||
-          hasUnreadableInput ||
-          blockedByHiddenScope ||
-          blockedByHiddenConcurrency) &&
-        !blockedReasons.includes('waiting_restricted')
+        hasHiddenActiveTask ||
+        hasHiddenPendingQuestion ||
+        hasHiddenLatestAttempt ||
+        hasHiddenDeliveryState ||
+        hasWithheldUpstreamChange ||
+        hasUnreadableInput ||
+        blockedByHiddenScope ||
+        blockedByHiddenConcurrency
       ) {
-        blockedReasons.push('waiting_restricted');
+        markCardWithheld(card.cardId);
+        if (!blockedReasons.includes('waiting_restricted')) {
+          blockedReasons.push('waiting_restricted');
+        }
       }
     }
 
@@ -754,7 +980,7 @@ export function checkGoalBoard(
     cardStates[card.cardId] = { status, blockedReasons, returnCount, upstreamChanged };
   }
 
-  // Exclusive claimed scope overlap detection across active/in-review cards.
+  // Exclusive claimed scope overlap detection across visible active/in-review cards.
   for (let i = 0; i < activeScopedCards.length; i++) {
     const left = activeScopedCards[i]!;
     for (let j = i + 1; j < activeScopedCards.length; j++) {
@@ -773,24 +999,51 @@ export function checkGoalBoard(
     }
   }
 
-  const openSelected = cards.filter(
-    (card) =>
-      !isCardArchived(card) &&
-      card.disposition === 'selected' &&
-      !results.acceptedResult(card.cardId)
-  );
+  // Emit `no_next_step` only when the canonical board itself has no ready/active open selected
+  // card and every such card has a visible blocking reason (never derived from hidden work).
   if (
-    openSelected.length > 0 &&
-    openSelected.every((card) => cardStates[card.cardId]?.status === 'blocked')
+    canonical.canonicalHasNoNextStep &&
+    canonical.canonicalOpenSelectedIds.every((cardId) => {
+      const state = cardStates[cardId];
+      return (
+        state?.status === 'blocked' &&
+        state.blockedReasons.some((reason) => reason !== 'waiting_restricted')
+      );
+    })
   ) {
     issues.push({
       code: 'no_next_step',
       severity: 'warning',
-      cardIds: openSelected.map((card) => card.cardId),
+      cardIds: [...canonical.canonicalOpenSelectedIds],
       message: 'Every selected open card is blocked; no ready work can start.',
     });
   }
 
+  return {
+    cardStates,
+    issues,
+    visibleLinks,
+    visibleThreadSet,
+    withheldCardIds,
+    goalDetailsWithheld,
+  };
+}
+
+/**
+ * Shared board projection and health check used by both `goal.read`/`goal.check` and
+ * `goal.task.dispatch` (inside the write transaction). Computes canonical state once and projects
+ * for the caller without disclosing unreadable Threads or reviving older acceptances.
+ */
+export function checkGoalBoard(
+  tx: StorageReadTx,
+  row: GoalRow,
+  nowMs: number,
+  caller?: StorageCaller,
+  contentRoot: string | null = null,
+  destination?: { output: Thread; isForEveryMember: boolean }
+): GoalBoardCheckResult {
+  const canonical = computeCanonicalGoalBoard(tx, row, nowMs, contentRoot);
+  const { cardStates, issues } = projectGoalBoard(tx, canonical, { caller, destination });
   return { cardStates, issues };
 }
 

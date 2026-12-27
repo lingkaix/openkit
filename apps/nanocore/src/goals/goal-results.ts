@@ -123,37 +123,37 @@ function readDelivery(
   };
 }
 
-/** One transaction's view of attempts, deliveries and verdicts. Selection precedes validation: no fallback. */
+/** One transaction's canonical full-board view of attempts, deliveries, and verdicts. Selection precedes validation and projection: no fallback to older visible attempts. */
 export function goalResults(
   tx: StorageReadTx,
   goal: Pick<GoalFact, 'workspaceId' | 'goalId' | 'threadId' | 'returnAllowanceChanges'>,
   cards = readCards(tx, goal.goalId),
   links = readTaskLinks(tx, goal.goalId),
-  visibleLinks = links,
+  _ignoredVisibleLinks?: readonly GoalTaskLink[],
   contentRoot: string | null = null
 ) {
   const byId = new Map(cards.map((card) => [card.cardId, card]));
-  const visible = new Set(visibleLinks.map((link) => link.threadId));
   const attempts = new Map<string, { link: GoalTaskLink; attempt: GoalAttempt }>();
   const latest = new Map<string, GoalAttempt>();
+  const latestLinks = new Map<string, GoalTaskLink>();
   for (const link of links) {
-    const isVisible = visible.has(link.threadId);
     for (const attempt of link.attempts) {
       if (attempts.has(attempt.turnId)) throw new StorageOperationRefusalError('recovery_required');
       attempts.set(attempt.turnId, { link, attempt });
       if (
-        isVisible &&
         attempt.role === 'worker' &&
         attempt.taskSequence > (latest.get(link.cardId)?.taskSequence ?? 0)
-      )
+      ) {
         latest.set(link.cardId, attempt);
+        latestLinks.set(link.cardId, link);
+      }
     }
   }
   const deliveries = new Map<string, Delivery | null>();
   const unreadable = new Set<string>();
   function delivery(turnId: string) {
     const start = attempts.get(turnId);
-    if (!start || !visible.has(start.link.threadId)) return null;
+    if (!start) return null;
     if (!deliveries.has(turnId)) {
       try {
         deliveries.set(
@@ -172,11 +172,21 @@ export function goalResults(
     }
     return deliveries.get(turnId) ?? null;
   }
-  const verdicts = new Map<string, Review & { at: string }>();
-  const returns = new Map<string, Set<string>>();
+  const verdicts = new Map<string, Review & { at: string; threadId: string }>();
+  const returns = new Map<
+    string,
+    Map<
+      string,
+      {
+        readonly deliveryItemId: string;
+        readonly deliveryThreadId: string;
+        readonly verdictThreadId: string;
+      }
+    >
+  >();
   const entries = listGoalEntryItemsInTx(tx, goal.workspaceId, goal.goalId, [
     goal.threadId,
-    ...visible,
+    ...links.map((link) => link.threadId),
   ]);
   for (const item of entries) {
     const review = item.goalEntry;
@@ -196,7 +206,6 @@ export function goalResults(
     const start = citation && attempts.get(citation.turnId);
     if (
       !start ||
-      !visible.has(start.link.threadId) ||
       start.link.cardId !== card.cardId ||
       start.attempt.role !== 'worker' ||
       start.attempt.requirementRevision !== review.requirementRevision ||
@@ -208,9 +217,13 @@ export function goalResults(
       review.outcome !== 'accept' &&
       review.changeRevision > returnAllowance(goal, card.cardId).changeRevision
     ) {
-      const set = returns.get(card.cardId) ?? new Set<string>();
-      set.add(review.deliveryItemId);
-      returns.set(card.cardId, set);
+      const cardReturns = returns.get(card.cardId) ?? new Map();
+      cardReturns.set(review.deliveryItemId, {
+        deliveryItemId: review.deliveryItemId,
+        deliveryThreadId: start.link.threadId,
+        verdictThreadId: item.threadId,
+      });
+      returns.set(card.cardId, cardReturns);
     }
     const result = delivery(start.attempt.turnId);
     if (
@@ -221,7 +234,7 @@ export function goalResults(
     )
       continue;
     if (verdicts.has(result.itemId)) throw new StorageOperationRefusalError('recovery_required');
-    verdicts.set(result.itemId, { ...review, at: item.createdAt });
+    verdicts.set(result.itemId, { ...review, at: item.createdAt, threadId: item.threadId });
   }
   const accepted = new Map<string, Delivery | null>();
   function acceptedResult(cardId: string): Delivery | null {
@@ -297,6 +310,7 @@ export function goalResults(
     entries,
     attempts,
     latest,
+    latestLink: (cardId: string) => latestLinks.get(cardId),
     delivery,
     unreadable,
     cannotReadResult(card: GoalCard) {
@@ -312,6 +326,7 @@ export function goalResults(
     dependencies,
     inputs,
     returnCount: (cardId: string) => returns.get(cardId)?.size ?? 0,
+    returnRecords: (cardId: string) => [...(returns.get(cardId)?.values() ?? [])],
   };
 }
 
