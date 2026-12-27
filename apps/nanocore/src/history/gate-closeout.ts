@@ -11,7 +11,7 @@ import {
   showOutcomesEffects,
   unshownParts,
 } from './gate-outcomes.js';
-import { endPendingGatesOfTurn, SELECT_GATE_COLUMNS } from './gate-records.js';
+import { endPendingGate, SELECT_GATE_COLUMNS } from './gate-records.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
 import type { ThreadRow } from './history-records.js';
 
@@ -136,15 +136,12 @@ export function closeOutRequests(
 ): void {
   const { tx, now } = writer;
   const { turnId, actor } = input;
-  const reason = closed.find(({ ends }) => ends)?.endsBy ?? 'thread-archived';
-  const raisingTurns = new Set(
-    closed.filter(({ ends }) => ends).map(({ gate }) => gate.raising_turn_id)
-  );
-  for (const raisingTurn of raisingTurns) {
-    endPendingGatesOfTurn(tx, {
-      turnId: raisingTurn,
-      reason,
-      endingActor: actor.kind === 'user' ? actor : { kind: 'system', id: 'archive' },
+  const endingActor = actor.kind === 'user' ? actor : { kind: 'system' as const, id: 'archive' };
+  for (const { gate, ends, endsBy } of closed) {
+    if (!ends) continue;
+    endPendingGate(tx, gate, {
+      reason: endsBy ?? 'thread-archived',
+      endingActor,
       now,
     });
   }
