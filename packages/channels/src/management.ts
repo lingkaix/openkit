@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { channelList, keyIdOf } from './channel-list.js';
 import type { Confirmations } from './confirmation.js';
+import { type DesktopCalls, desktopCommands, PairOffers } from './desktop.js';
 import type { ChannelFiles } from './files.js';
 import {
   type ProgramChannel as Channel,
@@ -42,7 +43,7 @@ export type Refusal = {
 type Prepared = { current: Channel; next: Channel; connection: Connection };
 
 /** The commands of the extension worker. Every value can be cloned, and none is a credential of Core. */
-export interface ManagementCalls {
+export interface ManagementCalls extends DesktopCalls {
   configuration: {
     input: null;
     /** Each connection names its present program key, without the hash of the key. */
@@ -110,6 +111,7 @@ export interface ManagementContext {
   readonly files: ChannelFiles;
   readonly confirmations: Confirmations;
   readonly sessions: Sessions;
+  readonly offers?: PairOffers | undefined;
   /** Hands nothing more out, waits for an open result, and ends the session and an own process. */
   stop(connection: string): Promise<void>;
   isStopped(connection: string): boolean;
@@ -227,7 +229,88 @@ function change(
   return true;
 }
 
+const defaultOffers = new WeakMap<ChannelFiles, PairOffers>();
+function offersOf(context: ManagementContext): PairOffers {
+  if (context.offers) return context.offers;
+  let offers = defaultOffers.get(context.files);
+  if (!offers) {
+    offers = new PairOffers();
+    defaultOffers.set(context.files, offers);
+  }
+  return offers;
+}
+
 const commands: Commands = {
+  'pair-offer-propose': (context, input) =>
+    desktopCommands['pair-offer-propose'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'pair-offer-accept': (context, input) =>
+    desktopCommands['pair-offer-accept'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'pair-offer-prepare-confirm': (context, input) =>
+    desktopCommands['pair-offer-prepare-confirm'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'pair-offer-list': (context, input) =>
+    desktopCommands['pair-offer-list'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'pair-offer-cancel': (context, input) =>
+    desktopCommands['pair-offer-cancel'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'pair-change': (context, input) =>
+    desktopCommands['pair-change'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'pair-usage': (context, input) =>
+    desktopCommands['pair-usage'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-check': (context, input) =>
+    desktopCommands['message-check'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-accept': (context, input) =>
+    desktopCommands['message-accept'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-peek': (context, input) =>
+    desktopCommands['message-peek'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-claim': (context, input) =>
+    desktopCommands['message-claim'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-refuse': (context, input) =>
+    desktopCommands['message-refuse'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-received': (context, input) =>
+    desktopCommands['message-received'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
+  'message-retained': (context, input) =>
+    desktopCommands['message-retained'](
+      { files: context.files, offers: offersOf(context), now: context.now },
+      input
+    ),
   configuration: ({ files }) => ({
     connections: files.configuration.connections.map((connection) => ({
       ...withoutKey(connection),

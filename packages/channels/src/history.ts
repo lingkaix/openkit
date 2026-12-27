@@ -1,4 +1,12 @@
-import type { HistoryEntry } from './records.js';
+import type { AgentMessage, HistoryEntry } from './records.js';
+
+export type AgentDelivery = {
+  receipt: AgentMessage;
+  claim?: Extract<HistoryEntry, { state: 'claimed' }>;
+  result?: Extract<HistoryEntry, { message: string; state: 'received' | 'refused' }>;
+};
+
+const MAX_PAGE_MESSAGES = 20;
 
 type Start = Extract<HistoryEntry, { connection: string }>;
 type Report = Extract<HistoryEntry, { report: number }>;
@@ -30,8 +38,44 @@ export class History {
   readonly last = new Map<string, Session>();
   readonly inputs = new Map<string, Input>();
   readonly attempts = new Map<string, Send[]>();
+  readonly messages = new Map<string, AgentDelivery>();
+  readonly pages = new Map<string, AgentDelivery[]>();
+  readonly usage = new Map<string, number>();
 
   apply(entry: HistoryEntry) {
+    if ('message' in entry) {
+      const prior = this.messages.get(entry.message);
+      if (entry.state === 'waiting') {
+        requireFact(!prior);
+        this.messages.set(entry.message, { receipt: entry });
+        this.usage.set(entry.binding, (this.usage.get(entry.binding) ?? 0) + 1);
+      } else {
+        requireFact(prior && !prior.result);
+        if (entry.state === 'claimed') {
+          requireFact(!prior.claim);
+          const group = this.pages.get(entry.page);
+          if (group) {
+            const first = group[0];
+            requireFact(
+              first &&
+                group.length < MAX_PAGE_MESSAGES &&
+                first.receipt.channel === prior.receipt.channel &&
+                first.receipt.binding === prior.receipt.binding &&
+                first.receipt.sender === prior.receipt.sender &&
+                group.every((delivery) => !delivery.result)
+            );
+            group.push(prior);
+          } else {
+            this.pages.set(entry.page, [prior]);
+          }
+          prior.claim = entry;
+        } else {
+          requireFact(entry.state === 'refused' || prior.claim);
+          prior.result = entry;
+        }
+      }
+      return;
+    }
     if ('in' in entry) {
       const input = this.inputs.get(entry.in);
       if ('digest' in entry) {
@@ -108,6 +152,12 @@ export class History {
     connections: ReadonlySet<string>,
     waiting: ReadonlySet<string>
   ): Generator<HistoryEntry> {
+    // Closing or changing a pair does not make an occurrence new or prove a lost response.
+    for (const { receipt, claim, result } of this.messages.values()) {
+      yield receipt;
+      if (claim) yield claim;
+      if (result) yield result;
+    }
     const threshold = now - 7 * 24 * 60 * 60_000;
     for (const { receipt, settlement } of this.inputs.values()) {
       if (!connections.has(receipt.in.slice(0, receipt.in.indexOf('/')))) continue;

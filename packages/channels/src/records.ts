@@ -151,6 +151,19 @@ export function occurrence({ workspace, id }: InboxItem) {
 
 // No request text, platform message ID, raw account, key or display diagnostic belongs here.
 export const HistoryEntrySchema = z.union([
+  // The waiting receipt is also the charge against this binding's shared allowance.
+  z.strictObject({
+    message: digest,
+    channel,
+    binding,
+    generation: z.int().nonnegative(),
+    sender: z.enum(['first', 'second']),
+    digest,
+    state: z.literal('waiting'),
+    at,
+  }),
+  z.strictObject({ message: digest, page: digest, state: z.literal('claimed'), at }),
+  z.strictObject({ message: digest, state: z.enum(['received', 'refused']), at }),
   z.strictObject({
     session,
     connection: id,
@@ -224,6 +237,7 @@ export const HistoryEntrySchema = z.union([
 
 export type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
 export type HistoryHeader = z.infer<typeof HistoryHeaderSchema>;
+export type AgentMessage = Extract<HistoryEntry, { state: 'waiting' }>;
 
 /** The start of the present state. It never goes back, also when the clock does. */
 export const sinceNow = ({ since }: Channel, now: number) =>
