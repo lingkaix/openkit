@@ -1219,7 +1219,12 @@ function collectAffectedCardRevisions(
  * Accepting, ordering, starting, editing, cutting, and approving stay with the responsible person.
  */
 function isAllowedForNonResponsibleMember(input: Change): boolean {
-  if (input.operation === 'goal.entry.add') return input.entry.kind === 'note';
+  if (input.operation === 'goal.entry.add') {
+    return (
+      input.entry.kind === 'note' ||
+      (input.entry.kind === 'review' && input.entry.outcome === 'finding')
+    );
+  }
   if (input.operation === 'goal.conversation.link') return true;
   if (input.operation === 'goal.card.create') {
     return input.disposition === 'proposed';

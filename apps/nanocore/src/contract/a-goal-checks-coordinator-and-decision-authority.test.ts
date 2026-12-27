@@ -433,3 +433,73 @@ it('A-POL-76/A-POL-75/A-MED-27: an administrator may decide readable Goal reques
     )
   ).toMatchObject({ state: 'resolved', decidingActorId: team.administrator.userId });
 }, 180_000);
+
+it('A-MED-27: a writing non-responsible member may post an open review finding while formal review verdicts stay restricted', async () => {
+  const address = await createGoal('Verify lighthouse beacons');
+  const created = ok(
+    await call('goal.card.create', {
+      ...address,
+      description: 'Check beacon alignment',
+      disposition: 'selected',
+    })
+  );
+  const card = created.cards.find(
+    (entry: { description: string }) => entry.description === 'Check beacon alignment'
+  );
+
+  // Writing non-responsible member posts an open finding -> admitted and recorded.
+  const findingRes = await call(
+    'goal.entry.add',
+    {
+      ...address,
+      entry: {
+        goalId: address.goalId,
+        kind: 'review',
+        cardId: card.cardId,
+        cardRevision: card.revision,
+        outcome: 'finding',
+        category: 'accuracy',
+        deliveryItemId: null,
+        deliveryDigest: null,
+        body: 'North beacon reading lags by two degrees.',
+      },
+    },
+    team.member
+  );
+  expect(findingRes.status).toBe(200);
+  const goalItems = await itemsOf(address.threadId);
+  expect(goalItems).toContainEqual(
+    expect.objectContaining({
+      goalEntry: expect.objectContaining({
+        kind: 'review',
+        outcome: 'finding',
+        cardId: card.cardId,
+        body: 'North beacon reading lags by two degrees.',
+        author: { kind: 'user', id: team.member.userId },
+      }),
+    })
+  );
+
+  // Formal verdicts remain restricted to the responsible person.
+  for (const outcome of ['accept', 'reject', 'request-changes'] as const) {
+    const verdictRes = await call(
+      'goal.entry.add',
+      {
+        ...address,
+        entry: {
+          goalId: address.goalId,
+          kind: 'review',
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          outcome,
+          category: 'accuracy',
+          deliveryItemId: 'it_00000000-0000-7000-8000-000000000999',
+          deliveryDigest: `sha256:${'a'.repeat(64)}`,
+          body: `Formal ${outcome} attempt.`,
+        },
+      },
+      team.member
+    );
+    expect(verdictRes.status, outcome).toBe(403);
+  }
+}, 120_000);
