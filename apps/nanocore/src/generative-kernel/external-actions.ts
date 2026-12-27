@@ -45,6 +45,7 @@ import {
   GeneralConnectorCallError,
   prepareGeneralConnectorCall,
 } from '../catalog/connector-compiler.js';
+import { connectorGrantCheck } from '../catalog/connector-grant.js';
 import {
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
@@ -54,6 +55,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
 import {
+  inspectConnectorGrantMetadata,
   inspectGeneralConnectorGrant,
   inspectPersonActionGrants,
   inspectServerConnectorGrants,
@@ -309,6 +311,11 @@ export async function previewExternalAction(
         isNonPublicWorkerSandboxNetworkHost(new URL(pin.connection.endpoint).hostname)
       )
         return null;
+      if (pin.authentication.kind === 'header') {
+        const check = connectorGrantCheck(pin, audience);
+        if (!check || !(await inspectConnectorGrantMetadata(dataRoot, pin.key.scope, check)).usable)
+          return null;
+      }
       const { url, method, headers, targets, body } = prepareGeneralConnectorCall(
         pin,
         input.arguments
@@ -615,11 +622,12 @@ async function resolveConnector(
     if (!grant.usable) return null;
     const credentials: CredentialPin[] = [];
     if (pin.authentication.kind === 'header') {
-      if (!grant.grantId || !grant.referenceId || grant.secretVersion === null) return null;
+      if (!grant.grantId || !grant.referenceId || !grant.field || grant.secretVersion === null)
+        return null;
       credentials.push({
         grantId: grant.grantId,
         referenceId: grant.referenceId,
-        field: pin.authentication.headerName,
+        field: grant.field,
         secretVersion: grant.secretVersion,
       });
     }
@@ -1223,7 +1231,8 @@ export async function executeConnectorActionRead(
       pin,
       input,
       context,
-      isWorker ? 'workers' : 'people'
+      isWorker ? 'workers' : 'people',
+      resolved.credentials[0]?.secretVersion
     );
   }
   if (!isPerson) throw externalActionNotFound();
@@ -1238,7 +1247,8 @@ async function executeGeneralConnectorRead(
   pin: GeneralConnectorAction,
   input: OperationInput<'action.read'> & { readonly key: ConnectorKey },
   context: AdmittedOperationContext,
-  audience: 'people' | 'workers'
+  audience: 'people' | 'workers',
+  expectedVersion: number | undefined
 ): Promise<OperationOutput<'action.read'>> {
   let prepared: ReturnType<typeof prepareGeneralConnectorCall>;
   try {
@@ -1281,6 +1291,7 @@ async function executeGeneralConnectorRead(
     const credentials = await openGeneralConnectorCredentials(runtime.dataRoot, runtime.vault, {
       workspaceId: input.workspaceId,
       pin,
+      expectedVersion,
       audience,
       callId: started.id,
       actor: context.actorRef,
@@ -1417,6 +1428,7 @@ export async function executeConnectorActionWrite(
   const credentials = await openGeneralConnectorCredentials(runtime.dataRoot, runtime.vault, {
     workspaceId: input.workspaceId,
     pin,
+    expectedVersion: resolved.credentials[0]?.secretVersion,
     audience,
     callId,
     actor: context.actorRef,

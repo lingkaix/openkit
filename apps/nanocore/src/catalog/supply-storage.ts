@@ -22,7 +22,10 @@ import {
   AnyConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorIdSchema,
+  type ConnectorSelection,
   GeneralConnectorEndpointSchema,
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import {
@@ -83,6 +86,8 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { inspectServerConnectorGrantInTx } from '../vault/vault-port.js';
+import { connectorGrantCheck } from './connector-grant.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -2007,6 +2012,27 @@ function publicationRestrictions(
   return payload.reviewedPolicy.restrictions;
 }
 
+function serverSelectionGrantsCurrent(tx: StorageReadTx, selection: ConnectorSelection): boolean {
+  const { owner, entryId, version, connection } = selection;
+  if (owner.kind !== 'server') return false;
+  if (!isGeneralConnectorDeclaration(version.declaration))
+    return !isGeneralConnectorConnection(connection);
+  if (!isGeneralConnectorConnection(connection)) return false;
+  const { authentication } = version.declaration;
+  if (authentication.kind === 'none') return true;
+  // Both audiences must still qualify on this Core transaction at the same instant.
+  const nowMs = Date.now();
+  for (const audience of ['people', 'workers'] as const) {
+    if (!connection.audiences[audience]) continue;
+    const check = connectorGrantCheck(
+      { key: { scope: owner, entryId }, version: version.digest, connection, authentication },
+      audience
+    );
+    if (!check || !inspectServerConnectorGrantInTx(tx, check, nowMs)) return false;
+  }
+  return true;
+}
+
 function checkReviewedPolicy(tx: StorageReadTx, expected: number | undefined) {
   if (expected !== undefined && expected !== policyWritesInTx(tx))
     throw new StorageOperationRefusalError('conflict', {
@@ -2059,7 +2085,8 @@ function inspectServerSupplyAdmission(
           kind: 'select',
           versionDigest: payload.input.versionDigest,
           connection: payload.input.connection,
-          authorize: () => payload.authorized,
+          authorize: (selection) =>
+            payload.authorized && serverSelectionGrantsCurrent(ctx.readTx, selection),
         })
       );
       return {
@@ -5941,7 +5968,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           kind: 'select',
           versionDigest: input.versionDigest,
           connection: input.connection,
-          authorize: () => payload.authorized,
+          authorize: (selection) =>
+            payload.authorized && serverSelectionGrantsCurrent(ctx.readTx, selection),
           publicationAuditAdmissionId: admissionAuditId,
         })
       );

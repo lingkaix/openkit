@@ -124,14 +124,7 @@ export async function connectorGrants(
       },
       audience
     );
-    grants.push({
-      audience,
-      field:
-        declaration.authentication.kind === 'header'
-          ? declaration.authentication.headerName
-          : 'none',
-      ...grant,
-    });
+    grants.push({ audience, ...grant, field: grant.field ?? 'none' });
   }
   return grants;
 }

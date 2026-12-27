@@ -35,6 +35,7 @@ After a change of an MCP entry Core loads it for the running server. The answer 
 - Only MCP over Streamable HTTP is accepted. The binding of a server says which Tools are offered; Policy says which ones are forbidden or need approval.
 - A plugin brings Skills and MCP servers as one installation. A part that Core does not support is kept and reported, and the other parts are installed. A name that cannot be an ID needs one in `pluginId` or `memberIds`, and one plugin cannot take an ID of another.
 - `action-registry.ts` turns the declaration of an HTTP connector into Tools and checks before each call that its version and binding are still the chosen ones. A connector of the server lists the Workspaces that may use it.
+- `connector-grant.ts` derives the Vault check from the selected version, Connection and audience. For HTTP OpenAPI connectors, Supply verifies all enabled audiences together before publishing. A completed revocation leaves the previous binding and revision intact. The review uses `none` when a field is unproved or unnecessary. Read `usable` and `reason` to distinguish those cases.
 - `connector-compiler.ts` requires an HTTP precondition for a conditional write. A body field alone does not prove that the destination checks the version. Historical declarations remain readable. Only a precondition failure from the destination establishes that the condition failed; a generic conflict does not.
 
 ## Light Apps
