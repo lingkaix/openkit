@@ -19,7 +19,7 @@ import {
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import {
-  ConnectorConnectionSchema,
+  AnyConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorIdSchema,
   type ResourceCatalogOwner,
@@ -422,7 +422,7 @@ const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
   expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
-  connection: ConnectorConnectionSchema,
+  connection: AnyConnectorConnectionSchema,
 });
 
 const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
@@ -446,7 +446,7 @@ const SupplyServerConnectorSelectInputSchema = z.strictObject({
   expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
-  connection: ConnectorConnectionSchema,
+  connection: AnyConnectorConnectionSchema,
 });
 
 const SupplyServerConnectorSimpleInputSchema = z.strictObject({

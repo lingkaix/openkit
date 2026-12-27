@@ -115,7 +115,7 @@ export function createActionOperations(
       if (!effectAllowed(context, resolved.tool.effect)) throw actionNotFound();
       return resolved.description;
     }
-    if (!context.mayReadActions) throw actionNotFound();
+    if (!context.mayReadActions && !context.mayCallActions) throw actionNotFound();
     const resolved = await findPinnedConnectorAction(
       calls.externalRuntime,
       {
@@ -126,9 +126,9 @@ export function createActionOperations(
       },
       context
     );
-    if (!resolved) throw actionNotFound();
+    if (!resolved || !effectAllowed(context, resolved.description.effect)) throw actionNotFound();
     await context.recheckAdmission?.();
-    if (!context.mayReadActions) throw actionNotFound();
+    if (!effectAllowed(context, resolved.description.effect)) throw actionNotFound();
     return resolved.description;
   }
 

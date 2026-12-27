@@ -38,9 +38,11 @@ import {
   WorkspaceMcpServerSchema,
 } from '@openkit/config-schema';
 import {
-  type ConnectorConnection,
-  ConnectorConnectionSchema,
+  type AnyConnectorConnection,
+  AnyConnectorConnectionSchema,
   type ConnectorSelection,
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId, canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
@@ -59,13 +61,22 @@ import { ZodError, z } from 'zod';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { ensureWorkspaceLayout, resolveDataRootPath } from '../storage/fs-layout.js';
 import { actionRegistry } from './action-registry.js';
-
 import {
   CatalogInputError,
   type CatalogTreeFile,
   treeFilesToEntries,
   validateCatalogTree,
 } from './catalog-tree.js';
+import {
+  compileGeneralConnector,
+  computeConnectorProposalDigest,
+  validateGeneralConnectorConnection,
+} from './connector-compiler.js';
+import {
+  type ActionClassEntry,
+  evaluateSupplyRestrictionHold,
+  type SupplyPolicyRestrictionFact,
+} from './restriction-hold.js';
 
 export { CatalogInputError, type CatalogTreeFile, validateCatalogTree } from './catalog-tree.js';
 
@@ -410,12 +421,26 @@ type ConnectorPublishInput = {
   readonly entryId: string;
   readonly publicationAuditAdmissionId?: string | undefined;
 } & (
-  | { kind: 'stage'; declaration: unknown }
+  | {
+      kind: 'stage';
+      declaration: unknown;
+      /** Optional exact proposal verification (`Design §4.4`): refuses if endpoint or bytes differ. */
+      expectedProposalDigest?: string | undefined;
+      proposedEndpoint?: string | undefined;
+    }
   | {
       kind: 'select';
       versionDigest: string;
-      connection: ConnectorConnection;
+      connection: AnyConnectorConnection;
       authorize: (selection: ConnectorSelection) => boolean;
+      /** Optional Policy restriction facts for Answer §6.3 hold enforcement. */
+      policyRestrictions?: readonly SupplyPolicyRestrictionFact[] | undefined;
+      /** Optional confirmed version headers matching compiled declaration (`Answer §9`). */
+      confirmedVersionHeaders?:
+        | readonly { readonly name: string; readonly value: string }[]
+        | undefined;
+      /** Test-only opt-in for synthetic loopback HTTP endpoints; production always enforces public hosts. */
+      allowLoopbackForTest?: boolean | undefined;
     }
   | { kind: 'disable' | 'remove' }
 );
@@ -436,6 +461,26 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
   let versionDigest: string | undefined;
   if (input.kind === 'stage') {
     const version = actionRegistry.compileConnector(input.declaration);
+    if (input.expectedProposalDigest !== undefined) {
+      if (
+        !isGeneralConnectorDeclaration(version.declaration) ||
+        input.proposedEndpoint === undefined
+      ) {
+        throw new CatalogConflictError(
+          'Proposal digest verification requires a general connector declaration and proposedEndpoint.'
+        );
+      }
+      const actualProposalDigest = computeConnectorProposalDigest({
+        entryId,
+        endpoint: input.proposedEndpoint,
+        declaration: version.declaration,
+      });
+      if (actualProposalDigest !== input.expectedProposalDigest) {
+        throw new CatalogConflictError(
+          'Connector proposal digest does not match the reviewed document.'
+        );
+      }
+    }
     versionDigest = version.digest;
     if (!entry) {
       entry = { id: entryId, removed: false, currentDigest: null, binding: null };
@@ -452,7 +497,72 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
       if (!source) throw new CatalogNotFoundError('Missing connector version.');
       const version = actionRegistry.compileConnector(source.declaration);
       versionDigest = version.digest;
-      const connection = ConnectorConnectionSchema.parse(input.connection);
+      const connection = AnyConnectorConnectionSchema.parse(input.connection);
+      if (isGeneralConnectorDeclaration(version.declaration)) {
+        if (!isGeneralConnectorConnection(connection)) {
+          throw new CatalogInputError(
+            'General connector declaration requires a general http-openapi connection.'
+          );
+        }
+        validateGeneralConnectorConnection(version.declaration, connection, {
+          allowLoopbackForTest: input.allowLoopbackForTest,
+        });
+        const compiled = compileGeneralConnector(version.declaration);
+        const requiredVersionHeaders = compiled.actions.flatMap((a) => a.versionHeaders);
+        if (requiredVersionHeaders.length > 0 && input.confirmedVersionHeaders !== undefined) {
+          const confirmedSet = new Set(
+            input.confirmedVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+          );
+          for (const vh of requiredVersionHeaders) {
+            if (!confirmedSet.has(`${vh.name.toLowerCase()}=${vh.value}`)) {
+              throw new CatalogForbiddenError(
+                `Version header ${vh.name}=${vh.value} requires explicit administrator confirmation.`
+              );
+            }
+          }
+        }
+      } else if (isGeneralConnectorConnection(connection)) {
+        throw new CatalogInputError(
+          'Legacy connector declaration requires a legacy connector connection.'
+        );
+      }
+      if (input.policyRestrictions && input.policyRestrictions.length > 0) {
+        const currentEntry = entry;
+        const previousVersion = currentEntry.currentDigest
+          ? connectors.versions.find(
+              (v) => v.entryId === entryId && v.digest === currentEntry.currentDigest
+            )
+          : undefined;
+        const toClassEntries = (decl: typeof version.declaration): ActionClassEntry[] =>
+          decl.actions.map((a) => ({ id: a.id, effect: a.effect }));
+        const keptHistoricalActions = connectors.versions
+          .filter((v) => v.entryId === entryId)
+          .flatMap((v) => toClassEntries(v.declaration));
+        const affectedWorkspaceIds = [
+          ...new Set([
+            ...connection.workspaceIds,
+            ...(entry.binding?.connection.workspaceIds ?? []),
+          ]),
+        ];
+        const hold = evaluateSupplyRestrictionHold({
+          sourceKind: 'connector',
+          sourceScope: owner,
+          sourceId: entryId,
+          affectedWorkspaceIds,
+          previousActions: previousVersion ? toClassEntries(previousVersion.declaration) : [],
+          keptHistoricalActions,
+          nextActions: toClassEntries(version.declaration),
+          restrictions: input.policyRestrictions,
+        });
+        if (hold.held) {
+          throw new CatalogForbiddenError(
+            `Connector selection held by Policy restrictions: ${hold.affectedRestrictions
+              .filter((r) => r.holdsSelection)
+              .map((r) => r.statementId)
+              .join(', ')}`
+          );
+        }
+      }
       if (
         (owner.kind === 'workspace' &&
           connection.workspaceIds.some((id) => id !== owner.workspaceId)) ||

@@ -44,6 +44,10 @@ const summary = pin.extend({
 });
 const mcpDescribeInputSchema = z.record(z.string(), z.json());
 const mcpDescribeOutputSchema = z.strictObject({ kind: z.literal('mcp-content') });
+const generalConnectorOutputSchema = z.union([
+  z.record(z.string(), z.json()),
+  z.strictObject({ kind: z.literal('empty') }),
+]);
 const target = pin.extend({ workspaceId: WorkspaceIdSchema });
 const invocation = target.extend({ arguments: z.record(z.string(), z.json()) });
 const read = {
@@ -88,6 +92,13 @@ export const ACTION_OPERATION_DEFINITIONS = {
         output: ActionObjectSchema,
       }),
       summary.extend({
+        key: connectorKey,
+        input: mcpDescribeInputSchema,
+        output: generalConnectorOutputSchema,
+        externallyInfluenced: z.literal(true),
+        requiresApproval: z.boolean().optional(),
+      }),
+      summary.extend({
         key: mcpKey,
         effect: z.literal('read'),
         input: mcpDescribeInputSchema,
@@ -116,6 +127,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
     outputSchema: z.strictObject({
       result: z.json(),
       externallyInfluenced: z.literal(true).optional(),
+      incomplete: z.literal(true).optional(),
     }),
   },
   'action.call': {
