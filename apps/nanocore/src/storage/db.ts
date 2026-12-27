@@ -758,7 +758,8 @@ export async function listDataRootEntitiesReadOnly(
 
         return { workspaces, users: userRows };
       },
-      tmpdir()
+      tmpdir(),
+      'core'
     );
   } catch {
     return null;

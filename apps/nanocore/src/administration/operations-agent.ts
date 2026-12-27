@@ -8,6 +8,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
 import { serverHistory } from '../history/work-history.js';
+import { endTurn } from '../history/work-history-writes.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { readNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import {
@@ -352,6 +353,16 @@ export function createOperationsAgent(
       auditActor: actor,
       ...(delegatedBy !== undefined ? { auditDelegatedBy: delegatedBy } : {}),
       now: new Date(),
+    }).catch((error) => {
+      if (input.result === 'allow') throw error;
+      try {
+        console.warn('Server administration could not record a Policy refusal.', {
+          stage: input.stage,
+          action: input.action,
+        });
+      } catch {
+        // A diagnostic failure must not prevent the refusal.
+      }
     });
   }
 
@@ -502,7 +513,7 @@ export function createOperationsAgent(
             threadId: run.turn.threadId,
             turnId: run.turn.id,
             pinned: pin,
-          }).catch(() => {});
+          });
           stopForAuthority(
             'Server administration stopped because its Policy statement, operation right, or administrator authority is no longer current.'
           );
@@ -530,7 +541,7 @@ export function createOperationsAgent(
             threadId: run.turn.threadId,
             turnId: run.turn.id,
             pinned: pin,
-          }).catch(() => {});
+          });
           return stopForAuthority(
             'Server administration stopped because delivered Server Knowledge pages could not be verified.'
           );
@@ -552,7 +563,7 @@ export function createOperationsAgent(
               turnId: run.turn.id,
               pinned: pin,
               extraContext: { withdrawnPageId: page.id },
-            }).catch(() => {});
+            });
             stopForAuthority(
               'Server administration stopped because a Server Knowledge page it read was masked or withdrawn.'
             );
@@ -595,7 +606,7 @@ export function createOperationsAgent(
         threadId: run.turn.threadId,
         turnId: run.turn.id,
         pinned: pin,
-      }).catch(() => {});
+      });
       if (
         !usedOperations.has(operation) &&
         (decision.reason === 'operation_not_granted' || decision.reason === 'prohibited')
@@ -1057,6 +1068,7 @@ export function createOperationsAgent(
     if (replayed) {
       return { kind: 'already-handled', threadId: turn.threadId, turnId: turn.id };
     }
+    const history = serverHistory(dataRoot, CORE_CALLER);
     await recordOperationsDecision({
       judgment,
       action: OPERATIONS_AGENT_START_ACTION,
@@ -1070,8 +1082,17 @@ export function createOperationsAgent(
       turnId: turn.id,
       statementId: decision.statementId,
       statementDigest: decision.statementDigest,
+    }).catch(async (error) => {
+      await endTurn(history, turn.id, {
+        outcome: 'failed',
+        error: {
+          code: 'operations_start_decision_failed',
+          message:
+            'Server administration could not record the decision to start the Worker image review.',
+        },
+      });
+      throw error;
     });
-    const history = serverHistory(dataRoot, CORE_CALLER);
     void turns.start(turn, history, {
       name: OPERATIONS_AGENT_NAME,
       answer: (run) => runTurn(judgment, pin, run),

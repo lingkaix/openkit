@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export const OMNI_REPOSITORY = 'https://github.com/lingkaix/omni-knowledge.git';
-export const OMNI_COMMIT = '684fb7fa0774a577c478ddb8c6ac3cb444a74dc4';
+export const OMNI_COMMIT = 'a868203f9d3fe750c97cc3ee565fe504604604f3';
 export const OMNI_VERSION = 'omni 0.1.0';
 
 const plan = {
