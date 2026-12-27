@@ -9,11 +9,11 @@ import {
   ok,
   openSession,
   PASSWORD,
-  seedTeam,
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { issueToken } from '../test-support/outside-agent.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 
 async function configureAuthProxyHop(dataRoot: string, signupEnabled: boolean): Promise<void> {
   const path = join(dataRoot, 'config', 'server.jsonc');
@@ -76,10 +76,10 @@ function makeBrowserClient(core: Core, initialCookie: string) {
 
 describe('Real-server password change contract (change-password-rc8)', () => {
   let core: Core;
-  let team: Awaited<ReturnType<typeof seedTeam>>;
+  let team: Awaited<ReturnType<typeof copyTeam>>;
 
   beforeAll(async () => {
-    team = await seedTeam();
+    team = await copyTeam();
     core = await startCore({
       dataRoot: team.dataRoot,
       mode: 'server',
@@ -231,7 +231,7 @@ describe('Real-server password change contract (change-password-rc8)', () => {
 
   it('limits password change per verified account across multiple sources, keeps sign-in separate, ignores unauthenticated calls, and writes threshold Audit without secrets or IP', async () => {
     expect(process.env.NODE_ENV).not.toBe('production');
-    const limitTeam = await seedTeam();
+    const limitTeam = await copyTeam();
     await configureAuthProxyHop(limitTeam.dataRoot, true);
     const limitCore = await startCore({
       dataRoot: limitTeam.dataRoot,
@@ -392,7 +392,7 @@ describe('Real-server password change contract (change-password-rc8)', () => {
   });
 
   it('bounds concurrent password-change bursts to 10 per account and counts successful changes as attempts', async () => {
-    const burstTeam = await seedTeam();
+    const burstTeam = await copyTeam();
     await configureAuthProxyHop(burstTeam.dataRoot, true);
     const burstCore = await startCore({
       dataRoot: burstTeam.dataRoot,
@@ -517,7 +517,7 @@ describe('Real-server password change contract (change-password-rc8)', () => {
 
   it('enforces 50/15m source limits on password change, sign-up, and registration completion and keeps get-session clear for a 50-person team behind one proxy', async () => {
     expect(process.env.NODE_ENV).not.toBe('production');
-    const sourceTeam = await seedTeam();
+    const sourceTeam = await copyTeam();
     await configureAuthProxyHop(sourceTeam.dataRoot, true);
     const sourceCore = await startCore({
       dataRoot: sourceTeam.dataRoot,

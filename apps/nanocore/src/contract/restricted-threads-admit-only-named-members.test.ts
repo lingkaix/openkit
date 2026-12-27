@@ -7,10 +7,10 @@ import {
   ok,
   type Person,
   runningCore,
-  seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { copyTeam } from '../test-support/stopped-team.js';
 
 const NAME = 'Shared siskin';
 
@@ -19,12 +19,12 @@ let core: Core;
 beforeEach(async () => {
   core = await runningCore(core);
 });
-let team: Awaited<ReturnType<typeof seedTeam>>;
+let team: Awaited<ReturnType<typeof copyTeam>>;
 /** A second member, whom no change names. */
 let other: Person;
 
 beforeAll(async () => {
-  team = await seedTeam();
+  team = await copyTeam();
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   other = team.outsider;
   await joinWorkspace(core, team.workspaceId, team.owner, other);
@@ -115,7 +115,7 @@ describe('a shared Thread that is restricted to named members', () => {
 
   it('keeps a Thread restriction in force and keeps other Threads and Policy updates working after its author leaves or is disabled', async () => {
     // A-POL-30, A-POL-31, A-POL-93
-    const isolated = await seedTeam();
+    const isolated = await copyTeam();
     const isolatedCore = await startCore({ dataRoot: isolated.dataRoot, mode: 'server' });
     const { workspaceId, owner, member, administrator, outsider } = isolated;
     await joinWorkspace(isolatedCore, workspaceId, owner, outsider);
