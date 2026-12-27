@@ -7,7 +7,7 @@ import { publicOperationActor } from '../operation-contract.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import { fileWorkerSearchKnowledgePages } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
-import { compareForReader } from './notebook-audience.js';
+import { mayRead } from './notebook-audience.js';
 import {
   loadNotebookForHead,
   mapKnowledgeError,
@@ -46,14 +46,14 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
       const view = viewOf(dataRoot, loaded, context);
       const revision = headRes.head.notebookCommit;
       const matches = await fileWorkerSearchKnowledgePages(
-        { repoPath: view.repoPath, revision, query },
+        { repoPath: view.repoPath, revision, query, identity: view.identity },
         context.signal
       );
-      const compared = await compareForReader(
-        view,
-        matches.map(({ id }) => ({ before: null, after: revision, paths: [`${id}.md`] }))
+      const readable = await mayRead(
+        view.scope,
+        matches.map(({ origins }) => origins)
       );
-      const visible = matches.filter((_, index) => compared[index]?.isVisible);
+      const visible = matches.filter((_, index) => readable[index]);
       const truncated = visible.length > APP_SEARCH_RESULT_LIMIT;
       return {
         items: visible
@@ -62,6 +62,7 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
         ...(truncated ? { truncated: true } : {}),
       };
     } catch (error) {
+      context.signal?.throwIfAborted();
       mapKnowledgeError(error);
     }
   };

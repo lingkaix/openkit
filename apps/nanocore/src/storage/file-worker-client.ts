@@ -76,6 +76,7 @@ import type {
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerMatchedHistoryItem,
+  FileWorkerMessage,
   FileWorkerNotebookListPage,
   FileWorkerNotebookPageOrigin,
   FileWorkerNotebookRefusal,
@@ -424,6 +425,14 @@ class SharedFileWorkerClient {
     }
     return new Promise<T>((resolve, reject) => {
       const onAbort = () => {
+        try {
+          slot.worker.postMessage({
+            kind: 'cancel-task',
+            targetId: id,
+          } satisfies FileWorkerMessage);
+        } catch {
+          // Worker already exited.
+        }
         notifyAbortAfterPost();
         reject(new FileWorkerError('io_error', 'File operation aborted.'));
       };
@@ -614,6 +623,7 @@ export function fileWorkerSearchKnowledgePages(
     readonly repoPath: string;
     readonly revision: string;
     readonly query: string;
+    readonly identity: NotebookIdentity;
   },
   signal?: AbortSignal
 ): Promise<readonly FileWorkerKnowledgeSearchMatch[]> {
@@ -624,6 +634,7 @@ export function fileWorkerSearchKnowledgePages(
         repoPath: input.repoPath,
         revision: input.revision,
         query: input.query,
+        identity: input.identity,
       },
       signal
     )

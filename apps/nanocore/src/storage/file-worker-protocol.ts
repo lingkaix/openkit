@@ -129,6 +129,7 @@ export type FileWorkerRequest =
       readonly repoPath: string;
       readonly revision: string;
       readonly query: string;
+      readonly identity: NotebookIdentity;
     }
   | {
       readonly id: number;
@@ -840,7 +841,17 @@ export interface FileWorkerInstallPackageFilesResult {
 export interface FileWorkerKnowledgeSearchMatch {
   readonly id: string;
   readonly title: string;
+  readonly origins: WorkSources;
 }
+
+/** Cooperative cancellation signal sent from Main to abort an in-flight worker task. */
+export interface FileWorkerCancelMessage {
+  readonly kind: 'cancel-task';
+  readonly targetId: number;
+}
+
+/** Messages accepted by the shared off-Main file worker. */
+export type FileWorkerMessage = FileWorkerRequest | FileWorkerCancelMessage;
 
 /** The validation of one notebook candidate, done inside the file worker. */
 export interface FileWorkerNotebookValidation {

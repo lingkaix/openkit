@@ -90,6 +90,13 @@ interface Step extends WorkSources {
   readonly cited: readonly Place[];
 }
 
+/** Optional pre-parsed references and cooperative cancellation for `readNotebookOrigins`. */
+export interface ReadNotebookOriginsOptions {
+  /** Parsed frontmatter `sources` keyed by `${revision}\0${path}` when already parsed in the same pass. */
+  readonly preloadedSources?: ReadonlyMap<string, readonly string[]> | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
 /**
  * Finds the work behind every text that these comparisons name. It reads and parses many texts, so
  * it runs in the file worker.
@@ -97,8 +104,13 @@ interface Step extends WorkSources {
 export async function readNotebookOrigins(
   notebook: KnowledgeNotebook,
   { knowledgeBaseId, ownerScope, scopeSchemaText }: NotebookIdentity,
-  comparisons: readonly NotebookComparison[]
+  comparisons: readonly NotebookComparison[],
+  options?: ReadNotebookOriginsOptions
 ): Promise<readonly NotebookChange[]> {
+  const signal = options?.signal;
+  const preloadedSources = options?.preloadedSources;
+  signal?.throwIfAborted();
+  if (comparisons.length === 0) return [];
   const pageScopeId = pageScopeOf(ownerScope, knowledgeBaseId);
   const parsedSchema = parseScopeKnowledgeSchema(scopeSchemaText);
   const states = new Map<string, Promise<State>>();
@@ -207,29 +219,44 @@ export async function readNotebookOrigins(
    * the check of an edit refuses it, and in an old page somebody has to find it.
    */
   async function follow(state: State, references: readonly string[]): Promise<Step> {
+    signal?.throwIfAborted();
     const turnIds: string[] = [];
     const itemIds: string[] = [];
     const cited: Place[] = [];
+    const sourcePaths: string[] = [];
     for (const reference of references) {
       const work = workReference(reference);
       if (work) (work.kind === 'turnIds' ? turnIds : itemIds).push(work.id);
       const { targetId } = resolveRegisteredKnowledgeSourceReference(reference, new Map());
-      if (targetId) cited.push({ state, path: `@sources/${targetId}.md` });
+      if (targetId) {
+        const sourcePath = `@sources/${targetId}.md`;
+        sourcePaths.push(sourcePath);
+        cited.push({ state, path: sourcePath });
+      }
       const page = parseKnowledgePageSourceReference(reference, pageScopeId);
       const target =
         page && (await placeOf(state, `${page.reference.objectId}.md`, page.contentDigest));
       if (target) cited.push(target);
     }
+    if (sourcePaths.length > 0) await load(state, sourcePaths);
     return { threadIds: [], turnIds, itemIds, cited };
   }
 
   async function readStep(place: Place): Promise<Step> {
+    signal?.throwIfAborted();
     const { path, state } = place;
     const content = await textAt(place);
     if (content === null) return follow(state, []);
     if (!path.startsWith('@sources/')) {
-      const { document } = parseOkfDocument({ path, content });
-      const named = (document && extractOkfSourceReferences(document)) ?? [];
+      const preloaded = Object.hasOwn(state.edit, path)
+        ? undefined
+        : preloadedSources?.get(`${state.revision}\0${path}`);
+      const named =
+        preloaded ??
+        (() => {
+          const { document } = parseOkfDocument({ path, content });
+          return (document && extractOkfSourceReferences(document)) ?? [];
+        })();
       return follow(state, [...new Set([...named, ...(await namedBeside(place, content))])]);
     }
     const id = path.slice('@sources/'.length, -'.md'.length);
@@ -266,6 +293,7 @@ export async function readNotebookOrigins(
     // A set visits what is added during the visit, and each step only once.
     const visited = new Set([first]);
     for (const step of visited) {
+      signal?.throwIfAborted();
       for (const kind of ['threadIds', 'turnIds', 'itemIds'] as const)
         for (const id of step[kind]) origins[kind].add(id);
       for (const next of step.cited) visited.add(await stepOf(next));
@@ -280,8 +308,27 @@ export async function readNotebookOrigins(
   const originsAt = async (place: Place) =>
     (await textAt(place)) === null ? null : originsOf(await stepOf(place));
 
-  const answers: NotebookChange[] = [];
+  const resolvedComparisons: Array<{
+    readonly before: State | null;
+    readonly after: State;
+    readonly paths: readonly string[];
+    readonly references: readonly string[];
+  }> = [];
+  const pathsByRevision = new Map<string, Set<string>>();
+  const stateByRevision = new Map<string, State>();
+  const recordPaths = (state: State, paths: readonly string[]) => {
+    stateByRevision.set(state.revision, state);
+    let bucket = pathsByRevision.get(state.revision);
+    if (!bucket) {
+      bucket = new Set();
+      pathsByRevision.set(state.revision, bucket);
+    }
+    for (const path of paths) {
+      if (!Object.hasOwn(state.edit, path) && state.objects[path]) bucket.add(path);
+    }
+  };
   for (const [index, comparison] of comparisons.entries()) {
+    signal?.throwIfAborted();
     const before = comparison.before === null ? null : await stateOf(comparison.before);
     const stored = await stateOf(comparison.after);
     const { edit } = comparison;
@@ -291,19 +338,38 @@ export async function readNotebookOrigins(
       [...new Set([...Object.keys(before?.objects ?? {}), ...Object.keys(after.objects)])].filter(
         (path) => before?.objects[path] !== after.objects[path]
       );
-    if (before) await load(before, paths);
-    await load(after, paths);
+    if (before) recordPaths(before, paths);
+    recordPaths(after, paths);
+    resolvedComparisons.push({
+      before,
+      after,
+      paths,
+      references: comparison.references ?? [],
+    });
+  }
+  for (const [revision, paths] of pathsByRevision) {
+    signal?.throwIfAborted();
+    await load(stateByRevision.get(revision)!, [...paths]);
+  }
+
+  const answers: NotebookChange[] = [];
+  let visitedCount = 0;
+  for (const { before, after, paths, references } of resolvedComparisons) {
     const changed: ChangedText[] = [];
     // All reads use the pinned revisions above, so another job can run between groups of pages.
     for (const path of [...paths].sort()) {
-      if (changed.length > 0 && changed.length % 16 === 0) await setImmediate();
+      if (visitedCount > 0 && visitedCount % 16 === 0) {
+        await setImmediate();
+        signal?.throwIfAborted();
+      }
+      visitedCount += 1;
       changed.push({
         path,
         before: before && (await originsAt({ state: before, path })),
         after: await originsAt({ state: after, path }),
       });
     }
-    const named = await originsOf(await follow(after, comparison.references ?? []));
+    const named = await originsOf(await follow(after, references));
     answers.push({ texts: changed, named });
   }
   return answers;

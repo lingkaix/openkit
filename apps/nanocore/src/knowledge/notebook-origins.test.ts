@@ -72,3 +72,61 @@ it('reads one revision when a writer replaces pages between groups of origins', 
   expect(second?.texts.some(({ path }) => path === 'page-29.md')).toBe(false);
   expect(second?.texts.some(({ path }) => path === 'extra.md')).toBe(true);
 });
+
+it('batches multi-comparison content loads on one revision into a single Git read and stops on abort', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'notebook-origins-batch-'));
+  onTestFinished(async () => {
+    await shutdownFileWorker();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const notebook = new KnowledgeNotebook({ repositoryPath: join(root, 'notebook.git') });
+  const ownerScope = { kind: 'workspace' as const, workspaceId: allocateEntityId('ws') };
+  const identity = {
+    ownerScope,
+    knowledgeBaseId: allocateEntityId('kb'),
+    scopeSchemaText: createDefaultScopeKnowledgeSchemaText('2026-12-01T00:00:00.000Z'),
+  };
+  const turnA = allocateEntityId('tu');
+  const turnB = allocateEntityId('tu');
+  const paths = Array.from({ length: 40 }, (_, i) => `page-${String(i).padStart(2, '0')}.md`);
+  const revision = notebook.initialize({
+    files: Object.fromEntries(
+      paths.map((path, index) => [
+        path,
+        page(`Note ${index}`, 'Body text.', ownerScope, [`turn:${index < 20 ? turnA : turnB}`]),
+      ])
+    ),
+    metadata: {
+      summary: 'Seed batch origins',
+      changeRequest: { requestId: 'batch', inputDigest: `sha256:${'2'.repeat(64)}` },
+      producer: { kind: 'user', id: allocateEntityId('usr') },
+      authority: { kind: 'direct', instructionReference: 'fixture:batch' },
+      sourceReferences: [],
+    },
+  });
+
+  const readSpy = vi.spyOn(notebook, 'readContentAsync');
+  const comparisons = paths.map((path) => ({ before: null, after: revision, paths: [path] }));
+  const result = await readNotebookOrigins(notebook, identity, comparisons);
+  expect(result).toHaveLength(40);
+  expect(result[0]?.texts[0]?.after?.turnIds).toEqual([turnA]);
+  expect(result[39]?.texts[0]?.after?.turnIds).toEqual([turnB]);
+  // All 40 comparisons target the same revision, so content must be loaded in one batch rather than 40 calls.
+  expect(readSpy).toHaveBeenCalledTimes(1);
+  readSpy.mockRestore();
+
+  // An aborted signal stops readNotebookOrigins mid-batch without processing remaining comparisons.
+  const controller = new AbortController();
+  const originalRead = KnowledgeNotebook.prototype.readContentAsync;
+  const abortSpy = vi
+    .spyOn(notebook, 'readContentAsync')
+    .mockImplementationOnce(async (...args) => {
+      const files = await originalRead.apply(notebook, args);
+      controller.abort(new Error('cancelled-origins-batch'));
+      return files;
+    });
+  await expect(
+    readNotebookOrigins(notebook, identity, comparisons, { signal: controller.signal })
+  ).rejects.toThrow('cancelled-origins-batch');
+  expect(abortSpy).toHaveBeenCalledTimes(1);
+});

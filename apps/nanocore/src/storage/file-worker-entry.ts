@@ -163,6 +163,7 @@ import type {
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerMatchedHistoryItem,
+  FileWorkerMessage,
   FileWorkerNotebookListPage,
   FileWorkerNotebookRefusal,
   FileWorkerNotebookValidation,
@@ -896,7 +897,7 @@ function orRefusal<T>(work: () => T): T | FileWorkerNotebookRefusal {
   }
 }
 
-async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
+async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): Promise<unknown> {
   switch (request.kind) {
     case 'exists':
       return { exists: existsSync(request.path) };
@@ -1090,6 +1091,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'search-knowledge-pages': {
+      signal.throwIfAborted();
       if (!existsSync(request.repoPath)) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
@@ -1097,15 +1099,23 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       if (!parsedQuery.ok || parsedQuery.query.terms.length === 0) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
-      const notebook = new KnowledgeNotebook({
+      const notebook = await new KnowledgeNotebook({
         repositoryPath: request.repoPath,
         selectedRevision: request.revision,
-      });
+      }).withPreparedReadsAsync([request.revision], { sources: false });
+      signal.throwIfAborted();
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         sources: false,
       });
-      const matches: FileWorkerKnowledgeSearchMatch[] = [];
+      const matched: { readonly id: string; readonly title: string }[] = [];
+      const preloadedSources = new Map<string, readonly string[]>();
+      let scanned = 0;
       for (const [pagePath, content] of Object.entries(snapshot.files)) {
+        if (scanned > 0 && scanned % 16 === 0) {
+          await setImmediate();
+          signal.throwIfAborted();
+        }
+        scanned += 1;
         if (!pagePath.endsWith('.md')) continue;
         const id = pagePath.slice(0, -3);
         const parsed = parseOkfDocument({ path: pagePath, content });
@@ -1120,15 +1130,25 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           typeof parsed.document.frontmatter.status === 'string' &&
           parsed.document.frontmatter.status !== 'stable'
         ) {
+          const draftSources =
+            parsed.document.frontmatter.sources !== undefined
+              ? extractOkfSourceReferences(parsed.document)
+              : [];
+          if (draftSources !== null) {
+            preloadedSources.set(`${request.revision}\0${pagePath}`, draftSources);
+          }
           continue;
         }
         const rawSources = parsed.document.frontmatter.sources;
-        if (rawSources !== undefined && extractOkfSourceReferences(parsed.document) === null) {
+        const parsedSources =
+          rawSources !== undefined ? extractOkfSourceReferences(parsed.document) : [];
+        if (parsedSources === null) {
           throw new WorkerTaskError(
             'recovery_required',
             `Workspace Knowledge page "${pagePath}" has invalid sources metadata.`
           );
         }
+        preloadedSources.set(`${request.revision}\0${pagePath}`, parsedSources);
         const rawTitle =
           typeof parsed.document.frontmatter.title === 'string'
             ? parsed.document.frontmatter.title.trim()
@@ -1138,9 +1158,25 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         if (!containsQueryInFields([title, id, body], parsedQuery.query)) {
           continue;
         }
-        matches.push({ id, title });
+        matched.push({ id, title });
       }
-      matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      matched.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      if (matched.length === 0) {
+        return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
+      }
+      signal.throwIfAborted();
+      const [listed] = await readNotebookOrigins(
+        notebook,
+        request.identity,
+        [{ before: null, after: request.revision, paths: matched.map(({ id }) => `${id}.md`) }],
+        { preloadedSources, signal }
+      );
+      const originsByPath = new Map((listed?.texts ?? []).map(({ path, after }) => [path, after]));
+      const matches: FileWorkerKnowledgeSearchMatch[] = matched.map(({ id, title }) => ({
+        id,
+        title,
+        origins: originsByPath.get(`${id}.md`) ?? NO_WORK,
+      }));
       return { matches };
     }
 
@@ -1190,7 +1226,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return readNotebookOrigins(
         new KnowledgeNotebook({ repositoryPath: request.repoPath }),
         request.identity,
-        request.comparisons
+        request.comparisons,
+        { signal }
       );
 
     case 'read-notebook-pages': {
@@ -1959,8 +1996,15 @@ function messageOf(error: unknown): string {
 
 if (parentPort) {
   const port = parentPort;
-  port.on('message', (message: FileWorkerRequest) => {
-    void handleRequest(message)
+  const activeTaskControllers = new Map<number, AbortController>();
+  port.on('message', (message: FileWorkerMessage) => {
+    if (message.kind === 'cancel-task') {
+      activeTaskControllers.get(message.targetId)?.abort();
+      return;
+    }
+    const controller = new AbortController();
+    activeTaskControllers.set(message.id, controller);
+    void handleRequest(message, controller.signal)
       .then((value) => {
         const reply: FileWorkerReply = { id: message.id, ok: true, value };
         // A secret moves to the asking thread, and no copy of it stays here.
@@ -1968,8 +2012,9 @@ if (parentPort) {
         port.postMessage(reply, secret ? [secret.buffer] : []);
       })
       .catch((error: unknown) => {
-        const reply: FileWorkerReply =
-          error instanceof WorkerTaskError
+        const reply: FileWorkerReply = controller.signal.aborted
+          ? { id: message.id, ok: false, code: 'io_error', message: 'File operation aborted.' }
+          : error instanceof WorkerTaskError
             ? { id: message.id, ok: false, code: error.code, message: error.message }
             : {
                 id: message.id,
@@ -1978,6 +2023,9 @@ if (parentPort) {
                 message: messageOf(error),
               };
         port.postMessage(reply);
+      })
+      .finally(() => {
+        activeTaskControllers.delete(message.id);
       });
   });
 }
