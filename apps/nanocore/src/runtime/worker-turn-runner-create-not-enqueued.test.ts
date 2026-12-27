@@ -175,7 +175,6 @@ async function runCreateFailureCase(mode: 'not-enqueued' | 'uncertain-error'): P
     hosts: {
       readCurrentReadiness: () => readiness,
       watchEpochEnd: () => () => {},
-      renewHostLease: () => {},
       objectExchange: {
         waitForSessionReady: async () => {},
         startSandboxObject,

@@ -83,7 +83,6 @@ export interface HostsCoreModule extends CoreModule {
     physicalEpoch: string,
     onEnd: (end: 'replaced' | 'lost') => void
   ) => () => void;
-  readonly renewHostLease: (targetId: string, physicalEpoch: string) => void;
   readonly readNanoHostTargetAsync: (
     targetId: string,
     signal?: AbortSignal
@@ -329,8 +328,8 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     readHostLease: (targetId) => readinessController?.readHostLease(targetId),
     readNativeStorage: () => (nativeStorage.state === 'ready' ? nativeStorage.value : undefined),
     readCoreDb: () => ({ dataRoot }),
-    onHealthySync: (readiness) => {
-      readinessController?.renewHostLease(readiness.targetId, readiness.physicalEpoch);
+    onReport: (physicalConnection, report) => {
+      readinessController?.reportArrived(physicalConnection, report);
     },
     validatePreparedImage: validatePreparedImageAdmission,
     readSettledPreparedImage: async (requestId, meta) => {
@@ -347,19 +346,23 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       }
       return stored.outcome.kind === 'success' ? { digest: stored.outcome.imageDigest } : null;
     },
-    settlePreparedImage: async ({ objectId, meta, outcome, readiness }) => {
-      await recordWorkerImageSettlementOffMain(dataRoot, {
-        targetId: readiness.targetId,
-        settlement: {
-          requestId: objectId,
-          operation: meta.operation,
-          authoredArtifactId: meta.authoredArtifactId,
-          authoredArtifactVersion: meta.authoredArtifactVersion,
-          authoredContentDigest: meta.authoredContentDigest,
-          inputDigest: meta.inputDigest,
-          outcome,
+    settlePreparedImage: async ({ objectId, meta, outcome, readiness, timeoutMs }) => {
+      await recordWorkerImageSettlementOffMain(
+        dataRoot,
+        {
+          targetId: readiness.targetId,
+          settlement: {
+            requestId: objectId,
+            operation: meta.operation,
+            authoredArtifactId: meta.authoredArtifactId,
+            authoredArtifactVersion: meta.authoredArtifactVersion,
+            authoredContentDigest: meta.authoredContentDigest,
+            inputDigest: meta.inputDigest,
+            outcome,
+          },
         },
-      });
+        { timeoutMs }
+      );
     },
     stageTransferExport: transferStagers.stageTransferExport,
     stageTransferCollectCandidate: transferStagers.stageTransferCollectCandidate,
@@ -549,9 +552,6 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       }
       lease.loss.addEventListener('abort', tell, { once: true });
       return () => lease.loss.removeEventListener('abort', tell);
-    },
-    renewHostLease: (targetId, physicalEpoch) => {
-      readinessController?.renewHostLease(targetId, physicalEpoch);
     },
     readNanoHostTargetAsync,
     onStoragePurgeObserved: (listener) => {

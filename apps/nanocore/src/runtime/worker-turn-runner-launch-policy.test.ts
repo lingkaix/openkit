@@ -239,7 +239,6 @@ async function setupSeededRunner(options: {
     hosts: {
       readCurrentReadiness: () => readiness,
       watchEpochEnd: () => () => {},
-      renewHostLease: () => {},
       objectExchange: {
         waitForSessionReady: options.waitForSessionReady ?? (async () => {}),
         startSandboxObject: startSandboxSpy,

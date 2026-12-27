@@ -66,7 +66,7 @@ import {
 } from '../test-support/worker-secret.js';
 import { useTool } from '../test-support/worker-tools.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { serverStoragePath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath } from './fs-layout.js';
 
 const PI_AGENT = 'agent_pi';
 const MULTI_HARNESS_REPORT = {
@@ -1609,6 +1609,165 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
   }, 240_000);
+
+  it('keeps the Thread of a refused joiner from new work until its participant is gone', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const ctrl = makeControlledWorker(host);
+    const sibling = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    const sandboxId = String((await workerTurn(host, sibling)).place.spec.sandboxId);
+    const { id: threadId } = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Refused joiner', visibility: 'workspace' },
+        owner.session
+      )
+    ) as { readonly id: string };
+
+    // The join is stored, then refused by a fence, and its participant cannot be disposed.
+    const fence = JSON.stringify({
+      schemaVersion: 1,
+      workspaceId,
+      dbGeneration: 1,
+      sandboxIncarnation: sandboxId,
+      reason: 'sharing-parity-broken',
+      fencedAt: '2026-12-26T22:00:00.000Z',
+    });
+    const execIn = (path: string, sql: string) => {
+      const db = new Database(path);
+      try {
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+    };
+    const nanoHostPath = serverStoragePath(core.dataRoot, 'nanohost');
+    execIn(
+      nanoHostPath,
+      `
+      CREATE TRIGGER test_fence_after_join AFTER INSERT ON lifecycle_original_commits
+      WHEN NEW.original_key LIKE 'sp-join:${sandboxId}:%'
+      BEGIN
+        INSERT OR IGNORE INTO lifecycle_original_commits (
+          original_key, owner_module, object_name, edge_id, committed_state,
+          intent_json, receipt_digest, committed_at
+        ) VALUES (
+          'sbx-fence:${sandboxId}', 'Execution', 'Sandbox', 'FACT', 'InUse',
+          '${fence}', '${sha256Hex(fence)}', '2026-12-26T22:00:00.000Z'
+        );
+      END;
+      CREATE TRIGGER test_keep_participant BEFORE UPDATE OF state ON sandbox_participants
+      WHEN OLD.thread_id = '${threadId}'
+      BEGIN SELECT RAISE(ABORT, 'simulated_dispose_failure'); END;
+    `
+    );
+
+    const refused = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Refused after its join',
+      threadId
+    );
+    await expect
+      .poll(async () => (await readTask(core, refused, owner)).status, PATIENCE)
+      .toBe('failed');
+
+    const early = await core.call(
+      'task.start',
+      { workspaceId, threadId, input: 'Too early', agentId: PI_AGENT },
+      owner.session
+    );
+    expect(early).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
+    expect(await countOpenSandboxes(core, seed)).toBe(1);
+
+    // The Sandbox goes with its last Worker, but the attempt cannot be closed at that moment.
+    execIn(
+      coreDbPath(core.dataRoot),
+      `CREATE TRIGGER test_keep_attempt BEFORE UPDATE OF phase ON scheduler_execution_attempts
+       WHEN OLD.turn_id = '${refused.turnId}'
+       BEGIN SELECT RAISE(ABORT, 'simulated_close_failure'); END;`
+    );
+    execIn(nanoHostPath, 'DROP TRIGGER test_fence_after_join; DROP TRIGGER test_keep_participant;');
+    ctrl.finish(sibling.turnId);
+    expect((await endOfTask(core, host, sibling, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    execIn(coreDbPath(core.dataRoot), 'DROP TRIGGER test_keep_attempt;');
+    const next = await startAgentTask(
+      core,
+      workspaceId,
+      owner.session,
+      PI_AGENT,
+      'Try again',
+      threadId
+    );
+    const nextTurn = await workerTurn(host, next);
+    expect(nextTurn.place.spec.sandboxId).not.toBe(sandboxId);
+    ctrl.finish(next.turnId);
+    expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    expect(host.failure).toBeUndefined();
+  }, 120_000);
+
+  it('ends a Turn after a restart when the Sandbox that refused it has already stopped', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    host.worker = completeTurn;
+    const earlier = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    expect((await endOfTask(core, host, earlier, owner)).status).toBe('completed');
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    await host.disconnect();
+    const refused = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+    await core.stop();
+
+    // Core went away between the refusal and the new attempt: the stopped Sandbox had this attempt too.
+    const attempt = new Database(coreDbPath(core.dataRoot), { readonly: true });
+    const launch = attempt
+      .prepare(
+        `SELECT attempt_id AS attemptId, launch_id AS launchId
+         FROM scheduler_execution_attempts WHERE turn_id = ?`
+      )
+      .get(refused.turnId) as { readonly attemptId: string; readonly launchId: string };
+    attempt.close();
+    const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    try {
+      nh.exec(`CREATE TEMP TABLE joiner AS
+        SELECT * FROM sandbox_participants WHERE turn_id = '${earlier.turnId}'`);
+      nh.prepare(
+        `UPDATE joiner SET participant_id = ?, run_occurrence_id = ?, thread_id = ?, turn_id = ?,
+           attempt_id = ?, original_launch_ref = ?, state = 'disposed', turn_occupied = 0`
+      ).run(
+        `sp_${randomUUID()}`,
+        randomUUID(),
+        refused.threadId,
+        refused.turnId,
+        launch.attemptId,
+        launch.launchId
+      );
+      expect(
+        nh.prepare('INSERT INTO sandbox_participants SELECT * FROM joiner').run().changes
+      ).toBe(1);
+    } finally {
+      nh.close();
+    }
+
+    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    await expect
+      .poll(async () => (await readTask(next, refused, owner)).error?.code, PATIENCE)
+      .toBe('core_restarted_before_launch');
+    await host.connect();
+    const again = await startAgentTask(
+      next,
+      workspaceId,
+      owner.session,
+      WORKER_AGENT,
+      'Try again',
+      refused.threadId
+    );
+    expect((await endOfTask(next, host, again, owner)).status).toBe('completed');
+    expect(host.failure).toBeUndefined();
+  }, 120_000);
 
   it('drains a shared Sandbox when an opened session before turn.start cannot prove close, and stops a post-restart Sandbox immediately when one sibling is still running', async () => {
     // A-SBX-32, A-SBX-34: opened session requires proved close; post-restart stops immediately when any member still ran

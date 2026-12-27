@@ -805,6 +805,19 @@ function logStorageUnavailable(error: unknown, code: string, startedAt?: number)
   }
 }
 
+/** Tells why Core refuses a report for good. The Host ends its work after such an answer. */
+async function logFinalRefusal(error: unknown, answer: Response): Promise<void> {
+  if (answer === RESPONSE_ALREADY_SENT || answer.status === 503) return;
+  try {
+    const { code, message } = (await answer.clone().json()) as { code: string; message: string };
+    logRedactedErrorCause('nanohost_object_exchange_refused', error, {
+      ...{ status: answer.status, code, reason: message },
+    });
+  } catch {
+    // A cause log cannot replace the fixed result.
+  }
+}
+
 function projectObjectRouteError(
   error: unknown,
   outgoing?: Http2ServerResponse,
@@ -928,7 +941,9 @@ export function registerNanoHostTransportObjectRoutes(input: {
       const desired = await input.objectExchange.exchange(connection, new Uint8Array(bytes));
       return c.body(canonicalJsonText(desired), 200, { 'content-type': 'application/json' });
     } catch (error) {
-      return projectObjectRouteError(error, outgoing, startedAt);
+      const answer = projectObjectRouteError(error, outgoing, startedAt);
+      await logFinalRefusal(error, answer);
+      return answer;
     }
   });
 

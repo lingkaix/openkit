@@ -1171,7 +1171,6 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     hosts: {
       readCurrentReadiness: () => (hostOnline ? { targetId: 'target-retry-once' } : null),
       watchEpochEnd: () => () => {},
-      renewHostLease: () => {},
       objectExchange: {
         waitForSessionReady: () =>
           hostOnline

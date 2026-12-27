@@ -19,6 +19,7 @@ This directory holds what several tests of NanoCore share. No production code us
 - Damage: `damaged-turn-record.ts`.
 - Workspace fixtures: `workspace-fixture.ts` creates canonical Users, one Workspace and its active memberships through identity, provisioning and invitation owner operations. It exposes no database handle. `createLocalWorkspaceFixture` uses the production local-identity initializer.
 - Running Turns: `running-turn.ts` starts a private Thread and Turn through work-history owner operations, for cases that need a controlled running Turn without a Worker execution.
+- Worker Turns: `seeded-worker-runner.ts` runs the queue of Worker Turns in the test process, with a stand-in Host that stops before a Sandbox is made.
 
 ## Smaller helpers
 

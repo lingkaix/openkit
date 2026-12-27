@@ -32,7 +32,6 @@ function createMinimalRunner(options: {
     hosts: {
       readCurrentReadiness: options.readCurrentReadiness,
       watchEpochEnd: () => () => {},
-      renewHostLease: () => {},
       objectExchange: {
         waitForSessionReady: options.waitForSessionReady,
         startSandboxObject: vi.fn(),

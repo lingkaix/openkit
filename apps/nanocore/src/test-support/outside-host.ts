@@ -464,6 +464,12 @@ export class OutsideHost {
   beforeReport: (status: HostObjectStatus) => Promise<void> = async () => {};
   /** The changes in each exchange that Core answered with 503. */
   readonly unstoredExchanges: (readonly HostObjectStatus[])[] = [];
+  /** Whether the Host tells Core what it has. Otherwise it says nothing, and its connection stays open. */
+  reports = true;
+  /** When this Host sent its latest new report. */
+  reportedAt = 0;
+  /** How many images this Host fetched. */
+  fetchedImages = 0;
   /** The image questions that this Host left without an answer. */
   openImages = 0;
   /** Whether the Host answers what Core asks about a storage. */
@@ -528,6 +534,7 @@ export class OutsideHost {
   #generation = 0;
   #readiness = 0;
   #sequence = 0;
+  #latestReport = '';
   #applied = 0;
   #loop: Promise<void> | undefined;
   #cutLine: (() => void) | undefined;
@@ -766,6 +773,10 @@ export class OutsideHost {
 
   async #work(): Promise<void> {
     while (!this.#stopped) {
+      if (!this.reports) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        continue;
+      }
       for (const object of await this.#exchange()) {
         const { kind, spec } = object;
         const isCapture =
@@ -841,6 +852,11 @@ export class OutsideHost {
     return { status, text: bytes.toString('utf8') };
   }
 
+  /** Sends the latest report once more, with the same bytes. */
+  reportAgain(): Promise<HostReply> {
+    return this.forward('/api/nanohost/transport/objects/exchange', this.#latestReport, {});
+  }
+
   /** Sends the complete inventory of the Host and returns what Core wants from it. */
   async #exchange(...updates: HostObjectStatus[]): Promise<readonly HostDesiredObject[]> {
     for (const update of updates) {
@@ -849,7 +865,7 @@ export class OutsideHost {
       await this.beforeReport(update);
     }
     this.#sequence += 1;
-    const { status, text } = await this.#post('/api/nanohost/transport/objects/exchange', {
+    this.#latestReport = JSON.stringify({
       schemaVersion: 1,
       session: {
         physicalEpoch: this.#epoch,
@@ -861,11 +877,14 @@ export class OutsideHost {
       health: { status: 'healthy', ownerReviewLagMs: 0 },
       objects: [...this.#inventory.values()],
     });
-    // Core could not say that it stored this in time. The next exchange carries the full inventory again.
+    this.reportedAt = performance.now();
+    const { status, text } = await this.reportAgain();
+    // Core could not say that it stored this in time. The next exchange carries the full inventory
+    // again, and the Host goes on with what Core wanted before.
     if (status === 503) {
       this.unstoredExchanges.push(updates);
       await new Promise((resolve) => setTimeout(resolve, 500));
-      return [];
+      return this.#named.filter((object) => !this.#statusWithoutWork(object));
     }
     if (status !== 200) throw new Error(`Core refused the inventory: ${status} ${text}`);
     const wanted = HostDesiredSetSchema.parse(JSON.parse(text));
@@ -910,6 +929,7 @@ export class OutsideHost {
         await done(this.images.get(object.spec.imageDigest) ?? this.image);
       } else {
         this.#hasImage = true;
+        this.fetchedImages += 1;
         const acquiredDigest =
           object.spec.operation === 'acquire' &&
           /^sha256:[0-9a-f]{64}$/.test(object.spec.imageReference)

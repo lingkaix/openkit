@@ -64,7 +64,7 @@ function makeExchange(leaseEpoch = PHYSICAL_EPOCH) {
     readFallbackTargetId: () => readiness.targetId,
     readNativeStorage: () => undefined,
     readCoreDb: () => ({ dataRoot: '/tmp/unused-unknown-commit-test' }),
-    onHealthySync: () => {},
+    onReport: () => {},
     readSettledPreparedImage: async () => null,
     settlePreparedImage: async () => {},
   });
@@ -284,7 +284,7 @@ describe('NanoHost desired-object admission commit-certainty (S-2, A-FLT-26)', (
         readFallbackTargetId: () => currentReadiness.targetId,
         readNativeStorage: () => undefined,
         readCoreDb: () => ({ dataRoot: '/tmp/unused-unknown-commit-test' }),
-        onHealthySync: () => {},
+        onReport: () => {},
         readSettledPreparedImage: async () => null,
         settlePreparedImage: async () => {},
       });

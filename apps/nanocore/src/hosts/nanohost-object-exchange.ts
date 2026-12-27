@@ -494,8 +494,11 @@ export interface CreateNanoHostObjectExchangeInput {
   readonly readHostLease?: (targetId: string) => HostLeaseObservation | undefined;
   readonly readNativeStorage: () => AdmittedNanoHostTransportStorage | undefined;
   readonly readCoreDb: () => CoreDataRoot | undefined;
-  /** Sole H1 lease renewal callback, invoked ONLY on accepted healthy Sync snapshots (R2). */
-  readonly onHealthySync: (readiness: NanoHostExchangeReadiness, observedAt: string) => void;
+  /** Told of each report of the Host when it arrives, before Core stores it. */
+  readonly onReport: (
+    physicalConnection: object,
+    report: { readonly seq: number; readonly healthy: boolean }
+  ) => void;
   /** Verifies deciding storage is configured before admitting prepared image work. */
   readonly requireImageDecidingStorage?: () => void;
   /** Admits Core execution journal intent (`core-image-acquire/v1`) before desired-object upsert (idempotent). */
@@ -529,6 +532,8 @@ export interface CreateNanoHostObjectExchangeInput {
     readonly coreSettled?: boolean | undefined;
     /** Exact Core acquisition decision digest emitted by committed `apply-sync` handoff (B-P5 / D30). */
     readonly acquisitionDecisionDigest?: string | undefined;
+    /** What is left of the time in which Core has to answer the Host. */
+    readonly timeoutMs: number;
   }) => Promise<void>;
   /** Shared S4 validator for prepared image admission (matching `settlePreparedImage` receiver checks). */
   readonly validatePreparedImage?: (
@@ -1092,6 +1097,14 @@ export function createNanoHostObjectExchange(
     const tenure = buildHostTenureBinding(effectiveReadiness);
     for (;;) {
       if (options?.signal?.aborted || remainingTimeMs(deadline) <= 0) {
+        // The Host ends its work at a 409, and the storage is only slow.
+        if (mutation.kind === 'apply-sync') {
+          throw new NanoHostObjectExchangeError(
+            503,
+            'nanohost_object_storage_unavailable',
+            'Core had no time left to store the report of the Host.'
+          );
+        }
         throw new NanoHostObjectExchangeError(
           409,
           'nanohost_object_write_cancelled',
@@ -1218,12 +1231,13 @@ export function createNanoHostObjectExchange(
   async function readDesiredObject(
     targetId: string,
     objectId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    timeoutMs = EXCHANGE_WRITE_TIMEOUT_MS
   ): Promise<StoredNanoHostDesiredObject | null> {
     const dataRoot = resolveDataRoot();
     try {
       const value = await readNanoHostDesiredObjectOffMain(dataRoot, targetId, objectId, {
-        timeoutMs: EXCHANGE_WRITE_TIMEOUT_MS,
+        timeoutMs,
         ...(signal ? { signal } : {}),
       });
       return value ? structuredClone(value) : null;
@@ -1778,6 +1792,52 @@ export function createNanoHostObjectExchange(
     }
   }
 
+  /** Reads one report of the Host, which has to come from the session that Core works with. */
+  function parseInventory(
+    body: Uint8Array,
+    readiness: NanoHostExchangeReadiness
+  ): HostObjectInventory {
+    if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_set_bound_exceeded',
+        `Host inventory snapshot exceeds ${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes.`
+      );
+    }
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(Buffer.from(body).toString('utf8'));
+    } catch (cause) {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_object_sync_invalid',
+        'Host inventory snapshot is not valid JSON.',
+        { cause }
+      );
+    }
+    const parsedInventory = HostObjectInventorySchema.safeParse(parsedJson);
+    if (!parsedInventory.success) {
+      throw new NanoHostObjectExchangeError(
+        400,
+        'nanohost_object_sync_invalid',
+        'Host inventory snapshot violates the object-exchange contract.'
+      );
+    }
+    const inventory = parsedInventory.data;
+    if (
+      inventory.session.physicalEpoch !== readiness.physicalEpoch ||
+      inventory.session.connectionGeneration !== readiness.connectionGeneration ||
+      inventory.session.receiptStoreId !== readiness.receiptStoreId
+    ) {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_session_mismatch',
+        'Host inventory session does not match the current authoritative readiness.'
+      );
+    }
+    return inventory;
+  }
+
   async function exchange(
     physicalConnection: object,
     rawBody: Uint8Array
@@ -1794,6 +1854,14 @@ export function createNanoHostObjectExchange(
       );
     }
     const readiness = Object.freeze({ ...deps.requireExchangeReadiness(physicalConnection) });
+    const inventory = parseInventory(body, readiness);
+    // A report that names one object twice is damaged. `apply-sync` refuses it.
+    const isWhole =
+      new Set(inventory.objects.map(({ id }) => id)).size === inventory.objects.length;
+    deps.onReport(physicalConnection, {
+      seq: inventory.seq,
+      healthy: isWhole && inventory.health.status === 'healthy',
+    });
     const exchangeDeadline = deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
     const coreDb = requireCoreDb();
     const targetKey = canonicalJsonText([coreDb.dataRoot, readiness.targetId]);
@@ -1828,7 +1896,7 @@ export function createNanoHostObjectExchange(
       return await exchangeSerialized(
         coreDb,
         physicalConnection,
-        body,
+        inventory,
         readiness,
         exchangeDeadline
       );
@@ -1846,49 +1914,10 @@ export function createNanoHostObjectExchange(
   async function exchangeSerialized(
     coreDb: CoreDataRoot,
     physicalConnection: object,
-    body: Uint8Array,
+    inventory: HostObjectInventory,
     readiness: NanoHostExchangeReadiness,
     exchangeDeadline: AbsoluteMonotonicDeadline
   ): Promise<HostDesiredSet> {
-    if (body.byteLength > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_set_bound_exceeded',
-        `Host inventory snapshot exceeds ${NANOHOST_OBJECT_EXCHANGE_MAX_BYTES} bytes.`
-      );
-    }
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(Buffer.from(body).toString('utf8'));
-    } catch (cause) {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_object_sync_invalid',
-        'Host inventory snapshot is not valid JSON.',
-        { cause }
-      );
-    }
-    const parsedInventory = HostObjectInventorySchema.safeParse(parsedJson);
-    if (!parsedInventory.success) {
-      throw new NanoHostObjectExchangeError(
-        400,
-        'nanohost_object_sync_invalid',
-        'Host inventory snapshot violates the object-exchange contract.'
-      );
-    }
-    const inventory: HostObjectInventory = parsedInventory.data;
-    if (
-      inventory.session.physicalEpoch !== readiness.physicalEpoch ||
-      inventory.session.connectionGeneration !== readiness.connectionGeneration ||
-      inventory.session.receiptStoreId !== readiness.receiptStoreId
-    ) {
-      throw new NanoHostObjectExchangeError(
-        409,
-        'nanohost_object_session_mismatch',
-        'Host inventory session does not match the current authoritative readiness.'
-      );
-    }
-
     const observedAt = now();
     const tenure = buildHostTenureBinding(readiness);
     const barrier = readiness.nativeStorage?.publicationBarrier;
@@ -1972,7 +2001,12 @@ export function createNanoHostObjectExchange(
       const dataRoot = resolveDataRoot(storage);
       const record =
         recordById.get(handoff.objectId) ??
-        (await readDesiredObject(readiness.targetId, handoff.objectId));
+        (await readDesiredObject(
+          readiness.targetId,
+          handoff.objectId,
+          undefined,
+          Math.max(1, remainingTimeMs(exchangeDeadline))
+        ));
       if (!record) return;
       if (handoff.handoffKind === 'image-prepared' && record.kind === 'image') {
         if (deps.settlePreparedImage) {
@@ -2003,6 +2037,7 @@ export function createNanoHostObjectExchange(
               meta,
               outcome,
               readiness,
+              timeoutMs: Math.max(1, remainingTimeMs(exchangeDeadline)),
               coreSettled: true,
               ...(handoff.acquisitionDecisionDigest !== undefined
                 ? { acquisitionDecisionDigest: handoff.acquisitionDecisionDigest }
@@ -2074,7 +2109,7 @@ export function createNanoHostObjectExchange(
       }
     }
 
-    // D1-W5: Recheck original connection tenure before H1 lease renewal and before returning desired objects.
+    // D1-W5: Recheck original connection tenure before returning desired objects.
     if (tenure && barrier && !barrier.isOriginalConnectionCurrent(tenure)) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -2083,7 +2118,6 @@ export function createNanoHostObjectExchange(
       );
     }
 
-    if (inventory.health.status === 'healthy') deps.onHealthySync(readiness, observedAt);
     notifyAcceptedSyncReady(readiness);
     return desired;
   }

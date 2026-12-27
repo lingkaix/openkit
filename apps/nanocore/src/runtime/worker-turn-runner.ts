@@ -355,6 +355,14 @@ function turnsOf({ turnId, members, participants }: OpenExecutionSandboxSummary)
   ];
 }
 
+/**
+ * The members whose attempt still has something in a Sandbox. The release of the Sandbox closes such an
+ * attempt. A joiner that the Sandbox gave up before its start has nothing in it any more.
+ */
+function membersHeldBy({ members }: OpenExecutionSandboxSummary): OpenExecutionSandboxMember[] {
+  return members.filter((one) => one.participantState !== 'disposed' || one.backendState !== null);
+}
+
 /** The facts under which the files of one member are collected, or null when one of them is missing. */
 export function collectedWorkerOf(
   sandbox: OpenExecutionSandboxSummary,
@@ -956,6 +964,11 @@ export function createWorkerTurnRunner(deps: {
   const capacityWaiters = new Set<() => void>();
   /** True when `runPump` found waiting work blocked on Host slots or desired-object headroom. */
   let pumpBlockedByCapacity = false;
+  /**
+   * Turns of running jobs that a Sandbox took in and then refused, so it can still hold them. Only these
+   * ask the NanoHost store before a close: without that store, every other attempt must still close.
+   */
+  const refusedJoinerTurnIds = new Set<string>();
   /** Turns currently waiting inside `storageRelease` for an earlier Turn's storage. */
   const storageReleaseTurnIds = new Set<string>();
   /** How many Turns wait until the one before them in their Thread gave everything back. */
@@ -2089,8 +2102,13 @@ export function createWorkerTurnRunner(deps: {
         hasPending = true;
         continue;
       }
+      // The job of a refused joiner still needs this attempt, to replace it.
+      if (item.backendState === null && sandboxOfJob.has(item.turnId)) {
+        hasPending = true;
+        continue;
+      }
       try {
-        if (item.backendState !== 'cleaned') {
+        if (item.backendState !== null && item.backendState !== 'cleaned') {
           await advanceBackendSessionToCleaned(item.attemptId, item.backendState);
         }
         if (item.attemptPhase !== null && item.attemptPhase !== 'closed') {
@@ -3069,85 +3087,6 @@ export function createWorkerTurnRunner(deps: {
   }
 
   /**
-   * Fails a queued job cleanly before launch when Host capacity storage is unreadable.
-   */
-  async function failJobBeforeLaunch(
-    job: QueuedWorkerJob,
-    error: unknown,
-    terminalCause: string
-  ): Promise<void> {
-    const { turn, start, claim, queueWait } = job;
-    const { workspaceId, turnId } = turn;
-    const { attemptId } = claim;
-    await holdThread(
-      turn,
-      (async () => {
-        try {
-          if (shutdown.aborted) {
-            queueWait.finish('unknown');
-            return;
-          }
-          const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-          const current = await getTurnMetadata(history, turnId).catch(() => null);
-          if (current !== null && isTurnTerminalStatus(current.status)) {
-            queueWait.finish('cancelled');
-            interruptRequested.delete(turnId);
-            await updateWorkerAttemptOffMain(dataRoot, {
-              kind: 'close',
-              attemptId,
-              terminalCause: 'cancelled_before_launch',
-              admissionStatus: 'cancelled',
-            }).catch(() => {});
-            return;
-          }
-          if (interruptRequested.has(turnId)) {
-            queueWait.finish('cancelled');
-            interruptRequested.delete(turnId);
-            await updateWorkerAttemptOffMain(dataRoot, {
-              kind: 'close',
-              attemptId,
-              terminalCause: 'interrupted_before_launch',
-              admissionStatus: 'cancelled',
-            }).catch(() => {});
-            await safeEndTurn(workspaceId, turnId, {
-              outcome: 'cancelled',
-              completedAt: new Date().toISOString(),
-              error: { code: 'turn_interrupted', message: 'Turn was cancelled before launch.' },
-              requestId: start.requestId,
-            });
-            return;
-          }
-          queueWait.finish('failure');
-          logRedactedErrorCause('worker_host_capacity_read_failed', error, {
-            workspaceId,
-            turnId,
-            attemptId,
-          });
-          await updateWorkerAttemptOffMain(dataRoot, {
-            kind: 'close',
-            attemptId,
-            terminalCause,
-          }).catch(() => {});
-          await safeEndTurn(workspaceId, turnId, {
-            outcome: 'failed',
-            completedAt: new Date().toISOString(),
-            error: {
-              code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
-              message: errorMessageOf(error, 'Host desired-object capacity could not be read.'),
-            },
-            requestId: start.requestId,
-          });
-        } finally {
-          queueWait.finish('unknown');
-          clearStartWait(turnId);
-          leavePlacementQueue(turnId);
-          interruptRequested.delete(turnId);
-        }
-      })()
-    );
-  }
-
-  /**
    * Waits a moment for the storage that the earlier Turn of a Thread still gives back, and tells whether
    * the caller may look again. A Turn ends for its reader before its storage is free.
    */
@@ -3232,23 +3171,23 @@ export function createWorkerTurnRunner(deps: {
       if (await isTurnClosed()) {
         job.queueWait.finish('cancelled');
         interruptRequested.delete(turnId);
-        await updateWorkerAttemptOffMain(dataRoot, {
+        await closeUnplacedAttempt(turn, {
           kind: 'close',
           attemptId,
           terminalCause: 'cancelled_before_launch',
           admissionStatus: 'cancelled',
-        }).catch(() => {});
+        });
         return true;
       }
       if (interruptRequested.has(turnId)) {
         job.queueWait.finish('cancelled');
         interruptRequested.delete(turnId);
-        await updateWorkerAttemptOffMain(dataRoot, {
+        await closeUnplacedAttempt(turn, {
           kind: 'close',
           attemptId,
           terminalCause: 'interrupted_before_launch',
           admissionStatus: 'cancelled',
-        }).catch(() => {});
+        });
         await safeEndTurn(workspaceId, turnId, {
           outcome: 'cancelled',
           completedAt: new Date().toISOString(),
@@ -3319,14 +3258,14 @@ export function createWorkerTurnRunner(deps: {
         job.queueWait.finish('rejected');
         // Preserve an accepted Automation occurrence's 'admitted' reservation so automation.history
         // retains the acceptance and terminal failed Turn link rather than projecting pending (9f9083994 A2).
-        await updateWorkerAttemptOffMain(dataRoot, {
+        await closeUnplacedAttempt(turn, {
           kind: 'close',
           attemptId,
           terminalCause: 'authority_denied',
           ...(storedTurn.triggerActor.kind === 'automation'
             ? {}
             : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
-        }).catch(() => {});
+        });
         await safeEndTurn(workspaceId, turnId, {
           outcome: 'failed',
           completedAt: new Date().toISOString(),
@@ -3346,11 +3285,11 @@ export function createWorkerTurnRunner(deps: {
       }
       if (permission.kind === 'allowed') return false;
       job.queueWait.finish('failure');
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'authority_unavailable',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3416,11 +3355,11 @@ export function createWorkerTurnRunner(deps: {
     );
     if (!('id' in agent)) {
       job.queueWait.finish('rejected');
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'agent_not_found',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3458,11 +3397,11 @@ export function createWorkerTurnRunner(deps: {
       job.queueWait.finish('rejected');
       const message =
         diagnostics.map((d) => d.message).join(' ') || 'Agent setup could not be resolved.';
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'agent_not_ready',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3493,11 +3432,11 @@ export function createWorkerTurnRunner(deps: {
     const imageDigest = pinnedDigest ?? imageEnv?.defaults?.imageDigest ?? null;
     if (!imageDigest || !imageEnv?.defaults) {
       job.queueWait.finish('rejected');
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'worker_environment_not_prepared',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3536,11 +3475,11 @@ export function createWorkerTurnRunner(deps: {
         turnId,
         attemptId,
       });
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'host_capacity_unavailable',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3631,11 +3570,11 @@ export function createWorkerTurnRunner(deps: {
         candidate.environmentDefaults.defaultsDigest !== expectedDefaultsDigest ||
         !candidate.layout
       ) {
-        await updateWorkerAttemptOffMain(dataRoot, {
+        await closeUnplacedAttempt(turn, {
           kind: 'close',
           attemptId,
           terminalCause: 'image_mismatch',
-        }).catch(() => {});
+        });
         await safeEndTurn(workspaceId, turnId, {
           outcome: 'failed',
           completedAt: new Date().toISOString(),
@@ -3680,11 +3619,11 @@ export function createWorkerTurnRunner(deps: {
         if (error instanceof TurnEndedBeforePlacementError) return null;
         if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return null;
         logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
-        await updateWorkerAttemptOffMain(dataRoot, {
+        await closeUnplacedAttempt(turn, {
           kind: 'close',
           attemptId,
           terminalCause: 'image_inspect_failed',
-        }).catch(() => {});
+        });
         await safeEndTurn(workspaceId, turnId, {
           outcome: 'failed',
           completedAt: new Date().toISOString(),
@@ -3764,11 +3703,11 @@ export function createWorkerTurnRunner(deps: {
       clearActiveWaitReason(turnId, 'earlier_worker_ending');
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
       logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'work_place_refused',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3845,11 +3784,11 @@ export function createWorkerTurnRunner(deps: {
       );
     } catch (error) {
       if (shutdown.aborted) return;
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'package_build_failed',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3887,11 +3826,11 @@ export function createWorkerTurnRunner(deps: {
         launchId,
         packageSnapshotId,
       });
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'aep_snapshot_write_failed',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -3921,11 +3860,11 @@ export function createWorkerTurnRunner(deps: {
     } catch (error) {
       if (shutdown.aborted) return;
       logRedactedErrorCause('worker_directory_closed', error, { workspaceId, turnId, launchId });
-      await updateWorkerAttemptOffMain(dataRoot, {
+      await closeUnplacedAttempt(turn, {
         kind: 'close',
         attemptId,
         terminalCause: 'work_place_refused',
-      }).catch(() => {});
+      });
       await safeEndTurn(workspaceId, turnId, {
         outcome: 'failed',
         completedAt: new Date().toISOString(),
@@ -4087,6 +4026,7 @@ export function createWorkerTurnRunner(deps: {
       rejectedParticipantId: string,
       wasInActiveTurnIds: boolean
     ): Promise<void> => {
+      refusedJoinerTurnIds.add(turnId);
       if (wasInActiveTurnIds) {
         target.activeTurnIds.delete(turnId);
       }
@@ -4291,6 +4231,11 @@ export function createWorkerTurnRunner(deps: {
             attemptId,
           });
         }
+        await closeUnplacedAttempt(turn, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'worker_placement_unavailable',
+        });
         return false;
       }
     };
@@ -4578,11 +4523,11 @@ export function createWorkerTurnRunner(deps: {
               if (preT1Permission.kind === 'stopped' || preT1TurnEnded) {
                 if (await closeIfTurnAlreadyEnded()) return;
                 if (!shutdown.aborted) {
-                  await updateWorkerAttemptOffMain(dataRoot, {
+                  await closeUnplacedAttempt(turn, {
                     kind: 'close',
                     attemptId,
                     terminalCause: 'worker_deadline_exceeded',
-                  }).catch(() => {});
+                  });
                   await safeEndTurn(workspaceId, turnId, {
                     outcome: 'failed',
                     completedAt: new Date().toISOString(),
@@ -4602,7 +4547,7 @@ export function createWorkerTurnRunner(deps: {
               ) {
                 if (await closeIfTurnAlreadyEnded()) return;
                 const unavailable = preT1Permission.kind === 'unavailable';
-                await updateWorkerAttemptOffMain(dataRoot, {
+                await closeUnplacedAttempt(turn, {
                   kind: 'close',
                   attemptId,
                   terminalCause: unavailable
@@ -4616,7 +4561,7 @@ export function createWorkerTurnRunner(deps: {
                         admissionStatus: 'denied' as const,
                         denialReason: 'authority-denied' as const,
                       }),
-                }).catch(() => {});
+                });
                 await safeEndTurn(workspaceId, turnId, {
                   outcome: 'failed',
                   completedAt: new Date().toISOString(),
@@ -4747,11 +4692,11 @@ export function createWorkerTurnRunner(deps: {
           clearActiveWaitReason(turnId, 'earlier_worker_ending');
           if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
           logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
-          await updateWorkerAttemptOffMain(dataRoot, {
+          await closeUnplacedAttempt(turn, {
             kind: 'close',
             attemptId,
             terminalCause: 'work_place_refused',
-          }).catch(() => {});
+          });
           await safeEndTurn(workspaceId, turnId, {
             outcome: 'failed',
             completedAt: new Date().toISOString(),
@@ -4918,11 +4863,11 @@ export function createWorkerTurnRunner(deps: {
             continue;
           }
           logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
-          await updateWorkerAttemptOffMain(dataRoot, {
+          await closeUnplacedAttempt(turn, {
             kind: 'close',
             attemptId,
             terminalCause: 'storage_reservation_failed',
-          }).catch(() => {});
+          });
           await safeEndTurn(workspaceId, turnId, {
             outcome: 'failed',
             completedAt: new Date().toISOString(),
@@ -6732,7 +6677,7 @@ export function createWorkerTurnRunner(deps: {
         pumpBlockedByCapacity = false;
         const unchecked = queue.find(needsOfflineCheck);
         if (unchecked) {
-          await runJob(unchecked, true);
+          await runJob(unchecked, () => executeJob(unchecked, true));
           continue;
         }
         await Promise.race([
@@ -6757,9 +6702,14 @@ export function createWorkerTurnRunner(deps: {
         }
         pumpBlockedByCapacity = false;
         const broken = queue.shift();
-        if (broken) {
-          void failJobBeforeLaunch(broken, error, 'host_capacity_unavailable');
-        }
+        if (broken)
+          startJob(broken, () =>
+            endFailedStart(broken, error, {
+              kind: 'close',
+              attemptId: broken.claim.attemptId,
+              terminalCause: 'host_capacity_unavailable',
+            })
+          );
         for (const [turnId, wake] of [...readyForV1Waiters]) {
           readyForV1Waiters.delete(turnId);
           wake();
@@ -6859,49 +6809,116 @@ export function createWorkerTurnRunner(deps: {
       pumpBlockedByCapacity = false;
       preparingTurnIds.add(next.turn.turnId);
       lastPrepLaunchedAt = Date.now();
-      const jobPromise = runJob(next, false).finally(() => placingJobs.delete(jobPromise));
-      placingJobs.add(jobPromise);
+      startJob(next, () => executeJob(next, false));
     }
   }
 
-  async function runJob(job: QueuedWorkerJob, offline: boolean): Promise<void> {
+  type JobStart = () => Promise<'waiting' | undefined>;
+
+  function startJob(job: QueuedWorkerJob, start: JobStart): void {
+    const jobPromise = runJob(job, start).finally(() => placingJobs.delete(jobPromise));
+    placingJobs.add(jobPromise);
+  }
+
+  /** Every Turn that leaves the queue comes through here, and has a run or a stored ending after it. */
+  async function runJob(job: QueuedWorkerJob, start: JobStart): Promise<void> {
     const { turn, queueWait } = job;
     const position = job === queue[0] ? 'head' : 'behind';
     let outcome: 'waiting' | undefined;
     try {
       outcome = await holdThread(
         turn,
-        queueWait.runInDispatchContext(() => executeJob(job, offline))
+        queueWait.runInDispatchContext(start).catch((error) =>
+          // The attempt can have been replaced meanwhile. This closes the open one, if no Host took it.
+          endFailedStart(job, error, {
+            kind: 'close-cancelled-queued',
+            workspaceId: turn.workspaceId,
+            threadId: turn.threadId,
+            turnId: turn.turnId,
+            terminalCause: 'worker_preparation_failed',
+          })
+        )
       );
-    } catch (error) {
-      queueWait.finish(shutdown.aborted ? 'unknown' : 'failure');
-      if (!shutdown.aborted) {
-        logRedactedErrorCause('worker_turn_pump_error', error, {
-          workspaceId: turn.workspaceId,
-          turnId: turn.turnId,
-        });
+    } finally {
+      preparingTurnIds.delete(turn.turnId);
+      readyForV1Waiters.delete(turn.turnId);
+      storageReleaseTurnIds.delete(turn.turnId);
+      refusedJoinerTurnIds.delete(turn.turnId);
+      endRun(turn.turnId);
+      if (outcome !== 'waiting') {
+        const index = queue.indexOf(job);
+        if (index >= 0) queue.splice(index, 1);
+        queueWait.finish('unknown');
+        clearStartWait(turn.turnId);
+        leavePlacementQueue(turn.turnId);
+        interruptRequested.delete(turn.turnId);
+        // A job can end without knowing that its reservation was stored. The next look gives that back.
+        scheduleReconcileRetry();
       }
     }
-    preparingTurnIds.delete(turn.turnId);
-    readyForV1Waiters.delete(turn.turnId);
-    storageReleaseTurnIds.delete(turn.turnId);
-    endRun(turn.turnId);
     if (outcome === 'waiting') {
       offlineSetup.set(job, position);
       // A stop during setup aborted the check, rather than removing its queue entry twice.
       if (interruptRequested.has(turn.turnId)) await stopTurn(turn);
-      return;
     }
-    if (offline) {
-      const index = queue.indexOf(job);
-      if (index >= 0) queue.splice(index, 1);
+  }
+
+  /**
+   * Closes the attempt of a Turn that has no Sandbox, and tells whether it is closed. An open attempt
+   * keeps its Thread from other work, and nobody looks at it again after the Turn has ended.
+   * A Sandbox that refused the Turn can still hold it. Its release then closes the attempt.
+   */
+  async function closeUnplacedAttempt(
+    { workspaceId, turnId }: AdmittedTurn,
+    close: Parameters<typeof updateWorkerAttemptOffMain>[1]
+  ): Promise<boolean> {
+    try {
+      await untilStored(
+        async () => {
+          if (refusedJoinerTurnIds.has(turnId)) {
+            const sandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown);
+            const isHeld = (one: OpenExecutionSandboxMember) =>
+              'attemptId' in close ? one.attemptId === close.attemptId : one.turnId === turnId;
+            if (sandboxes.flatMap(membersHeldBy).some(isHeld)) return;
+          }
+          await updateWorkerAttemptOffMain(dataRoot, close);
+        },
+        (failure) => refusalOf(failure) !== null,
+        { signal: shutdown }
+      );
+      return true;
+    } catch (failure) {
+      logRedactedErrorCause('worker_attempt_close_failed', failure, { workspaceId, turnId });
+      return false;
     }
-    queueWait.finish('unknown');
-    clearStartWait(turn.turnId);
-    leavePlacementQueue(turn.turnId);
-    interruptRequested.delete(turn.turnId);
-    // A job can end without knowing that its reservation was stored. The next look gives that back.
-    scheduleReconcileRetry();
+  }
+
+  /** Ends a Turn whose start failed before it placed anything. */
+  async function endFailedStart(
+    job: QueuedWorkerJob,
+    error: unknown,
+    close: Parameters<typeof updateWorkerAttemptOffMain>[1]
+  ): Promise<undefined> {
+    job.queueWait.finish(shutdown.aborted ? 'unknown' : 'failure');
+    if (shutdown.aborted) return;
+    const { workspaceId, turnId } = job.turn;
+    logRedactedErrorCause('worker_turn_pump_error', error, { workspaceId, turnId });
+    const isClosed = await closeUnplacedAttempt(job.turn, close);
+    // The next Core finds the attempt open, and takes this Turn up again.
+    if (!isClosed && shutdown.aborted) return;
+    await safeEndTurn(workspaceId, turnId, {
+      outcome: 'failed',
+      completedAt: new Date().toISOString(),
+      error:
+        error instanceof OperationError
+          ? { code: error.code, message: error.message }
+          : {
+              code: 'worker_preparation_failed',
+              message:
+                'Core could not start the Worker. The log of the server has the cause. Try again.',
+            },
+      requestId: job.start.requestId,
+    });
   }
 
   const turnExecution: TurnExecution = {
@@ -7032,12 +7049,12 @@ export function createWorkerTurnRunner(deps: {
       interruptRequested.delete(turn.turnId);
       if (removed) {
         removed.queueWait.finish('cancelled');
-        await updateWorkerAttemptOffMain(dataRoot, {
+        await closeUnplacedAttempt(turn, {
           kind: 'close',
           attemptId: removed.claim.attemptId,
           terminalCause: 'interrupted_before_launch',
           admissionStatus: 'cancelled',
-        }).catch(() => {});
+        });
         await safeEndTurn(turn.workspaceId, turn.turnId, {
           outcome: 'interrupted',
           completedAt: new Date().toISOString(),
@@ -7071,17 +7088,13 @@ export function createWorkerTurnRunner(deps: {
 
     // Case 3: Not tracked in memory — close any open queued scheduler admission/attempt immediately
     // and seal if still open in History (A6).
-    await updateWorkerAttemptOffMain(
-      dataRoot,
-      {
-        kind: 'close-cancelled-queued',
-        workspaceId: turn.workspaceId,
-        threadId: turn.threadId,
-        turnId: turn.turnId,
-        terminalCause: 'cancelled_before_launch',
-      },
-      shutdown
-    ).catch(() => {});
+    await closeUnplacedAttempt(turn, {
+      kind: 'close-cancelled-queued',
+      workspaceId: turn.workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.turnId,
+      terminalCause: 'cancelled_before_launch',
+    });
     const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
     const meta = await getTurnMetadata(history, turn.turnId).catch(() => null);
     if (meta && !isTurnTerminalStatus(meta.status)) {
@@ -7335,9 +7348,10 @@ export function createWorkerTurnRunner(deps: {
 
     async recover() {
       // Never swallow storage inventory failures as empty (A4).
-      const [openAttempts, openSandboxes] = await Promise.all([
+      const [openAttempts, openSandboxes, stoppedSandboxes] = await Promise.all([
         listOpenWorkerAttemptsOffMain(dataRoot, shutdown),
         listOpenExecutionSandboxesOffMain(dataRoot, shutdown),
+        listUnsettledStoppedSandboxesOffMain(dataRoot, shutdown),
       ]);
       // Preserve ordered effective-attempt selection per Turn using the single shared busy predicate.
       const attemptByTurnId = new Map<string, (typeof openAttempts)[number]>();
@@ -7346,6 +7360,8 @@ export function createWorkerTurnRunner(deps: {
         attemptByTurnId.set(openAttempt.turnId, openAttempt);
       }
       const sandboxTurnIds = new Set(openSandboxes.flatMap(turnsOf));
+      // A launch goes into one Sandbox only, so an attempt that was in a stopped one cannot start again.
+      const stoppedAttemptIds = new Set(stoppedSandboxes.map((stopped) => stopped.attemptId));
 
       await recoverWorkspaces(
         dataRoot,
@@ -7365,7 +7381,8 @@ export function createWorkerTurnRunner(deps: {
             const launched =
               row.status !== 'Queued' ||
               attempt?.disposition === 'accepted' ||
-              sandboxTurnIds.has(row.turnId);
+              sandboxTurnIds.has(row.turnId) ||
+              (attempt !== undefined && stoppedAttemptIds.has(attempt.attemptId));
             if (launched && attempt?.disposition === 'not_accepted') {
               // The Worker never got its Turn. Core may have stopped before the Host made a Sandbox,
               // so this ending does not name a package.
@@ -7631,6 +7648,26 @@ export function createWorkerTurnRunner(deps: {
             shutdown
           );
         }
+      }
+      // An attempt that no Worker got can outlive its Turn. Without a Sandbox nobody else closes it.
+      const withSandbox = new Set([
+        ...postTurnSandboxes.flatMap(membersHeldBy).map((member) => member.attemptId),
+        ...stoppedAttemptIds,
+      ]);
+      for (const { workspaceId, threadId, turnId, attemptId, disposition } of inOrder) {
+        if (disposition !== 'not_accepted' || withSandbox.has(attemptId)) continue;
+        const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+        const turn = await getTurnMetadata(history, turnId).catch(() => null);
+        if (!turn || !isTurnTerminalStatus(turn.status)) continue;
+        const ended = { workspaceId, threadId, turnId };
+        void holdThread(
+          ended,
+          closeUnplacedAttempt(ended, {
+            kind: 'close',
+            attemptId,
+            terminalCause: 'turn_already_ended',
+          })
+        );
       }
       await withdrawClosedSandboxDesiredObjectsOffMain(dataRoot, undefined, {
         signal: shutdown,

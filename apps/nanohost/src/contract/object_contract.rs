@@ -349,7 +349,7 @@ pub enum HostTransferObjectSpec {
     },
 }
 
-/// Kernel-attested health reported on every `Sync` (only `healthy` renews H1 lease).
+/// Kernel-attested health reported on every `Sync` (only `healthy` renews the time that Core waits for this Host).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HostHealthStatus {

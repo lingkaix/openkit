@@ -342,7 +342,8 @@ export interface UnsettledStoppedSandboxItem {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
-  readonly backendState: string;
+  /** Null for a joiner that was refused before its start. */
+  readonly backendState: string | null;
   readonly attemptPhase: 'open' | 'closing' | 'closed' | null;
   readonly hasCoverage: boolean;
 }
@@ -5996,7 +5997,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly workspaceId: string;
         readonly threadId: string;
         readonly turnId: string;
-        readonly backendState: string;
+        readonly backendState: string | null;
         readonly hasCoverage: number;
       }>(
         `SELECT s.sandbox_runtime_id AS sandboxRuntimeId,
@@ -6011,7 +6012,18 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                   WHERE c.physical_key = s.sandbox_runtime_id AND c.member_key = 'original'
                 ) AS hasCoverage
          FROM sandbox_runtime_records s
-         JOIN worker_backend_sessions b ON b.sandbox_binding_ref = s.sandbox_binding_ref
+         JOIN (
+           SELECT sandbox_binding_ref, attempt_id, workspace_id, thread_id, turn_id, state
+           FROM worker_backend_sessions
+           UNION ALL
+           -- A joiner that was refused before its start never got a backend session.
+           SELECT r.sandbox_binding_ref, p.attempt_id, p.workspace_id, p.thread_id, p.turn_id, NULL
+           FROM sandbox_participants p
+           JOIN sandbox_runtime_records r ON r.sandbox_runtime_id = p.sandbox_incarnation
+           WHERE NOT EXISTS (
+             SELECT 1 FROM worker_backend_sessions own WHERE own.attempt_id = p.attempt_id
+           )
+         ) b ON b.sandbox_binding_ref = s.sandbox_binding_ref
          WHERE s.lifecycle_state = 'stopped'
          ORDER BY s.updated_at ASC, b.attempt_id ASC`
       );
@@ -6023,7 +6035,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         );
         const attemptPhase = attempt?.phase ?? null;
         if (
-          row.backendState !== 'cleaned' ||
+          (row.backendState !== null && row.backendState !== 'cleaned') ||
           (attemptPhase !== null && attemptPhase !== 'closed')
         ) {
           items.push({

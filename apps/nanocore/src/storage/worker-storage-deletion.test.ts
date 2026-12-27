@@ -1165,7 +1165,6 @@ describe('The deletion of a Worker storage', () => {
           readStoragePurgeProof: async () => null,
         },
         readCurrentReadiness: () => null,
-        renewHostLease: () => {},
       } as unknown as HostsCoreModule,
       {
         dispatcher: {} as never,
@@ -1602,7 +1601,7 @@ describe('The deletion of a Worker storage', () => {
       readFallbackTargetId: () => targetId,
       readNativeStorage: () => undefined,
       readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
-      onHealthySync: () => {},
+      onReport: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
     });
@@ -1685,7 +1684,7 @@ describe('The deletion of a Worker storage', () => {
       readFallbackTargetId: () => targetId,
       readNativeStorage: () => undefined,
       readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
-      onHealthySync: () => {},
+      onReport: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
     });
@@ -1735,7 +1734,6 @@ describe('The deletion of a Worker storage', () => {
         nativeStorage: { status: 'present' },
         objectExchange: replacementExchange,
         readCurrentReadiness: () => null,
-        renewHostLease: () => {},
       } as unknown as HostsCoreModule,
       {
         dispatcher: {} as never,
@@ -1795,7 +1793,7 @@ describe('The deletion of a Worker storage', () => {
       readFallbackTargetId: () => targetId,
       readNativeStorage: () => undefined,
       readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
-      onHealthySync: () => {},
+      onReport: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
     });
@@ -2063,7 +2061,7 @@ describe('The deletion of a Worker storage', () => {
       readFallbackTargetId: () => targetId,
       readNativeStorage: () => undefined,
       readCoreDb: () => ({ dataRoot: fixture.dataRoot }),
-      onHealthySync: () => {},
+      onReport: () => {},
       readSettledPreparedImage: async () => null,
       settlePreparedImage: async () => {},
     });

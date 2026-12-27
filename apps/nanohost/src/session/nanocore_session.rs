@@ -3674,7 +3674,7 @@ async fn poll_effect_command_once(
 
 /// Exchanges one complete bounded `HostObjectInventory` snapshot for the full `HostDesiredSet`.
 ///
-/// This route is the sole H1 60 s lease renewal on transport revision 5.
+/// Only the arrival of a new snapshot on this route gives the Host its 60 s in Core again; the store of Core can be slower.
 pub(super) async fn exchange_objects_inner(
     authority: &str,
     sender: &SessionSender,

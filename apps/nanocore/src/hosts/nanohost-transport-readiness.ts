@@ -33,7 +33,7 @@ import {
 } from './nanohost-transport-session.js';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
-/** How long Core waits for a silent Host. The Host has its own limit; `tests/nanohost-core-time-limits.test.mjs` compares the two. */
+/** How long Core waits for the next report of a Host. The Host has its own limit; `tests/nanohost-core-time-limits.test.mjs` compares the two. */
 export const DEFAULT_HOST_LEASE_TTL_MS = 60_000;
 const HOST_LEASE_FAILURE_RETRY_MS = 1_000;
 // Shared budget across the readiness write and durable verification read (< 20 s Host CORE_ANSWER_LIMIT).
@@ -74,7 +74,14 @@ export interface NanoHostTransportReadinessController {
   readHostLease(
     targetId: string
   ): { readonly physicalEpoch: string; readonly loss: AbortSignal } | undefined;
-  renewHostLease(targetId: string, physicalEpoch: string): void;
+  /**
+   * Counts one report of the Host at the moment in which it arrives. Only a healthy report that is newer
+   * than every earlier one on its connection gives the Host more time, and it gives nothing else.
+   */
+  reportArrived(
+    physicalConnection: object,
+    report: { readonly seq: number; readonly healthy: boolean }
+  ): void;
   stop(): void;
 }
 
@@ -117,6 +124,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
 }): NanoHostTransportReadinessController {
   const claimedReadyConnections = new WeakSet<object>();
   const readyByConnection = new WeakMap<object, NanoHostLiveReadiness>();
+  const latestReportSeq = new WeakMap<object, number>();
   const hostLeaseTtlMs = input.hostLeaseTtlMs ?? DEFAULT_HOST_LEASE_TTL_MS;
   let currentReadiness: NanoHostLiveReadiness | null = null;
   let hadReadySession = false;
@@ -124,6 +132,10 @@ export function registerNanoHostTransportReadinessRoute(input: {
   let hostLease: HostLease | null = null;
   let hostLeaseTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+
+  /** Whether the time of this Epoch is over, also while its loss is not stored yet. */
+  const wasSilentTooLong = (physicalEpoch: string): boolean =>
+    hostLease?.physicalEpoch === physicalEpoch && performance.now() >= hostLease.deadline;
 
   const scheduleHostLeaseTimer = (lease: HostLease, delayMs: number): void => {
     if (stopped) return;
@@ -576,6 +588,7 @@ export function registerNanoHostTransportReadinessRoute(input: {
           input.sessionAuthority.lastDisconnectedAtMs?.() ?? performance.now();
         return null;
       }
+      if (wasSilentTooLong(currentReadiness.physicalEpoch)) return null;
       return currentReadiness;
     },
     readLastDisconnectedAtMs: () => {
@@ -597,23 +610,27 @@ export function registerNanoHostTransportReadinessRoute(input: {
       const readiness = readyByConnection.get(physicalConnection);
       if (!readiness) return null;
       if (!input.sessionAuthority.mayCarryWork(physicalConnection)) return null;
+      if (wasSilentTooLong(readiness.physicalEpoch)) return null;
       return readiness;
     },
     readHostLease: (targetId) => {
       if (!hostLease || hostLease.targetId !== targetId) return undefined;
       return { physicalEpoch: hostLease.physicalEpoch, loss: hostLease.loss.signal };
     },
-    renewHostLease: (targetId, physicalEpoch) => {
+    reportArrived: (physicalConnection, { seq, healthy }) => {
+      if (seq <= (latestReportSeq.get(physicalConnection) ?? 0)) return;
+      latestReportSeq.set(physicalConnection, seq);
+      const { physicalEpoch } = readyByConnection.get(physicalConnection) ?? {};
       if (
+        !healthy ||
         stopped ||
         !hostLease ||
-        hostLease.targetId !== targetId ||
         hostLease.physicalEpoch !== physicalEpoch ||
-        hostLease.loss.signal.aborted
+        wasSilentTooLong(hostLease.physicalEpoch)
       ) {
         return;
       }
-      armHostLease(hostLease, physicalEpoch, hostLease.loss);
+      armHostLease(hostLease, hostLease.physicalEpoch, hostLease.loss);
     },
     stop: () => {
       stopped = true;

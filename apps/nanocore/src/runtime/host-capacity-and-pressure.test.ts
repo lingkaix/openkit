@@ -280,7 +280,7 @@ async function setupCapacityAndPressureRunner(options: {
     readFallbackTargetId: () => target.targetId,
     readNativeStorage: () => undefined,
     readCoreDb: () => ({ dataRoot }),
-    onHealthySync: () => {},
+    onReport: () => {},
     readSettledPreparedImage: async () => null,
     settlePreparedImage: async () => {},
   });

@@ -434,7 +434,6 @@ async function setupDrainScanRunner() {
     hosts: {
       readCurrentReadiness: () => readiness,
       watchEpochEnd: () => () => {},
-      renewHostLease: () => {},
       objectExchange: {
         waitForSessionReady: async () => {},
         startSandboxObject: async (req: { readonly spec: HostSandboxObjectSpec }) => {
