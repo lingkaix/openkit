@@ -126,6 +126,7 @@ async fn session_answered_with(
     let admission_response = response.await.unwrap().into_body();
     let session = EstablishedOuterSession {
         generation: 1,
+        effective_slot_count: 1,
         sender,
         _admission_request: admission_request,
         _admission_response: admission_response,

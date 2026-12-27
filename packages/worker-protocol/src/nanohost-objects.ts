@@ -2,10 +2,18 @@ import { HOST_OBJECT_BLOB_MAX_BYTES } from '@openkit/protocol';
 import { z } from 'zod';
 
 /** Maximum serialized UTF-8 byte length for one bounded Host desired-set or inventory snapshot (R2). */
-export const NANOHOST_OBJECT_EXCHANGE_MAX_BYTES = 512 * 1024;
+export const NANOHOST_OBJECT_EXCHANGE_MAX_BYTES = 1024 * 1024;
 
 /** Maximum desired objects in one Host snapshot; exceeding this is a typed error, not paging (R2). */
-export const NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS = 64;
+export const NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS = 256;
+
+/** Objects budgeted per concurrent Sandbox (active Sandbox, closing predecessor, transfer, storage/image). */
+export const NANOHOST_OBJECTS_PER_SANDBOX_BUDGET = 4;
+
+/** Maximum concurrent Sandboxes derived from the single-snapshot object bound. */
+export const NANOHOST_MAX_SANDBOX_SLOTS = Math.floor(
+  NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS / NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
+);
 
 /** Maximum interval between periodic Host snapshot exchanges; also the sole lease renewal (R2). */
 export const NANOHOST_OBJECT_EXCHANGE_INTERVAL_MS = 5_000;

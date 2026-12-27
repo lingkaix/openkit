@@ -187,6 +187,10 @@ pub struct EpochIncarnationBindings {
     pub admitted_slots: BTreeMap<String, SandboxIncarnation>,
     /// Configured physical slot capacity (0 or 1 defaults to 1).
     pub(super) max_slots: usize,
+    /// Machine-derived default Sandbox count when Core does not set `nanohost.maxSandboxes`.
+    pub(super) default_slots: usize,
+    /// Machine-derived upper bound for concurrent Sandboxes on this Host.
+    pub(super) machine_max_sandboxes: usize,
     #[cfg(test)]
     pub(super) stopped: BTreeMap<String, SandboxIncarnation>,
 }

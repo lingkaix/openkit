@@ -20,7 +20,9 @@ mod staging;
 pub(crate) mod test_points;
 
 // --- Kernel outcome vocabulary (HostKernel / KernelEvent / KernelAction stay sealed) ---
-pub(crate) use kernel::{ExactStopProof, ExecutorOutcome, StopVerifierMintKey};
+pub(crate) use kernel::{
+    ExactStopProof, ExecutorOutcome, HostResourcePressure, StopVerifierMintKey,
+};
 
 // --- Base identity & custody handles ---
 #[cfg(test)]

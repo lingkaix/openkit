@@ -26,7 +26,7 @@ use super::capabilities::{
 use super::exec_ctx::ManualClock;
 use super::exec_ctx::{AttemptCancelHandle, Clock, EpochCancelToken, ExecCtx, OwnerBudget};
 use super::kernel::{
-    ExactStopProof, ExecutorOutcome, HostKernel, KernelAction, KernelEvent,
+    ExactStopProof, ExecutorOutcome, HostKernel, HostResourcePressure, KernelAction, KernelEvent,
     T24_DEADLINE_BEFORE_START_CAUSE,
 };
 use super::receipt_store::ReceiptIndexSnapshot;
@@ -2255,6 +2255,33 @@ impl HostControl {
         let kernel_actions = self
             .kernel
             .set_gateway_health_suspected(suspected, now_ms, &lookup);
+        let mut actions = Vec::new();
+        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+        actions
+    }
+
+    /// Updates effective Sandbox slot capacity in `HostKernel` and reschedules queued work.
+    pub fn set_max_sandbox_slots(&mut self, slots: usize, now: Instant) -> Vec<ControlAction> {
+        let now_ms = self.clock_ms_for(now);
+        let lookup = ControlKernelLookup(&self.driver_index);
+        let kernel_actions = self.kernel.set_max_sandbox_slots(slots, now_ms, &lookup);
+        let mut actions = Vec::new();
+        self.translate_kernel_actions(kernel_actions, now, &mut actions);
+        actions
+    }
+
+    /// Updates Host memory/disk pressure in `HostKernel`, holding only new Sandbox starts while
+    /// running Sandboxes, stops, and transfers continue.
+    pub fn set_host_resource_pressure(
+        &mut self,
+        pressure: HostResourcePressure,
+        now: Instant,
+    ) -> Vec<ControlAction> {
+        let now_ms = self.clock_ms_for(now);
+        let lookup = ControlKernelLookup(&self.driver_index);
+        let kernel_actions = self
+            .kernel
+            .set_host_resource_pressure(pressure, now_ms, &lookup);
         let mut actions = Vec::new();
         self.translate_kernel_actions(kernel_actions, now, &mut actions);
         actions

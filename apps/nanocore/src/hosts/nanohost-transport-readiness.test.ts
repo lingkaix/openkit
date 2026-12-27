@@ -9,6 +9,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
+import {
+  NANOHOST_MAX_SANDBOX_SLOTS,
+  NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
+  NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
+} from '@openkit/worker-protocol';
 import { Hono } from 'hono';
 import { expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
@@ -31,6 +36,7 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from './nanohost-transport-session.js';
 import { createOpenKitAccessTokenSecret } from './nanohost-transport-token.js';
+import { freezePlainEntryValue } from './nanohost-transport-utils.js';
 
 /** NanoHost checks its own limits against the same value, so the two sides cannot drift apart. */
 it('waits for a silent Host as long as the shared Host contract says', () => {
@@ -148,6 +154,7 @@ it('bounds readiness write under one 15 s deadline and returns 503 with lost pub
             freshEmpty: true,
             predecessorFenced: true,
             ready: true,
+            slotCount: 1,
             hostSequence: 1,
             liveSandboxes: [],
             liveMounts: [],
@@ -342,6 +349,7 @@ it('returns 503 (never 409) and logs ControlStoreBusyError when readiness hits l
             freshEmpty: true,
             predecessorFenced: true,
             ready: true,
+            slotCount: 1,
             hostSequence: 1,
             liveSandboxes: [],
             liveMounts: [],
@@ -457,4 +465,156 @@ it('returns 503 (never 409) and logs ControlStoreBusyError on object exchange un
       server.close((error) => (error ? reject(error) : resolve()))
     );
   }
+});
+
+it('rejects omitted, zero, or out-of-range slotCount on readiness instead of defaulting to one', async () => {
+  const app = new Hono<{ Variables: AuthVariables }>();
+  const sessionAuthority = createNanoHostTransportSessionAuthority();
+  const targetId = 'nh_ready_slot_bounds';
+  const deploymentId = allocateEntityId('dep');
+  const physicalEpoch = allocateEntityId('hepoch');
+
+  const nativeStorage: AdmittedNanoHostTransportStorage = {
+    owner: {
+      readSnapshot: async () => ({ state: 'unavailable', owner: 'nanohost', reason: 'missing' }),
+      readIngressSealed: async () => ({
+        state: 'unavailable',
+        owner: 'nanohost',
+        reason: 'missing',
+      }),
+      transport: async () => {
+        throw new Error('unexpected transport');
+      },
+      harnessLifecycle: async () => {
+        throw new Error('unexpected harness');
+      },
+      transitionRuntimeTarget: async () => {
+        throw new Error('should reject invalid slotCount before storage transition');
+      },
+    },
+    kernel: {},
+  };
+
+  const controller = registerNanoHostTransportReadinessRoute({
+    app,
+    dataRoot: join(tmpdir(), 'unused-readiness-slot-bounds'),
+    nativeStorage,
+    nanoHostConfig: {
+      bind: { host: '127.0.0.1', port: 0 },
+      credentialRef: 'nanohost-transport:test',
+      credentialSlots: {
+        A: { secretPath: '/tmp/a', companionPath: '/tmp/a.meta' },
+        B: { secretPath: '/tmp/b', companionPath: '/tmp/b.meta' },
+      },
+      deploymentId,
+      identityId: targetId,
+      rendezvousUrl: 'http://127.0.0.1:0',
+    },
+    sessionAuthority,
+  });
+
+  let captureRequest!: (request: Http2ServerRequest) => void;
+  const capturedRequest = new Promise<Http2ServerRequest>((resolve) => {
+    captureRequest = resolve;
+  });
+  const server = createServer((request, response) => {
+    captureRequest(request);
+    response.once('finish', () => {});
+  });
+  let client: ReturnType<typeof connect> | undefined;
+  try {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing test listener.');
+    client = connect(`http://127.0.0.1:${address.port}`);
+    const stream = client.request({ ':path': '/' });
+    stream.resume();
+    stream.end();
+
+    const incoming = await capturedRequest;
+    const physical = readNanoHostPhysicalConnectionContext(incoming);
+    if (!physical) throw new Error('Expected native physical connection.');
+    sessionAuthority.admit({
+      identityId: targetId,
+      targetId,
+      deploymentId,
+      connectionGeneration: 1,
+      physicalConnection: physical,
+    });
+
+    const base = {
+      physicalEpoch,
+      receiptStoreId: 'a'.repeat(64),
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+      hostSequence: 1,
+      liveSandboxes: [],
+      liveMounts: [],
+    };
+    for (const badBody of [
+      base,
+      { ...base, slotCount: 0 },
+      { ...base, slotCount: -2 },
+      { ...base, slotCount: NANOHOST_MAX_SANDBOX_SLOTS + 1 },
+      { ...base, slotCount: 4, machineMaxSandboxes: 2 },
+      { ...base, slotCount: 4, machineMaxSandboxes: NANOHOST_MAX_SANDBOX_SLOTS + 1 },
+    ]) {
+      const response = await app.request(
+        '/api/nanohost/transport/session/readiness',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(badBody),
+        },
+        { incoming }
+      );
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ code: 'nanohost_readiness_rejected' });
+    }
+  } finally {
+    controller.stop();
+    client?.destroy();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve()))
+    );
+  }
+});
+
+it('accepts full 512-entry inventory key count and exact maxSnapshotBytes while rejecting one byte over', () => {
+  const fullInventory = {
+    schemaVersion: 1,
+    session: {
+      physicalEpoch: allocateEntityId('hepoch'),
+      connectionGeneration: 1,
+      receiptStoreId: 'a'.repeat(64),
+    },
+    seq: 1,
+    appliedRevision: 1,
+    health: { status: 'healthy', ownerReviewLagMs: 0 },
+    objects: Array.from({ length: NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS * 2 }, (_, index) => ({
+      id: `obj_${index}`,
+      kind: 'sandbox',
+      phase: 'running',
+      attempt: 1,
+      facts: {
+        requestId: `sha256:${'a'.repeat(64)}`,
+        state: 'created',
+        bridgeOpen: true,
+        outcomeDigest: `sha256:${'b'.repeat(64)}`,
+      },
+    })),
+  };
+  expect(freezePlainEntryValue(fullInventory).objects).toHaveLength(
+    NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS * 2
+  );
+  const atBound = new Uint8Array(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES);
+  expect(
+    freezePlainEntryValue(atBound, { maxByteLength: NANOHOST_OBJECT_EXCHANGE_MAX_BYTES }).byteLength
+  ).toBe(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES);
+  const aboveBound = new Uint8Array(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES + 1);
+  expect(() =>
+    freezePlainEntryValue(aboveBound, { maxByteLength: NANOHOST_OBJECT_EXCHANGE_MAX_BYTES })
+  ).toThrow();
 });

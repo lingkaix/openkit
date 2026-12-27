@@ -65,7 +65,7 @@ afterAll(async () => {
 async function setupSeededRunner(options: {
   readonly waitForSessionReady: (signal?: AbortSignal) => Promise<void>;
   readonly inspectImage: () => Promise<void>;
-  readonly slotCount?: 1 | 2;
+  readonly slotCount?: number;
   readonly disconnected?: boolean;
 }) {
   seed.needHost();
@@ -126,7 +126,7 @@ async function setupSeededRunner(options: {
     physicalEpoch,
     receiptStoreId,
     connectionGeneration,
-    transportRevision: 5,
+    transportRevision: 6,
     readySince: now,
     maxSlots: slotCount,
     supportedFeatures: [],

@@ -27,6 +27,11 @@ import {
   type StorageReadTx,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import {
+  readConfiguredSlotCountOnHost,
+  readOpenSandboxIdsOnHost,
+  readReservedSandboxIdsForBudget,
+} from '../storage/lifecycle-bindings-execution.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { coreTarget, nanohostTarget } from '../storage/workspace-target.js';
@@ -42,8 +47,10 @@ import {
 } from './nanohost-desired-objects-codecs.js';
 import {
   applyNanoHostDesiredObjectsMutation,
+  computeNanoHostCapacityProjection,
   type DesiredObjectFacts,
   type HostDesiredSyncObligationHooks,
+  type NanoHostCapacityProjection,
   readHostNativeHandoffOutboxRow,
   readNanoHostDesiredObject,
   readNanoHostDesiredSet,
@@ -221,11 +228,19 @@ function mapDesiredObjectsRefusal(error: unknown, check: string): never {
     )
       ? (error.code as ApprovedStorageRefusalCode)
       : 'nanohost_object_protocol_fault';
+    const refusalCheck =
+      error.boundKind === 'single_object_too_large'
+        ? 'single-object-too-large'
+        : error.boundKind === 'snapshot_bytes'
+          ? 'snapshot-bytes-full'
+          : error.boundKind === 'object_count'
+            ? 'object-budget-full'
+            : check;
     throw new StorageOperationRefusalError(
       code,
       {
         owner: 'Hosts',
-        check,
+        check: refusalCheck,
         stage: 'handler',
       },
       { cause: error }
@@ -490,6 +505,8 @@ function createOffMainObligationHooks(
   return {
     readAuthoritativeReadyFacts: (targetId) =>
       readAuthoritativeReadyFromNanoHost(ownerTx, targetId, pinnedReady),
+    readReservedSandboxIds: (targetId) =>
+      ownerTx ? readReservedSandboxIdsForBudget(ownerTx, targetId) : [],
     verifyPhysicalEpochReplacementFence: (input) =>
       verifyEpochReplacementFenceInNanoHost(ownerTx, input),
     // There is no durable operator attestation owner; an asserted reference proves nothing.
@@ -819,6 +836,50 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
         return readNanoHostDesiredSet(ctx.tx, input.targetId);
       } catch (error) {
         mapDesiredObjectsRefusal(error, 'hosts.desired-objects.set');
+      }
+    },
+  },
+
+  readCapacityProjection: {
+    kind: 'read',
+    op: 'hosts.desired-objects.capacity-projection',
+    families: ['core'],
+    readsOwnerOf: () => ({ scope: 'nanohost' }),
+    validateInput: (payload: unknown): { readonly targetId: string } => {
+      const parsed = z.strictObject({ targetId: z.string().min(1) }).safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Hosts',
+          check: 'hosts.desired-objects.capacity-projection',
+          stage: 'validate',
+        });
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (): StorageAuthorityDecision<StorageCaller> => ({
+      allowed: true,
+      grant: CORE_CALLER,
+    }),
+    validateOutput: (value: unknown) => value as NanoHostCapacityProjection,
+    handler: (ctx, input: { readonly targetId: string }) => {
+      try {
+        const slotCount = ctx.ownerTx
+          ? readConfiguredSlotCountOnHost(ctx.ownerTx, input.targetId)
+          : 1;
+        const openSandboxIds = ctx.ownerTx
+          ? readOpenSandboxIdsOnHost(ctx.ownerTx, input.targetId)
+          : [];
+        const reservedSandboxIds = ctx.ownerTx
+          ? readReservedSandboxIdsForBudget(ctx.ownerTx, input.targetId)
+          : [];
+        return computeNanoHostCapacityProjection(ctx.tx, input.targetId, {
+          slotCount,
+          openSandboxIds,
+          reservedSandboxIds,
+        });
+      } catch (error) {
+        mapDesiredObjectsRefusal(error, 'hosts.desired-objects.capacity-projection');
       }
     },
   },
@@ -1453,6 +1514,22 @@ export async function readNanoHostDesiredObjectOffMain(
     coreTarget(dataRoot),
     hostsDesiredObjectsStorageOps.getDesiredObject,
     { targetId, objectId },
+    options
+  );
+}
+
+export type { NanoHostCapacityProjection };
+
+/** Reads a compact Host slot + desired-object budget projection off-Main. */
+export async function readNanoHostCapacityProjectionOffMain(
+  dataRoot: string,
+  targetId: string,
+  options?: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined }
+): Promise<NanoHostCapacityProjection> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    hostsDesiredObjectsStorageOps.readCapacityProjection,
+    { targetId },
     options
   );
 }

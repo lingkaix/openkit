@@ -1,3 +1,5 @@
+import { desiredObjectBudgetError } from '../hosts/desired-object-decide.js';
+import { readActiveDesiredObjectsForBudget } from '../hosts/nanohost-desired-objects-native.js';
 import { workerEnvironmentEffectRequestId } from '../hosts/nanohost-effect-identity.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -9,8 +11,10 @@ import {
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
+  countNonStoppedSandboxesOnHost,
   type OnlineHostSubject,
   onlineHostSubject,
+  readReservedSandboxIdsForBudget,
   type SandboxParticipantSubjectKey,
 } from '../storage/lifecycle-bindings-execution.js';
 import { isAdmittedPhysicalEpoch } from '../storage/lifecycle-bindings-hosts.js';
@@ -791,9 +795,43 @@ function volumeMutationEffects(
   }
 }
 
+function assertHostPlacementCapacityInTx(
+  readTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  runtimeTargetId: string,
+  slotCount: number,
+  addingSandboxId: string
+): void {
+  if (countNonStoppedSandboxesOnHost(readTx, runtimeTargetId) >= slotCount) {
+    throw new StorageOperationRefusalError('nanohost_object_set_bound_exceeded', {
+      owner: 'Execution',
+      check: 'host-slot-full',
+      stage: 'execute',
+    });
+  }
+  if (!coreTx) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Execution',
+      check: 'volume-capacity-core-tx-missing',
+      stage: 'execute',
+    });
+  }
+  const activeDesired = readActiveDesiredObjectsForBudget(coreTx, runtimeTargetId);
+  const reserved = readReservedSandboxIdsForBudget(readTx, runtimeTargetId);
+  const budgetError = desiredObjectBudgetError(activeDesired, reserved, { addingSandboxId });
+  if (budgetError !== null) {
+    throw new StorageOperationRefusalError('nanohost_object_set_bound_exceeded', {
+      owner: 'Execution',
+      check: 'object-budget-full',
+      stage: 'execute',
+    });
+  }
+}
+
 function mutateVolumeInTx(
   tx: StorageWriteTx,
   readTx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
   input: WorkerStorageBindingCommand,
   nowIso: string
 ): void {
@@ -900,6 +938,13 @@ function mutateVolumeInTx(
         'Worker storage contributor is not currently authorized.'
       );
     }
+    assertHostPlacementCapacityInTx(
+      readTx,
+      coreTx,
+      runtimeTargetId,
+      attachHost!.slotCount,
+      input.sandboxAllocation.sandboxRuntimeId
+    );
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
@@ -985,6 +1030,13 @@ function mutateVolumeInTx(
         'Worker storage contributor is not currently authorized.'
       );
     }
+    assertHostPlacementCapacityInTx(
+      readTx,
+      coreTx,
+      runtimeTargetId,
+      attachHost.slotCount,
+      input.sandboxAllocation.sandboxRuntimeId
+    );
     runLifecycleTransition(tx, {
       object: 'Volume',
       ownerModule: 'Execution',
@@ -2031,6 +2083,7 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
     kind: 'write',
     op: 'execution.volume.mutate',
     families: ['nanohost'],
+    readsCore: true,
     lifecycleObjects: ['Volume', 'Sandbox'],
     effects: volumeMutationEffects,
     validateInput: (payload: unknown): WorkerStorageBindingCommand => {
@@ -2109,7 +2162,7 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
     receipt: { mode: 'none' },
     handler: (ctx, input: WorkerStorageBindingCommand): void => {
       try {
-        mutateVolumeInTx(ctx.tx, ctx.readTx, input, ctx.now);
+        mutateVolumeInTx(ctx.tx, ctx.readTx, ctx.coreTx, input, ctx.now);
       } catch (error) {
         if (error instanceof StorageOperationRefusalError) throw error;
         if (error instanceof WorkerStorageBindingError) {

@@ -74,7 +74,7 @@ const runtimeImage = {
 };
 // The fixture image and shim report the running Core build, read once from public Diagnostics.
 let workerReleaseIdentity: unknown = null;
-const transportRevision = 5;
+const transportRevision = 6;
 const TEST_CREATE_RECEIPT_STORE_ID = 'b'.repeat(64);
 
 /** The Host reports its own observed census; a reconnect supplies its next sequence. */
@@ -97,6 +97,8 @@ function testNanoHostReadiness(
     ready: true,
     freshEmpty: inventory.liveSandboxes.length === 0 && inventory.liveMounts.length === 0,
     hostSequence,
+    slotCount: 1,
+    machineMaxSandboxes: 1,
     ...inventory,
   };
 }

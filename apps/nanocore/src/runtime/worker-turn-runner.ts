@@ -17,6 +17,7 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { removePrivateTree } from '@openkit/storage';
 import {
   HarnessSuccessBodySchemas,
+  NANOHOST_OBJECTS_PER_SANDBOX_BUDGET,
   type WorkerLineage,
   workerSessionInputPaths,
   workerTurnCapturePaths,
@@ -40,6 +41,8 @@ import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-hist
 import { endTurn, startWorkerTurn } from '../history/work-history-writes.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
 import {
+  type NanoHostCapacityProjection,
+  readNanoHostCapacityProjectionOffMain,
   readWorkerImageEnvironmentOffMain,
   withdrawClosedSandboxDesiredObjectsOffMain,
 } from '../hosts/nanohost-desired-objects-storage-ops.js';
@@ -49,7 +52,10 @@ import {
   NANOHOST_SANDBOX_DELETE_OPERATION,
   NanoHostEffectNotEnqueuedError,
 } from '../hosts/nanohost-effect-identity.js';
-import { readNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import {
+  NanoHostObjectExchangeError,
+  waitableCapacityRefusalKind,
+} from '../hosts/nanohost-object-exchange.js';
 import {
   createTurnSandbox,
   deriveTurnSandboxCreate,
@@ -198,6 +204,7 @@ import {
   type WorkerStorageCarriage,
   type WorkerStorageContributor,
   type WorkerStorageLayout,
+  type WorkerStorageOnHost,
   workerStorageCarriage,
   workerStorageLayoutDigest,
 } from './worker-storage-binding-records.js';
@@ -245,6 +252,11 @@ function createDeferred<T>(): {
 
 const DEFAULT_SUPPORTED_FEATURES = ['turn.steer'] as const;
 const SLOT_POLL_INTERVAL_MS = 100;
+/**
+ * Bounded head start given to a freshly started preparation so equally ready Turns enter placement
+ * in admission order while a slow or blocked preparation never head-of-line blocks siblings.
+ */
+const PREP_FIFO_GRACE_MS = 500;
 const LAUNCH_AUTHORITY_RETRY_INTERVAL_MS = 500;
 /** How long a waiting Turn retries unreadable authority facts before holding a Host place. */
 const BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS = 15_000;
@@ -736,13 +748,21 @@ const THREAD_HELD_STOP_UNCONFIRMED_MESSAGE =
 const THREAD_HELD_CLEANUP_IN_PROGRESS_MESSAGE =
   'The earlier Worker of this Thread is still finishing cleanup. Try again in a moment, or start a new Task.';
 
-/** Signals that another Workspace took the last Host slot before SQLite publication committed. */
+/** Signals that the Host changed during preparation, before SQLite publication. */
 class RetryableSandboxSlotUnavailableError extends Error {}
 
 /** Marks a proved launch-permission refusal so a concurrent Core stop still records it. */
 class LaunchPermissionRefusedError extends OperationError {
   constructor(refusal: LaunchRefusal) {
     super(refusal.code, refusal.message, 403);
+  }
+}
+
+/** Internal control-flow sentinel when a Turn ends or cancels cleanly during pre-V1 preparation. */
+class TurnEndedBeforePlacementError extends Error {
+  constructor(options?: ErrorOptions) {
+    super('Turn ended before placement.', options);
+    this.name = 'TurnEndedBeforePlacementError';
   }
 }
 
@@ -783,18 +803,21 @@ export function createWorkerTurnRunner(deps: {
   /** Turn to Workspace, in admission order until reservation, join or end, including yielded Turns. */
   const preparingBeforePlacementTurns = new Map<string, string>();
 
-  function firstForNewSandbox(turnId: string): boolean {
+  function firstForNewSandbox(turnId: string, sparePlace = false): boolean {
     const workspaceId = preparingBeforePlacementTurns.get(turnId);
     for (const [waitingId, workspace] of preparingBeforePlacementTurns) {
-      if (workspace === workspaceId) return waitingId === turnId;
+      if (workspace !== workspaceId) continue;
+      if (waitingId === turnId) return true;
+      if (storageReleaseTurnIds.has(waitingId)) continue;
+      if (sparePlace && yieldedPreparations.get(waitingId) === 'image') continue;
+      return false;
     }
     return false;
   }
 
   function leavePlacementQueue(turnId: string): void {
     if (!preparingBeforePlacementTurns.delete(turnId)) return;
-    notifySlotWaiters();
-    notifyPump();
+    wakeCapacityWatchers();
   }
 
   function noteStartWait(turnId: string, reason: StartWaitReason): void {
@@ -827,7 +850,7 @@ export function createWorkerTurnRunner(deps: {
   function queueWaitReason(job: QueuedWorkerJob): StartWaitReason | null {
     if (isAgentWorkPaused()) return 'agent_work_paused';
     if (!observeHostReadiness()) return needsOfflineCheck(job) ? null : 'no_host_connected';
-    return capacityWaiters.size > 0 || pumpWaitingForCapacity ? 'host_places_in_use' : null;
+    return pumpBlockedByCapacity || readyForV1Waiters.size > 0 ? 'host_places_in_use' : null;
   }
 
   function readStartWait(turnId: string): TurnStartWait | null {
@@ -919,18 +942,24 @@ export function createWorkerTurnRunner(deps: {
     }
     return null;
   }
-  /** Turns currently waiting for free Host capacity in waitForAvailableHostSlot. */
-  const capacityWaiters = new Set<string>();
-  /** Turns currently waiting for an earlier Turn's Thread storage to finish releasing. */
-  const storageReleaseWaiters = new Set<string>();
-  /** Whether runPump has queued Turns held only because all Host places are currently in use. */
-  let pumpWaitingForCapacity = false;
+  /** Preparing Turns keep their Workspace order while a slow step yields capacity. */
+  const preparingTurnIds = new Set<string>();
+  const yieldedPreparations = new Map<string, 'ordinary' | 'image'>();
+  /** Wall-clock ms when the pump last started preparing a Turn from `queue`. */
+  let lastPrepLaunchedAt = 0;
+  /**
+   * Preparing Turns whose preparation is complete and that are waiting for Host capacity right at V1,
+   * in oldest-ready-first order; each entry's callback wakes that Turn's V1 wait immediately.
+   */
+  const readyForV1Waiters = new Map<string, () => void>();
+  /** Waiters subscribed to desired-object commits, Sandbox releases, and readiness changes. */
+  const capacityWaiters = new Set<() => void>();
+  /** True when `runPump` found waiting work blocked on Host slots or desired-object headroom. */
+  let pumpBlockedByCapacity = false;
+  /** Turns currently waiting inside `storageRelease` for an earlier Turn's storage. */
+  const storageReleaseTurnIds = new Set<string>();
   /** How many Turns wait until the one before them in their Thread gave everything back. */
   let turnsBeforeClaim = 0;
-  /** How many placements are active in the pump, excluding Turns that yielded. */
-  let placingCount = 0;
-  /** How many unplaced Turns are actively claiming a free Host place (not yielded on slow prep). */
-  let activePlacementSlots = 0;
   /** All jobs launched by runPump so shutdown awaits them cleanly. */
   const placingJobs = new Set<Promise<void>>();
   /** Serializes ONLY the fast Host-slot check + SQLite Sandbox reservation commit in Step 5b. */
@@ -961,12 +990,6 @@ export function createWorkerTurnRunner(deps: {
   const liveSandboxByBindingRef = new Map<string, LiveSharedSandbox>();
   /** Per-Sandbox timers enforcing automatic recycle at Draining cutoff (`A-SBX-37`). */
   const drainCutoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** Waiters waiting for a Sandbox slot or for a same-Workspace Sandbox to become ready. */
-  const slotWaiters = new Set<() => void>();
-  function notifySlotWaiters(): void {
-    for (const wake of [...slotWaiters]) wake();
-    slotWaiters.clear();
-  }
   function clearDrainCutoffTimer(sandboxRuntimeId: string): void {
     const existing = drainCutoffTimers.get(sandboxRuntimeId);
     if (existing !== undefined) {
@@ -1009,7 +1032,7 @@ export function createWorkerTurnRunner(deps: {
     live.becameReady.resolve();
     liveSandboxes.delete(sandboxRuntimeId);
     liveSandboxByBindingRef.delete(live.sandboxBindingRef);
-    notifySlotWaiters();
+    wakeCapacityWatchers();
   }
   /** Launches that must end because a file replacement outcome was unknown. */
   const fileReplacementUnknownEnds = new Set<string>();
@@ -1391,10 +1414,10 @@ export function createWorkerTurnRunner(deps: {
   }
   /** Whether a Sandbox has to end without more attempts to collect the files of its Worker. */
   const mustEndNow = (isCredentialEnded: boolean) =>
-    capacityWaiters.size > 0 ||
-    pumpWaitingForCapacity ||
-    storageReleaseWaiters.size > 0 ||
+    pumpBlockedByCapacity ||
+    readyForV1Waiters.size > 0 ||
     queue.length > 0 ||
+    storageReleaseTurnIds.size > 0 ||
     turnsBeforeClaim > 0 ||
     isCredentialEnded;
   const activeRuns = new Map<string, ActiveWorkerRun>();
@@ -1411,8 +1434,10 @@ export function createWorkerTurnRunner(deps: {
   /** Whether the Turns that waited before a restart are in the queue again. Before that nobody gets a place. */
   let isRecovered = false;
   let pumping = false;
+  let pumpDirty = false;
   let pumpPromise: Promise<void> | null = null;
   let wakeWaiter: (() => void) | null = null;
+  let unsubscribeDesiredCommits: (() => void) | null = null;
 
   /** The work that still holds a Thread: the job of a Turn, or the stop of one. */
   const threadHolds = new Set<AdmittedTurn & { readonly end: Promise<unknown> }>();
@@ -2090,11 +2115,12 @@ export function createWorkerTurnRunner(deps: {
         }
       }
     }
-    if (settledAny) notifyPump();
+    if (settledAny) wakeCapacityWatchers();
     return hasPending;
   }
 
   function notifyPump(): void {
+    pumpDirty = true;
     wakeWaiter?.();
     wakeWaiter = null;
     if (isRecovered && !pumping && !shutdown.aborted) {
@@ -2103,6 +2129,68 @@ export function createWorkerTurnRunner(deps: {
         pumping = false;
       });
     }
+  }
+
+  function wakeCapacityWatchers(): void {
+    for (const wake of [...capacityWaiters]) {
+      capacityWaiters.delete(wake);
+      wake();
+    }
+    notifyPump();
+  }
+
+  function waitForCapacitySignal(ms: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        capacityWaiters.delete(done);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      capacityWaiters.add(done);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  function waitForV1Capacity(turnId: string, signal: AbortSignal): Promise<void> {
+    noteStartWait(turnId, 'host_places_in_use');
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (readyForV1Waiters.get(turnId) === done) {
+          readyForV1Waiters.delete(turnId);
+        }
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, 1_000);
+      readyForV1Waiters.set(turnId, done);
+      signal.addEventListener('abort', done, { once: true });
+      notifyPump();
+    });
+  }
+
+  function waitForPumpWake(ms?: number): Promise<void> {
+    if (shutdown.aborted) return Promise.resolve();
+    if (pumpDirty) {
+      pumpDirty = false;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        if (wakeWaiter === done) wakeWaiter = null;
+        shutdown.removeEventListener('abort', done);
+        resolve();
+      };
+      wakeWaiter = done;
+      if (ms !== undefined) timer = setTimeout(done, ms);
+      shutdown.addEventListener('abort', done, { once: true });
+    });
   }
 
   /** From now on the Worker gets no instruction, also not one that still waits to be sent. */
@@ -2517,6 +2605,7 @@ export function createWorkerTurnRunner(deps: {
       needsInterruptRetry.delete(launchId);
       unstoredStopWishLaunches.delete(launchId);
     }
+    wakeCapacityWatchers();
     if (hasPendingStopWishes()) {
       wakeStopWishWatcher(true);
       void syncStoredStopWishes(shutdown).catch((error) =>
@@ -2818,7 +2907,7 @@ export function createWorkerTurnRunner(deps: {
     loggedProblems.delete(sandboxRuntimeId);
     unconfirmedStopSandboxes.delete(sandboxRuntimeId);
     removeLiveSandbox(sandboxRuntimeId);
-    notifyPump();
+    wakeCapacityWatchers();
     return false;
   }
 
@@ -2941,23 +3030,15 @@ export function createWorkerTurnRunner(deps: {
       );
   }
 
-  /** Waits until the Host has room for one more Sandbox or a compatible shared Sandbox. Fails when the signal ends the wait. */
-  async function waitForAvailableHostSlot(
+  /** Waits until agent work is unpaused and a live Host has finished its initial Sync. */
+  async function awaitLiveReadyHost(
     turnId: string,
-    signal: AbortSignal,
-    shareCheck?: {
-      readonly workspaceId: string;
-      readonly threadId: string;
-      readonly imageDigest: string;
-      readonly allowSharing: boolean;
-    }
+    signal: AbortSignal
   ): Promise<{
     readonly targetId: string;
     readonly deploymentId: string;
     readonly physicalEpoch: string;
     readonly receiptStoreId: string;
-    readonly slotCount: number;
-    readonly hasFreeSlot: boolean;
   }> {
     try {
       for (;;) {
@@ -2967,176 +3048,152 @@ export function createWorkerTurnRunner(deps: {
         }
         await hosts.objectExchange.waitForSessionReady(signal);
         signal.throwIfAborted();
-        // Waiting for the Host can take long, so the pause is asked again before a place is given.
         if (isAgentWorkPaused()) continue;
         const readiness = hosts.readCurrentReadiness();
         if (!readiness) {
           noteStartWait(turnId, 'no_host_connected');
-          await delay(SLOT_POLL_INTERVAL_MS, signal);
+          await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, signal);
           continue;
         }
-        const target = await readNanoHostRuntimeTargetOffMain(dataRoot, readiness.targetId, {
-          signal,
-        }).catch(() => null);
-        const slotCount = Math.max(1, target?.slotCount ?? 1);
-        const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, signal);
-        const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
-        if (onTarget.length < slotCount) {
-          // Only the first probe can lead to a join. A creator must wait its turn, then read capacity again.
-          if (!shareCheck && !firstForNewSandbox(turnId)) {
-            clearActiveWaitReason(turnId, 'host_places_in_use');
-            capacityWaiters.delete(turnId);
-            signal.throwIfAborted();
-            const { promise, resolve } = Promise.withResolvers<void>();
-            const wake = () => resolve();
-            slotWaiters.add(wake);
-            signal.addEventListener('abort', wake, { once: true });
-            try {
-              await promise;
-            } finally {
-              slotWaiters.delete(wake);
-              signal.removeEventListener('abort', wake);
-            }
-            signal.throwIfAborted();
-            continue;
-          }
-          return {
-            targetId: readiness.targetId,
-            deploymentId: readiness.deploymentId,
-            physicalEpoch: readiness.physicalEpoch,
-            receiptStoreId: readiness.receiptStoreId,
-            slotCount,
-            hasFreeSlot: true,
-          };
-        }
-        if (shareCheck?.allowSharing) {
-          const hasJoinable = [...liveSandboxes.values()].some(
-            (live) =>
-              live.ready &&
-              live.runtimeTargetId === readiness.targetId &&
-              live.workspaceId === shareCheck.workspaceId &&
-              live.imageDigest === shareCheck.imageDigest &&
-              !live.draining &&
-              !live.fenced &&
-              !live.wholeStopping &&
-              Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
-                live.maxActiveTurns &&
-              ![...live.storedOpenParticipants.values()].some(
-                (w) => w.threadId === shareCheck.threadId
-              )
-          );
-          if (hasJoinable) {
-            return {
-              targetId: readiness.targetId,
-              deploymentId: readiness.deploymentId,
-              physicalEpoch: readiness.physicalEpoch,
-              receiptStoreId: readiness.receiptStoreId,
-              slotCount,
-              hasFreeSlot: false,
-            };
-          }
-        }
-        noteStartWait(turnId, 'host_places_in_use');
-        // Only a Turn that found no place asks a Sandbox to end without its files.
-        capacityWaiters.add(turnId);
-        // Wake unified durable reconciler for any non-active occupied Sandbox (reconciles pre-launch,
-        // already-published, or quiescent collection-failed Sandboxes without bypassing Files proof).
-        const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
-        if (hasUnowned) {
-          void triggerReconcileUnreleasedSandboxes();
-        }
-        // While Turns at work have every place, only the end of one of them, a Sandbox becoming ready, or another Host gives one.
-        let wakeSlot!: () => void;
-        const slotWoken = new Promise<void>((resolve) => {
-          wakeSlot = resolve;
-        });
-        slotWaiters.add(wakeSlot);
-        const ends = hasUnowned ? [] : [...threadHolds].map(({ end }) => end);
-        try {
-          await Promise.race([
-            delay(ends.length ? 1_000 : SLOT_POLL_INTERVAL_MS, signal),
-            slotWoken,
-            ...ends,
-          ]);
-        } finally {
-          slotWaiters.delete(wakeSlot);
-        }
+        clearActiveWaitReason(turnId, 'no_host_connected');
+        return {
+          targetId: readiness.targetId,
+          deploymentId: readiness.deploymentId,
+          physicalEpoch: readiness.physicalEpoch,
+          receiptStoreId: readiness.receiptStoreId,
+        };
       }
     } finally {
-      capacityWaiters.delete(turnId);
-      clearActiveWaitReason(turnId);
+      clearActiveWaitReason(turnId, 'no_host_connected');
     }
+  }
+
+  /**
+   * Fails a queued job cleanly before launch when Host capacity storage is unreadable.
+   */
+  async function failJobBeforeLaunch(
+    job: QueuedWorkerJob,
+    error: unknown,
+    terminalCause: string
+  ): Promise<void> {
+    const { turn, start, claim, queueWait } = job;
+    const { workspaceId, turnId } = turn;
+    const { attemptId } = claim;
+    await holdThread(
+      turn,
+      (async () => {
+        try {
+          if (shutdown.aborted) {
+            queueWait.finish('unknown');
+            return;
+          }
+          const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+          const current = await getTurnMetadata(history, turnId).catch(() => null);
+          if (current !== null && isTurnTerminalStatus(current.status)) {
+            queueWait.finish('cancelled');
+            interruptRequested.delete(turnId);
+            await updateWorkerAttemptOffMain(dataRoot, {
+              kind: 'close',
+              attemptId,
+              terminalCause: 'cancelled_before_launch',
+              admissionStatus: 'cancelled',
+            }).catch(() => {});
+            return;
+          }
+          if (interruptRequested.has(turnId)) {
+            queueWait.finish('cancelled');
+            interruptRequested.delete(turnId);
+            await updateWorkerAttemptOffMain(dataRoot, {
+              kind: 'close',
+              attemptId,
+              terminalCause: 'interrupted_before_launch',
+              admissionStatus: 'cancelled',
+            }).catch(() => {});
+            await safeEndTurn(workspaceId, turnId, {
+              outcome: 'cancelled',
+              completedAt: new Date().toISOString(),
+              error: { code: 'turn_interrupted', message: 'Turn was cancelled before launch.' },
+              requestId: start.requestId,
+            });
+            return;
+          }
+          queueWait.finish('failure');
+          logRedactedErrorCause('worker_host_capacity_read_failed', error, {
+            workspaceId,
+            turnId,
+            attemptId,
+          });
+          await updateWorkerAttemptOffMain(dataRoot, {
+            kind: 'close',
+            attemptId,
+            terminalCause,
+          }).catch(() => {});
+          await safeEndTurn(workspaceId, turnId, {
+            outcome: 'failed',
+            completedAt: new Date().toISOString(),
+            error: {
+              code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+              message: errorMessageOf(error, 'Host desired-object capacity could not be read.'),
+            },
+            requestId: start.requestId,
+          });
+        } finally {
+          queueWait.finish('unknown');
+          clearStartWait(turnId);
+          leavePlacementQueue(turnId);
+          interruptRequested.delete(turnId);
+        }
+      })()
+    );
   }
 
   /**
    * Waits a moment for the storage that the earlier Turn of a Thread still gives back, and tells whether
    * the caller may look again. A Turn ends for its reader before its storage is free.
    */
-  function storageRelease(
-    turnId: string,
-    signal: AbortSignal,
-    onWait?: <T>(fn: () => Promise<T>) => Promise<T>
-  ): () => Promise<boolean> {
+  function storageRelease(turnId: string, signal: AbortSignal): () => Promise<boolean> {
     const deadline = deadlineFromTimeoutMs(THREAD_RELEASE_MS);
     return async () => {
       if (remainingTimeMs(deadline) <= 0) return false;
       noteStartWait(turnId, 'earlier_worker_ending');
-      storageReleaseWaiters.add(turnId);
-      const waitOnce = async () => {
-        void triggerReconcileUnreleasedSandboxes();
-        await delay(SLOT_POLL_INTERVAL_MS, signal);
-      };
+      storageReleaseTurnIds.add(turnId);
+      notifyPump();
       try {
-        if (onWait) await onWait(waitOnce);
-        else await waitOnce();
+        void triggerReconcileUnreleasedSandboxes();
+        await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, signal);
       } finally {
-        storageReleaseWaiters.delete(turnId);
+        storageReleaseTurnIds.delete(turnId);
       }
       return true;
     };
   }
 
-  interface PlacementYieldControl {
-    readonly placed: () => void;
-    readonly yieldNow: () => void;
-    readonly reclaim: () => void;
-  }
-
   /**
-   * Does the work of one Turn, from its place on the Host to its end.
-   *
-   * Without a placement, check the Turn in place and leave a valid Turn in the queue.
+   * Does the work of one Turn, from preparation through its Sandbox lifecycle to its end.
+   * Each attempt keeps one durable identity across any pre-commit capacity wait.
    */
   async function executeJob(
     job: QueuedWorkerJob,
-    placement: PlacementYieldControl | null
+    offline: boolean
   ): Promise<'waiting' | undefined> {
-    async function whileYieldingPlacement<T>(
-      fn: () => Promise<T>,
-      options?: { readonly immediate?: boolean }
-    ): Promise<T> {
-      let yieldedHere = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const doYield = () => {
-        if (yieldedHere) return;
-        yieldedHere = true;
-        placement?.yieldNow();
-      };
-      if (options?.immediate) {
-        doYield();
-      } else {
-        timer = setTimeout(doYield, SLOW_PLACEMENT_YIELD_MS);
-      }
-      try {
-        return await fn();
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-        if (yieldedHere) placement?.reclaim();
-      }
-    }
     const { turn, start, workerInput, claim, storedTurn } = job;
     const { workspaceId, threadId, turnId } = turn;
     let { attemptId, launchId, packageSnapshotId } = claim;
+    async function whileYieldingPlacement<T>(
+      fn: () => Promise<T>,
+      step: 'ordinary' | 'image' = 'ordinary'
+    ): Promise<T> {
+      const timer = setTimeout(() => {
+        yieldedPreparations.set(turnId, step);
+        notifyPump();
+      }, SLOW_PLACEMENT_YIELD_MS);
+      try {
+        return await fn();
+      } finally {
+        clearTimeout(timer);
+        yieldedPreparations.delete(turnId);
+      }
+    }
     // Known before anything waits, so that a person can stop the Turn while it is prepared.
     let backendSessionId: string = allocateEntityId('sbxi');
     let incarnationId: string = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
@@ -3453,10 +3510,9 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    if (!placement) return 'waiting';
+    if (offline) return 'waiting';
 
     const imageDefaults = imageEnv.defaults;
-    // 3. Wait for an available Host slot or a compatible shared Sandbox in this Workspace.
     const maxActiveTurnsPerSandbox = Math.max(
       1,
       snapshot.openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
@@ -3464,94 +3520,186 @@ export function createWorkerTurnRunner(deps: {
     );
     const allowSharingCandidate =
       maxActiveTurnsPerSandbox > 1 && isJobSharingCandidate({ start, storedTurn });
-    let slot: Awaited<ReturnType<typeof waitForAvailableHostSlot>>;
+    // 3. Confirm the live ready Host target and initial Sync before inspecting the image.
+    let slot: Awaited<ReturnType<typeof awaitLiveReadyHost>>;
     try {
-      slot = await whileYieldingPlacement(() =>
-        waitForAvailableHostSlot(turnId, untilStopped, {
-          workspaceId,
-          threadId,
-          imageDigest,
-          allowSharing: allowSharingCandidate,
-        })
-      );
+      slot = await whileYieldingPlacement(() => awaitLiveReadyHost(turnId, untilStopped));
     } catch (error) {
       if (shutdown.aborted) {
         job.queueWait.finish('unknown');
         return;
       }
       if (await closeIfTurnAlreadyEnded()) return;
-      throw error;
+      job.queueWait.finish('failure');
+      logRedactedErrorCause('worker_host_capacity_read_failed', error, {
+        workspaceId,
+        turnId,
+        attemptId,
+      });
+      await updateWorkerAttemptOffMain(dataRoot, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'host_capacity_unavailable',
+      }).catch(() => {});
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+          message: errorMessageOf(error, 'Host readiness could not be confirmed.'),
+        },
+        requestId: start.requestId,
+      });
+      return;
     }
 
-    // 3a. Recheck durable Turn status right after obtaining a slot (never open Sandbox for cancelled Turn).
+    // 3a. Recheck durable Turn status right after confirming the live Host.
     if (await closeIfTurnAlreadyEnded()) {
       return;
     }
 
-    // 3b. Recheck it after waiting for the Host slot: the access or the Plan can have ended meanwhile.
+    // 3b. Recheck launch authority after any wait: access or the Plan can have ended meanwhile.
     if (await closeIfRefused()) return;
     job.queueWait.finish('success');
 
     // 4. Inspect image on the live Host to verify digest/defaults and obtain exact storageLayout.
-    let inspected: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
-    try {
-      inspected = await whileYieldingPlacement(() =>
-        runtimeEffects.inspectImage({
-          authorize: async () => !shutdown.aborted,
-          imageDigest,
-          requestId: createNanoHostEffectRequest(
-            { backendSessionId: allocateEntityId('sbxi'), packageSnapshotId },
-            attemptId,
-            'image.inspect',
-            { imageDigest }
-          ).requestId,
-          signal: untilStopped,
-        })
-      );
-    } catch (error) {
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-      logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'image_inspect_failed',
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: 'worker_image_unavailable',
-          message: errorMessageOf(error, 'Worker image inspection failed.'),
-        },
-        requestId: start.requestId,
-      });
-      return;
-    }
+    // Wait in place only on classified waitable capacity refusals and cache per (targetId, Epoch)
+    // so retries on the same Epoch never re-create settled image objects.
+    let cachedInspection: {
+      readonly targetId: string;
+      readonly physicalEpoch: string;
+      readonly result: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>;
+    } | null = null;
+    const ensureImageInspected = async (): Promise<
+      Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>
+    > => {
+      for (;;) {
+        if (
+          cachedInspection !== null &&
+          cachedInspection.targetId === slot.targetId &&
+          cachedInspection.physicalEpoch === slot.physicalEpoch
+        ) {
+          return cachedInspection.result;
+        }
+        try {
+          const result = await runtimeEffects.inspectImage({
+            authorize: async () => !shutdown.aborted,
+            imageDigest,
+            requestId: createNanoHostEffectRequest(
+              { backendSessionId: allocateEntityId('sbxi'), packageSnapshotId },
+              attemptId,
+              'image.inspect',
+              { imageDigest }
+            ).requestId,
+            signal: untilStopped,
+          });
+          clearActiveWaitReason(turnId, 'host_places_in_use');
+          cachedInspection = {
+            targetId: slot.targetId,
+            physicalEpoch: slot.physicalEpoch,
+            result,
+          };
+          return result;
+        } catch (error) {
+          if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) {
+            throw new TurnEndedBeforePlacementError({ cause: error });
+          }
+          if (waitableCapacityRefusalKind(error) !== null) {
+            noteStartWait(turnId, 'host_places_in_use');
+            await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, untilStopped);
+            if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) {
+              throw new TurnEndedBeforePlacementError({ cause: error });
+            }
+            slot = await awaitLiveReadyHost(turnId, untilStopped);
+            if (await closeIfRefused()) {
+              throw new TurnEndedBeforePlacementError({ cause: error });
+            }
+            continue;
+          }
+          throw error;
+        }
+      }
+    };
 
-    if (
-      inspected.imageDigest !== imageDigest ||
-      !inspected.environmentDefaults ||
-      inspected.environmentDefaults.defaultsDigest !== imageEnv.defaults.defaultsDigest ||
-      !inspected.layout
-    ) {
-      await updateWorkerAttemptOffMain(dataRoot, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'image_mismatch',
-      }).catch(() => {});
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: 'worker_image_mismatch',
-          message: 'Host image inspection no longer matches the confirmed Worker environment.',
-        },
-        requestId: start.requestId,
-      });
-      return;
-    }
+    const expectedDefaultsDigest = imageEnv.defaults.defaultsDigest;
+    const assertConfirmedImage = async (
+      candidate: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectImage']>>
+    ): Promise<WorkerStorageLayout | null> => {
+      if (
+        candidate.imageDigest !== imageDigest ||
+        !candidate.environmentDefaults ||
+        candidate.environmentDefaults.defaultsDigest !== expectedDefaultsDigest ||
+        !candidate.layout
+      ) {
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'image_mismatch',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'worker_image_mismatch',
+            message: 'Host image inspection no longer matches the confirmed Worker environment.',
+          },
+          requestId: start.requestId,
+        });
+        return null;
+      }
+      return candidate.layout;
+    };
 
-    const storageLayout: WorkerStorageLayout = inspected.layout;
+    // Single pair helper for (ready Host Epoch, confirmed image & storage layout). Reuses the
+    // cached inspection on an unchanged (targetId, physicalEpoch) and re-inspects/re-confirms
+    // before any storage reservation whenever the ready Epoch changed.
+    const ensureReadyEpochAndImageLayout = async (options?: {
+      readonly forceReadyCheck?: boolean;
+    }): Promise<WorkerStorageLayout | null> => {
+      const liveReadiness = hosts.readCurrentReadiness();
+      const needsReady =
+        options?.forceReadyCheck === true ||
+        !liveReadiness ||
+        liveReadiness.targetId !== slot.targetId ||
+        liveReadiness.physicalEpoch !== slot.physicalEpoch ||
+        liveReadiness.receiptStoreId !== slot.receiptStoreId;
+      if (needsReady) {
+        try {
+          slot = await awaitLiveReadyHost(turnId, untilStopped);
+        } catch (error) {
+          if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return null;
+          throw error;
+        }
+        if (await closeIfTurnAlreadyEnded()) return null;
+        if (await closeIfRefused()) return null;
+      }
+      try {
+        const candidate = await whileYieldingPlacement(ensureImageInspected, 'image');
+        return await assertConfirmedImage(candidate);
+      } catch (error) {
+        if (error instanceof TurnEndedBeforePlacementError) return null;
+        if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return null;
+        logRedactedErrorCause('worker_image_inspect_failed', error, { workspaceId, turnId });
+        await updateWorkerAttemptOffMain(dataRoot, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'image_inspect_failed',
+        }).catch(() => {});
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'worker_image_unavailable',
+            message: errorMessageOf(error, 'Worker image inspection failed.'),
+          },
+          requestId: start.requestId,
+        });
+        return null;
+      }
+    };
+
+    let storageLayout = await ensureReadyEpochAndImageLayout();
+    if (!storageLayout) return;
 
     const credentialEnd = () => credentialEndOf(launchId);
     let sandboxBindingRef = `sbind_${incarnationId}`;
@@ -3599,9 +3747,7 @@ export function createWorkerTurnRunner(deps: {
           },
           // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
           choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
-          mayLookAgain: storageRelease(turnId, untilStopped, (waitOnce) =>
-            whileYieldingPlacement(waitOnce, { immediate: true })
-          ),
+          mayLookAgain: storageRelease(turnId, untilStopped),
           ...(allowAttachedShare ? { canShareAttachedStorage } : {}),
         },
         shutdown
@@ -4160,6 +4306,7 @@ export function createWorkerTurnRunner(deps: {
         coalescingAbort.abort();
       });
       const coalescingSignal = AbortSignal.any([untilStopped, coalescingAbort.signal]);
+      let notedCoalescePlaceWait = false;
       try {
         for (const candidate of [...liveSandboxes.values()]) {
           const remaining = remainingTimeMs(allocatingDeadline);
@@ -4177,15 +4324,27 @@ export function createWorkerTurnRunner(deps: {
             (place.storage === null || place.storage.storageRef === candidate.storageRef)
           ) {
             waitedInStep5a = true;
-            if (!slot.hasFreeSlot) {
-              noteStartWait(turnId, 'host_places_in_use');
+            if (!notedCoalescePlaceWait) {
+              const capAtCoalesce = await readNanoHostCapacityProjectionOffMain(
+                dataRoot,
+                slot.targetId,
+                { signal: coalescingSignal }
+              ).catch(() => null);
+              if (
+                capAtCoalesce !== null &&
+                (capAtCoalesce.occupiedSlots >= capAtCoalesce.slotCount ||
+                  !capAtCoalesce.hasHeadroom)
+              ) {
+                notedCoalescePlaceWait = true;
+                noteStartWait(turnId, 'host_places_in_use');
+              }
             }
             await Promise.race([candidate.becameReady.promise, delay(remaining, coalescingSignal)]);
           }
         }
       } finally {
         endCoalescingEpochWatch();
-        if (!slot.hasFreeSlot) {
+        if (notedCoalescePlaceWait) {
           clearActiveWaitReason(turnId, 'host_places_in_use');
         }
       }
@@ -4605,16 +4764,6 @@ export function createWorkerTurnRunner(deps: {
           return;
         }
       }
-      const liveReadinessForCreator = observeHostReadiness();
-      let needsFreshSlot =
-        !firstForNewSandbox(turnId) ||
-        !slot.hasFreeSlot ||
-        waitedInStep5a ||
-        !liveReadinessForCreator ||
-        liveReadinessForCreator.targetId !== slot.targetId ||
-        liveReadinessForCreator.physicalEpoch !== slot.physicalEpoch ||
-        liveReadinessForCreator.receiptStoreId !== slot.receiptStoreId;
-
       creatorSharing = allowSharingForPackage
         ? await evaluateCreatorSharingEnvelope({
             owner: { dataRoot, runtimeConfig },
@@ -4623,30 +4772,48 @@ export function createWorkerTurnRunner(deps: {
         : null;
       effectiveMaxActiveTurns = creatorSharing ? maxActiveTurnsPerSandbox : 1;
 
-      for (;;) {
-        if (needsFreshSlot) {
-          try {
-            slot = await whileYieldingPlacement(
-              () => waitForAvailableHostSlot(turnId, untilStopped),
-              {
-                immediate: true,
-              }
-            );
-          } catch (error) {
-            if (shutdown.aborted) return;
-            if (await closeIfTurnAlreadyEnded()) return;
-            throw error;
-          }
-          if (await closeIfTurnAlreadyEnded()) return;
-          if (await closeIfRefused()) return;
-          needsFreshSlot = false;
-        }
+      const creatorLayout = await ensureReadyEpochAndImageLayout({
+        forceReadyCheck: waitedInStep5a,
+      });
+      if (!creatorLayout) return;
+      storageLayout = creatorLayout;
 
+      let cachedStorageOnHost: {
+        readonly targetId: string;
+        readonly physicalEpoch: string;
+        readonly storageRef: string;
+        readonly attachmentGeneration: number;
+        readonly onHost: WorkerStorageOnHost;
+      } | null = null;
+      let creatorManifest: SandboxStaticManifest = candidateManifest;
+      let creatorCompatibilityKey = candidateCompatibilityKey;
+      for (;;) {
+        creatorManifest = {
+          workspaceId,
+          dbGeneration: workspaceDbGeneration,
+          imageDigest,
+          environmentClass: 'default',
+          layoutDigest: workerStorageLayoutDigest(storageLayout),
+          targets: storageLayout.targets.map(({ target }) => ({
+            target,
+            volumeRef: target,
+            active: true,
+            initialized: true,
+          })),
+          ownerUid: storageLayout.uid,
+          ownerGid: storageLayout.gid,
+          workingDirectory: storageLayout.workingDirectory,
+          platformOs: storageLayout.platform.os,
+          platformArchitecture: storageLayout.platform.architecture,
+          policyIntent: workerSupply.policy.intent,
+          createCredentialBindings: workerSupply.secretFiles,
+        };
+        creatorCompatibilityKey = computeSandboxCompatibilityKeyV2(creatorManifest);
         const sandboxAllocation = {
           sandboxRuntimeId: incarnationId,
           sandboxBindingRef,
           sandboxIntegrationBindingRef,
-          sandboxCompatibilityKey: candidateCompatibilityKey,
+          sandboxCompatibilityKey: creatorCompatibilityKey,
           originPhysicalEpoch: slot.physicalEpoch,
           imageDigest,
           requestCreate: nameCreate,
@@ -4656,6 +4823,17 @@ export function createWorkerTurnRunner(deps: {
 
         const beforePublish = <T>(commit: () => Promise<T>): Promise<T> =>
           withSandboxReserveLock(async () => {
+            // A possible join never entitles a younger Turn to the last place.
+            if (!firstForNewSandbox(turnId)) {
+              if (!firstForNewSandbox(turnId, true))
+                throw new RetryableSandboxSlotUnavailableError();
+              const cap = await readNanoHostCapacityProjectionOffMain(dataRoot, slot.targetId, {
+                signal: untilStopped,
+              });
+              if (cap.slotCount - cap.occupiedSlots < preparingTurnIds.size) {
+                throw new RetryableSandboxSlotUnavailableError();
+              }
+            }
             const currentReadiness = observeHostReadiness();
             if (
               !currentReadiness ||
@@ -4663,12 +4841,6 @@ export function createWorkerTurnRunner(deps: {
               currentReadiness.physicalEpoch !== slot.physicalEpoch ||
               currentReadiness.receiptStoreId !== slot.receiptStoreId
             ) {
-              throw new RetryableSandboxSlotUnavailableError();
-            }
-            const openOnTarget = (
-              await listOpenExecutionSandboxesOffMain(dataRoot, untilStopped)
-            ).filter((row) => row.runtimeTargetId === slot.targetId);
-            if (openOnTarget.length >= slot.slotCount) {
               throw new RetryableSandboxSlotUnavailableError();
             }
             return commit();
@@ -4693,8 +4865,17 @@ export function createWorkerTurnRunner(deps: {
                 {
                   ...reservation,
                   ...place.storage,
-                  inspect: (stored) =>
-                    whileYieldingPlacement(() =>
+                  inspect: async (stored) => {
+                    if (
+                      cachedStorageOnHost !== null &&
+                      cachedStorageOnHost.targetId === slot.targetId &&
+                      cachedStorageOnHost.physicalEpoch === slot.physicalEpoch &&
+                      cachedStorageOnHost.storageRef === stored.storageRef &&
+                      cachedStorageOnHost.attachmentGeneration === stored.attachmentGeneration
+                    ) {
+                      return cachedStorageOnHost.onHost;
+                    }
+                    const onHost = await whileYieldingPlacement(() =>
                       inspectWorkerStorageForReuse(stored, runtimeEffects.inspectStorage, {
                         requestId: attemptId,
                         authorize: () => !shutdown.aborted,
@@ -4703,7 +4884,16 @@ export function createWorkerTurnRunner(deps: {
                           AbortSignal.timeout(STORAGE_ANSWER_MS),
                         ]),
                       })
-                    ),
+                    );
+                    cachedStorageOnHost = {
+                      targetId: slot.targetId,
+                      physicalEpoch: slot.physicalEpoch,
+                      storageRef: stored.storageRef,
+                      attachmentGeneration: stored.attachmentGeneration,
+                      onHost,
+                    };
+                    return onHost;
+                  },
                 }
               )
             : await createAndReserveWorkerStorageAttachment(
@@ -4712,12 +4902,21 @@ export function createWorkerTurnRunner(deps: {
               );
           break;
         } catch (error) {
-          if (error instanceof RetryableSandboxSlotUnavailableError) {
-            needsFreshSlot = true;
-            continue;
-          }
           if (shutdown.aborted) return;
           if (await closeIfTurnAlreadyEnded()) return;
+          if (
+            error instanceof RetryableSandboxSlotUnavailableError ||
+            waitableCapacityRefusalKind(error) !== null
+          ) {
+            await waitForV1Capacity(turnId, untilStopped);
+            if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+            const refreshedLayout = await ensureReadyEpochAndImageLayout({
+              forceReadyCheck: true,
+            });
+            if (!refreshedLayout) return;
+            storageLayout = refreshedLayout;
+            continue;
+          }
           logRedactedErrorCause('worker_storage_not_reserved', error, { workspaceId, turnId });
           await updateWorkerAttemptOffMain(dataRoot, {
             kind: 'close',
@@ -4750,9 +4949,9 @@ export function createWorkerTurnRunner(deps: {
         storageRef: binding.storageRef,
         scopeDigest: binding.scopeDigest,
         attachmentGeneration: binding.attachmentGeneration,
-        sandboxCompatibilityKey: candidateCompatibilityKey,
+        sandboxCompatibilityKey: creatorCompatibilityKey,
         maxActiveTurns: effectiveMaxActiveTurns,
-        staticManifest: candidateManifest,
+        staticManifest: creatorManifest,
         creatorIdentity: identity,
         creatorAttemptId: attemptId,
         knownParticipants: new Map(),
@@ -4776,7 +4975,7 @@ export function createWorkerTurnRunner(deps: {
     // A provisional join can still fall back to waiting for a separate Sandbox.
     leavePlacementQueue(turnId);
     clearStartWait(turnId);
-    placement.placed();
+    preparingTurnIds.delete(turnId);
     let turnStartDispatched = false;
     let turnStartAcknowledged = false;
     let finalStatusAccepted = false;
@@ -4966,26 +5165,51 @@ export function createWorkerTurnRunner(deps: {
         if (!joinedSandbox) {
           // 6. Open Sandbox on Host and verify initialized storage outcomeDigest.
           const storage = workerStorageCarriage(binding);
-          // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
-          // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1). If admission
-          // proves no desired-object row was enqueued (NanoHostEffectNotEnqueuedError), reset the flag so
-          // cleanup closes the Sandbox directly via never-admitted without sending a spurious delete.
-          sandboxCreateAdmitted = true;
           let createResult: Record<string, unknown>;
-          try {
-            createResult = await timed('materialization', () =>
-              createTurnSandbox(hosts.objectExchange, {
-                ...{ identity, attemptId },
-                originPhysicalEpoch: slot.physicalEpoch,
-                targetId: slot.targetId,
-                create: { ...sandboxSetup, storage },
-                binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
-                signal: placementController.signal,
-              })
-            );
-          } catch (error) {
-            if (error instanceof NanoHostEffectNotEnqueuedError) sandboxCreateAdmitted = false;
-            throw error;
+          for (;;) {
+            // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
+            // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1). If admission
+            // proves no desired-object row was enqueued (NanoHostEffectNotEnqueuedError), reset the flag so
+            // cleanup closes the Sandbox directly via never-admitted without sending a spurious delete.
+            sandboxCreateAdmitted = true;
+            try {
+              createResult = await timed('materialization', () =>
+                createTurnSandbox(hosts.objectExchange, {
+                  ...{ identity, attemptId },
+                  originPhysicalEpoch: slot.physicalEpoch,
+                  targetId: slot.targetId,
+                  create: { ...sandboxSetup, storage },
+                  binding: { sandboxBindingRef, sandboxIntegrationBindingRef },
+                  signal: placementController.signal,
+                })
+              );
+              clearActiveWaitReason(turnId, 'host_places_in_use');
+              break;
+            } catch (error) {
+              if (error instanceof NanoHostEffectNotEnqueuedError) {
+                sandboxCreateAdmitted = false;
+                if (
+                  waitableCapacityRefusalKind(error) !== null &&
+                  !shutdown.aborted &&
+                  !placementController.signal.aborted &&
+                  !interruptRequested.has(turnId) &&
+                  !(await isTurnClosed())
+                ) {
+                  noteStartWait(turnId, 'host_places_in_use');
+                  await waitForCapacitySignal(SLOT_POLL_INTERVAL_MS, placementController.signal);
+                  if (
+                    shutdown.aborted ||
+                    placementController.signal.aborted ||
+                    interruptRequested.has(turnId) ||
+                    (await isTurnClosed())
+                  ) {
+                    throw error;
+                  }
+                  continue;
+                }
+              }
+              throw error;
+            }
           }
 
           // The Host proves the whole storage, also a directory that a former image used.
@@ -5505,7 +5729,7 @@ export function createWorkerTurnRunner(deps: {
           ) {
             liveSandbox.ready = true;
             liveSandbox.becameReady.resolve();
-            notifySlotWaiters();
+            wakeCapacityWatchers();
           } else {
             liveSandbox.becameReady.resolve();
           }
@@ -5925,6 +6149,12 @@ export function createWorkerTurnRunner(deps: {
       } else if (error instanceof OperationError) {
         finalOutcome = 'failed';
         finalError = { code: error.code, message: error.message };
+      } else if (
+        error instanceof NanoHostObjectExchangeError &&
+        error.code === 'host_resource_pressure'
+      ) {
+        finalOutcome = 'failed';
+        finalError = { code: error.code, message: error.message };
       } else {
         finalOutcome = 'failed';
         finalError = {
@@ -6128,8 +6358,7 @@ export function createWorkerTurnRunner(deps: {
               },
               shutdown
             );
-            notifySlotWaiters();
-            notifyPump();
+            wakeCapacityWatchers();
           } else {
             // Unproved member stop, file-wait, or already-fenced Sandbox: close participant J1 and
             // enter Draining (never killing healthy siblings on unproved member stop, A-SBX-34..37).
@@ -6480,181 +6709,169 @@ export function createWorkerTurnRunner(deps: {
   }
 
   /**
-   * Gives the places of the Host to the Turns that wait, round-robin by Workspace and FIFO within
-   * each Workspace. Distinct Workspaces prepare in parallel and slow pre-placement steps yield the
-   * pump so one stalled Workspace never holds back another, while SQLite Sandbox reservation stays
-   * serialized inside `withSandboxReserveLock`.
+   * Non-blocking single placement pump. Reads the compact off-Main Host capacity projection,
+   * wakes oldest-ready-first Turns waiting at V1, and prepares Turns round-robin by Workspace up to free
+   * slots and desired-object headroom without awaiting remote image or storage effects.
    */
   async function runPump(): Promise<void> {
-    const waitForPumpWake = async (extraWaitMs?: number): Promise<void> => {
-      const wakePromise = new Promise<void>((resolve) => {
-        wakeWaiter = resolve;
-        if (shutdown.aborted) resolve();
-      });
-      if (extraWaitMs === undefined) {
-        await wakePromise;
-        return;
-      }
-      let wakeSlot!: () => void;
-      const slotWoken = new Promise<void>((resolve) => {
-        wakeSlot = resolve;
-      });
-      slotWaiters.add(wakeSlot);
-      const ends = [...threadHolds].map(({ end }) => end);
-      try {
-        await Promise.race([wakePromise, slotWoken, delay(extraWaitMs, shutdown), ...ends]);
-      } finally {
-        slotWaiters.delete(wakeSlot);
-        wakeWaiter = null;
-      }
-    };
-
     while (!shutdown.aborted) {
-      if (queue.length === 0) {
-        pumpWaitingForCapacity = false;
+      pumpDirty = false;
+      if (queue.length === 0 && readyForV1Waiters.size === 0) {
+        pumpBlockedByCapacity = false;
         await waitForPumpWake();
         continue;
       }
       if (isAgentWorkPaused()) {
-        pumpWaitingForCapacity = false;
+        pumpBlockedByCapacity = false;
         await waitForPumpWake(PAUSE_POLL_MS);
         continue;
       }
+      // The job waits for initial Sync in awaitLiveReadyHost, between its two permission checks.
       const readiness = observeHostReadiness();
       if (!readiness) {
-        pumpWaitingForCapacity = false;
+        pumpBlockedByCapacity = false;
         const unchecked = queue.find(needsOfflineCheck);
         if (unchecked) {
-          await runJob(unchecked, null);
+          await runJob(unchecked, true);
           continue;
         }
-        const wakePromise = new Promise<void>((resolve) => {
-          wakeWaiter = resolve;
-          if (shutdown.aborted) resolve();
+        await Promise.race([
+          hosts.objectExchange.waitForSessionReady(shutdown).catch(() => {}),
+          waitForPumpWake(PAUSE_POLL_MS),
+        ]);
+        continue;
+      }
+
+      let cap: NanoHostCapacityProjection;
+      try {
+        cap = await readNanoHostCapacityProjectionOffMain(dataRoot, readiness.targetId, {
+          signal: shutdown,
         });
-        try {
-          await Promise.race([
-            wakePromise,
-            hosts.objectExchange.waitForSessionReady(shutdown).catch(() => {}),
-            delay(SLOT_POLL_INTERVAL_MS, shutdown),
-          ]);
-        } finally {
-          wakeWaiter = null;
+      } catch (error) {
+        if (shutdown.aborted) break;
+        if (refusalOf(error)) {
+          // Only transient storage refusals keep waiting; unreadable sets fail cleanly.
+          pumpBlockedByCapacity = true;
+          await waitForPumpWake(SLOT_POLL_INTERVAL_MS);
+          continue;
+        }
+        pumpBlockedByCapacity = false;
+        const broken = queue.shift();
+        if (broken) {
+          void failJobBeforeLaunch(broken, error, 'host_capacity_unavailable');
+        }
+        for (const [turnId, wake] of [...readyForV1Waiters]) {
+          readyForV1Waiters.delete(turnId);
+          wake();
         }
         continue;
       }
 
-      const target = await readNanoHostRuntimeTargetOffMain(dataRoot, readiness.targetId, {
-        signal: shutdown,
-      }).catch(() => null);
       if (shutdown.aborted) break;
-      const slotCount = Math.max(1, target?.slotCount ?? 1);
-      const openSandboxes = await listOpenExecutionSandboxesOffMain(dataRoot, shutdown).catch(
-        () => [] as readonly OpenExecutionSandboxSummary[]
-      );
-      if (shutdown.aborted) break;
-      const onTarget = openSandboxes.filter((row) => row.runtimeTargetId === readiness.targetId);
-      const freeSlots = Math.max(0, slotCount - onTarget.length);
-      const maxConcurrentPlacements = Math.max(4, slotCount * 2);
+      const hasUnowned = cap.openSandboxIds.some((id) => !isSandboxOwnedByActiveRun(id));
+      if ((cap.occupiedSlots >= cap.slotCount || !cap.hasHeadroom) && hasUnowned) {
+        void triggerReconcileUnreleasedSandboxes();
+      }
 
+      const maxConcurrentPreps = Math.max(4, cap.slotCount * 2);
+      // Active preparations exclude Turns parked at V1 capacity or waiting on Thread storage
+      // release. Yielded Turns still count against the server-wide waiting limit.
+      let activePrepCount = 0;
+      const sparePlace = cap.slotCount - cap.occupiedSlots > preparingTurnIds.size;
+      for (const id of preparingTurnIds) {
+        if (
+          !readyForV1Waiters.has(id) &&
+          !storageReleaseTurnIds.has(id) &&
+          !yieldedPreparations.has(id)
+        ) {
+          activePrepCount += 1;
+        }
+      }
       const canJobJoinOpenSharedSandbox = (item: QueuedWorkerJob): boolean => {
-        if (!isJobSharingCandidate(item)) return false;
-        for (const live of liveSandboxes.values()) {
-          if (
-            !live.ready ||
-            live.runtimeTargetId !== readiness.targetId ||
-            live.workspaceId !== item.turn.workspaceId ||
-            live.draining ||
-            live.fenced ||
-            live.wholeStopping ||
-            Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) >=
-              live.maxActiveTurns
-          ) {
-            continue;
-          }
-          if (
+        const maxTurns = Math.max(
+          1,
+          runtimeConfig.current().openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
+            NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS
+        );
+        if (maxTurns <= 1 || !isJobSharingCandidate(item)) return false;
+        return [...liveSandboxes.values()].some(
+          (live) =>
+            live.ready &&
+            live.runtimeTargetId === readiness.targetId &&
+            live.workspaceId === item.turn.workspaceId &&
+            !live.draining &&
+            !live.fenced &&
+            !live.wholeStopping &&
+            Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
+              live.maxActiveTurns &&
             ![...live.storedOpenParticipants.values()].some(
               (w) => w.threadId === item.turn.threadId
             )
-          ) {
-            return true;
+        );
+      };
+      if (readyForV1Waiters.size > 0) {
+        const freeRealSlots = cap.slotCount - cap.occupiedSlots;
+        if (freeRealSlots > 0 && cap.hasHeadroom) {
+          pumpBlockedByCapacity = false;
+          const wakeCount = Math.min(
+            freeRealSlots,
+            Math.max(1, Math.floor(cap.remainingFree / NANOHOST_OBJECTS_PER_SANDBOX_BUDGET))
+          );
+          let woken = 0;
+          for (const [turnId, wake] of [...readyForV1Waiters]) {
+            if (woken >= wakeCount) break;
+            if (!firstForNewSandbox(turnId, freeRealSlots >= preparingTurnIds.size)) continue;
+            readyForV1Waiters.delete(turnId);
+            wake();
+            woken += 1;
+          }
+          if (woken > 0) {
+            await waitForPumpWake(SLOT_POLL_INTERVAL_MS);
+            continue;
           }
         }
-        return false;
-      };
+      }
 
+      const freeSlots = cap.slotCount - cap.occupiedSlots - activePrepCount;
+      const graceMs =
+        activePrepCount > 0 ? PREP_FIFO_GRACE_MS - (Date.now() - lastPrepLaunchedAt) : 0;
+      pumpBlockedByCapacity =
+        freeSlots <= 0 ||
+        !cap.hasHeadroom ||
+        cap.remainingFree < NANOHOST_OBJECTS_PER_SANDBOX_BUDGET;
       const next = pickNextQueuedJob((job, isHeadOfWorkspace) => {
-        if (placingCount >= maxConcurrentPlacements) return false;
+        if (activePrepCount >= maxConcurrentPreps) return false;
         if (canJobJoinOpenSharedSandbox(job)) return true;
         return (
           isHeadOfWorkspace &&
-          freeSlots > activePlacementSlots &&
-          firstForNewSandbox(job.turn.turnId)
+          !pumpBlockedByCapacity &&
+          graceMs <= 0 &&
+          firstForNewSandbox(job.turn.turnId, sparePlace)
         );
       });
-
       if (!next) {
-        pumpWaitingForCapacity = freeSlots <= activePlacementSlots;
-        const hasUnowned = onTarget.some((row) => !isSandboxOwnedByActiveRun(row.sandboxRuntimeId));
-        if (hasUnowned) {
-          void triggerReconcileUnreleasedSandboxes();
-        }
-        await waitForPumpWake(hasUnowned ? SLOT_POLL_INTERVAL_MS : 1_000);
+        await waitForPumpWake(
+          graceMs > 0 ? graceMs : hasUnowned || !cap.hasHeadroom ? SLOT_POLL_INTERVAL_MS : 1_000
+        );
         continue;
       }
 
-      pumpWaitingForCapacity = false;
-      placingCount += 1;
-      activePlacementSlots += 1;
-
-      let placedCalled = false;
-      let yieldedSlot = false;
-      const onPlaced = () => {
-        if (placedCalled) return;
-        placedCalled = true;
-        if (!yieldedSlot) {
-          placingCount = Math.max(0, placingCount - 1);
-          activePlacementSlots = Math.max(0, activePlacementSlots - 1);
-        }
-        notifyPump();
-      };
-      const placementYield: PlacementYieldControl = {
-        placed: onPlaced,
-        yieldNow: () => {
-          if (placedCalled || yieldedSlot) return;
-          yieldedSlot = true;
-          placingCount = Math.max(0, placingCount - 1);
-          activePlacementSlots = Math.max(0, activePlacementSlots - 1);
-          notifyPump();
-        },
-        reclaim: () => {
-          if (placedCalled || !yieldedSlot) return;
-          yieldedSlot = false;
-          placingCount += 1;
-          activePlacementSlots += 1;
-        },
-      };
-
-      const jobPromise = runJob(next, placementYield).finally(() => {
-        onPlaced();
-        placingJobs.delete(jobPromise);
-        notifyPump();
-      });
+      pumpBlockedByCapacity = false;
+      preparingTurnIds.add(next.turn.turnId);
+      lastPrepLaunchedAt = Date.now();
+      const jobPromise = runJob(next, false).finally(() => placingJobs.delete(jobPromise));
       placingJobs.add(jobPromise);
     }
   }
 
-  async function runJob(
-    job: QueuedWorkerJob,
-    placement: PlacementYieldControl | null
-  ): Promise<void> {
+  async function runJob(job: QueuedWorkerJob, offline: boolean): Promise<void> {
     const { turn, queueWait } = job;
     const position = job === queue[0] ? 'head' : 'behind';
     let outcome: 'waiting' | undefined;
     try {
       outcome = await holdThread(
         turn,
-        queueWait.runInDispatchContext(() => executeJob(job, placement))
+        queueWait.runInDispatchContext(() => executeJob(job, offline))
       );
     } catch (error) {
       queueWait.finish(shutdown.aborted ? 'unknown' : 'failure');
@@ -6665,6 +6882,9 @@ export function createWorkerTurnRunner(deps: {
         });
       }
     }
+    preparingTurnIds.delete(turn.turnId);
+    readyForV1Waiters.delete(turn.turnId);
+    storageReleaseTurnIds.delete(turn.turnId);
     endRun(turn.turnId);
     if (outcome === 'waiting') {
       offlineSetup.set(job, position);
@@ -6672,7 +6892,7 @@ export function createWorkerTurnRunner(deps: {
       if (interruptRequested.has(turn.turnId)) await stopTurn(turn);
       return;
     }
-    if (!placement) {
+    if (offline) {
       const index = queue.indexOf(job);
       if (index >= 0) queue.splice(index, 1);
     }
@@ -6825,6 +7045,7 @@ export function createWorkerTurnRunner(deps: {
           requestId: removed.start.requestId,
         });
       }
+      wakeCapacityWatchers();
       return;
     }
 
@@ -7107,6 +7328,7 @@ export function createWorkerTurnRunner(deps: {
     releaseSandboxes() {
       observeHostReadiness();
       // A pass that runs now can have read the Sandboxes before the change.
+      wakeCapacityWatchers();
       void Promise.resolve(reconcileAllInFlight).then(triggerReconcileUnreleasedSandboxes);
       if (hasPendingStopWishes()) wakeStopWishWatcher(true);
     },
@@ -7421,6 +7643,14 @@ export function createWorkerTurnRunner(deps: {
       runnerStartedAtMs = performance.now();
       observeHostReadiness();
       isRecovered = true;
+      if (
+        !unsubscribeDesiredCommits &&
+        typeof hosts.objectExchange?.subscribeDesiredCommits === 'function'
+      ) {
+        unsubscribeDesiredCommits = hosts.objectExchange.subscribeDesiredCommits(() => {
+          wakeCapacityWatchers();
+        });
+      }
       if (queue.length > 0) notifyPump();
       void triggerReconcileUnreleasedSandboxes();
       if (hasPendingStopWishes()) ensureStopWishHostWatcher();
@@ -7428,11 +7658,20 @@ export function createWorkerTurnRunner(deps: {
 
     async stop() {
       clearReconcileRetry();
+      unsubscribeDesiredCommits?.();
+      unsubscribeDesiredCommits = null;
       for (const id of [...drainCutoffTimers.keys()]) clearDrainCutoffTimer(id);
       for (const live of liveSandboxes.values()) live.becameReady.resolve();
-      notifySlotWaiters();
       wakeWaiter?.();
       wakeWaiter = null;
+      for (const wake of [...capacityWaiters]) {
+        capacityWaiters.delete(wake);
+        wake();
+      }
+      for (const [turnId, wake] of [...readyForV1Waiters]) {
+        readyForV1Waiters.delete(turnId);
+        wake();
+      }
       const deadline = deadlineFromTimeoutMs(LAST_ENDINGS_MS);
       for (const run of activeRuns.values()) {
         if (run.hasReported()) continue;

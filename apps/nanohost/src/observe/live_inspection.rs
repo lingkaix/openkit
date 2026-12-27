@@ -139,6 +139,7 @@ struct Current {
 pub struct ReadinessInventory {
     pub host_sequence: u64,
     pub slot_count: usize,
+    pub machine_max_sandboxes: usize,
     pub live_sandboxes: Vec<String>,
     pub live_mounts: Vec<String>,
 }

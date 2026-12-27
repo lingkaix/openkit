@@ -189870,6 +189870,53 @@
                   "effective"
                 ],
                 "additionalProperties": false
+              },
+              "nanoHostSandboxCapacity": {
+                "type": "object",
+                "properties": {
+                  "desired": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "effective": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "machineMax": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "desired",
+                  "effective",
+                  "machineMax"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -201085,5 +201132,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:94558b0d984e7a75fe16d1fe55336ac568d395ce2c96ee18c26625d339542370"
+  "x-openkit-source-digest": "sha256:56171608550971985bdc0469db0811617b829ea6b42dd3691a2a4d6e07789a0c"
 }

@@ -539,12 +539,56 @@ function targetsHaveInitializedEntry(targetsJson: string): boolean {
   );
 }
 
-function countNonStoppedSandboxesOnHost(tx: StorageReadTx, runtimeTargetId: string): number {
+/** Counts all non-stopped Sandboxes currently occupying physical Host slots on `runtimeTargetId`. */
+export function countNonStoppedSandboxesOnHost(tx: StorageReadTx, runtimeTargetId: string): number {
   return tx.get<{ readonly count: number }>(
     `SELECT COUNT(*) AS count FROM sandbox_runtime_records
      WHERE runtime_target_id = ? AND lifecycle_state <> 'stopped'`,
     runtimeTargetId
   )!.count;
+}
+
+/** Lists all non-stopped Sandbox IDs currently occupying physical Host slots on `runtimeTargetId`. */
+export function readOpenSandboxIdsOnHost(tx: StorageReadTx, runtimeTargetId: string): string[] {
+  return tx
+    .all<{ readonly sandboxRuntimeId: string }>(
+      `SELECT sandbox_runtime_id AS sandboxRuntimeId
+       FROM sandbox_runtime_records
+       WHERE runtime_target_id = ? AND lifecycle_state <> 'stopped'`,
+      runtimeTargetId
+    )
+    .map((row) => row.sandboxRuntimeId);
+}
+
+/**
+ * Lists non-stopping Sandbox incarnations whose durable desired-object budget (`1 + 3`) remains
+ * reserved on `runtimeTargetId` (`lifecycle_state IN ('allocating', 'open')`, no stop request,
+ * and not whole-retirement pinned).
+ */
+export function readReservedSandboxIdsForBudget(
+  tx: StorageReadTx,
+  runtimeTargetId: string
+): string[] {
+  return tx
+    .all<{ readonly sandboxRuntimeId: string }>(
+      `SELECT sandbox_runtime_id AS sandboxRuntimeId
+       FROM sandbox_runtime_records
+       WHERE runtime_target_id = ?
+         AND lifecycle_state IN ('allocating', 'open')
+         AND stop_request_id IS NULL
+         AND whole_retirement_pinned = 0`,
+      runtimeTargetId
+    )
+    .map((row) => row.sandboxRuntimeId);
+}
+
+/** Reads the current effective slot count recorded for `runtimeTargetId`, or 1 when absent. */
+export function readConfiguredSlotCountOnHost(tx: StorageReadTx, runtimeTargetId: string): number {
+  const row = tx.get<{ readonly slotCount: number }>(
+    `SELECT slot_count AS slotCount FROM nanohost_runtime_targets WHERE target_id = ?`,
+    runtimeTargetId
+  );
+  return row ? Math.max(1, row.slotCount) : 1;
 }
 
 function hasContributorsForVolume(tx: StorageReadTx, storageRef: string): boolean {

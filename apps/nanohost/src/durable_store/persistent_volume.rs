@@ -201,6 +201,11 @@ pub struct PersistentVolumeStore {
 }
 
 impl PersistentVolumeStore {
+    /// Returns the persistent volume storage root path for disk capacity checks.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Opens retained metadata without settling any existing writer.
     pub fn open_fixed(docker_socket: PathBuf) -> Result<Self, &'static str> {
         Self::open_at(

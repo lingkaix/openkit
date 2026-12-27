@@ -12,6 +12,7 @@ import { createExecutionModule } from '../composition/execution.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { cancelTurn, createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import { OperationError } from '../operation-error.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
 import {
   listOpenExecutionSandboxesOffMain,
@@ -212,6 +213,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'a'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -682,6 +684,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'b'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
     await shutdownAllCoreStorageClients();
@@ -1074,6 +1077,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'f'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -1520,6 +1524,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: receiptStore,
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -1812,6 +1817,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       physicalEpoch: epoch,
       receiptStoreId: 'e'.repeat(64),
       hostSequence: 1,
+      slotCount: 1,
       observedAt: '2026-12-22T01:00:05.000Z',
     });
 
@@ -2769,7 +2775,12 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         },
         now: '2026-12-22T06:00:09.000Z',
       })
-    ).rejects.toThrow(LifecycleGateError);
+    ).rejects.toSatisfy(
+      (error: unknown) =>
+        error instanceof OperationError &&
+        error.code === 'nanohost_object_set_bound_exceeded' &&
+        error.storageCheck === 'host-slot-full'
+    );
     expect(await readWorkerStorageBindingOffMain(dataRoot, 'vol_over_cap')).toBeNull();
 
     // 4. Cheap discriminator (design-host-guard-1222.md): stop sbx1, release gen 1, reattach gen 2, replay old gen 1 detach -> refuses!

@@ -141,6 +141,9 @@ const boot = await runBootPhases({
           get readNanoHostResidentTurnLimit() {
             return facts.readNanoHostResidentTurnLimit;
           },
+          get readNanoHostSandboxCapacity() {
+            return facts.readNanoHostSandboxCapacity;
+          },
           get subscriptionAccounts() {
             return facts.subscriptionAccounts;
           },

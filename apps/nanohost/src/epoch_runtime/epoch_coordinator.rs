@@ -1736,11 +1736,35 @@ impl EpochCoordinator {
         })
     }
 
+    /// Configures both the default and machine-ceiling Sandbox slot counts for this Epoch.
+    pub fn set_slot_capacity(&mut self, default_slots: usize, machine_max_sandboxes: usize) {
+        let ceiling = machine_max_sandboxes.max(1);
+        let default = default_slots.clamp(1, ceiling);
+        if let Some(bindings) = self.incarnation_bindings_mut() {
+            bindings.machine_max_sandboxes = ceiling;
+            bindings.default_slots = default;
+            bindings.max_slots = default;
+        }
+    }
+
     /// Configures physical Sandbox slot capacity for multi-Sandbox hosting on this Epoch (r15, A2).
     pub fn set_max_slots(&mut self, slots: usize) {
         if let Some(bindings) = self.incarnation_bindings_mut() {
-            bindings.max_slots = slots.max(1);
+            let ceiling = bindings.machine_max_sandboxes;
+            bindings.max_slots = if ceiling > 0 {
+                slots.clamp(1, ceiling)
+            } else {
+                slots.max(1)
+            };
         }
+    }
+
+    /// Returns the filesystem roots whose free space bounds Sandbox creation on this Host.
+    pub fn storage_capacity_paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.epoch_root.clone(),
+            self.persistent_volumes.root().to_path_buf(),
+        ]
     }
 
     /// Returns the lock-free Gateway health signals owned by this Epoch's member monitor.
@@ -1771,6 +1795,7 @@ impl HarnessLivenessProbe {
 pub struct ReadinessCheckInput {
     docker_socket: PathBuf,
     slot_count: usize,
+    machine_max_sandboxes: usize,
     known: KnownSandboxes,
     vault: super::standing_vault::StandingResourceVault,
     projection: super::source_projection::SourceProjection,
@@ -1971,6 +1996,7 @@ fn attribute_footprint(
 /// Verified off-loop readiness result ready for pure in-memory commit on the owner loop (O1).
 pub struct ReadinessCheckOutput {
     slot_count: usize,
+    machine_max_sandboxes: usize,
     live_mounts: BTreeSet<String>,
     confirmed_ids: Vec<String>,
     has_containers_or_mounts: bool,
@@ -2054,9 +2080,15 @@ impl EpochCoordinator {
             return Ok(None);
         }
         let docker_socket = self.image_backend.docker_socket().to_path_buf();
-        let slot_count = self
-            .incarnation_bindings()
-            .map_or(1, |bindings| bindings.max_slots.max(1));
+        let (slot_count, machine_max_sandboxes) = self.incarnation_bindings().map_or((1, 1), |b| {
+            let slots = if b.default_slots > 0 {
+                b.default_slots
+            } else {
+                b.max_slots.max(1)
+            };
+            let ceiling = b.machine_max_sandboxes.max(slots);
+            (slots, ceiling)
+        });
         let known = known_sandboxes(control);
         let projection = self
             .source_projection
@@ -2066,6 +2098,7 @@ impl EpochCoordinator {
         Ok(Some(ReadinessCheckInput {
             docker_socket,
             slot_count,
+            machine_max_sandboxes,
             known,
             vault: vault.clone(),
             projection,
@@ -2110,6 +2143,7 @@ impl EpochCoordinator {
             return Err(("Sandbox readiness check cancelled", Vec::new()));
         }
         let slot_count = input.slot_count;
+        let machine_max_sandboxes = input.machine_max_sandboxes;
         let known = input.known;
         let vault = input.vault;
         let projection = input.projection;
@@ -2158,6 +2192,7 @@ impl EpochCoordinator {
         };
         Ok(ReadinessCheckOutput {
             slot_count,
+            machine_max_sandboxes,
             live_mounts,
             confirmed_ids,
             has_containers_or_mounts,
@@ -2202,6 +2237,7 @@ impl EpochCoordinator {
             crate::observe::ReadinessInventory {
                 host_sequence,
                 slot_count: output.slot_count,
+                machine_max_sandboxes: output.machine_max_sandboxes,
                 live_sandboxes,
                 live_mounts: output.live_mounts.into_iter().collect(),
             },

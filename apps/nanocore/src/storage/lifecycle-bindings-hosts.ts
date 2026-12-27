@@ -31,7 +31,7 @@ export interface HostCreateData {
   readonly identityId: string;
   readonly deploymentId: string;
   readonly observedAt: string;
-  readonly slotCount?: number | undefined;
+  readonly slotCount: number;
 }
 
 export interface HostTransitionPatch {
@@ -428,7 +428,14 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
         `Host can only be created in Unreachable state, not ${initialState}.`
       );
     }
-    const slotCount = data.slotCount ?? 1;
+    if (!Number.isSafeInteger(data.slotCount) || data.slotCount < 1) {
+      throw new LifecycleGateError(
+        'Hosts',
+        'Host',
+        'state_mismatch',
+        'Host creation requires a positive integer slotCount.'
+      );
+    }
     return {
       permits: [{ table: 'nanohost_runtime_targets', action: 'INSERT' }],
       sql: `INSERT OR ABORT INTO nanohost_runtime_targets (
@@ -437,7 +444,7 @@ export const HOST_BINDING: DeclarativeLifecycleBinding<'Host'> = {
               observed_at, slot_count, last_fresh_ready_at, vault_epoch_fence_json,
               lifecycle_state, reattach_pending
             ) VALUES (?, ?, ?, 1, 0, 0, 0, NULL, NULL, ?, ?, NULL, NULL, 'Unreachable', 0)`,
-      params: [key.targetId, data.identityId, data.deploymentId, data.observedAt, slotCount],
+      params: [key.targetId, data.identityId, data.deploymentId, data.observedAt, data.slotCount],
     };
   },
   verifyCreated: (readTx, key, initialState, data) => {

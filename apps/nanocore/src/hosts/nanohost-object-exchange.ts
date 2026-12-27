@@ -66,7 +66,10 @@ import {
   WorkerImageSettlementDeferred,
   WorkerImageSettlementIdentitySchema,
 } from '../runtime/execution-step-journal.js';
-import { NanoHostEffectNotEnqueuedError } from './nanohost-effect-identity.js';
+import {
+  NanoHostEffectNotEnqueuedError,
+  type WaitableHostCapacityBoundKind,
+} from './nanohost-effect-identity.js';
 import { readNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 
 export {
@@ -181,14 +184,19 @@ export function validateDesiredObjectAdmission(input: {
 
 /** Typed HTTP/transport error emitted by the NanoHost object exchange boundary. */
 export class NanoHostObjectExchangeError extends Error {
+  public readonly waitableBoundKind?: WaitableHostCapacityBoundKind | undefined;
+
   public constructor(
     public readonly status: number,
     public readonly code: string,
     message: string,
-    options?: ErrorOptions
+    options?: ErrorOptions & {
+      readonly waitableBoundKind?: WaitableHostCapacityBoundKind | undefined;
+    }
   ) {
     super(message, options);
     this.name = 'NanoHostObjectExchangeError';
+    this.waitableBoundKind = options?.waitableBoundKind;
   }
 }
 
@@ -608,6 +616,49 @@ export interface CreateNanoHostObjectExchangeInput {
   readonly now?: () => string;
 }
 
+/**
+ * Exact-site classification of waitable Host capacity refusals.
+ *
+ * Returns a non-null waitable bound kind ONLY for explicitly classified pre-commit slot,
+ * desired-object budget, or transient aggregate snapshot-byte refusals; never guesses across
+ * arbitrary cause chains and never treats single-object-too-large, revision conflicts, storage
+ * fencing, or authorization refusals as waitable.
+ */
+export function waitableCapacityRefusalKind(error: unknown): WaitableHostCapacityBoundKind | null {
+  if (error instanceof NanoHostEffectNotEnqueuedError) {
+    return error.waitableBoundKind ?? null;
+  }
+  if (error instanceof NanoHostObjectExchangeError) {
+    return error.waitableBoundKind ?? null;
+  }
+  if (error instanceof OperationError && error.code === 'nanohost_object_set_bound_exceeded') {
+    const check = error.storageCheck;
+    if (check === 'host-slot-full') return 'host_slot';
+    if (check === 'object-budget-full') return 'object_count';
+    if (check === 'snapshot-bytes-full') return 'snapshot_bytes';
+    return null;
+  }
+  if (
+    error instanceof StorageOperationRefusalError &&
+    error.code === 'nanohost_object_set_bound_exceeded'
+  ) {
+    const check = error.diagnostic?.check;
+    if (check === 'host-slot-full') return 'host_slot';
+    if (check === 'object-budget-full') return 'object_count';
+    if (check === 'snapshot-bytes-full') return 'snapshot_bytes';
+    return null;
+  }
+  if (
+    error instanceof NanoHostDesiredObjectsRefusal &&
+    error.code === 'nanohost_object_set_bound_exceeded'
+  ) {
+    if (error.boundKind === 'object_count') return 'object_count';
+    if (error.boundKind === 'snapshot_bytes') return 'snapshot_bytes';
+    return null;
+  }
+  return null;
+}
+
 /** Authoritative Core-side NanoHost object exchange engine (R2, R3, R4, R11). */
 export interface NanoHostObjectExchange {
   /** Handles POST /api/nanohost/transport/objects/exchange on the authoritative H2 session. */
@@ -654,6 +705,8 @@ export interface NanoHostObjectExchange {
   ): Promise<void>;
   /** Registers a domain consumer invoked idempotently when statuses for `kind` arrive. */
   registerStatusConsumer(kind: HostDesiredObject['kind'], consumer: HostObjectStatusConsumer): void;
+  /** Subscribes to desired-object commit notifications (e.g., object forget / sync completion). */
+  subscribeDesiredCommits(listener: () => void): () => void;
   /** Durably inserts or monotonically advances one desired object in `core.sqlite` (public `run` / `absent` only). */
   upsertDesiredObject(
     targetId: string,
@@ -1086,7 +1139,9 @@ export function createNanoHostObjectExchange(
           }
         }
         if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+          const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
           throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+            waitableBoundKind,
             cause: error,
           });
         }
@@ -1122,12 +1177,27 @@ export function createNanoHostObjectExchange(
 
   function translateRefusal(error: unknown): never {
     if (error instanceof NanoHostDesiredObjectsRefusal) {
+      const waitableBoundKind =
+        error.code === 'nanohost_object_set_bound_exceeded' &&
+        (error.boundKind === 'object_count' || error.boundKind === 'snapshot_bytes')
+          ? error.boundKind
+          : undefined;
       throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        waitableBoundKind,
         cause: error,
       });
     }
-    if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+    if (error instanceof StorageOperationRefusalError) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
       throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        waitableBoundKind,
+        cause: error,
+      });
+    }
+    if (error instanceof OperationError) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      throw new NanoHostObjectExchangeError(error.status, error.code, error.message, {
+        waitableBoundKind,
         cause: error,
       });
     }
@@ -2648,12 +2718,13 @@ export function createNanoHostObjectExchange(
         }
       );
     } catch (error) {
-      if (isProvedNotCommittedStorageError(error)) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      if (isProvedNotCommittedStorageError(error) || waitableBoundKind !== undefined) {
         throw new NanoHostEffectNotEnqueuedError(
           request.operation,
           request.objectId,
           (error as NanoHostObjectExchangeError).message,
-          { cause: error }
+          { waitableBoundKind, cause: error }
         );
       }
       throw error;
@@ -2892,17 +2963,20 @@ export function createNanoHostObjectExchange(
         status: committedStatusOf(reply.record),
       };
     } catch (error) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
       if (
         isProvedNotCommittedStorageError(error) ||
+        waitableBoundKind !== undefined ||
         (error instanceof NanoHostObjectExchangeError &&
           (error.code === 'sandbox_allocation_authority_closed' ||
+            error.code === 'nanohost_object_payload_too_large' ||
             error.message.includes('Sandbox allocation authority')))
       ) {
         throw new NanoHostEffectNotEnqueuedError(
           'sandbox.create',
           spec.createRequestId,
           (error as NanoHostObjectExchangeError).message,
-          { cause: error }
+          { waitableBoundKind, cause: error }
         );
       }
       throw error;
@@ -3097,6 +3171,33 @@ export function createNanoHostObjectExchange(
     return { targetId, objectId: frozen.incarnationId, revision };
   }
 
+  const HOST_PRESSURE_REASON_TOKENS = ['host:memory', 'host:disk'] as const;
+  type HostPressureReasonToken = (typeof HOST_PRESSURE_REASON_TOKENS)[number];
+
+  function extractHostPressureTokens(tokens: unknown): HostPressureReasonToken[] {
+    if (!Array.isArray(tokens)) return [];
+    const found: HostPressureReasonToken[] = [];
+    for (const token of HOST_PRESSURE_REASON_TOKENS) {
+      if (tokens.includes(token)) found.push(token);
+    }
+    return found;
+  }
+
+  function describeHostResourcePressure(tokens: readonly HostPressureReasonToken[]): string | null {
+    const hasMemory = tokens.includes('host:memory');
+    const hasDisk = tokens.includes('host:disk');
+    if (hasMemory && hasDisk) {
+      return 'NanoHost could not start this Sandbox because the Host is low on memory and disk space. Wait for running work or free space and try again.';
+    }
+    if (hasMemory) {
+      return 'NanoHost could not start this Sandbox because the Host is low on memory. Wait for running work to finish and try again.';
+    }
+    if (hasDisk) {
+      return 'NanoHost could not start this Sandbox because the Host is low on disk space. Free space on the Host and try again.';
+    }
+    return null;
+  }
+
   async function startSandboxObject(
     request: HostSandboxStartRequest
   ): Promise<Record<string, unknown>> {
@@ -3104,11 +3205,15 @@ export function createNanoHostObjectExchange(
     const admitted = await admitSandboxObject(request);
     const readiness = deps.readCurrentReadiness();
     const spec = request.spec;
+    let lastQueuedPressure: HostPressureReasonToken[] = [];
 
     const status = await waitForObjectStatus(
       admitted.targetId,
       admitted.objectId,
       (observed) => {
+        if (observed.phase === 'queued') {
+          lastQueuedPressure = extractHostPressureTokens(observed.waitsFor);
+        }
         if (
           observed.phase === 'attempting' &&
           observed.facts?.state === 'created' &&
@@ -3173,6 +3278,15 @@ export function createNanoHostObjectExchange(
               ? detail.receiptPhysicalEpoch
               : (readiness?.physicalEpoch ?? spec.originPhysicalEpoch),
         });
+      }
+      if (status.cause === 'deadline_exceeded_before_start') {
+        const pressureTokens = Array.isArray(detail.waitsFor)
+          ? extractHostPressureTokens(detail.waitsFor)
+          : lastQueuedPressure;
+        const pressureMessage = describeHostResourcePressure(pressureTokens);
+        if (pressureMessage !== null) {
+          throw new NanoHostObjectExchangeError(409, 'host_resource_pressure', pressureMessage);
+        }
       }
       throw new NanoHostObjectExchangeError(
         409,
@@ -3631,24 +3745,38 @@ export function createNanoHostObjectExchange(
     const metaPayload: Record<string, unknown> | null = admission?.writerHold
       ? { writerHold: admission.writerHold }
       : null;
-    const revision = await upsertDesiredObject(
-      targetId,
-      {
-        id: frozen.objectId,
-        kind: 'storage',
-        want: 'run',
-        spec,
-      },
-      metaPayload,
-      undefined,
-      undefined,
-      {
-        readiness: entry.readiness,
-        readinessFrozen: true,
-        deadline: entry.deadline,
-        signal: entry.signal,
+    let revision: number;
+    try {
+      revision = await upsertDesiredObject(
+        targetId,
+        {
+          id: frozen.objectId,
+          kind: 'storage',
+          want: 'run',
+          spec,
+        },
+        metaPayload,
+        undefined,
+        undefined,
+        {
+          readiness: entry.readiness,
+          readinessFrozen: true,
+          deadline: entry.deadline,
+          signal: entry.signal,
+        }
+      );
+    } catch (error) {
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      if (isProvedNotCommittedStorageError(error) || waitableBoundKind !== undefined) {
+        throw new NanoHostEffectNotEnqueuedError(
+          frozen.operation,
+          frozen.objectId,
+          (error as NanoHostObjectExchangeError).message,
+          { waitableBoundKind, cause: error }
+        );
       }
-    );
+      throw error;
+    }
     const record = await readDesiredObject(targetId, frozen.objectId, entry.signal);
     return {
       targetId,
@@ -3837,6 +3965,13 @@ export function createNanoHostObjectExchange(
   async function admitTransferObject(
     rawRequest: HostTransferAdmitRequest
   ): Promise<HostObjectAdmitResult> {
+    return admitTransferObjectWithEntry(rawRequest);
+  }
+
+  async function admitTransferObjectWithEntry(
+    rawRequest: HostTransferAdmitRequest,
+    preFrozenEntry?: FrozenExchangeEntry
+  ): Promise<HostObjectAdmitResult> {
     rawRequest = freezeEntry(rawRequest);
     // B-P3 / D08 / B21 / B22: Synchronously freeze objectId, operation, targetId, spec, deadline,
     // signal, and connection tenure BEFORE `await authorize()` or `await beforeDelivery()`.
@@ -3853,11 +3988,13 @@ export function createNanoHostObjectExchange(
     const beforeDelivery = rawRequest.beforeDelivery;
     const importPayload = rawRequest.importPayload;
     const collectChecks = rawRequest.collectChecks;
-    const entry = freezeExchangeEntry({
-      explicitTargetId: frozen.targetId,
-      deliveryDeadlineUnixMs: frozen.deliveryDeadlineUnixMs,
-      signal,
-    });
+    const entry =
+      preFrozenEntry ??
+      freezeExchangeEntry({
+        explicitTargetId: frozen.targetId,
+        deliveryDeadlineUnixMs: frozen.deliveryDeadlineUnixMs,
+        signal,
+      });
     const targetId = entry.targetId;
     if (!targetId) {
       throw new NanoHostEffectNotEnqueuedError(
@@ -3895,7 +4032,7 @@ export function createNanoHostObjectExchange(
         ...(importPayload ? { importPayload } : {}),
         ...(collectChecks ? { collectChecks } : {}),
         ...(beforeDelivery ? { beforeDelivery } : {}),
-        ...(signal ? { signal } : {}),
+        ...(entry.signal ? { signal: entry.signal } : {}),
       });
     }
     try {
@@ -3926,6 +4063,15 @@ export function createNanoHostObjectExchange(
       };
     } catch (error) {
       releaseEphemeralTransferStream(frozen.objectId);
+      const waitableBoundKind = waitableCapacityRefusalKind(error) ?? undefined;
+      if (isProvedNotCommittedStorageError(error) || waitableBoundKind !== undefined) {
+        throw new NanoHostEffectNotEnqueuedError(
+          frozen.operation,
+          frozen.objectId,
+          (error as NanoHostObjectExchangeError).message,
+          { waitableBoundKind, cause: error }
+        );
+      }
       throw error;
     }
   }
@@ -4004,7 +4150,56 @@ export function createNanoHostObjectExchange(
         deadlineTimer.unref?.();
       }
       const effectiveSignal = combinedController?.signal ?? externalSignal;
-      const admitted = await admitTransferObject(request);
+      // Freeze Host connection, target identity, and monotonic write deadline ONCE synchronously
+      // at operation entry so pre-commit capacity retries never adopt a replacement connection or
+      // target and never reset the default write allowance.
+      const entry = freezeExchangeEntry({
+        explicitTargetId: request.targetId,
+        deliveryDeadlineUnixMs: request.deliveryDeadlineUnixMs,
+        signal: effectiveSignal,
+      });
+      const waitForTransferCapacity = (ms: number, signal?: AbortSignal): Promise<void> => {
+        if (signal?.aborted) return Promise.resolve();
+        return new Promise((resolve) => {
+          let unsubscribe: (() => void) | undefined;
+          let abortCleanup: Disposable | undefined;
+          const done = () => {
+            clearTimeout(timer);
+            unsubscribe?.();
+            abortCleanup?.[Symbol.dispose]();
+            resolve();
+          };
+          const timer = setTimeout(done, ms);
+          timer.unref?.();
+          unsubscribe = subscribeDesiredCommits(done);
+          if (signal) {
+            abortCleanup = addAbortListener(signal, done);
+            if (signal.aborted) done();
+          }
+        });
+      };
+      let admitted: HostObjectAdmitResult;
+      for (;;) {
+        try {
+          admitted = await admitTransferObjectWithEntry(request, entry);
+          break;
+        } catch (error) {
+          if (
+            !(error instanceof NanoHostEffectNotEnqueuedError) ||
+            error.waitableBoundKind === undefined
+          ) {
+            throw error;
+          }
+          const remainingMs = remainingTimeMs(entry.deadline);
+          if (entry.signal?.aborted || remainingMs <= 0) {
+            throw error;
+          }
+          await waitForTransferCapacity(Math.min(500, remainingMs), entry.signal);
+          if (entry.signal?.aborted || remainingTimeMs(entry.deadline) <= 0) {
+            throw error;
+          }
+        }
+      }
       const existingRecord = await readDesiredObject(admitted.targetId, admitted.objectId);
       if (admitted.status) {
         if (admitted.status.phase === 'succeeded') {
@@ -4084,6 +4279,7 @@ export function createNanoHostObjectExchange(
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       externalAbort?.[Symbol.dispose]();
       callerImportBody?.fill(0);
+      request.importPayload?.body?.fill(0);
     }
   }
 
@@ -4138,6 +4334,7 @@ export function createNanoHostObjectExchange(
     readTransferObjectStatus,
     withdrawTransferObject,
     runTransferObject,
+    subscribeDesiredCommits,
     createNodeDriver,
   };
 }

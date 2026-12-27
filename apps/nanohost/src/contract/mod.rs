@@ -31,7 +31,7 @@ pub(crate) use object_contract::HostDesiredObject;
 pub(crate) use object_contract::{
     CANCEL_JOIN_GRACE_MS, DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS,
     DEADLINE_IMAGE_INSPECT_MS, EXCHANGE_INTERVAL_MS, HostSessionRef, MAX_OBJECTS,
-    MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, canonical_json_string,
+    MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, OBJECTS_PER_SANDBOX_BUDGET, canonical_json_string,
 };
 pub(crate) use object_contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostImageObjectSpec,

@@ -1,7 +1,7 @@
 {
   "kind": "openkit-nanohost-object-contract",
   "schemaVersion": 1,
-  "transportRevision": 5,
+  "transportRevision": 6,
   "exchangePath": "/api/nanohost/transport/objects/exchange",
   "byteTransferPaths": {
     "buildInput": "/api/nanohost/transport/objects/bytes/build-input",
@@ -11,8 +11,9 @@
     "collectUpload": "/api/nanohost/transport/objects/bytes/collect"
   },
   "bounds": {
-    "maxSnapshotBytes": 524288,
-    "maxObjects": 64,
+    "maxSnapshotBytes": 1048576,
+    "maxObjects": 256,
+    "objectsPerSandboxBudget": 4,
     "exchangeIntervalMs": 5000,
     "leaseTtlMs": 60000,
     "cancelJoinGraceMs": 15000
@@ -53,7 +54,7 @@
     "exec:aggregate": { "capacity": "configured_slots + 2" },
     "exec:image": { "capacity": 1 },
     "exec:storage": { "capacity": 1 },
-    "exec:transfer": { "capacity": 2 },
+    "exec:transfer": { "capacity": "clamp(configured_slots, 2, 8)" },
     "slot:sandbox": { "capacity": "configured_slots" },
     "vol:*": { "capacity": 1 },
     "sandbox-io:*": { "capacity": 1 },

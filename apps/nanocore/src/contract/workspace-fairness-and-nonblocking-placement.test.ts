@@ -2,7 +2,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   type Author,
@@ -120,6 +120,43 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
     }
     expect(startedOrder).toEqual(ready);
   }, 180_000);
+
+  for (const restart of [false, true]) {
+    const when = restart ? 'after Core restarts' : 'during ordinary work';
+    it(`keeps the only place for the older Turn of the same Workspace ${when}`, async () => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = await openWorkers(seed, oneWorkerPerSandbox);
+      expect(host.capacity).toBe(1);
+      const first = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
+
+      if (restart) await host.disconnect();
+      host.answersStorage = false;
+      const older = await startTask(core, workspaceId, owner, first.threadId, 'Reuse storage.');
+      const younger = await startTask(core, workspaceId, owner);
+      let running = core;
+      if (restart) {
+        await core.stop();
+        running = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+        await host.connect();
+      }
+      try {
+        await expect.poll(() => host.openStorage, patient).toBeGreaterThan(0);
+        // Keep the inspection open long enough for a fresh Thread to take an unclaimed place.
+        await new Promise((resolve) => setTimeout(resolve, 6_000));
+      } finally {
+        host.answersStorage = true;
+      }
+      for (const task of [older, younger]) {
+        expect((await endOfTask(running, host, task, owner)).status).toBe('completed');
+      }
+      expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([
+        first.turnId,
+        older.turnId,
+        younger.turnId,
+      ]);
+    }, 120_000);
+  }
 
   it('does not let a slow pre-placement storage inspection in one Workspace hold back another Workspace', async () => {
     const { workspaceId: wsA, owner } = seed.team;
