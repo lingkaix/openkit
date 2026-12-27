@@ -32,6 +32,7 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 - `vault-backend.ts` defines the Vault operations. `vault-unlock-state.ts` owns the key and serializes changes and unlocks. A lock invalidates earlier handles.
 - `vault-database.ts` verifies the deployment key and checks erasure after withdrawal.
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
+- `server-mcp-authority.ts` binds a Server connector grant to the confirmed catalog version and connection. For HTTP OpenAPI, `generalConnectorCapability` includes the endpoint, account, connection ID and values, Workspace list, header and one audience. The Gateway checks that target again at use.
 - `vault-claim.ts` owns `claimVaultValue` (the single serialized claim step across all value-opening sites), delivery proof recording, and holder closure after an Epoch change or restart.
 - `destination.ts` owns item destination normalization, tool-server origin validation (`A-VLT-33`), and field/destination grant checks.
 - `program-place.ts` owns Worker and Core program holder places and known holder-end proof codecs.
