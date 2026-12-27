@@ -1528,6 +1528,8 @@ export function workspaceRestoreW1OriginalKey(
 }
 
 const WorkspaceRestoreOriginalLookupSchema = z.strictObject({
+  /** Expose independently proved inventory pins, never a publication, on conflicting receipt input. */
+  historicalInventory: z.literal(true).optional(),
   workspaceId: WorkspaceIdSchema,
   w7Revision: z.number().int().positive().optional(),
   restoreOriginalKey: z.string().min(1).optional(),
@@ -1683,7 +1685,7 @@ function restoreReceipt(
     Date.parse(receipt.expires_at) - Date.parse(receipt.created_at) !== DEFAULT_IDEMPOTENCY_TTL_MS
   )
     uncertainRestore('receipt-binding');
-  return receipt;
+  return Date.parse(receipt.expires_at) > Date.now() ? receipt : undefined;
 }
 
 /** One attempt can have only one start and one ending. Search both coordinates before checking their agreement (A-PRT-106). */
@@ -1691,7 +1693,8 @@ function readRestoreProof(
   tx: StorageReadTx,
   workspaceId: string,
   key: string | undefined,
-  revision: number | undefined
+  revision: number | undefined,
+  historicalInventory = false
 ) {
   const starts = tx.all<RestoreOriginal>(
     `SELECT * FROM lifecycle_original_commits WHERE original_key=? OR
@@ -1797,10 +1800,22 @@ function readRestoreProof(
   const committed = Date.parse(end.committed_at);
   if (
     receipt
-      ? Date.parse(receipt.created_at) !== committed || receipt.input_hash !== w7.inputHash
+      ? Date.parse(receipt.created_at) !== committed
       : Date.now() < committed + DEFAULT_IDEMPOTENCY_TTL_MS
   )
     uncertainRestore('publication-receipt');
+  if (receipt && receipt.input_hash !== w7.inputHash) {
+    if (!historicalInventory) uncertainRestore('publication-receipt-input');
+    // Both original digests still pin the two sides. They cannot settle the outcome.
+    return {
+      originalKey,
+      w7,
+      w1: null,
+      w2: null,
+      record,
+      unconfirmedPreservationDigest: closed.preservationManifestDigest,
+    };
+  }
   return { originalKey, w7, w1: { originalKey: w1Key, ...closed }, w2: null, record };
 }
 
@@ -7141,6 +7156,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               request: WorkspaceRestoreRequestSchema.nullable(),
             })
             .nullable(),
+          unconfirmedPreservationDigest: SealedBackupDigestSchema.nullable(),
           /** The request of the restore that is stopped now. */
           stoppedRequestId: RequestIdSchema.nullable(),
           /** Whether the Workspace had no later restore. */
@@ -7190,6 +7206,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
     ) => {
       const { workspaceId, w7Revision, restoreOriginalKey, actorUserId, selection } = input.query;
+      if (restoreOriginalKey && !restoreOriginalKey.startsWith(`workspace-w7:${workspaceId}:`))
+        throw refusal('not_found', 'workspace-restore-selector', 'read');
       if (!restoreOriginalKey && !selection && w7Revision === undefined)
         throw refusal('invalid_request', 'workspace-restore-selector', 'read');
       const row = readRegistryRow(ctx.tx, workspaceId);
@@ -7237,7 +7255,13 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         uncertainRestore('orphan-ending');
       // A wrong selector is not contradictory storage. Prove the stored coordinates first.
       const proof = selected
-        ? readRestoreProof(ctx.tx, workspaceId, selected.original_key, undefined)
+        ? readRestoreProof(
+            ctx.tx,
+            workspaceId,
+            selected.original_key,
+            undefined,
+            input.query.historicalInventory
+          )
         : null;
       const w7 = proof?.w7;
       const w1 = proof?.w1;
@@ -7278,6 +7302,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ? latest.requestId
             : null,
         isLatest: !!w7 && latest?.revision === w7.toRevision,
+        unconfirmedPreservationDigest: proof?.unconfirmedPreservationDigest ?? null,
         pendingVaultConfirmation: pendingVaultRow
           ? {
               restoreId: pendingVaultRow.restore_id,

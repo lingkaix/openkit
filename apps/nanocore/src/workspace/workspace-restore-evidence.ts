@@ -1002,6 +1002,7 @@ export async function inspectWorkspaceRestoreAttempt(
           ...restorePrincipal(input),
           query: {
             workspaceId,
+            historicalInventory: true,
             ...(selector.restoreOriginalKey !== undefined
               ? { restoreOriginalKey: selector.restoreOriginalKey }
               : {}),
@@ -1078,7 +1079,8 @@ export async function inspectWorkspaceRestoreAttempt(
     const predecessor = {
       fromGeneration: w7.fromGeneration,
       preservationBackupId: w1?.preservationBackupId ?? w7.preservationBackupId,
-      preservationManifestDigest: w1?.preservationManifestDigest ?? null,
+      preservationManifestDigest:
+        w1?.preservationManifestDigest ?? lookup.unconfirmedPreservationDigest,
       kind: predecessorKind,
     };
 
@@ -1128,7 +1130,7 @@ export async function inspectWorkspaceRestoreAttempt(
       readonly required: boolean;
       readonly reason: 'legacy_choice_less' | 'evidence_unreadable' | null;
     };
-    if (!w7.request || !w7.sourceBackupId) {
+    if (lookup.unconfirmedPreservationDigest || !w7.request || !w7.sourceBackupId) {
       needsNewReview = { required: true, reason: 'evidence_unreadable' };
     } else {
       const legacyBaseCommand = {
@@ -1155,7 +1157,7 @@ export async function inspectWorkspaceRestoreAttempt(
         kind: isCurrentStopped ? 'stopped' : 'uncertain',
         reason: isCurrentStopped
           ? 'Restore stopped after W7 and before W1 or W2 committed; inspect, finish, or abandon explicitly.'
-          : 'No W1 or W2 completion record matches this W7 attempt and the Workspace is no longer at that W7 revision.',
+          : 'The recorded result disagrees with the request receipt. Recovery is required.',
         hasCandidateStage: slot?.hasCandidate ?? false,
         hasPredecessorStage: slot?.hasPredecessor ?? false,
         needsNewReview,
@@ -1293,7 +1295,10 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         client.read(
           core,
           workspaceStorageOperations.ops.restoreOriginalLookup,
-          { ...restorePrincipal(input), query: { workspaceId, restoreOriginalKey, w7Revision } },
+          {
+            ...restorePrincipal(input),
+            query: { workspaceId, restoreOriginalKey, w7Revision, historicalInventory: true },
+          },
           { signal }
         );
       const lookup = await readAttempt();
@@ -1310,7 +1315,8 @@ export async function inspectWorkspaceRestoreAttemptInventories(
       const { w7, w1 } = lookup;
 
       const predecessorBackupId = w1?.preservationBackupId ?? w7.preservationBackupId;
-      const predecessorRecordedDigest = w1?.preservationManifestDigest ?? null;
+      const predecessorRecordedDigest =
+        w1?.preservationManifestDigest ?? lookup.unconfirmedPreservationDigest;
       let predecessor: WorkspaceHistoricalSideInventory;
       if (!predecessorBackupId || !predecessorRecordedDigest) {
         predecessor = {
@@ -1381,6 +1387,7 @@ export async function inspectWorkspaceRestoreAttemptInventories(
         !isDeepStrictEqual(current.w7, w7) ||
         !isDeepStrictEqual(current.w1, w1) ||
         !isDeepStrictEqual(current.w2, lookup.w2) ||
+        current.unconfirmedPreservationDigest !== lookup.unconfirmedPreservationDigest ||
         !isDeepStrictEqual(current.record, lookup.record)
       ) {
         throw new OperationError('conflict', 'Restore evidence changed during inspection.', 409, {
@@ -1493,7 +1500,10 @@ function assertRestoreUnblocked(fresh: WorkspaceRestoreComparisonEvidence, finis
   const blocker = fresh.blockers.find(({ code }) => !(finishing && code === 'restore_in_progress'));
   if (blocker)
     throw new OperationError('conflict', blocker.message, 409, {
-      details: { reason: blocker.code, ...blocker.details },
+      details: {
+        reason: blocker.code === 'live_damage_unaccepted' ? 'restore_choice_changed' : blocker.code,
+        ...blocker.details,
+      },
     });
 }
 
