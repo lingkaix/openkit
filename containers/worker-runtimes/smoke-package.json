@@ -150,6 +150,12 @@
         "id": "worker-inference",
         "providerInstanceId": "openkit-gateway",
         "model": "reasoning",
+        "modelParameters": {
+          "contextWindow": 32000,
+          "inputModalities": ["text"],
+          "maxOutputTokens": 4000,
+          "reasoning": false
+        },
         "endpoint": {
           "kind": "openai-compatible",
           "upstream": {
