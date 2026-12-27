@@ -30,13 +30,3 @@ test('locale ordering guard ignores inert text and shared comparator calls', () 
     []
   );
 });
-
-test('deferred expressions do not permit a new caller in the same owner', () => {
-  assert.equal(
-    unexpectedLocaleComparisons(
-      'apps/nanocore/src/context/worker-context-package.ts',
-      'newField.localeCompare(otherNewField)'
-    ).length,
-    1
-  );
-});

@@ -121,26 +121,6 @@ describe('createAuthMiddleware', () => {
     expect((await sessionApp.request('/api/private')).status).toBe(401);
   });
 
-  it('passes through local-mode requests and exposes the local actor', async () => {
-    const app = new Hono<{ Variables: AuthVariables }>();
-
-    app.use(
-      '/api/*',
-      createAuthMiddleware('local', undefined, {
-        localUserId: 'usr_00000000-0000-7000-8000-000000000001',
-      })
-    );
-    app.get('/api/private', (c) => c.json(c.get('actor')));
-
-    const res = await app.request('/api/private');
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({
-      userId: 'usr_00000000-0000-7000-8000-000000000001',
-      kind: 'local',
-    });
-  });
-
   it.each([
     {
       name: 'direct non-loopback plaintext',

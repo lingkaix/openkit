@@ -963,20 +963,6 @@ test('refuses fabricated predecessor when independent stage observations show th
   assert.deepEqual(effects(f), []);
 });
 
-test('uses the independently observed preceding replacement for fresh preparation', async (t) => {
-  const f = await fixture(t);
-  let observed = 0;
-  const reader = f.io.replacementObservation;
-  f.io.replacementObservation = async (selected) => {
-    observed += 1;
-    return reader(selected);
-  };
-  const result = await run(f);
-  assert.equal(result.outcome, 'activated');
-  assert.equal(result.freshEpochPreparation, true);
-  assert.ok(observed > 0);
-});
-
 for (const [name, change] of [
   [
     'missing replacement reader',

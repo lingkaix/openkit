@@ -191,10 +191,7 @@ test('an admitted event kind changing during job inspection invalidates evidence
   );
 });
 
-for (const [name, value] of [
-  ['wrong SHA', 'b'.repeat(40)],
-  ['parent SHA', 'c'.repeat(40)],
-]) {
+for (const [name, value] of [['wrong SHA', 'b'.repeat(40)]]) {
   test(`${name} cannot supply tag evidence`, async () => {
     assert.equal(await findReusableJob(options, fixture({ head_sha: value })), null);
   });

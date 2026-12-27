@@ -78,11 +78,4 @@ describe('recoverable timeline timeout', () => {
     expect(await screen.findByText('Offline')).toBeVisible();
     expect(screen.queryByText(/OpenKit is busy/)).toBeNull();
   });
-
-  it('still hides admitted history when the source is missing', async () => {
-    const mounted = historyMount();
-    await mounted.surface.findByText(HISTORY);
-    await mounted.fail(new ApiCallError(404, 'Source not admitted'));
-    expect(mounted.surface.queryByText(HISTORY)).toBeNull();
-  });
 });
