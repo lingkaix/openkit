@@ -1984,14 +1984,16 @@ describe('single reachable-members owner', () => {
     const presetEntry = (
       resolved:
         | {
-            readonly preset?: {
-              readonly presetEntries: readonly {
-                provider: string;
-                model: string;
-                status: string;
-                reason?: string;
-              }[];
-            };
+            readonly preset?:
+              | {
+                  readonly presetEntries: readonly {
+                    readonly provider: string;
+                    readonly model: string;
+                    readonly status: string;
+                    readonly reason?: string | undefined;
+                  }[];
+                }
+              | undefined;
           }
         | undefined,
       provider: string
@@ -2139,8 +2141,8 @@ describe('single reachable-members owner', () => {
       presetCore,
       mixedCodex,
       {
-        gatewayUnavailableReason: (_provider, slotId) =>
-          slotId === 'slot-1' ? 'subscription_vault_unavailable' : null,
+        gatewayUnavailableReason: ({ accountSlotId }) =>
+          accountSlotId === 'slot-1' ? 'subscription_vault_unavailable' : null,
       },
       () => true,
       SUPPLIED_MODEL_PRESETS
