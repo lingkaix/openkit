@@ -24,11 +24,13 @@ const creationScope = z.strictObject({
   commandName: z.literal('vault.server-mcp-secret-create'),
 });
 
-export function invalidHistory(): never {
+export function invalidHistory(
+  check: 'server-rotation-history' | 'server-rotation-transfer-size' = 'server-rotation-history'
+): never {
   throw new StorageOperationRefusalError('recovery_required', {
     owner: 'Vault',
     stage: 'replay',
-    check: 'server-rotation-history',
+    check,
   });
 }
 
@@ -59,6 +61,7 @@ function instant(value: string) {
 
 /** Read from the reference, so a missing first or only transition cannot look like a fresh key. */
 export function serverRotationHistory(tx: StorageReadTx, id: string) {
+  if (!VaultReferenceIdSchema.safeParse(id).success) invalidHistory();
   const head = tx.get<{ version: number; status: string; material: number | null }>(
     `SELECT r.current_version AS version, r.status, m.material_version AS material
      FROM vault_references r LEFT JOIN vault_material m ON m.reference_id=r.reference_id
@@ -80,6 +83,7 @@ export function serverRotationHistory(tx: StorageReadTx, id: string) {
      WHERE reference_id=? ORDER BY material_version`,
     id
   );
+  const keys = new Set<string>();
   let version = 1;
   for (const row of rows) {
     if (!Number.isSafeInteger(row.version) || row.version <= version) invalidHistory();
@@ -93,6 +97,8 @@ export function serverRotationHistory(tx: StorageReadTx, id: string) {
         !row.createdAt
       )
         invalidHistory();
+      if (keys.has(row.requestKey)) invalidHistory();
+      keys.add(row.requestKey);
       instant(row.createdAt);
     }
     version = row.version;
@@ -119,8 +125,12 @@ function livePair(
        scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
        response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
      FROM idempotency_requests WHERE request_key=? AND schema_version=1
-       AND response_json IS NULL AND acknowledged_at IS NULL`,
-    key
+       AND response_json IS NULL AND acknowledged_at IS NULL
+       AND command_name=? AND response_id=? AND expires_at=?`,
+    key,
+    command,
+    id,
+    new Date(until).toISOString()
   );
   if (
     !receipt ||
@@ -206,10 +216,21 @@ export function serverCreationReceipt(
   tx: StorageReadTx,
   id: string,
   json: string | null,
+  createdBy: string | null,
   createdAt: string,
   nowMs: number
 ) {
-  if (json === null) return null;
+  if (json === null) {
+    if (
+      tx.get(
+        "SELECT 1 FROM idempotency_requests WHERE command_name='vault.reference.create' AND response_id=? AND expires_at>? LIMIT 1",
+        id,
+        new Date(nowMs).toISOString()
+      )
+    )
+      invalidHistory();
+    return null;
+  }
   let input: unknown;
   try {
     input = JSON.parse(json);
@@ -218,7 +239,7 @@ export function serverCreationReceipt(
   }
   const parsed = proof.safeParse(input);
   if (!parsed.success) invalidHistory();
-  return livePair(
+  const pair = livePair(
     tx,
     id,
     'vault.reference.create',
@@ -227,19 +248,47 @@ export function serverCreationReceipt(
     createdAt,
     nowMs
   );
+  if (pair) {
+    if (!createdBy) invalidHistory();
+    try {
+      const creator = ActorRefSchema.parse(JSON.parse(createdBy));
+      const scope = creationScope.parse(JSON.parse(pair.scopeJson));
+      if (creator.kind !== scope.actorKind || creator.id !== scope.actorId) invalidHistory();
+    } catch {
+      invalidHistory();
+    }
+  }
+  return pair;
 }
 
-export function assertServerRotationHistory(tx: StorageReadTx, nowMs?: number): void {
+export function assertServerRotationIndex(tx: StorageReadTx, nowMs?: number): void {
+  if (nowMs !== undefined && !Number.isSafeInteger(nowMs)) invalidHistory();
   if (
     tx.get(`SELECT 1 FROM vault_server_rotations h LEFT JOIN vault_references r
     ON r.reference_id=h.reference_id AND r.owner_scope='server' AND r.secret_kind='mcp-credential'
     WHERE r.reference_id IS NULL LIMIT 1`)
   )
     invalidHistory();
+  if (
+    tx.get(`SELECT 1 FROM vault_server_rotations WHERE request_key IS NOT NULL
+        GROUP BY request_key HAVING count(*)>1 LIMIT 1`) ||
+    (nowMs !== undefined &&
+      tx.get(
+        `SELECT 1 FROM idempotency_requests r LEFT JOIN vault_server_rotations h
+        ON h.request_key=r.request_key AND h.reference_id=r.response_id
+        WHERE r.command_name=? AND r.expires_at>? AND h.request_key IS NULL LIMIT 1`,
+        ROTATE_SERVER,
+        new Date(nowMs).toISOString()
+      ))
+  )
+    invalidHistory();
+}
+
+export function assertServerRotationHistory(tx: StorageReadTx, nowMs?: number): void {
+  assertServerRotationIndex(tx, nowMs);
   for (const { id } of tx.all<{ id: string }>(
     "SELECT reference_id AS id FROM vault_references WHERE secret_kind='mcp-credential' AND owner_scope='server'"
   )) {
-    if (!VaultReferenceIdSchema.safeParse(id).success) invalidHistory();
     serverRotationEvidence(tx, id, nowMs);
   }
 }

@@ -63,13 +63,14 @@ async function setup() {
   const masterKey = randomBytes(32);
   let state = createVaultUnlockState({ dataRoot });
   const close = vi.fn(async () => {});
-  const make = () =>
+  const make = (backend = state) =>
     createServerMcpVaultOperationImplementations({
       dataRoot,
-      vaultUnlockState: state,
+      vaultUnlockState: backend,
       closeServerMcpSessions: close,
       hasServerConnectorVersion: async () => true,
     });
+  const competitor = createVaultUnlockState({ dataRoot });
   let ops = make();
   await state.unlock({ masterKey });
   const create = () =>
@@ -114,10 +115,15 @@ async function setup() {
     rotate,
     ops,
     restart,
+    secondBackend: async () => {
+      await competitor.unlock({ masterKey });
+      return make(competitor);
+    },
     effects,
     lock: () => state.lock(),
     dispose: async () => {
       state.lock();
+      competitor.lock();
       masterKey.fill(0);
       if (core.open) core.close();
       await home.close();
@@ -468,6 +474,20 @@ it('compares both private histories, requires original creation and rotation rec
       conflicting('UPDATE vault_material SET ciphertext=zeroblob(length(ciphertext))');
       conflicting('DELETE FROM idempotency_requests');
       conflicting('DELETE FROM vault_server_rotations');
+      conflicting(
+        'UPDATE vault_server_rotations SET request_key=NULL,input_hash=NULL,created_at=NULL'
+      );
+      conflicting('UPDATE vault_references SET creation_request_json=NULL');
+      conflicting('UPDATE vault_references SET created_by_json=NULL');
+      for (const field of [
+        'schema_version=2',
+        "response_json='{}'",
+        'acknowledged_at=created_at',
+      ]) {
+        for (const name of [command, 'vault.reference.create']) {
+          conflicting(`UPDATE idempotency_requests SET ${field} WHERE command_name='${name}'`);
+        }
+      }
       conflicting('UPDATE vault_server_rotations SET input_hash=lower(hex(randomblob(32)))');
       await ops['vault.server-mcp-secret-revoke'](
         { referenceId, requestId: randomUUID() },
@@ -631,4 +651,169 @@ it('returns unknown endings after a proved write and never replays its grant or 
       rotate({ ...request, confirmedAccounts: [], expectedVersion: 2 }, context)
     ).rejects.toMatchObject(unknown);
     expect(await effects()).toEqual(first);
+  }));
+
+it.each(['same', 'changed', 'other key'] as const)(
+  'rechecks %s after a second backend wins between sealing and the deciding command (A-PRT-105/106, A-VLT-32)',
+  (kind) =>
+    scenario(async ({ ops, home, create, context, rotate, effects, secondBackend }) => {
+      const { referenceId } = await create();
+      const { grantId } = await ops['vault.server-mcp-grant-create'](
+        { requestId: randomUUID(), referenceId, destination: 'https://tool.example.test' },
+        context
+      );
+      const request = {
+        requestId: randomUUID(),
+        referenceId,
+        material: value(),
+        expectedVersion: 1,
+      };
+      const competitor = await secondBackend();
+      const client = getCoreStorageClient(home.dataRoot);
+      const write = client.write.bind(client) as (...args: unknown[]) => Promise<never>;
+      let first: ReturnType<(typeof competitor)[typeof command]> | undefined;
+      let reached = 0;
+      let afterWinner: Awaited<ReturnType<typeof effects>> | undefined;
+      let prepared = false;
+      const spy = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+        if (
+          (args[1] as { op: string }).op === vaultStorageOperations.ops.serverRotationCommand.op
+        ) {
+          reached++;
+          if (reached === 1) {
+            prepared = Boolean((args[2] as { sealed?: unknown }).sealed);
+            first = competitor[command](request, context);
+            await first;
+            afterWinner = await effects();
+          }
+        }
+        return write(...args);
+      });
+      try {
+        const later = rotate(
+          {
+            ...request,
+            ...(kind === 'changed'
+              ? { material: value() }
+              : kind === 'other key'
+                ? { requestId: randomUUID() }
+                : {}),
+          },
+          context
+        );
+        if (kind === 'same')
+          await expect(later).resolves.toMatchObject({
+            currentVersion: 2,
+            endedConnectorGrantIds: null,
+          });
+        else
+          await expect(later).rejects.toMatchObject(
+            kind === 'changed'
+              ? conflict
+              : {
+                  code: 'vault_version_conflict',
+                  details: { currentVersion: 2, endedConnectorGrantIds: [] },
+                }
+          );
+        expect(prepared).toBe(true);
+        expect(reached).toBe(2);
+        await expect(first).resolves.toMatchObject({
+          currentVersion: 2,
+          endedConnectorGrantIds: [],
+        });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(afterWinner).toMatchObject({
+        audits: 1,
+        closes: 1,
+        rows: [2],
+        versions: [2],
+        grants: [{ grant_id: grantId, status: 'active' }],
+      });
+      expect(await effects()).toEqual(afterWinner);
+    })
+);
+
+it('bounds a pinned private inventory before reading payloads or modifying the stage (A-VLT-30, A-STO-42)', () =>
+  scenario(async ({ create, rotate, context, core, home }) => {
+    const { referenceId } = await create();
+    await rotate(
+      { referenceId, material: value(), requestId: randomUUID(), expectedVersion: 1 },
+      context
+    );
+    const path = join(home.dataRoot, 'size-check.sqlite');
+    await core.backup(path);
+    const db = new Database(path);
+    try {
+      // Include additive columns, multibyte text and embedded NULs. Compute the charge independently
+      // on the small fixture, before enlarging a single BLOB to the exact remaining capacity.
+      db.exec('ALTER TABLE vault_references ADD COLUMN extra_bytes BLOB');
+      db.exec('ALTER TABLE vault_references ADD COLUMN extra_label TEXT');
+      db.prepare('UPDATE vault_references SET extra_label=?').run('Æᚠ\0🌲');
+      const nowMs = Date.now();
+      const charge = (row: Record<string, unknown>) =>
+        Object.values(row).reduce<number>((total, v) => {
+          if (v === null) return total;
+          if (Buffer.isBuffer(v)) return total + v.length;
+          return total + Buffer.byteLength(String(v)) * (typeof v === 'string' ? 2 : 1);
+        }, 2048);
+      let available = 64 * 1024 * 1024;
+      for (const name of ['vault_references', 'vault_material', 'vault_server_rotations']) {
+        for (const row of db.prepare(`SELECT * FROM ${name}`).all())
+          available -= charge(row as Record<string, unknown>);
+      }
+      const originals = db
+        .prepare('SELECT * FROM idempotency_requests WHERE response_id=?')
+        .all(referenceId);
+      expect(originals).toHaveLength(2);
+      for (const row of originals) available -= 2 * charge(row as Record<string, unknown>);
+      const resize = db.prepare('UPDATE vault_references SET extra_bytes=zeroblob(?)');
+      const tooLarge = expect.objectContaining({
+        code: 'recovery_required',
+        diagnostic: expect.objectContaining({ check: 'server-rotation-transfer-size' }),
+      });
+      const preflight = () => {
+        let inspected = 0;
+        const raw = view(db);
+        const checked: StorageWriteTx = {
+          ...raw,
+          all: <T>(sql: string, ...params: unknown[]) => {
+            if (!sql.includes('pragma_table_info')) inspected++;
+            return raw.all<T>(sql, ...params);
+          },
+        };
+        const read = vi.fn(() => null);
+        expect(() => readServerRotationSource(checked, nowMs, read)).toThrow(tooLarge);
+        expect(read).not.toHaveBeenCalled();
+        expect(inspected).toBe(0);
+      };
+      resize.run(available + 1);
+      preflight();
+      const source = readServerRotationSource(view(core), nowMs, () => null);
+      const transferReceipt = vi.fn();
+      const changes = db.prepare('SELECT total_changes()').pluck();
+      const before = changes.get();
+      expect(() =>
+        db.transaction(() =>
+          reconcileServerRotations(view(db), source, { nowMs, transferReceipt })
+        )()
+      ).toThrow(tooLarge);
+      expect(transferReceipt).not.toHaveBeenCalled();
+      expect(changes.get()).toBe(before);
+      resize.run(available);
+      const read = vi.fn(() => null);
+      db.transaction(() => {
+        const admitted = readServerRotationSource(view(db), nowMs, read);
+        expect(Object.keys(admitted)).toEqual([]);
+        expect(() => JSON.stringify(admitted)).toThrow();
+      })();
+      expect(read).toHaveBeenCalledTimes(2);
+      resize.run(0);
+      db.exec(`WITH RECURSIVE short(n) AS (SELECT 3 UNION ALL SELECT n+1 FROM short WHERE n<32771)
+      INSERT INTO vault_server_rotations(reference_id,material_version) SELECT 'x',n FROM short`);
+      preflight();
+    } finally {
+      db.close();
+    }
   }));

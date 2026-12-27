@@ -7,8 +7,9 @@ import type {
 import { isServerMcpReference } from './server-mcp-authority.js';
 import {
   appendServerRotation,
-  assertServerRotationHistory,
+  assertServerRotationIndex,
   invalidHistory,
+  ROTATE_SERVER,
   type RotationRow,
   serverCreationReceipt,
   serverRotationEvidence,
@@ -31,24 +32,55 @@ type Item<T> = {
   receipts: Map<string, { expected: StoredIdempotencyReceipt; original: T }>;
 };
 
-// This copy lives only until the next private transaction in the stopped process. Fail before allocating
-// an unbounded inventory. The limit is a memory budget for this transfer, not a retained format limit.
+// Private payload budget per pinned view, independent of any public inventory or backup limit.
+// Two KiB per row bounds even empty records to 32,768 per view. Each text byte is charged twice
+// for JS strings. The receipt projection and the receipt owner's original coexist during transfer.
 const MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
+const SERVER_ITEMS = "owner_scope='server' AND secret_kind='mcp-credential'";
+
+function checkTransferSize(tx: StorageReadTx, nowMs: number) {
+  if (!Number.isSafeInteger(nowMs)) invalidHistory();
+  const now = new Date(nowMs).toISOString();
+  let remaining = MAX_TRANSFER_BYTES;
+  for (const table of [
+    'vault_references',
+    'vault_material',
+    'vault_server_rotations',
+    'idempotency_requests',
+  ] as const) {
+    // Include additive columns of the complete reference. Only schema names and scalar totals
+    // cross this boundary before admission. SQLite can size TEXT and BLOB without returning them.
+    const columns = tx.all<{ name: string }>('SELECT name FROM pragma_table_info(?)', table);
+    if (!columns.length) invalidHistory();
+    const sizes = columns.map(({ name }) => {
+      if (!/^[a-z][a-z0-9_]*$/.test(name)) invalidHistory();
+      return `coalesce(octet_length(t."${name}"),0) * CASE WHEN typeof(t."${name}")='text' THEN 2 ELSE 1 END`;
+    });
+    const receipt = table === 'idempotency_requests';
+    const filter =
+      table === 'vault_references'
+        ? SERVER_ITEMS
+        : table === 'vault_server_rotations'
+          ? '1'
+          : `${receipt ? "t.command_name IN ('vault.reference.create',?) AND t.expires_at>? AND " : ''}
+        EXISTS (SELECT 1 FROM vault_references r WHERE r.reference_id=t.${receipt ? 'response_id' : 'reference_id'} AND ${SERVER_ITEMS})`;
+    const size = tx.get<{ bytes: number }>(
+      `SELECT coalesce(sum(2048+${sizes.join('+')}),0) AS bytes FROM ${table} t WHERE ${filter}`,
+      ...(receipt ? [ROTATE_SERVER, now] : [])
+    );
+    if (!size || !Number.isSafeInteger(size.bytes) || size.bytes < 0) invalidHistory();
+    remaining -= size.bytes * (receipt ? 2 : 1);
+    if (remaining < 0) invalidHistory('server-rotation-transfer-size');
+  }
+}
+
 function inventory<T>(
   tx: StorageReadTx,
   nowMs: number,
   readReceipt: (expected: StoredIdempotencyReceipt) => T
 ) {
-  if (!Number.isSafeInteger(nowMs)) invalidHistory();
-  const size = tx.get<{ bytes: number }>(`SELECT
-    (SELECT COALESCE(sum(2048+length(display_name)+length(COALESCE(fields_json,''))+length(COALESCE(destinations_json,''))),0)
-     FROM vault_references WHERE owner_scope='server' AND secret_kind='mcp-credential') +
-    (SELECT COALESCE(sum(length(ciphertext)),0) FROM vault_material JOIN vault_references USING(reference_id)
-     WHERE owner_scope='server' AND secret_kind='mcp-credential') +
-    (SELECT count(*)*2048 FROM vault_server_rotations) AS bytes`);
-  if (!size || !Number.isSafeInteger(size.bytes) || size.bytes > MAX_TRANSFER_BYTES)
-    invalidHistory();
-  assertServerRotationHistory(tx, nowMs);
+  checkTransferSize(tx, nowMs);
+  assertServerRotationIndex(tx, nowMs);
   const items = new Map<string, Item<T>>();
   const keys = new Set<string>();
   for (const reference of tx.all<Reference>(
@@ -73,6 +105,7 @@ function inventory<T>(
       tx,
       id,
       reference.creation_request_json,
+      reference.created_by_json ?? null,
       reference.created_at,
       nowMs
     );
@@ -88,19 +121,21 @@ function inventory<T>(
   return items;
 }
 
+let consume: <T>(source: Source<T>, nowMs: number) => Map<string, Item<T>>;
 class Source<T> {
   #items: Map<string, Item<T>> | undefined;
-  constructor(
-    private readonly nowMs: number,
-    items: Map<string, Item<T>>
-  ) {
+  readonly #nowMs: number;
+  constructor(nowMs: number, items: Map<string, Item<T>>) {
     this.#items = items;
+    this.#nowMs = nowMs;
   }
-  static take<T>(source: Source<T>, nowMs: number) {
-    const items = source.#items;
-    source.#items = undefined;
-    if (!items || nowMs !== source.nowMs) invalidHistory();
-    return items;
+  static {
+    consume = <T>(source: Source<T>, nowMs: number) => {
+      const items = source.#items;
+      source.#items = undefined;
+      if (!items || nowMs !== source.#nowMs) invalidHistory();
+      return items;
+    };
   }
   toJSON(): never {
     return invalidHistory();
@@ -153,13 +188,22 @@ export function reconcileServerRotations<T>(
   source: ServerRotationSource<T>,
   options: { nowMs: number; transferReceipt: (original: T) => void }
 ): void {
-  const replaced = Source.take(source, options.nowMs);
+  const replaced = consume(source, options.nowMs);
   const stage = inventory(tx, options.nowMs, () => null);
   for (const [id, item] of replaced) {
     const other = stage.get(id);
     if (other && !compatible(item, other)) continue;
     if (!other && tx.get('SELECT 1 FROM vault_references WHERE reference_id=?', id))
       invalidHistory();
+    // A live pair already present on the stage had to validate against its own reference.
+    // Transferring the missing half would conceal an inconsistent earlier view.
+    for (const key of item.receipts.keys()) {
+      if (
+        !other?.receipts.has(key) &&
+        tx.get('SELECT 1 FROM idempotency_requests WHERE request_key=?', key)
+      )
+        invalidHistory();
+    }
     writeRestoredVaultRow(tx, 'vault_references', item.reference);
     if (item.sealed)
       writeVaultValue(
@@ -176,6 +220,8 @@ export function reconcileServerRotations<T>(
     for (const [key, { original }] of item.receipts)
       if (!other?.receipts.has(key)) options.transferReceipt(original);
   }
-  // Reject partial receipt transfers and collisions inside this same transaction.
+  // Release both private maps before checking that no required transfer was omitted.
+  replaced.clear();
+  stage.clear();
   inventory(tx, options.nowMs, () => null);
 }
