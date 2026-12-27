@@ -37,6 +37,7 @@ import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 const roots: string[] = [];
 
@@ -183,6 +184,7 @@ async function openWorkspaceFixture() {
     workspaceId,
     adminUserId,
     caller,
+    restoreAuth: { actor: seedRestoreActor(dataRoot, caller), recheck: async () => {} },
     ctx,
     knowledgeOps,
     upkeepOps,
@@ -239,6 +241,7 @@ async function reportedCopies(
   const { dataRoot, caller, workspaceId } = fx;
   const evidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
     caller,
+    ...fx.restoreAuth,
     workspaceId,
     selector: { requestId, actorUserId: caller.userId },
   });
@@ -247,6 +250,7 @@ async function reportedCopies(
   const { restoreOriginalKey, w7Revision } = evidence.attempt;
   const copies = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
     caller,
+    ...fx.restoreAuth,
     workspaceId,
     restoreOriginalKey,
     w7Revision,
@@ -344,6 +348,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     await fx.archiveNow();
     const comparison = await inspectWorkspaceRestoreComparison(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
     });
@@ -357,6 +362,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const requestId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
@@ -492,6 +498,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     await fx.archiveNow();
     const restoredB1 = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId: b1,
       requestId: randomUUID(),
@@ -526,6 +533,8 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const restoreB2ReqId = randomUUID();
     const restoredB2 = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: secondAdminCaller,
+      actor: seedRestoreActor(dataRoot, secondAdminCaller),
+      recheck: async () => {},
       workspaceId,
       backupId: b2,
       requestId: restoreB2ReqId,
@@ -611,7 +620,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     await shutdownAllCoreStorageClients({ drain: true });
     corruptLiveMaskDigest(fx.liveDbPath(1));
 
-    const target = { caller, workspaceId, backupId };
+    const target = { caller, ...fx.restoreAuth, workspaceId, backupId };
     return { fx, target, list, beforeDelete };
   }
 
@@ -749,6 +758,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
 
     const comparison = await inspectWorkspaceRestoreComparison(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
     });
@@ -760,6 +770,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     try {
       await restoreWorkspaceBackupOffMain(dataRoot, {
         caller: fx.caller,
+        ...fx.restoreAuth,
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -777,6 +788,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const requestId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
@@ -797,6 +809,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     // Replaying the same requestId returns the exact stored knowledgeSchemaChange.
     const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
@@ -808,6 +821,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     );
     const attemptEvidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       selector: { requestId },
     });
@@ -869,6 +883,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const requestId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
@@ -893,6 +908,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     // Repeated request replays the exact same knowledgeSchemaChange from stored WorkspaceRestoreActivate.
     const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
@@ -903,6 +919,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     );
     const attemptEvidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       selector: { requestId },
     });
@@ -924,6 +941,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const requestId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
+      ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
@@ -956,6 +974,7 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: fx.caller,
+        ...fx.restoreAuth,
         workspaceId,
         backupId,
         requestId,

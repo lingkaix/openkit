@@ -16,7 +16,6 @@ import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Actor } from '../auth/identity.js';
 import { refuseScope } from '../bootstrap/readiness.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
@@ -50,7 +49,7 @@ import {
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
-import { shutdownFileWorker } from './file-worker-client.js';
+import { fileWorkerVerifyWorkspaceBackup, shutdownFileWorker } from './file-worker-client.js';
 import {
   coreDbPath,
   ensureLayout,
@@ -58,6 +57,8 @@ import {
   workspaceLiveDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget } from './workspace-target.js';
 
 const roots: string[] = [];
@@ -132,7 +133,10 @@ async function createRestoreFixture() {
     dataRoot,
     reviewRequiredPageIds: () => [],
   });
-  const actor: Actor = { kind: 'local', userId: admin1 };
+  const actor = seedRestoreActor(dataRoot, caller1);
+  const actor2 = seedRestoreActor(dataRoot, caller2);
+  // These calls bypass transport admission. Storage must still check current authority itself.
+  const recheck = async () => {};
   const actorRef: ActorRef = { kind: 'user', id: admin1 };
   const ctx: AdmittedOperationContext = {
     kind: 'public',
@@ -184,6 +188,8 @@ async function createRestoreFixture() {
     newcomer,
     caller1,
     caller2,
+    restore1: { caller: caller1, actor, recheck },
+    restore2: { caller: caller2, actor: actor2, recheck },
     ctx,
     knowledgeOps,
     backupNow,
@@ -193,10 +199,95 @@ async function createRestoreFixture() {
   };
 }
 
+// Stop after the real W7 admission, before any placement or publication.
+async function stopRestore(
+  fx: Awaited<ReturnType<typeof createRestoreFixture>>,
+  backupId: string,
+  scenario: 'legacy' | 'reviewed' | 'different-request'
+) {
+  const { dataRoot, workspaceId, caller1: caller } = fx;
+  const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
+    ...fx.restore1,
+    workspaceId,
+    backupId,
+  });
+  expect(cmp.canRestore).toBe(true);
+  expect(cmp.canonicalChoice).not.toBeNull();
+  expect(cmp.live.generation).toBe(1);
+  const command = {
+    workspaceId,
+    backupId,
+    acknowledgeLostSafety: true as const,
+    ...(scenario === 'legacy' ? {} : { confirmedChoice: cmp.canonicalChoice! }),
+  };
+  const requestId = randomUUID();
+  const binding = {
+    command: 'workspace.backup-restore' as const,
+    requestId: scenario === 'different-request' ? randomUUID() : requestId,
+    actorId: caller.userId,
+    inputHash: sha256CanonicalJson(command),
+  };
+  const preservationBackupId = allocateEntityId('wsbak');
+  const client = getCoreStorageClient(dataRoot);
+  const { value } = await client.withWorkspaceFreeze(workspaceId, async (withinFreeze) => {
+    const { capture } = await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: CORE_CALLER,
+      workspaceId,
+      backupId: preservationBackupId,
+      purpose: 'preservation',
+      requestBinding: binding,
+      withinFreeze,
+    });
+    return client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
+      caller,
+      actor: fx.restore1.actor,
+      start: {
+        ...command,
+        dataRoot,
+        expectedRegistryRevision: cmp.live.registryRevision,
+        requestId,
+        sourceManifestDigest: cmp.backup.manifestDigest,
+        preservationBackupId,
+        preservationManifestDigest: capture!.manifestDigest,
+      },
+    });
+  });
+  const selector = {
+    restoreOriginalKey: `workspace-w7:${workspaceId}:${caller.userId}:${requestId}`,
+    w7Revision: value.registryRevision,
+  };
+  expect(selector.w7Revision).toBe(cmp.live.registryRevision + 1);
+  const stopped = await inspectWorkspaceRestoreAttempt(dataRoot, {
+    ...fx.restore1,
+    workspaceId,
+    selector,
+  });
+  expect(stopped).toMatchObject({
+    workspaceId,
+    state: 'stopped',
+    attempt: { ...selector, requestId, requestedBy: caller.userId },
+    source: { backupId, manifestDigest: cmp.backup.manifestDigest, currentlyAvailable: true },
+    predecessor: { fromGeneration: 1, preservationBackupId },
+  });
+  const verifyKept = () =>
+    fileWorkerVerifyWorkspaceBackup({
+      dataRoot,
+      workspaceId,
+      backupId: preservationBackupId,
+      expectedPurposes: ['preservation'],
+      expectedSourceGeneration: 1,
+      expectedRequest: binding,
+    });
+  const kept = await verifyKept();
+  expect(kept.manifest.capturedRevision).toBe(cmp.live.registryRevision);
+  expect(kept.manifest.request?.requestId === requestId).toBe(scenario !== 'different-request');
+  return { selector, stopped, verifyKept, digest: kept.manifestDigest };
+}
+
 describe('M1 Workspace restore evidence, canonical choice binding, and exact attempt lookup', () => {
   it('detects an edited item with equal byte length and equal counts, excludes elapsed age, and refuses stale choices under exclusion', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, ctx, knowledgeOps } = fx;
+    const { dataRoot, workspaceId, ctx, knowledgeOps } = fx;
 
     const init = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
     const created = await knowledgeOps['knowledge.notebook.create'](
@@ -233,20 +324,20 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Candidate listing changes nothing and returns the verified backup.
     const candidates = await listWorkspaceRestoreCandidates(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(candidates.candidates.map((c) => c.backupId)).toEqual([backupId]);
 
     // Compare twice at different times: elapsed age MUST NOT change canonicalChoice!
     const cmp1 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     const cmp2 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -285,7 +376,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Stale choice MUST be refused before W7 with restore_choice_changed, leaving the Workspace untouched!
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -297,7 +388,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     });
 
     const holdsAfterRefusal = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(holdsAfterRefusal.lifecycleState).toBe('archived');
@@ -306,7 +397,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('enforces A-IDN-22 moved ownership: blocks when new owner was absent at capture and allows when active at capture', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, member1, newcomer } = fx;
+    const { dataRoot, workspaceId, member1, newcomer } = fx;
 
     // Add member1 as an active member BEFORE capture (newcomer is NOT a member at capture).
     await shutdownAllCoreStorageClients({ drain: true });
@@ -338,7 +429,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     }
 
     const blockedCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -351,7 +442,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -374,7 +465,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     }
 
     const allowedCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -384,7 +475,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(allowedCmp.canRestore).toBe(true);
 
     const done = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: randomUUID(),
@@ -392,7 +483,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     });
     expect(done.report.disposition).toBe('restored');
     const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       compareToGeneration: 2,
     });
@@ -403,19 +494,19 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('replays a completed exact repeat after source removal, isolates actor/request/choice, refuses ambiguous lookup, and separates current holds', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, caller2 } = fx;
+    const { dataRoot, workspaceId, caller1 } = fx;
 
     const backupId = await fx.backupNow();
     await fx.archiveNow();
 
     const cmp1 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
     const req1 = randomUUID();
     const first = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: req1,
@@ -426,13 +517,13 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Run a second restore from the SAME backup so gen 2 is superseded by gen 3 and backupId is now ambiguous.
     await fx.archiveNow();
     const cmp2 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
     const req2 = randomUUID();
     const second = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: req2,
@@ -453,7 +544,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // 1. Exact repeat of req1 by caller1 STILL returns its completed evidence after source removal
     // without reopening the backup or storing any new summary field in W1!
     const replayed = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: req1,
@@ -470,7 +561,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // 2. Same actor + same requestId + different choice -> idempotency_key_conflict!
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         requestId: req1,
@@ -481,7 +572,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // 3. Different administrator (caller2) with req1 CANNOT receive caller1's completed replay!
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller2,
+        ...fx.restore2,
         workspaceId,
         backupId,
         requestId: req1,
@@ -492,7 +583,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // 4. Ambiguous lookup by backupId alone is REFUSED (no latest-match fallback).
     await expect(
       inspectWorkspaceRestoreAttempt(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         selector: { backupId },
       })
@@ -500,7 +591,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // 5. Exact attempt lookup returns immutable historical proof with currentlyAvailable=false.
     const attempt1 = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       selector: { restoreOriginalKey: first.attemptKey.restoreOriginalKey },
     });
@@ -510,7 +601,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // 6. Separately sampled current holds truthfully show gen 2 was superseded by gen 3.
     const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       compareToGeneration: 2,
     });
@@ -522,9 +613,11 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
   it('A-STO-37: identifies a MOVE without admitting it as a restore source', async () => {
     const fx = await createRestoreFixture();
     const { dataRoot, workspaceId, caller1: caller } = fx;
-    const target = { caller, workspaceId, backupId: allocateEntityId('wsbak') };
+    const target = { ...fx.restore1, workspaceId, backupId: allocateEntityId('wsbak') };
     await captureWorkspaceBackupOffMain(dataRoot, {
-      ...target,
+      caller,
+      workspaceId,
+      backupId: target.backupId,
       purpose: 'move',
       requestId: randomUUID(),
     });
@@ -581,7 +674,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const { dataRoot, workspaceId, caller1: caller } = fx;
     const backupId = await fx.backupNow();
     await fx.archiveNow();
-    const target = { caller, workspaceId, backupId };
+    const target = { ...fx.restore1, workspaceId, backupId };
     const before = await inspectWorkspaceRestoreComparison(dataRoot, target);
     expect(before).toMatchObject({
       savedSecrets: 'current',
@@ -620,10 +713,12 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const done = await restoreWorkspaceWithChoice(dataRoot, command);
     expect(done.attempt).toMatchObject({ state: 'completed', savedSecrets: 'current' });
     const inspect = () =>
-      inspectWorkspaceRestoreAttemptInventories(dataRoot, { caller, ...done.attemptKey });
+      inspectWorkspaceRestoreAttemptInventories(dataRoot, { ...fx.restore1, ...done.attemptKey });
     expect(await inspect()).toMatchObject(expected);
     await removeWorkspaceBackup(dataRoot, {
-      ...target,
+      caller,
+      workspaceId,
+      backupId,
       confirmation: `permanently-remove-workspace-backup:${backupId}`,
       requestId: randomUUID(),
     });
@@ -643,9 +738,9 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     'A-VLT-30: accepted database damage uses the copy, with content = %s, but inspection failure proves neither route',
     async (hasContent) => {
       const fx = await withSavedSecret();
-      const { dataRoot, workspaceId, caller1: caller } = fx;
+      const { dataRoot, workspaceId } = fx;
       if (!hasContent) await fx.loseContent();
-      const target = { caller, workspaceId, backupId: await fx.backupNow() };
+      const target = { ...fx.restore1, workspaceId, backupId: await fx.backupNow() };
       await fx.archiveNow();
       await shutdownAllCoreStorageClients({ drain: true });
       writeFileSync(fx.liveDbPath(1), 'not a database');
@@ -684,7 +779,10 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       });
       expect(done.attempt).toMatchObject({ state: 'completed', savedSecrets: 'copy' });
       expect(
-        await inspectWorkspaceRestoreAttemptInventories(dataRoot, { caller, ...done.attemptKey })
+        await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
+          ...fx.restore1,
+          ...done.attemptKey,
+        })
       ).toMatchObject({
         ...expected,
         predecessor: { status: 'damaged', asFound: true },
@@ -695,7 +793,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('A-FLT-64: measures surviving file bytes independently of an unreadable database', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1 } = fx;
+    const { dataRoot, workspaceId } = fx;
     const backupId = await fx.backupNow();
     await fx.archiveNow();
     await shutdownAllCoreStorageClients({ drain: true });
@@ -704,7 +802,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     writeFileSync(join(files, 'later.txt'), 'later');
     writeFileSync(fx.liveDbPath(1), 'not a database');
     const result = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -722,7 +820,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const artifacts = join(workspaceLiveDir(dataRoot, workspaceId), 'artifacts');
     renameSync(artifacts, `${artifacts}.missing`);
     const missing = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -734,12 +832,12 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('A-POL-75: refuses a change of registry owner during the last inspection', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, admin2 } = fx;
+    const { dataRoot, workspaceId, admin2 } = fx;
     const backupId = await fx.backupNow();
     await fx.archiveNow();
     await expect(
       inspectWorkspaceRestoreComparison(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         damageInspector: async () => {
@@ -767,7 +865,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     let disabled = false;
     await expect(
       inspectWorkspaceRestoreComparison(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         damageInspector: async () => {
@@ -788,7 +886,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('reports damaged live state and unknowns honestly without mutating the target', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1 } = fx;
+    const { dataRoot, workspaceId } = fx;
 
     const backupId = await fx.backupNow();
     await fx.archiveNow();
@@ -799,7 +897,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     writeFileSync(fx.liveDbPath(1), 'corrupted bytes '.repeat(32));
 
     const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -813,7 +911,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Accepting the exact damageDigest clears live_damage_unaccepted while keeping unknowns explicit.
     const accepted = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       acceptDamagedState: cmp.coverage.liveDamage.damageDigest!,
@@ -830,6 +928,8 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await expect(
       inspectWorkspaceRestoreComparison(dataRoot, {
         caller: nonAdmin,
+        actor: { kind: 'session', userId: nonAdmin.userId },
+        recheck: async () => {},
         workspaceId,
         backupId,
       })
@@ -838,7 +938,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('reports changed membership access before replacement and serializes competing administrators without corrupting generation state', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, caller2, member1, newcomer } = fx;
+    const { dataRoot, workspaceId, member1, newcomer } = fx;
 
     // Before capture: member1 is active in the Workspace.
     await shutdownAllCoreStorageClients({ drain: true });
@@ -880,12 +980,12 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await fx.archiveNow();
 
     const cmpAdmin1 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
     const cmpAdmin2 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller2,
+      ...fx.restore2,
       workspaceId,
       backupId,
     });
@@ -896,14 +996,14 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Competing administrators submit restore concurrently: exactly ONE wins; the other is refused cleanly.
     const results = await Promise.allSettled([
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         requestId: randomUUID(),
         confirmedChoice: cmpAdmin1.canonicalChoice!,
       }),
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller2,
+        ...fx.restore2,
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -917,7 +1017,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(rejected).toHaveLength(1);
 
     const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(holds.lifecycleState).toBe('active');
@@ -926,7 +1026,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('A-IDN-22: proves Jo and Lee at W1 across a restart, not from later Server Users or a mismatched receipt', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1: caller, member1: jo, newcomer: lee } = fx;
+    const { dataRoot, workspaceId, member1: jo, newcomer: lee } = fx;
     async function joinMember(userId: string, removed?: string) {
       await shutdownAllCoreStorageClients({ drain: true });
       const database = new Database(fx.liveDbPath(1));
@@ -951,18 +1051,25 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       }
     }
     await joinMember(jo);
-    const target = { caller, workspaceId, backupId: await fx.backupNow() };
+    const target = { ...fx.restore1, workspaceId, backupId: await fx.backupNow() };
     await joinMember(lee, jo);
     await fx.archiveNow();
     const reviewed = await inspectWorkspaceRestoreComparison(dataRoot, target);
     const requestId = randomUUID();
-    const { attemptKey } = await restoreWorkspaceWithChoice(dataRoot, {
-      ...target,
-      requestId,
-      confirmedChoice: reviewed.canonicalChoice!,
-    });
+    const command = { ...target, requestId, confirmedChoice: reviewed.canonicalChoice! };
+    const { attemptKey } = await restoreWorkspaceWithChoice(dataRoot, command);
     const inspect = () =>
-      inspectWorkspaceRestoreAttemptInventories(dataRoot, { caller, ...attemptKey });
+      inspectWorkspaceRestoreAttemptInventories(dataRoot, { ...fx.restore1, ...attemptKey });
+    const attempt = () =>
+      inspectWorkspaceRestoreAttempt(dataRoot, {
+        ...fx.restore1,
+        workspaceId,
+        selector: {
+          restoreOriginalKey: attemptKey.restoreOriginalKey,
+          w7Revision: attemptKey.w7Revision,
+        },
+      });
+    const holds = () => inspectWorkspaceCurrentHolds(dataRoot, { ...fx.restore1, workspaceId });
     await shutdownAllCoreStorageClients({ drain: true });
     await shutdownFileWorker();
     const core = new Database(coreDbPath(dataRoot));
@@ -975,6 +1082,13 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       resultingActiveMemberIds: [fx.admin1, jo].sort(),
       gainedMemberIds: [jo],
       lostMemberIds: [lee],
+    });
+    const before = await holds();
+    expect(before.currentGeneration).toBe(2);
+    expect(await attempt()).toMatchObject({
+      state: 'completed',
+      attempt: { requestId, requestedBy: fx.admin1, w7Revision: attemptKey.w7Revision },
+      outcome: { kind: 'completed', toGeneration: 2, toRevision: before.currentRegistryRevision },
     });
     await shutdownAllCoreStorageClients({ drain: true });
     const altered = new Database(coreDbPath(dataRoot));
@@ -994,6 +1108,18 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       predecessor: { status: 'verified' },
       effectiveAccess: null,
     });
+    // A-PRT-106: two readable inventories cannot resolve contradictory completion evidence.
+    const after = await attempt();
+    expect.soft(after.state).toBe('uncertain');
+    expect.soft(after.outcome.kind).toBe('uncertain');
+    await expect.soft(restoreWorkspaceWithChoice(dataRoot, command)).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+    });
+    expect(await holds()).toMatchObject({
+      currentGeneration: before.currentGeneration,
+      currentRegistryRevision: before.currentRegistryRevision,
+    });
   });
 
   it('reports exact stopped attempt evidence across restart after an interrupted switch and transitions to abandoned after reversal', async () => {
@@ -1004,7 +1130,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await fx.archiveNow();
 
     const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1017,6 +1143,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       workspaceStorageOperations.ops.restoreStartCommit,
       {
         caller: caller1,
+        actor: fx.restore1.actor,
         start: {
           workspaceId,
           backupId,
@@ -1038,7 +1165,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Exact attempt inspection proves stopped state from durable W7 record (no stage-only guessing).
     const stoppedAttempt = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       selector: { requestId: restoreRequestId },
     });
@@ -1046,7 +1173,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(stoppedAttempt.outcome.kind).toBe('stopped');
 
     const holdsWhileStopped = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(holdsWhileStopped.lifecycleState).toBe('restoring');
@@ -1054,7 +1181,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Reverse cleanly via exact-pinned abandonWorkspaceRestoreAttempt, restart again, and verify abandoned attempt evidence.
     const abandoned = await abandonWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       restoreOriginalKey: stoppedAttempt.attempt.restoreOriginalKey,
       w7Revision: stoppedAttempt.attempt.w7Revision,
@@ -1066,7 +1193,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await shutdownAllCoreStorageClients({ drain: true });
 
     const afterAbandon = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       selector: { requestId: restoreRequestId },
     });
@@ -1074,7 +1201,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(afterAbandon.outcome).toMatchObject({ kind: 'abandoned', restoredToGeneration: 1 });
 
     const holdsAfterAbandon = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(holdsAfterAbandon.lifecycleState).toBe('archived');
@@ -1084,19 +1211,19 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('F1 Finding 1 & 3 (closed-scope replay): persists zero new fields in W7/W1 intent_json and returns proved W1 replay even when post-W1 scope is closed', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1 } = fx;
+    const { dataRoot, workspaceId } = fx;
 
     const backupId = await fx.backupNow();
     await fx.archiveNow();
     const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
     expect(cmp.canRestore).toBe(true);
     const reqId = randomUUID();
     const done = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: reqId,
@@ -1146,7 +1273,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // return proved completed W1 evidence while current holds separately show scope closed!
     refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery' });
     const closedReplay = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: reqId,
@@ -1158,7 +1285,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(closedReplay.attempt.outcome).toMatchObject({ kind: 'completed', toGeneration: 2 });
 
     const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(holds.scopeAdmitted).toBe(false);
@@ -1167,7 +1294,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('F1 Finding 2 & 3 (pinned exact recovery writes + fresh proof): rejects wrong workspace/revision, isolates shared requestId across admins, refuses legacy choice-less or changed-authority W7, and finishes valid stopped W7 with a different finisher', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, caller2, admin1, admin2, member1 } = fx;
+    const { dataRoot, workspaceId, caller1, admin1, admin2, member1 } = fx;
 
     const { id: otherWorkspaceId } = await createWorkspaceOffMain(dataRoot, {
       caller: caller1,
@@ -1193,55 +1320,14 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const backupId = await fx.backupNow();
     await fx.archiveNow();
 
-    // Create a real preservation backup so verifyFinishable can verify kept predecessor cleanly.
-    const presId = allocateEntityId('wsbak');
-    const pres = await captureWorkspaceBackupOffMain(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      backupId: presId,
-      purpose: 'preservation',
-      requestId: randomUUID(),
-    });
-    const presDigest = pres.capture!.manifestDigest;
-
-    // --- Case A: Legacy choice-less stopped W7 MUST be refused by finishWorkspaceRestoreAttempt, while abandon succeeds ---
-    const legacyReqId = randomUUID();
-    const legacyCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      backupId,
-    });
-    const legacyW7 = await getCoreStorageClient(dataRoot).write(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreStartCommit,
-      {
-        caller: caller1,
-        start: {
-          workspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          dataRoot,
-          expectedRegistryRevision: legacyCmp.live.registryRevision,
-          requestId: legacyReqId,
-          sourceManifestDigest: legacyCmp.backup.manifestDigest,
-          preservationBackupId: presId,
-          preservationManifestDigest: presDigest,
-        },
-      }
-    );
-    const legacyW7Key = `workspace-w7:${workspaceId}:${admin1}:${legacyReqId}`;
-    const legacyW7Rev = legacyW7.value.registryRevision;
+    // A legacy request lacks a choice, not a bound preservation.
+    const { selector: stoppedKey, stopped } = await stopRestore(fx, backupId, 'legacy');
+    const { restoreOriginalKey: legacyW7Key, w7Revision: legacyW7Rev } = stoppedKey;
 
     // W7 names a kept copy, but only W1 records its digest. A seal read today is not that record.
-    const stoppedKey = { restoreOriginalKey: legacyW7Key, w7Revision: legacyW7Rev };
-    const stopped = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      selector: stoppedKey,
-    });
     expect(stopped.predecessor.preservationManifestDigest).toBeNull();
     const historical = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       ...stoppedKey,
     });
@@ -1255,7 +1341,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Wrong workspaceId with valid restoreOriginalKey MUST be refused!
     await expect(
       inspectWorkspaceRestoreAttempt(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId: otherWorkspaceId,
         selector: { restoreOriginalKey: legacyW7Key, w7Revision: legacyW7Rev },
       })
@@ -1264,7 +1350,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Wrong/stale w7Revision MUST be refused!
     await expect(
       finishWorkspaceRestoreAttempt(dataRoot, {
-        caller: caller2,
+        ...fx.restore2,
         workspaceId,
         restoreOriginalKey: legacyW7Key,
         w7Revision: legacyW7Rev + 99,
@@ -1275,7 +1361,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Legacy choice-less W7 refused by choice-bound finish!
     await expect(
       finishWorkspaceRestoreAttempt(dataRoot, {
-        caller: caller2,
+        ...fx.restore2,
         workspaceId,
         restoreOriginalKey: legacyW7Key,
         w7Revision: legacyW7Rev,
@@ -1289,7 +1375,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Safe abandonment via exact pinned port works and records acting admin separately.
     const sharedAbandonReqId = randomUUID();
     const abandonedLegacy = await abandonWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller2,
+      ...fx.restore2,
       workspaceId,
       restoreOriginalKey: legacyW7Key,
       w7Revision: legacyW7Rev,
@@ -1301,7 +1387,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Replaying caller2's sharedAbandonReqId with a different w7Revision MUST fail with idempotency_key_conflict!
     await expect(
       abandonWorkspaceRestoreAttempt(dataRoot, {
-        caller: caller2,
+        ...fx.restore2,
         workspaceId,
         restoreOriginalKey: legacyW7Key,
         w7Revision: legacyW7Rev + 1,
@@ -1310,33 +1396,9 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
     // --- Case B: Choice-bound stopped W7 where authority changes AFTER W7 MUST be refused on finish ---
-    const cmpB = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      backupId,
-    });
-    const changedReqId = randomUUID();
-    const changedW7 = await getCoreStorageClient(dataRoot).write(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreStartCommit,
-      {
-        caller: caller1,
-        start: {
-          workspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          confirmedChoice: cmpB.canonicalChoice!,
-          dataRoot,
-          expectedRegistryRevision: cmpB.live.registryRevision,
-          requestId: changedReqId,
-          sourceManifestDigest: cmpB.backup.manifestDigest,
-          preservationBackupId: presId,
-          preservationManifestDigest: presDigest,
-        },
-      }
-    );
-    const changedW7Key = `workspace-w7:${workspaceId}:${admin1}:${changedReqId}`;
-    const changedW7Rev = changedW7.value.registryRevision;
+    const { restoreOriginalKey: changedW7Key, w7Revision: changedW7Rev } = (
+      await stopRestore(fx, backupId, 'reviewed')
+    ).selector;
 
     // Disable member1 on Server AFTER W7 admitted -> access projection changed!
     await shutdownAllCoreStorageClients({ drain: true });
@@ -1349,7 +1411,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     await expect(
       finishWorkspaceRestoreAttempt(dataRoot, {
-        caller: caller2,
+        ...fx.restore2,
         workspaceId,
         restoreOriginalKey: changedW7Key,
         w7Revision: changedW7Rev,
@@ -1362,7 +1424,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Admin 1 can use the EXACT same sharedAbandonReqId that Admin 2 used earlier (actor isolation)!
     const abandonedChanged = await abandonWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       restoreOriginalKey: changedW7Key,
       w7Revision: changedW7Rev,
@@ -1372,37 +1434,12 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(abandonedChanged.abandonedBy).toEqual({ userId: admin1, requestId: sharedAbandonReqId });
 
     // --- Case C: Unchanged choice-bound stopped W7 finished by a DIFFERENT administrator (caller2) ---
-    const cmpC = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
-      workspaceId,
-      backupId,
-    });
-    const validReqId = randomUUID();
-    const validW7 = await getCoreStorageClient(dataRoot).write(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreStartCommit,
-      {
-        caller: caller1,
-        start: {
-          workspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          confirmedChoice: cmpC.canonicalChoice!,
-          dataRoot,
-          expectedRegistryRevision: cmpC.live.registryRevision,
-          requestId: validReqId,
-          sourceManifestDigest: cmpC.backup.manifestDigest,
-          preservationBackupId: presId,
-          preservationManifestDigest: presDigest,
-        },
-      }
-    );
-    const validW7Key = `workspace-w7:${workspaceId}:${admin1}:${validReqId}`;
-    const validW7Rev = validW7.value.registryRevision;
+    const { selector, digest } = await stopRestore(fx, backupId, 'reviewed');
+    const { restoreOriginalKey: validW7Key, w7Revision: validW7Rev } = selector;
     const finishReqId = randomUUID();
 
     const finished = await finishWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller2,
+      ...fx.restore2,
       workspaceId,
       restoreOriginalKey: validW7Key,
       w7Revision: validW7Rev,
@@ -1410,12 +1447,13 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     });
     expect(finished.report.disposition).toBe('restored');
     expect(finished.attempt.attempt.requestedBy).toBe(admin1);
+    expect(finished.attempt.predecessor.preservationManifestDigest).toBe(digest);
     expect(finished.attempt.attempt.finishedBy).toEqual({ id: admin2, requestId: finishReqId });
     expect(finished.attempt.outcome).toMatchObject({ kind: 'completed', toGeneration: 2 });
 
     // Retrying finish after completion resolves completed W1 first without re-replacing!
     const finishReplay = await finishWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller2,
+      ...fx.restore2,
       workspaceId,
       restoreOriginalKey: validW7Key,
       w7Revision: validW7Rev,
@@ -1423,18 +1461,49 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     });
     expect(finishReplay.report.disposition).toBe('restored');
     expect(finishReplay.attempt.outcome).toMatchObject({ kind: 'completed', toGeneration: 2 });
+    expect(finishReplay.attempt.attempt).toEqual(finished.attempt.attempt);
+  });
+
+  it('A-FLT-64: a verified preservation for another request cannot authorize publication', async () => {
+    const fx = await createRestoreFixture();
+    const { dataRoot, workspaceId } = fx;
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+    const { selector, stopped, verifyKept, digest } = await stopRestore(
+      fx,
+      backupId,
+      'different-request'
+    );
+    await expect
+      .soft(
+        finishWorkspaceRestoreAttempt(dataRoot, {
+          ...fx.restore2,
+          workspaceId,
+          ...selector,
+          requestId: randomUUID(),
+        }).then(({ report }) => report.disposition)
+      )
+      .rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    const after = await inspectWorkspaceCurrentHolds(dataRoot, { ...fx.restore1, workspaceId });
+    expect.soft(after).toMatchObject({
+      lifecycleState: 'restoring',
+      currentGeneration: 1,
+      currentRegistryRevision: selector.w7Revision,
+      activeRestoringRequestId: stopped.attempt.requestId,
+    });
+    expect((await verifyKept()).manifestDigest).toBe(digest);
   });
 
   it('F1 Finding 4: distinguishes failed damage inspection from clean/damaged state and blocks replacement', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1 } = fx;
+    const { dataRoot, workspaceId } = fx;
 
     const backupId = await fx.backupNow();
     await fx.archiveNow();
 
     // Clean live Workspace: liveDamage.status === 'clean' and canRestore === true.
     const cleanCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1451,7 +1520,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       throw new Error('simulated EIO during damage probe');
     };
     const failedCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       damageInspector: failingInspector,
@@ -1467,7 +1536,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Attempting replacement when exclusion-time damage inspection fails MUST block and leave gen 1 untouched!
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -1480,7 +1549,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     });
 
     const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
     });
     expect(holds.lifecycleState).toBe('archived');
@@ -1531,7 +1600,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     writeFileSync(file1Abs, damaged1, 'utf8');
 
     const preview1 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1545,7 +1614,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const firstDigest = preview1.coverage.liveDamage.damageDigest!;
 
     const accepted1 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       acceptDamagedState: firstDigest,
@@ -1560,7 +1629,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Stale reviewed choice (C1 + D1) MUST be refused with HTTP 409 conflict, reason restore_choice_changed!
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -1575,7 +1644,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Fresh preview blocks with a DIFFERENT damageDigest (D2 !== D1) and BOTH damaged files intact!
     const preview2 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       acceptDamagedState: firstDigest,
@@ -1590,14 +1659,14 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Accepting D2 + C2 succeeds and restores the original clean files from backup.
     const secondDigest = preview2.coverage.liveDamage.damageDigest!;
     const accepted2 = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       acceptDamagedState: secondDigest,
     });
     expect(accepted2.canRestore).toBe(true);
     const restored = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: randomUUID(),
@@ -1610,7 +1679,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await fx.archiveNow();
     await expect(
       inspectWorkspaceRestoreComparison(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId: restored.attempt.predecessor.preservationBackupId!,
       })
@@ -1626,13 +1695,13 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await fx.archiveNow();
 
     const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
     expect(cmp.canRestore).toBe(true);
     const done = await restoreWorkspaceWithChoice(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
       requestId: randomUUID(),
@@ -1643,7 +1712,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Restart storage workers and verify BOTH source and predecessor independently.
     await shutdownAllCoreStorageClients({ drain: true });
     const both = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       restoreOriginalKey: done.attemptKey.restoreOriginalKey,
       w7Revision: done.attemptKey.w7Revision,
@@ -1663,7 +1732,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Wrong w7Revision MUST fail closed (404 not_found).
     await expect(
       inspectWorkspaceRestoreAttemptInventories(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         restoreOriginalKey: done.attemptKey.restoreOriginalKey,
         w7Revision: done.attemptKey.w7Revision + 99,
@@ -1679,7 +1748,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       requestId: randomUUID(),
     });
     const afterSourceGone = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       restoreOriginalKey: done.attemptKey.restoreOriginalKey,
       w7Revision: done.attemptKey.w7Revision,
@@ -1693,7 +1762,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const otherDir = workspaceBackupDir(dataRoot, workspaceId, otherBackupId);
     cpSync(otherDir, srcDir, { recursive: true });
     const afterSubstituted = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       restoreOriginalKey: done.attemptKey.restoreOriginalKey,
       w7Revision: done.attemptKey.w7Revision,
@@ -1709,7 +1778,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     );
     writeFileSync(join(predDir, 'seal.json'), '{"corrupt":true}', 'utf8');
     const afterPredecessorDamaged = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       restoreOriginalKey: done.attemptKey.restoreOriginalKey,
       w7Revision: done.attemptKey.w7Revision,
@@ -1800,7 +1869,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Backup side (unrestricted) allows caller1; live side (managed-boundary for member1 only) DENIES caller1!
     const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1811,7 +1880,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // Corrupt live config/workspace.jsonc -> fails closed (`permittedThreadIds: null`), never allowing!
     writeFileSync(liveConfigPath, '{ not valid jsonc !!!', 'utf8');
     const corruptCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1827,7 +1896,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     await fx.archiveNow();
 
     const baseCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1862,7 +1931,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       'utf8'
     );
     const linkCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1890,7 +1959,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
         db.close();
       }
       const comparison = await inspectWorkspaceRestoreComparison(dataRoot, {
-        caller: caller1,
+        ...fx.restore1,
         workspaceId,
         backupId,
       });
@@ -1969,7 +2038,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // 3. Partial unreadability: corrupt config/data-sources.jsonc -> liveUnreadableFamilies includes 'data sources'.
     writeFileSync(dsPath, '{ corrupt data sources !!!', 'utf8');
     const partialCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       backupId,
     });
@@ -1986,6 +2055,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       workspaceStorageOperations.ops.restoreStartCommit,
       {
         caller: caller1,
+        actor: fx.restore1.actor,
         start: {
           workspaceId,
           backupId,
@@ -2002,7 +2072,7 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     );
     expect(admitted.value.lifecycleState).toBe('restoring');
     const stoppedLegacy = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: caller1,
+      ...fx.restore1,
       workspaceId,
       selector: { requestId: legacyReqId },
     });

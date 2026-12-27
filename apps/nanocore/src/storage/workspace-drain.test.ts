@@ -65,6 +65,7 @@ import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {
@@ -179,6 +180,8 @@ const restore = (backupId: string) =>
   restoreWorkspaceBackupOffMain(dataRoot, {
     workspaceId,
     caller,
+    actor: seedRestoreActor(dataRoot, caller),
+    recheck: async () => {},
     backupId,
     requestId: randomUUID(),
     acknowledgeLostSafety: true,

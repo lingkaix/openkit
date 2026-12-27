@@ -69,6 +69,7 @@ import { shutdownFileWorker } from './file-worker-client.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { userTarget, workspaceTarget } from './workspace-target.js';
 
 const ADMIN_ACTOR = {
@@ -1088,6 +1089,8 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
       });
       const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
         caller,
+        actor: seedRestoreActor(dataRoot, caller),
+        recheck: async () => {},
         workspaceId,
         backupId,
         requestId: randomUUID(),

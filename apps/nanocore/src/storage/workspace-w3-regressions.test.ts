@@ -106,6 +106,7 @@ import {
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -200,6 +201,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'admin@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
     const ctx = makeAdmittedContext(adminId, true);
 
     const created = await createWorkspaceOffMain(dataRoot, {
@@ -313,6 +315,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId,
         backupId,
         requestId: randomUUID(),
@@ -365,6 +369,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -380,6 +386,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // B2: exact repeat succeeds while Active AND after re-archive; different backupId refuses 409.
     const repeatWhileActive = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -390,6 +398,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId,
         backupId: allocateEntityId('wsbak'),
         requestId: restoreReqId,
@@ -405,6 +415,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const repeatAfterRearchive = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -425,6 +437,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     seedUser(adminId, 'admin2@example.com');
     seedUser(inviteeId, 'invitee@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
     const invitee = makeUserCaller(inviteeId);
 
     const created = await createWorkspaceOffMain(dataRoot, {
@@ -619,6 +632,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -670,6 +685,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const replayWhileActive = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -683,6 +700,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'admin3@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
     const client = getCoreStorageClient(dataRoot);
     const core = coreTarget(dataRoot);
 
@@ -720,6 +738,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId: heldWorkspaceId,
         backupId,
         requestId: randomUUID(),
@@ -730,6 +750,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: admin,
+        actor,
         start: {
           dataRoot,
           workspaceId: heldWorkspaceId,
@@ -1332,6 +1353,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'admin-2a-receipt@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
@@ -1491,6 +1513,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId,
         backupId: moveBackupId,
         requestId: randomUUID(),
@@ -1592,6 +1616,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'admin-2b-restore@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
     const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
@@ -1679,6 +1704,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const restoreReqId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -1782,6 +1809,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId,
       backupId,
       requestId: restoreReqId,
@@ -1799,6 +1828,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId,
         backupId: preservationBackupId,
         requestId: restoreReqId,
@@ -1821,6 +1852,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId,
         backupId,
         requestId: restoreReqId,
@@ -1834,6 +1867,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'admin-2b-crash@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
     const core = coreTarget(dataRoot);
 
     const sibling = await createWorkspaceOffMain(dataRoot, {
@@ -1873,6 +1907,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         workspaceStorageOperations.ops.restorePreflightRead,
         {
           caller: admin,
+          actor,
           preflight: { dataRoot, workspaceId: ws.id },
         }
       );
@@ -1880,6 +1915,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       const presId = allocateEntityId('wsbak');
       const w7 = await freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: admin,
+        actor,
         start: {
           dataRoot,
           workspaceId: ws.id,
@@ -1898,6 +1934,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         workspaceStorageOperations.ops.restoreInventoryRead,
         {
           caller: admin,
+          actor,
           query: { workspaceId: ws.id },
         }
       );
@@ -2019,6 +2056,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     try {
       const res = await restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId: lost.id,
         backupId: lostBakId,
         requestId: randomUUID(),
@@ -2489,6 +2528,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev9306-a5b2@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
       requestId: randomUUID(),
@@ -2595,6 +2635,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId: ws.id,
       backupId: bakId,
       requestId: randomUUID(),
@@ -2609,6 +2651,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev-b3b9-a1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
@@ -2677,6 +2720,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
+      actor,
+      recheck: async () => {},
       workspaceId: ws.id,
       backupId: bakId,
       requestId: randomUUID(),
@@ -2843,6 +2888,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId: ws.id,
         backupId: bakId,
         requestId: failingReqId,
@@ -2868,6 +2915,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId: ws.id,
         backupId: bakId,
         requestId: failingReqId,
@@ -2882,6 +2931,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev-b3b9-a2@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
@@ -2926,6 +2976,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       await expect(
         restoreWorkspaceBackupOffMain(dataRoot, {
           caller: admin,
+          actor,
+          recheck: async () => {},
           workspaceId: ws.id,
           backupId: bakId,
           requestId: randomUUID(),
@@ -2958,6 +3010,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       await expect(
         restoreWorkspaceBackupOffMain(dataRoot, {
           caller: admin,
+          actor,
+          recheck: async () => {},
           workspaceId: ws.id,
           backupId: bakId,
           requestId: randomUUID(),
@@ -2994,6 +3048,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       await expect(
         restoreWorkspaceBackupOffMain(dataRoot, {
           caller: admin,
+          actor,
+          recheck: async () => {},
           workspaceId: ws.id,
           backupId: bakId,
           requestId: randomUUID(),
@@ -3021,6 +3077,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev-b3b9-a3b1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
+    const actor = seedRestoreActor(dataRoot, admin);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
@@ -3059,6 +3116,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       await expect(
         restoreWorkspaceBackupOffMain(dataRoot, {
           caller: admin,
+          actor,
+          recheck: async () => {},
           workspaceId: ws.id,
           backupId: bakId,
           requestId: randomUUID(),
@@ -3118,6 +3177,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       await expect(
         restoreWorkspaceBackupOffMain(dataRoot, {
           caller: admin,
+          actor,
+          recheck: async () => {},
           workspaceId: ws.id,
           backupId: bakId,
           requestId: randomUUID(),
@@ -3148,6 +3209,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: admin,
+        actor,
+        recheck: async () => {},
         workspaceId: ws.id,
         backupId: bakId,
         requestId: randomUUID(),
@@ -3168,6 +3231,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     seedUser(adminBId, 'rev-b3b9-b2b@example.com');
     const adminA = makeUserCaller(adminAId, { isDeploymentAdministrator: true });
     const adminB = makeUserCaller(adminBId, { isDeploymentAdministrator: true });
+    const actorA = seedRestoreActor(dataRoot, adminA);
+    const actorB = seedRestoreActor(dataRoot, adminB);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: adminA,
@@ -3200,6 +3265,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const resA = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: adminA,
+      actor: actorA,
+      recheck: async () => {},
       workspaceId: ws.id,
       backupId: bak1,
       requestId: sharedReqId,
@@ -3216,6 +3283,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const resB = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: adminB,
+      actor: actorB,
+      recheck: async () => {},
       workspaceId: ws.id,
       backupId: bak2,
       requestId: sharedReqId,
@@ -3232,6 +3301,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: adminA,
+        actor: actorA,
+        recheck: async () => {},
         workspaceId: ws.id,
         backupId: bak2,
         requestId: sharedReqId,
@@ -3240,6 +3311,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
     const replayB = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: adminB,
+      actor: actorB,
+      recheck: async () => {},
       workspaceId: ws.id,
       backupId: bak2,
       requestId: sharedReqId,
@@ -3269,6 +3342,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await expect(
       restoreWorkspaceBackupOffMain(dataRoot, {
         caller: adminA,
+        actor: actorA,
+        recheck: async () => {},
         workspaceId: ws.id,
         backupId: bak1,
         requestId: sharedReqId,
@@ -3277,6 +3352,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     const replayBStillValid = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: adminB,
+      actor: actorB,
+      recheck: async () => {},
       workspaceId: ws.id,
       backupId: bak2,
       requestId: sharedReqId,
