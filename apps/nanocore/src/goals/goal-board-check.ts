@@ -164,7 +164,12 @@ export function validateCardRelations(
     const open = !isCardClosed(card);
     if (card.parentCardId !== null) {
       const parent = byId.get(card.parentCardId);
-      if (!parent || card.parentCardId === card.cardId) {
+      // A proposal cannot supply the context of selected work until a person admits it.
+      if (
+        !parent ||
+        card.parentCardId === card.cardId ||
+        (card.disposition === 'selected' && parent.disposition === 'proposed')
+      ) {
         missingParents.push(`${card.cardId}->${card.parentCardId}`);
       } else if (open && isCardClosed(parent)) {
         danglingSubcards.push(card.cardId);
@@ -459,7 +464,7 @@ export function checkGoalBoard(
       code: 'parent_missing',
       severity: 'error',
       cardIds: [...new Set(relations.missingParents.map((pair) => pair.split('->')[0]!))],
-      message: `Cards reference missing parent cards: ${relations.missingParents.join(', ')}.`,
+      message: `Cards lack an admitted parent: ${relations.missingParents.join(', ')}.`,
     });
   }
   if (relations.parentCycleCardIds.length > 0) {
