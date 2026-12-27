@@ -90,6 +90,19 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   knowledge_maintenance_failed: 'unclassified',
 });
 
+/** Only the two direct image preparation outcomes have image-specific advice. */
+export const imagePreparationInterrupted = {
+  code: 'recovery_required',
+  message:
+    'The Host could not finish preparing the Worker image. The Worker environment was not changed. Check that the Host is connected, then start the preparation again.',
+} as const;
+
+export const imagePreparationFailed = {
+  code: 'worker_preparation_failed',
+  message:
+    'The Host could not finish preparing the Worker image. The Worker environment was not changed. Check that the Host is connected and that the image settings are right, then start the preparation again.',
+} as const;
+
 const summaries: Record<ErrorClass, string> = {
   work: 'This run stopped before finishing its work. Inspect the recorded result.',
   system: 'OpenKit could not finish this run because a system operation failed.',
@@ -154,9 +167,14 @@ export function projectTurnErrorPresentation(
     const observation = GitFailureExplanationSchema.safeParse(error.explanation);
     if (observation.success) classification = TURN_ERROR_CODE_CLASSES[observation.data.code]!;
   }
+  // Keep the generic warning for every other uncertain outcome. Never echo arbitrary diagnostics.
+  const preparation = [imagePreparationInterrupted, imagePreparationFailed].find(
+    (known) => error.code === known.code && error.message === known.message
+  );
   return TurnErrorPresentationSchema.parse({
     class: classification,
-    summary: providerProblem(error.code)?.message ?? summaries[classification],
+    summary:
+      preparation?.message ?? providerProblem(error.code)?.message ?? summaries[classification],
     actions: classification === 'unclassified' ? [] : ownerActions,
   });
 }

@@ -30,7 +30,10 @@ import { ZodError } from 'zod';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
+import {
+  NanoHostEffectNotEnqueuedError,
+  workerEnvironmentEffectRequestId,
+} from '../hosts/nanohost-effect-identity.js';
 import { NanoHostObjectExchangeError } from '../hosts/nanohost-object-exchange.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { WorkerReleaseIncompatibleError } from '../runtime/worker-contract-check.js';
@@ -42,6 +45,10 @@ import { commandInputHash } from '../storage/control-store-input.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { boundErrorText, formatToolInputError } from '../tool-input.js';
+import {
+  imagePreparationFailed,
+  imagePreparationInterrupted,
+} from '../turns/turn-error-presentation.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 import {
   acceptWorkerEnvironmentPrepareOffMain,
@@ -204,8 +211,49 @@ type DesiredImage = {
   readonly settledAt: string | null;
 };
 
+// The Host sends free text. Only these static NanoHost diagnostics can enter operator fields.
+const imageRefusalReasons = [
+  'image.acquire reference invalid',
+  'image.acquire rejected',
+  'image.acquire failed',
+  'image.acquire digest mismatch',
+  'image.acquire invalid OCI result',
+  'image.acquire import failed',
+  'image.acquire result rejected',
+  'unsupported archive header',
+  'unsupported manifest media type',
+  'image index has no host platform',
+  'image index host platform is ambiguous',
+  'image.build spec invalid',
+  'image.build rejected',
+  'image.build context rejected',
+  'image.build arguments rejected',
+  'image.build lineage rejected',
+  'image.build failed',
+  'image.build import failed',
+  'image.build result rejected',
+  'image.inspect digest invalid',
+  'image.inspect digest mismatch',
+  'image.inspect result invalid',
+  'image.inspect config invalid',
+  'image.inspect numeric user invalid',
+  'image.inspect WorkingDir invalid',
+  'image.inspect Volumes missing',
+  'image.inspect storage layout invalid',
+  'image.inspect platform invalid',
+  'image.inspect environment invalid',
+];
+
 class ImageAdmissionPending extends Error {}
-class ImageFailed extends Error {}
+class ImagePreparationError extends Error {
+  constructor(
+    readonly failure: typeof imagePreparationFailed | typeof imagePreparationInterrupted,
+    readonly reason: string,
+    options: ErrorOptions
+  ) {
+    super(failure.message, options);
+  }
+}
 
 /** Dependencies for off-Main immutable Worker environment preparation. */
 export interface CreateWorkerEnvironmentPreparationInput {
@@ -464,7 +512,11 @@ export function createWorkerEnvironmentPreparation(
       if (!admitted) {
         if (cause instanceof WorkerReleaseIncompatibleError) throw cause;
         if (isLastingAdmissionRefusal(cause)) {
-          throw new ImageFailed(lastingFailureMessage(cause), { cause });
+          throw new WorkerEnvironmentOperationError(
+            'invalid_request',
+            lastingFailureMessage(cause),
+            { cause }
+          );
         }
         throw new ImageAdmissionPending('Image admission unconfirmed.', { cause });
       }
@@ -475,7 +527,12 @@ export function createWorkerEnvironmentPreparation(
     } catch (error) {
       const current = await readBoundImage(binding);
       if (current?.lastStatus?.phase === 'failed' && current.settledAt) {
-        throw new ImageFailed(hostImageFailureMessage(current.lastStatus.cause), { cause: error });
+        const { cause } = current.lastStatus;
+        throw new ImagePreparationError(
+          imagePreparationFailed,
+          imageRefusalReasons.includes(cause) ? cause : 'unrecognized',
+          { cause: error }
+        );
       }
       throw error;
     }
@@ -498,12 +555,27 @@ export function createWorkerEnvironmentPreparation(
     ) {
       throw recoveryRequired('Invalid image object settlement.');
     }
-    return dependencies.runtimeEffects.inspectImage({
-      requestId: binding.objectId,
-      imageDigest,
-      authorize,
-      signal: shutdown,
-    });
+    try {
+      return await dependencies.runtimeEffects.inspectImage({
+        requestId: binding.objectId,
+        imageDigest,
+        authorize,
+        signal: shutdown,
+      });
+    } catch (error) {
+      // Only the direct inspection deadline identifies an interrupted image check.
+      if (
+        allowAdmission &&
+        error instanceof Error &&
+        error.cause instanceof DOMException &&
+        error.cause.name === 'TimeoutError'
+      ) {
+        throw new ImagePreparationError(imagePreparationInterrupted, 'inspection_timeout', {
+          cause: error,
+        });
+      }
+      throw error;
+    }
   }
 
   function startContinuation(
@@ -540,6 +612,7 @@ export function createWorkerEnvironmentPreparation(
     waitForHost: boolean
   ): Promise<void> {
     if (shutdown?.aborted) return;
+    let binding: ImageBinding | undefined;
     try {
       if (!pending.originalAuth) {
         throw recoveryRequired('Missing exact preparation acceptance.');
@@ -579,7 +652,7 @@ export function createWorkerEnvironmentPreparation(
       }
       const authoredBody = parseStoredAuthoredBody(pending.authoredBodyJson);
       const runtimeImage = materializeRuntimeImage(authoredBody.declaration);
-      const binding = imageBinding(
+      binding = imageBinding(
         pending.workspaceId,
         pending.requestId,
         pending.authoredCandidate,
@@ -638,27 +711,38 @@ export function createWorkerEnvironmentPreparation(
     } catch (error) {
       if (shutdown?.aborted) return;
       if (error instanceof ImageAdmissionPending) return;
-      const definiteFailure =
-        error instanceof WorkerReleaseIncompatibleError ||
-        error instanceof ImageFailed ||
-        (error instanceof WorkerEnvironmentOperationError &&
-          !['recovery_required', 'effect_failed'].includes(error.code)) ||
-        (error instanceof Error &&
-          error.message.includes('NanoHost image inspection returned a different digest'));
+      const failure = preparationFailure(error);
+      if (
+        binding &&
+        (failure === imagePreparationFailed || failure === imagePreparationInterrupted)
+      ) {
+        const { objectId } = binding;
+        logRedactedErrorCause(
+          'worker_environment_image_preparation_failed',
+          error instanceof ImagePreparationError ? error.cause : error,
+          {
+            workspaceId: pending.workspaceId,
+            turnId: pending.turnId,
+            code: failure.code,
+            imageObjectId: objectId,
+            reason: imageFailureReason(error),
+            // Inspection can fail during either the local digest lookup or the check itself.
+            ...(failure === imagePreparationFailed && !(error instanceof ImagePreparationError)
+              ? {
+                  lookupObjectId: workerEnvironmentEffectRequestId(objectId, 'image.acquire'),
+                  inspectionObjectId: workerEnvironmentEffectRequestId(objectId, 'image.inspect'),
+                }
+              : {}),
+          }
+        );
+      }
       await failWorkerEnvironmentPrepareOffMain(dataRoot, {
         workspaceId: pending.workspaceId,
         userId: pending.userId,
         threadId: pending.threadId,
         turnId: pending.turnId,
         authoredCandidate: pending.authoredCandidate,
-        error: !definiteFailure
-          ? {
-              code: 'recovery_required',
-              message: 'Inspect the original Worker environment preparation.',
-            }
-          : error instanceof WorkerReleaseIncompatibleError
-            ? { code: 'worker_release_incompatible', message: error.message }
-            : { code: 'effect_failed', message: definiteFailureMessage(error) },
+        error: failure,
         signal: shutdown,
       }).catch((failure) =>
         notContinued(failure, { workspaceId: pending.workspaceId, turnId: pending.turnId })
@@ -1018,20 +1102,43 @@ function lastingFailureMessage(error: unknown): string {
   return 'Worker environment preparation failed.';
 }
 
-function hostImageFailureMessage(cause: string): string {
-  const trimmed = cause.trim();
-  return trimmed.length > 0
-    ? boundErrorText(`Worker environment preparation failed: ${trimmed}`)
-    : 'Worker environment preparation failed.';
+function imageFailureReason(error: unknown): string {
+  if (error instanceof ImagePreparationError) return error.reason;
+  // Lookup and inspection return an exchange error instead of the stored Host status.
+  if (error instanceof NanoHostObjectExchangeError && error.code === 'effect_failed') {
+    for (const reason of imageRefusalReasons) {
+      if (error.message === `NanoHost effect failed: ${reason}.`) return reason;
+    }
+  }
+  return 'unrecognized';
 }
 
-function definiteFailureMessage(error: unknown): string {
-  if (
-    (error instanceof ImageFailed || error instanceof WorkerEnvironmentOperationError) &&
-    error.message.trim().length > 0 &&
-    error.message.trim() !== 'Image object failed.'
-  ) {
-    return boundErrorText(error.message.trim());
+function preparationFailure(error: unknown) {
+  if (error instanceof WorkerReleaseIncompatibleError) {
+    return { code: 'worker_release_incompatible', message: error.message } as const;
   }
-  return 'Worker environment preparation failed.';
+  if (error instanceof ImagePreparationError) return error.failure;
+  if (
+    (error instanceof NanoHostObjectExchangeError && error.code === 'effect_failed') ||
+    (error instanceof Error &&
+      error.message === 'NanoHost image inspection returned a different digest.')
+  ) {
+    return imagePreparationFailed;
+  }
+  if (error instanceof NanoHostObjectExchangeError && error.code === 'recovery_required') {
+    return imagePreparationInterrupted;
+  }
+  if (
+    error instanceof WorkerEnvironmentOperationError &&
+    !['recovery_required', 'effect_failed'].includes(error.code)
+  ) {
+    return {
+      code: 'effect_failed',
+      message: boundErrorText(error.message.trim()) || 'Worker environment preparation failed.',
+    } as const;
+  }
+  return {
+    code: 'recovery_required',
+    message: 'Inspect the original Worker environment preparation.',
+  } as const;
 }

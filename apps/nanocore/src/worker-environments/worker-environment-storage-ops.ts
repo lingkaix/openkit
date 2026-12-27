@@ -867,7 +867,12 @@ const FailPrepareInputSchema = z.strictObject({
   turnId: TurnIdSchema,
   authoredCandidate: candidateRefSchema,
   error: z.strictObject({
-    code: z.enum(['recovery_required', 'worker_release_incompatible', 'effect_failed']),
+    code: z.enum([
+      'recovery_required',
+      'worker_release_incompatible',
+      'effect_failed',
+      'worker_preparation_failed',
+    ]),
     message: z.string().min(1),
   }),
 });
@@ -3262,10 +3267,7 @@ export async function failWorkerEnvironmentPrepareOffMain(
     readonly threadId: string;
     readonly turnId: string;
     readonly authoredCandidate: WorkerEnvironmentCandidateRef;
-    readonly error: {
-      readonly code: 'recovery_required' | 'worker_release_incompatible' | 'effect_failed';
-      readonly message: string;
-    };
+    readonly error: FailPrepareInput['error'];
     readonly signal?: AbortSignal | undefined;
   }
 ): Promise<void> {

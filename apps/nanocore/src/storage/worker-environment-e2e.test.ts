@@ -30,6 +30,7 @@ import {
 } from '../test-support/outside-host.js';
 import { startWorkerEnvironmentActivateOffMain } from '../worker-environments/worker-environment-storage-ops.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openWorkspaceDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
 
 afterAll(async () => {
@@ -219,6 +220,61 @@ describe('off-Main worker-environment operations', () => {
       await core.stop();
     }
   });
+
+  it('keeps an uncertain closeout generic when the resolved Artifact already exists (A-PRT-115)', async () => {
+    const { dataRoot, administrator } = await seedTeam();
+    const { session } = administrator;
+    const place = await configureTestHost(dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const host = new OutsideHost(place);
+    await enrollTestHost(core, administrator);
+    await host.connect();
+    const input = await preparationOfTheImage(core, administrator);
+    const accepted = ok(await core.call('worker-environment.prepare', input, session));
+    const turn = { ...accepted, threadId: input.administrationThreadId };
+    await expect
+      .poll(async () => ok(await core.call('turn.read', turn, session)).preparation.state, {
+        timeout: 30_000,
+      })
+      .toBe('resolved');
+    await host.disconnect();
+    await core.stop();
+
+    // Publication and Turn completion commit together. No public operation can leave a resolved
+    // Artifact without the terminal Turn status and its ending receipt.
+    const { sqlite: db } = openWorkspaceDb(dataRoot, turn.workspaceId);
+    try {
+      const changed = db
+        .prepare(`UPDATE control_turns SET status = 'Running',
+          record_json = json_set(json_remove(record_json, '$.terminalReason'), '$.completedAt', null)
+          WHERE id = ?`)
+        .run(turn.turnId);
+      expect(changed.changes).toBe(1);
+      const ending = db
+        .prepare('DELETE FROM lifecycle_original_commits WHERE original_key = ?')
+        .run(`turn-end:${turn.turnId}`);
+      expect(ending.changes).toBe(1);
+    } finally {
+      db.close();
+    }
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    await expect
+      .poll(async () => ok(await restarted.call('turn.read', turn, session)), { timeout: 10_000 })
+      .toMatchObject({
+        status: 'failed',
+        preparation: { state: 'recovery-required' },
+        error: {
+          code: 'recovery_required',
+          message: 'Inspect the original Worker environment preparation.',
+          presentation: {
+            class: 'unknown-outcome',
+            summary:
+              'OpenKit could not confirm this run’s outcome. Inspect recorded effects before starting new work.',
+          },
+        },
+      });
+    await restarted.stop();
+  }, 120_000);
 
   it('refuses a prepared image when Host inspection returns a different digest', async () => {
     const team = await seedTeam();
