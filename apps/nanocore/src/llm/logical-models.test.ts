@@ -1981,6 +1981,22 @@ describe('single reachable-members owner', () => {
     };
     const bothProviders = new ProviderRegistry([directOfficial, codexOfficial]);
 
+    const presetEntry = (
+      resolved:
+        | {
+            readonly preset?: {
+              readonly presetEntries: readonly {
+                provider: string;
+                model: string;
+                status: string;
+                reason?: string;
+              }[];
+            };
+          }
+        | undefined,
+      provider: string
+    ) => resolved?.preset?.presetEntries.find((entry) => entry.provider === provider);
+
     for (const cfg of [presetCore, explicitControl]) {
       // Transient vault unavailability bounds limits to 64k/2048 without selecting Codex.
       const [transientModel] = resolveLogicalModelCatalog(
@@ -2001,6 +2017,19 @@ describe('single reachable-members owner', () => {
           .filter((s) => s.selected)
           .map((s) => s.route.providerProfileId)
       ).toEqual(['openai-official']);
+      if (cfg === presetCore) {
+        expect(presetEntry(transientModel, 'openai-codex')).toEqual({
+          provider: 'openai-codex',
+          model: 'gpt-6.2-sol',
+          status: 'unused',
+          reason: 'provider_temporarily_unavailable',
+        });
+        expect(presetEntry(transientModel, 'openai')).toEqual({
+          provider: 'openai',
+          model: 'gpt-6.2-sol',
+          status: 'active',
+        });
+      }
 
       // Recovery keeps the exact same 64k/2048 bounds and makes Codex selectable first.
       const [recoveredModel] = resolveLogicalModelCatalog(
@@ -2020,6 +2049,13 @@ describe('single reachable-members owner', () => {
           .filter((s) => s.selected)
           .map((s) => s.route.providerProfileId)
       ).toEqual(['codex-official', 'openai-official']);
+      if (cfg === presetCore) {
+        expect(presetEntry(recoveredModel, 'openai-codex')).toEqual({
+          provider: 'openai-codex',
+          model: 'gpt-6.2-sol',
+          status: 'active',
+        });
+      }
 
       // Signed-out subscription stays excluded so direct keeps 128k/4096/text+image.
       const [loggedOutModel] = resolveLogicalModelCatalog(
@@ -2035,9 +2071,18 @@ describe('single reachable-members owner', () => {
         maxOutputTokens: 4_096,
         inputModalities: ['text', 'image'],
       });
+      if (cfg === presetCore) {
+        expect(presetEntry(loggedOutModel, 'openai-codex')).toEqual({
+          provider: 'openai-codex',
+          model: 'gpt-6.2-sol',
+          status: 'unused',
+          reason: 'provider_not_connected',
+        });
+      }
     }
 
-    // Preset tier with only a transiently unavailable subscription cannot start now.
+    // Preset tier with only a transiently unavailable subscription cannot start now and reports
+    // the entry as unused (temporarily unavailable) rather than active or not connected.
     const onlyCodex = new ProviderRegistry([codexOfficial]);
     const [aloneModel] = resolveLogicalModelCatalog(
       presetCore,
@@ -2047,6 +2092,19 @@ describe('single reachable-members owner', () => {
       SUPPLIED_MODEL_PRESETS
     );
     expect(hasSelectableAvailableLeaf(aloneModel!)).toBe(false);
+    expect(aloneModel?.routes).toMatchObject([
+      {
+        providerProfileId: 'codex-official',
+        available: false,
+        unavailableReason: 'subscription_vault_unavailable',
+      },
+    ]);
+    expect(presetEntry(aloneModel, 'openai-codex')).toEqual({
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      status: 'unused',
+      reason: 'provider_temporarily_unavailable',
+    });
     expect(planLogicalModel(aloneModel!, [], () => true).filter((s) => s.selected)).toEqual([]);
     expect(
       summarizeGatewayModelSupply(
@@ -2059,6 +2117,62 @@ describe('single reachable-members owner', () => {
         () => true
       )
     ).toEqual({ available: false });
+
+    // Mixed official Codex profiles for the same preset entry: one temporarily unavailable
+    // (tighter 64k/2048 bounds) and one serving (128k/4096) keeps the entry active, retains
+    // both routes and tighter transient bounds, and selects only the serving profile.
+    const codexReady = profile({
+      id: 'codex-ready',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-6.2-sol'],
+      extensions: { openkit: { subscriptionAccount: { accountSlotId: 'slot-2' } } },
+      modelMetadata: {
+        'gpt-6.2-sol': {
+          limit: { context: 128_000, output: 4_096 },
+          modalities: { input: ['text', 'image'], output: ['text'] },
+        },
+      },
+    });
+    const mixedCodex = new ProviderRegistry([codexOfficial, codexReady]);
+    const [mixedModel] = resolveLogicalModelCatalog(
+      presetCore,
+      mixedCodex,
+      {
+        gatewayUnavailableReason: (_provider, slotId) =>
+          slotId === 'slot-1' ? 'subscription_vault_unavailable' : null,
+      },
+      () => true,
+      SUPPLIED_MODEL_PRESETS
+    );
+    expect(hasSelectableAvailableLeaf(mixedModel!)).toBe(true);
+    expect(presetEntry(mixedModel, 'openai-codex')).toEqual({
+      provider: 'openai-codex',
+      model: 'gpt-6.2-sol',
+      status: 'active',
+    });
+    expect(mixedModel?.routes).toMatchObject([
+      {
+        providerProfileId: 'codex-official',
+        available: false,
+        unavailableReason: 'subscription_vault_unavailable',
+      },
+      {
+        providerProfileId: 'codex-ready',
+        available: true,
+        unavailableReason: null,
+      },
+    ]);
+    expect(mixedModel?.modelParameters).toMatchObject({
+      contextWindow: 64_000,
+      maxOutputTokens: 2_048,
+      inputModalities: ['text'],
+    });
+    expect(
+      planLogicalModel(mixedModel!, [], () => true)
+        .filter((s) => s.selected)
+        .map((s) => s.route.providerProfileId)
+    ).toEqual(['codex-ready']);
   });
 
   it('ignores unselected non-Codex concrete, nested, and ambiguous Codex siblings in harness manual mode', () => {

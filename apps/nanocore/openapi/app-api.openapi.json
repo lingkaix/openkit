@@ -193581,6 +193581,7 @@
                             "type": "string",
                             "enum": [
                               "provider_not_connected",
+                              "provider_temporarily_unavailable",
                               "provider_non_official_endpoint",
                               "model_not_listed",
                               "model_context_unknown",
@@ -207029,5 +207030,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:c9093b7b91fb79c18a633d33e15842d21dac4a4f44752131f08a005cefd82cff"
+  "x-openkit-source-digest": "sha256:77587134425b04031d862c4322862923ee1279abcb08802dc9aa27e33448365c"
 }
