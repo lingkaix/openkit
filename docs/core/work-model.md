@@ -209,7 +209,7 @@ The Core Assistant may handle quick replies, clarification, simple state reads, 
 
 When the request becomes a Goal, it calls the Goal owner's create operation.
 
-The Assistant chooses conversational mode within its admitted authority. Workflow Coordinator accepts only trusted explicit Task delegation, selects an eligible worker and composes the exact request without semantic reclassification; its outcomes are `worker_turn` and `blocked`. The mode service derives entry intent from the operation or accepted handoff, never from prose, and validates and applies effects under the existing admission and safety owners. Workflow Coordinator does not own Goal truth, a Goal Plan, or a Goal stop. It does not persist mode state, execute progression effects, or materialize and deliver worker context. The owning workflow boundary performs those effects through Core-owned records and services.
+The Assistant chooses conversational mode within its admitted authority. Workflow Coordinator accepts only trusted explicit Task delegation, selects an eligible worker and composes the exact request without semantic reclassification; its outcomes are `worker_turn` and `blocked`. The mode service derives entry intent from the operation or accepted handoff, never from prose, and validates and applies effects under the existing admission and safety owners. Workflow Coordinator does not own Goal truth, a Goal board or delegation, or a Goal stop. It does not persist mode state, execute progression effects, or materialize and deliver worker context. The owning workflow boundary performs those effects through Core-owned records and services.
 
 The Knowledge Manager owns knowledge retrieval support and knowledge maintenance. Before a bounded step, the owning workflow boundary may ask the Knowledge Manager for relevant knowledge or source material and supply the authorized result to the Workflow Coordinator. The Knowledge Manager returns source-traceable material, exclusions, uncertainty, or proposals; the Workflow Coordinator owns semantic inclusion and composition, while the workflow boundary owns persistence, materialization, and delivery.
 
@@ -263,8 +263,9 @@ The current default workflow setup is:
 
 ```text
 Goal Mode
-  + one approved Plan version before the Coordinator admits Tasks
-  + ordinary Tasks inside that version
+  + a living board of cards and human delegation on the Goal
+  + ordinary Tasks admitted within that delegation
+  + optional board change proposals and completion acceptance
   + Action Center projections for human attention
   + artifacts and evidence bundles
   + remote MCP guide as an entry. See Remote MCP Loop Projection.
@@ -272,7 +273,7 @@ Goal Mode
 
 This setup is recommended when the user wants reviewable worker-agent work without custom workflow configuration.
 
-The built-in default setup combines one approved Plan version for a Goal, ordinary Tasks inside that version, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). Approving the Plan version does not require a separate approval of each Task. An additional editorial review of Plan wording may be optional, and it never substitutes for the exact Plan approval.
+The built-in default setup combines a living board of cards and human delegation on a Goal, ordinary Tasks admitted within that delegation, optional board change proposals, Action Center projections, artifacts, evidence bundles, and workspace review and apply records. [Remote MCP Loop Projection](#remote-mcp-loop-projection) states the entry rule. Its entries follow the [App and Channel boundary](architecture.md#app-and-channel). Granting delegation on the Goal does not require a separate approval of each Task, and work starts without upfront plan approval; sensitive external effects and board changes configured for human approval still require their own decisions.
 
 That setup is a recommended composition of Core workflow mechanisms, not the definition of Agent Workflow itself.
 
@@ -395,7 +396,7 @@ OpenKit uses four human-attention kinds:
 
 Only Approval Gate and Elicitation Gate are pending human requests. When a step requests a blocking Gate, the Turn enters `Waiting`; approval or a continuable denial returns it to `Queued`, gate expiry fails it, and cancellation cancels it. A Gate carries an expiry bounded by its Turn deadline. Its outcome re-enters the same Turn when the lifecycle contract requeues it, as `docs/core/protocol.md` defines. The four kinds may compose without becoming four new Core objects or a parallel workflow engine.
 
-Action Center is a product and App API projection over pending human attention across these kinds. Plan approval and completion acceptance appear as pending requests. It helps users find required attention.
+Action Center is a product and App API projection over pending human attention across these kinds. Board change approval and completion acceptance appear as pending requests. It helps users find required attention.
 
 - Human attention MUST use the four kinds. Action Center MUST NOT become a new authority or replace the Thread narrative, the Item history, or the owning decision records. (`A-WRK-23`; tier 1; enforced by: review)
 - A human decision MUST be represented through visible workflow state, approval records, user-input records, review records, or other promoted projections of human attention. (`A-WRK-24`; tier 1; enforced by: review)

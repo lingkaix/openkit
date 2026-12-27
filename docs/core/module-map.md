@@ -30,7 +30,7 @@ A running NanoCore is a list of owner modules. `apps/nanocore/src/composition/mo
 | `turns` | The commands on a Turn: start, stop, steer | `turns/` |
 | `conversations` | Messages of a person, and where each of them goes | `conversation/` |
 | `assistant` | The conversations that Core answers itself | `internal-agents/`, `administration/` |
-| `goals` | Goals, their Plans and the Coordinator | `goals/` |
+| `goals` | Goals, their living boards, delegations and the Coordinator | `goals/` |
 | `execution` | Runs a Worker Turn on a Host and settles its outcome; Automations | `runtime/`, `worker-environments/`, `context/` |
 | `hosts` | Which Host may take part, and what it is ordered to keep | `hosts/` |
 | `files` | Workspace Materials, and review and recovery of changed files | `files/` |
