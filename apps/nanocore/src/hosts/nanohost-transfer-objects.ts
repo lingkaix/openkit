@@ -202,6 +202,7 @@ export async function executeTurnTransferObject(
   input: {
     readonly identity: Pick<ControlBackendSessionResult, 'backendSessionId' | 'packageSnapshotId'>;
     readonly attemptId: string;
+    readonly targetId?: string | undefined;
     readonly requestId: string;
     readonly carriage: Readonly<Record<string, unknown>>;
     readonly beforeDelivery?: HostTransferAdmitRequest['beforeDelivery'];
@@ -222,6 +223,7 @@ export async function executeTurnTransferObject(
   });
   return objectExchange.runTransferObject({
     objectId: input.requestId,
+    ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
     operation,
     spec: built.spec,
     ...(built.importPayload ? { importPayload: built.importPayload } : {}),
