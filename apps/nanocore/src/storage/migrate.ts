@@ -95,7 +95,6 @@ const shippedLedgerCache = new Map<
     readonly baselineTag: string | undefined;
     readonly baselineHash: string | undefined;
     readonly baselineTables: readonly string[];
-    readonly sequence: readonly { readonly when: number; readonly hash: string | undefined }[];
   }
 >();
 
@@ -129,10 +128,6 @@ function readShippedNativeLedgerMetadata(scope: NativeMigrationScope) {
     baselineTag: baseline?.tag,
     baselineHash: baselineMigration?.hash,
     baselineTables: parseBaselineTableNames(baselineMigration?.sql),
-    sequence: migrations.map((migration) => ({
-      when: migration.folderMillis,
-      hash: migration.hash,
-    })),
   };
   shippedLedgerCache.set(key, entry);
   return entry;
@@ -277,14 +272,6 @@ export function assertSupportedNativeLedger(
   assertNativeBaseline(sqlite, scope, migrationsFolder);
 }
 
-/**
- * Verifies that one portable database's ledger carries exactly the shipped migration sequence:
- * every shipped migration in order, nothing unknown, nothing out of order, and no migration
- * missing. Each row must carry the migration's exact stored integer timestamp and hash —
- * no coerced TEXT or BLOB representation stands in for a shipped identity. Portable capture
- * never upgrades source data, so an incomplete sequence is refused.
- * Returns the baseline table names.
- */
 /** Reads the exact stored native ledger rows in shipped order; no coercion, no interpretation. */
 function readNativeLedgerRows(sqlite: Database.Database): { created_at: unknown; hash: unknown }[] {
   return sqlite
@@ -354,12 +341,12 @@ type JournalPrefixInspection =
 /**
  * Checks that an existing database holds an exact contiguous prefix of its shipped Drizzle journal
  * (at least the frozen `0000_baseline`, no unknown, changed, duplicated, gapped, or later-version
- * rows) and that its `sqlite_master` matches the schema produced by that applied prefix.
+ * rows). Owners with a fixed schema also compare `sqlite_master` with that applied prefix.
  */
 function inspectNativeJournalPrefix(
   sqlite: Database.Database,
   scope: NativeMigrationScope,
-  openReference: () => Database.Database
+  openReference: (() => Database.Database) | null
 ): JournalPrefixInspection {
   const folder = findMigrationsFolder(scope);
   const journal = readJournal(folder);
@@ -413,7 +400,10 @@ function inspectNativeJournalPrefix(
     return { ok: false, kind: 'unknown-migration' };
   }
 
-  if (!matchesNativeSchema(sqlite, expected.slice(0, applied.length), folder, openReference)) {
+  if (
+    openReference &&
+    !matchesNativeSchema(sqlite, expected.slice(0, applied.length), folder, openReference)
+  ) {
     return { ok: false, kind: 'schema-mismatch' };
   }
   return {
@@ -1348,9 +1338,7 @@ export function verifyPortableSqliteIntegrity(
     if (db.pragma('integrity_check', { simple: true }) !== 'ok') {
       throw new Error('Portable SQLite file failed integrity check.');
     }
-    if (expectedScope) {
-      assertSupportedNativeLedger(db, expectedScope);
-    }
+    if (expectedScope) restoreNeedsMigration(db, expectedScope);
   } finally {
     db.close();
   }
@@ -1396,9 +1384,7 @@ export async function readWorkspaceCopyDatabase<T>(
 ): Promise<T> {
   let sqlite = new Database(path, { fileMustExist: true, readonly: true });
   try {
-    assertSupportedNativeLedger(sqlite, 'workspace');
-    const { sequence } = readShippedNativeLedgerMetadata('workspace');
-    if (readNativeLedgerRows(sqlite).length < sequence.length) {
+    if (restoreNeedsMigration(sqlite, 'workspace')) {
       const older = sqlite;
       sqlite = new Database(older.serialize());
       older.close();
@@ -1548,11 +1534,43 @@ export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
       }
     }
   };
-  for (const sub of ['server', 'workspaces']) {
+  for (const sub of ['server', 'workspaces', 'users']) {
     const path = join(root, sub);
     if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) scan(path);
   }
   return peak;
+}
+
+/** Check history separately from the owner's checks on tables and records. */
+function restoreNeedsMigration(sqlite: Database.Database, scope: NativeMigrationScope): boolean {
+  assertSupportedNativeLedger(sqlite, scope);
+  const history = inspectNativeJournalPrefix(sqlite, scope, null);
+  if (!history.ok) {
+    throw tagMismatch(
+      new BootConfigError(
+        `migration_unsupported_${scope}`,
+        `Invalid ${scope} migration history: ${history.kind}.`
+      ),
+      history.kind
+    );
+  }
+  return !history.current;
+}
+
+function upgradePrivateDatabase(sqlite: Database.Database, scope: NativeMigrationScope): void {
+  if (!restoreNeedsMigration(sqlite, scope)) return;
+  applyNativeScopeMigrations(sqlite, scope);
+  finishStagedWrite(sqlite, scope);
+}
+
+/** Bring only a private, unpublished copy to the schema used by restore readers and writers. */
+export function upgradeRestoreCopy(path: string, scope: NativeMigrationScope): void {
+  const sqlite = new Database(path, { fileMustExist: true });
+  try {
+    upgradePrivateDatabase(sqlite, scope);
+  } finally {
+    sqlite.close();
+  }
 }
 
 /**
@@ -1566,7 +1584,8 @@ export function measurePeakSqliteFamilyBytes(root: string | null): bigint {
 export async function withPrivateReadOnlyDatabase<T>(
   sourceDbPath: string,
   read: (tx: StorageReadTx) => T | Promise<T>,
-  scratchParentDir: string = tmpdir()
+  scratchParentDir: string = tmpdir(),
+  restoreScope?: NativeMigrationScope
 ): Promise<T> {
   const files: { path: string; suffix: string; size: number }[] = [];
   for (const suffix of ['', '-wal', '-journal']) {
@@ -1600,9 +1619,12 @@ export async function withPrivateReadOnlyDatabase<T>(
       });
     }
 
-    // Only SQLite recovery of a private WAL or journal needs a writable copy.
-    sqlite = new Database(copiedPath, { fileMustExist: true, readonly: files.length === 1 });
+    sqlite = new Database(copiedPath, {
+      fileMustExist: true,
+      readonly: !restoreScope && files.length === 1,
+    });
     checkRestoreIntegrity(sqlite);
+    if (restoreScope) upgradePrivateDatabase(sqlite, restoreScope);
     sqlite.pragma('query_only = ON');
     return await read(createStagingReadTx(sqlite));
   } finally {
@@ -1632,28 +1654,32 @@ export function withStagedDatabaseWrite<T>(
         ? ({ ownerModule: 'Workspace', scope: 'core', allowedObjects: ['Workspace'] } as const)
         : undefined;
     const result = store.write(write, binding ? { binding } : undefined);
-    const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
-      readonly busy: number;
-      readonly log: number;
-      readonly checkpointed: number;
-    }>;
-    if (
-      !Array.isArray(checkpoint) ||
-      checkpoint.length !== 1 ||
-      checkpoint[0]!.busy !== 0 ||
-      checkpoint[0]!.log !== checkpoint[0]!.checkpointed
-    ) {
-      throw new Error(`Staged ${scope} database failed truncating WAL checkpoint.`);
-    }
-    if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
-      throw new Error(`Staged ${scope} database requires clean DELETE journal closure.`);
-    }
-    if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
-      throw new Error(`Staged ${scope} database failed integrity check.`);
-    }
+    finishStagedWrite(sqlite, scope);
     return result;
   } finally {
     sqlite.close();
+  }
+}
+
+function finishStagedWrite(sqlite: Database.Database, scope: string): void {
+  const checkpoint = sqlite.pragma('wal_checkpoint(TRUNCATE)') as Array<{
+    readonly busy: number;
+    readonly log: number;
+    readonly checkpointed: number;
+  }>;
+  if (
+    !Array.isArray(checkpoint) ||
+    checkpoint.length !== 1 ||
+    checkpoint[0]!.busy !== 0 ||
+    checkpoint[0]!.log !== checkpoint[0]!.checkpointed
+  ) {
+    throw new Error(`Staged ${scope} database failed truncating WAL checkpoint.`);
+  }
+  if (sqlite.pragma('journal_mode = DELETE', { simple: true }) !== 'delete') {
+    throw new Error(`Staged ${scope} database requires clean DELETE journal closure.`);
+  }
+  if (sqlite.pragma('integrity_check', { simple: true }) !== 'ok') {
+    throw new Error(`Staged ${scope} database failed integrity check.`);
   }
 }
 

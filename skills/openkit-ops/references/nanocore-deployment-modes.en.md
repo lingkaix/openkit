@@ -61,20 +61,24 @@ Use `OPENKIT_DATA_ROOT/config/server.jsonc` for durable server and NanoHost tran
 
 Use `PORT` to select the NanoCore HTTP port. Use `OPENKIT_BIND_HOST` only when the selected Core mode and deployment intentionally expose NanoCore beyond loopback.
 
-When running the release app image, mount the persistent data root at `/data/openkit` and keep Worker images separate.
+When running the release App, mount the persistent Data Root at `/data/openkit` and its protected backup directory at `/data/openkit.backups`. Keep Worker images separate.
 
-For stopped-server administrator recovery from the release image, first stop the deployment through its normal operator workflow and confirm that no NanoCore process uses the mounted data root. Then run a one-shot container with the app entrypoint replaced by `openkit-operator`, the same data root mounted read-write at `/data/openkit`, and a private host output directory mounted at `/recovery`:
+For stopped-server administrator recovery, first stop the deployment through its normal operator workflow and confirm that no NanoCore process uses the mounted Data Root. Set `OPENKIT_APP_REFERENCE` to the exact repository and digest used to [install the current App](getting-started.en.md#configure-and-start-the-published-app).
+
+Run both commands with that image and `openkit-operator` as the entrypoint. Mount the same Data Root read-write at `/data/openkit` in both containers. For the second command, also mount a private host output directory at `/recovery`.
 
 ```bash
+OPENKIT_APP_REFERENCE='<published-app-repository>@sha256:<published-index-digest>'
+
 docker run --rm --entrypoint openkit-operator \
   --mount type=bind,src=/absolute/path/to/openkit-data,dst=/data/openkit \
-  openkit/app:<exact-version> \
+  "$OPENKIT_APP_REFERENCE" \
   admin recovery-users --data-root /data/openkit
 
 docker run --rm --entrypoint openkit-operator \
   --mount type=bind,src=/absolute/path/to/openkit-data,dst=/data/openkit \
   --mount type=bind,src=/absolute/private/recovery,dst=/recovery \
-  openkit/app:<exact-version> \
+  "$OPENKIT_APP_REFERENCE" \
   admin recover-access --data-root /data/openkit \
   --owner-user-id user_example \
   --expires-at <future-expiry-ISO8601> \

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { Socket } from 'node:net';
 import { dirname, join } from 'node:path';
+import { publishFile, writeSleeper } from './qualification-files.mjs';
 
 /**
  * Scripted Pi host for admission qualification. It speaks the private fd 3
@@ -25,7 +26,7 @@ let handle = null;
 let persisted = false;
 let firstTurnId = null;
 
-writeFileSync(join(dir, 'host.pid'), `${process.pid}\n`);
+publishFile(join(dir, 'host.pid'), `${process.pid}\n`);
 
 function log(entry) {
   appendFileSync(join(dir, 'ops.jsonl'), `${JSON.stringify(entry)}\n`);
@@ -88,7 +89,7 @@ function rememberHandle(request) {
 
 function writeHeader(sessionId) {
   mkdirSync(dirname(handle.path), { recursive: true });
-  writeFileSync(
+  publishFile(
     handle.path,
     `${JSON.stringify({ type: 'session', id: sessionId, cwd: handle.cwd })}\n`
   );
@@ -426,10 +427,7 @@ async function onClose(request) {
   if (scenario === 'descendant-close') {
     const survivor = join(dir, 'survivor.json');
     const sleeper = join(dir, 'sleeper.mjs');
-    writeFileSync(
-      sleeper,
-      `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(survivor)}, JSON.stringify({ pid: process.pid }));\nsetInterval(() => undefined, 1000);\n`
-    );
+    writeSleeper(sleeper, survivor);
     const child = spawn(nodeBin, [sleeper], { stdio: 'ignore' });
     child.on('error', () => undefined);
     await waitFile('survivor.json');

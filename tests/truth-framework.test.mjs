@@ -271,7 +271,7 @@ test('Omni public plan pins the exact commit, version, and validate-help evidenc
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), {
     repository: 'https://github.com/lingkaix/omni-knowledge.git',
-    commit: '684fb7fa0774a577c478ddb8c6ac3cb444a74dc4',
+    commit: 'a868203f9d3fe750c97cc3ee565fe504604604f3',
     expectedVersion: 'omni 0.1.0',
     evidenceCommand: 'omni validate --help',
   });

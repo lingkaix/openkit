@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { publishFile, writeSleeper } from './qualification-files.mjs';
 
 const scenario = process.env.CODEX_QUAL_SCENARIO ?? 'complete';
 const dir = process.env.CODEX_QUAL_DIR ?? '';
@@ -21,7 +22,7 @@ let activeTurnId = null;
 let lastPrompt = '';
 const turns = [];
 
-writeFileSync(join(dir, 'host.pid'), `${process.pid}\n`);
+publishFile(join(dir, 'host.pid'), `${process.pid}\n`);
 writeRollout();
 
 function log(entry) {
@@ -58,7 +59,7 @@ function send(value) {
 
 function writeRollout() {
   mkdirSync(dirname(rolloutPath), { recursive: true });
-  writeFileSync(
+  publishFile(
     rolloutPath,
     `${JSON.stringify({
       type: 'session_meta',
@@ -102,10 +103,7 @@ function settleTurn(turnId, status, extra = {}) {
 async function spawnSurvivor() {
   const survivor = join(dir, 'survivor.json');
   const sleeper = join(dir, 'sleeper.mjs');
-  writeFileSync(
-    sleeper,
-    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(survivor)}, JSON.stringify({ pid: process.pid }));\nsetInterval(() => undefined, 1000);\n`
-  );
+  writeSleeper(sleeper, survivor);
   const child = spawn(nodeBin, [sleeper], { stdio: 'ignore' });
   child.on('error', () => undefined);
   await waitFile('survivor.json');

@@ -74,6 +74,7 @@ import {
 import { runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
   restoreFileStat,
+  SPLIT_STORAGE_JOURNALS,
   withPrivateReadOnlyDatabase,
   withStagedDatabaseWrite,
 } from '../storage/migrate.js';
@@ -809,7 +810,8 @@ export async function reconcileStagedRestoreEndings(input: {
               confirmedServerSupplyDigests,
             };
           },
-          scratchParentDir
+          scratchParentDir,
+          'core'
         );
       } catch (error) {
         if (!(error instanceof RestoreSourceUnreadableError))
@@ -838,7 +840,8 @@ export async function reconcileStagedRestoreEndings(input: {
                 ]);
                 return readNanoHostCredentialsForRestoreInTx(tx, now);
               },
-              scratchParentDir
+              scratchParentDir,
+              SPLIT_STORAGE_JOURNALS.nanohost
             );
           } else if (replacedCore && !replacedCore.hasRecordedNanoHostOwner) {
             // Replaced deployment never enrolled a Host: empty snapshot ends all staged Host credentials.
@@ -938,7 +941,8 @@ export async function reconcileStagedRestoreEndings(input: {
                   ),
                 };
               },
-              scratchParentDir
+              scratchParentDir,
+              'workspace'
             );
             workspaceMemberships.set(wsId, inspectedWs.membership);
             workspaceSupplyDigests.set(wsId, inspectedWs.confirmedSupplyDigests);
