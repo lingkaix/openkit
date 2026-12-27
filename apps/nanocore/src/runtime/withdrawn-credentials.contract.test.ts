@@ -1,7 +1,12 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, type Reply } from '../test-support/core-process.js';
-import { findLiveFiles } from '../test-support/live-data-root.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Reply,
+  snapshotDataRoot,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   completeTurn,
@@ -58,7 +63,7 @@ const workerAtWork = () => workerWithSecretAtWork(seed, secret);
 
 /** Whether Core stores these bytes anywhere under its Data Root. */
 async function isStored(core: Core, bytes: Buffer): Promise<boolean> {
-  return findLiveFiles(core.dataRoot, (content) => content.includes(bytes)).length > 0;
+  return snapshotDataRoot(core).files.some((file) => file.bytes.includes(bytes));
 }
 
 it('stops the Worker that has the credential before vault.secret-emergency-revoke reports no holders, and keeps its files', async () => {

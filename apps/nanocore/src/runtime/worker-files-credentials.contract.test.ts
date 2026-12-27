@@ -14,7 +14,7 @@ import {
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
-import { checkStoredBytes } from '../test-support/vault-values.js';
+import { storedBytes } from '../test-support/vault-values.js';
 import {
   openWorkersWithSecret,
   type StoredSecret,
@@ -95,10 +95,11 @@ it('gives the Host exactly the credentials of this Worker, and keeps no value of
   expect(host.checks).toEqual([checksFor(turn), checksFor(turn)]);
 
   await released(core);
+  const stored = await storedBytes(core);
   // The changed files are there, so this looks at the right place.
-  const forbidden = [...secrets, ...loopback];
-  checkStoredBytes(core, { present: CLEAN, forbidden });
-  for (const value of forbidden) expect(core.output().includes(value)).toBe(false);
+  expect(stored.includes(CLEAN)).toBe(true);
+  for (const value of [...secrets, ...loopback])
+    expect([stored.includes(value), core.output().includes(value)]).toEqual([false, false]);
 });
 
 it.each([
@@ -126,12 +127,13 @@ it.each([
     expect(core.output()).not.toContain(CHANGED_FILE);
     // The answer is final, so Core did not ask for the same files again.
     expect(host.checks).toHaveLength(2);
-    checkStoredBytes(core, { forbidden: ['export GH_TOKEN'] });
+    expect((await storedBytes(core)).includes('export GH_TOKEN')).toBe(false);
 
     // The next Worker of the Thread works in the same directory and repairs the file.
     leaves(host, () => CLEAN);
     expect((await runTask(core, host, task.threadId)).end).toMatchObject({ status: 'completed' });
-    checkStoredBytes(core, { present: CLEAN, forbidden: ['export GH_TOKEN'] });
+    const stored = await storedBytes(core);
+    expect([stored.includes(CLEAN), stored.includes('export GH_TOKEN')]).toEqual([true, false]);
   },
   120_000
 );
@@ -154,7 +156,7 @@ it('refuses a directory again while it still has the secret of an earlier Worker
     error: { message: expect.stringContaining('contain one of its credentials') },
   });
   expect(host.checks.at(-1)?.runtimeEnv).toEqual([SECRET]);
-  checkStoredBytes(again, { forbidden: ['export GH_TOKEN'] });
+  expect((await storedBytes(again)).includes('export GH_TOKEN')).toBe(false);
 }, 120_000);
 
 it('closes a directory with the secret of an earlier Worker when that secret was rotated', async () => {
@@ -216,7 +218,7 @@ it('asks the Host again when it could not send the files', async () => {
     error: { code: 'workspace_collection_failed' },
   });
   await released(core);
-  checkStoredBytes(core, { present: CLEAN });
+  expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
 });
 
 it('gives the reason of the Host when it cannot read the files, and holds nothing for them', async () => {
@@ -283,7 +285,7 @@ it('looks for the same credentials after Core started again, and then takes the 
   await released(core);
   expect(host.failure).toBeUndefined();
   expect(host.checks).toEqual([checksFor(turn), checksFor(turn)]);
-  checkStoredBytes(core, { present: CLEAN });
+  expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
   // A-FLT-57: the Worker reported this end to the Core that was lost.
   expect((await readTask(core, task, seed.team.owner)).status).toBe('completed');
 }, 120_000);
@@ -310,7 +312,7 @@ async function filesWithoutChecks(end: 'vault.secret-revoke' | 'vault.grant-revo
   expect(core.output()).toContain('no longer has a credential');
   // Only the first directory was checked; nobody asked the Host for files that Core cannot check.
   expect(host.checks).toHaveLength(1);
-  checkStoredBytes(core, { forbidden: [CLEAN] });
+  expect((await storedBytes(core)).includes(CLEAN)).toBe(false);
   // A-FLT-57: the Worker reported its end and its answer is stored, so the person reads what is missing.
   expect(await readTask(core, task, owner)).toMatchObject({
     status: 'failed',
@@ -359,5 +361,5 @@ it('works again in a directory when a new grant gives Core the secret back, and 
   ok(await core.call('vault.grant-create', grant, administrator.session));
   expect((await runTask(core, host, task.threadId)).end).toMatchObject({ status: 'completed' });
   expect(host.checks.at(-1)?.runtimeEnv).toEqual([SECRET]);
-  checkStoredBytes(core, { present: CLEAN });
+  expect((await storedBytes(core)).includes(CLEAN)).toBe(true);
 }, 180_000);

@@ -10,9 +10,9 @@ import {
   ok,
   type Reply,
   runningCore,
+  snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
-import { findLiveFiles } from '../test-support/live-data-root.js';
 import { contentDigest, downloadFile, importFile } from '../test-support/workspace-content.js';
 
 let core: Core;
@@ -107,12 +107,11 @@ describe('a version of a stored file', () => {
   it('is refused, not delivered, when its stored bytes changed', async () => {
     // A-FLT-58, A-STO-43
     const artifactId = await importBytes('Original plan 8812');
-    const originals = findLiveFiles(
-      core.dataRoot,
-      (bytes) => bytes.toString('latin1') === 'Original plan 8812'
+    const originals = snapshotDataRoot(core).files.filter(
+      ({ bytes }) => bytes.toString('latin1') === 'Original plan 8812'
     );
     expect(originals.length).toBeGreaterThan(0);
-    for (const path of originals) await writeFile(path, 'Tampered plan 8812');
+    for (const { path } of originals) await writeFile(path, 'Tampered plan 8812');
     const reply = await downloadFile(core, { workspaceId, artifactId, artifactVersion: 1 }, {});
     expect(reply.raw).not.toContain('Tampered');
     expect(reply.status).toBeGreaterThanOrEqual(400);

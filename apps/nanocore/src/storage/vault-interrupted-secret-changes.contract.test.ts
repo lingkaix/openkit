@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,16 +14,12 @@ import {
   fixtureRoot,
   ok,
   seedTeam,
+  snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
-import { findLiveFiles } from '../test-support/live-data-root.js';
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
-import {
-  checkStoredBytes,
-  installWorkspaceMoveCopy,
-  storedBytes,
-} from '../test-support/vault-values.js';
+import { installWorkspaceMoveCopy, storedBytes } from '../test-support/vault-values.js';
 import {
   verifyServerWorkspaceBackupBundleSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
@@ -364,6 +360,7 @@ interface VerifiedCopyRecord {
   readonly manifestDigest: string;
   readonly sourceGeneration: number;
   readonly databasePath: string;
+  readonly databaseDigest: string;
   readonly holdsItem: boolean;
   readonly dailyDay: string | null;
 }
@@ -396,6 +393,7 @@ function selectStableUtcOffsetDays(nowMs: number): number {
  * file using safe predicate and count diagnostics only.
  */
 function createWorkspaceErasureVerifier(context: {
+  readonly currentCore: () => Core;
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly deploymentId: string;
@@ -676,7 +674,12 @@ function createWorkspaceErasureVerifier(context: {
         }
       );
       if (expectedHoldsItem) retainingPaths.add(databasePath);
+      const database = manifest.inventory.find(
+        (file) => file.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH
+      );
+      if (!database) throw new Error('Missing verified backup database.');
       copies.set(backupId, {
+        databaseDigest: database.sha256,
         backupId,
         purpose: manifest.purpose as 'backup' | 'preservation',
         createdAt: manifest.createdAt,
@@ -696,9 +699,10 @@ function createWorkspaceErasureVerifier(context: {
 
   function scanRoot(
     item: TrackedSecretValue,
-    allowedRetainingPaths: ReadonlySet<string>,
+    shelf: ShelfSnapshot,
     expectLiveMatch: boolean
   ): void {
+    const allowedRetainingPaths = shelf.retainingPaths;
     const encodedCiphertext = item.ciphertext.toString('base64');
     const forbiddenPlainNeedles = tracked.flatMap(({ plaintext }) => [
       plaintext,
@@ -706,27 +710,49 @@ function createWorkspaceErasureVerifier(context: {
       Buffer.from(plaintext).toString('base64').replace(/=+$/, ''),
       Buffer.from(plaintext).toString('hex'),
     ]);
-    const matches = findLiveFiles(dataRoot, (data, filePath) => {
-      expect(
-        forbiddenPlainNeedles.some((needle) => data.includes(needle)),
-        'plaintext-or-encoded-hits'
-      ).toBe(false);
-      expect(data.includes(encodedCiphertext), 'encoded-ciphertext-hits').toBe(false);
-      const first = data.indexOf(item.ciphertext);
-      if (allowedRetainingPaths.has(filePath)) {
-        expect(first, 'retaining-db-exact-single-hit').toBeGreaterThanOrEqual(0);
-        expect(data.indexOf(item.ciphertext, first + 1), 'retaining-db-wrong-multiplicity').toBe(
-          -1
-        );
-      } else if (!expectLiveMatch || (filePath !== liveDbPath && filePath !== liveWalPath)) {
-        expect(first, 'unexpected-ciphertext-files').toBe(-1);
+    let plaintextHits = 0;
+    let encodedCiphertextHits = 0;
+    let retainingExactHits = 0;
+    let retainingWrongCountHits = 0;
+    let liveMatches = 0;
+    let unexpectedCiphertextFiles = 0;
+
+    for (const { path: filePath, bytes: data } of snapshotDataRoot(context.currentCore()).files) {
+      if (forbiddenPlainNeedles.some((needle) => data.includes(needle))) {
+        plaintextHits += 1;
       }
-      return first >= 0;
-    });
-    const retained = matches.filter((path) => allowedRetainingPaths.has(path));
-    expect(retained.length, 'retaining-db-exact-single-hit').toBe(allowedRetainingPaths.size);
-    const live = matches.some((path) => path === liveDbPath || path === liveWalPath);
-    expect(live, 'live-db-or-wal-presence').toBe(expectLiveMatch);
+      if (data.includes(encodedCiphertext)) {
+        encodedCiphertextHits += 1;
+      }
+
+      let occurrences = 0;
+      for (
+        let offset = data.indexOf(item.ciphertext);
+        offset >= 0;
+        offset = data.indexOf(item.ciphertext, offset + 1)
+      ) {
+        occurrences += 1;
+      }
+
+      if (allowedRetainingPaths.has(filePath)) {
+        const copy = [...shelf.copies.values()].find((entry) => entry.databasePath === filePath);
+        const digest = `sha256:${createHash('sha256').update(data).digest('hex')}`;
+        expect(digest === copy?.databaseDigest, 'retaining-db-verified-bytes').toBe(true);
+        if (occurrences === 1) retainingExactHits += 1;
+        else retainingWrongCountHits += 1;
+      } else if (filePath === liveDbPath || filePath === liveWalPath) {
+        liveMatches += occurrences;
+      } else if (occurrences > 0) {
+        unexpectedCiphertextFiles += 1;
+      }
+    }
+
+    expect(plaintextHits, 'plaintext-or-encoded-hits').toBe(0);
+    expect(encodedCiphertextHits, 'encoded-ciphertext-hits').toBe(0);
+    expect(retainingWrongCountHits, 'retaining-db-wrong-multiplicity').toBe(0);
+    expect(retainingExactHits, 'retaining-db-exact-single-hit').toBe(allowedRetainingPaths.size);
+    expect(unexpectedCiphertextFiles, 'unexpected-ciphertext-files').toBe(0);
+    expect(liveMatches > 0, 'live-db-or-wal-presence').toBe(expectLiveMatch);
   }
 
   function assertReplyMatchesShelf(reply: RevokeBackupReply, shelf: ShelfSnapshot): void {
@@ -763,7 +789,7 @@ function createWorkspaceErasureVerifier(context: {
       const snapshot = await inspectShelf(item, expectedDaily);
       const liveValue = readExistingLiveValues().get(item.referenceId);
       expect(liveValue?.equals(item.ciphertext) ?? false, 'live-row-present-before').toBe(true);
-      scanRoot(item, snapshot.retainingPaths, true);
+      scanRoot(item, snapshot, true);
       return snapshot;
     },
 
@@ -810,7 +836,7 @@ function createWorkspaceErasureVerifier(context: {
       ).toBe(true);
       assertReplyMatchesShelf(reply, current);
       expect(readExistingLiveValues().has(item.referenceId), 'live-row-absent-after').toBe(false);
-      scanRoot(item, expectedShelf.retainingPaths, phase === 'pinned');
+      scanRoot(item, expectedShelf, phase === 'pinned');
     },
   };
 }
@@ -921,6 +947,7 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   ).toBe('active');
 
   const verifier = createWorkspaceErasureVerifier({
+    currentCore: () => core,
     dataRoot,
     workspaceId,
     deploymentId,
@@ -1054,7 +1081,7 @@ it('withdraws restored and locked values and waits for a reader before confirmin
       'pinned',
       initialDailyExpectation
     );
-    checkStoredBytes(core, { present: previous });
+    expect((await storedBytes(core)).includes(previous)).toBe(true);
     await core.kill();
     expect(
       release

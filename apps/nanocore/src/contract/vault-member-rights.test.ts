@@ -1,8 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { findLiveFiles } from '../test-support/live-data-root.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  seedTeam,
+  snapshotDataRoot,
+  startCore,
+} from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -106,10 +112,9 @@ it('shows fields once in a confirmed session and leaves only use evidence', asyn
     expect(shown.raw.split(needle).length).toBe(2);
     expect(history.raw.includes(needle) || core.output().includes(needle)).toBe(false);
   }
-  findLiveFiles(core.dataRoot, (bytes) => {
+  for (const { bytes } of snapshotDataRoot(core).files) {
     expect(bytes.includes(value) || bytes.includes(base64)).toBe(false);
-    return false;
-  });
+  }
   const item = { workspaceId, referenceId };
   const preview = ok(await core.call('vault.withdrawal-preview', item, administrator.session));
   expect(preview.workersWithValue).toMatchObject({

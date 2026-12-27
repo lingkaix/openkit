@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -28,9 +28,9 @@ import {
   partOfSetup,
   type Reply,
   seedTeam,
+  snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
-import { findLiveFiles } from '../test-support/live-data-root.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { dailyBackupIsMade, eventually } from '../test-support/outside-host.js';
 import {
@@ -40,7 +40,7 @@ import {
   type RegisteredTool,
   registerTool,
 } from '../test-support/stored-credentials.js';
-import { checkStoredBytes } from '../test-support/vault-values.js';
+import { storedBytes } from '../test-support/vault-values.js';
 import {
   type ContentRead,
   writeKnowledge,
@@ -246,7 +246,10 @@ async function checkCopy(dataRoot: string, deletionRequest?: string) {
       }
     }
   );
-  return { databasePath, backupId: manifest.backupId };
+  const database = manifest.inventory.find(
+    (entry) => entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH
+  );
+  return { databasePath, backupId: manifest.backupId, digest: database?.sha256 };
 }
 
 /** Both values must be live in this copy of the first generation, independently of the shelf. */
@@ -259,7 +262,10 @@ async function beforeDeletion(core: Core) {
   expect(bytes.includes(values.earlier)).toBe(true);
   expect(bytes.includes(values.later)).toBe(true);
   await checkCopy(core.dataRoot);
-  checkStoredBytes(core, { present: values.later, forbidden: [earlier.material, laterMaterial] });
+  const all = await storedBytes(core);
+  expect(all.includes(values.later)).toBe(true);
+  expect(all.includes(earlier.material)).toBe(false);
+  expect(all.includes(laterMaterial)).toBe(false);
 }
 
 /** W8: check the reply immediately. No directory, other backup or disappearing file is exempt. */
@@ -276,33 +282,29 @@ async function afterDeletion(core: Core, requestId: string, deletion: WorkspaceD
   expect(deletion.remainingBackupIds?.includes(final.backupId)).toBe(true);
 
   const values = storedValues();
-  const foundDaily = findLiveFiles(
-    core.dataRoot,
-    (bytes, path) => {
-      expect(bytes.includes(earlier.material)).toBe(false);
-      expect(bytes.includes(laterMaterial)).toBe(false);
-      expect(bytes.includes(values.later)).toBe(false);
-      if (path === retained.databasePath) {
-        const first = bytes.indexOf(values.earlier);
-        expect(first).toBeGreaterThanOrEqual(0);
-        expect(bytes.indexOf(values.earlier, first + 1)).toBe(-1);
-        return true;
-      }
+  const { directories, files } = snapshotDataRoot(core);
+  const staging =
+    join(core.dataRoot, 'server', 'backups', '.staging', 'workspaces', team.workspaceId) + '/';
+  expect(directories.some((dir) => dir.startsWith(staging))).toBe(false);
+  let foundDaily = false;
+  for (const { path, bytes } of files) {
+    expect(path.startsWith(staging)).toBe(false);
+    expect(bytes.includes(earlier.material)).toBe(false);
+    expect(bytes.includes(laterMaterial)).toBe(false);
+    expect(bytes.includes(values.later)).toBe(false);
+    if (path === retained.databasePath) {
+      expect(`sha256:${createHash('sha256').update(bytes).digest('hex')}` === retained.digest).toBe(
+        true
+      );
+      const first = bytes.indexOf(values.earlier);
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(bytes.indexOf(values.earlier, first + 1)).toBe(-1);
+      foundDaily = true;
+    } else {
       expect(bytes.includes(values.earlier)).toBe(false);
-      return false;
-    },
-    {
-      emptyStageParent: join(
-        core.dataRoot,
-        'server',
-        'backups',
-        '.staging',
-        'workspaces',
-        team.workspaceId
-      ),
     }
-  );
-  expect(foundDaily).toEqual([retained.databasePath]);
+  }
+  expect(foundDaily).toBe(true);
 }
 
 beforeAll(async () => {
