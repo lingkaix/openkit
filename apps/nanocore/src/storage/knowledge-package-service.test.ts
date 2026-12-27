@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
@@ -28,10 +29,11 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { copyRoot, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { installPackageFilesSync } from './file-worker-entry.js';
+import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
@@ -1612,7 +1614,7 @@ describe('knowledge package off-Main export and import', () => {
     await exportStage.remove();
 
     const team = await seedTeam();
-    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     try {
       const targetForAgentRefusal = ok(
         await core.call('workspace.create', { name: 'Agent custom refusal' }, team.owner.session)
@@ -1727,7 +1729,7 @@ describe('knowledge package off-Main export and import', () => {
       }).readScopeSchemaAsync(personBody.notebookRevision);
       expect(personSchema).toContain('"Runbook"');
 
-      // 4. Package containing a page with a carried-over active mask is refused with 409 conflict.
+      // A-KNW-27 and A-KNW-29. A first import can encounter a mask retained by an earlier release.
       const maskedWorkspace = ok(
         await core.call(
           'workspace.create',
@@ -1750,6 +1752,10 @@ describe('knowledge package off-Main export and import', () => {
           team.owner.session
         )
       );
+      // Keep the unused notebook. Creating a page to mask would itself disqualify it for import.
+      await core.stop();
+      const seedRoot = await copyRoot(team.dataRoot);
+      core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
       ok(
         await core.call(
           'knowledge.notebook.create',
@@ -1794,6 +1800,65 @@ describe('knowledge package off-Main export and import', () => {
           team.administrator.session
         )
       );
+      const masks = async () =>
+        ok(
+          await core.call(
+            'knowledge.notebook.masks',
+            { workspaceId: maskedWorkspace },
+            team.administrator.session
+          )
+        ).masks;
+      const active = await masks();
+      expect(active).toMatchObject([{ pageId: 'guide', liftedAt: null }]);
+      const importGuide = () =>
+        core.send(
+          `${routeDef.path}?workspaceId=${encodeURIComponent(maskedWorkspace)}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+              'x-openkit-request-id': randomUUID(),
+            },
+            body: defaultTar,
+          },
+          team.owner.session
+        );
+      const pages = async () =>
+        ok(
+          await core.call(
+            'knowledge.notebook.list',
+            { workspaceId: maskedWorkspace },
+            team.owner.session
+          )
+        ).pages;
+
+      // Copy the actual mask into the same notebook's unused seed while both deployments are stopped.
+      await core.stop();
+      const database = (root: string) =>
+        workspaceGenerationPath(workspaceLiveDir(root, maskedWorkspace), maskedWorkspace, 1);
+      const seed = new Database(database(seedRoot), { fileMustExist: true });
+      try {
+        seed.prepare('ATTACH DATABASE ? AS original').run(database(team.dataRoot));
+        expect(
+          seed
+            .prepare(`INSERT INTO main.notebook_suppressions
+          SELECT * FROM original.notebook_suppressions WHERE suppression_id = ?`)
+            .run(active[0].suppressionId).changes
+        ).toBe(1);
+      } finally {
+        seed.close();
+      }
+      core = await startCore({ dataRoot: seedRoot, mode: 'server' });
+      expect(await masks()).toEqual(active);
+      const blockedImport = await importGuide();
+      expect(blockedImport.status).toBe(409);
+      expect(await blockedImport.text()).toContain('suppressed_page_conflict');
+      expect(await pages()).toEqual([]);
+      expect(await masks()).toEqual(active);
+      await core.stop();
+
+      // A-KNW-28. The real restore of a copy from before the notebook has no such mask.
+      core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
       const archived = async () =>
         (await core.call('workspace.archive', { workspaceId: maskedWorkspace }, team.owner.session))
           .body?.state;
@@ -1805,20 +1870,13 @@ describe('knowledge package off-Main export and import', () => {
           team.administrator.session
         )
       );
-      const blockedImport = await core.send(
-        `${routeDef.path}?workspaceId=${encodeURIComponent(maskedWorkspace)}`,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
-            'x-openkit-request-id': randomUUID(),
-          },
-          body: defaultTar,
-        },
-        team.owner.session
-      );
-      expect(blockedImport.status).toBe(409);
-      expect(await blockedImport.text()).toContain('suppressed_page_conflict');
+      expect(await masks()).toEqual([]);
+      const accepted = await importGuide();
+      expect(accepted.status).toBe(200);
+      expect(await pages()).toMatchObject([
+        { path: 'guide.md', content: expect.stringContaining('Checklists live here.') },
+      ]);
+      expect(await masks()).toEqual([]);
     } finally {
       await core.stop();
       await disposeCores();

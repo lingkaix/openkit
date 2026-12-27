@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
@@ -14,13 +15,19 @@ import {
   createKnowledgeOperationImplementations,
   listWorkspaceNotebookMasksAsync,
   maskWorkspaceNotebookPageAsync,
+  unmaskWorkspaceNotebookPagesAsync,
 } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { exportWorkspaceOffMain } from '../workspace/export-service.js';
+import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
-import { inspectWorkspaceRestoreAttempt } from '../workspace/workspace-restore-evidence.js';
+import {
+  inspectWorkspaceRestoreAttempt,
+  inspectWorkspaceRestoreAttemptInventories,
+  inspectWorkspaceRestoreComparison,
+} from '../workspace/workspace-restore-evidence.js';
 import {
   captureWorkspaceBackupOffMain,
   restoreWorkspaceBackupOffMain,
@@ -188,6 +195,66 @@ async function openWorkspaceFixture() {
   };
 }
 
+function corruptLiveMaskDigest(dbPath: string): void {
+  const sqlite = new Database(dbPath);
+  try {
+    sqlite.pragma('ignore_check_constraints = ON');
+    sqlite.exec('DROP TRIGGER IF EXISTS notebook_suppressions_lift_only');
+    expect(
+      sqlite.prepare("UPDATE notebook_suppressions SET page_digest = 'corrupt-digest'").run()
+        .changes
+    ).toBe(1);
+  } finally {
+    sqlite.close();
+  }
+}
+
+function captureTime(dataRoot: string, workspaceId: string, backupId: string): string {
+  const path = join(workspaceBackupDir(dataRoot, workspaceId, backupId), 'manifest.json');
+  const { createdAt } = JSON.parse(readFileSync(path, 'utf8'));
+  expect(createdAt).toEqual(expect.any(String));
+  return createdAt;
+}
+
+function expectNoMaskAudit(dbPath: string, requestId: string) {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    expect(
+      db
+        .prepare(
+          "SELECT 1 FROM audit_events WHERE action = 'knowledge.notebook.mask' AND request_id = ?"
+        )
+        .all(requestId)
+    ).toEqual([]);
+  } finally {
+    db.close();
+  }
+}
+
+async function reportedCopies(
+  fx: Awaited<ReturnType<typeof openWorkspaceFixture>>,
+  backupId: string,
+  requestId: string
+) {
+  const { dataRoot, caller, workspaceId } = fx;
+  const evidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
+    caller,
+    workspaceId,
+    selector: { requestId, actorUserId: caller.userId },
+  });
+  const capturedAt = captureTime(dataRoot, workspaceId, backupId);
+  expect(evidence).toMatchObject({ state: 'completed', source: { backupId, capturedAt } });
+  const { restoreOriginalKey, w7Revision } = evidence.attempt;
+  const copies = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
+    caller,
+    workspaceId,
+    restoreOriginalKey,
+    w7Revision,
+  });
+  expect(copies.source).toMatchObject({ status: 'verified', backupId, capturedAt });
+  return copies;
+}
+
 describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29)', () => {
   it('restores captured masks and pages at capture point without merging post-backup masks', async () => {
     const fx = await openWorkspaceFixture();
@@ -235,8 +302,38 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
       )
     ).notebookRevision;
 
+    const indexed = await knowledgeOps['knowledge.notebook.update'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: rev,
+        summary: 'Index the three pages',
+        changes: [
+          {
+            path: 'index.md',
+            content: [
+              '---',
+              'okf_version: "0.3"',
+              '---',
+              '# Notebook',
+              '',
+              '- [Keep](keep.md)',
+              '- [Before](before.md)',
+              '- [After](after.md)',
+              '',
+            ].join('\n'),
+          },
+        ],
+      },
+      ctx
+    );
+    const historicalRevision = indexed.notebookRevision;
     // Mask before.md BEFORE the backup.
-    const maskedBefore = await maskWithConfirm('before', rev, 'Confidential before backup reason');
+    const maskedBefore = await maskWithConfirm(
+      'before',
+      historicalRevision,
+      'Confidential before backup reason'
+    );
     rev = maskedBefore.notebookRevision;
 
     const backupId = await fx.backupNow();
@@ -245,44 +342,77 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     await maskWithConfirm('after', rev, 'Masked after backup reason');
 
     await fx.archiveNow();
+    const comparison = await inspectWorkspaceRestoreComparison(dataRoot, {
+      caller: fx.caller,
+      workspaceId,
+      backupId,
+    });
+    expect(comparison.backup.capturedAt).toBe(captureTime(dataRoot, workspaceId, backupId));
+    expect(comparison.access.knowledgeMaskChange).toEqual({
+      capturedMaskPageIds: ['before'],
+      liveMaskPageIds: ['after', 'before'],
+      lostLaterMaskPageIds: ['after'],
+      restoredMaskPageIds: [],
+    });
+    const requestId = randomUUID();
     const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
       caller: fx.caller,
       workspaceId,
       backupId,
-      requestId: randomUUID(),
+      requestId,
       acknowledgeLostSafety: true,
     });
     expect(restored.disposition).toBe('restored');
     expect(restored.capture?.knowledgeSchemaChange?.status).toBe('unchanged');
 
+    const copies = await reportedCopies(fx, backupId, requestId);
+    expect(copies.source).toMatchObject({
+      inventory: { knowledge: { activeMasks: [{ pageId: 'before' }] } },
+    });
+    const { predecessor } = copies;
+    expect(predecessor.status).toBe('verified');
+    if (predecessor.status === 'verified') {
+      expect(predecessor.inventory.knowledge.activeMasks.map((mask) => mask.pageId).sort()).toEqual(
+        ['after', 'before']
+      );
+    }
+
     // before.md stays masked (captured); after.md returns visible (post-backup mask reverted).
     const listed = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
     expect(listed.pages.map((item) => item.path).sort()).toEqual(['after.md', 'keep.md']);
 
-    const searchBefore = await fx.retrievalOps['knowledge.retrieval'](
-      {
-        workspaceId,
-        query: 'beta',
-        sourceScope: 'workspace',
-        limit: 10,
-        pinnedReferences: [],
-        states: ['active'],
-      },
-      ctx
+    const search = async (query: string) => {
+      const result = await fx.retrievalOps['knowledge.retrieval'](
+        {
+          workspaceId,
+          query,
+          sourceScope: 'workspace',
+          limit: 10,
+          pinnedReferences: [],
+          states: ['active'],
+        },
+        ctx
+      );
+      return result.selected.map((item) => item.reference.objectId);
+    };
+    expect(await search('beta')).toEqual([]);
+    expect(await search('gamma')).toEqual(['after']);
+    expect(await search('alpha')).toEqual(['keep']);
+
+    // Git keeps the original history. The sealed head itself excludes the captured mask.
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: join(workspaceLiveDir(dataRoot, workspaceId), 'knowledge', 'notebook.git'),
+      selectedRevision: listed.notebookRevision,
+    });
+    expect(notebook.readRevision(historicalRevision).files['before.md']).toContain(
+      'Secret before beta'
     );
-    expect(searchBefore.selected).toEqual([]);
-    const searchAfter = await fx.retrievalOps['knowledge.retrieval'](
-      {
-        workspaceId,
-        query: 'gamma',
-        sourceScope: 'workspace',
-        limit: 10,
-        pinnedReferences: [],
-        states: ['active'],
-      },
-      ctx
-    );
-    expect(searchAfter.selected.map((item) => item.reference.objectId)).toEqual(['after']);
+    expect(listed.notebookRevision).toBe(maskedBefore.notebookRevision);
+    const head = notebook.readRevision(listed.notebookRevision).files;
+    expect(Object.keys(head).sort()).toEqual(['after.md', 'index.md', 'keep.md']);
+    expect(head['index.md']).toContain('[Keep](keep.md)');
+    expect(head['index.md']).toContain('[After](after.md)');
+    expect(head['index.md']).not.toContain('before.md');
 
     const masks = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
     expect(masks.masks.map((m) => m.pageId)).toEqual(['before']);
@@ -311,8 +441,269 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     expect(exportedText).toContain('Visible at capture gamma');
     expect(exportedText).not.toContain('Secret before beta');
     expect(exportedText).not.toContain('Confidential before backup reason');
+    expect(exportedText).not.toContain('Masked after backup reason');
     expect(exportedText).not.toContain('notebook_suppressions');
+    expectNoMaskAudit(fx.liveDbPath(2), requestId);
   });
+
+  it('keeps the captured lifted mask identity when another administrator restores it', async () => {
+    const fx = await openWorkspaceFixture();
+    const { dataRoot, workspaceId, ctx, knowledgeOps, maskWithConfirm } = fx;
+
+    const initial = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    const created = await knowledgeOps['knowledge.notebook.create'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: initial.notebookRevision,
+        path: 'secret.md',
+        content: makeWorkspacePage(workspaceId, 'Secret', 'Sensitive secret kappa'),
+        summary: 'Add secret',
+      },
+      ctx
+    );
+
+    // Mask p -> backup B1 (contains active mask M).
+    const masked = await maskWithConfirm('secret', created.notebookRevision, 'Mask before B1');
+    const b1 = await fx.backupNow();
+
+    // Unmask p and restore p -> backup B2 (contains the SAME suppression_id M as lifted, plus visible p).
+    const lifted = await unmaskWorkspaceNotebookPagesAsync(
+      dataRoot,
+      { workspaceId, pageIds: ['secret'], requestId: randomUUID() },
+      ctx
+    );
+    expect(lifted.lifted).toHaveLength(1);
+    expect(lifted.lifted[0]!.liftedAt).toEqual(expect.any(String));
+    await knowledgeOps['knowledge.notebook.restore'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: masked.notebookRevision,
+        fromRevision: lifted.lifted[0]!.lastRevision,
+        pageIds: ['secret'],
+        summary: 'Restore secret before B2',
+      },
+      ctx
+    );
+    const b2 = await fx.backupNow();
+
+    // Restore B1 so p is actively masked again under M.
+    await fx.archiveNow();
+    const restoredB1 = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: fx.caller,
+      workspaceId,
+      backupId: b1,
+      requestId: randomUUID(),
+      acknowledgeLostSafety: true,
+    });
+    expect(restoredB1.disposition).toBe('restored');
+    const masksAfterB1 = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
+    expect(masksAfterB1.masks.map((m) => m.pageId)).toEqual(['secret']);
+
+    expect(masksAfterB1.masks[0]?.suppressionId).toBe(masked.suppression.suppressionId);
+    // A second administrator restores the same mask after it was lifted.
+    const restoringAdminId = allocateEntityId('usr');
+    await shutdownAllCoreStorageClients();
+    const coreForSecondAdmin = openCoreDb(dataRoot);
+    try {
+      coreForSecondAdmin.sqlite
+        .prepare(
+          `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
+           VALUES (?, 'Admin Two', 'admin2@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`
+        )
+        .run(restoringAdminId);
+    } finally {
+      coreForSecondAdmin.sqlite.close();
+    }
+    const secondAdminCaller = {
+      kind: 'user' as const,
+      userId: restoringAdminId,
+      isDeploymentAdministrator: true,
+    };
+
+    await fx.archiveNow();
+    const restoreB2ReqId = randomUUID();
+    const restoredB2 = await restoreWorkspaceBackupOffMain(dataRoot, {
+      caller: secondAdminCaller,
+      workspaceId,
+      backupId: b2,
+      requestId: restoreB2ReqId,
+      acknowledgeLostSafety: true,
+    });
+    expect(restoredB2.disposition).toBe('restored');
+
+    const listed = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    expect(listed.pages.map((item) => item.path)).toEqual(['secret.md']);
+    expect(listed.pages[0]?.content).toContain('Sensitive secret kappa');
+    const masks = await listWorkspaceNotebookMasksAsync(
+      dataRoot,
+      { workspaceId, includeLifted: true },
+      ctx
+    );
+    expect(masks.masks).toHaveLength(1);
+    expect(masks.masks[0]).toMatchObject({
+      suppressionId: masked.suppression.suppressionId,
+      actorId: fx.adminUserId,
+      requestId: lifted.lifted[0]!.requestId,
+      reason: 'Mask before B1',
+      liftedAt: lifted.lifted[0]!.liftedAt,
+    });
+    const search = await fx.retrievalOps['knowledge.retrieval'](
+      {
+        workspaceId,
+        query: 'kappa',
+        sourceScope: 'workspace',
+        limit: 10,
+        pinnedReferences: [],
+        states: ['active'],
+      },
+      ctx
+    );
+    expect(search.selected.map((item) => item.reference.objectId)).toEqual(['secret']);
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: join(workspaceLiveDir(dataRoot, workspaceId), 'knowledge', 'notebook.git'),
+      selectedRevision: listed.notebookRevision,
+    });
+    expect(notebook.readRevision(listed.notebookRevision).files['secret.md']).toContain(
+      'Sensitive secret kappa'
+    );
+    expectNoMaskAudit(fx.liveDbPath(3), restoreB2ReqId);
+  });
+
+  async function damagedMask(when: 'captured' | 'later') {
+    const fx = await openWorkspaceFixture();
+    const { workspaceId, caller, ctx, knowledgeOps } = fx;
+    const list = () => knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
+    const create = async (id: string) =>
+      knowledgeOps['knowledge.notebook.create'](
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          baseRevision: (await list()).notebookRevision,
+          path: `${id}.md`,
+          content: makeWorkspacePage(workspaceId, id, `Content of ${id}`),
+          summary: `Add ${id}`,
+        },
+        ctx
+      );
+    await create('stay');
+    await create('historical');
+    const beforeDelete = await list();
+    const historical = beforeDelete.pages.find((page) => page.path === 'historical.md')!;
+    await knowledgeOps['knowledge.notebook.delete'](
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        baseRevision: beforeDelete.notebookRevision,
+        path: historical.path,
+        expectedContentDigest: sha256Of(historical.content),
+        confirmRemoval: true,
+        summary: 'Remove historical page',
+      },
+      ctx
+    );
+    if (when === 'captured') await create('extra');
+    const backupId = await fx.backupNow();
+    if (when === 'later') await create('extra');
+    await fx.maskWithConfirm('extra', (await list()).notebookRevision, 'Later decision');
+    await fx.archiveNow();
+    await shutdownAllCoreStorageClients({ drain: true });
+    corruptLiveMaskDigest(fx.liveDbPath(1));
+
+    const target = { caller, workspaceId, backupId };
+    return { fx, target, list, beforeDelete };
+  }
+
+  it.each(['captured', 'later'] as const)(
+    'reports unknown later masks when only the mask for a %s page is damaged',
+    async (when) => {
+      const {
+        fx: { dataRoot, workspaceId },
+        target,
+      } = await damagedMask(when);
+      const comparison = await inspectWorkspaceRestoreComparison(dataRoot, target);
+      expect(comparison.backup.capturedAt).toBe(
+        captureTime(dataRoot, workspaceId, target.backupId)
+      );
+      expect(comparison.canRestore).toBe(false);
+      const { damageDigest, failedChecks } = comparison.coverage.liveDamage;
+      expect(failedChecks).toContain('Knowledge masks');
+      expect(failedChecks).not.toContain('Knowledge notebook');
+      expect(damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      // The rest of the notebook is readable. The damaged family cannot establish a loss count.
+      expect(comparison.live.inventory.readable).toBe(true);
+      expect(comparison.coverage.liveUnreadableFamilies).toContain('Knowledge masks');
+      expect(comparison.access.knowledgeMaskChange).toEqual({
+        capturedMaskPageIds: [],
+        liveMaskPageIds: null,
+        lostLaterMaskPageIds: null,
+        restoredMaskPageIds: null,
+      });
+      expect(comparison.coverage.unknowns.join(' ')).toMatch(/Knowledge masks.*unknown/i);
+    }
+  );
+
+  it.each(['captured', 'later'] as const)(
+    'restores captured pages without inventing a mask or Audit event for a damaged mask on a %s page',
+    async (when) => {
+      const { fx, target, list, beforeDelete } = await damagedMask(when);
+      const { dataRoot, workspaceId, ctx, knowledgeOps } = fx;
+      const { backupId } = target;
+      let damageDigest: string;
+      try {
+        await restoreWorkspaceBackupOffMain(dataRoot, {
+          ...target,
+          requestId: randomUUID(),
+          acknowledgeLostSafety: true,
+        });
+        throw new Error('Expected workspace_damaged refusal.');
+      } catch (error) {
+        expect(error).toBeInstanceOf(OperationError);
+        const refusal = error as OperationError;
+        expect(refusal.code).toBe('workspace_damaged');
+        const details = refusal.details as { damageDigest: string; failedChecks: string[] };
+        expect(details.damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+        expect(details.failedChecks).toContain('Knowledge masks');
+        expect(details.failedChecks).not.toContain('Knowledge notebook');
+        damageDigest = details.damageDigest;
+      }
+      const requestId = randomUUID();
+      const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+        ...target,
+        requestId,
+        acknowledgeLostSafety: true,
+        acceptDamagedState: damageDigest,
+      });
+      expect(restored.disposition).toBe('restored');
+      expect(restored.capture?.knowledgeSchemaChange?.status).toBe('unchanged');
+      const copies = await reportedCopies(fx, backupId, requestId);
+      expect(copies.predecessor).toMatchObject({ status: 'damaged', asFound: true });
+      const listed = await list();
+      expect(listed.pages.map((page) => page.path).sort()).toEqual(
+        when === 'captured' ? ['extra.md', 'stay.md'] : ['stay.md']
+      );
+      expect(
+        (await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId, includeLifted: true }, ctx))
+          .masks
+      ).toEqual([]);
+      expectNoMaskAudit(fx.liveDbPath(2), requestId);
+      await knowledgeOps['knowledge.notebook.restore'](
+        {
+          workspaceId,
+          requestId: randomUUID(),
+          baseRevision: listed.notebookRevision,
+          fromRevision: beforeDelete.notebookRevision,
+          pageIds: ['historical'],
+          summary: 'Restore historical page',
+        },
+        ctx
+      );
+      expect((await list()).pages.find((page) => page.path === 'historical.md')?.content).toContain(
+        'Content of historical'
+      );
+    }
+  );
 
   it('reports live_unreadable schema when live database is damaged while restoring captured pages as-captured', async () => {
     const fx = await openWorkspaceFixture();
@@ -356,6 +747,15 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     rmSync(`${fx.liveDbPath(1)}-shm`, { force: true });
     writeFileSync(fx.liveDbPath(1), 'damaged database bytes '.repeat(20));
 
+    const comparison = await inspectWorkspaceRestoreComparison(dataRoot, {
+      caller: fx.caller,
+      workspaceId,
+      backupId,
+    });
+    expect(comparison.backup.capturedAt).toBe(captureTime(dataRoot, workspaceId, backupId));
+    expect(comparison.live.inventory.readable).toBe(false);
+    expect(comparison.access.knowledgeMaskChange.lostLaterMaskPageIds).toBeNull();
+    expect(comparison.coverage.unknowns.join(' ')).toMatch(/database.*masks.*unknown/i);
     let damageDigest = '';
     try {
       await restoreWorkspaceBackupOffMain(dataRoot, {
@@ -418,6 +818,9 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
       );
     }
 
+    const copies = await reportedCopies(fx, backupId, requestId);
+    expect(copies.predecessor).toMatchObject({ status: 'damaged', asFound: true });
+    expectNoMaskAudit(fx.liveDbPath(2), requestId);
     // Captured pages return visible as captured, with zero synthetic masks added.
     const listed = await knowledgeOps['knowledge.notebook.list']({ workspaceId }, ctx);
     expect(listed.pages.map((item) => item.path).sort()).toEqual(['one.md', 'two.md']);
