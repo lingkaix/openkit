@@ -22,6 +22,7 @@ import {
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { fileWorkerStageWorkspaceRestoreTree } from './file-worker-client.js';
 import {
@@ -600,7 +601,18 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       },
     });
     const w7Rev = w7.value.registryRevision;
+    const { record, serverUsers } = await client.read(
+      coreDb,
+      workspaceStorageOperations.ops.restoreInventoryRead,
+      {
+        caller: adminCaller,
+        query: { workspaceId },
+      }
+    );
+    expect(record).toMatchObject({ registryRevision: w7Rev, ownerUserId: owner.userId });
     await fileWorkerStageWorkspaceRestoreTree({
+      server: await readRestoreServerAuthority(dataRoot, adminCaller, owner.userId, serverUsers),
+      accessChangesDigest: undefined,
       dataRoot,
       workspaceId,
       backupId,

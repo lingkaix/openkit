@@ -80,6 +80,7 @@ import {
   readWorkspaceMemberStatusOffMain,
   recoverRestoringWorkspaces,
 } from '../workspace/workspace-provisioning.js';
+import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   downloadWorkspaceBackupOffMain,
@@ -1892,7 +1893,18 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       });
       const w7Rev = w7.value.registryRevision;
+      const { record, serverUsers } = await freshClient.read(
+        core,
+        workspaceStorageOperations.ops.restoreInventoryRead,
+        {
+          caller: admin,
+          query: { workspaceId: ws.id },
+        }
+      );
+      expect(record).toMatchObject({ registryRevision: w7Rev, ownerUserId: adminId });
       await fileWorkerClient.fileWorkerStageWorkspaceRestoreTree({
+        server: await readRestoreServerAuthority(dataRoot, admin, adminId, serverUsers),
+        accessChangesDigest: undefined,
         dataRoot,
         workspaceId: ws.id,
         backupId: bakId,
