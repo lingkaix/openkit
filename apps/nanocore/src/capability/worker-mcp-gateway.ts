@@ -141,6 +141,8 @@ export interface WorkerMcpGatewayServerInput {
   }[];
   /** Partitions Worker and person-Action sessions so cached tool lists and connections never cross. */
   readonly sessionPartition?: 'worker' | 'person-action';
+  /** Optional account or principal partition isolating distinct personal accounts on one server (#1116). */
+  readonly accountPartition?: string | undefined;
   /** Invocation-only current authority check; never cached or sent to the native writer. */
   readonly recheckAdmission?: () => void | Promise<void>;
   /** Cancellation signal for this operation only. */
@@ -1016,6 +1018,7 @@ function workerMcpSessionKey(input: WorkerMcpGatewayServerInput): string {
     .update(
       JSON.stringify([
         input.sessionPartition ?? 'worker',
+        input.accountPartition ?? null,
         input.credentials ?? {},
         [...new Set(input.credentialGrantIds ?? [])].sort(),
         credentialVersions,

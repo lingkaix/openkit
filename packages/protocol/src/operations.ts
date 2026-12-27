@@ -4297,6 +4297,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'catalog',
     },
   },
+  'action.connector-check': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'action.discover',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'action',
+      group: 'action',
+    },
+  },
   'action.search': {
     binding: 'json',
     scope: {

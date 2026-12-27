@@ -134,6 +134,9 @@ export function buildWorkerEnvironmentPackage(input: {
         createOpenkitGenerativeMcpSupply(),
         ...supply.teamServers,
       ],
+      ...(supply.connectors && supply.connectors.length > 0
+        ? { connectors: [...supply.connectors] }
+        : {}),
       services: [],
     },
     control: {

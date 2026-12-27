@@ -154,13 +154,11 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
       selectActionClient(skills, servers, next.signal)
     );
     expect((await cli(installed, 'describe', pin)).outcome).toBe('success');
-    expect(await cli(installed, 'read', { ...pin, arguments: {} })).toMatchObject({
-      code: 1,
-      outcome: 'unavailable',
-      message: expect.stringContaining('No Action reads'),
-    });
+    const readArgs = { ...pin, arguments: { page: 1 } };
+    expect((await cli(installed, 'read', readArgs)).outcome).toBe('success');
     expect(entries.slice(2)).toMatchObject([
       { params: { name: 'action_describe', arguments: pin } },
+      { params: { name: 'action_read', arguments: readArgs } },
     ]);
     for (const query of ['echo', 'wrong-id']) {
       expect(await cli(installed, 'list', { query })).toEqual({ code: 1, outcome: 'unknown' });
@@ -168,7 +166,7 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
     next.abort();
     await integration.clearTurnRouteTokens(launch);
     expect(await cli(installed, 'list', query)).toEqual({ code: 1, outcome: 'unavailable' });
-    expect(entries).toHaveLength(5);
+    expect(entries).toHaveLength(6);
   } finally {
     await integration.close();
     socket.destroy();

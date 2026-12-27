@@ -19,9 +19,7 @@ import { OPENKIT_TREE_DIGEST_FORMAT } from './tree-digest.js';
 
 const CATALOG_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
-const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const HTTP_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-const RESERVED_PLUGIN_ENV = new Set(['PLUGIN_ROOT', 'PLUGIN_DATA']);
 
 /** Stable scoped catalog identifier. */
 export const ResourceCatalogIdSchema = z.string().regex(CATALOG_ID);
@@ -215,43 +213,6 @@ export const SkillCandidateRecordSchema = z
   })
   .strict();
 
-/** Retained stdio configuration for version history and digest verification. */
-export const McpStdioDeclarationSchema = z
-  .object({
-    args: z.array(z.string()).default([]),
-    command: z.string().min(1),
-    cwd: z.string().min(1).nullable().default(null),
-    environment: z.record(z.string().regex(ENVIRONMENT_NAME), z.string()).default({}),
-    environmentSlots: z
-      .record(
-        z.string().regex(ENVIRONMENT_NAME),
-        z.object({ credentialSlot: z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/) }).strict()
-      )
-      .default({}),
-    kind: z.literal('stdio'),
-  })
-  .strict()
-  .superRefine((value, context) => {
-    for (const name of [
-      ...Object.keys(value.environment),
-      ...Object.keys(value.environmentSlots),
-    ]) {
-      if (RESERVED_PLUGIN_ENV.has(name)) {
-        context.addIssue({
-          code: 'custom',
-          message: `Reserved MCP environment name cannot be configured: ${name}.`,
-          path: ['environment', name],
-        });
-      }
-    }
-    if (mcpCatalogContainsRawSecret(value)) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Workspace MCP catalogs must not contain raw-secret-shaped strings.',
-      });
-    }
-  });
-
 /** Non-secret Streamable HTTP declaration stored on an MCP configuration version. */
 export const McpHttpDeclarationSchema = z
   .object({
@@ -269,11 +230,8 @@ export const McpHttpDeclarationSchema = z
     }
   });
 
-/** Stored MCP declaration. New Gateway versions use McpHttpDeclarationSchema. */
-export const McpValidatedDeclarationSchema = z.discriminatedUnion('kind', [
-  McpStdioDeclarationSchema,
-  McpHttpDeclarationSchema,
-]);
+/** Stored MCP declaration. Managed Gateway MCP entries supply HTTP endpoints only (A-SUP-22). */
+export const McpValidatedDeclarationSchema = McpHttpDeclarationSchema;
 
 /** Immutable MCP configuration version. */
 export const McpConfigVersionRecordSchema = z
