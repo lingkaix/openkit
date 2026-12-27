@@ -453,7 +453,7 @@ describe('Workspace lifecycle settings', () => {
     const preNotice = within(dialog).getByRole('region', { name: 'Backups' });
     expect(
       within(preNotice).getByText(
-        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. You will see the list after the deletion.'
+        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. After deletion, OpenKit shows which backups remain if it can check them.'
       )
     ).toBeInTheDocument();
     expect(
@@ -624,7 +624,7 @@ describe('Workspace lifecycle settings', () => {
       ).toBeInTheDocument();
       if (deletion.status === 'deleting') {
         expect(
-          backups.getByText('The deletion is not finished. The list of backups follows when it is.')
+          backups.getByText('The deletion is not finished. No backup list is available yet.')
         ).toBeInTheDocument();
       } else if (deletion.remainingBackupIds === undefined) {
         expect(

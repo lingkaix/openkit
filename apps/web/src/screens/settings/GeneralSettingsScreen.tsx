@@ -506,7 +506,8 @@ function PreDeleteBackupsNotice({
     >
       <p>
         Backups are not deleted. Earlier backups of this Workspace stay on this server and can still
-        contain its saved secrets in encrypted form. You will see the list after the deletion.
+        contain its saved secrets in encrypted form. After deletion, OpenKit shows which backups
+        remain if it can check them.
       </p>
       <BackupRemovalAuthorityLine authority={authority} />
     </section>
@@ -533,7 +534,7 @@ function PostDeleteBackupsOutcome({
         aria-label="Backups"
         className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
       >
-        <p>The deletion is not finished. The list of backups follows when it is.</p>
+        <p>The deletion is not finished. No backup list is available yet.</p>
         {wholeServerNote}
       </section>
     );

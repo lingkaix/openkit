@@ -36,7 +36,7 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
     await expect(dialog).toBeVisible();
     await expect(
       dialog.getByText(
-        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. You will see the list after the deletion.'
+        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. After deletion, OpenKit shows which backups remain if it can check them.'
       )
     ).toBeVisible();
     await expect(dialog.getByText(/You can remove them afterwards\./)).toBeVisible();
