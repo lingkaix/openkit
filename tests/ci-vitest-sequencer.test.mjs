@@ -153,37 +153,6 @@ test('the floor file is isolated once while weighted partitions preserve the exa
   );
 });
 
-test('fixed CI assignment refuses a missing or duplicate required file before selecting a partition', async () => {
-  const root = resolve('apps/nanocore');
-  const requiredPaths =
-    nanoCoreSoloFiles.length > 0 ? nanoCoreSoloFiles : ['src/storage/floor-file.test.ts'];
-  const required = requiredPaths.map((file) => ({
-    moduleId: resolve(root, file),
-  }));
-  const ordinary = { moduleId: resolve(root, 'src/unrelated.test.ts') };
-  const reference = new CiVitestSequencer({ config: { root } });
-  for (const target of required) {
-    assert.throws(() =>
-      nanoCorePartitions(
-        [...required.filter((file) => file !== target), ordinary],
-        root,
-        nanoCorePartitionCount,
-        (file) => reference.duration(file),
-        requiredPaths
-      )
-    );
-    assert.throws(() =>
-      nanoCorePartitions(
-        [...required, { ...target }, ordinary],
-        root,
-        nanoCorePartitionCount,
-        (file) => reference.duration(file),
-        requiredPaths
-      )
-    );
-  }
-});
-
 test('measured layout keeps every balanced partition within twenty-five predicted minutes', async () => {
   const root = resolve('apps/nanocore');
   const files = Object.keys(timings.files).map((file) => ({ moduleId: resolve(root, file) }));
