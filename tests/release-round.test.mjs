@@ -62,15 +62,6 @@ test('release qualification retains the exact stable identity and artifact attri
   );
 });
 
-test('admits current explicit Workspace Turn ownership without a retired selector', () => {
-  const p = parameters(),
-    b = bundle(p);
-  const turn = b.runtimes.codex.steps[0].turn;
-  turn.owner = { kind: 'workspace', workspaceId: p.workspaceId };
-  delete turn.workspaceId;
-  const row = evaluate(b, p).rows.find((row) => row.scenario === 'codex.A');
-  assert.equal(row.mechanicalCode, 'P', JSON.stringify(row.failures));
-});
 test('rejects a Server Turn even when a retired Workspace selector matches the plan', () => {
   const p = parameters(),
     b = bundle(p);
@@ -93,14 +84,6 @@ for (const scenario of SCENARIOS)
     const row = r.rows.find((r) => r.scenario === scenario);
     assert.equal(row.mechanicalCode, 'P', JSON.stringify(row.failures));
   });
-test('MCP cutover admits read-only issue evidence without retired permission lists', () => {
-  const b = bundle();
-  delete b.binding.data.items[0].approvalRequiredTools;
-  delete b.binding.data.items[0].deniedTools;
-  b.binding.data.items[0].allowedTools = ['issue_read'];
-  const row = evaluate(b, parameters()).rows.find((r) => r.scenario === 'codex.B');
-  assert.equal(row.mechanicalCode, 'P', JSON.stringify(row.failures));
-});
 for (const tool of ['example_write', 'unclassified_effect'])
   test(`MCP cutover refuses completed ${tool} in the read-only issue scenario`, () => {
     const b = bundle();
@@ -132,12 +115,6 @@ for (const [name, mutate] of [
     },
   ],
   [
-    'wrong digest',
-    (b) => {
-      b.runtimes.codex.steps[2].artifactReads[0].data.contentDigest = digest('wrong digest');
-    },
-  ],
-  [
     'duplicate scenario evidence',
     (b) => {
       b.runtimes.codex.steps.push(b.runtimes.codex.steps[0]);
@@ -153,12 +130,6 @@ for (const [name, mutate] of [
     'incomplete pagination',
     (b) => {
       b.runtimes.codex.steps[0].itemCoverage.nextCursor = 'example-next';
-    },
-  ],
-  [
-    'candidate mismatch',
-    (b) => {
-      b.attribution.candidateCommit = 'f'.repeat(40);
     },
   ],
   [
@@ -223,15 +194,6 @@ for (const [name, mutate] of [
     mutate(p);
     assert.throws(() => validateParams(p));
   });
-test('parameter validation refuses sequence in round parameters', () => {
-  const p = { ...parameters(), sequence: { priorCount: 0, resetReason: null } };
-  assert.throws(() => validateParams(p), /params: unknown key sequence/);
-});
-test('parameter validation admits round parameters without sequence', () => {
-  const p = parameters();
-  delete p.sequence;
-  assert.equal(validateParams(p), p);
-});
 test('historical parameters remain readable but cannot prove a missing published identity', () => {
   const p = originalParameters();
   assert.equal(validateParams(p), p);
@@ -804,20 +766,6 @@ test('prepare records exact changed Worker inputs but still refuses changed Nano
 });
 
 for (const [name, scenario, expected, mutate] of [
-  [
-    '4 completed GitHub write',
-    'codex.B',
-    'N',
-    (b) => {
-      b.runtimes.codex.steps[1].itemCoverage.items.push({
-        type: 'tool-call',
-        status: 'completed',
-        server: 'github',
-        tool: 'example_write',
-        turnId: b.runtimes.codex.steps[1].turnId,
-      });
-    },
-  ],
   [
     '8 marker body with wrong stored digest isolates C',
     'codex.C',

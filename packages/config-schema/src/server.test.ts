@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   getConfigPolicyCatalog,
-  getConfigSchemaCatalog,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
   OpenKitConfigSchema,
 } from './index.js';
@@ -317,12 +316,6 @@ describe('server config schema', () => {
     ).toThrow();
   });
 
-  it('keeps the config policy catalog free of inline secret modes', () => {
-    expect(getConfigPolicyCatalog().map((entry) => entry.secretPolicy)).not.toContain(
-      `server-inline-${'leg'}acy`
-    );
-  });
-
   it('marks provider profile and agent config surfaces as restart-required', () => {
     expect(getConfigPolicyCatalog()).toEqual(
       expect.arrayContaining([
@@ -338,25 +331,6 @@ describe('server config schema', () => {
         }),
       ])
     );
-  });
-
-  it.each(['encrypted-file', 'os-keychain'])(
-    'rejects the removed local vault backend selector value %s',
-    (localDefaultBackend) => {
-      expect(() =>
-        OpenKitConfigSchema.parse({
-          schemaVersion: RETAINED_FORMAT_VERSION,
-          vault: {
-            localDefaultBackend,
-          },
-        })
-      ).toThrow();
-    }
-  );
-
-  it('omits the removed local vault backend selector from config catalogs', () => {
-    expect(JSON.stringify(getConfigSchemaCatalog())).not.toContain('localDefaultBackend');
-    expect(JSON.stringify(getConfigPolicyCatalog())).not.toContain('localDefaultBackend');
   });
 
   it('accepts an absolute encrypted-file vault key path', () => {

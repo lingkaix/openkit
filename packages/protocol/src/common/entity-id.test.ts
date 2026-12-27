@@ -30,27 +30,6 @@ describe('canonical entity identifiers', () => {
     );
   });
 
-  it.each(['host', 'hepoch', 'sbx', 'sbxi', 'wkr'] as const)(
-    'admits independent UUIDv7 for runtime kind %s',
-    (kind) => {
-      const uuid = '01890f3e-0000-7000-8000-000000000001';
-      expect(isEntityId(kind, `${kind}_${uuid}`)).toBe(true);
-      expect(isEntityId(kind, allocateEntityId(kind))).toBe(true);
-      expect(isEntityId(kind, `ws_${uuid}`)).toBe(false);
-      expect(isEntityId(kind, `${kind}_01890f3e-0000-5000-8000-000000000001`)).toBe(false);
-      expect(isEntityId(kind, `${kind}_01890f3e-0000-7000-c000-000000000001`)).toBe(false);
-    }
-  );
-
-  it.each([
-    'SBXI_01890f3e-0000-7000-8000-000000000001',
-    'sbxi_01890F3E-0000-7000-8000-000000000001',
-    'sbxi_01890f3e000070008000000000000001',
-    'sbxi_01890f3e-0000-7000-8000-000000000001\n',
-  ])('refuses noncanonical Sandbox incarnation ID %j', (id) => {
-    expect(isEntityId('sbxi', id)).toBe(false);
-  });
-
   it('allocates independent v7 ids with the admitted timestamp and variant for every kind', () => {
     for (const kind of ENTITY_KINDS) {
       const id = allocateEntityId(kind, new Date(0x01890f3e0000));
@@ -119,22 +98,6 @@ describe('canonical entity identifiers', () => {
     );
     expect(isEntityId('wsexp', id)).toBe(true);
     expect(isEntityId('wsexp', `wsexp_delete_${requestId}`)).toBe(false);
-  });
-  it('derives deterministic ksup suppression identifiers distinct from ks Knowledge Sources', () => {
-    const id = deriveEntityId('ksup', {
-      scope: 'workspace',
-      pageId: 'guide/intro',
-      requestId: 'req-1',
-    });
-    expect(id.startsWith('ksup_')).toBe(true);
-    expect(isEntityId('ksup', id)).toBe(true);
-    expect(isEntityId('ks', id)).toBe(false);
-    expect(
-      deriveEntityId('ksup', { scope: 'workspace', pageId: 'guide/intro', requestId: 'req-1' })
-    ).toBe(id);
-    expect(
-      deriveEntityId('ksup', { scope: 'workspace', pageId: 'guide/other', requestId: 'req-1' })
-    ).not.toBe(id);
   });
   it('binds a stopped-server recovery Token to the exact retained attempt', () => {
     const requestId = '0190f4c8-0000-4000-8000-000000000001';

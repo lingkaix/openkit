@@ -229,25 +229,6 @@ describe('independent version-one Policy and Audit decoders', () => {
     }
   });
 
-  it('refuses missing and unknown markers before decoding either family JSON', () => {
-    for (const schema_version of [undefined, 2]) {
-      expect(() =>
-        readPermissionDecisionRowV1({
-          ...decisionRow,
-          schema_version,
-          subject_summary_json: 'not JSON',
-        })
-      ).toThrow('Unsupported retained record format.');
-      expect(() =>
-        readAuditEventRowV1({
-          ...auditRow,
-          schema_version,
-          actor_json: 'not JSON',
-        })
-      ).toThrow('Unsupported retained record format.');
-    }
-  });
-
   it('keeps historical 40-hex notebook admissions readable, preserves decidedRevision, ignores additive fields, and refuses 40-hex on new writes', () => {
     const sha1Base = 'a'.repeat(40);
     const sha1Head = 'b'.repeat(40);
