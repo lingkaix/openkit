@@ -3336,7 +3336,10 @@ export async function dispatchLogicalModel<T>(input: {
       'gateway_provider_authentication_failed',
       'reference-not-found',
       'reference-revoked',
+      'reference-expired',
       'version-expired',
+      'destination-mismatch',
+      'restore-confirmation-required',
     ].includes(code);
     await writeEntry({
       kind: 'unavailable',
@@ -3817,11 +3820,16 @@ export async function dispatchLogicalModel<T>(input: {
                   beforeDispatch
                 );
               const checkSecretRef = async (secretRef: string) => {
-                const status = await check(secretRef);
+                const status = await check(
+                  secretRef,
+                  live.destination ? { destination: live.destination } : undefined
+                );
                 execution.signal.throwIfAborted();
                 if (!status.authorized) {
                   const kind =
-                    status.code === 'vault-locked' || status.code === 'backend-unavailable'
+                    status.code === 'vault-locked' ||
+                    status.code === 'backend-unavailable' ||
+                    status.code === 'restore-confirmation-required'
                       ? 'provider_unavailable'
                       : 'auth_rejected';
                   throw new GatewayAttemptFailure(

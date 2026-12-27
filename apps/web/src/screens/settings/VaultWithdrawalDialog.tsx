@@ -1,4 +1,8 @@
-import type { CredentialHolders, OperationOutput } from '@openkit/app-api-schemas';
+import type {
+  CredentialHolders,
+  OperationOutput,
+  VaultValueExposure,
+} from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
@@ -10,6 +14,9 @@ const HOLDERS_POLL_INTERVAL_MS = 3_000;
 export const BACKUP_COPY_NOTICE =
   'Backups of the whole deployment from before still have it, encrypted. Replace the value at its provider to make every copy worthless.';
 
+export const SHOWN_TO_PERSON_NOTICE =
+  'A person saw a value from this item. Withdrawal cannot take back their copy. Replace the value at its provider.';
+
 export const NOT_ERASED_NOTICE =
   'The stored value is not erased yet. Nobody can use it. Repeat the withdrawal later to check whether OpenKit has erased it.';
 
@@ -20,11 +27,21 @@ export function formatHolderList(holders: CredentialHolders): string {
       `${holders.hiddenCount} ${holders.hiddenCount === 1 ? 'Worker' : 'Workers'} in Threads you cannot read`
     );
   }
+  for (const { connectionId, sessionId } of holders.programs ?? []) {
+    parts.push(
+      sessionId ? `Connection ${connectionId} (session ${sessionId})` : `Connection ${connectionId}`
+    );
+  }
   return parts.join(', ');
 }
 
 export function holdersEmptyAndComplete(holders: CredentialHolders): boolean {
-  return holders.turns.length === 0 && holders.hiddenCount === 0 && holders.complete;
+  return (
+    holders.turns.length === 0 &&
+    holders.hiddenCount === 0 &&
+    !holders.programs?.length &&
+    holders.complete
+  );
 }
 
 /** Formats the ordinary withdrawal answer from its returned holder and erasure facts. */
@@ -41,7 +58,11 @@ export function formatOrdinaryWithdrawalStatus(
 
   const { keptByTurns } = result;
   const listed = formatHolderList(keptByTurns);
-  if (listed) {
+  if (keptByTurns.programs?.length) {
+    parts.push(
+      `These Workers or programs may still have the value — ${listed}. A copy outside OpenKit works until you replace the value at its provider.`
+    );
+  } else if (listed) {
     parts.push(
       `These Workers already have the value and keep it until their current Turn ends: ${listed}. A copy outside OpenKit works until you replace the value at its provider.`
     );
@@ -52,6 +73,7 @@ export function formatOrdinaryWithdrawalStatus(
     );
   }
   if ('storedValueErased' in result) {
+    if (result.keptByTurns.shownToPerson) parts.push(SHOWN_TO_PERSON_NOTICE);
     if (!result.storedValueErased) parts.push(NOT_ERASED_NOTICE);
     parts.push(BACKUP_COPY_NOTICE);
     if (result.providerRevocationUrl) {
@@ -72,7 +94,7 @@ export interface VaultWithdrawalTarget {
 export interface WatchedVaultHolders {
   readonly referenceId: string;
   readonly label: string;
-  readonly initial: CredentialHolders;
+  readonly initial: VaultValueExposure;
 }
 
 interface EmergencyOutcome {
@@ -142,7 +164,9 @@ function formatEmergencyRemainingCopy(
   }
   const listed = formatHolderList(holders);
   const parts = [`OpenKit gives ${subject} to nobody.`];
-  if (listed) parts.push(`These Workers may still have it: ${listed}.`);
+  if (holders.programs?.length)
+    parts.push(`These Workers or programs may still have it — ${listed}.`);
+  else if (listed) parts.push(`These Workers may still have it: ${listed}.`);
   if (!holders.complete || !stopSaved) {
     parts.push(
       'OpenKit could not confirm or save every stop request, so this list of remaining Workers is incomplete. Send the emergency withdrawal request again to make sure every stop is stored.'
@@ -195,6 +219,9 @@ export function VaultRemainingHoldersBanner({
 
   return (
     <section aria-label="Remaining credential holders" className="flex flex-col gap-1">
+      {watched.initial.shownToPerson || liveHoldersValue?.shownToPerson ? (
+        <p>{SHOWN_TO_PERSON_NOTICE}</p>
+      ) : null}
       {liveHolders.isError ? (
         <InlineAlert
           message={
@@ -409,6 +436,9 @@ export function VaultWithdrawalDialog({
         <Dialog title="Emergency withdrawal result">
           <div className="flex flex-col gap-2 [overflow-wrap:anywhere]">
             <p>{emergencyOutcome.label}</p>
+            {emergencyOutcome.result.stillMayHave.shownToPerson ? (
+              <p>{SHOWN_TO_PERSON_NOTICE}</p>
+            ) : null}
             {holdersEmptyAndComplete(emergencyOutcome.result.stillMayHave) ? (
               <p>
                 OpenKit gives this secret to nobody, and no Worker has it any more. A copy outside
@@ -470,6 +500,9 @@ export function VaultWithdrawalDialog({
               />
             ) : previewData ? (
               <>
+                {previewData.workersWithValue.shownToPerson ? (
+                  <p>{SHOWN_TO_PERSON_NOTICE}</p>
+                ) : null}
                 {previewData.workersUsingThroughOpenKit.complete ? (
                   <p>
                     {previewMediatedCount}{' '}
@@ -478,7 +511,13 @@ export function VaultWithdrawalDialog({
                 ) : (
                   <InlineAlert message="Could not read every record for Workers using this credential through OpenKit." />
                 )}
-                {previewData.workersWithValue.complete ? (
+                {previewData.workersWithValue.programs?.length ? (
+                  <p>
+                    Workers and programs with the value —{' '}
+                    {formatHolderList(previewData.workersWithValue)}.
+                    {previewData.workersWithValue.complete ? null : ' The list is incomplete.'}
+                  </p>
+                ) : previewData.workersWithValue.complete ? (
                   <p>
                     {previewValueCount}{' '}
                     {previewValueCount === 1

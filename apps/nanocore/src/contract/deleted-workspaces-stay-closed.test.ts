@@ -177,7 +177,12 @@ beforeAll(async () => {
     const { referenceId } = ok(
       await core.call('vault.secret-create', { workspaceId, ...material }, operator)
     );
-    const grant = { workspaceId, referenceId, injectionPath: 'gateway-only' };
+    const grant = {
+      workspaceId,
+      referenceId,
+      injectionPath: 'gateway-only',
+      destination: new URL(upstream.url).origin,
+    };
     const { grantId } = ok(await core.call('vault.grant-create', grant, operator));
     const { reply, presented } = await presentCredential(core, operator, upstream, tool, grantId);
     ok(reply);
@@ -275,7 +280,12 @@ describe('a deleted Workspace', () => {
       await call(
         core,
         'vault.grant-create',
-        { workspaceId: other.id, referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId: other.id,
+          referenceId,
+          injectionPath: 'gateway-only',
+          destination: new URL(upstream.url).origin,
+        },
         operator
       )
     );

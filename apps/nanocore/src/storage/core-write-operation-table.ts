@@ -719,8 +719,18 @@ export function defineOwnerStorageOperations<
       throw new Error(
         `Storage operation "${spec.op}" may create an app only as a receipt-backed app write.`
       );
+    const isVaultDecision =
+      owner === 'Vault' &&
+      [
+        'vault.claim',
+        'vault.share.create',
+        'vault.share.list',
+        'vault.grant.create',
+        'vault.grant.narrow',
+      ].includes(spec.op);
     if (
       spec.readsCore &&
+      !isVaultDecision &&
       (spec.families.length !== 1 || !['workspace', 'nanohost'].includes(spec.families[0]))
     ) {
       throw new Error(
@@ -730,7 +740,11 @@ export function defineOwnerStorageOperations<
     if (spec.readsNanoHost && (spec.families.length !== 1 || spec.families[0] !== 'workspace')) {
       throw new Error(`Only a Workspace operation reads NanoHost as well, not "${spec.op}".`);
     }
-    if (spec.readsOwnerOf && (spec.families.length !== 1 || spec.families[0] !== 'core')) {
+    if (
+      spec.readsOwnerOf &&
+      !isVaultDecision &&
+      (spec.families.length !== 1 || spec.families[0] !== 'core')
+    ) {
       throw new Error(`Only a Core operation reads a record owner as well, not "${spec.op}".`);
     }
     if (spec.kind === 'write') {

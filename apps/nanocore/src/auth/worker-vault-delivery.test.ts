@@ -20,6 +20,7 @@ it('allows a Worker to deliver a binding without taking control of the binding o
     'vault.binding-revoke',
     'vault.grant-create',
     'vault.grant-revoke',
+    'vault.secret-edit',
     'vault.secret-revoke',
     'vault.secret-emergency-revoke',
     'vault.withdrawal-preview',
@@ -31,8 +32,17 @@ it('allows a Worker to deliver a binding without taking control of the binding o
         policyOperation: OPERATION_METADATA[operation].policyOperation,
       })
     ).toBe(false);
-  for (const modelRole of ['coordinator', 'other'] as const)
+  for (const modelRole of ['coordinator', 'other'] as const) {
     expect(permitsEntry({ ...worker, operationId, policyOperation, modelRole })).toBe(false);
+    expect(
+      permitsEntry({
+        ...worker,
+        operationId: 'vault.secret-edit',
+        policyOperation: OPERATION_METADATA['vault.secret-edit'].policyOperation,
+        modelRole,
+      })
+    ).toBe(false);
+  }
   for (const tokenScope of ['user', 'server-admin'] as const)
     expect(
       permitsEntry({

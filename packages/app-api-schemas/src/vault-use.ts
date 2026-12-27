@@ -10,6 +10,24 @@ import {
 import { z } from 'zod';
 import { addRawSecretIssues } from './raw-secrets.js';
 
+const VaultUseHolderKindSchema = z.enum(['worker', 'program', 'unknown']);
+
+const VaultUseSharedExtraFields = {
+  consumerWorkspaceId: WorkspaceIdSchema.nullable().optional(),
+  shareId: z.string().min(1).nullable().optional(),
+  field: z.string().min(1).nullable().optional(),
+  injectionPath: z.string().min(1).nullable().optional(),
+  target: z.string().min(1).nullable().optional(),
+  connectionId: z.string().min(1).nullable().optional(),
+  holderKind: VaultUseHolderKindSchema.nullable().optional(),
+  holderId: z.string().min(1).nullable().optional(),
+  deliveredAt: z.string().datetime().nullable().optional(),
+  deliveryProof: z.record(z.string(), z.unknown()).nullable().optional(),
+  valueExpiresAt: z.string().datetime().nullable().optional(),
+  holderEndedAt: z.string().datetime().nullable().optional(),
+  holderEndProof: z.string().min(1).nullable().optional(),
+};
+
 /** Redacted workspace vault use record exposed through the App API. */
 export const WorkspaceVaultUseRecordSchema = z
   .object({
@@ -18,7 +36,7 @@ export const WorkspaceVaultUseRecordSchema = z
     workspaceId: WorkspaceIdSchema,
     vaultReferenceId: VaultReferenceIdSchema,
     materialVersion: z.number().int().positive().nullable(),
-    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider']),
+    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
     grantId: VaultGrantIdSchema.nullable(),
     planId: z.string().min(1).nullable(),
     receiptId: z.string().min(1).nullable(),
@@ -28,6 +46,7 @@ export const WorkspaceVaultUseRecordSchema = z
     failureCode: z.string().min(1).nullable(),
     auditEventId: AuditEventIdSchema.nullable(),
     usedAt: z.string().datetime(),
+    ...VaultUseSharedExtraFields,
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -42,7 +61,7 @@ export const ServerVaultUseRecordSchema = z
     workspaceId: z.null(),
     vaultReferenceId: VaultReferenceIdSchema,
     materialVersion: z.number().int().positive().nullable(),
-    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider']),
+    resolvingPath: z.enum(['grant', 'plan', 'admin', 'provider', 'person']),
     grantId: VaultGrantIdSchema.nullable(),
     planId: z.string().min(1).nullable(),
     receiptId: z.string().min(1).nullable(),
@@ -52,6 +71,7 @@ export const ServerVaultUseRecordSchema = z
     failureCode: z.string().min(1).nullable(),
     auditEventId: AuditEventIdSchema.nullable(),
     usedAt: z.string().datetime(),
+    ...VaultUseSharedExtraFields,
   })
   .strict()
   .superRefine((value, ctx) => {

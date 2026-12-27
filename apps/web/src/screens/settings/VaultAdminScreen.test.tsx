@@ -26,8 +26,6 @@ function makeClient(): CoreClient {
       'vault.server-mcp-secret-create': vi.fn(),
       'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({ items: [] }),
       'vault.server-mcp-grant-list': vi.fn().mockResolvedValue({ items: [] }),
-      'vault.server-mcp-injection-plan-list': vi.fn().mockResolvedValue({ items: [] }),
-      'vault.server-mcp-injection-receipt-list': vi.fn().mockResolvedValue({ items: [] }),
       'vault.server-use-list': vi.fn().mockResolvedValue({ vaultUseRecords: [] }),
     },
   } as unknown as CoreClient;

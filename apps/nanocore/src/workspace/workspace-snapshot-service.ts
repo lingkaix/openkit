@@ -36,6 +36,7 @@ import {
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { notifyVaultEnding } from '../vault/vault-endings.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { assertWorkspaceArchiveFilePath, workspaceArchiveHeader } from './workspace-archive.js';
 import {
@@ -900,6 +901,12 @@ export async function restoreWorkspaceBackupOffMain(
                 .catch(() => null);
               // Preserve uncertainty when ordered inspection itself cannot decide.
               if (!inspection) {
+                await notifyVaultEnding(dataRoot, {
+                  kind: 'workspace-closed',
+                  workspaceId: input.workspaceId,
+                  reason: 'restored',
+                  outcome: 'unknown',
+                });
                 throw error;
               }
               // NEVER roll back if W1 committed (including on lost W1 reply)!
@@ -942,6 +949,12 @@ export async function restoreWorkspaceBackupOffMain(
             workspaceId: input.workspaceId,
             w7Revision: committedW1.committedW7Rev,
             reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
+          });
+          await notifyVaultEnding(dataRoot, {
+            kind: 'workspace-closed',
+            workspaceId: input.workspaceId,
+            reason: 'restored',
+            outcome: 'stored',
           });
           return buildSnapshotReport({
             command: 'restore',

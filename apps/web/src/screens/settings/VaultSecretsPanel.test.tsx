@@ -365,6 +365,31 @@ describe('Vault secret administration', () => {
       })
     ).toBeEnabled();
   });
+  it('reports a person separately when emergency withdrawal has no Workers to stop', async () => {
+    // A-VLT-3, A-VLT-13
+    const { operations } = setup();
+    const exposure = { ...emptyHolders, shownToPerson: true };
+    operations['vault.withdrawal-preview'].mockResolvedValue({
+      ...emptyPreview,
+      workersWithValue: exposure,
+    });
+    operations['vault.secret-emergency-revoke'].mockResolvedValue({
+      ...reference,
+      status: 'revoked',
+      storedValueErased: true,
+      providerRevocationUrl: null,
+      stoppedTurns: emptyHolders,
+      stillMayHave: exposure,
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(await dialog.findByText(/A person saw.*Replace.*provider/)).toBeVisible();
+    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+    await userEvent.click(dialog.getByRole('button', { name: /Stops 0 Workers now/ }));
+    await dialog.findByText(/Emergency withdrawal result/);
+    expect(dialog.getByText(/A person saw.*Replace.*provider/)).toBeVisible();
+    expect(dialog.queryByText(/Stopped:/)).toBeNull();
+  });
   it('shows emergency withdrawal answer counts rather than preview counts after emergency withdrawal', async () => {
     const { operations } = setup();
     const previewTurn = {
@@ -712,8 +737,6 @@ describe('Vault secret administration', () => {
         ],
       }),
       'vault.use-list': vi.fn().mockResolvedValue({ workspaceId: wsId, vaultUseRecords: [] }),
-      'vault.injection-plan-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
-      'vault.injection-receipt-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
       'vault.grant-request-list': vi.fn().mockResolvedValue({ workspaceId: wsId, items: [] }),
       'vault.withdrawal-preview': vi.fn().mockResolvedValue(emptyPreview),
       'vault.secret-emergency-revoke': vi.fn().mockResolvedValue({

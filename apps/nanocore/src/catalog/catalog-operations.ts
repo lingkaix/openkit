@@ -17,7 +17,7 @@ import {
 import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';
-import { getVaultGrantOffMain, getVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { getGrantedReferenceOffMain, getVaultGrantOffMain } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
   CatalogConflictError,
@@ -874,9 +874,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           }
           for (const binding of effectivePersonActions.credentialBindings) {
             const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, binding.vaultGrantId);
-            const reference =
-              grant &&
-              (await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId));
+            const reference = grant && (await getGrantedReferenceOffMain(dataRoot, grant));
             if (
               !grant ||
               !reference ||

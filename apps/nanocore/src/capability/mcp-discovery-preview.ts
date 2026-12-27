@@ -22,16 +22,20 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { originOfEndpoint } from '../vault/destination.js';
 import { isActiveServerMcpReference } from '../vault/server-mcp-authority.js';
-import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import {
-  createVaultInjectionPlanOffMain,
-  createVaultInjectionReceiptOffMain,
+  claimVaultValue,
+  recordVaultUseDeliveredOffMain,
+  VaultClaimError,
+} from '../vault/vault-claim.js';
+import {
+  getGrantedReferenceOffMain,
   getVaultGrantOffMain,
-  getVaultReferenceOffMain,
+  grantedItemOwner,
+  type VaultOwnerScopeTarget,
 } from '../vault/vault-storage.js';
 import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import {
   createDefaultWorkerMcpGateway,
@@ -167,8 +171,8 @@ export async function previewMcpDiscovery(
       grantId: string;
       referenceId: string;
       version: number;
-      planId: string;
-      receiptId: string;
+      useId: string;
+      owner: VaultOwnerScopeTarget;
       injectedAt: string;
       expiresAt: string | null;
     }> = [];
@@ -180,7 +184,7 @@ export async function previewMcpDiscovery(
       withFreshAuthority(async () => {
         const grant = await getVaultGrantOffMain(dataRoot, vaultOwner, grantId);
         const reference = grant
-          ? await getVaultReferenceOffMain(dataRoot, vaultOwner, grant.vaultReferenceId)
+          ? await getGrantedReferenceOffMain(dataRoot, grant, actor.userId)
           : null;
         const expiry = grant?.expiresAt ? Date.parse(grant.expiresAt) : null;
         if (
@@ -205,11 +209,11 @@ export async function previewMcpDiscovery(
               policyOperation: 'vault.use',
               mutating: true,
             })) ||
-          reference.ownerScope !== scope.kind ||
+          reference.ownerScope !== (grant.referenceUserId ? 'user' : scope.kind) ||
           grant.workspaceId !== workspaceId ||
-          reference.workspaceId !== workspaceId ||
+          reference.workspaceId !== (grant.referenceUserId ? null : workspaceId) ||
           grant.userId !== null ||
-          reference.userId !== null ||
+          reference.userId !== (grant.referenceUserId ?? null) ||
           grant.targetAgentId !== null ||
           grant.targetLaunchId !== null ||
           (grant.targetCapabilityId !== null && grant.targetCapabilityId !== 'mcp.list-tools') ||
@@ -335,33 +339,48 @@ export async function previewMcpDiscovery(
           signal.throwIfAborted();
         };
         await recheck();
-        const planId = `plan_${randomUUID()}`;
-        await createVaultInjectionPlanOffMain(dataRoot, {
-          planId,
-          grantId: grant.grantId,
-          capabilityId: 'mcp.list-tools',
-          injectionVisibility: 'gateway-only',
-          expirationBehavior: grant.expiresAt ? `expires-at:${grant.expiresAt}` : 'grant-lifetime',
-          revocationBehavior: 'close-temporary-gateway-session',
-          redactionRule: 'exact-resolved-material',
-          backendCapabilityRequirement: `mcp-gateway:${transport.kind}`,
-        });
-        await recheck();
-        const material = await createVaultUseAuditedBackend({
-          backend: backend!,
-          db: owner,
-          ownerScope: scope.kind,
-          ...(workspaceId ? { workspaceId } : {}),
-          actor: context.actorRef,
-          resolvingPath: 'grant',
-          grantId: grant.grantId,
-          planId,
-        }).resolve({
-          referenceId: reference.referenceId,
-          version: reference.currentVersion,
-          reference,
-        });
-        const value = vaultSecretMaterialToString(material);
+        const destinationOrigin = originOfEndpoint(transport.endpoint);
+        let claimed: Awaited<ReturnType<typeof claimVaultValue>>;
+        try {
+          claimed = await claimVaultValue({
+            dataRoot,
+            backend: backend!,
+            owner: grantedItemOwner(grant),
+            grantOwnerScope: grant.ownerScope,
+            ...(grant.referenceUserId
+              ? { consumerWorkspaceId: workspaceId, responsibleUserId: actor.userId }
+              : {}),
+            referenceId: reference.referenceId,
+            resolvingPath: 'grant',
+            expectedVersion: reference.currentVersion,
+            grantId: grant.grantId,
+            injectionPath: 'gateway-only',
+            destination: destinationOrigin,
+            capabilityId: 'mcp.list-tools',
+            actor: context.actorRef,
+            ...(context.delegatedBy ? { delegatedBy: context.delegatedBy } : {}),
+          });
+        } catch (error) {
+          if (
+            error instanceof VaultClaimError &&
+            error.refusalCode === 'grant-destination-missing'
+          ) {
+            throw new OperationError(
+              'forbidden',
+              `This tool-server grant has no approved destination and must be re-approved for ${destinationOrigin}.`,
+              403,
+              { cause: error }
+            );
+          }
+          throw new OperationError(
+            'forbidden',
+            'MCP preview credential authority is unavailable.',
+            403,
+            { cause: error }
+          );
+        }
+        const value = claimed.value.toString('utf8');
+        claimed.value.fill(0);
         await recheck();
         if (!value.length) {
           throw new OperationError(
@@ -374,11 +393,11 @@ export async function previewMcpDiscovery(
         else if (binding.sink.kind === 'header') headers[binding.sink.name] = value;
         else query[binding.sink.name] = value;
         injections.push({
+          owner: grantedItemOwner(grant),
           grantId: grant.grantId,
           referenceId: reference.referenceId,
           version: reference.currentVersion,
-          planId,
-          receiptId: `receipt_${randomUUID()}`,
+          useId: claimed.use.useId,
           injectedAt: new Date().toISOString(),
           expiresAt: grant.expiresAt,
         });
@@ -485,6 +504,14 @@ export async function previewMcpDiscovery(
 
     try {
       if (delivered) {
+        const deliveredAt = new Date().toISOString();
+        for (const item of injections) {
+          await recordVaultUseDeliveredOffMain(dataRoot, item.owner, {
+            useIds: [item.useId],
+            deliveredAt,
+            deliveryProof: { transport: `mcp-gateway:${transport.kind}:preview` },
+          });
+        }
         for (const item of injections) {
           const auditEventId = allocateEntityId('aud');
           await recordServerAuditEvent(dataRoot, {
@@ -495,20 +522,10 @@ export async function previewMcpDiscovery(
             requestId: previewId,
             vaultGrantId: item.grantId,
             action: 'administration.mcp-discovery-preview.delivery',
-            resource: `vault-injection-plan:${item.planId}`,
+            resource: `vault-use:${item.useId}`,
             outcome: 'succeeded',
             summary:
               'Gateway-only material reached the temporary MCP transport; this does not prove preview success or tool execution.',
-          });
-          await createVaultInjectionReceiptOffMain(dataRoot, {
-            auditEventId,
-            receiptId: item.receiptId,
-            planId: item.planId,
-            grantId: item.grantId,
-            backendSummary: `mcp-gateway:${transport.kind}:preview`,
-            injectedAt: item.injectedAt,
-            expiresAt: item.expiresAt,
-            revocationStatus: 'active',
           });
         }
       }

@@ -27,6 +27,7 @@ function inspection(options: {
     openSandboxesReadable: true,
     openSandboxWorkspaceIds: new Set(['ws_00000000-0000-7000-8000-000000000001']),
     mediatedLaunchIds: new Set(),
+    withValuePrograms: new Map(),
     withValue: {
       turns: visible ? [TURN] : [],
       hiddenCount: hidden ? 1 : 0,

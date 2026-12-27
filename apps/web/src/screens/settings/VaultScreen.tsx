@@ -15,12 +15,8 @@ import {
 import {
   useCurrentWorkspaceId,
   useVault,
-  useVaultInjectionPlans,
-  useVaultInjectionReceipts,
   useWorkspaces,
   type VaultGrantRow,
-  type VaultInjectionPlanRow,
-  type VaultInjectionReceiptRow,
   type VaultReferenceRow,
   type VaultUseRow,
 } from './data';
@@ -31,6 +27,7 @@ import {
   LongList,
   matchesLoadedRow,
 } from './LongList';
+import { PersonalVault, ShowValue } from './PersonalVault';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
 import {
   VaultRemainingHoldersBanner,
@@ -71,8 +68,6 @@ export function VaultScreen() {
   const workspaces = useWorkspaces();
   const workspaceId = useCurrentWorkspaceId();
   const vault = useVault(workspaceId);
-  const plans = useVaultInjectionPlans(workspaceId);
-  const receipts = useVaultInjectionReceipts(workspaceId);
   const { failed: disconnected } = useConnection();
   const [withdrawTarget, setWithdrawTarget] = useState<VaultWithdrawalTarget | null>(null);
   const [withdrawalStatus, setWithdrawalStatus] = useState<string | null>(null);
@@ -92,8 +87,9 @@ export function VaultScreen() {
         <PageHeader
           eyebrow="Workspace"
           title="Vault"
-          subtitle="Credential references, grants, and use evidence — never secret values."
+          subtitle="Manage personal secrets and Workspace access."
         />
+        <PersonalVault workspaceId={null} />
         <InlineAlert
           message="Couldn't load workspaces."
           onRetry={() => void workspaces.refetch()}
@@ -108,8 +104,9 @@ export function VaultScreen() {
         <PageHeader
           eyebrow="Workspace"
           title="Vault"
-          subtitle="Credential references, grants, and use evidence — never secret values."
+          subtitle="Manage personal secrets and Workspace access."
         />
+        <PersonalVault workspaceId={null} />
         <EmptyState
           icon="key"
           title="No workspace selected"
@@ -124,10 +121,11 @@ export function VaultScreen() {
       <PageHeader
         eyebrow="Workspace"
         title="Vault"
-        subtitle="Credential references, grants, and use evidence — never secret values."
+        subtitle="Manage personal secrets and Workspace access."
         actions={disconnected ? <StatusLight tone="notice">Status may be stale</StatusLight> : null}
       />
 
+      <PersonalVault key={`personal-${workspaceId}`} workspaceId={workspaceId} />
       <VaultGrantRequestsPanel
         key={workspaceId}
         workspaceId={workspaceId}
@@ -150,6 +148,7 @@ export function VaultScreen() {
               title: reference.referenceId,
               node: (
                 <ReferenceRow
+                  workspaceId={workspaceId}
                   reference={reference}
                   disabled={disconnected}
                   onWithdraw={() =>
@@ -210,40 +209,6 @@ export function VaultScreen() {
           />
         </>
       ) : null}
-
-      <VaultList
-        id="vault-injection-plans"
-        title="Injection plans"
-        emptyTitle="No injection plans"
-        emptyHint="Workspace injection plans will appear here when granted."
-        isLoading={plans.isLoading}
-        isError={plans.isError}
-        errorMessage="Couldn't load injection plans."
-        onRetry={() => void plans.refetch()}
-        rows={(plans.data ?? []).map((plan) => ({
-          key: plan.planId,
-          outcome: plan.status,
-          title: plan.planId,
-          node: <PlanRow plan={plan} />,
-        }))}
-      />
-
-      <VaultList
-        id="vault-injection-receipts"
-        title="Injection receipts"
-        emptyTitle="No injection receipts"
-        emptyHint="Workspace injection receipts will appear here after attach."
-        isLoading={receipts.isLoading}
-        isError={receipts.isError}
-        errorMessage="Couldn't load injection receipts."
-        onRetry={() => void receipts.refetch()}
-        rows={(receipts.data ?? []).map((receipt) => ({
-          key: receipt.receiptId,
-          outcome: receipt.revocationStatus,
-          title: receipt.receiptId,
-          node: <ReceiptRow receipt={receipt} />,
-        }))}
-      />
 
       <VaultWithdrawalDialog
         workspaceId={workspaceId}
@@ -363,10 +328,12 @@ function VaultList({
  * @param props Safe reference metadata.
  */
 function ReferenceRow({
+  workspaceId,
   reference,
   disabled,
   onWithdraw,
 }: {
+  workspaceId: string;
   reference: VaultReferenceRow;
   disabled: boolean;
   onWithdraw: () => void;
@@ -379,6 +346,14 @@ function ReferenceRow({
           {reference.secretKind} · version {reference.currentVersion}
         </p>
       </div>
+      {reference.peopleMaySee && reference.status === 'active' ? (
+        <ShowValue
+          key={workspaceId}
+          workspaceId={workspaceId}
+          referenceId={reference.referenceId}
+          disabled={disabled}
+        />
+      ) : null}
       <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
         {reference.status === 'revoked' ? 'Check holders / Emergency withdrawal' : 'Withdraw'}
       </Button>
@@ -434,41 +409,6 @@ function UseRow({ use }: { use: VaultUseRow }) {
         </p>
       </div>
       <VaultStatusLight value={use.outcome} />
-    </ListRow>
-  );
-}
-
-/**
- * Renders one whitelisted Vault injection-plan row.
- *
- * @param props Safe injection-plan metadata.
- */
-function PlanRow({ plan }: { plan: VaultInjectionPlanRow }) {
-  return (
-    <ListRow>
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-bold text-fg-strong">{plan.planId}</p>
-        <p className="text-xs text-fg-muted">{plan.injectionVisibility}</p>
-        <p className="text-xs text-fg-muted">{plan.expirationBehavior}</p>
-      </div>
-      <VaultStatusLight value={plan.status} />
-    </ListRow>
-  );
-}
-
-/**
- * Renders one whitelisted Vault injection-receipt row.
- *
- * @param props Safe injection-receipt metadata.
- */
-function ReceiptRow({ receipt }: { receipt: VaultInjectionReceiptRow }) {
-  return (
-    <ListRow>
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-bold text-fg-strong">{receipt.receiptId}</p>
-        <p className="text-xs text-fg-muted">{receipt.backendSummary}</p>
-      </div>
-      <VaultStatusLight value={receipt.revocationStatus} />
     </ListRow>
   );
 }

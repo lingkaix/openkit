@@ -425,10 +425,11 @@ describe('a Turn starts under the current Policy', () => {
     expect(host.commands.map(({ operation }) => operation)).toContain('session.open');
     expect(host.commands.map(({ operation }) => operation)).toContain('session.close');
     expect(host.commands.map(({ operation }) => operation)).not.toContain('turn.start');
-    const receipts = ok(
-      await core.call('vault.injection-receipt-list', { workspaceId }, owner.session)
-    ).items as readonly { status?: string }[];
-    expect(receipts.length).toBeGreaterThanOrEqual(1);
+    const uses = ok(await core.call('vault.use-list', { workspaceId }, owner.session))
+      .vaultUseRecords as readonly { outcome?: string; deliveredAt?: string | null }[];
+    expect(
+      uses.filter((use) => use.outcome === 'succeeded' && use.deliveredAt !== null).length
+    ).toBeGreaterThanOrEqual(1);
     assertPlainPolicyRefusal(endedRefused, ['boundary-', 'reader-', 'agent-', threadId]);
 
     await expect.poll(() => countOpenSandboxes(core, seed), { timeout: 30_000 }).toBe(0);

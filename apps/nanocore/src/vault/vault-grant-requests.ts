@@ -56,7 +56,6 @@ import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   type AuthorityDataRoot,
   authorizeWorkspace,
-  evaluateOwnedUserOperation,
   isCurrentDeploymentAdministrator,
   readCurrentWorkspacePolicy,
   requireCurrentDeploymentAdmin,
@@ -70,14 +69,21 @@ import { findAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-snaps
 import { findAdmissionOfWorkerRequestOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import {
+  normalizeExactOrigin,
+  originOfEndpoint,
+  VaultGrantLimitError,
+  validateGrantFieldAndDestination,
+} from './destination.js';
 import { isServerMcpReference } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
-import type { VaultReferenceRecord } from './vault-native-codecs.js';
+import { type VaultReferenceRecord, vaultReferenceWorkersMayHold } from './vault-native-codecs.js';
 import {
   createVaultGrantOffMain,
   findVaultGrantOffMain,
   findVaultReferenceOffMain,
   getVaultGrantOffMain,
+  listVaultSharesOffMain,
   readIssuedGrantIdOffMain,
 } from './vault-storage.js';
 import type { VaultUnlockState } from './vault-unlock-state.js';
@@ -219,10 +225,15 @@ function administrator(owner: AuthorityDataRoot, actor: Actor): void {
 
 /** Validates supported terms and exact active material metadata without resolving any secret. */
 async function validateCurrentReference(
-  dependencies: Pick<Dependencies, 'vaultUnlockState'>,
+  dependencies: Pick<Dependencies, 'vaultUnlockState' | 'dataRoot' | 'coreDb'>,
+  responsibleUserId: string,
   workspaceId: string,
   terms: VaultGrantRequestTerms,
-  reference: VaultReferenceRecord | null
+  reference: VaultReferenceRecord | null,
+  options?: {
+    readonly missingDestinationHintEndpoint?: string | undefined;
+    readonly missingDestinationStatus?: 400 | 409 | undefined;
+  }
 ): Promise<VaultReferenceRecord> {
   const backend = dependencies.vaultUnlockState?.backend();
   if (!backend)
@@ -243,6 +254,76 @@ async function validateCurrentReference(
       'The requested expiry is no longer in the future.',
       409
     );
+  const validateLimits = (ref: VaultReferenceRecord): VaultReferenceRecord => {
+    try {
+      validateGrantFieldAndDestination({
+        reference: ref,
+        injectionPath: terms.injectionPath,
+        field: terms.field,
+        destination: terms.destination,
+        missingDestinationHintEndpoint: options?.missingDestinationHintEndpoint,
+        missingDestinationStatus: options?.missingDestinationStatus,
+      });
+    } catch (error) {
+      if (error instanceof VaultGrantLimitError) {
+        throw new PendingRequestCommandError(error.code, error.message, error.status, {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    return ref;
+  };
+  if (reference?.ownerScope === 'user' && reference.userId) {
+    const share =
+      terms.ownerScope === 'workspace' && terms.shareId
+        ? (
+            await listVaultSharesOffMain(
+              resolveDataRoot(dependencies),
+              reference.userId,
+              workspaceId
+            )
+          ).find(
+            (s) =>
+              s.shareId === terms.shareId &&
+              s.referenceId === reference.referenceId &&
+              s.status === 'active'
+          )
+        : undefined;
+    if (
+      !share ||
+      (share.audience === 'own-work' && responsibleUserId !== reference.userId) ||
+      (!reference.login &&
+        ['runtime-file', 'runtime-env', 'runtime-token'].includes(terms.injectionPath) &&
+        (!share.workersMayHold || !vaultReferenceWorkersMayHold(reference))) ||
+      (reference.login && !personalLoginReference(reference, terms)) ||
+      reference.login?.quarantined
+    )
+      throw new PendingRequestCommandError(
+        'vault_request_stale',
+        'The requested consent is unavailable.',
+        409
+      );
+    if (!(await isUsableSecret(backend, reference)))
+      throw new PendingRequestCommandError(
+        'vault_reference_not_active',
+        'Current personal Vault material is unavailable.',
+        409
+      );
+    if (terms.injectionPath === 'runtime-env' && reference.secretKind !== 'github-token')
+      throw new PendingRequestCommandError(
+        'invalid_request',
+        'Runtime environment grants require a GitHub token reference.',
+        400
+      );
+    return validateLimits(reference);
+  }
+  if (terms.shareId)
+    throw new PendingRequestCommandError(
+      'vault_request_stale',
+      'The requested consent is unavailable.',
+      409
+    );
   if (terms.ownerScope === 'server') {
     if (!isServerMcpReference(reference) || !(await isUsableSecret(backend, reference)))
       throw new PendingRequestCommandError(
@@ -250,16 +331,7 @@ async function validateCurrentReference(
         'Current shared-MCP material authority is unavailable.',
         409
       );
-    return reference;
-  }
-  if (personalLoginReference(reference, terms)) {
-    if (!(await isUsableSecret(backend, reference)))
-      throw new PendingRequestCommandError(
-        'vault_reference_not_active',
-        'Current personal Login authority is unavailable.',
-        409
-      );
-    return reference;
+    return validateLimits(reference);
   }
   if (
     !reference ||
@@ -285,17 +357,18 @@ async function validateCurrentReference(
       'Runtime environment grants require a GitHub token reference.',
       400
     );
-  return reference;
+  return validateLimits(reference);
 }
 
 async function currentReferenceOffMain(
   dependencies: Pick<Dependencies, 'coreDb' | 'dataRoot' | 'vaultUnlockState'>,
+  responsibleUserId: string,
   workspaceId: string,
   terms: VaultGrantRequestTerms
 ): Promise<VaultReferenceRecord> {
   const dataRoot = resolveDataRoot(dependencies);
   const reference = await findVaultReferenceOffMain(dataRoot, terms.referenceId);
-  return validateCurrentReference(dependencies, workspaceId, terms, reference);
+  return validateCurrentReference(dependencies, responsibleUserId, workspaceId, terms, reference);
 }
 
 type WorkerOrigin = Extract<z.infer<typeof OriginSchema>, { kind: 'worker' }>;
@@ -336,17 +409,6 @@ async function assertRequestSelectionOffMain(
       403
     );
   if (origin.kind === 'public') {
-    if (
-      personalLoginReference(reference, terms) &&
-      evaluateOwnedUserOperation(
-        owner,
-        origin.actor as Actor,
-        reference.userId,
-        'vault.admin',
-        false
-      ).effect !== 'allow'
-    )
-      throw denied();
     if (terms.ownerScope === 'server') administrator(owner, origin.actor as Actor);
     else if (
       !authorizeWorkspace(owner, origin.actor as Actor, workspaceId, {
@@ -389,6 +451,13 @@ async function assertRequestSelectionOffMain(
       grant.workspaceId !== (terms.ownerScope === 'workspace' ? workspaceId : null)
     )
       throw denied();
+    if (
+      terms.destination !== undefined &&
+      current.transport.kind === 'http' &&
+      normalizeExactOrigin(terms.destination) !== originOfEndpoint(current.transport.endpoint)
+    ) {
+      throw denied();
+    }
     return;
   }
   if (
@@ -401,30 +470,14 @@ async function assertRequestSelectionOffMain(
 }
 
 /** Current personal consent is distinct from destination admission; old issuers remain administrative. */
-function reviewerAuthorityWithReference(
+function reviewerAuthority(
   owner: AuthorityDataRoot,
   record: PendingRequestRecord,
-  actor: Actor,
-  reference: VaultReferenceRecord | null
+  actor: Actor
 ): void {
   const denied = (message: string) =>
     new PendingRequestCommandError(WORKSPACE_ACCESS_DENIED.code, message, 403);
   const intent = IntentSchema.parse(record.governedIntent);
-  if (personalLoginReference(reference, intent.terms)) {
-    if (
-      evaluateOwnedUserOperation(owner, actor, reference.userId, 'vault.admin', true).effect !==
-      'allow'
-    )
-      throw denied('Personal Login consent is unavailable.');
-    if (
-      !authorizeWorkspace(owner, actor, record.workspaceId, {
-        policyOperation: 'vault.read',
-        mutating: true,
-      })
-    )
-      throw denied('Workspace access denied.');
-    return;
-  }
   if (intent.terms.ownerScope === 'server') administrator(owner, actor);
   if (
     !authorizeWorkspace(owner, actor, record.workspaceId, {
@@ -533,7 +586,7 @@ export async function checkVaultGrantCommandIntentAsync(
       ...(extraTokenIds.length > 0 ? { extraTokenIds } : {}),
     },
     async () => {
-      reviewerAuthorityWithReference(owner, record, actor, reference);
+      reviewerAuthority(owner, record, actor);
 
       const history = workspaceHistory(dataRoot, record.workspaceId, CORE_CALLER);
       const audience = await getThreadAudience(history, record.threadId);
@@ -664,7 +717,30 @@ export async function checkVaultGrantCommandIntentAsync(
       await asRequester(() =>
         assertRequestSelectionOffMain(dependencies, record.workspaceId, terms, origin, reference)
       );
-      await validateCurrentReference(dependencies, record.workspaceId, terms, reference);
+      let hintEndpoint: string | undefined;
+      if (terms.injectionPath === 'gateway-only' && !terms.destination && terms.mcpSource) {
+        try {
+          const catalog = await readToolServersOffMain(dataRoot, record.workspaceId, CORE_CALLER);
+          const resolved = resolveWorkspaceMcpServer({
+            catalog,
+            serverId: terms.mcpSource.serverId,
+          });
+          if (resolved.transport.kind === 'http') hintEndpoint = resolved.transport.endpoint;
+        } catch {
+          hintEndpoint = undefined;
+        }
+      }
+      await validateCurrentReference(
+        dependencies,
+        record.responsibleUserId,
+        record.workspaceId,
+        terms,
+        reference,
+        {
+          missingDestinationHintEndpoint: hintEndpoint,
+          missingDestinationStatus: 409,
+        }
+      );
     }
   );
 }
@@ -677,17 +753,14 @@ async function projectGrantRequestViewOffMain(
   const dataRoot = resolveDataRoot(dependencies);
   const owner: AuthorityDataRoot = { dataRoot };
   const intent = IntentSchema.parse(record.governedIntent);
-  const [grantId, reference] = await Promise.all([
-    readIssuedGrantIdOffMain(dataRoot, record.requestId, {
-      ownerScope: intent.terms.ownerScope,
-      workspaceId: record.workspaceId,
-    }),
-    findVaultReferenceOffMain(dataRoot, intent.terms.referenceId),
-  ]);
+  const grantId = await readIssuedGrantIdOffMain(dataRoot, record.requestId, {
+    ownerScope: intent.terms.ownerScope,
+    workspaceId: record.workspaceId,
+  });
   let currentAdministrator = false;
   if (actor) {
     try {
-      reviewerAuthorityWithReference(owner, record, actor, reference);
+      reviewerAuthority(owner, record, actor);
       currentAdministrator = true;
     } catch {
       currentAdministrator = false;
@@ -877,11 +950,25 @@ export function createVaultGrantRequestImplementations(
       try {
         const dataRoot = resolveDataRoot(dependencies);
         const owner: AuthorityDataRoot = { dataRoot };
+        let normalizedDestination: string | undefined;
+        if (input.terms.destination !== undefined) {
+          try {
+            normalizedDestination = normalizeExactOrigin(input.terms.destination);
+          } catch (error) {
+            throw new PendingRequestCommandError(
+              'invalid_request',
+              error instanceof Error ? error.message : 'Grant destination origin is invalid.',
+              400,
+              { cause: error }
+            );
+          }
+        }
         const terms = VaultGrantRequestTermsSchema.parse({
           ...input.terms,
           ...(input.terms.expiresAt
             ? { expiresAt: new Date(input.terms.expiresAt).toISOString() }
             : {}),
+          ...(normalizedDestination !== undefined ? { destination: normalizedDestination } : {}),
         });
         const worker = context.kind === 'worker';
         const origin = worker
@@ -917,7 +1004,13 @@ export function createVaultGrantRequestImplementations(
           intent.origin,
           reference
         );
-        await validateCurrentReference(dependencies, input.workspaceId, terms, reference);
+        await validateCurrentReference(
+          dependencies,
+          responsibleUserId,
+          input.workspaceId,
+          terms,
+          reference
+        );
 
         const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
         const gateCaller = gateReadCallerForContext(owner, context);
@@ -1003,12 +1096,14 @@ export function createVaultGrantRequestImplementations(
         const raisingTurnId = turn?.id ?? allocateEntityId('tu');
         const requestItemId = allocateEntityId('it');
         const disclosure = grantValueDisclosure([terms.injectionPath]);
+        const destinationClause = terms.destination ? ` Destination: ${terms.destination}.` : '';
+        const fieldClause = terms.field ? ` Field: ${terms.field}.` : '';
         const approval = {
           kind: 'permission' as const,
           title: 'Credential-use grant requested',
           description: disclosure
-            ? `Review exact terms. ${disclosure}`
-            : 'Review exact terms. This grant permits Gateway-only credential use.',
+            ? `Review exact terms.${fieldClause} ${disclosure}`
+            : `Review exact terms.${destinationClause}${fieldClause} This grant permits Gateway-only credential use.`,
         };
         preflightPendingRequest({
           requestId: input.requestId,
@@ -1159,12 +1254,7 @@ export function createVaultGrantRequestImplementations(
             404
           );
         }
-        const intent = IntentSchema.parse(record.governedIntent);
-        const initialReference = await findVaultReferenceOffMain(
-          dataRoot,
-          intent.terms.referenceId
-        );
-        reviewerAuthorityWithReference(owner, record, actor, initialReference);
+        reviewerAuthority(owner, record, actor);
         // One approval gives one grant, so a repeat gets the answer of the first call.
         if (record.claim === 'finished' && record.disposition === 'approved-executed')
           return await projectGrantRequestViewOffMain(dependencies, record, actor);
@@ -1200,7 +1290,13 @@ export function createVaultGrantRequestImplementations(
                 decidingActorId: decidingActor.userId,
               },
               context,
-              () => currentReferenceOffMain(dependencies, input.workspaceId, terms),
+              () =>
+                currentReferenceOffMain(
+                  dependencies,
+                  claimedRequest.responsibleUserId,
+                  input.workspaceId,
+                  terms
+                ),
               async (policyDecisionId, beforeSubmit) => {
                 await beforeSubmit();
                 // The decision of the Policy can take a while. The person who asked, the one who
@@ -1230,6 +1326,7 @@ export function createVaultGrantRequestImplementations(
                   await createVaultGrantOffMain(dataRoot, {
                     grantId,
                     vaultReferenceId: terms.referenceId,
+                    ...(terms.shareId ? { shareId: terms.shareId } : {}),
                     ownerScope: terms.ownerScope,
                     workspaceId: terms.ownerScope === 'workspace' ? input.workspaceId : null,
                     lifetime: terms.lifetime,
@@ -1238,6 +1335,8 @@ export function createVaultGrantRequestImplementations(
                     targetLaunchId: terms.targetLaunchId ?? null,
                     targetCapabilityId: terms.targetCapabilityId ?? null,
                     expiresAt: terms.expiresAt ?? null,
+                    field: terms.field ?? null,
+                    destination: terms.destination ?? null,
                     subjectSummary: 'Reviewed credential-use request',
                     policyDecisionId,
                     approvalId: claimedRequest.requestId,

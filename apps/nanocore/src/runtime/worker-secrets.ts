@@ -1,15 +1,14 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import type { VaultBindingDeliveryProof } from '@openkit/app-api-schemas';
 import {
   type AgentEnvironmentPackage,
   WORKER_CREDENTIAL_FILE_REQUIREMENT,
   WorkerCredentialBindingsSchema,
   type WorkerCredentialFileBinding,
-  type WorkerCredentialReceipt,
   WorkerCredentialReceiptSchema,
 } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { responsibleUserIdForActor } from '@openkit/protocol';
-import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   credentialHelperComparisonValues,
   WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES,
@@ -44,19 +43,17 @@ import {
   assertCredentialHelperTarget,
 } from '../vault/credential-helper-use.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
-import { VaultChangeUnknownError, vaultSecretMaterialToString } from '../vault/vault-backend.js';
-import type { VaultGrantRecord } from '../vault/vault-grants.js';
+import type { WorkerHolderPlace } from '../vault/program-place.js';
+import { VaultChangeUnknownError } from '../vault/vault-backend.js';
+import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';
 import {
-  createVaultInjectionPlanOffMain,
-  createVaultInjectionReceiptOffMain,
-  endVaultInjectionReceiptsOffMain,
+  getGrantedReferenceOffMain,
   getVaultGrantOffMain,
-  getVaultInjectionReceiptOffMain,
-  getVaultReferenceOffMain,
+  grantedItemOwner,
   hasOpenStopRequestForLaunchOffMain,
-  replaceVaultInjectionReceiptOffMain,
+  listWorkspaceWorkerUsesOffMain,
+  type VaultOwnerScopeTarget,
 } from '../vault/vault-storage.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import type { SecretFileReplacement } from '../vault/worker-secret-bindings.js';
 import { decideWorkspaceVaultEffect } from '../vault/workspace-vault-policy.js';
 
@@ -127,7 +124,7 @@ export interface OpenedWorkerSecrets {
     send: SendSecretFile,
     beforeSubmit: () => Promise<void>,
     keep: (value: string) => void
-  ) => Promise<WorkerCredentialReceipt>;
+  ) => Promise<VaultBindingDeliveryProof>;
   /**
    * Answers one request of a credential program or of the SSH agent with the current version.
    *
@@ -175,20 +172,25 @@ function requireRoute(declaration: Declaration): RoutedSecret {
 /** The grant and the secret behind it, when a Worker of this Agent may have them now. */
 async function requireCurrent(
   dataRoot: string,
-  worker: { readonly workspaceId: string; readonly agentId: string; readonly launchId: string },
+  worker: {
+    readonly workspaceId: string;
+    readonly agentId: string;
+    readonly launchId: string;
+    readonly responsibleUserId?: string | null;
+  },
   { id, vaultGrantId, visibility }: RoutedSecret
 ) {
   const { workspaceId } = worker;
   const owner = { ownerScope: 'workspace', workspaceId } as const;
   const grant = await getVaultGrantOffMain(dataRoot, owner, vaultGrantId);
   const reference =
-    grant && (await getVaultReferenceOffMain(dataRoot, owner, grant.vaultReferenceId));
+    grant && (await getGrantedReferenceOffMain(dataRoot, grant, worker.responsibleUserId));
   if (
     !grant ||
     !reference ||
     !allowsGrantUse(grant, { ...worker, injectionPath: visibility, capabilityId: null }) ||
     grant.workspaceId !== workspaceId ||
-    reference.workspaceId !== workspaceId ||
+    reference.login ||
     reference.status !== 'active'
   )
     throw refused(`This Agent needs the secret ${id}, and no current grant gives it.`);
@@ -197,13 +199,10 @@ async function requireCurrent(
 
 const policyInterception = new PolicyInterception();
 
-/** Marks the plan of a secret that programs ask Core for. The Worker has nothing of it at the start. */
-export const ASKED_AT_CORE = 'worker-control';
-
-/** The names of one use of a secret: the plan before it, and the receipt after it. */
-const usesOf = (packageSnapshotId: string, declarationId: string) => ({
-  planId: `plan_${packageSnapshotId}_${declarationId}`,
-  receiptId: `receipt_${packageSnapshotId}_${declarationId}`,
+/** Opaque NanoHost file-carrier address keys for one declared secret file. */
+const wireAddressKeysOf = (packageSnapshotId: string, declarationId: string) => ({
+  planId: `bind_${packageSnapshotId}_${declarationId}`,
+  receiptId: `file_${packageSnapshotId}_${declarationId}`,
 });
 
 /**
@@ -216,6 +215,7 @@ export async function readWorkerSecretSupply(
     readonly workspaceId: string;
     readonly launchId: string;
     readonly packageSnapshotId: string;
+    readonly responsibleUserId?: string | null;
   },
   { id: agentId, sandbox }: Pick<ResolvedAgentManifest, 'id' | 'sandbox'>,
   mayUseVault: boolean
@@ -252,7 +252,7 @@ export async function readWorkerSecretSupply(
       const { format, ...protection } = WORKER_CREDENTIAL_FILE_REQUIREMENT;
       files.push({
         ...{ declarationId: declaration.id, ...protection },
-        ...usesOf(worker.packageSnapshotId, declaration.id),
+        ...wireAddressKeysOf(worker.packageSnapshotId, declaration.id),
         material: { referenceId, version: currentVersion, format },
         target: { kind: 'file', path: declaration.targetPath },
       });
@@ -276,24 +276,39 @@ const addressOf = ({ declarationId, planId, receiptId }: WorkerCredentialFileBin
   sha256Hex(JSON.stringify([declarationId, planId, receiptId]));
 const sha256Hex = (value: string) => createHash('sha256').update(value).digest('hex');
 
-/** The receipt of a file whose whole value the Host compared, with the protection that it proved. */
-const provedReceipt = (
-  { declarationId, planId }: WorkerCredentialFileBinding,
-  receiptId: string,
+/** Validates the Host protection answer and projects the public delivery proof keyed by `useId`. */
+const provedFileDelivery = (
+  binding: WorkerCredentialFileBinding,
+  wireReceiptId: string,
+  useId: string,
   materialVersion: number,
   realizedProtection: unknown
-): WorkerCredentialReceipt =>
-  WorkerCredentialReceiptSchema.parse({
-    ...{ declarationId, planId, receiptId, materialVersion, realizedProtection },
+): VaultBindingDeliveryProof => {
+  const checked = WorkerCredentialReceiptSchema.parse({
+    declarationId: binding.declarationId,
+    planId: binding.planId,
+    receiptId: wireReceiptId,
+    materialVersion,
+    realizedProtection,
     access: 'read-only',
   });
+  return {
+    declarationId: checked.declarationId,
+    useId,
+    materialVersion: checked.materialVersion,
+    access: checked.access,
+    realizedProtection: checked.realizedProtection,
+  };
+};
 
-/** A secret file that a Worker has, under the receipt and in the version that count now. */
+/** A secret file that a Worker has, under the use ID and in the version that count now. */
 interface DeliveredFile {
+  readonly owner: VaultOwnerScopeTarget;
   readonly declaration: FileSecret;
   readonly binding: WorkerCredentialFileBinding;
-  readonly value: string;
-  receiptId: string;
+  readonly bytes: Buffer;
+  useId: string;
+  wireReceiptId: string;
   version: number;
   /** Whether a replacement is on its way, or ended without an answer. */
   isClosed: boolean;
@@ -302,18 +317,20 @@ interface DeliveredFile {
 /**
  * Opens the secrets that a package declares, right before the session of its Worker starts.
  *
- * The Vault plans and records each use before the value exists in this process. The value goes only
+ * The Vault claims and records each use before the value exists in this process. The value goes only
  * into the environment of the session or into the file that the Host prepared for it. The caller keeps
  * it out of everything that the run leaves.
  *
  * @param files The secret files that the Sandbox was created with.
+ * @param holderPlace Durable Worker Sandbox identity recorded on each value-bearing use.
  */
 export async function openWorkerSecrets(
   { dataRoot, runtimeConfig, vault }: Pick<CoreServices, 'dataRoot' | 'runtimeConfig' | 'vault'>,
   { scope, snapshotId, agent, runtime, credentials }: AgentEnvironmentPackage,
   authority: WorkerSecretAuthority,
   attemptId: string,
-  files: readonly WorkerCredentialFileBinding[]
+  files: readonly WorkerCredentialFileBinding[],
+  holderPlace?: WorkerHolderPlace | undefined
 ): Promise<OpenedWorkerSecrets> {
   const declarations = credentials.declarations.map(requireRoute);
   const { workspaceId, threadId, turnId, launchId, triggerActor } = scope;
@@ -329,7 +346,7 @@ export async function openWorkerSecrets(
         );
       return requireCurrent(
         dataRoot,
-        { workspaceId, launchId, agentId: agent.agentId },
+        { workspaceId, launchId, agentId: agent.agentId, responsibleUserId: userId ?? null },
         declaration
       );
     });
@@ -340,13 +357,22 @@ export async function openWorkerSecrets(
       throw refused(`The secret ${declaration.id} of this Agent changed on its way to the Worker.`);
   };
 
-  /** Opens one version under a plan that is stored, when the saved Policy of the Workspace allows it. */
+  /** Claims one version through `claimVaultValue` when the saved Policy of the Workspace allows it. */
   async function open(
     declaration: RoutedSecret,
     supply: Awaited<ReturnType<typeof current>>,
-    planId: string,
-    receiptId?: string
-  ): Promise<string> {
+    options?: {
+      readonly helperProtocol?:
+        | 'git'
+        | 'docker'
+        | 'aws'
+        | 'kubernetes'
+        | 'google'
+        | 'ssh-agent'
+        | undefined;
+      readonly helperHost?: string | undefined;
+    }
+  ): Promise<{ readonly useId: string; readonly value: string; readonly bytes: Buffer }> {
     if (!userId) throw refused('A Worker with a secret needs a person whose rights count.');
     const { grantId } = supply.grant;
     const { referenceId } = supply.reference;
@@ -418,8 +444,8 @@ export async function openWorkerSecrets(
           {
             operation: 'vault.binding-deliver',
             workspaceId,
-            references: { planId, workspaceId, grantId, referenceId },
-            lineage: { contextSummary: { threadId, turnId, planId } },
+            references: { workspaceId, grantId, referenceId, declarationId: declaration.id },
+            lineage: { contextSummary: { threadId, turnId, declarationId: declaration.id } },
             unavailable: {
               code: 'worker-secret-unavailable',
               message: 'This Core cannot ask the saved Policy about a secret.',
@@ -433,9 +459,9 @@ export async function openWorkerSecrets(
               };
             },
             run: async (decisionId, beforeSubmit) => {
-              const value = await openAllowed(declaration, supply, planId, receiptId, decisionId);
+              const claimed = await openAllowed(declaration, supply, decisionId, options);
               await beforeSubmit();
-              return value;
+              return claimed;
             },
           }
         );
@@ -460,93 +486,117 @@ export async function openWorkerSecrets(
     return decision;
   }
 
-  /** Lets the Vault record the use, and checks again that the Worker may have this version. */
+  /** Lets the Vault claim the use in one serialized step, and rechecks live authorization. */
   async function openAllowed(
     declaration: RoutedSecret,
     { grant, reference }: Awaited<ReturnType<typeof current>>,
-    planId: string,
-    receiptId?: string,
-    permissionDecisionId?: string
-  ): Promise<string> {
+    permissionDecisionId?: string,
+    options?: {
+      readonly helperProtocol?:
+        | 'git'
+        | 'docker'
+        | 'aws'
+        | 'kubernetes'
+        | 'google'
+        | 'ssh-agent'
+        | undefined;
+      readonly helperHost?: string | undefined;
+    }
+  ): Promise<{ readonly useId: string; readonly value: string; readonly bytes: Buffer }> {
     const { grantId } = grant;
+    const owner = grantedItemOwner(grant);
     const { referenceId, currentVersion: version } = reference;
-    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+    if (
+      await hasOpenStopRequestForLaunchOffMain(dataRoot, {
+        workspaceId,
+        launchId,
+        userId: owner.userId ?? null,
+      })
+    )
       throw refused(
         `This Worker was asked to stop and can no longer receive the secret ${declaration.id}.`
       );
     const workerActor = userId
       ? ({ kind: 'agent' as const, id: agent.agentId, responsibleUserId: userId } as const)
       : triggerActor;
-    const material = await createVaultUseAuditedBackend({
+    const target =
+      declaration.visibility === 'runtime-file'
+        ? declaration.targetPath
+        : declaration.visibility === 'runtime-env'
+          ? declaration.targetEnvVarName
+          : (options?.helperHost ?? options?.helperProtocol ?? declaration.id);
+    const handsValueToWorker =
+      declaration.visibility === 'runtime-file' ||
+      declaration.visibility === 'runtime-env' ||
+      (declaration.visibility === 'runtime-token' && options?.helperProtocol !== 'ssh-agent');
+    const claimed = await claimVaultValue({
+      dataRoot,
       backend: vault.backend(),
-      db: { dataRoot, scope: 'workspace', workspaceId },
-      ownerScope: 'workspace',
-      workspaceId,
+      owner,
+      ...(owner.ownerScope === 'user'
+        ? { consumerWorkspaceId: workspaceId, grantOwnerScope: 'workspace' as const }
+        : {}),
+      referenceId,
+      expectedVersion: version,
+      resolvingPath: 'grant',
+      grantId,
+      injectionPath: declaration.visibility,
+      ...(options?.helperProtocol ? { helperProtocol: options.helperProtocol } : {}),
+      ...(options?.helperHost ? { helperHost: options.helperHost } : {}),
+      target,
+      agentId: agent.agentId,
+      launchId,
+      ...(userId ? { responsibleUserId: userId } : {}),
+      holderKind: handsValueToWorker ? 'worker' : null,
+      holderId: handsValueToWorker ? attemptId : null,
+      holderPlace: handsValueToWorker ? (holderPlace ?? null) : null,
       actor: workerActor,
       ...(scope.delegatedBy ? { delegatedBy: scope.delegatedBy } : {}),
       ...(permissionDecisionId ? { permissionDecisionId } : {}),
-      resolvingPath: 'grant',
-      ...{ grantId, planId, launchId, ...(receiptId ? { receiptId } : {}) },
-    })
-      .resolve({ referenceId, version, reference })
-      .catch((error: unknown) => {
-        throw refused(
-          `The Vault cannot open the secret ${declaration.id} of this Agent now.`,
-          error
-        );
-      });
+    }).catch((error: unknown) => {
+      throw refused(`The Vault cannot open the secret ${declaration.id} of this Agent now.`, error);
+    });
+    const bytes = Buffer.from(claimed.value);
+    const value = claimed.value.toString('utf8');
+    claimed.value.fill(0);
     // The grant, the secret, a stop wish, or the rights of the person can have changed while the Vault recorded it.
-    if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
+    if (
+      await hasOpenStopRequestForLaunchOffMain(dataRoot, {
+        workspaceId,
+        launchId,
+        userId: owner.userId ?? null,
+      })
+    ) {
+      bytes.fill(0);
       throw refused(
         `This Worker was asked to stop and can no longer receive the secret ${declaration.id}.`
       );
-    await requireVersion(declaration, version);
-    return vaultSecretMaterialToString(material);
+    }
+    try {
+      await requireVersion(declaration, version);
+    } catch (error) {
+      bytes.fill(0);
+      throw error;
+    }
+    return { useId: claimed.use.useId, value, bytes };
   }
 
-  const receiptOf = (planId: string, { grantId, expiresAt }: VaultGrantRecord) => ({
-    ...{ planId, grantId, launchId, attemptId, expiresAt },
-    exposureClass: 'guest-direct-bytes' as const,
-    revocationStatus: 'active' as const,
-  });
-  /** What the Vault keeps of a file that the Host proved. */
-  const fileReceipt = (proof: WorkerCredentialReceipt, grant: VaultGrantRecord) => ({
-    ...receiptOf(proof.planId, grant),
-    receiptId: proof.receiptId,
-    backendSummary: JSON.stringify(proof),
-    injectedAt: new Date().toISOString(),
-    expectedVersion: proof.materialVersion,
-  });
-
   const environment: Record<string, string> = {};
-  const environmentReceipts: Parameters<typeof createVaultInjectionReceiptOffMain>[1][] = [];
+  const environmentUses: Array<{
+    readonly owner: VaultOwnerScopeTarget;
+    readonly useId: string;
+    readonly envVarName: string;
+  }> = [];
   const openedFiles: DeliveredFile[] = [];
   const values: string[] = [];
   for (const declaration of declarations) {
     const { id } = declaration;
     const supply = await current(declaration);
-    const { grant, reference } = supply;
-    const { grantId, expiresAt } = grant;
+    const { reference } = supply;
     const { currentVersion } = reference;
-    const { planId, receiptId } = usesOf(snapshotId, id);
     const binding = files.find(({ declarationId }) => declarationId === id);
-    // The Host already prepared the file for one version of one secret.
     const isFile = declaration.visibility === 'runtime-file';
-    const plan = {
-      planId,
-      grantId,
-      grantOwner: { ownerScope: 'workspace' as const, workspaceId },
-      packageSnapshotId: snapshotId,
-      injectionVisibility: declaration.visibility,
-      expirationBehavior: expiresAt ? `expires-at:${expiresAt}` : 'grant-lifetime',
-      redactionRule: 'exact-resolved-material',
-    };
     if (isAsked(declaration)) {
-      await createVaultInjectionPlanOffMain(dataRoot, {
-        ...plan,
-        revocationBehavior: 'refuse-next-request',
-        backendCapabilityRequirement: ASKED_AT_CORE,
-      });
       continue;
     }
     if (
@@ -555,68 +605,103 @@ export async function openWorkerSecrets(
         binding.material.version !== currentVersion)
     )
       throw refused(`The secret ${id} of this Agent changed while its Worker started.`);
-    await createVaultInjectionPlanOffMain(dataRoot, {
-      ...plan,
-      ...(isFile
-        ? { targetPath: declaration.targetPath }
-        : { targetEnvVarName: declaration.targetEnvVarName }),
-      revocationBehavior: isFile ? 'revoke-binding-or-fence-placement' : 'stale-session',
-      backendCapabilityRequirement: isFile
-        ? JSON.stringify(WORKER_CREDENTIAL_FILE_REQUIREMENT)
-        : 'runtime-env',
-    });
-    const value = await open(declaration, supply, planId);
+    const { useId, value, bytes } = await open(declaration, supply);
     values.push(value);
+    if (!Buffer.from(value, 'utf8').equals(bytes)) {
+      values.push(bytes.toString('base64'));
+    }
     if (declaration.visibility === 'runtime-file') {
-      if (binding)
+      if (binding) {
         openedFiles.push({
-          ...{ declaration, binding, value, receiptId, version: currentVersion },
+          owner: grantedItemOwner(supply.grant),
+          declaration,
+          binding,
+          bytes,
+          useId,
+          wireReceiptId: binding.receiptId,
+          version: currentVersion,
           isClosed: false,
         });
+      } else {
+        bytes.fill(0);
+      }
       continue;
     }
+    bytes.fill(0);
     environment[declaration.targetEnvVarName] = value;
-    environmentReceipts.push({
-      ...receiptOf(planId, grant),
-      receiptId,
-      backendSummary: `runtime-env:${declaration.targetEnvVarName}`,
-      injectedAt: '',
-      expectedVersion: currentVersion,
+    environmentUses.push({
+      owner: grantedItemOwner(supply.grant),
+      useId,
+      envVarName: declaration.targetEnvVarName,
     });
   }
 
+  const usedReplaceRequestIds = new Set<string>();
+
   async function deliverFiles(send: SendSecretFile): Promise<void> {
-    for (const { declaration, binding, value, receiptId, version } of openedFiles) {
-      const { grant } = await current(declaration);
+    for (const file of openedFiles) {
+      const { declaration, binding, bytes, useId, wireReceiptId, version } = file;
+      await current(declaration);
+      const body = Buffer.from(bytes);
+      bytes.fill(0);
       const protection = await send({
         slot: 'runtime-credential',
         relativePath: addressOf(binding),
-        body: Buffer.from(value, 'utf8'),
+        body,
         beforeDelivery: () => requireVersion(declaration, version),
       });
-      const proof = provedReceipt(binding, receiptId, version, protection);
-      await createVaultInjectionReceiptOffMain(dataRoot, fileReceipt(proof, grant));
+      const proof = provedFileDelivery(binding, wireReceiptId, useId, version, protection);
+      await recordVaultUseDeliveredOffMain(dataRoot, file.owner, {
+        useIds: [useId],
+        deliveredAt: new Date().toISOString(),
+        deliveryProof: {
+          ...proof,
+          packageSnapshotId: snapshotId,
+          threadId,
+        },
+      });
     }
   }
 
   async function replaceFile(
-    { planId, expectedReceiptId, materialVersion, requestId }: SecretFileReplacement,
+    { useId, materialVersion, requestId }: SecretFileReplacement,
     send: SendSecretFile,
     beforeSubmit: () => Promise<void>,
     keep: (value: string) => void
-  ): Promise<WorkerCredentialReceipt> {
-    const file = openedFiles.find(({ binding }) => binding.planId === planId);
-    if (!file) throw noSuchFile();
+  ): Promise<VaultBindingDeliveryProof> {
+    const file = openedFiles.find((candidate) => candidate.useId === useId);
+    if (!file) {
+      const byLaunch = await listWorkspaceWorkerUsesOffMain(dataRoot, workspaceId, { launchId });
+      const historic = byLaunch.find((entry) => entry.useId === useId);
+      if (
+        historic &&
+        openedFiles.some((candidate) => candidate.declaration.targetPath === historic.target)
+      ) {
+        throw new OperationError(
+          'credential_binding_changed',
+          'Another replacement of this file came first. Read vault.use-list for the current use before a new request.',
+          409
+        );
+      }
+      throw noSuchFile();
+    }
     const { declaration, binding } = file;
-    if (file.isClosed || file.receiptId !== expectedReceiptId)
+    if (file.isClosed)
       throw new OperationError(
         'credential_binding_changed',
-        'Another replacement of this file came first. Read the current receipt before a new request.',
+        'Another replacement of this file came first. Read vault.use-list for the current use before a new request.',
+        409
+      );
+    if (usedReplaceRequestIds.has(requestId))
+      throw new OperationError(
+        'credential_binding_changed',
+        'This request was used before. Send a new request.',
         409
       );
     file.isClosed = true;
-    // Each file has receipts of its own, also when one request names more than one file.
-    const receiptId = `${binding.receiptId}_${requestId}`;
+    const previousUseId = file.useId;
+    const previousWireReceiptId = file.wireReceiptId;
+    const nextWireReceiptId = `${binding.receiptId}_${requestId}`;
     let mayBeSent = false;
     try {
       const supply = await current(declaration);
@@ -626,20 +711,21 @@ export async function openWorkerSecrets(
           'This is not a newer current version of the secret of this file.',
           409
         );
-      if (await getVaultInjectionReceiptOffMain(dataRoot, receiptId))
-        throw new OperationError(
-          'credential_binding_changed',
-          'This request was used before. Send a new request.',
-          409
-        );
-      const value = await open(declaration, supply, planId, receiptId);
+      const { useId: nextUseId, value, bytes } = await open(declaration, supply);
       keep(value);
+      if (!Buffer.from(value, 'utf8').equals(bytes)) {
+        keep(bytes.toString('base64'));
+      }
+      const body = Buffer.from(bytes);
+      bytes.fill(0);
       const protection = await send({
         slot: 'runtime-credential-replace',
-        relativePath: [addressOf(binding), sha256Hex(expectedReceiptId), sha256Hex(receiptId)].join(
-          '/'
-        ),
-        body: Buffer.from(value, 'utf8'),
+        relativePath: [
+          addressOf(binding),
+          sha256Hex(previousWireReceiptId),
+          sha256Hex(nextWireReceiptId),
+        ].join('/'),
+        body,
         beforeDelivery: async () => {
           // The request is decided before the Host hears of it. After that it goes on without its caller.
           if (!mayBeSent) await beforeSubmit();
@@ -647,12 +733,29 @@ export async function openWorkerSecrets(
           mayBeSent = true;
         },
       });
-      const proof = provedReceipt(binding, receiptId, materialVersion, protection);
-      await replaceVaultInjectionReceiptOffMain(dataRoot, {
-        previousReceiptId: expectedReceiptId,
-        receipt: fileReceipt(proof, supply.grant),
+      const proof = provedFileDelivery(
+        binding,
+        nextWireReceiptId,
+        nextUseId,
+        materialVersion,
+        protection
+      );
+      await recordVaultUseDeliveredOffMain(dataRoot, file.owner, {
+        useIds: [nextUseId],
+        deliveredAt: new Date().toISOString(),
+        deliveryProof: {
+          ...proof,
+          previousUseId,
+          requestId,
+          packageSnapshotId: snapshotId,
+          threadId,
+        },
       });
-      Object.assign(file, { receiptId, version: materialVersion, isClosed: false });
+      usedReplaceRequestIds.add(requestId);
+      file.useId = nextUseId;
+      file.wireReceiptId = nextWireReceiptId;
+      file.version = materialVersion;
+      file.isClosed = false;
       return proof;
     } catch (cause) {
       if (!mayBeSent || cause instanceof NanoHostEffectNotEnqueuedError) {
@@ -665,14 +768,7 @@ export async function openWorkerSecrets(
           { cause }
         );
       }
-      // The file can have the earlier value, the new one or a part of it, so no receipt tells the truth.
-      await endVaultInjectionReceiptsOffMain(
-        dataRoot,
-        [expectedReceiptId, receiptId],
-        'stale-session'
-      ).catch((error: unknown) =>
-        logRedactedErrorCause('worker.secret_file.receipts_not_ended', error, { launchId })
-      );
+      // The file can have the earlier value, the new one or a part of it; keep file closed and ask caller to stop Worker.
       throw new SecretFileUnknownError({ cause });
     }
   }
@@ -690,15 +786,30 @@ export async function openWorkerSecrets(
     const supply = await current(declaration);
     const { grant, reference } = supply;
     const { currentVersion: version, displayName } = reference;
-    const { planId } = usesOf(snapshotId, declarationId);
-    const receiptId = `receipt_${randomUUID()}`;
-    const material = await open(declaration, supply, planId, receiptId);
+    const helperHost =
+      command.protocol === 'git'
+        ? command.attributes.protocol === 'https'
+          ? command.attributes.host
+          : undefined
+        : command.protocol === 'docker'
+          ? command.target
+          : undefined;
+    const {
+      useId,
+      value: material,
+      bytes,
+    } = await open(declaration, supply, {
+      helperProtocol: command.protocol,
+      helperHost,
+    });
+    bytes.fill(0);
     const { body, expiresAt } = answerCredentialHelper(command, material, {
       displayName,
       grantExpiresAt: grant.expiresAt,
     });
     const reply = WorkerCredentialHelperReplySchema.parse({
-      ...{ receiptId, materialGeneration: version },
+      receiptId: useId,
+      materialGeneration: version,
       ...body,
     });
     if (Buffer.byteLength(JSON.stringify(reply)) > WORKER_CREDENTIAL_HELPER_BODY_MAX_BYTES)
@@ -708,12 +819,16 @@ export async function openWorkerSecrets(
     await requireRun();
     await requireVersion(declaration, version);
     const { protocol, operation } = command;
-    await createVaultInjectionReceiptOffMain(dataRoot, {
-      ...receiptOf(planId, grant),
-      ...{ receiptId, expiresAt, expectedVersion: version },
-      exposureClass: protocol === 'ssh-agent' ? 'mediated-handle' : 'guest-direct-bytes',
-      backendSummary: `credential-helper:${protocol}:${operation}-produced`,
-      injectedAt: new Date().toISOString(),
+    await recordVaultUseDeliveredOffMain(dataRoot, grantedItemOwner(grant), {
+      useIds: [useId],
+      deliveredAt: new Date().toISOString(),
+      deliveryProof: {
+        threadId: scope.threadId,
+        protocol,
+        operation,
+        declarationId,
+        ...(expiresAt ? { valueExpiresAt: expiresAt } : {}),
+      },
     });
     return reply;
   }
@@ -725,17 +840,28 @@ export async function openWorkerSecrets(
     deliverFiles,
     replaceFile,
     delivered: async () => {
-      const injectedAt = new Date().toISOString();
-      for (const receipt of environmentReceipts)
-        await createVaultInjectionReceiptOffMain(dataRoot, { ...receipt, injectedAt });
+      if (environmentUses.length === 0) return;
+      const deliveredAt = new Date().toISOString();
+      for (const item of environmentUses) {
+        await recordVaultUseDeliveredOffMain(dataRoot, item.owner, {
+          useIds: [item.useId],
+          deliveredAt,
+          deliveryProof: {
+            kind: 'runtime-env',
+            envVarName: item.envVarName,
+            packageSnapshotId: snapshotId,
+            threadId,
+          },
+        });
+      }
     },
   };
 }
 
-/** No Worker that runs has a file under this plan. */
+/** No Worker that runs has a file under this use. */
 export const noSuchFile = () =>
   new OperationError(
     'credential_binding_not_found',
-    'No Worker of this conversation has a secret file under this plan.',
+    'No Worker of this conversation has a secret file under this use.',
     404
   );

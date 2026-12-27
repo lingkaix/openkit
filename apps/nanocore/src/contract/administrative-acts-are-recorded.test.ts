@@ -118,6 +118,7 @@ describe('the audit', () => {
       workspaceId,
       referenceId,
       injectionPath: 'gateway-only',
+      destination: 'https://tool.example.test',
     });
     const { grantId } = granted.reply;
     expectOne(granted);

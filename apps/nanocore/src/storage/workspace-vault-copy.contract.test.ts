@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { membershipCopy } from '../auth/membership-copy.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
+import type { WorkerHolderPlace } from '../vault/program-place.js';
 import { vaultCopy } from '../vault/vault-copy.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import { keepCurrentVault } from '../vault/vault-restore-merge.js';
@@ -39,6 +40,13 @@ import { findUnreadableRecords, restoreWorkspaceRecords, WorkspaceCopy } from '.
 const actor = { kind: 'user', id: allocateEntityId('usr') } as const;
 const now = '2026-12-26T12:00:00.000Z';
 const requestId = randomUUID();
+const workerPlace: WorkerHolderPlace = {
+  kind: 'worker',
+  hostId: 'host-primary',
+  receiptStoreId: 'a'.repeat(64),
+  physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000001',
+  sandboxIncarnationId: 'sbx_00000000-0000-7000-8000-000000000001',
+};
 let fixture: StorageFixture;
 beforeEach(() => {
   fixture = createStorageFixture([actor.id]);
@@ -79,8 +87,8 @@ function use(referenceId: string) {
   fixture.workspace
     .prepare(`INSERT INTO vault_use_records
     (use_id, owner_scope, workspace_id, vault_reference_id, material_version, resolving_path, outcome, used_at, holder_kind, holder_place_json, stop_requested_at)
-    VALUES (?, 'workspace', ?, ?, 1, 'grant', 'succeeded', ?, 'worker', '{"place":"example"}', ?)`)
-    .run(id, fixture.workspaceId, referenceId, now, now);
+    VALUES (?, 'workspace', ?, ?, 1, 'grant', 'succeeded', ?, 'worker', ?, ?)`)
+    .run(id, fixture.workspaceId, referenceId, now, JSON.stringify(workerPlace), now);
   return id;
 }
 
@@ -265,7 +273,7 @@ it('combines arrivals, stop requests and proved endings from both histories', as
   const target = capture();
   fixture.workspace
     .prepare(
-      "UPDATE vault_use_records SET stop_requested_at=NULL,delivered_at=?,holder_ended_at=?,holder_end_proof='stopped' WHERE use_id=?"
+      "UPDATE vault_use_records SET stop_requested_at=NULL,delivered_at=?,holder_ended_at=?,holder_end_proof='release' WHERE use_id=?"
     )
     .run(now, now, id);
   const later = use(live.referenceId);
@@ -278,11 +286,11 @@ it('combines arrivals, stop requests and proved endings from both histories', as
       stop_requested_at: now,
       delivered_at: now,
       holder_ended_at: now,
-      holder_end_proof: 'stopped',
+      holder_end_proof: 'release',
     });
     expect(select.get(later)).toMatchObject({
       stop_requested_at: now,
-      holder_place_json: '{"place":"example"}',
+      holder_place_json: JSON.stringify(workerPlace),
     });
   } finally {
     db.close();

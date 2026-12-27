@@ -30,10 +30,6 @@ import { projectSafeValue } from './secret-safe';
 export const settingsKeys = {
   workspace: (workspaceId: string) => ['settings', 'workspace', workspaceId] as const,
   vault: (workspaceId: string) => ['settings', 'vault', workspaceId] as const,
-  vaultInjectionPlans: (workspaceId: string) =>
-    ['settings', 'vault-injection-plans', workspaceId] as const,
-  vaultInjectionReceipts: (workspaceId: string) =>
-    ['settings', 'vault-injection-receipts', workspaceId] as const,
   evidenceBundles: (workspaceId: string) => ['settings', 'evidence-bundles', workspaceId] as const,
   runtimeEvidence: (workspaceId: string) => ['settings', 'runtime-evidence', workspaceId] as const,
   aepSnapshots: (workspaceId: string) => ['settings', 'aep-snapshots', workspaceId] as const,
@@ -232,6 +228,7 @@ export interface ConnectedAppProviderRow {
 
 /** Secret-safe Vault reference metadata exposed to the Settings screen. */
 export interface VaultReferenceRow {
+  peopleMaySee?: boolean;
   referenceId: string;
   secretKind: string;
   currentVersion: number;
@@ -262,21 +259,6 @@ export interface VaultProjection {
   references: VaultReferenceRow[];
   grants: VaultGrantRow[];
   uses: VaultUseRow[];
-}
-
-/** Secret-safe Vault injection-plan metadata exposed to the Settings screen. */
-export interface VaultInjectionPlanRow {
-  planId: string;
-  injectionVisibility: string;
-  expirationBehavior: string;
-  status: string;
-}
-
-/** Secret-safe Vault injection-receipt metadata exposed to the Settings screen. */
-export interface VaultInjectionReceiptRow {
-  receiptId: string;
-  backendSummary: string;
-  revocationStatus: string;
 }
 
 /** Product-safe evidence-bundle summary exposed to Diagnostics. */
@@ -389,6 +371,7 @@ export function projectVault(
 ): VaultProjection {
   return {
     references: references.items.map((reference) => ({
+      ...(reference.peopleMaySee ? { peopleMaySee: true } : {}),
       referenceId: projectSafeValue(reference.referenceId) as string,
       secretKind: projectSafeValue(reference.secretKind) as string,
       currentVersion: reference.currentVersion,
@@ -411,39 +394,6 @@ export function projectVault(
       usedAt: projectSafeValue(use.usedAt) as string,
     })),
   };
-}
-
-/**
- * Projects Workspace Vault injection plans through redaction and an explicit display whitelist.
- *
- * @param plans Workspace injection-plan response.
- * @returns Secret-safe plan rows needed by the Vault screen and nothing else.
- */
-export function projectVaultInjectionPlans(
-  plans: Awaited<ReturnType<CoreClient['operations']['vault.injection-plan-list']>>
-): VaultInjectionPlanRow[] {
-  return plans.items.map((plan) => ({
-    planId: projectSafeValue(plan.planId) as string,
-    injectionVisibility: projectSafeValue(plan.injectionVisibility) as string,
-    expirationBehavior: projectSafeValue(plan.expirationBehavior) as string,
-    status: projectSafeValue(plan.status) as string,
-  }));
-}
-
-/**
- * Projects Workspace Vault injection receipts through redaction and an explicit display whitelist.
- *
- * @param receipts Workspace injection-receipt response.
- * @returns Secret-safe receipt rows needed by the Vault screen and nothing else.
- */
-export function projectVaultInjectionReceipts(
-  receipts: Awaited<ReturnType<CoreClient['operations']['vault.injection-receipt-list']>>
-): VaultInjectionReceiptRow[] {
-  return receipts.items.map((receipt) => ({
-    receiptId: projectSafeValue(receipt.receiptId) as string,
-    backendSummary: projectSafeValue(receipt.backendSummary) as string,
-    revocationStatus: projectSafeValue(receipt.revocationStatus) as string,
-  }));
 }
 
 /**
@@ -1071,44 +1021,6 @@ export function useVault(workspaceId: string | null) {
     },
     enabled: Boolean(workspaceId),
     staleTime: 0,
-  });
-}
-
-/**
- * Loads selected-Workspace Vault injection plans independently of other Vault families.
- *
- * @param workspaceId Active Workspace identity, or null before selection resolves.
- * @returns TanStack query for the injection-plan projection.
- */
-export function useVaultInjectionPlans(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery({
-    queryKey: settingsKeys.vaultInjectionPlans(workspaceId ?? ''),
-    queryFn: async () =>
-      projectVaultInjectionPlans(
-        await client.operations['vault.injection-plan-list']({ workspaceId: workspaceId as string })
-      ),
-    enabled: Boolean(workspaceId),
-  });
-}
-
-/**
- * Loads selected-Workspace Vault injection receipts independently of other Vault families.
- *
- * @param workspaceId Active Workspace identity, or null before selection resolves.
- * @returns TanStack query for the injection-receipt projection.
- */
-export function useVaultInjectionReceipts(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery({
-    queryKey: settingsKeys.vaultInjectionReceipts(workspaceId ?? ''),
-    queryFn: async () =>
-      projectVaultInjectionReceipts(
-        await client.operations['vault.injection-receipt-list']({
-          workspaceId: workspaceId as string,
-        })
-      ),
-    enabled: Boolean(workspaceId),
   });
 }
 

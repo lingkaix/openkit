@@ -7,7 +7,6 @@ import {
   VaultGrantRequestTermsSchema,
   VaultGrantRequestViewSchema,
 } from './vault-grant-requests.js';
-import { VAULT_OPERATION_DEFINITIONS } from './vault-operations.js';
 
 const terms = {
   referenceId: allocateEntityId('vault'),
@@ -103,14 +102,6 @@ describe('descriptive grant request readers', () => {
         terms: { ...terms, additionalAuthority: true },
       }).success
     ).toBe(false);
-    for (const operation of [
-      'vault.server-mcp-injection-plan-list',
-      'vault.server-mcp-injection-receipt-list',
-    ] as const) {
-      const schema = VAULT_OPERATION_DEFINITIONS[operation].outputSchema;
-      expect(schema.parse({ items: [], displayHint: 'inert fixture' })).toEqual({ items: [] });
-      expect(schema.safeParse({ items: 'unsupported' }).success).toBe(false);
-    }
   });
   it('accepts canonical references for both supported scopes and rejects a wrong entity kind', () => {
     expect(

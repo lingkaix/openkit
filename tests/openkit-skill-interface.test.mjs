@@ -43,11 +43,9 @@ test('Vault credential lifecycle forwards only admitted references through the u
     const input = {
       workspaceId: protocol.allocateEntityId('ws'),
       bindingThreadId: protocol.allocateEntityId('th'),
-      planId: randomUUID(),
+      useId: protocol.allocateEntityId('vu'),
       requestId: randomUUID(),
-      ...(id === 'vault.binding-deliver'
-        ? { receiptId: randomUUID(), materialVersion: 1 }
-        : { expectedReceiptId: randomUUID() }),
+      ...(id === 'vault.binding-deliver' ? { materialVersion: 1 } : {}),
       ...(id === 'vault.binding-replace' ? { materialVersion: 2 } : {}),
     };
     assert.deepEqual(operation.inputSchema.parse(input), input);
@@ -67,15 +65,13 @@ test('Vault credential lifecycle forwards only admitted references through the u
     const result =
       id === 'vault.binding-revoke'
         ? {
-            planId: input.planId,
-            receiptId: input.expectedReceiptId,
+            useId: input.useId,
             state: 'removed',
             fenceRef: null,
           }
         : {
             declarationId: randomUUID(),
-            planId: input.planId,
-            receiptId: input.receiptId ?? input.expectedReceiptId,
+            useId: input.useId,
             materialVersion: id === 'vault.binding-replace' ? 2 : 1,
             access: 'read-only',
             realizedProtection: {
@@ -696,6 +692,9 @@ test('one catalog covers the checked App API and public Core projection', async 
       'token.create',
       'token.rotate',
       'user.registration-invite',
+      'vault.secret-reveal',
+      'vault.user-secret-emergency-revoke',
+      'vault.user-secret-reveal',
       'workspace.archive-download',
       'workspace.backup-download',
     ]
@@ -739,6 +738,8 @@ test('one catalog covers the checked App API and public Core projection', async 
     'app-api:knowledge.package.import',
     'app-api:mcp.oauth-approve',
     'app-api:mcp.oauth-preview',
+    'app-api:vault.secret-reveal',
+    'app-api:vault.user-secret-reveal',
     'core-projection:meta',
     'core-projection:subscribeTurnEvents',
     'core-projection:subscribeWorkspaceTurnOutcomes',
@@ -909,20 +910,24 @@ test('one catalog covers the checked App API and public Core projection', async 
     }
     if (Object.hasOwn(appSchemas.OPERATION_DEFINITIONS, entry.id)) {
       const definition = appSchemas.OPERATION_DEFINITIONS[entry.id];
-      const { destination, ...sharedShape } = entry.inputSchema.shape;
+      const addedDestination =
+        Object.hasOwn(entry.inputSchema.shape, 'destination') &&
+        !Object.hasOwn(definition.inputSchema.shape, 'destination');
       const namedSecretSink =
         definition.returnsOneTimeSecret && !appSchemas.operationUsesBootstrapSecret(definition);
       assert.equal(
-        Boolean(destination),
+        addedDestination,
         namedSecretSink,
         `${entry.id} adds a local destination only for named secret delivery`
       );
-      const localFields =
-        definition.binding === 'streaming'
+      const localFields = [
+        ...(addedDestination ? ['destination'] : []),
+        ...(definition.binding === 'streaming'
           ? [entry.id.endsWith('download') ? 'destinationPath' : 'sourcePath']
-          : [];
+          : []),
+      ];
       assert.deepEqual(
-        Object.keys(sharedShape).sort(),
+        Object.keys(entry.inputSchema.shape).sort(),
         [...Object.keys(definition.inputSchema.shape), ...localFields].sort(),
         `${entry.id} CLI view may add only its retained stream's local-file selector`
       );
@@ -1106,8 +1111,6 @@ test('one catalog covers the checked App API and public Core projection', async 
       'vault.server-mcp-grant-list',
       'vault.server-mcp-grant-narrow',
       'vault.server-mcp-grant-revoke',
-      'vault.server-mcp-injection-plan-list',
-      'vault.server-mcp-injection-receipt-list',
       'vault.server-mcp-reference-list',
       'vault.server-mcp-secret-create',
       'vault.server-mcp-secret-revoke',

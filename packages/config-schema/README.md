@@ -2,6 +2,8 @@
 
 `@openkit/config-schema` has the schemas of the files that people write to configure OpenKit, and of some records that are built from them. NanoCore loads, checks and changes these files; [the configuration manual](../../skills/openkit-ops/references/nanocore-data-root-config.en.md) tells an operator how to use them.
 
+A restriction on Vault administration also covers item reads, writes, showing and withdrawal. A restriction of `vault.read` MUST also restrict `vault.reveal`. Both implications are one way.
+
 ## Contents
 
 - **Configuration files:** `server.ts` (`server.jsonc`), `gateway.ts` (`gateway.jsonc`), `model-catalog.ts`, `provider.ts`, `agent.ts`, `internal-role.ts`, `workspace.ts` and `user.ts`. Some have parts in files of their own: `security.ts`, `knowledge-maintenance.ts`, `knowledge-mounts.ts`, `provider-access-shapes.ts`, `provider-subscription.ts`, `source-catalog.ts`.

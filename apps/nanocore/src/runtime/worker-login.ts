@@ -6,7 +6,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { isCanonicalUserActiveOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -27,20 +26,17 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { type AbsoluteMonotonicDeadline, hasRemainingTime } from '../storage/core-write-time.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
+import type { WorkerHolderPlace } from '../vault/program-place.js';
+import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';
 import { HarnessLoginObservationsSchema } from '../vault/vault-native-codecs.js';
 import {
-  createVaultInjectionPlanOffMain,
-  createVaultInjectionReceiptOffMain,
   findVaultReferenceOffMain,
   getVaultGrantOffMain,
-  getVaultInjectionReceiptOffMain,
-  getVaultPlanSupplyOffMain,
+  getVaultUseRecordOffMain,
   hasOpenStopRequestForLaunchOffMain,
-  listVaultUseRecordsOffMain,
+  listVaultSharesOffMain,
   observeVaultLoginOffMain,
 } from '../vault/vault-storage.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 import { isTargetIssuedEffectAuthority } from '../workspace/workspace-import-authority.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import type { WorkerToolPorts } from './worker-tools.js';
@@ -112,6 +108,8 @@ export interface WorkerLoginRun {
   readonly turnSequence: number;
   /** The original time limit of the Turn. No login goes out after it. */
   readonly deadline: AbsoluteMonotonicDeadline;
+  /** Durable Worker Sandbox identity recorded on each claimed login use. */
+  readonly holderPlace?: WorkerHolderPlace | undefined;
   /** Adds a credential to those that may not appear in anything that the run leaves behind. */
   readonly keepSecret: (secret: string) => void;
 }
@@ -137,16 +135,22 @@ function loginOf(environment: AgentEnvironmentPackage) {
   return {
     grantId: grant.id,
     referenceId: grant.vaultRefId,
-    planId: `plan_${environment.snapshotId}_${declaration.id}`,
-    receiptId: `receipt_${environment.snapshotId}_${declaration.id}`,
+    declarationId: declaration.id,
   };
 }
 type DeclaredLogin = NonNullable<ReturnType<typeof loginOf>>;
 
+/** Process-local pinned login version fixed at Worker start (`planWorkerLogin`) for one snapshot. */
+const plannedLoginVersions = new Map<
+  string,
+  { readonly grantId: string; readonly version: number; readonly ownerId: string }
+>();
+const plannedLoginKey = (dataRoot: string, snapshotId: string) => `${dataRoot}\0${snapshotId}`;
+
 /** The grant of the Workspace and the login of its owner, when this Worker may have them now. */
 async function requireCurrent(
   dataRoot: string,
-  { agent, scope: { workspaceId, launchId } }: AgentEnvironmentPackage,
+  { agent, scope: { workspaceId, launchId, triggerActor } }: AgentEnvironmentPackage,
   { grantId, referenceId }: DeclaredLogin
 ) {
   const grant = await getVaultGrantOffMain(
@@ -177,7 +181,14 @@ async function requireCurrent(
     reference.secretKind !== 'codex-auth-json' ||
     reference.login.provider !== 'codex' ||
     reference.login.quarantined ||
-    !(await isCanonicalUserActiveOffMain(dataRoot, reference.userId))
+    !grant.shareId ||
+    !(await listVaultSharesOffMain(dataRoot, reference.userId, workspaceId)).some(
+      (share) =>
+        share.shareId === grant.shareId &&
+        share.referenceId === referenceId &&
+        share.status === 'active' &&
+        (share.audience === 'workspace' || responsibleUserIdForActor(triggerActor) === share.userId)
+    )
   )
     throw new Error('The login of a Worker or its grant is not current.');
   return {
@@ -281,17 +292,11 @@ export async function planWorkerLogin(
       }
     );
   }
-  const { grant } = await requireCurrent(dataRoot, environment, declared);
-  await createVaultInjectionPlanOffMain(dataRoot, {
-    planId: declared.planId,
+  const { grant, version, ownerId } = await requireCurrent(dataRoot, environment, declared);
+  plannedLoginVersions.set(plannedLoginKey(dataRoot, environment.snapshotId), {
     grantId: grant.grantId,
-    grantOwner: { ownerScope: 'workspace', workspaceId: environment.scope.workspaceId },
-    packageSnapshotId: environment.snapshotId,
-    injectionVisibility: 'runtime-token',
-    expirationBehavior: grant.expiresAt ? `expires-at:${grant.expiresAt}` : 'grant-lifetime',
-    revocationBehavior: 'fence-native-login',
-    redactionRule: 'exact-resolved-material',
-    backendCapabilityRequirement: 'runtime-token:codex-login',
+    version,
+    ownerId,
   });
 }
 
@@ -352,10 +357,10 @@ export function createWorkerLogin(
       )
     )
       throw new Error('A login was asked for outside its run.');
-    const supply = await getVaultPlanSupplyOffMain(dataRoot, declared.planId);
-    if (supply?.plan.status !== 'active' || supply.plan.grantId !== declared.grantId)
+    const planned = plannedLoginVersions.get(plannedLoginKey(dataRoot, environment.snapshotId));
+    if (!planned || planned.grantId !== declared.grantId)
       throw new Error('A login was asked for that the start of the Worker did not plan.');
-    return { environment, run, declared, version: supply.materialVersion };
+    return { environment, run, declared, version: planned.version, ownerId: planned.ownerId };
   }
   type Caller = Awaited<ReturnType<typeof callerOf>>;
 
@@ -422,27 +427,35 @@ export function createWorkerLogin(
       id: environment.agent.agentId,
       responsibleUserId: responsibleUserIdForActor(triggerActor),
     };
-    const { login, material } = await whileAuthorized(caller, async () => {
+    const { login, material, useId } = await whileAuthorized(caller, async () => {
       if (await hasOpenStopRequestForLaunchOffMain(dataRoot, { workspaceId, launchId }))
         throw new Error('The Worker was asked to stop.');
       const planned = await plannedLogin(caller);
-      const material = readMaterial(
-        vaultSecretMaterialToString(
-          await createVaultUseAuditedBackend({
-            backend: vault.backend(),
-            db: { dataRoot, scope: 'workspace', workspaceId },
-            ownerScope: 'workspace',
-            workspaceId,
-            actor: workerActor,
-            ...(delegatedBy === undefined ? {} : { delegatedBy }),
-            resolvingPath: 'grant',
-            grantId: declared.grantId,
-            planId: declared.planId,
-            launchId,
-          }).resolve({ referenceId: declared.referenceId, version, reference: planned.reference })
-        )
-      );
-      return { login: planned.login, material };
+      const claimed = await claimVaultValue({
+        dataRoot,
+        backend: vault.backend(),
+        owner: { ownerScope: 'user', userId: planned.ownerId },
+        consumerWorkspaceId: workspaceId,
+        grantOwnerScope: 'workspace',
+        referenceId: declared.referenceId,
+        expectedVersion: version,
+        resolvingPath: 'grant',
+        grantId: declared.grantId,
+        injectionPath: 'runtime-token',
+        target: declared.declarationId,
+        agentId: environment.agent.agentId,
+        launchId,
+        responsibleUserId: responsibleUserIdForActor(triggerActor) ?? null,
+        holderKind: 'worker',
+        holderId: run.attemptId,
+        holderPlace: run.holderPlace ?? null,
+        actor: workerActor,
+        ...(delegatedBy === undefined ? {} : { delegatedBy }),
+      });
+      const text = claimed.value.toString('utf8');
+      claimed.value.fill(0);
+      const material = readMaterial(text);
+      return { login: planned.login, material, useId: claimed.use.useId };
     });
     if (material.account_id !== login.accountId)
       throw new Error('A stored login belongs to another account.');
@@ -457,45 +470,55 @@ export function createWorkerLogin(
       accessToken: material.access_token,
       accountId: login.accountId,
       planType: null,
-      receiptId: declared.receiptId,
+      receiptId: useId,
       materialGeneration: version,
     };
   }
 
   /** Records that the login arrived. A repeated report changes nothing. */
-  async function complete({ environment, run, declared, version }: Caller): Promise<void> {
-    if (await getVaultInjectionReceiptOffMain(dataRoot, declared.receiptId)) return;
-    const { workspaceId, launchId } = environment.scope;
-    const owner = { ownerScope: 'workspace', workspaceId } as const;
-    const [opened, grant] = await Promise.all([
-      listVaultUseRecordsOffMain(dataRoot, owner, {
-        planId: declared.planId,
-        outcome: 'succeeded',
-      }),
-      getVaultGrantOffMain(dataRoot, owner, declared.grantId),
-    ]);
-    if (opened.length === 0 || !grant)
+  async function complete(
+    { environment, run, declared, version, ownerId }: Caller,
+    useId: string
+  ): Promise<void> {
+    const owner = { ownerScope: 'user', userId: ownerId } as const;
+    const use = await getVaultUseRecordOffMain(dataRoot, owner, useId);
+    if (
+      !use ||
+      use.outcome !== 'succeeded' ||
+      use.grantId !== declared.grantId ||
+      use.launchId !== environment.scope.launchId ||
+      use.vaultReferenceId !== declared.referenceId ||
+      use.materialVersion !== version
+    )
       throw new Error('A Worker reports a login that Core did not open for it.');
-    await createVaultInjectionReceiptOffMain(dataRoot, {
-      receiptId: declared.receiptId,
-      planId: declared.planId,
-      grantId: declared.grantId,
-      launchId,
-      attemptId: run.attemptId,
-      exposureClass: 'guest-direct-bytes',
-      backendSummary: 'runtime-token:codex-login',
-      injectedAt: new Date().toISOString(),
-      expiresAt: grant.expiresAt,
-      revocationStatus: 'active',
-      expectedVersion: version,
+    if (use.deliveredAt !== null) return;
+    await recordVaultUseDeliveredOffMain(dataRoot, owner, {
+      useIds: [use.useId],
+      deliveredAt: new Date().toISOString(),
+      deliveryProof: {
+        kind: 'codex-login',
+        attemptId: run.attemptId,
+        harnessHandleId: run.harnessHandleId,
+      },
     });
   }
 
   async function observe(
     caller: Caller,
+    useId: string,
     observation: Extract<LoginRequest, { kind: 'observe' }>['observation']
   ): Promise<void> {
-    if (!(await getVaultInjectionReceiptOffMain(dataRoot, caller.declared.receiptId)))
+    const owner = { ownerScope: 'user', userId: caller.ownerId } as const;
+    const use = await getVaultUseRecordOffMain(dataRoot, owner, useId);
+    if (
+      !use ||
+      use.outcome !== 'succeeded' ||
+      use.deliveredAt === null ||
+      use.grantId !== caller.declared.grantId ||
+      use.launchId !== caller.environment.scope.launchId ||
+      use.vaultReferenceId !== caller.declared.referenceId ||
+      use.materialVersion !== caller.version
+    )
       throw new Error('A Worker reports about a login that it did not receive.');
     const { login, ownerId } = await plannedLogin(caller);
     const now = new Date().toISOString();
@@ -532,14 +555,10 @@ export function createWorkerLogin(
               return c.json(await acquire(c, request));
             }
             const caller = await callerOf(c, request);
-            if (
-              request.receiptId !== caller.declared.receiptId ||
-              request.materialGeneration !== caller.version
-            )
-              return refuse(c);
+            if (request.materialGeneration !== caller.version) return refuse(c);
             await (request.kind === 'complete'
-              ? complete(caller)
-              : observe(caller, request.observation));
+              ? complete(caller, request.receiptId)
+              : observe(caller, request.receiptId, request.observation));
             return c.body(null, 204);
           } catch (error) {
             logRedactedErrorCause('worker.login.refused', error, { kind: request.kind });

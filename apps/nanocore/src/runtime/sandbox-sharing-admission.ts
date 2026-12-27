@@ -45,7 +45,11 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
-import { listVaultGrantsOffMain, listVaultReferencesOffMain } from '../vault/vault-storage.js';
+import {
+  getGrantedReferenceOffMain,
+  listVaultGrantsOffMain,
+  listVaultReferencesOffMain,
+} from '../vault/vault-storage.js';
 import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-servers.js';
 import {
   type OpenExecutionSandboxSummary,
@@ -922,7 +926,7 @@ async function projectLiveServerPolicyToolDecisions(input: {
 interface SharedEvaluationContext {
   readonly audiencesByThread: ReadonlyMap<string, ThreadAudience>;
   readonly workspaceGrants: readonly VaultGrantRecord[];
-  readonly workspaceReferencesById: ReadonlyMap<string, VaultReferenceRecord>;
+  readonly workspaceReferencesByGrantId: ReadonlyMap<string, VaultReferenceRecord>;
   readonly serverGrants: readonly VaultGrantRecord[];
   readonly serverReferencesById: ReadonlyMap<string, VaultReferenceRecord>;
   readonly serverPolicy: PolicyDocumentV1;
@@ -1000,12 +1004,14 @@ function projectLiveTeamToolAccess(input: {
     const refs =
       scope === 'server'
         ? input.context.serverReferencesById
-        : input.context.workspaceReferencesById;
+        : input.context.workspaceReferencesByGrantId;
     const grantsById = new Map(grants.map((g) => [g.grantId, g]));
     const bindings = [...live.credentialBindings]
       .map((binding) => {
         const grant = grantsById.get(binding.vaultGrantId);
-        const ref = grant ? refs.get(grant.vaultReferenceId) : undefined;
+        const ref = grant
+          ? refs.get(scope === 'server' ? grant.vaultReferenceId : grant.grantId)
+          : undefined;
         const allowedOps = input.mayUseVault
           ? TOOL_SERVER_OPERATIONS.filter(
               (operation) =>
@@ -1131,7 +1137,7 @@ async function evaluateWorkerReachInSnapshot(input: {
   const reachableWorkspaceVaultGrants = mayUseVault
     ? context.workspaceGrants
         .flatMap((grant) => {
-          const reference = context.workspaceReferencesById.get(grant.vaultReferenceId);
+          const reference = context.workspaceReferencesByGrantId.get(grant.grantId);
           if (reference?.status !== 'active') return [];
           if (grant.targetLaunchId !== null && grant.targetLaunchId !== worker.launchId) return [];
           const allowed = grant.allowedInjectionPaths.flatMap((injectionPath) =>
@@ -1418,6 +1424,17 @@ async function loadSharedContext(input: {
       (settled[7] as PromiseFulfilledResult<readonly (readonly [string, boolean])[]>).value,
     ];
 
+    // Only Workers of the same responsible person can share. Two grants on one item can name different consents.
+    const person = responsibleUserIdForActor(workers[0]!.admission!.triggerActor) ?? null;
+    const local = new Map(workspaceReferences.map((ref) => [ref.referenceId, ref]));
+    const workspaceReferencesByGrantId = new Map<string, VaultReferenceRecord>();
+    for (const grant of workspaceGrants) {
+      const reference =
+        grant.shareId || grant.referenceUserId
+          ? await getGrantedReferenceOffMain(owner.dataRoot, grant, person)
+          : local.get(grant.vaultReferenceId);
+      if (reference) workspaceReferencesByGrantId.set(grant.grantId, reference);
+    }
     const audiencesByThread = new Map<string, ThreadAudience>();
     for (const [id, audience] of audiences) {
       if (audience) audiencesByThread.set(id, audience);
@@ -1425,7 +1442,7 @@ async function loadSharedContext(input: {
     return {
       audiencesByThread,
       workspaceGrants,
-      workspaceReferencesById: new Map(workspaceReferences.map((ref) => [ref.referenceId, ref])),
+      workspaceReferencesByGrantId,
       serverGrants,
       serverReferencesById: new Map(serverReferences.map((ref) => [ref.referenceId, ref])),
       serverPolicy,

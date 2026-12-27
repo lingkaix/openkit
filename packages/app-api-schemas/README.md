@@ -4,7 +4,7 @@
 
 Connector operations accept a signed-in session. NanoCore checks current administrator authority.
 
-Vault operations report lock state, references and use history without a backend identifier. A Workspace withdrawal lists earlier backups. The owner or an administrator can confirm a restore with `workspace.restore-confirm`.
+Only the confirmed personal and Workspace reveal operations return fields for one display. Personal consent is identified by shareId on Workspace grants and their requested terms. Vault operations report lock state, references and use history without a backend identifier. Withdrawal previews and results report `shownToPerson` for a successful display. The person is never counted as a Worker or program. A Workspace withdrawal lists earlier backups. The owner or an administrator can confirm a restore with `workspace.restore-confirm`.
 
 ## Boundaries
 

@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
 import {
@@ -12,6 +13,7 @@ import {
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  accepted,
   completeTurn,
   endOfTask,
   seedWorkers,
@@ -66,8 +68,10 @@ const call = (
     person.session,
     input.requestId ?? randomUUID()
   );
-const plansOf = async (core: Core) => ok(await call(core, 'vault.injection-plan-list')).items;
-const receiptsOf = async (core: Core) => ok(await call(core, 'vault.injection-receipt-list')).items;
+const usesOf = async (core: Core) =>
+  ok(await call(core, 'vault.use-list')).vaultUseRecords as Array<Record<string, unknown>>;
+const deliveredUsesOf = async (core: Core) =>
+  (await usesOf(core)).filter((use) => use.outcome === 'succeeded' && use.deliveredAt !== null);
 const auditOf = async (core: Core, operation: string) =>
   ok(await call(core, 'audit.workspace-list'))
     .auditEvents.filter(({ action }: { action: string }) => action === operation)
@@ -79,12 +83,12 @@ async function workerAtWork(
   from: WorkerSeed = seed
 ) {
   const worker = await workerWithSecretAtWork(from, secrets.get(path)!);
-  const [{ planId, receiptId }] = await receiptsOf(worker.core);
-  const use = { bindingThreadId: worker.task.threadId, planId };
+  const [{ useId }] = (await deliveredUsesOf(worker.core)) as [{ useId: string }];
+  const use = { bindingThreadId: worker.task.threadId, useId };
   return {
     ...worker,
-    revocation: { ...use, expectedReceiptId: receiptId, requestId: randomUUID() },
-    delivery: { ...use, receiptId, materialVersion: 1, requestId: randomUUID() },
+    revocation: { ...use, requestId: randomUUID() },
+    delivery: { ...use, materialVersion: 1, requestId: randomUUID() },
   };
 }
 
@@ -94,7 +98,7 @@ describe('a secret that a person takes back from one Worker', () => {
     async (path) => {
       const { core, host, task, revocation } = await workerAtWork(path);
       const { workspaceId, owner } = seed.team;
-      const { planId, expectedReceiptId: receiptId } = revocation;
+      const { useId } = revocation;
       const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
       const turnHolder = {
         turns: [{ threadId: task.threadId, turnId: task.turnId }],
@@ -102,8 +106,7 @@ describe('a secret that a person takes back from one Worker', () => {
         complete: true,
       };
       expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual({
-        planId,
-        receiptId,
+        useId,
         state: 'removed',
         fenceRef: null,
         stoppedTurns: turnHolder,
@@ -114,10 +117,7 @@ describe('a secret that a person takes back from one Worker', () => {
         status: 'interrupted',
         error: { code: 'credential_withdrawn' },
       });
-      expect(await receiptsOf(core)).toMatchObject([
-        { receiptId, revocationStatus: 'stale-session' },
-      ]);
-      expect(await plansOf(core)).toMatchObject([{ planId, status: 'revoked' }]);
+      expect(await deliveredUsesOf(core)).toMatchObject([{ useId, holderEndProof: 'release' }]);
       expect(await auditOf(core, 'vault.binding-revoke')).toEqual([['succeeded', REMOVED]]);
       expect(await auditOf(core, 'vault.holders-stopped')).toContainEqual([
         'succeeded',
@@ -125,8 +125,7 @@ describe('a secret that a person takes back from one Worker', () => {
       ]);
       // The same request again asks for the same proof.
       expect(ok(await call(core, 'vault.binding-revoke', revocation))).toEqual({
-        planId,
-        receiptId,
+        useId,
         state: 'removed',
         fenceRef: null,
         stoppedTurns: emptyHolders,
@@ -136,20 +135,19 @@ describe('a secret that a person takes back from one Worker', () => {
       host.worker = completeTurn;
       const next = await startTask(core, workspaceId, owner);
       expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
-      expect(await receiptsOf(core)).toContainEqual(
-        expect.objectContaining({ revocationStatus: 'active' })
-      );
+      const afterUses = await deliveredUsesOf(core);
+      expect(afterUses.some((entry) => entry.useId !== useId)).toBe(true);
     },
     120_000
   );
 
-  it('is named by the receipt that counts, also after the Worker is stopped', async () => {
+  it('is named by the use that counts, also after the Worker is stopped', async () => {
     const { core, task, revocation } = await workerAtWork();
     const { referenceId } = secrets.get('runtime-file')!;
     ok(await call(core, 'vault.secret-rotate', { referenceId, material: `${SECRET}-rotated` }));
     const replacement = { ...revocation, materialVersion: 2, requestId: randomUUID() };
-    const { receiptId } = ok(await call(core, 'vault.binding-replace', replacement));
-    const current = { ...revocation, expectedReceiptId: receiptId };
+    const { useId: nextUseId } = ok(await call(core, 'vault.binding-replace', replacement));
+    const current = { ...revocation, useId: nextUseId };
     const refusesTheEarlierOne = async () => {
       const refused = await call(core, 'vault.binding-revoke', revocation);
       expect(refused.status).toBe(409);
@@ -158,8 +156,7 @@ describe('a secret that a person takes back from one Worker', () => {
     await refusesTheEarlierOne();
     const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
     expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual({
-      planId: revocation.planId,
-      receiptId,
+      useId: nextUseId,
       state: 'removed',
       fenceRef: null,
       stoppedTurns: {
@@ -171,8 +168,7 @@ describe('a secret that a person takes back from one Worker', () => {
     });
     await refusesTheEarlierOne();
     expect(ok(await call(core, 'vault.binding-revoke', current))).toEqual({
-      planId: revocation.planId,
-      receiptId,
+      useId: nextUseId,
       state: 'removed',
       fenceRef: null,
       stoppedTurns: emptyHolders,
@@ -185,8 +181,7 @@ describe('a secret that a person takes back from one Worker', () => {
     await host.disconnect();
     const unproved = ok(await call(core, 'vault.binding-revoke', revocation));
     expect(unproved).toEqual({
-      planId: revocation.planId,
-      receiptId: revocation.expectedReceiptId,
+      useId: revocation.useId,
       state: 'stopping',
       fenceRef: null,
       stoppedTurns: { turns: [], hiddenCount: 0, complete: true },
@@ -209,8 +204,7 @@ describe('a secret that a person takes back from one Worker', () => {
     const { core, host, task, revocation, complete } = await workerAtWork();
     const wrong = [
       { ...revocation, bindingThreadId: `thread_${randomUUID()}` },
-      { ...revocation, planId: 'plan_unknown' },
-      { ...revocation, expectedReceiptId: 'receipt_unknown' },
+      { ...revocation, useId: allocateEntityId('vu') },
     ];
     for (const input of wrong)
       expect((await call(core, 'vault.binding-revoke', input)).status, JSON.stringify(input)).toBe(
@@ -219,7 +213,9 @@ describe('a secret that a person takes back from one Worker', () => {
     const { workspaceId } = seed.team;
     const unknown = await core.call('vault.binding-revoke', { workspaceId, ...revocation });
     expect(unknown.status).toBe(401);
-    expect(await receiptsOf(core)).toMatchObject([{ revocationStatus: 'active' }]);
+    expect(await deliveredUsesOf(core)).toMatchObject([
+      { useId: revocation.useId, holderEndedAt: null },
+    ]);
     complete();
     expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('completed');
   });
@@ -236,7 +232,9 @@ describe('a secret that a person takes back from one Worker', () => {
       team,
     });
     expect((await call(core, 'vault.binding-revoke', revocation)).status).toBe(403);
-    expect(await receiptsOf(core)).toMatchObject([{ revocationStatus: 'active' }]);
+    expect(await deliveredUsesOf(core)).toMatchObject([
+      { useId: revocation.useId, holderEndedAt: null },
+    ]);
     complete();
     expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
   });
@@ -253,14 +251,29 @@ describe('a secret that a person takes back from one Worker', () => {
       },
     ]);
     const { workspaceId, owner } = seed.team;
-    host.worker = completeTurn;
+    host.worker = async (turn) => {
+      await turn.start();
+      const reply = await turn.control('credential-helper', {
+        lineage: turn.lineage,
+        declarationId: 'git',
+        request: {
+          protocol: 'git',
+          operation: 'get',
+          attributes: { protocol: 'https', host: 'git.example.test' },
+        },
+      });
+      expect(reply.status).toBe(200);
+      turn.say('The work is done.');
+      accepted(await turn.finish());
+    };
     const task = await startTask(core, workspaceId, owner);
     await workerTurn(host, task);
-    const [{ planId }] = await plansOf(core);
-    const names = { bindingThreadId: task.threadId, planId, requestId: randomUUID() };
+    expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+    const [{ useId }] = (await deliveredUsesOf(core)) as [{ useId: string }];
     const refused = await call(core, 'vault.binding-revoke', {
-      ...names,
-      expectedReceiptId: 'receipt_of_a_program',
+      bindingThreadId: task.threadId,
+      useId,
+      requestId: randomUUID(),
     });
     expect(refused.status).toBe(409);
     expect(refused.body.message).toContain('vault.grant-revoke');
@@ -268,14 +281,14 @@ describe('a secret that a person takes back from one Worker', () => {
 });
 
 describe('the proof that a Worker got a secret', () => {
-  it('is the receipt of the file, and asking for it gives the Worker nothing', async () => {
+  it('is the delivery proof of the file, and asking for it gives the Worker nothing', async () => {
     const { core, host, task, delivery, complete } = await workerAtWork();
-    const { planId, receiptId } = delivery;
+    const { useId } = delivery;
     expect(ok(await call(core, 'vault.binding-deliver', delivery))).toMatchObject({
-      ...{ planId, receiptId, materialVersion: 1, access: 'read-only' },
+      ...{ useId, materialVersion: 1, access: 'read-only' },
       realizedProtection: expect.any(Object),
     });
-    expect(await receiptsOf(core)).toHaveLength(1);
+    expect(await deliveredUsesOf(core)).toHaveLength(1);
     expect(host.unprovedSecretFiles).toBe(0);
     complete();
     expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('completed');
@@ -285,14 +298,16 @@ describe('the proof that a Worker got a secret', () => {
     const { core, delivery, revocation } = await workerAtWork();
     const other = { ...delivery, bindingThreadId: `thread_${randomUUID()}` };
     expect((await call(core, 'vault.binding-deliver', other)).status).toBe(404);
-    for (const input of [
-      { ...delivery, materialVersion: 2 },
-      { ...delivery, receiptId: 'receipt_unknown' },
-    ]) {
-      const refused = await call(core, 'vault.binding-deliver', input);
-      expect(refused.status, JSON.stringify(input)).toBe(409);
-      expect(refused.body.message).toMatch(/when it starts the Worker.*vault\.binding-replace/);
-    }
+    expect(
+      (await call(core, 'vault.binding-deliver', { ...delivery, useId: allocateEntityId('vu') }))
+        .status
+    ).toBe(404);
+    const wrongVersion = await call(core, 'vault.binding-deliver', {
+      ...delivery,
+      materialVersion: 2,
+    });
+    expect(wrongVersion.status).toBe(409);
+    expect(wrongVersion.body.message).toMatch(/when it starts the Worker.*vault\.binding-replace/);
     ok(await call(core, 'vault.binding-revoke', revocation));
     expect((await call(core, 'vault.binding-deliver', delivery)).status).toBe(409);
   });
@@ -301,6 +316,6 @@ describe('the proof that a Worker got a secret', () => {
     const { core, delivery } = await workerAtWork('runtime-env');
     const refused = await call(core, 'vault.binding-deliver', delivery);
     expect(refused.status).toBe(409);
-    expect(refused.body.message).toContain('vault.injection-receipt-list');
+    expect(refused.body.message).toContain('vault.use-list');
   });
 });

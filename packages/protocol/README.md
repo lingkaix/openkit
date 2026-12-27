@@ -6,6 +6,8 @@ What the records mean is defined in [Protocol](../../docs/core/protocol.md) and 
 
 The Vault administration evidence of an older Audit event can include its file backend. New events retain the evidence kind alone. A Workspace restore report names items left without a value and identifies a restore that needs confirmation.
 
+Vault operation metadata distinguishes item writes, showing a value, grant administration and withdrawal for Workspace and personal items.
+
 ## Boundaries
 
 - The Zod schemas are the authority for the exact shape. The JSON Schema files in `generated/` come from them. JSON Schema cannot express every rule between fields, so a consumer that needs full validation uses the Zod schema.

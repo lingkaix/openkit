@@ -389,7 +389,11 @@ const GROUPS: Readonly<Record<string, Write>> = {
       { workspaceId, ...secret },
       administrator.session
     );
-    await call('vault.grant-create', { workspaceId, referenceId }, administrator.session);
+    await call(
+      'vault.grant-create',
+      { workspaceId, referenceId, destination: 'https://tool.example.test' },
+      administrator.session
+    );
     const keep = keeper(kept, administrator);
     keep('vault.reference-list', referenceId);
     keep('vault.grant-list', referenceId);
@@ -399,16 +403,11 @@ const GROUPS: Readonly<Record<string, Write>> = {
     const stored = await call('vault.server-mcp-secret-create', { material }, operator);
     const { grantId } = await call(
       'vault.server-mcp-grant-create',
-      { referenceId: stored.referenceId },
+      { referenceId: stored.referenceId, destination: new URL(upstream.url).origin },
       operator
     );
     ok((await presentCredential(core, operator, upstream, tool, grantId)).reply);
-    for (const operation of [
-      'vault.server-mcp-grant-list',
-      'vault.server-use-list',
-      'vault.server-mcp-injection-plan-list',
-      'vault.server-mcp-injection-receipt-list',
-    ])
+    for (const operation of ['vault.server-mcp-grant-list', 'vault.server-use-list'])
       kept.push({ operation, input: {}, reader: administrator.session, marker: grantId });
     for (const operation of ['permission.server-list', 'audit.server-list'])
       kept.push({

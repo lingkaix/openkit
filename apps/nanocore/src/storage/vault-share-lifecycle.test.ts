@@ -1,0 +1,693 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, expect, it, vi } from 'vitest';
+import { membershipCopy } from '../auth/membership-copy.js';
+import * as turns from '../runtime/execution-turn-storage-ops.js';
+import {
+  openPersonActionCredentials,
+  openToolCredentials,
+} from '../runtime/team-tool-credentials.js';
+import {
+  inspectEarlierSecretsMetadata,
+  readEarlierSecrets,
+} from '../runtime/worker-check-values.js';
+import { openWorkerSecrets, readWorkerSecretSupply } from '../runtime/worker-secrets.js';
+import { findCredentialHolders } from '../vault/credential-holders.js';
+import { actionMcpCapability } from '../vault/server-mcp-authority.js';
+import { claimVaultValue, showVaultValue } from '../vault/vault-claim.js';
+import {
+  advanceVaultReferenceOffMain,
+  createVaultGrantOffMain,
+  createVaultReferenceOffMain,
+  createVaultShareOffMain,
+  editVaultReferenceOffMain,
+  getVaultGrantOffMain,
+  getVaultReferenceOffMain,
+  listVaultSharesOffMain,
+  listVaultUseRecordsOffMain,
+  narrowVaultGrantOffMain,
+  revokeVaultShareOffMain,
+} from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { controlStoreFor } from './control-store.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { restoreWorkspaceRecords } from './workspace-copy.js';
+
+const workerPlace = {
+  kind: 'worker',
+  hostId: 'host-primary',
+  receiptStoreId: 'a'.repeat(64),
+  physicalEpoch: 'hepoch_00000000-0000-7000-8000-000000000001',
+  sandboxIncarnationId: 'sbx_00000000-0000-7000-8000-000000000001',
+} as const;
+const actor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
+const userId = actor.id;
+let fixture: StorageFixture;
+afterEach(async () => {
+  await fixture.close();
+});
+async function setup(expiresAt?: string) {
+  fixture = createStorageFixture([userId]);
+  const { dataRoot, workspaceId } = fixture;
+  fixture.core
+    .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
+    .run(userId, 'Member', randomUUID(), 'active');
+  const vault = createVaultUnlockState({ dataRoot });
+  const backend = await vault.unlock({ masterKey: randomBytes(32) });
+  const owner = { ownerScope: 'user' as const, userId };
+  const workspace = { ownerScope: 'workspace' as const, workspaceId };
+  const add = async (
+    metadata: typeof owner | typeof workspace | { ownerScope: 'server' },
+    login = false,
+    material: string = randomUUID()
+  ) => {
+    const referenceId = allocateEntityId('vault');
+    await backend.store(
+      { referenceId, material, metadata },
+      async (_, sealed) =>
+        (
+          await createVaultReferenceOffMain(dataRoot, {
+            ...metadata,
+            actor,
+            referenceId,
+            secretKind: login ? 'codex-auth-json' : 'api-key',
+            ...(login
+              ? {
+                  login: {
+                    provider: 'codex' as const,
+                    accountId: randomUUID(),
+                    quarantined: false,
+                  },
+                }
+              : {}),
+            ...(expiresAt ? { expiresAt } : {}),
+            displayName: 'Personal',
+            workersMayHold: !login,
+            peopleMaySee: !login,
+            sealed,
+          })
+        ).reference
+    );
+    return referenceId;
+  };
+  const referenceId = await add(owner);
+  const share = () =>
+    createVaultShareOffMain(dataRoot, {
+      userId,
+      workspaceId,
+      referenceId,
+      shareId: randomUUID(),
+      audience: 'own-work',
+      workersMayHold: true,
+    });
+  const grant = (shareId?: string) =>
+    createVaultGrantOffMain(dataRoot, {
+      ...workspace,
+      grantId: allocateEntityId('grant'),
+      vaultReferenceId: referenceId,
+      allowedInjectionPaths: ['runtime-file'],
+      lifetime: 'workspace',
+      ...(shareId ? { shareId } : {}),
+    });
+  const claim = (grantId: string, responsibleUserId = userId) =>
+    claimVaultValue({
+      dataRoot,
+      backend,
+      owner,
+      consumerWorkspaceId: workspaceId,
+      grantOwnerScope: 'workspace',
+      referenceId,
+      resolvingPath: 'grant',
+      grantId,
+      injectionPath: 'runtime-file',
+      target: '/run/item',
+      launchId: 'launch_00000000-0000-7000-8000-000000000001',
+      responsibleUserId,
+      holderKind: 'worker',
+      holderId: 'launch_00000000-0000-7000-8000-000000000001',
+      holderPlace: workerPlace,
+    });
+  return {
+    owner,
+    workspace,
+    referenceId,
+    share,
+    grant,
+    claim,
+    dataRoot,
+    workspaceId,
+    backend,
+    add,
+    vault,
+  };
+}
+
+it('binds a Workspace grant to a single consent and membership across role changes and rejoining', async () => {
+  // A-VLT-34
+  const { share, grant, claim, dataRoot, workspace } = await setup();
+  await expect(grant()).rejects.toThrow();
+  const a = await share();
+  const { grantId } = await grant(a.shareId);
+  await expect(claim(grantId, 'usr_00000000-0000-7000-8000-000000000002')).rejects.toMatchObject({
+    refusalCode: 'audience-mismatch',
+  });
+  fixture.workspace
+    .prepare('UPDATE workspace_members SET revision=revision+1 WHERE user_id=?')
+    .run(userId);
+  await claim(grantId);
+  const replacement = await narrowVaultGrantOffMain(dataRoot, {
+    actor,
+    owner: workspace,
+    grantId,
+    replacementGrantId: allocateEntityId('grant'),
+    constraints: { expiresAt: new Date(Date.now() + 60000).toISOString() },
+  });
+  expect(replacement.grant.shareId).toBe(a.shareId);
+  // Keep the exact joining timestamp. Only membership identity changes on rejoining.
+  fixture.workspace
+    .prepare('UPDATE workspace_members SET membership_id=?, revision=revision+1 WHERE user_id=?')
+    .run(randomUUID(), userId);
+  await expect(claim(replacement.grant.grantId)).rejects.toMatchObject({
+    refusalCode: 'membership-inactive',
+  });
+  await expect(grant(a.shareId)).rejects.toThrow();
+  const b = await share();
+  await claim((await grant(b.shareId)).grantId);
+  fixture.core.prepare("UPDATE users SET status='disabled' WHERE id=?").run(userId);
+  await expect(grant(b.shareId)).rejects.toThrow();
+});
+
+it('requires new consent after restoring a Workspace without readable memberships', async () => {
+  // A-VLT-34, A-POL-35
+  const { workspaceId, share, grant, claim } = await setup();
+  const a = await share();
+  const old = await grant(a.shareId);
+  const ownerUserId = 'usr_00000000-0000-7000-8000-000000000002';
+  fixture.core
+    .prepare('UPDATE workspace_registry SET owner_user_id=? WHERE workspace_id=?')
+    .run(ownerUserId, workspaceId);
+  const store = controlStoreFor(fixture.workspace);
+  const now = new Date().toISOString();
+  restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
+    workspaceId,
+    root: fixture.dataRoot,
+    files: new Set(),
+    replaced: null,
+    ownerUserId,
+    now,
+    restoredBy: { userId: ownerUserId, requestId: randomUUID() },
+    interruptedTurnIds: [],
+  });
+  await expect(claim(old.grantId)).rejects.toMatchObject({ refusalCode: 'membership-inactive' });
+  // Model the accepted invitation with a new membership, retaining the backup's join time.
+  fixture.workspace
+    .prepare(
+      "UPDATE workspace_members SET status='active', removed_at=NULL, membership_id=?, revision=revision+1 WHERE user_id=?"
+    )
+    .run(randomUUID(), userId);
+  await expect(claim(old.grantId)).rejects.toMatchObject({ refusalCode: 'membership-inactive' });
+  await expect(grant(a.shareId)).rejects.toThrow();
+  const b = await share();
+  await claim((await grant(b.shareId)).grantId);
+});
+
+it('orders a User share ending against Worker claims and preserves the evidence of each accepted claim', async () => {
+  // A-VLT-9, A-VLT-34
+  const { share, grant, claim, dataRoot, owner, referenceId } = await setup();
+  const { shareId } = await share();
+  const { grantId } = await grant(shareId);
+  await claim(grantId);
+  const [first, ended, last] = await Promise.allSettled([
+    claim(grantId),
+    revokeVaultShareOffMain(dataRoot, { userId, actor, shareId }),
+    claim(grantId),
+  ]);
+  if (ended.status === 'rejected') throw ended.reason;
+  const uses = (
+    await listVaultUseRecordsOffMain(dataRoot, owner, { vaultReferenceId: referenceId })
+  ).filter((use) => use.outcome === 'succeeded');
+  expect(uses.length).toBe(
+    1 + [first, last].filter((answer) => answer.status === 'fulfilled').length
+  );
+  for (const use of uses) {
+    expect(use.shareId).toBe(shareId);
+    expect(Date.parse(use.usedAt)).toBeLessThanOrEqual(Date.parse(ended.value.endedAt!));
+  }
+  await expect(claim(grantId)).rejects.toMatchObject({ refusalCode: 'share-inactive' });
+});
+
+it('can take back a share with no readable Workspace membership table', async () => {
+  // A-VLT-34
+  const { share, dataRoot } = await setup();
+  const { shareId } = await share();
+  fixture.workspace.exec('ALTER TABLE workspace_members RENAME TO unavailable_members');
+  const ended = await revokeVaultShareOffMain(dataRoot, { userId, actor, shareId });
+  expect(ended.endedAt).toBeTruthy();
+  expect((await listVaultSharesOffMain(dataRoot, userId))[0]?.endedAt).toBe(ended.endedAt);
+});
+
+it('never shows Server items and checks the newest restore of each applicable scope', async () => {
+  // A-VLT-3, A-VLT-30
+  const { add, backend, dataRoot, workspace, workspaceId, owner, referenceId } = await setup();
+  const server = { ownerScope: 'server' } as const;
+  const show = (target: typeof server | typeof workspace | typeof owner, id: string) =>
+    showVaultValue({
+      dataRoot,
+      backend,
+      owner: target,
+      referenceId: id,
+      actor,
+      responsibleUserId: userId,
+      resolvingPath: 'person',
+      recheck: async () => {},
+    });
+  await expect(show(server, await add(server))).rejects.toMatchObject({
+    refusalCode: 'people-may-not-see',
+  });
+  const local = await add(workspace);
+  const restore = fixture.core.prepare(
+    "INSERT INTO vault_restores (restore_id,kind,workspace_id,backup_id,backup_started_at,restored_at,unreadable_owners_json) VALUES (?,?,?,'backup',?,?, '[]')"
+  );
+  const time = new Date().toISOString();
+  restore.run('one', 'workspace', workspaceId, time, time);
+  await expect(show(workspace, local)).rejects.toMatchObject({
+    refusalCode: 'restore-confirmation-required',
+  });
+  await show(owner, referenceId);
+  fixture.core
+    .prepare('UPDATE vault_restores SET confirmed_at=?,confirmed_by_json=?')
+    .run(time, JSON.stringify(actor));
+  await show(workspace, local);
+  restore.run('two', 'whole', null, time, time);
+  await expect(show(owner, referenceId)).rejects.toMatchObject({
+    refusalCode: 'restore-confirmation-required',
+  });
+  await expect(show(workspace, local)).rejects.toMatchObject({
+    refusalCode: 'restore-confirmation-required',
+  });
+});
+
+it('ends the personal grant and consent with the replacement of an expired item', async () => {
+  // A-VLT-32, A-VLT-34
+  const clock = Date.now();
+  const { owner, dataRoot, referenceId, share, grant, claim, backend } = await setup(
+    new Date(clock + 60000).toISOString()
+  );
+  const a = await share();
+  const { grantId } = await grant(a.shareId);
+  const local = await createVaultGrantOffMain(dataRoot, {
+    ...owner,
+    grantId: allocateEntityId('grant'),
+    vaultReferenceId: referenceId,
+    lifetime: 'user',
+    allowedInjectionPaths: ['runtime-file'],
+  });
+  const reference = await getVaultReferenceOffMain(dataRoot, owner, referenceId);
+  const replacedAt = new Date(clock + 61000).toISOString();
+  await backend.rotate({ reference: reference!, material: randomUUID() }, async (version, sealed) =>
+    advanceVaultReferenceOffMain(dataRoot, {
+      actor,
+      owner,
+      referenceId,
+      currentVersion: version,
+      expectedWriterGeneration: 0,
+      sealed,
+      expiresAt: null,
+      now: () => replacedAt,
+    })
+  );
+  expect((await getVaultGrantOffMain(dataRoot, owner, local.grantId))?.endedAt).toBe(replacedAt);
+  expect((await listVaultSharesOffMain(dataRoot, userId))[0]?.endedAt).toBe(replacedAt);
+  await expect(claim(grantId)).rejects.toMatchObject({ refusalCode: 'share-inactive' });
+});
+
+it('distinguishes Core use from showing a value to a person without adding a holder', async () => {
+  // A-VLT-3, A-VLT-13
+  const { owner, referenceId, dataRoot, backend } = await setup();
+  const input = { owner, referenceId, dataRoot, backend, actor, responsibleUserId: userId };
+  const internal = await claimVaultValue({ ...input, resolvingPath: 'admin' });
+  internal.value.fill(0);
+  const inspect = () => findCredentialHolders(dataRoot, { owner, referenceId });
+  const before = await inspect();
+  expect(before.gatewayExposure).toBe(false);
+  expect(before.withValue).not.toHaveProperty('shownToPerson');
+  const show = { ...input, resolvingPath: 'person' as const, recheck: async () => {} };
+  await showVaultValue(show);
+  const after = await inspect();
+  expect(after.gatewayExposure).toBe(false);
+  expect(after.withValue).toMatchObject({ shownToPerson: true, turns: [], hiddenCount: 0 });
+});
+
+it('refuses a holder on a use for a person', async () => {
+  // A-VLT-3
+  const { owner, referenceId, dataRoot, backend } = await setup();
+  await expect(
+    showVaultValue({
+      owner,
+      referenceId,
+      dataRoot,
+      backend,
+      actor,
+      responsibleUserId: userId,
+      resolvingPath: 'person',
+      recheck: async () => {},
+      holderKind: 'program',
+      holderId: 'session',
+    }).then(() => true)
+  ).rejects.toMatchObject({ refusalCode: 'people-may-not-see' });
+  expect(
+    (await findCredentialHolders(dataRoot, { owner, referenceId })).withValue
+  ).not.toHaveProperty('shownToPerson');
+});
+
+it.each(['workspace', 'user'] as const)(
+  'delivers a %s item through the Workspace Worker package and records delivery with the item',
+  async (scope) => {
+    // A-VLT-9, A-VLT-13, A-VLT-34
+    const { owner, workspace, dataRoot, workspaceId, share, referenceId, add, vault } =
+      await setup();
+    const personal = scope === 'user';
+    const item = personal ? referenceId : await add(workspace);
+    const issue = (shareId?: string) =>
+      createVaultGrantOffMain(dataRoot, {
+        ...workspace,
+        grantId: allocateEntityId('grant'),
+        vaultReferenceId: item,
+        lifetime: 'workspace',
+        allowedInjectionPaths: ['runtime-env'],
+        ...(shareId ? { shareId } : {}),
+      });
+    const agentId = 'reporter';
+    const launchId = allocateEntityId('launch');
+    const packageSnapshotId = 'aep_share';
+    const threadId = allocateEntityId('th');
+    const supply = (vaultGrantId: string, responsibleUserId = userId) =>
+      readWorkerSecretSupply(
+        dataRoot,
+        { workspaceId, launchId, packageSnapshotId, responsibleUserId },
+        {
+          id: agentId,
+          sandbox: {
+            credentialDeclarations: [
+              { id: 'report', vaultGrantId, visibility: 'runtime-env', targetEnvVarName: 'REPORT' },
+            ],
+          },
+        } as Parameters<typeof readWorkerSecretSupply>[2],
+        true
+      );
+    const a = personal ? await share() : undefined;
+    const earlier = a && (await issue(a.shareId));
+    if (a) await revokeVaultShareOffMain(dataRoot, { userId, actor, shareId: a.shareId });
+    const b = personal ? await share() : undefined;
+    const { grantId } = await issue(b?.shareId);
+    const open = async (id: string) => {
+      const prepared = await supply(id);
+      return openWorkerSecrets(
+        {
+          dataRoot,
+          vault,
+          runtimeConfig: {
+            current: () => ({
+              openKitConfig: { schemaVersion: 1 },
+              workspaceConfigs: [],
+              agentManifests: [{ id: agentId }],
+            }),
+          } as never,
+        },
+        {
+          snapshotId: packageSnapshotId,
+          scope: {
+            workspaceId,
+            threadId,
+            turnId: allocateEntityId('tu'),
+            launchId,
+            triggerActor: actor,
+          },
+          agent: { agentId },
+          runtime: { session: { reuse: 'never' } },
+          credentials: prepared.credentials,
+        } as never,
+        { workspaceId, triggerActor: actor, serverAdminTokenId: null, credentialRef: null },
+        'att_share',
+        prepared.files,
+        workerPlace
+      );
+    };
+    if (earlier) await expect(open(earlier.grantId).then(() => true)).rejects.toThrow();
+    if (personal) await expect(supply(grantId, allocateEntityId('usr'))).rejects.toThrow();
+    const delivery = await open(grantId);
+    expect(Boolean(delivery.environment.REPORT)).toBe(true);
+    await delivery.delivered();
+    const uses = await listVaultUseRecordsOffMain(dataRoot, personal ? owner : workspace, {
+      grantId,
+      outcome: 'succeeded',
+    });
+    expect(uses).toHaveLength(1);
+    expect(uses[0]).toMatchObject({
+      grantId,
+      shareId: b?.shareId ?? null,
+      consumerWorkspaceId: personal ? workspaceId : null,
+      holderKind: 'worker',
+      launchId,
+      deliveredAt: expect.any(String),
+    });
+    const check = () =>
+      inspectEarlierSecretsMetadata({ dataRoot, vault }, workspaceId, [
+        { launchId, packageSnapshotId },
+      ]);
+    expect(await check()).toMatchObject({ status: 'ok', plans: [{ grantId, referenceId: item }] });
+    if (b) {
+      await revokeVaultShareOffMain(dataRoot, { userId, actor, shareId: b.shareId });
+      await expect(open(grantId).then(() => true)).rejects.toThrow();
+      expect((await check()).status).toBe('gone');
+    }
+  }
+);
+
+it.each(['worker', 'person'] as const)(
+  'uses a default share through the %s gateway without giving the Worker a copy',
+  async (caller) => {
+    // A-VLT-9, A-VLT-33, A-VLT-34
+    const { owner, workspace, workspaceId, referenceId, dataRoot, vault } = await setup();
+    const { shareId } = await createVaultShareOffMain(dataRoot, {
+      userId,
+      workspaceId,
+      referenceId,
+      shareId: randomUUID(),
+      audience: 'own-work',
+      workersMayHold: false,
+    });
+    const scope = { kind: 'workspace' as const, workspaceId };
+    const endpoint = 'https://tool.example.test/mcp';
+    const slot = 'publishing';
+    const serverId = 'reporting';
+    const { grantId } = await createVaultGrantOffMain(dataRoot, {
+      ...workspace,
+      grantId: allocateEntityId('grant'),
+      vaultReferenceId: referenceId,
+      lifetime: 'workspace',
+      shareId,
+      allowedInjectionPaths: ['gateway-only'],
+      destination: 'https://tool.example.test',
+      ...(caller === 'person'
+        ? { targetCapabilityId: actionMcpCapability({ scope, endpoint, slot, serverId }) }
+        : {}),
+    });
+    const credentialBindings = [
+      {
+        slot,
+        vaultGrantId: grantId,
+        sink: { kind: 'header' as const, name: 'X-Report' },
+        presentation: 'raw' as const,
+      },
+    ];
+    const launchId = allocateEntityId('launch');
+    const callId = allocateEntityId('cap');
+    const use = (callerId = userId) =>
+      caller === 'person'
+        ? openPersonActionCredentials(dataRoot, vault, {
+            scope,
+            workspaceId,
+            endpoint,
+            serverId,
+            credentialBindings,
+            callId,
+            operation: 'action.read',
+            actor: { kind: 'user', id: callerId },
+          })
+        : openToolCredentials(dataRoot, vault, {
+            server: {
+              scope: 'workspace',
+              transport: { kind: 'http', endpoint },
+              credentialBindings,
+            } as never,
+            environment: {
+              scope: { workspaceId, launchId },
+              agent: { agentId: 'reporter' },
+            } as never,
+            operation: 'mcp.call-tool',
+            callId,
+            actor: { kind: 'user', id: callerId },
+          });
+    await expect(use(allocateEntityId('usr')).then(() => true)).rejects.toThrow();
+    const opened = await use();
+    expect(Boolean(opened.material?.headers?.['X-Report'])).toBe(true);
+    await opened.check();
+    await opened.delivered();
+    const uses = await listVaultUseRecordsOffMain(dataRoot, owner, {
+      grantId,
+      outcome: 'succeeded',
+    });
+    expect(uses).toHaveLength(1);
+    expect(uses[0]).toMatchObject({
+      shareId,
+      consumerWorkspaceId: workspaceId,
+      capabilityCallId: callId,
+      holderKind: null,
+      injectionPath: 'gateway-only',
+      deliveredAt: expect.any(String),
+    });
+    await revokeVaultShareOffMain(dataRoot, { userId, actor, shareId });
+    await expect(opened.check()).rejects.toThrow();
+    await expect(use().then(() => true)).rejects.toThrow();
+  }
+);
+
+it.each(['Login', 'helper'] as const)(
+  'checks uncollected Worker files after the share for a %s ends',
+  async (kind) => {
+    // A-VLT-13, A-VLT-34. Both paths use runtime-token. Only the helper puts a secret in the Sandbox.
+    const { dataRoot, workspaceId, workspace, owner, add, backend, vault } = await setup();
+    const login = kind === 'Login';
+    const referenceId = await add(owner, login);
+    const { shareId } = await createVaultShareOffMain(dataRoot, {
+      userId,
+      workspaceId,
+      referenceId,
+      shareId: randomUUID(),
+      audience: 'own-work',
+      workersMayHold: !login,
+    });
+    const { grantId } = await createVaultGrantOffMain(dataRoot, {
+      ...workspace,
+      grantId: allocateEntityId('grant'),
+      vaultReferenceId: referenceId,
+      lifetime: 'workspace',
+      shareId,
+      allowedInjectionPaths: ['runtime-token'],
+    });
+    const launchId = allocateEntityId('launch');
+    const claimed = await claimVaultValue({
+      dataRoot,
+      backend,
+      owner,
+      consumerWorkspaceId: workspaceId,
+      grantOwnerScope: 'workspace',
+      referenceId,
+      resolvingPath: 'grant',
+      grantId,
+      injectionPath: 'runtime-token',
+      ...(login ? {} : { helperProtocol: 'kubernetes' as const }),
+      launchId,
+      responsibleUserId: userId,
+      holderKind: 'worker',
+      holderId: launchId,
+      holderPlace: workerPlace,
+    });
+    claimed.value.fill(0);
+    const inspect = () =>
+      inspectEarlierSecretsMetadata({ dataRoot, vault }, workspaceId, [
+        { launchId, packageSnapshotId: 'aep_share' },
+      ]);
+    expect(await inspect()).toMatchObject({
+      status: 'ok',
+      plans: login ? [] : [{ grantId, referenceId }],
+    });
+    await revokeVaultShareOffMain(dataRoot, { userId, actor, shareId });
+    expect(await inspect()).toEqual(
+      login
+        ? { status: 'ok', plans: [] }
+        : { status: 'gone', gone: { grantId, referenceId, canReturn: false } }
+    );
+  }
+);
+
+it('checks the delivery destination independently of permission to show an item to its owner', async () => {
+  // A-VLT-3, A-VLT-33
+  const { owner, referenceId, dataRoot, backend } = await setup();
+  const input = { owner, referenceId, dataRoot, backend, actor, responsibleUserId: userId };
+  const destination = 'https://reports.example.test';
+  await editVaultReferenceOffMain(dataRoot, {
+    owner,
+    actor,
+    referenceId,
+    destinations: [destination],
+  });
+  await showVaultValue({ ...input, resolvingPath: 'person', recheck: async () => {} });
+  await expect(
+    claimVaultValue({ ...input, resolvingPath: 'admin' }).then(() => true)
+  ).rejects.toMatchObject({ refusalCode: 'destination-unsupported-path' });
+});
+
+it('checks the files of an earlier Worker after delivery at an approved Git host', async () => {
+  // A-VLT-30, A-VLT-33
+  const { dataRoot, workspaceId, workspace, backend, vault, add } = await setup();
+  const sample = randomUUID();
+  const referenceId = await add(workspace, false, JSON.stringify({ password: sample }));
+  const helperHost = 'reports.example.test';
+  await editVaultReferenceOffMain(dataRoot, {
+    owner: workspace,
+    actor,
+    referenceId,
+    destinations: [`https://${helperHost}`],
+  });
+  const { grantId } = await createVaultGrantOffMain(dataRoot, {
+    ...workspace,
+    grantId: allocateEntityId('grant'),
+    vaultReferenceId: referenceId,
+    lifetime: 'workspace',
+    allowedInjectionPaths: ['runtime-token'],
+  });
+  const launchId = allocateEntityId('launch');
+  const claimed = await claimVaultValue({
+    dataRoot,
+    backend,
+    owner: workspace,
+    referenceId,
+    resolvingPath: 'grant',
+    grantId,
+    injectionPath: 'runtime-token',
+    helperProtocol: 'git',
+    helperHost,
+    launchId,
+    responsibleUserId: userId,
+    holderKind: 'worker',
+    holderId: launchId,
+    holderPlace: workerPlace,
+  });
+  claimed.value.fill(0);
+
+  // Only the list of uncollected Workers comes from the fixture.
+  const state = vi.spyOn(turns, 'readSandboxCaptureStateOffMain').mockResolvedValueOnce({
+    uncollected: [{ launchId, packageSnapshotId: 'aep_git' }],
+    acceptedGeneration: 0,
+    cursor: null,
+    workspaceLifecycleState: 'active',
+    capture: null,
+  });
+  try {
+    const checks = await readEarlierSecrets(
+      { dataRoot, vault },
+      {
+        workspaceId,
+        storageRef: 'reports',
+        workSlot: 'main',
+      },
+      'Task'
+    );
+    const file = Buffer.from(`report\n${sample}\n`);
+    expect(checks.some((value) => value === sample && file.includes(value))).toBe(true);
+  } finally {
+    state.mockRestore();
+  }
+});

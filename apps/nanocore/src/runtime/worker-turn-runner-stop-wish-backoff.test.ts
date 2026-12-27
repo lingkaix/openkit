@@ -276,6 +276,17 @@ describe('stop-wish watcher backoff and immediate wake', () => {
     vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockImplementation(async () =>
       sandboxOpen ? ([sandbox] as never) : ([] as never)
     );
+    vi.spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain').mockImplementation(
+      async (_root, queries) =>
+        sandboxOpen
+          ? new Map()
+          : new Map(
+              queries.map((q) => [
+                q.key,
+                { proof: 'release' as const, endedAt: new Date().toISOString() },
+              ])
+            )
+    );
     vi.spyOn(vaultStorage, 'clearStopRequestedUsesOffMain').mockImplementation(async () => {
       clearAttempts += 1;
       if (clearAttempts === 1) throw new Error('Workspace DB transiently busy on clear');
@@ -373,6 +384,17 @@ describe('stop-wish watcher backoff and immediate wake', () => {
       });
     vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockImplementation(async () =>
       sandboxOpen ? ([sandbox] as never) : ([] as never)
+    );
+    vi.spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain').mockImplementation(
+      async (_root, queries) =>
+        sandboxOpen
+          ? new Map()
+          : new Map(
+              queries.map((q) => [
+                q.key,
+                { proof: 'release' as const, endedAt: new Date().toISOString() },
+              ])
+            )
     );
     vi.spyOn(vaultStorage, 'clearStopRequestedUsesOffMain').mockImplementation(async () => {
       wishCleared = true;
@@ -488,6 +510,17 @@ describe('stop-wish watcher backoff and immediate wake', () => {
       vi.spyOn(vaultStorage, 'findVaultReferenceOffMain').mockResolvedValue(null);
       vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockImplementation(
         async () => (sandboxOpen ? ([sandbox] as never) : ([] as never))
+      );
+      vi.spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain').mockImplementation(
+        async (_root, queries) =>
+          sandboxOpen
+            ? new Map()
+            : new Map(
+                queries.map((q) => [
+                  q.key,
+                  { proof: 'release' as const, endedAt: new Date().toISOString() },
+                ])
+              )
       );
       vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
       vi.spyOn(executionStorage, 'listUnfinishedWorkerTurnsOffMain').mockResolvedValue({

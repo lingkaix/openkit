@@ -88,7 +88,12 @@ describe('the audit list of a Workspace', () => {
     ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     );

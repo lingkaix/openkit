@@ -3,7 +3,9 @@ import {
   type SubscriptionProviderId,
 } from '@openkit/config-schema';
 import type { ProviderProfile } from '../config/providers-loader.js';
+import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { probeLocalSupply } from '../local-ai/supply.js';
+import { originOfEndpoint } from '../vault/destination.js';
 import {
   gatewayCapabilitiesForProfile,
   isProviderProfileDispatchable,
@@ -52,6 +54,8 @@ export interface ResolvedLLMProviderConfig {
 export interface LiveProviderProfileAuthority {
   /** Effective provider endpoint. */
   readonly baseUrl: string | null;
+  /** Effective normalized provider origin used for destination-list matching. */
+  readonly destination?: string;
   /** Whether dispatch requires an explicit credential. */
   readonly requiresApiKey: boolean;
   /** Configured non-secret credential reference when present. */
@@ -75,6 +79,26 @@ export type RegistryGatewayProviderResolver = (
   registry: ProviderRegistry
 ) => ResolvedLLMProviderConfig | Promise<ResolvedLLMProviderConfig>;
 
+function safeOriginOfEndpoint(endpoint: string | null): string | undefined {
+  if (!endpoint) return undefined;
+  try {
+    return originOfEndpoint(endpoint);
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveStockProviderOrigin(profile: ProviderProfile): string | undefined {
+  const candidates = [readProviderAdapterId(profile), profile.vendor, profile.id].filter(
+    (value): value is string => typeof value === 'string' && value.length > 0
+  );
+  for (const candidate of candidates) {
+    const origin = safeOriginOfEndpoint(officialProviderBaseUrl(candidate));
+    if (origin) return origin;
+  }
+  return undefined;
+}
+
 function resolveProfileBindingFacts(
   profile: ProviderProfile,
   modelId?: string
@@ -91,8 +115,12 @@ function resolveProfileBindingFacts(
   const liveBaseUrl =
     localBackend && modelId ? probeLocalSupply(localBackend.backendId, modelId).baseUrl : null;
 
+  const effectiveBaseUrl = liveBaseUrl ?? profile.baseUrl ?? null;
+  const destination = safeOriginOfEndpoint(effectiveBaseUrl) ?? resolveStockProviderOrigin(profile);
+
   return {
-    baseUrl: liveBaseUrl ?? profile.baseUrl ?? null,
+    baseUrl: effectiveBaseUrl,
+    ...(destination ? { destination } : {}),
     requiresApiKey: localBackend
       ? false
       : isSubscriptionProfile
@@ -128,30 +156,20 @@ export function resolveLiveProviderProfileAuthority(
   return { ok: true, ...binding };
 }
 
-/**
- * Converts a runtime provider profile into the secret-bearing config used by LLM clients.
- *
- * @param profile Provider profile loaded from runtime config.
- * @param credentialResolver Optional secret-ref resolver.
- * @returns Resolved provider config for Gateway dispatch.
- */
-export async function resolveProviderProfileToLLMConfig(
+/** Resolves non-secret provider metadata and capabilities without claiming any Vault value. */
+export function resolveProviderProfileMetadataToLLMConfig(
   profile: ProviderProfile,
-  credentialResolver?: ProviderCredentialResolver,
   modelId?: string
-): Promise<ResolvedLLMProviderConfig> {
+): ResolvedLLMProviderConfig {
   if (!isProviderProfileDispatchable(profile)) {
     throw new Error(`LLM provider is not dispatchable: ${profile.id}`);
   }
-
   const binding = resolveProfileBindingFacts(profile, modelId);
-  const apiKey = await resolveProviderSecretRef(profile, credentialResolver);
-
   return {
     adapterId: binding.isSubscriptionProfile
       ? binding.subscriptionProviderId!
       : readProviderAdapterId(profile),
-    apiKey,
+    apiKey: null,
     baseUrl: binding.baseUrl,
     displayName: profile.displayName,
     gatewayCapabilities: gatewayCapabilitiesForProfile(profile),
@@ -167,5 +185,35 @@ export async function resolveProviderProfileToLLMConfig(
           subscriptionProviderId: binding.subscriptionProviderId!,
         }
       : {}),
+  };
+}
+
+/**
+ * Converts a runtime provider profile into the secret-bearing config used by LLM clients.
+ *
+ * @param profile Provider profile loaded from runtime config.
+ * @param credentialResolver Optional secret-ref resolver.
+ * @returns Resolved provider config for Gateway dispatch.
+ */
+export async function resolveProviderProfileToLLMConfig(
+  profile: ProviderProfile,
+  credentialResolver?: ProviderCredentialResolver,
+  modelId?: string
+): Promise<ResolvedLLMProviderConfig> {
+  const metadata = resolveProviderProfileMetadataToLLMConfig(profile, modelId);
+  const destination = safeOriginOfEndpoint(metadata.baseUrl) ?? resolveStockProviderOrigin(profile);
+  const apiKey = await resolveProviderSecretRef(
+    profile,
+    credentialResolver
+      ? (secretRef, context) =>
+          credentialResolver(secretRef, {
+            ...context,
+            ...(destination ? { destination } : {}),
+          })
+      : undefined
+  );
+  return {
+    ...metadata,
+    apiKey,
   };
 }

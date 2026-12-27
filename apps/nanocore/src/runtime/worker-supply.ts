@@ -1,6 +1,6 @@
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
-import type { Turn } from '@openkit/protocol';
+import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
@@ -177,7 +177,12 @@ export async function readWorkerSupply(
   const { nativeLogMaxBytes } = config.openKitConfig.policy?.workDataCapture ?? {};
   const { files: secretFiles, ...secrets } = await readWorkerSecretSupply(
     dataRoot,
-    { workspaceId, launchId, packageSnapshotId },
+    {
+      workspaceId,
+      launchId,
+      packageSnapshotId,
+      responsibleUserId: responsibleUserIdForActor(turn.triggerActor) ?? null,
+    },
     manifest,
     may.useVault
   );

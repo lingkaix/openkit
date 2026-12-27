@@ -776,6 +776,7 @@ export function authorizeWorkspace(
   workspaceId: string,
   access: PublicOperationAccess & {
     readonly ignoreServerRestrictions?: boolean;
+    readonly vaultCreatorId?: string | null;
     readonly diagnoseOwnedScope?: {
       readonly ownerUserId: string;
       readonly assertAdmitted: () => void;
@@ -802,9 +803,13 @@ export function authorizeWorkspace(
     now
   );
   const serverPolicy = currentServerPolicy(owner, now, access.ignoreServerRestrictions);
+  const scopedInput =
+    access.vaultCreatorId && input.target.kind === 'workspace'
+      ? { ...input, target: { ...input.target, vaultCreatorId: access.vaultCreatorId } }
+      : input;
   try {
     if (
-      evaluateWithClientAuthority(input, client, serverPolicy ? { serverPolicy } : undefined)
+      evaluateWithClientAuthority(scopedInput, client, serverPolicy ? { serverPolicy } : undefined)
         .effect === 'allow'
     )
       return {

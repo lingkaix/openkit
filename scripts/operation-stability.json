@@ -1393,32 +1393,32 @@
     "vault.grant-issue": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:36f4165038865d3982a2798f6e0c95b6d2a08ac64e65bf63fe3526dea2f5f946"
+      "digest": "sha256:4fdca98278e0bbb7681c36439854af8d6cf1a33ae04258cc6cade48cb6500f3a"
     },
     "vault.grant-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5ab96141fe5efe1099ecdb40fd4a38d9a13b962e259c6496c714857c5f459fad"
+      "digest": "sha256:12cf80d9b370882d135246df9119785782aabc92c26fa0df9758ef7b280d9847"
     },
     "vault.grant-narrow": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1782b3a216e29e7bf45d75b0f47b65d7ed75e1c8a26628e23dba040fa0b9bb0b"
+      "digest": "sha256:8eefdb722bacdac3b9966011644af1a0eb94504a2ca2126b4caebb0b10c585aa"
     },
     "vault.grant-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:fe2cec0e8ef2164d3d0286bb3689abc66cb05ce70677defbe8a5cd04302d91d9"
+      "digest": "sha256:e37c71499043dd0a5ea4d56354404183fd5af3095192bd3f8c8b66cdb3cd68fc"
     },
     "vault.grant-request-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e2a50e5e15543c220849203779f9e1242cdb74b43a3135c0c5975a3ac7fbaabb"
+      "digest": "sha256:5389d8cde679f37297bf0a6827ac9049cc786777bbbea2a8cc90d740be869597"
     },
     "vault.grant-revoke": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:71196272bc1107e9bf038e3e67d583f7c194e13ca193f6c92db42ad824ecf022"
+      "digest": "sha256:61a224e67a66622a571215e49058dd02e4645ddf02332ee9630156dbc3541b51"
     },
     "vault.grant-withdraw": {
       "stability": "release-coupled",
@@ -1426,11 +1426,11 @@
     },
     "vault.injection-plan-list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "vault.injection-receipt-list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "vault.lock": {
       "stability": "release-coupled",
@@ -1464,7 +1464,15 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "vault.secret-edit": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "vault.secret-emergency-revoke": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.secret-reveal": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -1479,7 +1487,7 @@
     "vault.server-mcp-grant-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:323eb18d3f4265871c2be0bff786a86ecec25b99ab6a1a249c00fcccd2c26c7e"
+      "digest": "sha256:724ec31a7909d480e25999a1a02c7d0a2ac7227f69b55a3c423a188db03da817"
     },
     "vault.server-mcp-grant-list": {
       "stability": "release-coupled",
@@ -1488,7 +1496,7 @@
     "vault.server-mcp-grant-narrow": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2e16a5700b0d58be38a727391e7e39eb4b71c55f1bd5836dd91bb860e9ccff0f"
+      "digest": "sha256:8af785ae02a3f0174836508d5323cbdd8884044c1ecc7718541c4f0f2c628992"
     },
     "vault.server-mcp-grant-revoke": {
       "stability": "release-coupled",
@@ -1496,21 +1504,21 @@
     },
     "vault.server-mcp-injection-plan-list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "vault.server-mcp-injection-receipt-list": {
       "stability": "release-coupled",
-      "state": "active"
+      "state": "retired"
     },
     "vault.server-mcp-reference-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:cb87c53208ab720a3507992379acd79130889620bf18865ddd3a0a0b9fb6a7ff"
+      "digest": "sha256:9c660bcffa210d381604182b21840f57b353868b2e26786802e66073a33983e4"
     },
     "vault.server-mcp-secret-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7c89e96a6a8009f5eadf6744cbc41875d5dba723e49b20cd61091801783d64f9"
+      "digest": "sha256:e6ab61fb616adf6bc825a572c2be8d351fd0777dc1a1f48b3b5577f08bb40f54"
     },
     "vault.server-mcp-secret-revoke": {
       "stability": "release-coupled",
@@ -1519,9 +1527,21 @@
     "vault.server-mcp-secret-rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:f2f130821aea15cc2f32050e13b55be25e11131873bfbbdbe1f00e23f056073b"
+      "digest": "sha256:650c9b9b31ecc20db049da708298db9f5bc6a9c8ad922bd4ef47b9dcc584c50d"
     },
     "vault.server-use-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.share-create": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.share-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.share-revoke": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -1538,7 +1558,47 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "vault.user-reference-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-secret-create": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-secret-edit": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-secret-emergency-revoke": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-secret-reveal": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-secret-revoke": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-secret-rotate": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-use-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.user-withdrawal-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "vault.withdrawal-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "vault.workspace-share-list": {
       "stability": "release-coupled",
       "state": "active"
     },

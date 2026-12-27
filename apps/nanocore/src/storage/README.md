@@ -31,8 +31,6 @@ The Host compares the files of a Worker with the accepted ones, and `../files/wo
 
 For a whole deployment, `../workspace/data-root-restore-endings.ts` compares the replaced owners before publishing the staged tree. It asks the operator to accept backup access only for owners whose required files or records are demonstrably missing or invalid. A failed inspection stops the command even when the operator supplied acceptance in advance.
 
-`CoreStorageClient.checkpoint` asks the storage worker for a truncating checkpoint of one admitted database after earlier commits. A pinned reader returns an incomplete result without waiting on the storage thread. Only the owner migration of Vault values can finish on an archiving or archived Workspace at unlock. Its generation and freeze checks still apply, and a completed checkpoint precedes removal of the old files there.
-
 ## Rules for files
 
 - Store a path relative to the Data Root. The text of a person can mention an absolute path; no check looks for that.

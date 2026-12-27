@@ -904,8 +904,8 @@ export function wireStorageWorker(
     heldWorkspaceId?: string
   ): T => {
     const owner = entry.readsOwnerOf?.(payload) ?? null;
-    if (target.scope !== 'app' && !entry.readsCore && !entry.readsNanoHost && !owner)
-      return run({});
+    const needsCoreView = Boolean(entry.readsCore && target.scope !== 'core');
+    if (target.scope !== 'app' && !needsCoreView && !entry.readsNanoHost && !owner) return run({});
     if (!configuredRoot) throw new ControlStoreWorkerError('not-open', 'not-committed');
     let nanohostSqlite: Database.Database | null = null;
     let nanohostUnavailable = false;
@@ -947,8 +947,37 @@ export function wireStorageWorker(
       if (innerError) throw innerError.error;
       return nested!.value;
     };
-    if (target.scope !== 'app' && !entry.readsCore && !owner) {
-      return runWithOptionalNanoHost({});
+    const runWithOptionalCore = (baseView: OtherView): T => {
+      if (!needsCoreView) {
+        return runWithOptionalNanoHost(baseView);
+      }
+      const coreSqlite = ensureOpen(
+        'core',
+        coreDbPath(configuredRoot),
+        'core',
+        undefined,
+        'read'
+      ).sqlite;
+      let nested: { readonly value: T } | undefined;
+      let innerError: { readonly error: unknown } | undefined;
+      try {
+        controlStoreFor(coreSqlite).read((coreTx) => {
+          try {
+            nested = { value: runWithOptionalNanoHost({ ...baseView, coreTx }) };
+          } catch (error) {
+            innerError = { error };
+          }
+          return null;
+        });
+      } catch (error) {
+        // After the operation finished, a failure to end the view changes nothing about it.
+        if (!innerError && !nested) throw error;
+      }
+      if (innerError) throw innerError.error;
+      return nested!.value;
+    };
+    if (target.scope !== 'app' && !owner) {
+      return runWithOptionalCore({});
     }
     let otherSqlite: Database.Database | null = null;
     let temporaryHeldRead = false;
@@ -960,46 +989,42 @@ export function wireStorageWorker(
       if (other.generation !== target.generation)
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       otherSqlite = other.sqlite;
-    } else if (owner) {
+    } else {
       field = 'ownerTx';
       if (
-        owner.scope === 'workspace' &&
+        owner!.scope === 'workspace' &&
         heldWorkspaceId !== undefined &&
-        owner.workspaceId === heldWorkspaceId &&
+        owner!.workspaceId === heldWorkspaceId &&
         frozen.get(heldWorkspaceId) === 'held'
       ) {
-        otherSqlite = openHeldWorkspaceForRead(owner.workspaceId);
+        otherSqlite = openHeldWorkspaceForRead(owner!.workspaceId);
         temporaryHeldRead = otherSqlite !== null;
-      } else if (owner.scope === 'workspace') {
-        otherSqlite = openActiveWorkspace(owner.workspaceId, 'read')?.sqlite ?? null;
-      } else if (owner.scope === 'nanohost') {
+      } else if (owner!.scope === 'workspace') {
+        otherSqlite = openActiveWorkspace(owner!.workspaceId, 'read')?.sqlite ?? null;
+      } else if (owner!.scope === 'nanohost') {
         otherSqlite = openNanoHost()?.sqlite ?? null;
       } else {
-        const path = userDbPath(configuredRoot, owner.userId);
-        otherSqlite = ensureOpen(`user:${owner.userId}`, path, 'user', undefined, 'read').sqlite;
+        const path = userDbPath(configuredRoot, owner!.userId);
+        otherSqlite = ensureOpen(`user:${owner!.userId}`, path, 'user', undefined, 'read').sqlite;
       }
-      if (!otherSqlite) return runWithOptionalNanoHost({});
-    } else {
-      field = 'coreTx';
-      otherSqlite = ensureOpen(
-        'core',
-        coreDbPath(configuredRoot),
-        'core',
-        undefined,
-        'read'
-      ).sqlite;
+      if (!otherSqlite) return runWithOptionalCore({});
     }
     let done: { readonly value: T } | undefined;
+    let innerError: { readonly error: unknown } | undefined;
     let postCommitCloseError: unknown;
     let hasPostCommitCloseError = false;
     try {
       controlStoreFor(otherSqlite).read((tx) => {
-        done = { value: runWithOptionalNanoHost({ [field]: tx }) };
+        try {
+          done = { value: runWithOptionalCore({ [field]: tx }) };
+        } catch (error) {
+          innerError = { error };
+        }
         return null;
       });
     } catch (error) {
       // After the operation finished, a failure to end the view changes nothing about it.
-      if (!done) throw error;
+      if (!innerError && !done) throw error;
     } finally {
       if (temporaryHeldRead) {
         try {
@@ -1025,6 +1050,7 @@ export function wireStorageWorker(
         cause: postCommitCloseError,
       });
     }
+    if (innerError) throw innerError.error;
     return done!.value;
   };
 
@@ -1157,31 +1183,34 @@ export function wireStorageWorker(
           )
             throw new ControlStoreWorkerError('invalid-request', 'not-committed');
           stage = 'open';
-          const result = withOtherView(
-            message,
-            prepared,
-            (view) => {
-              const execute = (sqlite: Database.Database, appStage?: string) => {
-                stage = 'execute';
-                return executeRegisteredStorageWrite(
-                  registry,
-                  sqlite,
-                  message.dbKey,
-                  message.scope,
-                  message.generation,
-                  message.op,
-                  message.payload,
-                  {
-                    ...(deadline ? { deadline } : {}),
-                    ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
-                    ...view,
-                    appStage,
-                    replayOnly: message.replayOnly,
-                  },
-                  prepared
-                );
-              };
-              const existing = () => {
+          const executeWithView = (
+            sqlite: Database.Database,
+            view: OtherView,
+            appStage?: string
+          ) => {
+            stage = 'execute';
+            return executeRegisteredStorageWrite(
+              registry,
+              sqlite,
+              message.dbKey,
+              message.scope,
+              message.generation,
+              message.op,
+              message.payload,
+              {
+                ...(deadline ? { deadline } : {}),
+                ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
+                ...view,
+                appStage,
+                replayOnly: message.replayOnly,
+              },
+              prepared
+            );
+          };
+          const result = !prepared.entry.createsApp
+            ? (() => {
+                // Open (and admit/create if needed, e.g. first User DB write recording in Core)
+                // BEFORE opening read-only companion views such as `coreTx`.
                 const entry = ensureOpen(
                   message.dbKey,
                   message.dbPath,
@@ -1190,36 +1219,70 @@ export function wireStorageWorker(
                   accessOf(prepared.entry)
                 );
                 try {
-                  return execute(entry.sqlite);
+                  return withOtherView(
+                    message,
+                    prepared,
+                    (view) => executeWithView(entry.sqlite, view),
+                    needed
+                  );
                 } finally {
                   if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry)
                     openDbs.delete(entry.dbKey);
                 }
-              };
-              if (!prepared.entry.createsApp) return existing();
-              const { expectedPath, subjectId, normalizedGeneration } = resolveOwnedTargetPath(
-                configuredRoot!,
-                message.dbKey,
-                message.dbPath,
-                message.scope,
-                message.generation
+              })()
+            : withOtherView(
+                message,
+                prepared,
+                (view) => {
+                  const execute = (sqlite: Database.Database, appStage?: string) =>
+                    executeWithView(sqlite, view, appStage);
+                  const existing = () => {
+                    const entry = ensureOpen(
+                      message.dbKey,
+                      message.dbPath,
+                      message.scope,
+                      message.generation,
+                      accessOf(prepared.entry)
+                    );
+                    try {
+                      return execute(entry.sqlite);
+                    } finally {
+                      if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry)
+                        openDbs.delete(entry.dbKey);
+                    }
+                  };
+                  const { expectedPath, subjectId, normalizedGeneration } = resolveOwnedTargetPath(
+                    configuredRoot!,
+                    message.dbKey,
+                    message.dbPath,
+                    message.scope,
+                    message.generation
+                  );
+                  if (openDbs.has(message.dbKey)) return existing();
+                  const known = knownFiles.get(message.dbKey);
+                  if (
+                    known &&
+                    known.generation === normalizedGeneration &&
+                    !existsSync(expectedPath)
+                  ) {
+                    throw new ControlStoreWorkerError('replaced', 'not-committed');
+                  }
+                  return withAppPublication(
+                    expectedPath,
+                    subjectId.split(':')[1]!,
+                    existing,
+                    execute,
+                    (fileIdentity) =>
+                      recordKnownFile(
+                        message.dbKey,
+                        expectedPath,
+                        normalizedGeneration,
+                        fileIdentity
+                      )
+                  );
+                },
+                needed
               );
-              if (openDbs.has(message.dbKey)) return existing();
-              const known = knownFiles.get(message.dbKey);
-              if (known && known.generation === normalizedGeneration && !existsSync(expectedPath)) {
-                throw new ControlStoreWorkerError('replaced', 'not-committed');
-              }
-              return withAppPublication(
-                expectedPath,
-                subjectId.split(':')[1]!,
-                existing,
-                execute,
-                (fileIdentity) =>
-                  recordKnownFile(message.dbKey, expectedPath, normalizedGeneration, fileIdentity)
-              );
-            },
-            needed
-          );
           // Execution has durably committed: separate post-commit reply delivery from execution catch.
           postCommittedReply({
             id,

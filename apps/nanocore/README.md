@@ -133,7 +133,7 @@ During whole-deployment restore, `openkit-restore` compares access with the depl
 
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 
-The [Vault](src/vault/README.md) keeps the creator and the first ending of a secret with its reference. The Vault stores the encrypted value with its reference. A Workspace backup keeps encrypted values. Restore preserves known withdrawals and ends every grant. Exports and moves omit values. The first unlock after an upgrade moves values from old files for each available owner. Membership identity changes each time a person joins a Workspace.
+The [Vault](src/vault/README.md) keeps the creator and the first ending of a secret with its reference. The Vault stores the encrypted value with its reference. A Workspace backup keeps encrypted values. Restore preserves known withdrawals and ends every grant. Exports and moves omit values. The first unlock after an upgrade moves values from old files for each available owner. Membership identity changes each time a person joins a Workspace. A personal Vault share names that membership and lives beside the User item. Each Workspace grant names one consent.
 
 ## Change NanoCore
 

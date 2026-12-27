@@ -71,7 +71,12 @@ import {
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { readWorkerSupply } from '../runtime/worker-supply.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
-import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import {
+  createVaultGrantOffMain,
+  createVaultReferenceOffMain,
+  createVaultShareOffMain,
+  revokeVaultShareOffMain,
+} from '../vault/vault-storage.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
@@ -1214,6 +1219,65 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       decision: 'separate-sandbox',
       reason: 'goal-task-not-shared',
     });
+  });
+
+  it('compares grants on shared User items while their consent is active', async () => {
+    // A-SBX-26, A-VLT-34
+    const f = await setupSharingFixture();
+    const { dataRoot, workspaceId } = f.fixture;
+    const { userId } = f;
+    const actor = { kind: 'user' as const, id: userId };
+    const resident = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+    });
+    const candidate = f.makeWorker({ threadId: f.threadB, agentId: 'agent-b', runtimeKind: 'pi' });
+    const admission = () =>
+      evaluateSandboxSharingAdmission({
+        owner: { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId) },
+        candidate,
+        candidateManifest: f.manifest,
+        sandbox: f.makeOpenSandbox(resident),
+        sandboxManifest: f.manifest,
+        openResidents: [resident],
+      });
+    expect((await admission()).decision).toBe('admit');
+    const owner = { ownerScope: 'user' as const, userId };
+    const referenceId = allocateEntityId('vault');
+    await createVaultReferenceOffMain(dataRoot, {
+      ...owner,
+      actor,
+      referenceId,
+      secretKind: 'api-key',
+      displayName: 'Reports',
+      sealed: fixtureMaterial(owner, referenceId, 1),
+    });
+    const { shareId } = await createVaultShareOffMain(dataRoot, {
+      userId,
+      workspaceId,
+      referenceId,
+      shareId: randomUUID(),
+      audience: 'own-work',
+      workersMayHold: false,
+    });
+    await createVaultGrantOffMain(dataRoot, {
+      ownerScope: 'workspace',
+      workspaceId,
+      grantId: allocateEntityId('grant'),
+      shareId,
+      vaultReferenceId: referenceId,
+      allowedInjectionPaths: ['gateway-only'],
+      targetAgentId: 'agent-a',
+      lifetime: 'workspace',
+      destination: 'https://tool.example.test',
+    });
+    expect(await admission()).toMatchObject({
+      decision: 'separate-sandbox',
+      reason: 'live-reach-mismatch',
+    });
+    await revokeVaultShareOffMain(dataRoot, { userId, actor, shareId });
+    expect((await admission()).decision).toBe('admit');
   });
 
   it('compares live Team Tool servers and per-operation Workspace & Server Vault grants via team-tool-credentials.ts', async () => {

@@ -29,6 +29,8 @@ export type OperationPolicy =
   | 'vault.admin'
   | 'vault.delegate-refresh'
   | 'vault.read'
+  | 'vault.write'
+  | 'vault.reveal'
   | 'vault.use'
   | 'vault.withdraw'
   | 'workspace.configure'
@@ -745,34 +747,6 @@ export const OPERATION_METADATA = deepFreeze({
       gateFailures: ['error'],
     },
   },
-  'vault.server-mcp-injection-plan-list': {
-    binding: 'json',
-    scope: {
-      kind: 'server',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-  },
-  'vault.server-mcp-injection-receipt-list': {
-    binding: 'json',
-    scope: {
-      kind: 'server',
-    },
-    mutating: false,
-    policyOperation: 'api.call',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-  },
   'vault.grant-request': {
     binding: 'json',
     scope: {
@@ -904,6 +878,204 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'vault',
     },
   },
+  'vault.secret-reveal': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'vault.reveal',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-reference-list': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: false,
+    policyOperation: 'vault.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-use-list': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: false,
+    policyOperation: 'vault.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-secret-create': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-secret-rotate': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-secret-edit': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-secret-reveal': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.reveal',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-secret-revoke': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-secret-emergency-revoke': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.user-withdrawal-preview': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: false,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.share-create': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.share-revoke': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: true,
+    policyOperation: 'vault.withdraw',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.share-list': {
+    binding: 'json',
+    scope: {
+      kind: 'user',
+    },
+    mutating: false,
+    policyOperation: 'vault.read',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.workspace-share-list': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'vault.admin',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
   'vault.secret-create': {
     binding: 'json',
     scope: {
@@ -911,7 +1083,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.write',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -926,7 +1098,22 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.write',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'vault',
+      group: 'vault',
+    },
+  },
+  'vault.secret-edit': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: true,
+    policyOperation: 'vault.write',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1053,7 +1240,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.write',
     usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
@@ -1089,52 +1276,6 @@ export const OPERATION_METADATA = deepFreeze({
       kind: 'switchable',
       owner: 'vault',
       group: 'vault',
-    },
-  },
-  'vault.injection-plan-list': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: false,
-    policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
-    },
-  },
-  'vault.injection-receipt-list': {
-    binding: 'json',
-    scope: {
-      kind: 'body-workspace',
-      field: 'workspaceId',
-    },
-    mutating: false,
-    policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
-    exposure: {
-      kind: 'switchable',
-      owner: 'vault',
-      group: 'vault',
-    },
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
     },
   },
   'vault.use-list': {
@@ -6072,8 +6213,6 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.binding-deliver',
   'vault.binding-replace',
   'vault.binding-revoke',
-  'vault.server-mcp-injection-plan-list',
-  'vault.server-mcp-injection-receipt-list',
   'vault.grant-request',
   'vault.grant-request-list',
   'vault.grant-issue',
@@ -6082,8 +6221,23 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.lock',
   'vault.bootstrap-codex-auth',
   'vault.provider-api-key-set',
+  'vault.secret-reveal',
+  'vault.user-reference-list',
+  'vault.user-use-list',
+  'vault.user-secret-create',
+  'vault.user-secret-rotate',
+  'vault.user-secret-edit',
+  'vault.user-secret-reveal',
+  'vault.user-secret-revoke',
+  'vault.user-secret-emergency-revoke',
+  'vault.user-withdrawal-preview',
+  'vault.share-create',
+  'vault.share-revoke',
+  'vault.share-list',
+  'vault.workspace-share-list',
   'vault.secret-create',
   'vault.secret-rotate',
+  'vault.secret-edit',
   'vault.secret-revoke',
   'vault.secret-emergency-revoke',
   'vault.withdrawal-preview',
@@ -6094,8 +6248,6 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.reference-rebind',
   'vault.reference-list',
   'vault.grant-list',
-  'vault.injection-plan-list',
-  'vault.injection-receipt-list',
   'vault.use-list',
   'vault.server-use-list',
 ] as const satisfies readonly ApiOperationId[]);

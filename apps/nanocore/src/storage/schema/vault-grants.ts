@@ -8,7 +8,13 @@ import type { VaultReferenceOwnerScope } from './vault-references.js';
 export type VaultGrantOwnerScope = VaultReferenceOwnerScope;
 
 /** Durable vault grant lifetimes. */
-export type VaultGrantLifetime = 'capability-call' | 'turn' | 'launch' | 'workspace' | 'server';
+export type VaultGrantLifetime =
+  | 'capability-call'
+  | 'turn'
+  | 'launch'
+  | 'workspace'
+  | 'server'
+  | 'user';
 
 /** Durable vault grant lifecycle statuses. */
 export type VaultGrantStatus = 'active' | 'revoked' | 'expired';

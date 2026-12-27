@@ -1,11 +1,21 @@
 import { ActionMcpGrantTargetSchema } from '@openkit/config-schema/mcp-credentials';
-import { WorkerCredentialReceiptSchema } from '@openkit/config-schema/worker-credentials';
-import { VaultGrantIdSchema, VaultReferenceIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import {
+  UserIdSchema,
+  VaultGrantIdSchema,
+  VaultReferenceIdSchema,
+  VaultUseIdSchema,
+  WorkspaceIdSchema,
+} from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
+import { addRawSecretIssues } from './raw-secrets.js';
 import {
   CreateWorkspaceVaultGrantRequestSchema,
   CreateWorkspaceVaultSecretRequestSchema,
+  CreateWorkspaceVaultSecretRequestShape,
+  CredentialHoldersSchema,
+  EditWorkspaceVaultSecretRequestSchema,
+  EditWorkspaceVaultSecretRequestShape,
   EmergencyRevokeWorkspaceVaultSecretResponseSchema,
   ListVaultLoginsResponseSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
@@ -15,6 +25,8 @@ import {
   RevokeWorkspaceVaultGrantResponseSchema,
   RevokeWorkspaceVaultSecretResponseSchema,
   RotateWorkspaceVaultSecretRequestSchema,
+  RotateWorkspaceVaultSecretRequestShape,
+  refineSecretMaterialOrFields,
   SetProviderApiKeyRequestSchema,
   SetProviderApiKeyResponseSchema,
   VaultAdminBootstrapCodexAuthJsonRequestSchema,
@@ -27,8 +39,11 @@ import {
   VaultAdminUnlockRequestSchema,
   VaultAdminUnlockResponseSchema,
   VaultAdminWorkspaceReferenceSchema,
+  VaultBindingDeliveryProofSchema,
+  VaultFieldTypeSchema,
   VaultLoginReferenceRequestSchema,
   VaultLoginViewSchema,
+  VaultValueExposureSchema,
   WithdrawalPreviewRequestSchema,
   WithdrawalPreviewResponseSchema,
 } from './vault-admin.js';
@@ -41,15 +56,12 @@ import {
 } from './vault-grant-requests.js';
 import {
   ListWorkspaceVaultGrantsResponseSchema,
-  ListWorkspaceVaultInjectionPlansResponseSchema,
-  ListWorkspaceVaultInjectionReceiptsResponseSchema,
   WorkspaceVaultGrantSchema,
-  WorkspaceVaultInjectionPlanSchema,
-  WorkspaceVaultInjectionReceiptSchema,
 } from './vault-injection.js';
 import {
   ListServerVaultUseRecordsResponseSchema,
   ListWorkspaceVaultUseRecordsResponseSchema,
+  WorkspaceVaultUseRecordSchema,
 } from './vault-use.js';
 
 /** One fixed-User human metadata projection; operation definitions retain read/write posture. */
@@ -70,7 +82,71 @@ const personalLoginInterception = {
   gateFailures: ['error'],
 } as const;
 
-/** Complete Vault contracts expose redacted metadata and request-only sensitive material. */
+const personalVault = {
+  ...personalLoginContract,
+  stability: 'release-coupled',
+} as const;
+const userTarget = z.strictObject({ targetUserId: UserIdSchema.optional() });
+const userItem = userTarget.extend({ referenceId: VaultReferenceIdSchema });
+const workspaceBackupFields = { backups: true, backupInventoryComplete: true } as const;
+const personalReference = z
+  .strictObject({
+    ...VaultAdminWorkspaceReferenceSchema.shape,
+    ownerScope: z.literal('user'),
+    workspaceId: z.null(),
+    userId: UserIdSchema,
+  })
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+const personalUse = z
+  .strictObject({
+    ...WorkspaceVaultUseRecordSchema.shape,
+    ownerScope: z.literal('user'),
+    workspaceId: z.null(),
+  })
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+const showItem = {
+  stability: 'release-coupled',
+  binding: 'json',
+  successStatus: 200,
+  mutating: true,
+  policyOperation: 'vault.reveal',
+  returnsOneTimeSecret: true,
+  description:
+    'Show this item once in your own signed-in session. Once shown, the value cannot be taken back.',
+  credentials: ['local-user', 'user-session'],
+  outputSchema: z.strictObject({
+    fields: z
+      .array(
+        z.union([
+          z.strictObject({
+            id: z.string(),
+            type: VaultFieldTypeSchema.exclude(['file']),
+            value: z.string(),
+          }),
+          z.strictObject({ id: z.string(), type: VaultFieldTypeSchema, base64: z.string() }),
+        ])
+      )
+      .min(1),
+  }),
+} as const;
+const shareAudience = z.enum(['own-work', 'workspace']);
+const share = z
+  .strictObject({
+    shareId: z.string().min(1),
+    referenceId: VaultReferenceIdSchema,
+    userId: UserIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    audience: shareAudience,
+    workersMayHold: z.boolean(),
+    createdAt: z.string().datetime(),
+    expiresAt: z.string().datetime().nullable(),
+    endedAt: z.string().datetime().nullable(),
+    endedReason: z.string().nullable(),
+    status: z.enum(['active', 'ended', 'workspace-deleted', 'unavailable']),
+  })
+  .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+const shares = z.strictObject({ items: z.array(share) });
+
 export const VAULT_OPERATION_DEFINITIONS = {
   'vault.login-list': {
     stability: 'release-coupled',
@@ -113,13 +189,12 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({
         workspaceId: WorkspaceIdSchema,
         bindingThreadId: z.string().min(1),
-        planId: z.string().min(1).max(4096),
-        receiptId: z.string().min(1).max(4096),
+        useId: VaultUseIdSchema,
         materialVersion: z.number().int().positive().safe(),
         requestId: z.uuid(),
       })
       .strict(),
-    outputSchema: z.union([WorkerCredentialReceiptSchema, WorkspaceVaultInjectionReceiptSchema]),
+    outputSchema: VaultBindingDeliveryProofSchema,
     credentials: [
       'local-user',
       'user-session',
@@ -152,13 +227,12 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({
         workspaceId: WorkspaceIdSchema,
         bindingThreadId: z.string().min(1),
-        planId: z.string().min(1).max(4096),
-        expectedReceiptId: z.string().min(1).max(4096),
+        useId: VaultUseIdSchema,
         materialVersion: z.number().int().positive().safe(),
         requestId: z.uuid(),
       })
       .strict(),
-    outputSchema: z.union([WorkerCredentialReceiptSchema, WorkspaceVaultInjectionReceiptSchema]),
+    outputSchema: VaultBindingDeliveryProofSchema,
     credentials: [
       'local-user',
       'user-session',
@@ -191,8 +265,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
       .object({
         workspaceId: WorkspaceIdSchema,
         bindingThreadId: z.string().min(1),
-        planId: z.string().min(1).max(4096),
-        expectedReceiptId: z.string().min(1).max(4096),
+        useId: VaultUseIdSchema,
         requestId: z.uuid(),
       })
       .strict(),
@@ -217,34 +290,6 @@ export const VAULT_OPERATION_DEFINITIONS = {
       gateResults: ['allow', 'deny'],
       gateFailures: ['error'],
     },
-  },
-  'vault.server-mcp-injection-plan-list': {
-    stability: 'release-coupled',
-    description: 'List redacted Server shared-MCP planned credential delivery evidence.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({}).strict(),
-    outputSchema: z.object({ items: z.array(WorkspaceVaultInjectionPlanSchema) }).strip(),
-    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'server' },
-    target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: false,
-  },
-  'vault.server-mcp-injection-receipt-list': {
-    stability: 'release-coupled',
-    description: 'List redacted Server shared-MCP completed credential delivery evidence.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({}).strict(),
-    outputSchema: z.object({ items: z.array(WorkspaceVaultInjectionReceiptSchema) }).strip(),
-    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'server' },
-    target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: false,
   },
   'vault.grant-request': {
     stability: 'settled',
@@ -378,20 +423,162 @@ export const VAULT_OPERATION_DEFINITIONS = {
     mutating: true,
     inputSensitivity: 'secret stdin',
   },
+  'vault.secret-reveal': {
+    ...showItem,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    inputSchema: z.strictObject({
+      workspaceId: WorkspaceIdSchema,
+      referenceId: VaultReferenceIdSchema,
+      confirmed: z.literal(true),
+    }),
+  },
+  'vault.user-reference-list': {
+    ...personalVault,
+    description: 'List the personal Vault records you may inspect.',
+    policyOperation: 'vault.read',
+    mutating: false,
+    inputSchema: userTarget,
+    outputSchema: z.strictObject({ items: z.array(personalReference) }),
+  },
+  'vault.user-use-list': {
+    ...personalVault,
+    description: 'Read personal Vault use history.',
+    policyOperation: 'vault.read',
+    mutating: false,
+    inputSchema: userTarget,
+    outputSchema: z.strictObject({ vaultUseRecords: z.array(personalUse) }),
+  },
+  'vault.user-secret-create': {
+    ...personalVault,
+    description: 'Add an item to your Vault.',
+    policyOperation: 'vault.write',
+    mutating: true,
+    inputSensitivity: 'secret stdin',
+    inputSchema: CreateWorkspaceVaultSecretRequestSchema.safeExtend(userTarget.shape),
+    outputSchema: personalReference,
+  },
+  'vault.user-secret-rotate': {
+    ...personalVault,
+    description: 'Replace all values of your personal item.',
+    policyOperation: 'vault.write',
+    mutating: true,
+    inputSensitivity: 'secret stdin',
+    inputSchema: RotateWorkspaceVaultSecretRequestSchema.safeExtend(userItem.shape),
+    outputSchema: personalReference,
+  },
+  'vault.user-secret-edit': {
+    ...personalVault,
+    description: 'Rename your item or narrow its limits.',
+    policyOperation: 'vault.write',
+    mutating: true,
+    inputSchema: EditWorkspaceVaultSecretRequestSchema.safeExtend(userItem.shape),
+    outputSchema: personalReference,
+  },
+  'vault.user-secret-reveal': {
+    ...personalVault,
+    ...showItem,
+    inputSchema: userItem.extend({ confirmed: z.literal(true) }),
+  },
+  'vault.user-secret-revoke': {
+    ...personalVault,
+    description: 'Withdraw a personal item and list Workers that may still have it.',
+    policyOperation: 'vault.withdraw',
+    mutating: true,
+    inputSchema: userItem,
+    outputSchema: z
+      .strictObject({
+        ...RevokeWorkspaceVaultSecretResponseSchema.shape,
+        ...personalReference.shape,
+      })
+      .omit(workspaceBackupFields)
+      .superRefine((value, ctx) => addRawSecretIssues(value, ctx, [])),
+  },
+  'vault.user-secret-emergency-revoke': {
+    ...personalVault,
+    credentials: ['local-user', 'user-session'],
+    description: 'Withdraw a personal item and stop its Workers.',
+    policyOperation: 'vault.withdraw',
+    mutating: true,
+    inputSchema: userItem,
+    outputSchema: z
+      .strictObject({
+        ...EmergencyRevokeWorkspaceVaultSecretResponseSchema.shape,
+        ...personalReference.shape,
+      })
+      .omit(workspaceBackupFields)
+      .superRefine((value, ctx) => addRawSecretIssues(value, ctx, [])),
+  },
+  'vault.user-withdrawal-preview': {
+    ...personalVault,
+    description: 'See who may still have a personal item.',
+    policyOperation: 'vault.withdraw',
+    mutating: false,
+    inputSchema: userItem,
+    outputSchema: z.strictObject({
+      workersWithValue: VaultValueExposureSchema,
+      workersUsingThroughOpenKit: CredentialHoldersSchema,
+    }),
+  },
+  'vault.share-create': {
+    ...personalVault,
+    description: 'Consent to Workspace use of your item for this membership.',
+    policyOperation: 'vault.write',
+    mutating: true,
+    inputSchema: userItem.extend({
+      workspaceId: WorkspaceIdSchema,
+      audience: shareAudience.optional(),
+      workersMayHold: z.boolean().optional(),
+      expiresAt: z.string().datetime().optional(),
+    }),
+    outputSchema: share,
+  },
+  'vault.share-revoke': {
+    ...personalVault,
+    description: 'End one consent in your personal Vault.',
+    policyOperation: 'vault.withdraw',
+    mutating: true,
+    inputSchema: z
+      .strictObject({ shareId: z.string().min(1) })
+      .superRefine((value, ctx) => addRawSecretIssues(value, ctx, [])),
+    outputSchema: share.safeExtend({ keptByTurns: CredentialHoldersSchema }),
+  },
+  'vault.share-list': {
+    ...personalVault,
+    description: 'List current and past personal shares.',
+    policyOperation: 'vault.read',
+    mutating: false,
+    inputSchema: userTarget,
+    outputSchema: shares,
+  },
+  'vault.workspace-share-list': {
+    ...personalVault,
+    description: 'List current consents for grants in this Workspace.',
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'vault.admin',
+    mutating: false,
+    inputSchema: z.strictObject({ workspaceId: WorkspaceIdSchema }),
+    outputSchema: shares,
+  },
   'vault.secret-create': {
     stability: 'release-coupled',
     description: 'Create a Workspace Vault reference from request-only material.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    inputSchema: CreateWorkspaceVaultSecretRequestSchema.safeExtend({
-      workspaceId: WorkspaceIdSchema,
-    }).strict(),
+    inputSchema: z
+      .object({
+        ...CreateWorkspaceVaultSecretRequestShape,
+        workspaceId: WorkspaceIdSchema,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     outputSchema: VaultAdminWorkspaceReferenceSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.write',
     mutating: true,
     inputSensitivity: 'secret stdin',
   },
@@ -401,17 +588,60 @@ export const VAULT_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
-    inputSchema: RotateWorkspaceVaultSecretRequestSchema.safeExtend({
-      workspaceId: WorkspaceIdSchema,
-      referenceId: VaultReferenceIdSchema,
-    }).strict(),
+    inputSchema: z
+      .object({
+        ...RotateWorkspaceVaultSecretRequestShape,
+        workspaceId: WorkspaceIdSchema,
+        referenceId: VaultReferenceIdSchema,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     outputSchema: VaultAdminWorkspaceReferenceSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.write',
     mutating: true,
     inputSensitivity: 'secret stdin',
+  },
+  'vault.secret-edit': {
+    stability: 'release-coupled',
+    description:
+      'Edit the display name or strictly narrow limits of an active Workspace secret without replacing its values. Equal or wider limits require full replacement through vault.secret-rotate.',
+    binding: 'json',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    inputSchema: z
+      .object({
+        ...EditWorkspaceVaultSecretRequestShape,
+        workspaceId: WorkspaceIdSchema,
+        referenceId: VaultReferenceIdSchema,
+      })
+      .strict()
+      .superRefine((value, ctx) => {
+        const parsed = EditWorkspaceVaultSecretRequestSchema.safeParse({
+          ...(value.displayName !== undefined ? { displayName: value.displayName } : {}),
+          ...(value.workersMayHold !== undefined ? { workersMayHold: value.workersMayHold } : {}),
+          ...(value.peopleMaySee !== undefined ? { peopleMaySee: value.peopleMaySee } : {}),
+          ...(value.destinations !== undefined ? { destinations: value.destinations } : {}),
+          ...(value.expiresAt !== undefined ? { expiresAt: value.expiresAt } : {}),
+        });
+        if (!parsed.success) {
+          for (const issue of parsed.error.issues) {
+            ctx.addIssue({
+              code: 'custom',
+              path: issue.path,
+              message: issue.message,
+            });
+          }
+        }
+      }),
+    outputSchema: VaultAdminWorkspaceReferenceSchema,
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'vault.write',
+    mutating: true,
   },
   'vault.secret-revoke': {
     stability: 'release-coupled',
@@ -516,7 +746,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: z.object({ workspaceId: WorkspaceIdSchema, grantId: VaultGrantIdSchema }).strict(),
-    outputSchema: WorkspaceVaultGrantSchema,
+    outputSchema: RevokeWorkspaceVaultGrantResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'user' },
     target: { kind: 'user' },
@@ -562,7 +792,7 @@ export const VAULT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'vault.admin',
+    policyOperation: 'vault.write',
     mutating: true,
     inputSensitivity: 'secret stdin',
   },
@@ -593,64 +823,6 @@ export const VAULT_OPERATION_DEFINITIONS = {
     target: { kind: 'workspace' },
     policyOperation: 'vault.read',
     mutating: false,
-  },
-  'vault.injection-plan-list': {
-    stability: 'release-coupled',
-    description: 'List non-secret vault injection plans for one workspace.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
-    outputSchema: ListWorkspaceVaultInjectionPlansResponseSchema,
-    credentials: [
-      'local-user',
-      'user-session',
-      'user-bearer',
-      'deployment-administrator',
-      'worker-package',
-      'coordinator',
-    ],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
-    target: { kind: 'workspace' },
-    policyOperation: 'vault.read',
-    mutating: false,
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
-    },
-  },
-  'vault.injection-receipt-list': {
-    stability: 'release-coupled',
-    description: 'List non-secret vault injection receipts for one workspace.',
-    binding: 'json',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
-    outputSchema: ListWorkspaceVaultInjectionReceiptsResponseSchema,
-    credentials: [
-      'local-user',
-      'user-session',
-      'user-bearer',
-      'deployment-administrator',
-      'worker-package',
-      'coordinator',
-    ],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
-    target: { kind: 'workspace' },
-    policyOperation: 'vault.read',
-    mutating: false,
-    insertionPoints: {
-      crossings: ['admission', 'disclosure'],
-      stages: ['propose', 'decide', 'commit', 'completed'],
-      modes: ['gate', 'observe'],
-      participantKinds: ['deterministic'],
-      gateResults: ['allow', 'deny'],
-      gateFailures: ['error'],
-    },
   },
   'vault.use-list': {
     stability: 'release-coupled',

@@ -71,6 +71,7 @@ const CORE_ASSOCIATIONS = [
   'assoc:workspace-deletion-administrator',
   'assoc:workspace-deletion-owner',
   'assoc:workspace-owner-withdraw',
+  'assoc:workspace-creator-withdraw',
 ] as const;
 type CoreAssociation = (typeof CORE_ASSOCIATIONS)[number];
 
@@ -388,6 +389,7 @@ export type ProductAccessTarget =
       readonly workspaceId: string;
       readonly active: boolean;
       readonly membership: 'owner' | 'member' | null;
+      readonly vaultCreatorId?: string | null;
       readonly deletionAccess?: {
         readonly eligible: boolean;
         readonly owner: boolean;
@@ -1315,6 +1317,8 @@ function compilePolicyGraphInternal(
           // A-IDN-21: Workspace ownership grants withdrawal of Workspace secrets and grants only.
           if (current.membership === 'owner')
             bind(member, ['vault.withdraw'], 'assoc:workspace-owner-withdraw');
+          if (current.membership && current.vaultCreatorId === facts.userId)
+            bind(member, ['vault.withdraw'], 'assoc:workspace-creator-withdraw');
           // #604: an administrator-authored Workspace allowance extends exactly this member.
           if (current.membership && primary.delegatedRefresh?.allows(facts.userId))
             bind(member, ['vault.delegate-refresh'], 'assoc:workspace-delegated-refresh');
@@ -1349,8 +1353,18 @@ function compilePolicyGraphInternal(
               : IDENTITY_OPERATIONS,
             'assoc:user-authenticated'
           );
-        if (facts.administrator)
-          bind(administrator, IDENTITY_OPERATIONS, 'assoc:user-administrator');
+        if (facts.administrator) {
+          const rights =
+            current.userId !== undefined && current.userId !== facts.userId
+              ? IDENTITY_OPERATIONS.filter(
+                  (operation) =>
+                    !operation.startsWith('vault.') ||
+                    operation === 'vault.read' ||
+                    operation === 'vault.withdraw'
+                )
+              : IDENTITY_OPERATIONS;
+          bind(administrator, rights, 'assoc:user-administrator');
+        }
         const failure = facts.coreConfirmedLoginQuarantine;
         if (
           facts.credential.kind === 'worker-package' &&

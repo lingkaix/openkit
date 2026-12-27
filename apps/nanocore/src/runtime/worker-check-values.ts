@@ -1,28 +1,33 @@
 import { createHash } from 'node:crypto';
+import { responsibleUserIdForActor } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import type { UncollectedWorker } from '../files/workspace-snapshot-chain.js';
 import { OperationError } from '../operation-error.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { secretsForCredentialHelpers } from '../vault/credential-helper-use.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
-import { VaultBackendError, vaultSecretMaterialToString } from '../vault/vault-backend.js';
+import { VaultBackendError } from '../vault/vault-backend.js';
+import {
+  claimVaultValue,
+  ensureLegacyWorkerHoldersBackfilledOffMain,
+  VaultClaimError,
+} from '../vault/vault-claim.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
 import {
   getVaultGrantOffMain,
-  getVaultPlanSupplyOffMain,
   getVaultReferenceOffMain,
+  grantedItemOwner,
+  isGrantShareCurrentOffMain,
   listVaultGrantsOffMain,
-  listVaultInjectionPlansOffMain,
-  listVaultInjectionReceiptsOffMain,
-  listVaultUseRecordsOffMain,
+  listWorkspaceWorkerUsesOffMain,
 } from '../vault/vault-storage.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
+import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import {
   type LoopbackDigests,
   readLoopbackDigestsOffMain,
   readSandboxCaptureStateOffMain,
   recordLoopbackDigestsOffMain,
 } from './execution-turn-storage-ops.js';
-import { ASKED_AT_CORE } from './worker-secrets.js';
 
 /*
  * What the Host looks for in the files of a Worker before Core takes them: every credential that this
@@ -174,12 +179,13 @@ export interface GoneSecret {
 
 type StoredVaultReference = NonNullable<Awaited<ReturnType<typeof getVaultReferenceOffMain>>>;
 
-interface ResolvableSecretPlan {
-  readonly planId: string;
+interface ResolvableSecretUse {
   readonly grantId: string;
   readonly launchId: string;
   readonly referenceId: string;
   readonly reference: StoredVaultReference;
+  readonly packageSnapshotId: string;
+  readonly field: string | null;
   readonly isAsked: boolean;
   readonly versions: readonly number[];
 }
@@ -190,7 +196,7 @@ interface ResolvableSecretPlan {
  * secrets or writes Audit records) and Task start's `readEarlierSecrets`.
  */
 export type EarlierSecretsMetadataResult =
-  | { readonly status: 'ok'; readonly plans: readonly ResolvableSecretPlan[] }
+  | { readonly status: 'ok'; readonly plans: readonly ResolvableSecretUse[] }
   | { readonly status: 'gone'; readonly gone: GoneSecret }
   | { readonly status: 'vault_closed' };
 
@@ -198,7 +204,7 @@ export type EarlierSecretsMetadataResult =
 const INSIDE_SANDBOX: readonly string[] = ['runtime-env', 'runtime-file'];
 
 /**
- * Checks Vault plan, grant, reference, and backend-health metadata for earlier Workers without
+ * Checks Vault use, grant, reference, and backend-health metadata for earlier Workers without
  * opening any secret material or writing any Audit or Vault-use record.
  */
 export async function inspectEarlierSecretsMetadata(
@@ -207,44 +213,99 @@ export async function inspectEarlierSecretsMetadata(
   workers: readonly UncollectedWorker[]
 ): Promise<EarlierSecretsMetadataResult> {
   const owner = { ownerScope: 'workspace', workspaceId } as const;
-  const resolvable: ResolvableSecretPlan[] = [];
+  if (workers.length > 0) {
+    await ensureLegacyWorkerHoldersBackfilledOffMain(dataRoot, owner);
+  }
+  const resolvable: ResolvableSecretUse[] = [];
   for (const { launchId, packageSnapshotId } of workers) {
-    const plans = await listVaultInjectionPlansOffMain(dataRoot, { packageSnapshotId });
-    for (const plan of plans) {
-      const { planId, grantId, injectionVisibility } = plan;
-      // The SSH agent signs in Core, so its key was never in the Sandbox.
-      const isAsked =
-        injectionVisibility === 'runtime-token' &&
-        plan.backendCapabilityRequirement === ASKED_AT_CORE;
-      if (!isAsked && !INSIDE_SANDBOX.includes(injectionVisibility)) continue;
-      const [original, supply] = await Promise.all([
-        getVaultGrantOffMain(dataRoot, owner, grantId),
-        getVaultPlanSupplyOffMain(dataRoot, planId),
-      ]);
-      // A program got the version that was current when it asked, and mostly it asked more than once.
-      const versions = isAsked ? await versionsGiven(dataRoot, owner, planId) : [];
-      if (isAsked && versions.length === 0) {
-        const receipts = await listVaultInjectionReceiptsOffMain(dataRoot, { planId });
-        if (receipts.length === 0) continue;
-        // A restore took the versions back. The one of the plan is readable only if none followed it.
-        if (supply) versions.push(supply.materialVersion);
+    const uses = await listWorkspaceWorkerUsesOffMain(dataRoot, workspaceId, { launchId });
+    const grouped = new Map<
+      string,
+      {
+        readonly grantId: string;
+        readonly referenceId: string;
+        readonly field: string | null;
+        readonly injectionPath: string;
+        readonly isAsked: boolean;
+        readonly versions: Set<number>;
       }
-      if (!original || !supply)
-        return { status: 'gone', gone: { grantId, referenceId: null, canReturn: false } };
-      const { vaultReferenceId: referenceId } = original;
-      const reference = await getVaultReferenceOffMain(dataRoot, owner, referenceId);
-      if (reference?.status !== 'active')
-        return { status: 'gone', gone: { grantId, referenceId, canReturn: false } };
-      const grant = await currentGrant(dataRoot, owner, original, launchId, injectionVisibility);
-      if (!grant) return { status: 'gone', gone: { grantId, referenceId, canReturn: true } };
+    >();
+    for (const use of uses) {
+      // Gateway-only and SSH-agent signing never put secret bytes inside the Sandbox.
+      if (use.holderKind === null && use.injectionPath !== null) continue;
+      const injectionPath = use.injectionPath ?? 'runtime-file';
+      const isAsked = injectionPath === 'runtime-token';
+      if (!isAsked && !INSIDE_SANDBOX.includes(injectionPath) && use.holderKind !== 'unknown') {
+        continue;
+      }
+      if (!use.grantId) {
+        return {
+          status: 'gone',
+          gone: { grantId: 'unknown', referenceId: use.vaultReferenceId, canReturn: false },
+        };
+      }
+      if (use.materialVersion === null) {
+        return {
+          status: 'gone',
+          gone: { grantId: use.grantId, referenceId: use.vaultReferenceId, canReturn: false },
+        };
+      }
+      const key = `${use.grantId}\0${use.vaultReferenceId}\0${use.field ?? ''}\0${isAsked ? '1' : '0'}`;
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = {
+          grantId: use.grantId,
+          referenceId: use.vaultReferenceId,
+          field: use.field ?? null,
+          injectionPath,
+          isAsked,
+          versions: new Set<number>(),
+        };
+        grouped.set(key, entry);
+      }
+      entry.versions.add(use.materialVersion);
+    }
+
+    for (const entry of grouped.values()) {
+      const original = await getVaultGrantOffMain(dataRoot, owner, entry.grantId);
+      if (!original) {
+        return {
+          status: 'gone',
+          gone: { grantId: entry.grantId, referenceId: entry.referenceId, canReturn: false },
+        };
+      }
+      // The Harness received a Login outside the Sandbox. That stays true after consent ends.
+      const reference = await getVaultReferenceOffMain(
+        dataRoot,
+        grantedItemOwner(original),
+        entry.referenceId
+      );
+      if (reference?.login) continue;
+      if (
+        reference?.status !== 'active' ||
+        !(await isGrantShareCurrentOffMain(dataRoot, original))
+      ) {
+        return {
+          status: 'gone',
+          gone: { grantId: entry.grantId, referenceId: entry.referenceId, canReturn: false },
+        };
+      }
+      const grant = await currentGrant(dataRoot, owner, original, launchId, entry.injectionPath);
+      if (!grant) {
+        return {
+          status: 'gone',
+          gone: { grantId: entry.grantId, referenceId: entry.referenceId, canReturn: true },
+        };
+      }
       resolvable.push({
-        planId,
         grantId: grant.grantId,
         launchId,
-        referenceId,
+        packageSnapshotId,
+        referenceId: entry.referenceId,
         reference,
-        isAsked,
-        versions: isAsked ? versions : [supply.materialVersion],
+        field: entry.field,
+        isAsked: entry.isAsked,
+        versions: [...entry.versions],
       });
     }
   }
@@ -266,32 +327,85 @@ async function readSecrets(
   const { dataRoot, vault } = services;
   const secrets: string[] = [];
   for (const {
-    planId,
     grantId,
     launchId,
     referenceId,
     reference,
+    packageSnapshotId,
+    field,
     isAsked,
     versions,
   } of inspected.plans) {
     try {
-      const opened = createVaultUseAuditedBackend({
-        backend: vault.backend(),
-        db: { dataRoot, scope: 'workspace', workspaceId },
-        ownerScope: 'workspace',
-        workspaceId,
-        resolvingPath: 'plan',
-        grantId,
-        planId,
-        launchId,
-      });
-      for (const version of versions) {
-        const material = vaultSecretMaterialToString(
-          await opened.resolve({ referenceId, version, reference })
+      let consumer: { agentId: string; responsibleUserId: string | null } | undefined;
+      if (reference.ownerScope === 'user') {
+        const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId, {
+          access: 'read',
+        });
+        const snapshot = await findAgentEnvironmentPackageSnapshotOffMain(
+          { workspaceId, databasePath },
+          { launchId, snapshotId: packageSnapshotId }
         );
+        if (!snapshot) return { gone: { grantId, referenceId, canReturn: false } };
+        consumer = {
+          agentId: snapshot.snapshot.agent.agentId,
+          responsibleUserId:
+            responsibleUserIdForActor(snapshot.snapshot.scope.triggerActor) ?? null,
+        };
+      }
+      for (const version of versions) {
+        const claimed = await claimVaultValue({
+          dataRoot,
+          backend: vault.backend(),
+          owner:
+            reference.ownerScope === 'user'
+              ? { ownerScope: 'user', userId: reference.userId }
+              : { ownerScope: 'workspace', workspaceId },
+          ...(consumer
+            ? {
+                consumerWorkspaceId: workspaceId,
+                grantOwnerScope: 'workspace' as const,
+                ...consumer,
+              }
+            : {}),
+          referenceId,
+          resolvingPath: 'grant',
+          grantId,
+          ...(field !== null ? { field } : {}),
+          expectedVersion: version,
+          launchId,
+          checkOnlyFileLeak: true,
+        });
+        const material = claimed.value.toString('utf8');
+        claimed.value.fill(0);
         secrets.push(...(isAsked ? secretsForCredentialHelpers(material) : [material]));
       }
     } catch (cause) {
+      if (cause instanceof VaultClaimError) {
+        if (
+          [
+            'reference-not-found',
+            'reference-revoked',
+            'reference-expired',
+            'version-expired',
+            'grant-not-found',
+            'grant-inactive',
+            'share-inactive',
+            'membership-inactive',
+            'audience-mismatch',
+          ].includes(cause.refusalCode)
+        ) {
+          return {
+            gone: {
+              grantId,
+              referenceId,
+              canReturn:
+                cause.refusalCode === 'grant-not-found' || cause.refusalCode === 'grant-inactive',
+            },
+          };
+        }
+        throw new OperationError(...VAULT_CLOSED, { cause });
+      }
       if (!(cause instanceof VaultBackendError)) throw cause;
       if (['reference-not-found', 'reference-revoked', 'version-expired'].includes(cause.code))
         return { gone: { grantId, referenceId, canReturn: false } };
@@ -299,16 +413,6 @@ async function readSecrets(
     }
   }
   return { secrets };
-}
-
-/** The versions of a secret that the programs of one Worker can have got. */
-async function versionsGiven(
-  dataRoot: string,
-  owner: { readonly ownerScope: 'workspace'; readonly workspaceId: string },
-  planId: string
-): Promise<number[]> {
-  const uses = await listVaultUseRecordsOffMain(dataRoot, owner, { planId, outcome: 'succeeded' });
-  return [...new Set(uses.flatMap(({ materialVersion }) => materialVersion ?? []))];
 }
 
 /**
@@ -323,6 +427,7 @@ async function currentGrant(
   injectionPath: string
 ): Promise<VaultGrantRecord | undefined> {
   const allows = (grant: VaultGrantRecord) =>
+    grant.shareId === original.shareId &&
     allowsGrantUse(grant, {
       // Core wrote the plan only after it checked the Agent, so that name needs no second look here.
       agentId: original.targetAgentId ?? grant.targetAgentId ?? '',

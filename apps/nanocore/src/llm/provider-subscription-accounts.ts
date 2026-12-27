@@ -31,6 +31,7 @@ import {
   VaultBackendError,
   type VaultReferenceInventoryEntry,
 } from '../vault/vault-backend.js';
+import { claimVaultValue, VaultClaimError } from '../vault/vault-claim.js';
 import { vaultCredentialWriterOf } from '../vault/vault-native-codecs.js';
 import {
   advanceActiveVaultReferenceVersion,
@@ -38,7 +39,6 @@ import {
   revokeVaultReference,
   type VaultReferenceRecord,
 } from '../vault/vault-references.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
 
 import {
   type CodexPresentedCredential,
@@ -513,6 +513,8 @@ export class ProviderSubscriptionAccountManager {
 
   private readonly now: () => string;
 
+  private readonly explicitNow: (() => string) | undefined;
+
   private readonly createReferenceId: () => string;
 
   private readonly onReferenceRevoked: (referenceId: string) => Promise<void>;
@@ -544,6 +546,7 @@ export class ProviderSubscriptionAccountManager {
     this.accounts = new SubscriptionAccountStore(input.coreDb.dataRoot);
     this.vaultBackend = input.vaultBackend;
     this.onReferenceRevoked = input.onReferenceRevoked;
+    this.explicitNow = input.now;
     this.now = input.now ?? (() => new Date().toISOString());
     this.createReferenceId = input.createReferenceId ?? (() => allocateEntityId('vault'));
   }
@@ -898,7 +901,7 @@ export class ProviderSubscriptionAccountManager {
       if (prior && auditCheck.replaced) throw resetConflictError();
       if (auditCheck.pendingRequestId && auditCheck.pendingRequestId !== redeemRequestId)
         throw resetConflictError();
-      const credential = await this.resolveCredential(inspection.coreReference);
+      const credential = await this.resolveCredential(inspection.coreReference, pair);
       if (typeof credential.accountId !== 'string' || !credential.accountId)
         throw providerUnavailableError();
       const presented: CodexPresentedCredential = {
@@ -1604,7 +1607,7 @@ export class ProviderSubscriptionAccountManager {
         const current =
           inspection.kind === 'live'
             ? versionedCredential(
-                await this.resolveCredential(inspection.coreReference),
+                await this.resolveCredential(inspection.coreReference, pair),
                 inspection.coreReference
               )
             : undefined;
@@ -1763,7 +1766,7 @@ export class ProviderSubscriptionAccountManager {
           const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(pair));
           return inspection.kind === 'live'
             ? versionedCredential(
-                await this.resolveCredential(inspection.coreReference),
+                await this.resolveCredential(inspection.coreReference, pair),
                 inspection.coreReference
               )
             : undefined;
@@ -1869,7 +1872,7 @@ export class ProviderSubscriptionAccountManager {
             if (!proof || (await currentVersion()) !== proof.version) return undefined;
             const inspection = await this.inspectPair(pair);
             if (inspection.kind !== 'live') return undefined;
-            const credential = await this.resolveCredential(inspection.coreReference);
+            const credential = await this.resolveCredential(inspection.coreReference, pair);
             if (credential.access !== resolved.auth.apiKey) return undefined;
             if (
               pair.subscriptionProviderId === 'openai-codex' &&
@@ -2067,7 +2070,10 @@ export class ProviderSubscriptionAccountManager {
     inspection: Extract<PairInspection, { kind: 'live' | 'ended' }>
   ): Promise<void> {
     if (inspection.kind === 'live') {
-      await this.resolveCredential(inspection.coreReference);
+      await this.resolveCredential(inspection.coreReference, {
+        subscriptionProviderId: inspection.record.subscriptionProviderId,
+        accountSlotId: inspection.record.accountSlotId,
+      });
     }
   }
 
@@ -2242,39 +2248,54 @@ export class ProviderSubscriptionAccountManager {
   }
 
   /**
-   * Resolves one credential through the existing audited provider Vault path.
+   * Resolves one credential through the single-step `vault.claim` provider path.
    *
    * @param reference The reference of the account as Core just read it.
+   * @param pair Exact subscription provider + account slot identity to bind on claim.
    * @returns Complete validated OAuth credential.
    */
-  private async resolveCredential(reference: VaultReferenceRecord): Promise<OAuthCredential> {
-    const backend = createVaultUseAuditedBackend({
-      backend: this.currentBackend(),
-      db: this.coreDb,
-      now: this.now,
-      ownerScope: 'server',
-      resolvingPath: 'provider',
-    });
-    const material = await backend.resolve({
-      referenceId: reference.referenceId,
-      version: reference.currentVersion,
-      reference,
-    });
-    if (typeof material === 'string') {
-      try {
-        return requireOAuthCredential(JSON.parse(material));
-      } catch {
-        throw persistenceError();
+  private async resolveCredential(
+    reference: VaultReferenceRecord,
+    pair?: ProviderSubscriptionAccountPair
+  ): Promise<OAuthCredential> {
+    let claimed: Awaited<ReturnType<typeof claimVaultValue>>;
+    try {
+      claimed = await claimVaultValue({
+        dataRoot: this.coreDb.dataRoot,
+        backend: this.currentBackend(),
+        owner: { ownerScope: 'server' },
+        referenceId: reference.referenceId,
+        resolvingPath: 'provider',
+        expectedVersion: reference.currentVersion,
+        ...(pair
+          ? {
+              expectedSubscriptionAccount: {
+                subscriptionProviderId: pair.subscriptionProviderId,
+                accountSlotId: pair.accountSlotId,
+              },
+            }
+          : {}),
+        ...(this.explicitNow ? { now: this.explicitNow } : {}),
+      });
+    } catch (error) {
+      if (error instanceof VaultClaimError) {
+        const mapped = error.toBackendError();
+        throw new VaultBackendError(
+          mapped?.code ?? 'backend-unavailable',
+          mapped?.message ?? error.message,
+          { cause: error }
+        );
       }
+      throw error;
     }
     try {
       return requireOAuthCredential(
-        JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(material))
+        JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(claimed.value))
       );
     } catch {
       throw persistenceError();
     } finally {
-      material.fill(0);
+      claimed.value.fill(0);
     }
   }
 

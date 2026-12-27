@@ -52,6 +52,7 @@ import {
   authorizeWorkspace,
   classifyUnusableCredentialDenial,
   DeploymentAdminRequiredError,
+  evaluateOwnedUserOperation,
   evaluateProductAuthorization,
   isCanonicalUserOperationAuthorized,
   isCurrentDeploymentAdministrator,
@@ -83,6 +84,7 @@ export interface OperationLineage {
  * 503; it never continues without the fact.
  */
 export interface AdmissionReaders {
+  readonly vaultCreator?: (workspaceId: string, referenceId: string) => Promise<string | null>;
   /** Workspace and owner of one Automation, or null. */
   readonly automation?: (automationId: string) => Promise<OperationLineage | null>;
   /** Workspace of one execution attempt, or null. */
@@ -488,6 +490,7 @@ function selectAuthority(
     return parsed.success ? [parsed.data] : [];
   });
   const invitationId = input.invitationId;
+  const authors = policyAuthorFacts(owner, workspaceId);
   const selection = {
     memberUserIds,
     ...(entry.kind === 'worker' ? {} : { actor: authorityActorFromActor(entry.actor) }),
@@ -497,7 +500,12 @@ function selectAuthority(
     ...(id === 'workspace.my-invitation-list' && actorId ? { inviteeUserId: actorId } : {}),
     ...(id === 'workspace.member-list' ? { listMembers: true } : {}),
     ...(id === 'workspace.invitation-list' ? { listInvitations: true } : {}),
-    ...policyAuthorFacts(owner, workspaceId),
+    ...authors,
+    ...(definition.scope.kind === 'user' &&
+    id?.startsWith('vault.') &&
+    typeof input.targetUserId === 'string'
+      ? { extraUserIds: [...(authors.extraUserIds ?? []), input.targetUserId] }
+      : {}),
   };
   const everyWorkspace =
     (definition.scope.kind === 'authorized-workspace-set' && entry.kind !== 'coordinator') ||
@@ -889,22 +897,34 @@ async function admitScope(
       const { actor } = entry;
       const selfProtective = call.id !== null && SELF_PROTECTIVE_OPERATIONS.has(call.id);
       const needsModelTurn = INTERNAL_MODEL_TURN_OPERATIONS.has(call.id);
+      const targetUser =
+        call.id?.startsWith('vault.') && typeof call.input.targetUserId === 'string'
+          ? call.input.targetUserId
+          : actor.userId;
       const isCurrentUserAuthorized = () =>
-        isCanonicalUserOperationAuthorized(
-          owner,
-          actor,
-          definition.policyOperation,
-          memory === 'create',
-          selfProtective
-        ) &&
-        (!needsModelTurn ||
-          (isCanonicalUserOperationAuthorized(owner, actor, 'turn.run', definition.mutating) &&
-            isCanonicalUserOperationAuthorized(
+        targetUser !== actor.userId
+          ? evaluateOwnedUserOperation(
               owner,
               actor,
-              'llm.gateway.use',
+              targetUser,
+              definition.policyOperation,
               definition.mutating
-            )));
+            ).effect === 'allow'
+          : isCanonicalUserOperationAuthorized(
+              owner,
+              actor,
+              definition.policyOperation,
+              call.id?.startsWith('vault.') ? definition.mutating : memory === 'create',
+              selfProtective
+            ) &&
+            (!needsModelTurn ||
+              (isCanonicalUserOperationAuthorized(owner, actor, 'turn.run', definition.mutating) &&
+                isCanonicalUserOperationAuthorized(
+                  owner,
+                  actor,
+                  'llm.gateway.use',
+                  definition.mutating
+                )));
       if (!isCurrentUserAuthorized()) throw denied();
       return {
         scope: { kind: 'user' },
@@ -957,12 +977,8 @@ async function admitCoordinatorWorkspace(
   return entry.workspaceId;
 }
 
-/**
- * Workspace admission right for one operation. `vault.grant-issue` keeps `vault.admin` as its
- * stored Policy and interception action while admitting active Workspace members on `vault.read`
- * so a Login owner can consent to their own Login; `vault-grant-requests.ts` enforces `vault.admin`
- * for Workspace and Server secrets, and `vault.admin` restrictions imply `vault.read`.
- */
+// A grant request follows the Thread audience. Once the request is visible the Vault
+// checks vault.admin for both the decision and issuance, including personal items.
 function admissionPolicyOperation(
   id: OperationId | null,
   definition: OperationDefinition
@@ -1115,8 +1131,13 @@ async function permitWorkspace(
       const worker = await requireReader(owner, 'worker')(entry, policyOperation);
       return worker && { worker };
     }
+    const vaultCreatorId =
+      policyOperation === 'vault.withdraw' && typeof input?.referenceId === 'string'
+        ? await requireReader(owner, 'vaultCreator')(workspaceId, input.referenceId)
+        : null;
     return authorizeWorkspace(owner, entry.actor, workspaceId, {
       ...definition,
+      vaultCreatorId,
       policyOperation,
       ...(ignoreServerRestrictions ? { ignoreServerRestrictions: true } : {}),
       ...(entry.kind === 'public' && registered?.generation != null
@@ -1477,7 +1498,7 @@ export async function callableOperations(
             }
           );
         default: {
-          const admissionOp = admissionPolicyOperation(id, definition);
+          const admissionOp = definition.policyOperation;
           const within = needsActiveWorkspace(id, definition) ? active : visible;
           const selfProtective = SELF_PROTECTIVE_OPERATIONS.has(id);
           const extraKind =

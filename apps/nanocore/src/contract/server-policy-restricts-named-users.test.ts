@@ -1280,7 +1280,12 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const grantForOwner = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId: secretForOwner.referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId: secretForOwner.referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     );
@@ -1294,7 +1299,12 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const grantForAdmin = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId: secretForAdmin.referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId: secretForAdmin.referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     );
@@ -1479,7 +1489,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     ).toEqual([]);
   });
 
-  it('enforces a stored vault.admin restriction on Server and on Workspace across Vault lists, grant requests, and grant issuance while keeping personal Login consent for unrestricted members', async () => {
+  it('enforces a stored vault.admin restriction on Server and on Workspace across Vault lists, grant requests, and grant issuance while keeping personal Login sharing for unrestricted members', async () => {
     // A-POL-36, A-POL-39, A-VLT-8
     const dataRoot = await copyRoot(seed.team.dataRoot);
     const { workspaceId, administrator, owner, member } = seed.team;
@@ -1536,18 +1546,66 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         )
       ).id as string;
 
-    const lists = [
-      'vault.reference-list',
-      'vault.grant-list',
-      'vault.injection-plan-list',
-      'vault.injection-receipt-list',
-    ] as const;
+    const lists = ['vault.reference-list', 'vault.grant-list'] as const;
 
-    // Unrestricted plain member reads all four lists and consents to their own personal Login.
+    // Unrestricted plain member reads the Vault lists and shares their own personal Login.
     for (const op of lists) {
       expect((await core.call(op, { workspaceId }, member.session)).status, op).toBe(200);
     }
+    const sharedLogin = ok(
+      await core.call(
+        'vault.share-create',
+        {
+          workspaceId,
+          referenceId: loginRefId,
+          audience: 'own-work',
+          workersMayHold: false,
+        },
+        member.session
+      )
+    );
+    expect(sharedLogin.shareId).toEqual(expect.any(String));
+    const loginShareId = sharedLogin.shareId as string;
+    const revokeShare = ok(
+      await core.call(
+        'vault.share-create',
+        {
+          workspaceId,
+          referenceId: loginRefId,
+          audience: 'own-work',
+          workersMayHold: false,
+        },
+        member.session
+      )
+    );
+    expect(revokeShare.shareId).toEqual(expect.any(String));
+    expect(revokeShare.shareId).not.toBe(loginShareId);
+    const loginTerms = {
+      referenceId: loginRefId,
+      ownerScope: 'workspace' as const,
+      lifetime: 'workspace' as const,
+      injectionPath: 'runtime-token' as const,
+      shareId: loginShareId,
+    };
     const consentThread = await openThread('Member login consent');
+    const withoutShare = await core.call(
+      'vault.grant-request',
+      {
+        workspaceId,
+        threadId: consentThread,
+        requestId: randomUUID(),
+        terms: {
+          referenceId: loginRefId,
+          ownerScope: 'workspace',
+          lifetime: 'workspace',
+          injectionPath: 'runtime-token',
+        },
+      },
+      member.session,
+      randomUUID()
+    );
+    expect(withoutShare.status).toBeGreaterThanOrEqual(400);
+    expect(withoutShare.status).toBeLessThan(500);
     const consentRequestId = randomUUID();
     const consentReq = ok(
       await core.call(
@@ -1556,17 +1614,25 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           workspaceId,
           threadId: consentThread,
           requestId: consentRequestId,
-          terms: {
-            referenceId: loginRefId,
-            ownerScope: 'workspace',
-            lifetime: 'workspace',
-            injectionPath: 'runtime-token',
-          },
+          terms: loginTerms,
         },
         member.session,
         consentRequestId
       )
     );
+    const memberApproval = await core.call(
+      'approval.respond',
+      {
+        workspaceId,
+        threadId: consentThread,
+        turnId: consentReq.raisingTurnId,
+        approvalRequestId: consentReq.approvalRequestId,
+        decision: 'granted',
+      },
+      member.session,
+      randomUUID()
+    );
+    expect(memberApproval.status, memberApproval.raw).toBe(403);
     ok(
       await core.call(
         'approval.respond',
@@ -1577,7 +1643,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           approvalRequestId: consentReq.approvalRequestId,
           decision: 'granted',
         },
-        member.session,
+        administrator.session,
         randomUUID()
       )
     );
@@ -1589,10 +1655,18 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           threadId: consentThread,
           approvalRequestId: consentReq.approvalRequestId,
         },
-        member.session
+        administrator.session
       )
     );
     expect(issuedConsent.grantId).toBeTruthy();
+    const grantIds = async () => {
+      const { items } = ok(
+        await core.call('vault.grant-list', { workspaceId }, administrator.session)
+      );
+      return new Set(items.map(({ grantId }: { grantId: string }) => grantId));
+    };
+    const unrestrictedGrants = await grantIds();
+    expect(unrestrictedGrants).toContain(issuedConsent.grantId);
 
     // Prepare approved personal Login requests to test grant-issue under Server and Workspace vault.admin restrictions.
     const prepareApprovedLoginRequest = async (name: string) => {
@@ -1605,12 +1679,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
             workspaceId,
             threadId,
             requestId,
-            terms: {
-              referenceId: loginRefId,
-              ownerScope: 'workspace',
-              lifetime: 'workspace',
-              injectionPath: 'runtime-token',
-            },
+            terms: loginTerms,
           },
           member.session,
           requestId
@@ -1626,7 +1695,7 @@ describe('Server Policy restricts named Users across credentials and contexts', 
             approvalRequestId: requested.approvalRequestId,
             decision: 'granted',
           },
-          member.session,
+          administrator.session,
           randomUUID()
         )
       );
@@ -1635,6 +1704,12 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const approvedServerScope = await prepareApprovedLoginRequest('Approved for Server check');
     const approvedWorkspaceScope = await prepareApprovedLoginRequest(
       'Approved for Workspace check'
+    );
+    const approvedAdminServer = await prepareApprovedLoginRequest(
+      'Approved for administrator Server check'
+    );
+    const approvedAdminWorkspace = await prepareApprovedLoginRequest(
+      'Approved for administrator Workspace check'
     );
     const requestThread = await openThread('Request check thread');
 
@@ -1669,18 +1744,13 @@ describe('Server Policy restricts named Users across credentials and contexts', 
           workspaceId,
           threadId: requestThread,
           requestId: randomUUID(),
-          terms: {
-            referenceId: loginRefId,
-            ownerScope: 'workspace',
-            lifetime: 'workspace',
-            injectionPath: 'runtime-token',
-          },
+          terms: loginTerms,
         },
         member.session,
         randomUUID()
       );
       expect(reqLogin.status, `${label} grant-request login`).toBe(403);
-      const issueLogin = await core.call(
+      const memberIssue = await core.call(
         'vault.grant-issue',
         {
           workspaceId,
@@ -1689,12 +1759,38 @@ describe('Server Policy restricts named Users across credentials and contexts', 
         },
         member.session
       );
-      expect(issueLogin.status, `${label} grant-issue login`).toBe(403);
-      // Another unrestricted member still reads all four lists.
+      expect(memberIssue.status, `${label} member grant-issue login`).toBe(403);
+      // A-VLT-29: an eligible issuer cannot replace the requester's lost authority.
+      const administratorIssue = await core.call(
+        'vault.grant-issue',
+        { workspaceId, ...approved },
+        administrator.session
+      );
+      expect(administratorIssue.status, `${label} administrator grant-issue login`).toBe(403);
+      expect(await grantIds(), label).toEqual(unrestrictedGrants);
+      // Another unrestricted member still reads the lists.
       for (const op of lists) {
         const reply = await core.call(op, { workspaceId }, owner.session);
         expect(reply.status, `${label} owner ${op}: ${reply.raw}`).toBe(200);
       }
+    };
+
+    const assertAdministratorIssueRestricted = async (
+      label: string,
+      approved: { readonly threadId: string; readonly approvalRequestId: string }
+    ) => {
+      // The requester still has the Workspace read right in both issuer-only cases.
+      ok(await core.call('vault.grant-list', { workspaceId }, member.session));
+      const issueLogin = await core.call(
+        'vault.grant-issue',
+        {
+          workspaceId,
+          threadId: approved.threadId,
+          approvalRequestId: approved.approvalRequestId,
+        },
+        administrator.session
+      );
+      expect(issueLogin.status, `${label} administrator grant-issue login`).toBe(403);
     };
 
     // 1. Server-scoped prohibition naming only vault.admin.
@@ -1710,6 +1806,11 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     }));
     ok(await core.call('administration.configuration-apply', applyServer, administrator.session));
     await assertRestricted('server-vault-admin', approvedServerScope);
+    // A-VLT-34: the User takes the own share back under a restriction.
+    const restrictedRevoke = ok(
+      await core.call('vault.share-revoke', { shareId: revokeShare.shareId }, member.session)
+    );
+    expect(restrictedRevoke.shareId).toBe(revokeShare.shareId);
 
     // 2. Workspace-scoped prohibition naming only vault.admin.
     const denyWorkspace = serverUserProhibition(
@@ -1730,6 +1831,50 @@ describe('Server Policy restricts named Users across credentials and contexts', 
       await core.call('administration.configuration-apply', applyWorkspace, administrator.session)
     );
     await assertRestricted('workspace-vault-admin', approvedWorkspaceScope);
+
+    // A-POL-83: replacing a Server prohibition with a Workspace one needs a different administrator from the restricted issuer.
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const secondAdmin = await openSession(core, 'owner', 'sign-in');
+    const denyAdminServer = serverUserProhibition(
+      'restrict-admin-vault-admin-server',
+      secondAdmin.userId,
+      administrator.userId,
+      ['vault.admin']
+    );
+    const applyAdminServer = await proposePolicy(core, provider, secondAdmin, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements.filter((entry: { id: string }) => entry.id !== denyWorkspace.id),
+        denyAdminServer,
+      ],
+    }));
+    ok(
+      await core.call('administration.configuration-apply', applyAdminServer, secondAdmin.session)
+    );
+    await assertAdministratorIssueRestricted('server-admin-vault-admin', approvedAdminServer);
+
+    const denyAdminWorkspace = serverUserProhibition(
+      'restrict-admin-vault-admin-workspace',
+      secondAdmin.userId,
+      administrator.userId,
+      ['vault.admin'],
+      { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId }
+    );
+    const applyAdminWorkspace = await proposePolicy(core, provider, secondAdmin, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements.filter((entry: { id: string }) => entry.id !== denyAdminServer.id),
+        denyAdminWorkspace,
+      ],
+    }));
+    ok(
+      await core.call(
+        'administration.configuration-apply',
+        applyAdminWorkspace,
+        secondAdmin.session
+      )
+    );
+    await assertAdministratorIssueRestricted('workspace-admin-vault-admin', approvedAdminWorkspace);
   });
 
   it('keeps a Server prohibition and a required gate in force after their authoring administrator loses the server-admin Token', async () => {
@@ -1885,5 +2030,48 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     expect(
       ok(await core.call('vault.grant-list', { workspaceId }, ownerAdmin.session)).items
     ).toEqual([]);
+  });
+
+  it('restricts showing a known Workspace item with vault.read and still permits adding an item', async () => {
+    // A-POL-128
+    const core = await openDeployment();
+    const { workspaceId, administrator, member } = seed.team;
+    const item = () => ({
+      workspaceId,
+      secretKind: 'api-key',
+      fields: [{ id: 'key', type: 'concealed', value: randomUUID() }],
+      peopleMaySee: true,
+    });
+    const { referenceId } = ok(
+      await core.call('vault.secret-create', item(), administrator.session)
+    );
+    const show = async () =>
+      (
+        await core.call(
+          'vault.secret-reveal',
+          { workspaceId, referenceId, confirmed: true },
+          member.session
+        )
+      ).status;
+    expect(await show()).toBe(200);
+
+    const statement = serverUserProhibition(
+      'restrict-member-vault-read',
+      administrator.userId,
+      member.userId,
+      ['vault.read']
+    );
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [...document.statements, statement],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+    expect((await core.call('vault.reference-list', { workspaceId }, member.session)).status).toBe(
+      403
+    );
+    expect(
+      ok(await core.call('vault.secret-create', item(), member.session)).referenceId
+    ).toBeTruthy();
+    expect(await show()).toBe(403);
   });
 });

@@ -43,6 +43,13 @@
       "when": 1798395000000,
       "tag": "0005_drop_unused_fields",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798400000000,
+      "tag": "0006_vault_use_open_stop_wish_idx",
+      "breakpoints": true
     }
   ]
 }

@@ -6,11 +6,13 @@ import {
   type VaultBackend,
   VaultBackendError,
   VaultChangeUnknownError,
-  vaultSecretMaterialToString,
 } from '../vault/vault-backend.js';
+import { claimVaultValue, VaultClaimError } from '../vault/vault-claim.js';
 import { revokeVaultReference } from '../vault/vault-references.js';
-import { getVaultReferenceOffMain, readVaultItem } from '../vault/vault-storage.js';
-import { createVaultUseAuditedBackend } from '../vault/vault-use-audited-backend.js';
+import {
+  checkServerProviderVaultEligibilityOffMain,
+  getVaultReferenceOffMain,
+} from '../vault/vault-storage.js';
 import type { ProviderCredentialConfigured, ProviderCredentialResolver } from './registry.js';
 
 type VaultDataRootOwner = Pick<CoreDb, 'dataRoot'>;
@@ -54,18 +56,41 @@ export function createVaultProviderCredentialResolver(
     }
 
     try {
-      const auditedBackend = createVaultUseAuditedBackend({
-        ...context,
+      const claimed = await claimVaultValue({
+        dataRoot: input.coreDb.dataRoot,
         backend: input.vaultBackend(),
-        db: input.coreDb,
-        ownerScope: 'server',
+        owner: { ownerScope: 'server' },
+        referenceId,
         resolvingPath: 'provider',
+        ...(context?.actor ? { actor: context.actor } : {}),
+        ...(context?.consumerWorkspaceId
+          ? { consumerWorkspaceId: context.consumerWorkspaceId }
+          : {}),
+        ...(context?.launchId ? { launchId: context.launchId } : {}),
+        ...(context?.capabilityCallId ? { capabilityCallId: context.capabilityCallId } : {}),
+        ...(context?.destination ? { destination: context.destination } : {}),
         ...(input.now ? { now: input.now } : {}),
         ...(input.createUseId ? { createUseId: input.createUseId } : {}),
       });
-
-      return vaultSecretMaterialToString(await auditedBackend.resolve({ referenceId }));
+      try {
+        return claimed.value.toString('utf8');
+      } finally {
+        claimed.value.fill(0);
+      }
     } catch (error) {
+      if (error instanceof VaultClaimError) {
+        const backendError = error.toBackendError();
+        const code = backendError?.code ?? error.refusalCode;
+        throw new OpenAICompatibleProviderError(
+          {
+            code,
+            message: error.message,
+            status: code === 'vault-locked' ? 423 : 503,
+            type: 'provider_credential_error',
+          },
+          { cause: error }
+        );
+      }
       if (error instanceof VaultBackendError) {
         throw new OpenAICompatibleProviderError(
           {
@@ -92,12 +117,24 @@ export type ProviderCredentialAuthorityResult =
         | 'vault-locked'
         | 'backend-unavailable'
         | 'reference-not-found'
-        | 'reference-revoked';
+        | 'reference-revoked'
+        | 'reference-expired'
+        | 'field-invalid'
+        | 'field-type-unsupported'
+        | 'destination-mismatch'
+        | 'restore-confirmation-required';
     };
+
+/** Optional non-secret context passed when checking live provider credential authority. */
+export interface ProviderCredentialAuthorityContext {
+  /** Normalized provider origin (`https://host[:port]`) checked against item destination lists. */
+  readonly destination?: string | undefined;
+}
 
 /** Checks live provider credential authority without decrypting material or recording a VaultUse. */
 export type ProviderCredentialAuthorityChecker = (
-  secretRef: string
+  secretRef: string,
+  context?: ProviderCredentialAuthorityContext
 ) => Promise<ProviderCredentialAuthorityResult>;
 
 /** Input used to create an uncached, non-decrypting provider credential authority checker. */
@@ -108,10 +145,14 @@ export interface CreateProviderCredentialAuthorityCheckerInput {
   readonly vaultBackend: () => VaultBackend;
   /** Same non-Vault fallback resolver used by dispatch (for example env: references). */
   readonly fallback?: (secretRef: string) => string | null | Promise<string | null>;
+  /** Optional deterministic clock for item expiry checks. */
+  readonly now?: () => string;
 }
 
 /**
  * Checks live authority for one provider credential reference without caching, decrypting, or writing a VaultUse row.
+ * Evaluates the exact same non-secret eligibility rules as provider claim (restore confirmation, status,
+ * expiry, material version, and allowed destinations).
  *
  * @param input Core storage root, live vault backend accessor, and non-Vault fallback resolver.
  * @returns Non-secret authority checker safe to run before streaming chunks.
@@ -119,7 +160,7 @@ export interface CreateProviderCredentialAuthorityCheckerInput {
 export function createProviderCredentialAuthorityChecker(
   input: CreateProviderCredentialAuthorityCheckerInput
 ): ProviderCredentialAuthorityChecker {
-  return async (secretRef) => {
+  return async (secretRef, context) => {
     if (!secretRef) {
       return { authorized: false, code: 'reference-not-found' };
     }
@@ -143,7 +184,11 @@ export function createProviderCredentialAuthorityChecker(
         code: health === 'locked' ? 'vault-locked' : 'backend-unavailable',
       };
     }
-    const item = await readVaultItem(input.coreDb.dataRoot, { ownerScope: 'server' }, referenceId);
+    const eligibility = await checkServerProviderVaultEligibilityOffMain(input.coreDb.dataRoot, {
+      referenceId,
+      ...(context?.destination ? { destination: context.destination } : {}),
+      ...(input.now ? { now: input.now() } : {}),
+    });
     const liveBackend = input.vaultBackend();
     const liveHealth = liveBackend.health().state;
     if (liveHealth !== 'available') {
@@ -152,22 +197,7 @@ export function createProviderCredentialAuthorityChecker(
         code: liveHealth === 'locked' ? 'vault-locked' : 'backend-unavailable',
       };
     }
-    const reference = item?.reference;
-    if (
-      !reference ||
-      reference.referenceId !== referenceId ||
-      reference.ownerScope !== 'server' ||
-      reference.status === 'unbound'
-    ) {
-      return { authorized: false, code: 'reference-not-found' };
-    }
-    if (reference.status !== 'active') {
-      return { authorized: false, code: 'reference-revoked' };
-    }
-    if (!item.sealed || item.materialVersion !== reference.currentVersion) {
-      return { authorized: false, code: 'backend-unavailable' };
-    }
-    return { authorized: true };
+    return eligibility;
   };
 }
 

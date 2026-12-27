@@ -134,8 +134,12 @@ const withdraw = (
   const operation = 'grantId' in target ? 'vault.grant-revoke' : 'vault.secret-revoke';
   return core.call(operation, { workspaceId, ...target }, administrator.session, requestId);
 };
-const receiptsOf = async (core: Core) =>
-  (await asAdministrator(core, 'vault.injection-receipt-list')).items;
+const deliveredUsesOf = async (core: Core) =>
+  (
+    (await asAdministrator(core, 'vault.use-list')).vaultUseRecords as Array<
+      Record<string, unknown>
+    >
+  ).filter((use) => use.outcome === 'succeeded' && use.deliveredAt !== null);
 
 /** Runs one Task whose Worker does `work`, and gives how it ended. */
 async function runWorker(
@@ -189,11 +193,12 @@ describe('a credential that a program of a Worker asks for', () => {
         ['', '-docker', '-aws', '-kubernetes', '-google'].map((end) => SECRET + end)
       )
     );
-    const receipts = await receiptsOf(core);
-    expect(receipts).toHaveLength(PROGRAMS.length);
-    for (const receipt of receipts)
-      expect(receipt).toMatchObject({
-        ...{ exposureClass: 'guest-direct-bytes', revocationStatus: 'active' },
+    const uses = await deliveredUsesOf(core);
+    expect(uses).toHaveLength(PROGRAMS.length);
+    for (const use of uses)
+      expect(use).toMatchObject({
+        holderKind: 'worker',
+        injectionPath: 'runtime-token',
         launchId: turn.lineage.launchId,
       });
   });
@@ -224,9 +229,9 @@ describe('a credential that a program of a Worker asks for', () => {
     });
     expect(end).toMatchObject({ status: 'completed' });
     expect(host.checks.map(({ runtimeEnv }) => runtimeEnv)).toEqual([[], []]);
-    expect(await receiptsOf(core)).toMatchObject([
-      { exposureClass: 'mediated-handle' },
-      { exposureClass: 'mediated-handle' },
+    expect(await deliveredUsesOf(core)).toMatchObject([
+      { holderKind: null, injectionPath: 'external-handle' },
+      { holderKind: null, injectionPath: 'external-handle' },
     ]);
   });
 
@@ -244,7 +249,7 @@ describe('a credential that a program of a Worker asks for', () => {
       expect(await ask(turn, 'git', ASK_GIT, { turnId: otherTurn })).toEqual(REFUSED);
     });
     expect(await ask(ended as WorkerTurn, 'git', ASK_GIT)).toEqual(REFUSED);
-    expect(await receiptsOf(core)).toEqual([]);
+    expect(await deliveredUsesOf(core)).toEqual([]);
   });
 
   it('is the rotated one after a rotation, and none after the grant ended, although the Worker goes on', async () => {
@@ -267,9 +272,9 @@ describe('a credential that a program of a Worker asks for', () => {
     });
     expect(end).toMatchObject({ status: 'completed' });
     expect(host.checks.at(-1)?.runtimeEnv).toEqual(expect.arrayContaining([SECRET, ROTATED]));
-    const receipts = await receiptsOf(core);
-    expect(receipts).toHaveLength(2);
-    for (const { revocationStatus } of receipts) expect(revocationStatus).toBe('stale-session');
+    const uses = await deliveredUsesOf(core);
+    expect(uses).toHaveLength(2);
+    for (const use of uses) expect(use.holderKind).toBe('worker');
     await expect
       .poll(async () => ok(await withdraw(core, { grantId }, requestId)).keptByTurns, PATIENCE)
       .toEqual({ turns: [], hiddenCount: 0, complete: true });
@@ -399,7 +404,7 @@ describe('a credential that a program of a Worker asks for', () => {
     expect(host.checks.at(-1)?.runtimeEnv.toSorted()).toEqual(
       ['the-build-user', SECRET].toSorted()
     );
-    expect(await receiptsOf(later)).toHaveLength(1);
+    expect(await deliveredUsesOf(later)).toHaveLength(1);
   }, 120_000);
 
   it('is refused when the saved Policy wants a check that cannot run', async () => {
@@ -415,6 +420,6 @@ describe('a credential that a program of a Worker asks for', () => {
     await runWorker(opened, async (turn) => {
       expect(await ask(turn, 'git', ASK_GIT)).toEqual(REFUSED);
     });
-    expect(await receiptsOf(opened.core)).toEqual([]);
+    expect(await deliveredUsesOf(opened.core)).toEqual([]);
   });
 });

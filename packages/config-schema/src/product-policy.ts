@@ -29,6 +29,8 @@ export const PRODUCT_OPERATION_ACCESS_RIGHTS = {
   'vault.admin': 'ar:vault-admin',
   'vault.delegate-refresh': 'ar:vault-delegate-refresh',
   'vault.read': 'ar:vault-read',
+  'vault.reveal': 'ar:vault-reveal',
+  'vault.write': 'ar:vault-write',
   'vault.use': 'ar:vault-use',
   'vault.withdraw': 'ar:vault-withdraw',
   'workspace.configure': 'ar:workspace-configure',
@@ -52,7 +54,8 @@ export const RESTRICTED_OPERATION_IMPLICATIONS: Readonly<
   Partial<Record<ProductOperation, readonly ProductOperation[]>>
 > = {
   'knowledge.write': ['knowledge.mask'],
-  'vault.admin': ['vault.withdraw', 'vault.read'],
+  'vault.admin': ['vault.withdraw', 'vault.read', 'vault.write', 'vault.reveal'],
+  'vault.read': ['vault.reveal'],
 };
 
 /** Expands a restricted operation list with any implied narrower rights (deduplicated). */

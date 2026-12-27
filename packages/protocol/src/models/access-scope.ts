@@ -20,6 +20,7 @@ export const InjectionVisibilitySchema = z.enum([
   'runtime-env',
   'runtime-token',
   'external-handle',
+  'core-connection',
 ]);
 
 /** Injection visibility inferred from the shared closed schema. */

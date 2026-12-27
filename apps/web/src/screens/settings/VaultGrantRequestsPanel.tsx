@@ -48,10 +48,33 @@ export function VaultGrantRequestsPanel({
   readonly workspaceId: string;
   references?: readonly VaultReferenceRow[];
 }) {
-  const choices = referenceChoices(references);
   const agents = useVaultAgents(workspaceId);
   const client = useCoreClient();
   const cache = useQueryClient();
+  const shares = useQuery({
+    queryKey: ['settings', 'vault-workspace-shares', workspaceId],
+    queryFn: async ({ signal }) =>
+      (await client.operations['vault.workspace-share-list']({ workspaceId }, { signal })).items,
+    retry: false,
+  });
+  const shared =
+    shares.isSuccess && !shares.isFetching
+      ? shares.data.filter(
+          (share) => share.workspaceId === workspaceId && share.status === 'active'
+        )
+      : [];
+  const choices = [
+    ...referenceChoices(references),
+    ...namedChoices(
+      shared.map((share) => ({
+        id: share.shareId,
+        label: `Shared by ${share.userId} · ${share.referenceId} · ${share.shareId}`,
+      }))
+    ),
+  ];
+  const [destination, setDestination] = useState('');
+  const [field, setField] = useState('');
+
   const { failed: disconnected } = useConnection();
   const [selectedThreadId, setSelectedThreadId] = useState('');
   const [referenceId, setReferenceId] = useState('');
@@ -120,13 +143,17 @@ export function VaultGrantRequestsPanel({
         (row) => row.workspaceId === workspaceId && row.threadId === threadId
       )
     : [];
+  const consent = shared.find((share) => share.shareId === referenceId);
   const chosen = choices.find((item) => item.id === referenceId);
   const agent = agents.choices.find((item) => item.id === agentId);
   const supportsEnv = references.some(
     (item) => item.referenceId === referenceId && item.secretKind === 'github-token'
   );
   const permittedTerms =
-    !!chosen && (!agentId || !!agent) && (visibility !== 'runtime-env' || supportsEnv);
+    !!chosen &&
+    (!consent || visibility === 'gateway-only' || consent.workersMayHold) &&
+    (!agentId || !!agent) &&
+    (visibility !== 'runtime-env' || supportsEnv);
   const action = useMutation({
     mutationKey: ['vault-grant-request-action', workspaceId, threadId],
     retry: false,
@@ -188,6 +215,7 @@ export function VaultGrantRequestsPanel({
     setReviewedId(null);
     setNotice(null);
     action.reset();
+    void shares.refetch();
     void threads.refetch();
     if (threadId) void requests.refetch();
   }
@@ -195,7 +223,12 @@ export function VaultGrantRequestsPanel({
   function requestGrant() {
     if (disabled || !permittedTerms) return;
     const parsed = VaultGrantRequestTermsSchema.safeParse({
-      referenceId: referenceId.trim(),
+      referenceId: consent?.referenceId ?? referenceId.trim(),
+      ...(consent ? { shareId: consent.shareId } : {}),
+      ...(field.trim() ? { field: field.trim() } : {}),
+      ...(visibility === 'gateway-only' && destination.trim()
+        ? { destination: destination.trim() }
+        : {}),
       ownerScope: 'workspace',
       lifetime: 'workspace',
       injectionPath: visibility,
@@ -268,6 +301,8 @@ export function VaultGrantRequestsPanel({
             selectedKey={chosen?.id ?? null}
             isDisabled={disabled || !choices.length}
             onSelectionChange={(key) => {
+              setField('');
+              setDestination('');
               setReferenceId(String(key));
               setVisibility('gateway-only');
             }}
@@ -280,7 +315,9 @@ export function VaultGrantRequestsPanel({
             selectedKey={visibility}
             items={[
               { id: 'gateway-only', label: 'Gateway only' },
-              { id: 'runtime-file', label: 'Worker file' },
+              ...(!consent || consent.workersMayHold
+                ? [{ id: 'runtime-file', label: 'Worker file' }]
+                : []),
               ...(supportsEnv ? [{ id: 'runtime-env', label: 'Sandbox (GitHub token only)' }] : []),
             ]}
             isDisabled={disabled}
@@ -290,6 +327,20 @@ export function VaultGrantRequestsPanel({
             }}
           />
           {handsOutSecretValue(visibility) ? <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p> : null}
+          <TextField
+            label="Field (for multiple fields)"
+            value={field}
+            onChange={setField}
+            isDisabled={disabled}
+          />
+          {visibility === 'gateway-only' ? (
+            <TextField
+              label="Destination origin"
+              value={destination}
+              onChange={setDestination}
+              isDisabled={disabled}
+            />
+          ) : null}
           <VaultAgent
             label="Requested Agent"
             agents={agents}
@@ -326,6 +377,10 @@ export function VaultGrantRequestsPanel({
               {threadItems.find((t) => t.id === threadId)?.label} · {chosen?.label}
             </p>
             <p>
+              {field ? redactSecretShapedText(field) : 'Default field'} ·{' '}
+              {visibility === 'gateway-only' ? redactSecretShapedText(destination) : null}
+            </p>
+            <p>
               Workspace · {visibility} · {agent?.label || 'Any agent'} · Any launch ·{' '}
               {capabilityId || 'Any capability'} ·{' '}
               {redactSecretShapedText(expiresAt) || 'No expiry'}
@@ -338,7 +393,9 @@ export function VaultGrantRequestsPanel({
             <p>No credential-use requests on this Thread.</p>
           ) : null}
           {requestItems.map((record) => {
-            const title = choices.find((choice) => choice.id === record.terms.referenceId)?.label;
+            const title = choices.find(
+              (choice) => choice.id === (record.terms.shareId ?? record.terms.referenceId)
+            )?.label;
             const recipient = record.terms.targetAgentId
               ? agents.choices.find((choice) => choice.id === record.terms.targetAgentId)?.label
               : 'Any agent';
@@ -362,6 +419,10 @@ export function VaultGrantRequestsPanel({
                 <p>
                   {title || 'Credential name unavailable'} · {record.terms.ownerScope} ·{' '}
                   {record.terms.lifetime} · {record.terms.injectionPath}
+                  {record.terms.field ? ` · ${redactSecretShapedText(record.terms.field)}` : null}
+                  {record.terms.destination
+                    ? ` · ${redactSecretShapedText(record.terms.destination)}`
+                    : null}
                 </p>
                 <p>
                   {recipient || 'Agent unavailable'} ·{' '}

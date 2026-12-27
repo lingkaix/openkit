@@ -30,7 +30,10 @@ import {
 import {
   CreateWorkspaceVaultGrantRequestSchema,
   NarrowWorkspaceVaultGrantRequestSchema,
+  RotateWorkspaceVaultSecretRequestShape,
+  refineSecretMaterialOrFields,
   VaultAdminWorkspaceReferenceSchema,
+  VaultSecretLimitsInputShape,
 } from './vault-admin.js';
 import { WorkspaceVaultGrantSchema } from './vault-injection.js';
 
@@ -44,7 +47,6 @@ const connectorTarget = z.strictObject({
   connection: ConnectorConnectionSchema.omit({ grants: true }),
   slot: ConnectorConnectionSchema.shape.grants.keyof(),
 });
-const material = z.string().min(1).max(65_536);
 const reference = z
   .object({
     ...VaultAdminWorkspaceReferenceSchema.shape,
@@ -54,9 +56,10 @@ const reference = z
   })
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
+const { shareId: _workspaceConsent, ...serverGrantFields } = WorkspaceVaultGrantSchema.shape;
 const grant = z
   .object({
-    ...WorkspaceVaultGrantSchema.shape,
+    ...serverGrantFields,
     ownerScope: z.literal('server'),
     workspaceId: z.null(),
     lifetime: z.literal('server'),
@@ -224,7 +227,15 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'vault.server-mcp-secret-create': serverOperation(
     'Create a Server MCP credential from request-only material.',
-    request.safeExtend({ material }),
+    z
+      .object({
+        requestId: RequestIdSchema,
+        material: RotateWorkspaceVaultSecretRequestShape.material,
+        fields: RotateWorkspaceVaultSecretRequestShape.fields,
+        ...VaultSecretLimitsInputShape,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     reference,
     true,
     true,
@@ -232,7 +243,14 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'vault.server-mcp-secret-rotate': serverOperation(
     'Rotate a Server MCP credential.',
-    referenceRequest.safeExtend({ material }),
+    z
+      .object({
+        requestId: RequestIdSchema,
+        referenceId: VaultReferenceIdSchema,
+        ...RotateWorkspaceVaultSecretRequestShape,
+      })
+      .strict()
+      .superRefine(refineSecretMaterialOrFields),
     reference,
     true,
     true,
@@ -254,7 +272,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'vault.server-mcp-grant-create': serverOperation(
     'Authorize Gateway-only use for Server MCP, person Actions on a Server MCP endpoint, or one credential slot of a staged Server connector version.',
-    CreateWorkspaceVaultGrantRequestSchema.omit({ injectionPath: true })
+    CreateWorkspaceVaultGrantRequestSchema.omit({ injectionPath: true, shareId: true })
       .safeExtend({
         requestId: RequestIdSchema,
         referenceId: VaultReferenceIdSchema,
@@ -265,10 +283,11 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         (input) =>
           !input.connectorTarget ||
           (!input.actionMcpTarget &&
+            !input.destination &&
             !input.targetCapabilityId &&
             !input.targetAgentId &&
             !input.targetLaunchId),
-        'A connector grant cannot include MCP, person Action, or Worker targets.'
+        'A connector grant cannot include MCP, destination, person Action, or Worker targets.'
       )
       .refine(
         (input) =>

@@ -21,8 +21,6 @@ export {
   projectRuntimeEvidence,
   projectUsageAndAudit,
   projectVault,
-  projectVaultInjectionPlans,
-  projectVaultInjectionReceipts,
   projectWorkspace,
   settingsKeys,
   useAepSnapshotDetail,
@@ -33,8 +31,6 @@ export {
   useUpdateWorkspaceName,
   useUsageAndAudit,
   useVault,
-  useVaultInjectionPlans,
-  useVaultInjectionReceipts,
 } from './data';
 export { GeneralSettingsScreen } from './GeneralSettingsScreen';
 export { HostsScreen } from './HostsScreen';

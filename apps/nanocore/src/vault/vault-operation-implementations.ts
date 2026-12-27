@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import type {
   CredentialHolders,
   EmergencyRevokeWorkspaceVaultSecretResponse,
@@ -29,7 +30,11 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
-import { type PreparedAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import {
+  type PreparedAuditEvent,
+  prepareAuditEvent,
+  recordServerAuditEvent,
+} from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { loadProviderProfiles } from '../config/providers-loader.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
@@ -54,7 +59,10 @@ import { readVaultReferenceId } from '../providers/vault-credential-resolver.js'
 import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
+  type ProvedWorkerHolderEnd,
+  readWorkerHolderEndProofsOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerListWorkspaceBackups } from '../storage/file-worker-client.js';
 import { refreshCodexLoginMaterial } from './codex-login-refresh.js';
 import {
@@ -62,17 +70,21 @@ import {
   type CredentialHolderTarget,
   type CredentialHolderViewer,
   findCredentialHolders,
-  listMediatedInjectionPlansOffMain,
   reconcileEmergencyHolders,
 } from './credential-holders.js';
 import { assertCoreMayRotateCredentialFamily } from './credential-writer.js';
+import {
+  normalizeItemDestinations,
+  VaultGrantLimitError,
+  validateGrantFieldAndDestination,
+} from './destination.js';
 import {
   isVaultRefusal,
   type RecordVaultChange,
   recordVaultChange,
   VaultChangeUnrecordedError,
 } from './recorded-vault-change.js';
-import { actionMcpCapability, isServerMcpReference } from './server-mcp-authority.js';
+import { actionMcpCapability } from './server-mcp-authority.js';
 import { isUsableSecret } from './usable-secret.js';
 import {
   prepareVaultAdminAudit,
@@ -80,11 +92,17 @@ import {
   recordVaultAuditEvent,
 } from './vault-admin-audit-events.js';
 import { isUnknownVaultEnd, VaultBackendError, VaultChangeUnknownError } from './vault-backend.js';
+import { showVaultValue, VaultClaimError } from './vault-claim.js';
 import {
   createVaultGrantRequestImplementations,
   type GovernReviewedGrantIssue,
 } from './vault-grant-requests.js';
 import { VaultGrantNarrowingError } from './vault-grants.js';
+import {
+  type AuthoredSecretFieldInput,
+  prepareCreateVaultFields,
+  prepareRotateVaultFields,
+} from './vault-material.js';
 import type {
   ControlVaultMainInputMap,
   CreateVaultGrantInput,
@@ -94,27 +112,35 @@ import type {
   VaultGrantRecord,
   VaultReferenceRecord,
 } from './vault-native-codecs.js';
-import { vaultCredentialWriterOf } from './vault-native-codecs.js';
+import {
+  vaultCredentialWriterOf,
+  vaultReferenceFieldsOf,
+  vaultReferencePeopleMaySee,
+  vaultReferenceWorkersMayHold,
+} from './vault-native-codecs.js';
 import { settleProvedStopWishesOffMain } from './vault-stop-wishes.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
+  createVaultShareOffMain,
+  editVaultReferenceOffMain,
   findVaultGrantOffMain,
   findVaultReferenceOffMain,
   getVaultGrantOffMain,
+  getVaultReferenceOffMain,
   listOpenStopRequestedUsesOffMain,
   listVaultGrantsOffMain,
   listVaultHomesOffMain,
-  listVaultInjectionPlansOffMain,
-  listVaultInjectionReceiptsOffMain,
   listVaultReferencesOffMain,
+  listVaultSharesOffMain,
   listVaultUseRecordsOffMain,
   markReferenceStopRequestedOffMain,
   narrowVaultGrantOffMain,
   rebindWorkspaceVaultReferenceOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
+  revokeVaultShareOffMain,
   setVaultLoginStateOffMain,
   VaultWithdrawalUnfinishedError,
 } from './vault-storage.js';
@@ -139,8 +165,8 @@ const administrationStates = new WeakMap<
 
 /** What a withdrawal ended. Another grant can still give the same credential to Workers. */
 const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
-  'planId' in credential
-    ? `The use of the secret under the plan ${credential.planId} is revoked.`
+  'useId' in credential
+    ? `The use of the secret ${credential.useId} is revoked.`
     : 'grantId' in credential
       ? `The grant ${credential.grantId} is withdrawn, and no Worker ${verb} the credential through it any more.`
       : `The credential is withdrawn, and no Worker ${verb} it any more.`;
@@ -156,10 +182,10 @@ export type StopWorkerOutcome = 'proved' | 'unproved';
 /** A stop-wish mark that could not be persisted during emergency withdrawal and must be retried by the watcher. */
 export interface PendingStopWishMark {
   readonly referenceId: string;
-  readonly ownerScope: 'workspace' | 'all-workspaces';
+  readonly ownerScope: 'workspace' | 'user' | 'all-workspaces';
   readonly workspaceId?: string;
+  readonly userId?: string;
   readonly requestedAt: string;
-  readonly excludePlans?: readonly { readonly planId: string; readonly grantId: string }[];
   readonly openLaunchIds?: readonly string[];
   readonly markUsedAtOrAfter?: string;
 }
@@ -217,7 +243,7 @@ export async function closeRevokedCredentialBindings(
       { cause: new Error('Data root is unavailable for revocation inspection.') }
     );
   }
-  const isOneUse = 'planId' in credential;
+  const isOneUse = 'useId' in credential;
   const inspected = await findCredentialHolders(dataRoot, credential, viewer);
   if (
     !isOneUse &&
@@ -280,6 +306,43 @@ export function createVaultOperationImplementations(dependencies: {
     if (vaultUnlockState) administrationStates.set(vaultUnlockState, administrationState);
   }
   const { vaultUnlockFailuresByActor, providerApiKeyWrites } = administrationState;
+  async function reveal(
+    referenceId: string,
+    owner:
+      | { ownerScope: 'user'; userId: string }
+      | { ownerScope: 'workspace'; workspaceId: string },
+    c: AdmittedOperationContext
+  ) {
+    if (!coreDb || !vaultUnlockState || !c.recheckAdmission) return vaultAdminUnavailableError();
+    try {
+      return await showVaultValue({
+        dataRoot: coreDb.dataRoot,
+        backend: vaultUnlockState.backend(),
+        referenceId,
+        owner,
+        actor: c.actorRef,
+        responsibleUserId: publicOperationActor(c).userId,
+        resolvingPath: 'person',
+        recheck: c.recheckAdmission,
+      });
+    } catch (error) {
+      if (error instanceof VaultClaimError) {
+        if (error.refusalCode === 'restore-confirmation-required')
+          return vaultFailure(
+            'Confirm the restore before showing a value.',
+            'restore_confirmation_required',
+            409
+          );
+        if (error.refusalCode === 'vault-locked')
+          return vaultFailure('Unlock the Vault before showing a value.', 'vault_locked', 423);
+        return vaultFailure('This value cannot be shown.', 'vault_reveal_refused', 403);
+      }
+      if (error instanceof VaultBackendError)
+        return vaultFailure('This value cannot be opened.', 'vault_backend_unavailable', 503);
+      throw error;
+    }
+  }
+
   const viewerOf = (context: AdmittedOperationContext): CredentialHolderViewer => ({
     context,
     runtimeConfig: dependencies.runtimeConfigManager,
@@ -346,11 +409,13 @@ export function createVaultOperationImplementations(dependencies: {
       record,
       erase,
       viewer,
+      endingDispatchUnproved,
       askAgain = SAME_REQUEST,
     }: {
       readonly record?: RecordVaultChange;
       readonly erase?: () => Promise<boolean>;
       readonly viewer?: CredentialHolderViewer;
+      readonly endingDispatchUnproved?: () => boolean;
       readonly askAgain?: string;
     } = {}
   ): Promise<{
@@ -396,7 +461,9 @@ export function createVaultOperationImplementations(dependencies: {
     ) {
       return {
         value: stored.value.value,
-        keptByTurns: contained.value,
+        keptByTurns: endingDispatchUnproved?.()
+          ? { ...contained.value, complete: false }
+          : contained.value,
         storedValueErased: erased.status === 'fulfilled' ? erased.value : false,
       };
     }
@@ -438,6 +505,7 @@ export function createVaultOperationImplementations(dependencies: {
       context,
       auditScope,
       stopWishMarkOutcome,
+      endingDispatchUnproved,
       askAgain = SAME_REQUEST,
     }: {
       readonly record?: RecordVaultChange;
@@ -450,6 +518,7 @@ export function createVaultOperationImplementations(dependencies: {
         readonly failedWorkspaces: ReadonlySet<string>;
         readonly pendingMarks?: readonly PendingStopWishMark[];
       };
+      readonly endingDispatchUnproved?: () => boolean;
       readonly askAgain?: string;
     }
   ): Promise<{
@@ -466,7 +535,7 @@ export function createVaultOperationImplementations(dependencies: {
         throw error;
       }
     );
-    const isOneUse = 'planId' in credential;
+    const isOneUse = 'useId' in credential;
     const stopAndMeasure = async (): Promise<{
       readonly stoppedTurns: CredentialHolders;
       readonly stillMayHave: CredentialHolders;
@@ -484,15 +553,15 @@ export function createVaultOperationImplementations(dependencies: {
       let stopUnavailable = false;
       let stopOutcomes: ReadonlyMap<string, StopWorkerOutcome> = new Map();
       const targetLaunchIds = new Set<string>(before.withValueLaunchIds);
-      if ('planId' in credential) targetLaunchIds.add(credential.launchId);
+      if ('useId' in credential) targetLaunchIds.add(credential.launchId);
       const { uses: openWishUses } = await listOpenStopRequestedUsesOffMain(dataRoot).catch(() => ({
         uses: [] as const,
         unread: [] as const,
       }));
       for (const use of openWishUses) {
         if (!use.launchId) continue;
-        if ('planId' in credential) {
-          if (use.planId === credential.planId && use.launchId === credential.launchId)
+        if ('useId' in credential) {
+          if (use.useId === credential.useId && use.launchId === credential.launchId)
             targetLaunchIds.add(use.launchId);
         } else if ('referenceId' in credential) {
           if (use.vaultReferenceId === credential.referenceId) targetLaunchIds.add(use.launchId);
@@ -538,12 +607,28 @@ export function createVaultOperationImplementations(dependencies: {
         for (const [id, status] of stopOutcomes) {
           if (status === 'unproved') stillOpenLaunches.add(id);
         }
+        const relevantWishes = openWishUses.filter(
+          (use) => use.launchId !== null && provedLaunchIds.includes(use.launchId)
+        );
+        const provedEnds = await readWorkerHolderEndProofsOffMain(
+          dataRoot,
+          relevantWishes.map((use) => {
+            const place = use.holderPlace?.kind === 'worker' ? use.holderPlace : null;
+            return {
+              key: use.useId,
+              launchId: use.launchId ?? null,
+              sandboxIncarnationId: place?.sandboxIncarnationId ?? null,
+              hostId: place?.hostId ?? null,
+              receiptStoreId: place?.receiptStoreId ?? null,
+              physicalEpoch: place?.physicalEpoch ?? null,
+            };
+          })
+        ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
         await settleProvedStopWishesOffMain(dataRoot, {
-          openUses: openWishUses.filter(
-            (use) => use.launchId !== null && provedLaunchIds.includes(use.launchId)
-          ),
+          openUses: relevantWishes,
           openSandboxLaunches: stillOpenLaunches,
           activeStopWaits: new Set(),
+          provedEnds,
           emitDelayedAudit: false,
         }).catch((error) => logRedactedErrorCause('vault.stop_wish_sync_clear_failed', error));
       }
@@ -563,6 +648,7 @@ export function createVaultOperationImplementations(dependencies: {
         {
           stopUnavailable,
           stopWishMarkIncomplete,
+          endingDispatchUnproved: endingDispatchUnproved?.() ?? false,
         }
       );
       return {
@@ -628,6 +714,7 @@ export function createVaultOperationImplementations(dependencies: {
       const allStopped =
         measured.stillMayHave.turns.length === 0 &&
         measured.stillMayHave.hiddenCount === 0 &&
+        (measured.stillMayHave.programs?.length ?? 0) === 0 &&
         measured.stillMayHave.complete;
       throw new OperationError(
         'recovery_required',
@@ -654,7 +741,12 @@ export function createVaultOperationImplementations(dependencies: {
   ): Promise<CreateVaultReferenceResult>;
   async function publicMutation(
     kind: 'reference-advance',
-    record: ControlVaultMainInputMap['reference-advance'],
+    record: ControlVaultMainInputMap['reference-advance'] & {
+      readonly workersMayHold?: boolean | undefined;
+      readonly peopleMaySee?: boolean | undefined;
+      readonly destinations?: readonly string[] | null | undefined;
+      readonly expiresAt?: string | null | undefined;
+    },
     context: AdmittedOperationContext,
     reference?: VaultReferenceRecord
   ): Promise<VaultReferenceRecord>;
@@ -663,12 +755,10 @@ export function createVaultOperationImplementations(dependencies: {
     record: ControlVaultMainInputMap['reference-revoke'] & {
       readonly audit?: PreparedAuditEvent | undefined;
       readonly markStopRequestedAt?: string | undefined;
-      readonly excludePlans?:
-        | readonly { readonly planId: string; readonly grantId: string }[]
-        | undefined;
       readonly openLaunchIds?: readonly string[] | undefined;
       readonly markUsedAtOrAfter?: string | undefined;
       readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
+      readonly onEndingDispatchFailed?: (() => void) | undefined;
     },
     context: AdmittedOperationContext,
     reference?: VaultReferenceRecord
@@ -687,7 +777,9 @@ export function createVaultOperationImplementations(dependencies: {
   ): Promise<VaultGrantRecord>;
   async function publicMutation(
     kind: 'grant-revoke',
-    record: ControlVaultMainInputMap['grant-revoke'],
+    record: ControlVaultMainInputMap['grant-revoke'] & {
+      readonly onEndingDispatchFailed?: (() => void) | undefined;
+    },
     context: AdmittedOperationContext,
     reference?: VaultReferenceRecord
   ): Promise<VaultGrantRecord>;
@@ -716,12 +808,22 @@ export function createVaultOperationImplementations(dependencies: {
           actor: context.actorRef,
         });
       case 'reference-advance': {
-        const input = record as ControlVaultMainInputMap['reference-advance'];
+        const input = record as ControlVaultMainInputMap['reference-advance'] & {
+          readonly workersMayHold?: boolean | undefined;
+          readonly peopleMaySee?: boolean | undefined;
+          readonly destinations?: readonly string[] | null | undefined;
+          readonly expiresAt?: string | null | undefined;
+        };
         return advanceVaultReferenceOffMain(coreDb!.dataRoot, {
+          actor: context.actorRef,
           referenceId: input.referenceId,
           currentVersion: input.currentVersion,
           sealed: input.sealed,
           expectedWriterGeneration: input.expectedWriterGeneration,
+          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+          ...(input.destinations !== undefined ? { destinations: input.destinations } : {}),
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
           ...(ownerHint ? { owner: ownerHint } : {}),
         });
       }
@@ -729,12 +831,10 @@ export function createVaultOperationImplementations(dependencies: {
         const input = record as ControlVaultMainInputMap['reference-revoke'] & {
           readonly audit?: PreparedAuditEvent | undefined;
           readonly markStopRequestedAt?: string | undefined;
-          readonly excludePlans?:
-            | readonly { readonly planId: string; readonly grantId: string }[]
-            | undefined;
           readonly openLaunchIds?: readonly string[] | undefined;
           readonly markUsedAtOrAfter?: string | undefined;
           readonly onStopWishMarkFailed?: ((error: unknown) => void) | undefined;
+          readonly onEndingDispatchFailed?: (() => void) | undefined;
         };
         return revokeVaultReferenceOffMain(coreDb!.dataRoot, {
           actor: context.actorRef,
@@ -743,13 +843,15 @@ export function createVaultOperationImplementations(dependencies: {
           ...(input.markStopRequestedAt !== undefined
             ? { markStopRequestedAt: input.markStopRequestedAt }
             : {}),
-          ...(input.excludePlans !== undefined ? { excludePlans: input.excludePlans } : {}),
           ...(input.openLaunchIds !== undefined ? { openLaunchIds: input.openLaunchIds } : {}),
           ...(input.markUsedAtOrAfter !== undefined
             ? { markUsedAtOrAfter: input.markUsedAtOrAfter }
             : {}),
           ...(input.onStopWishMarkFailed !== undefined
             ? { onStopWishMarkFailed: input.onStopWishMarkFailed }
+            : {}),
+          ...(input.onEndingDispatchFailed !== undefined
+            ? { onEndingDispatchFailed: input.onEndingDispatchFailed }
             : {}),
           ...(input.audit !== undefined ? { audit: input.audit } : {}),
         });
@@ -762,79 +864,19 @@ export function createVaultOperationImplementations(dependencies: {
       case 'grant-create':
         return createVaultGrantOffMain(coreDb!.dataRoot, record as CreateVaultGrantInput);
       case 'grant-revoke': {
-        const input = record as ControlVaultMainInputMap['grant-revoke'];
+        const input = record as ControlVaultMainInputMap['grant-revoke'] & {
+          readonly onEndingDispatchFailed?: (() => void) | undefined;
+        };
         return revokeVaultGrantOffMain(coreDb!.dataRoot, {
           actor: context.actorRef,
           grantId: input.grantId,
           ...(ownerHint ? { owner: ownerHint } : {}),
+          ...(input.onEndingDispatchFailed !== undefined
+            ? { onEndingDispatchFailed: input.onEndingDispatchFailed }
+            : {}),
         });
       }
     }
-  }
-
-  /**
-   * Lists the plans or receipts of one Workspace. A person who may administer it sees that
-   * Workspace, and the read is an Audit event. A Worker sees a receipt of its own launch, and a
-   * plan only when one of those receipts names it. A Coordinator stays unanswered.
-   */
-  async function inspectBindings(
-    operation: 'vault.injection-plan-list' | 'vault.injection-receipt-list',
-    input: { workspaceId: string },
-    context: AdmittedOperationContext
-  ) {
-    if (!coreDb) {
-      throw new OperationError(
-        'credential_binding_unavailable',
-        'Vault inspection is unavailable.',
-        503
-      );
-    }
-    if (context.kind !== 'public' && context.kind !== 'worker') {
-      throw new OperationError(
-        'credential_binding_unavailable',
-        'Worker and Coordinator Vault inspection requires off-Main package and Goal readers.',
-        503
-      );
-    }
-    const grants = await listVaultGrantsOffMain(
-      coreDb.dataRoot,
-      { ownerScope: 'workspace', workspaceId: input.workspaceId },
-      { onlyTarget: true }
-    );
-    const grantIdSet = new Set(grants.map((grant) => grant.grantId));
-    const plans = (await listVaultInjectionPlansOffMain(coreDb.dataRoot)).filter((plan) =>
-      grantIdSet.has(plan.grantId)
-    );
-    const planIdSet = new Set(plans.map((plan) => plan.planId));
-    const receipts = (
-      await listVaultInjectionReceiptsOffMain(
-        coreDb.dataRoot,
-        context.kind === 'worker' ? { launchId: context.lineage.launchId } : undefined
-      )
-    ).filter((receipt) => planIdSet.has(receipt.planId));
-    const namedByThisLaunch = new Set(receipts.map((receipt) => receipt.planId));
-    const items =
-      operation === 'vault.injection-plan-list'
-        ? context.kind === 'worker'
-          ? plans.filter((plan) => namedByThisLaunch.has(plan.planId))
-          : plans
-        : receipts;
-    if (context.kind === 'public') {
-      await recordVaultAuditEvent({
-        coreDb,
-        workspaceId: input.workspaceId,
-        actor: context.actorRef,
-        ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-        action: operation,
-        outcome: 'succeeded',
-        resource: `workspace:${input.workspaceId}`,
-        summary:
-          operation === 'vault.injection-plan-list'
-            ? 'A person read which secrets were planned for Workers in this Workspace.'
-            : 'A person read which secrets were delivered to Workers in this Workspace.',
-      });
-    }
-    return { workspaceId: input.workspaceId, items };
   }
 
   /**
@@ -988,8 +1030,7 @@ export function createVaultOperationImplementations(dependencies: {
       | 'vault.grant-withdraw'
       | 'vault.login-list'
       | 'vault.login-quarantine'
-      | 'vault.login-release'
-      | 'vault.grant-issue',
+      | 'vault.login-release',
     context: AdmittedOperationContext,
     readFacts: (actor: Actor) => Promise<F> | F,
     references: (selected: F) => Record<string, string>,
@@ -1115,9 +1156,8 @@ export function createVaultOperationImplementations(dependencies: {
       return { result, observe };
     };
     const record: RecordVaultChange = async (outcome) => {
+      if (withdrawal) return; // The share write records its own intent and outcome in Core.
       const isDone = outcome === 'succeeded';
-      // The transaction that stores the grant holds this record already.
-      if (isDone && operation === 'vault.grant-issue') return;
       await recordVaultAuditEvent({
         userDb,
         actor: context.actorRef,
@@ -1128,9 +1168,7 @@ export function createVaultOperationImplementations(dependencies: {
         resource,
         ...auditGrant,
         ...(isDone && decisionId ? { permissionDecisionId: decisionId } : {}),
-        summary: withdrawal
-          ? `Personal credential grant withdrawal ${isDone ? 'completed' : 'did not complete'}.`
-          : `Personal Login metadata operation ${isDone ? 'completed' : 'did not complete'}.`,
+        summary: `Personal Login metadata operation ${isDone ? 'completed' : 'did not complete'}.`,
       });
     };
     const code = withdrawal ? 'vault_withdrawal_incomplete' : 'vault_login_incomplete';
@@ -1184,29 +1222,6 @@ export function createVaultOperationImplementations(dependencies: {
         requesterId: input.requesterId,
       },
     };
-    if (selected.ownerScope === 'user' && selected.userId && selected.login) {
-      return governedUserVaultOperation(
-        'vault.grant-issue',
-        context,
-        async (actor) => {
-          const reference = await readReference();
-          if (reference.ownerScope !== 'user' || !reference.userId || !reference.login)
-            vaultWorkspaceAccessDenied();
-          const kernel = evaluateOwnedUserOperation(
-            coreDb!,
-            actor,
-            reference.userId,
-            'vault.admin',
-            true
-          );
-          if (kernel.effect !== 'allow') vaultWorkspaceAccessDenied();
-          return { reference, kernel };
-        },
-        () => references,
-        (_facts, _actor, beforeSubmit, decisionId) => effect(decisionId, beforeSubmit),
-        lineage
-      );
-    }
     return governWorkspaceVaultEffect({ ...dependencies, coreDb }, context, {
       operation: 'vault.grant-issue',
       right: 'vault.admin',
@@ -1225,15 +1240,72 @@ export function createVaultOperationImplementations(dependencies: {
           vaultWorkspaceAccessDenied();
         return { referenceId, ownerScope, workspaceId, currentVersion, status };
       },
-      run: effect,
+      run: (decisionId, beforeSubmit) => {
+        const issue = () => effect(decisionId, beforeSubmit);
+        if (selected.ownerScope !== 'user') return issue();
+        if (!selected.userId || !dataRoot) return vaultAdminUnavailableError();
+        const userDb = { scope: 'user' as const, dataRoot, userId: selected.userId };
+        // The Workspace records success with the grant. The User keeps the outcome of a lost or failed write.
+        return recordVaultChange(issue, async (outcome) => {
+          if (outcome === 'succeeded') return;
+          await recordVaultAuditEvent({
+            userDb,
+            actor: context.actorRef,
+            ...(context.delegatedBy ? { delegatedBy: context.delegatedBy } : {}),
+            ...(context.authentication ? { authentication: context.authentication } : {}),
+            action: 'vault.grant-issue',
+            resource: `vault-reference:${selected.referenceId}`,
+            requestId: input.requestId,
+            permissionDecisionId: decisionId,
+            outcome,
+            summary: `Personal Vault grant issuance ${outcome}.`,
+          });
+        });
+      },
     });
   };
+
+  async function takeBack(
+    shareId: string,
+    c: AdmittedOperationContext,
+    action: 'vault.share-revoke' | 'vault.grant-withdraw',
+    expected?: { referenceId: string; workspaceId: string; grantId: string }
+  ) {
+    if (!dataRoot) return vaultAdminUnavailableError();
+    const userId = publicOperationActor(c).userId;
+    const ended = await personalChange(
+      c,
+      userId,
+      action,
+      `vault-share:${shareId}`,
+      () =>
+        revokeVaultShareOffMain(dataRoot, {
+          userId,
+          actor: c.actorRef,
+          shareId,
+          ...(expected
+            ? { referenceId: expected.referenceId, workspaceId: expected.workspaceId }
+            : {}),
+        }),
+      expected?.grantId
+    );
+    const keptByTurns = await closeRevokedCredentialBindings(
+      revocationDeps,
+      {
+        referenceId: ended.referenceId,
+        owner: { ownerScope: 'user', userId },
+        share: { shareId, workspaceId: ended.workspaceId },
+      },
+      viewerOf(c)
+    );
+    return { ...ended, keptByTurns };
+  }
 
   /** Withdraws personal reference consent without manufacturing Workspace membership. */
   async function withdrawOwnedGrant(
     input: { workspaceId: string; grantId: string },
     context: AdmittedOperationContext
-  ): Promise<WorkspaceVaultGrant> {
+  ): Promise<OperationOutput<'vault.grant-withdraw'>> {
     return governedUserVaultOperation(
       'vault.grant-withdraw',
       context,
@@ -1248,7 +1320,12 @@ export function createVaultOperationImplementations(dependencies: {
           vaultWorkspaceAccessDenied();
         }
         const reference = await findVaultReferenceOffMain(coreDb.dataRoot, grant.vaultReferenceId);
-        if (!reference || reference.ownerScope !== 'user' || !reference.userId) {
+        if (
+          !grant.shareId ||
+          !reference?.login ||
+          reference.ownerScope !== 'user' ||
+          reference.userId !== actor.userId
+        ) {
           vaultWorkspaceAccessDenied();
         }
         const kernel = evaluateOwnedUserOperation(
@@ -1266,17 +1343,25 @@ export function createVaultOperationImplementations(dependencies: {
         referenceId: selected.reference.referenceId,
         workspaceId: input.workspaceId,
       }),
-      async (_selected, _actor, beforeSubmit) => {
+      async ({ grant }, _actor, beforeSubmit) => {
         await beforeSubmit();
-        const { workspaceId, grantId } = input;
-        const owner = { ownerScope: 'workspace', workspaceId } as const;
-        const { value } = await withdrawOrdinary(
-          { grantId, workspaceId },
-          () =>
-            revokeVaultGrantOffMain(coreDb!.dataRoot, { grantId, owner, actor: context.actorRef }),
-          { viewer: viewerOf(context) }
+        const { keptByTurns, endedAt, endedReason } = await takeBack(
+          grant.shareId!,
+          context,
+          'vault.grant-withdraw',
+          {
+            referenceId: grant.vaultReferenceId,
+            workspaceId: input.workspaceId,
+            grantId: grant.grantId,
+          }
         );
-        return value as WorkspaceVaultGrant;
+        return {
+          ...projectGrant(grant),
+          status: 'revoked' as const,
+          endedAt,
+          endedReason,
+          keptByTurns,
+        };
       }
     );
   }
@@ -1380,24 +1465,39 @@ export function createVaultOperationImplementations(dependencies: {
           if (quarantined) {
             const requestedAt = new Date().toISOString();
             const markUsedAtOrAfter = new Date(Date.now() - 1_000).toISOString();
-            const [openSandboxes, excludePlans] = await Promise.all([
-              listOpenExecutionSandboxesOffMain(coreDb!.dataRoot).catch((error) => {
+            const openSandboxes = await listOpenExecutionSandboxesOffMain(coreDb!.dataRoot).catch(
+              (error) => {
                 logRedactedErrorCause('vault.login_quarantine_open_sandboxes_read_failed', error, {
                   referenceId,
                 });
                 return null;
-              }),
-              listMediatedInjectionPlansOffMain(coreDb!.dataRoot),
-            ]);
+              }
+            );
             const openLaunchIds = openSandboxes
               ? [...new Set(openSandboxes.flatMap(openSandboxLaunchesOf))]
               : undefined;
             const markPayload = {
               referenceId,
               requestedAt,
-              excludePlans,
               ...(openLaunchIds !== undefined ? { openLaunchIds, markUsedAtOrAfter } : {}),
             };
+            // Mark User-DB login uses first (owner database), then any pre-upgrade Workspace uses.
+            try {
+              await retryOnce(() =>
+                markReferenceStopRequestedOffMain(
+                  coreDb!.dataRoot,
+                  { ownerScope: 'user', userId: userId! },
+                  markPayload
+                )
+              );
+            } catch (error) {
+              homesFailed = true;
+              pendingMarks.push({ ownerScope: 'user', userId: userId!, ...markPayload });
+              logRedactedErrorCause('vault.login_quarantine_user_stop_wish_failed', error, {
+                userId: userId!,
+                referenceId,
+              });
+            }
             let homes: Awaited<ReturnType<typeof listVaultHomesOffMain>> | null = null;
             try {
               homes = await retryOnce(() => listVaultHomesOffMain(coreDb!.dataRoot));
@@ -1460,6 +1560,334 @@ export function createVaultOperationImplementations(dependencies: {
   }
 
   /** Executes the existing Vault lifecycle and awaits required runtime revocation outside SQL. */
+
+  function userOwner(input: { targetUserId?: string | undefined }, c: AdmittedOperationContext) {
+    return {
+      ownerScope: 'user' as const,
+      userId: input.targetUserId ?? publicOperationActor(c).userId,
+    };
+  }
+
+  async function userItem(owner: ReturnType<typeof userOwner>, referenceId: string) {
+    if (!dataRoot) return vaultAdminUnavailableError();
+    const reference = await getVaultReferenceOffMain(dataRoot, owner, referenceId);
+    if (!reference || reference.ownerScope !== 'user' || reference.userId !== owner.userId)
+      return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
+    return reference;
+  }
+
+  function personalReference(reference: VaultReferenceRecord) {
+    return {
+      ...projectReference(reference),
+      ownerScope: 'user' as const,
+      workspaceId: null,
+      userId: reference.userId!,
+    };
+  }
+
+  /** The User write and Core Audit are separate commits. Correlate intent and outcome even for a lost reply. */
+  async function personalChange<T>(
+    c: AdmittedOperationContext,
+    userId: string,
+    action: string,
+    resource: string,
+    change: () => Promise<T>,
+    vaultGrantId?: string
+  ) {
+    if (!dataRoot) return vaultAdminUnavailableError();
+    const requestId = c.publicRequestId ?? randomUUID();
+    const record: RecordVaultChange = async (outcome) => {
+      await recordServerAuditEvent(dataRoot, {
+        requestId,
+        actor: c.actorRef,
+        subject: { kind: 'user', id: userId },
+        ...(vaultGrantId ? { vaultGrantId } : {}),
+        resource,
+        action,
+        category: 'system',
+        outcome,
+        ...(c.delegatedBy ? { delegatedBy: c.delegatedBy } : {}),
+        ...(c.authentication ? { authentication: c.authentication } : {}),
+        summary: `Personal Vault change ${outcome}.`,
+      });
+    };
+    await c.recheckAdmission?.();
+    await record('unknown');
+    try {
+      return await recordVaultChange(change, record);
+    } catch (error) {
+      if (
+        error instanceof VaultChangeUnknownError &&
+        (action === 'vault.share-revoke' || action === 'vault.grant-withdraw')
+      ) {
+        // Keep the unknown outcome and its cause. A share end is safe to repeat by ID.
+        error.message = `OpenKit does not know whether the share ended. ${SAME_REQUEST} to make sure it ends.`;
+      }
+      if (error instanceof OperationError) throw error;
+      if (error instanceof StorageOperationRefusalError)
+        return vaultFailure('This Vault change is not allowed.', 'invalid_request', 400, error);
+      return vaultFailure(
+        'Check the personal Vault before trying again.',
+        'vault_mutation_failed',
+        409,
+        error
+      );
+    }
+  }
+
+  async function savePersonal(
+    input: OperationInput<'vault.user-secret-create'> | OperationInput<'vault.user-secret-rotate'>,
+    c: AdmittedOperationContext
+  ) {
+    if (!vaultUnlockState) return vaultAdminUnavailableError();
+    const owner = userOwner(input, c);
+    const reference = 'referenceId' in input ? await userItem(owner, input.referenceId) : undefined;
+    const id = reference?.referenceId ?? allocateEntityId('vault');
+    return personalChange(
+      c,
+      owner.userId,
+      reference ? 'vault.user-secret-rotate' : 'vault.user-secret-create',
+      `vault-reference:${id}`,
+      async () => personalReference(await saveItem(input, owner, id, c, reference))
+    );
+  }
+
+  async function withdrawPersonal(
+    input: OperationInput<'vault.user-secret-revoke'>,
+    c: AdmittedOperationContext,
+    emergency: boolean
+  ) {
+    if (!vaultUnlockState || !dataRoot) return vaultAdminUnavailableError();
+    const owner = userOwner(input, c);
+    const { referenceId } = input;
+    const reference = await userItem(owner, referenceId);
+    const resource = `vault-reference:${referenceId}`;
+    const backend = vaultUnlockState.backend();
+    const target = { referenceId, owner };
+    let endingFailed = false;
+    const pendingMarks: PendingStopWishMark[] = [];
+    const store = async () => {
+      const requestedAt = new Date().toISOString();
+      const markUsedAtOrAfter = new Date(Date.now() - 1000).toISOString();
+      const sandboxes = emergency
+        ? await listOpenExecutionSandboxesOffMain(dataRoot).catch(() => null)
+        : null;
+      const launchInfo = sandboxes
+        ? {
+            openLaunchIds: [...new Set(sandboxes.flatMap(openSandboxLaunchesOf))],
+            markUsedAtOrAfter,
+          }
+        : {};
+      return personalChange(
+        c,
+        owner.userId,
+        emergency ? 'vault.user-secret-emergency-revoke' : 'vault.user-secret-revoke',
+        resource,
+        () =>
+          publicMutation(
+            'reference-revoke',
+            {
+              referenceId,
+              ...(emergency
+                ? {
+                    markStopRequestedAt: requestedAt,
+                    ...launchInfo,
+                    onStopWishMarkFailed: () => {
+                      pendingMarks.push({ ...owner, referenceId, requestedAt, ...launchInfo });
+                    },
+                  }
+                : {}),
+              onEndingDispatchFailed: () => {
+                endingFailed = true;
+              },
+            },
+            c,
+            reference
+          )
+      );
+    };
+    const options = {
+      viewer: viewerOf(c),
+      erase: () => backend.erase(target),
+      endingDispatchUnproved: () => endingFailed,
+    };
+    const result = emergency
+      ? await withdrawEmergency(target, store, {
+          ...options,
+          context: c,
+          auditScope: { kind: 'user', userId: owner.userId, resource },
+          stopWishMarkOutcome: () => ({
+            homesFailed: pendingMarks.length > 0,
+            failedWorkspaces: new Set<string>(),
+            pendingMarks,
+          }),
+        })
+      : await withdrawOrdinary(target, store, options);
+    const { value, ...facts } = result;
+    return {
+      ...personalReference(value),
+      ...facts,
+      providerRevocationUrl: providerRevocationUrlForSecretKind(value.secretKind),
+    };
+  }
+
+  /** Both Vaults seal the same fields and commit their metadata beside the encrypted version. */
+  async function saveItem(
+    input: {
+      material?: string | undefined;
+      fields?: readonly AuthoredSecretFieldInput[] | undefined;
+      secretKind?: string;
+      displayName?: string | undefined;
+      destinations?: readonly string[] | null | undefined;
+      expiresAt?: string | null | undefined;
+      workersMayHold?: boolean | undefined;
+      peopleMaySee?: boolean | undefined;
+    },
+    owner:
+      | { ownerScope: 'user'; userId: string }
+      | { ownerScope: 'workspace'; workspaceId: string },
+    referenceId: string,
+    c: AdmittedOperationContext,
+    reference?: VaultReferenceRecord
+  ) {
+    const backend = vaultUnlockState!.backend();
+    if (backend.health().state !== 'available')
+      return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
+    if (reference) assertCoreMayRotateCredentialFamily(reference);
+    let normalizedDestinations: readonly string[] | null | undefined;
+    if (input.destinations !== undefined) {
+      try {
+        normalizedDestinations = normalizeItemDestinations(input.destinations);
+      } catch (error) {
+        return vaultFailure(
+          error instanceof Error ? error.message : 'Invalid destination list.',
+          'invalid_request',
+          400,
+          error
+        );
+      }
+    }
+    let expiresAtIso: string | null | undefined;
+    if (input.expiresAt !== undefined) {
+      if (input.expiresAt === null) {
+        expiresAtIso = null;
+      } else {
+        const expMs = Date.parse(input.expiresAt);
+        if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+          return vaultFailure('Vault item expiry must be in the future.', 'invalid_request', 400);
+        }
+        expiresAtIso = new Date(expMs).toISOString();
+      }
+    }
+    if (!reference) {
+      let prepared: ReturnType<typeof prepareCreateVaultFields>;
+      try {
+        prepared = prepareCreateVaultFields({ material: input.material, fields: input.fields });
+      } catch (error) {
+        return vaultFailure(
+          error instanceof Error ? error.message : 'Invalid Vault fields.',
+          'invalid_request',
+          400,
+          error
+        );
+      }
+      const commitCreate = async (
+        _version: number,
+        sealed: Parameters<Parameters<typeof backend.store>[1]>[1]
+      ) => {
+        const { inserted, reference } = await publicMutation(
+          'reference-create',
+          {
+            sealed,
+            referenceId,
+            ...owner,
+            secretKind: input.secretKind!,
+            displayName: input.displayName ?? input.secretKind!,
+            fields: prepared.declarations,
+            ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+            ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+            ...(normalizedDestinations !== undefined
+              ? { destinations: normalizedDestinations }
+              : {}),
+            ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
+          },
+          c
+        );
+        if (!inserted) throw new Error('Reference conflict.');
+        return reference;
+      };
+      try {
+        const created =
+          input.fields !== undefined && backend.storeFields
+            ? await backend.storeFields(
+                {
+                  referenceId,
+                  declarations: prepared.declarations,
+                  fields: prepared.values,
+                  metadata: owner,
+                },
+                commitCreate
+              )
+            : await backend.store(
+                {
+                  referenceId,
+                  material: input.material!,
+                  metadata: owner,
+                },
+                commitCreate
+              );
+        return created;
+      } finally {
+        for (const entry of prepared.values) {
+          if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
+        }
+      }
+    }
+    let prepared: ReturnType<typeof prepareRotateVaultFields>;
+    try {
+      prepared = prepareRotateVaultFields(vaultReferenceFieldsOf(reference), {
+        material: input.material,
+        fields: input.fields,
+      });
+    } catch (error) {
+      return vaultFailure(
+        error instanceof Error ? error.message : 'Invalid Vault replacement fields.',
+        'invalid_request',
+        400,
+        error
+      );
+    }
+    const commitRotate = (
+      currentVersion: number,
+      sealed: Parameters<Parameters<typeof backend.rotate>[1]>[1]
+    ) =>
+      publicMutation(
+        'reference-advance',
+        {
+          sealed,
+          referenceId,
+          currentVersion,
+          expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
+          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+          ...(normalizedDestinations !== undefined ? { destinations: normalizedDestinations } : {}),
+          ...(expiresAtIso !== undefined ? { expiresAt: expiresAtIso } : {}),
+        },
+        c,
+        reference
+      );
+    try {
+      const result =
+        (input.fields !== undefined || prepared.declarations.length > 1) && backend.rotateFields
+          ? await backend.rotateFields({ reference, fields: prepared.values }, commitRotate)
+          : await backend.rotate({ reference, material: input.material! }, commitRotate);
+      return result;
+    } finally {
+      for (const entry of prepared.values) {
+        if (Buffer.isBuffer(entry.value)) entry.value.fill(0);
+      }
+    }
+  }
   function mutate(
     input: {
       workspaceId: string;
@@ -1491,10 +1919,17 @@ export function createVaultOperationImplementations(dependencies: {
       workspaceId: string;
       referenceId?: string;
       grantId?: string;
-      material?: string;
+      material?: string | undefined;
+      fields?: readonly AuthoredSecretFieldInput[] | undefined;
+      displayName?: string | undefined;
+      workersMayHold?: boolean | undefined;
+      peopleMaySee?: boolean | undefined;
+      destinations?: readonly string[] | null | undefined;
       secretKind?: string;
-      expiresAt?: string | undefined;
+      expiresAt?: string | null | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
+      field?: string | undefined;
+      destination?: string | undefined;
       targetAgentId?: string | undefined;
       targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
@@ -1507,13 +1942,21 @@ export function createVaultOperationImplementations(dependencies: {
       workspaceId: string;
       referenceId?: string;
       grantId?: string;
-      material?: string;
+      material?: string | undefined;
+      fields?: readonly AuthoredSecretFieldInput[] | undefined;
+      displayName?: string | undefined;
+      workersMayHold?: boolean | undefined;
+      peopleMaySee?: boolean | undefined;
+      destinations?: readonly string[] | null | undefined;
       secretKind?: string;
-      expiresAt?: string | undefined;
+      expiresAt?: string | null | undefined;
       injectionPath?: 'gateway-only' | 'runtime-env' | 'runtime-file' | undefined;
+      field?: string | undefined;
+      destination?: string | undefined;
       targetAgentId?: string | undefined;
       targetLaunchId?: string | undefined;
       targetCapabilityId?: string | undefined;
+      shareId?: string | undefined;
       actionMcpTarget?: OperationInput<'vault.grant-create'>['actionMcpTarget'];
     },
     c: AdmittedOperationContext,
@@ -1549,48 +1992,46 @@ export function createVaultOperationImplementations(dependencies: {
         if (!grant || grant.ownerScope !== 'workspace' || grant.workspaceId !== workspaceId)
           return vaultFailure('Vault grant not found.', 'vault_grant_not_found', 404);
         const { grantId } = grant;
+        let endingDispatchUnproved = false;
         const { value, keptByTurns } = await withdrawOrdinary(
           { grantId, workspaceId },
-          () => publicMutation('grant-revoke', { grantId }, c),
-          { record, viewer: viewerOf(c) }
+          () =>
+            publicMutation(
+              'grant-revoke',
+              {
+                grantId,
+                onEndingDispatchFailed: () => {
+                  endingDispatchUnproved = true;
+                },
+              },
+              c
+            ),
+          { record, viewer: viewerOf(c), endingDispatchUnproved: () => endingDispatchUnproved }
         );
-        return { ...(value as WorkspaceVaultGrant), keptByTurns };
+        return { ...projectGrant(value), keptByTurns };
       }
       if (action !== 'revoke' && backend.health().state !== 'available')
         return vaultFailure('Vault backend is not available.', 'vault_backend_not_available', 423);
-      if (action === 'create') {
-        const referenceId = allocateEntityId('vault');
-        const created = await backend.store(
-          {
-            referenceId,
-            material: input.material!,
-            metadata: { ownerScope: 'workspace', workspaceId },
-          },
-          async (_version, sealed) => {
-            const { inserted, reference } = await publicMutation(
-              'reference-create',
-              {
-                sealed,
-                referenceId,
-                ownerScope: 'workspace',
-                workspaceId,
-                secretKind: input.secretKind!,
-                displayName: input.secretKind!,
-              },
-              c
-            );
-            if (!inserted) throw new Error('Reference conflict.');
-            return reference;
-          }
+      if (action === 'create')
+        return projectReference(
+          await saveItem(
+            input,
+            { ownerScope: 'workspace', workspaceId },
+            allocateEntityId('vault'),
+            c
+          )
         );
-        return projectReference(created);
-      }
       const referenceId = input.referenceId!;
-      const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
+      const workspace = { ownerScope: 'workspace', workspaceId } as const;
+      const shared = action === 'grant' && input.shareId !== undefined;
+      const reference = shared
+        ? await findVaultReferenceOffMain(coreDb.dataRoot, referenceId)
+        : await getVaultReferenceOffMain(coreDb.dataRoot, workspace, referenceId);
       if (
         !reference ||
-        reference.ownerScope !== 'workspace' ||
-        reference.workspaceId !== workspaceId
+        (shared
+          ? reference.ownerScope !== 'user'
+          : reference.ownerScope !== 'workspace' || reference.workspaceId !== workspaceId)
       )
         return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
       // A repeated revocation or withdrawal of an unbound secret is accepted.
@@ -1601,10 +2042,27 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
       if (action === 'revoke') {
         const owner = { ownerScope: 'workspace', workspaceId } as const;
+        let endingDispatchUnproved = false;
         const { value, keptByTurns, storedValueErased } = await withdrawOrdinary(
           { referenceId, owner },
-          () => publicMutation('reference-revoke', { referenceId }, c, reference),
-          { record, erase: () => backend.erase({ referenceId, owner }), viewer: viewerOf(c) }
+          () =>
+            publicMutation(
+              'reference-revoke',
+              {
+                referenceId,
+                onEndingDispatchFailed: () => {
+                  endingDispatchUnproved = true;
+                },
+              },
+              c,
+              reference
+            ),
+          {
+            record,
+            erase: () => backend.erase({ referenceId, owner }),
+            viewer: viewerOf(c),
+            endingDispatchUnproved: () => endingDispatchUnproved,
+          }
         );
         return {
           ...projectReference(value),
@@ -1634,16 +2092,33 @@ export function createVaultOperationImplementations(dependencies: {
             400
           );
         const actionTarget = input.actionMcpTarget;
+        const effectiveInjectionPath = actionTarget
+          ? 'gateway-only'
+          : (input.injectionPath ?? 'gateway-only');
+        let validatedGrant: { readonly field: string | null; readonly destination: string | null };
+        try {
+          validatedGrant = validateGrantFieldAndDestination({
+            reference,
+            injectionPath: effectiveInjectionPath,
+            field: input.field,
+            destination: input.destination,
+            actionMcpEndpoint: actionTarget?.endpoint,
+          });
+        } catch (error) {
+          if (error instanceof VaultGrantLimitError) {
+            return vaultFailure(error.message, error.code, error.status, error);
+          }
+          throw error;
+        }
         const grant = await publicMutation(
           'grant-create',
           {
             grantId: allocateEntityId('grant'),
             vaultReferenceId: referenceId,
+            ...(input.shareId ? { shareId: input.shareId } : {}),
             ownerScope: 'workspace',
             workspaceId,
-            allowedInjectionPaths: [
-              actionTarget ? 'gateway-only' : (input.injectionPath ?? 'gateway-only'),
-            ],
+            allowedInjectionPaths: [effectiveInjectionPath],
             targetAgentId: actionTarget ? null : (input.targetAgentId ?? null),
             targetLaunchId: actionTarget ? null : (input.targetLaunchId ?? null),
             targetCapabilityId: actionTarget
@@ -1658,29 +2133,17 @@ export function createVaultOperationImplementations(dependencies: {
                   ? 'Worker GitHub CLI'
                   : 'Gateway-only credential',
             expiresAt: input.expiresAt ? new Date(input.expiresAt).toISOString() : null,
+            field: validatedGrant.field,
+            destination: validatedGrant.destination,
           },
           c,
           reference
         );
-        return grant as WorkspaceVaultGrant;
+        return projectGrant(grant);
       }
-      assertCoreMayRotateCredentialFamily(reference);
-      const result = await backend.rotate(
-        { reference, material: input.material! },
-        (currentVersion, sealed) =>
-          publicMutation(
-            'reference-advance',
-            {
-              sealed,
-              referenceId,
-              currentVersion,
-              expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-            },
-            c,
-            reference
-          )
+      return projectReference(
+        await saveItem(input, { ownerScope: 'workspace', workspaceId }, referenceId, c, reference)
       );
-      return projectReference(result);
     };
     const isWithdrawal = action === 'revoke' || action === 'revoke-grant';
     try {
@@ -1706,21 +2169,6 @@ export function createVaultOperationImplementations(dependencies: {
         error
       );
     }
-  }
-
-  /** Retained Server shared-MCP history stays scoped to the current supported reference family. */
-  async function serverMcpGrantIds(): Promise<Set<string>> {
-    if (!coreDb) return vaultFailure('Core DB is not available.', 'not_found', 404);
-    const [grants, references] = await Promise.all([
-      listVaultGrantsOffMain(coreDb.dataRoot, { ownerScope: 'server' }),
-      listVaultReferencesOffMain(coreDb.dataRoot, { ownerScope: 'server' }),
-    ]);
-    const mcpRefs = new Set(references.filter(isServerMcpReference).map((r) => r.referenceId));
-    return new Set(
-      grants
-        .filter((grant) => grant.ownerScope === 'server' && mcpRefs.has(grant.vaultReferenceId))
-        .map((grant) => grant.grantId)
-    );
   }
 
   return {
@@ -1754,25 +2202,6 @@ export function createVaultOperationImplementations(dependencies: {
         input,
         context
       ),
-    'vault.server-mcp-injection-plan-list': async () => {
-      const grantIds = await serverMcpGrantIds();
-      const plans = (await listVaultInjectionPlansOffMain(coreDb!.dataRoot)).filter((plan) =>
-        grantIds.has(plan.grantId)
-      );
-      return { items: plans };
-    },
-    'vault.server-mcp-injection-receipt-list': async () => {
-      const grantIds = await serverMcpGrantIds();
-      const planIds = new Set(
-        (await listVaultInjectionPlansOffMain(coreDb!.dataRoot))
-          .filter((plan) => grantIds.has(plan.grantId))
-          .map((plan) => plan.planId)
-      );
-      const receipts = (await listVaultInjectionReceiptsOffMain(coreDb!.dataRoot)).filter(
-        (receipt) => planIds.has(receipt.planId)
-      );
-      return { items: receipts };
-    },
     'vault.status': () => {
       return vaultAdminStatus();
     },
@@ -1971,7 +2400,7 @@ export function createVaultOperationImplementations(dependencies: {
             await listVaultUseRecordsOffMain(coreDb.dataRoot, {
               ownerScope: 'server',
             })
-          ).map(({ stopRequestedAt: _stopRequestedAt, ...record }) => record),
+          ).map(projectUseRecord),
         } as OperationOutput<'vault.server-use-list'>;
       } catch (error) {
         vaultReadFailure(error);
@@ -2222,6 +2651,103 @@ export function createVaultOperationImplementations(dependencies: {
         );
       }
     },
+    'vault.secret-reveal': (input, c) =>
+      reveal(input.referenceId, { ownerScope: 'workspace', workspaceId: input.workspaceId }, c),
+
+    'vault.share-create': async (input, c) => {
+      if (!dataRoot) return vaultAdminUnavailableError();
+      const { userId } = userOwner(input, c);
+      const shareId = randomUUID();
+      return personalChange(c, userId, 'vault.share-create', `vault-share:${shareId}`, () =>
+        createVaultShareOffMain(dataRoot, {
+          userId,
+          referenceId: input.referenceId,
+          workspaceId: input.workspaceId,
+          shareId,
+          audience: input.audience ?? 'own-work',
+          workersMayHold: input.workersMayHold ?? false,
+          ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
+        })
+      );
+    },
+    'vault.share-revoke': (input, c) => takeBack(input.shareId, c, 'vault.share-revoke'),
+    'vault.share-list': async (input, c) => {
+      if (!dataRoot) return vaultAdminUnavailableError();
+      return { items: await listVaultSharesOffMain(dataRoot, userOwner(input, c).userId) };
+    },
+    'vault.workspace-share-list': async ({ workspaceId }) => {
+      if (!dataRoot) return vaultAdminUnavailableError();
+      const items: OperationOutput<'vault.workspace-share-list'>['items'] = [];
+      // Only existing User databases can have shares. Opening a new one would create it.
+      for (const userId of (await listVaultHomesOffMain(dataRoot, true)).userIds) {
+        const shares = await listVaultSharesOffMain(dataRoot, userId, workspaceId);
+        items.push(...shares.filter((share) => share.status === 'active'));
+      }
+      return { items };
+    },
+    'vault.user-reference-list': async (input, c) => {
+      if (!dataRoot) return vaultAdminUnavailableError();
+      return {
+        items: (await listVaultReferencesOffMain(dataRoot, userOwner(input, c))).map(
+          personalReference
+        ),
+      };
+    },
+    'vault.user-use-list': async (input, c) => {
+      if (!dataRoot) return vaultAdminUnavailableError();
+      const records = await listVaultUseRecordsOffMain(dataRoot, userOwner(input, c));
+      return {
+        vaultUseRecords: records.map((record) => ({
+          ...projectUseRecord(record),
+          ownerScope: 'user' as const,
+          workspaceId: null,
+        })),
+      } as OperationOutput<'vault.user-use-list'>;
+    },
+    'vault.user-secret-create': savePersonal,
+    'vault.user-secret-rotate': savePersonal,
+    'vault.user-secret-edit': async (input, c) => {
+      const owner = userOwner(input, c);
+      const { targetUserId: _, ...edits } = input;
+      await userItem(owner, input.referenceId);
+      return personalChange(
+        c,
+        owner.userId,
+        'vault.user-secret-edit',
+        `vault-reference:${input.referenceId}`,
+        async () => {
+          await c.recheckAdmission?.();
+          return personalReference(
+            await editVaultReferenceOffMain(dataRoot!, { ...edits, owner, actor: c.actorRef })
+          );
+        }
+      );
+    },
+    'vault.user-secret-revoke': (input, c) =>
+      withdrawPersonal(input, c, false) as Promise<OperationOutput<'vault.user-secret-revoke'>>,
+    'vault.user-secret-emergency-revoke': (input, c) =>
+      withdrawPersonal(input, c, true) as Promise<
+        OperationOutput<'vault.user-secret-emergency-revoke'>
+      >,
+    'vault.user-withdrawal-preview': async (input, c) => {
+      const owner = userOwner(input, c);
+      await userItem(owner, input.referenceId);
+      const inspected = await findCredentialHolders(
+        dataRoot!,
+        { owner, referenceId: input.referenceId },
+        viewerOf(c)
+      );
+      return {
+        workersWithValue: inspected.withValue,
+        workersUsingThroughOpenKit: inspected.mediated,
+      };
+    },
+    'vault.user-secret-reveal': (input, c) =>
+      reveal(
+        input.referenceId,
+        { ownerScope: 'user', userId: input.targetUserId ?? publicOperationActor(c).userId },
+        c
+      ),
     'vault.reference-list': async (input) => {
       if (!coreDb) {
         return vaultFailure('Vault storage is not configured.', 'vault_storage_unavailable', 503);
@@ -2233,14 +2759,7 @@ export function createVaultOperationImplementations(dependencies: {
           ownerScope: 'workspace',
           workspaceId,
         })
-      ).map((reference) => ({
-        currentVersion: reference.currentVersion,
-        ownerScope: reference.ownerScope,
-        referenceId: reference.referenceId,
-        secretKind: reference.secretKind,
-        status: reference.status,
-        workspaceId: reference.workspaceId,
-      }));
+      ).map(projectReference);
 
       return {
         items,
@@ -2260,7 +2779,7 @@ export function createVaultOperationImplementations(dependencies: {
               ownerScope: 'workspace',
               workspaceId,
             })
-          ).map(({ stopRequestedAt: _stopRequestedAt, ...record }) => record),
+          ).map(projectUseRecord),
         } as OperationOutput<'vault.use-list'>;
       } catch (error) {
         vaultReadFailure(error);
@@ -2273,7 +2792,11 @@ export function createVaultOperationImplementations(dependencies: {
         return vaultAdminUnavailableError();
       }
 
-      unlockState.lock();
+      if (unlockState.lockAndNotify) {
+        await unlockState.lockAndNotify();
+      } else {
+        unlockState.lock();
+      }
       await recordVaultAdminAudit(c, {
         action: 'vault.lock',
         outcome: 'succeeded',
@@ -2297,7 +2820,7 @@ export function createVaultOperationImplementations(dependencies: {
         return {
           workspaceId,
           items: items.map((grant) => ({
-            ...grant,
+            ...projectGrant(grant),
             handsOutSecretValue: grant.allowedInjectionPaths.some(handsOutSecretValue),
             valueDisclosure: grantValueDisclosure(grant.allowedInjectionPaths),
           })),
@@ -2306,16 +2829,72 @@ export function createVaultOperationImplementations(dependencies: {
         vaultReadFailure(error);
       }
     },
-    'vault.injection-plan-list': (input, context) =>
-      inspectBindings('vault.injection-plan-list', input, context) as Promise<
-        OperationOutput<'vault.injection-plan-list'>
-      >,
-    'vault.injection-receipt-list': (input, context) =>
-      inspectBindings('vault.injection-receipt-list', input, context) as Promise<
-        OperationOutput<'vault.injection-receipt-list'>
-      >,
     'vault.secret-create': (input, c) => mutate(input, c, 'create'),
     'vault.secret-rotate': (input, c) => mutate(input, c, 'rotate'),
+    'vault.secret-edit': async (input, c) => {
+      if (!coreDb || !vaultUnlockState)
+        return vaultFailure('Vault storage is unavailable.', 'vault_storage_unavailable', 503);
+      const { workspaceId, referenceId } = input;
+      const reference = await findVaultReferenceOffMain(coreDb.dataRoot, referenceId);
+      if (
+        !reference ||
+        reference.ownerScope !== 'workspace' ||
+        reference.workspaceId !== workspaceId
+      )
+        return vaultFailure('Vault reference not found.', 'vault_reference_not_found', 404);
+      if (reference.status !== 'active')
+        return vaultFailure('Vault reference is not active.', 'vault_reference_not_active', 409);
+      const audit = prepareAuditEvent({
+        auditEventId: allocateEntityId('aud'),
+        workspaceId,
+        actor: c.actorRef,
+        ...(c.delegatedBy === undefined ? {} : { delegatedBy: c.delegatedBy }),
+        ...(c.authentication ? { authentication: c.authentication } : {}),
+        category: 'system',
+        action: 'vault.secret-edit',
+        outcome: 'succeeded',
+        resource: `vault-reference:${referenceId}`,
+        summary: 'Workspace Vault item metadata or limits were updated.',
+      });
+      await c.recheckAdmission?.();
+      try {
+        const updated = await editVaultReferenceOffMain(coreDb.dataRoot, {
+          owner: { ownerScope: 'workspace', workspaceId },
+          actor: c.actorRef,
+          referenceId,
+          ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+          ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
+          ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
+          ...(input.destinations !== undefined ? { destinations: input.destinations } : {}),
+          ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+          audit,
+        });
+        return projectReference(updated);
+      } catch (error) {
+        if (error instanceof OperationError || error instanceof StorageOperationRefusalError) {
+          if (error.code === 'vault_reference_edit_widening_forbidden') {
+            return vaultFailure(error.message, 'invalid_request', 400, error);
+          }
+          if (error.code === 'vault_reference_not_found') {
+            return vaultFailure(
+              'Vault reference not found.',
+              'vault_reference_not_found',
+              404,
+              error
+            );
+          }
+          if (error.code === 'vault_reference_inactive') {
+            return vaultFailure(
+              'Vault reference is not active.',
+              'vault_reference_not_active',
+              409,
+              error
+            );
+          }
+        }
+        throw error;
+      }
+    },
     'vault.secret-revoke': (input, c) => mutate(input, c, 'revoke'),
     'vault.secret-emergency-revoke': async (
       input,
@@ -2370,17 +2949,18 @@ export function createVaultOperationImplementations(dependencies: {
       };
       const failedMarkWorkspaces = new Set<string>();
       const pendingMarks: PendingStopWishMark[] = [];
+      let endingDispatchUnproved = false;
       const { value, storedValueErased, stoppedTurns, stillMayHave } = await withdrawEmergency(
         { referenceId, owner },
         async () => {
           failedMarkWorkspaces.clear();
           pendingMarks.length = 0;
+          endingDispatchUnproved = false;
           const requestedAt = new Date().toISOString();
           const markUsedAtOrAfter = new Date(Date.now() - 1_000).toISOString();
-          const [openSandboxes, excludePlans] = await Promise.all([
-            listOpenExecutionSandboxesOffMain(coreDb.dataRoot).catch(() => null),
-            listMediatedInjectionPlansOffMain(coreDb.dataRoot),
-          ]);
+          const openSandboxes = await listOpenExecutionSandboxesOffMain(coreDb.dataRoot).catch(
+            () => null
+          );
           const openLaunchIds = openSandboxes
             ? [...new Set(openSandboxes.flatMap(openSandboxLaunchesOf))]
             : undefined;
@@ -2390,7 +2970,6 @@ export function createVaultOperationImplementations(dependencies: {
               referenceId,
               audit,
               markStopRequestedAt: requestedAt,
-              excludePlans,
               ...(openLaunchIds !== undefined ? { openLaunchIds, markUsedAtOrAfter } : {}),
               onStopWishMarkFailed: () => {
                 failedMarkWorkspaces.add(workspaceId);
@@ -2399,9 +2978,11 @@ export function createVaultOperationImplementations(dependencies: {
                   ownerScope: 'workspace',
                   workspaceId,
                   requestedAt,
-                  excludePlans,
                   ...(openLaunchIds !== undefined ? { openLaunchIds, markUsedAtOrAfter } : {}),
                 });
+              },
+              onEndingDispatchFailed: () => {
+                endingDispatchUnproved = true;
               },
             },
             c,
@@ -2423,6 +3004,7 @@ export function createVaultOperationImplementations(dependencies: {
             failedWorkspaces: failedMarkWorkspaces,
             pendingMarks,
           }),
+          endingDispatchUnproved: () => endingDispatchUnproved,
         }
       );
       return {
@@ -2539,6 +3121,7 @@ export function createVaultOperationImplementations(dependencies: {
         await c.recheckAdmission?.();
         const { grantId } = source;
         const { workspaceId } = input;
+        let endingDispatchUnproved = false;
         const { value, keptByTurns } = await withdrawOrdinary(
           { grantId, workspaceId },
           () =>
@@ -2548,10 +3131,21 @@ export function createVaultOperationImplementations(dependencies: {
               constraints: input.constraints,
               owner: { ownerScope: 'workspace', workspaceId },
               audit: evidence.audit,
+              onEndingDispatchFailed: () => {
+                endingDispatchUnproved = true;
+              },
             }),
-          { viewer: viewerOf(c), askAgain: `Revoke the earlier grant ${grantId}` }
+          {
+            viewer: viewerOf(c),
+            endingDispatchUnproved: () => endingDispatchUnproved,
+            askAgain: `Revoke the earlier grant ${grantId}`,
+          }
         );
-        return { ...value, keptByTurns } as OperationOutput<'vault.grant-narrow'>;
+        return {
+          revokedGrant: projectGrant(value.revokedGrant),
+          grant: projectGrant(value.grant),
+          keptByTurns,
+        } as OperationOutput<'vault.grant-narrow'>;
       } catch (error) {
         if (error instanceof OperationError) throw error;
         if (error instanceof VaultGrantNarrowingError)
@@ -2612,7 +3206,78 @@ function projectReference(reference: VaultReferenceRecord) {
     secretKind,
     status,
     workspaceId,
+    displayName: reference.displayName,
+    fields: vaultReferenceFieldsOf(reference).map((field) => ({ id: field.id, type: field.type })),
+    workersMayHold: vaultReferenceWorkersMayHold(reference),
+    peopleMaySee: vaultReferencePeopleMaySee(reference),
+    destinations: reference.destinations ? [...reference.destinations] : null,
+    expiresAt: reference.expiresAt ?? null,
+    endedAt: reference.endedAt ?? null,
+    endedReason: reference.endedReason ?? null,
   } as VaultAdminWorkspaceReference;
+}
+
+/** Projects public Workspace grant fields explicitly so private storage columns never cross strict App API schemas. */
+function projectGrant(grant: import('./vault-native-codecs.js').VaultGrantRecord) {
+  return {
+    issuance: grant.issuance,
+    grantId: grant.grantId,
+    shareId: grant.shareId ?? null,
+    vaultReferenceId: grant.vaultReferenceId,
+    ownerScope: grant.ownerScope,
+    workspaceId: grant.workspaceId,
+    userId: grant.userId,
+    subjectSummary: grant.subjectSummary,
+    targetAgentId: grant.targetAgentId,
+    targetLaunchId: grant.targetLaunchId,
+    targetCapabilityId: grant.targetCapabilityId,
+    allowedInjectionPaths: [...grant.allowedInjectionPaths],
+    lifetime: grant.lifetime,
+    policyDecisionId: grant.policyDecisionId,
+    approvalId: grant.approvalId,
+    status: grant.status,
+    createdAt: grant.createdAt,
+    expiresAt: grant.expiresAt,
+    field: grant.field ?? null,
+    destination: grant.destination ?? null,
+    connectionId: grant.connectionId ?? null,
+    endedAt: grant.endedAt ?? null,
+    endedReason: grant.endedReason ?? null,
+  } as WorkspaceVaultGrant;
+}
+
+/** Projects public Vault use record fields explicitly, keeping holder place and internal stop-wish columns private. */
+function projectUseRecord(record: import('./vault-native-codecs.js').VaultUseRecord) {
+  return {
+    useId: record.useId,
+    ownerScope: record.ownerScope,
+    workspaceId: record.workspaceId,
+    vaultReferenceId: record.vaultReferenceId,
+    materialVersion: record.materialVersion,
+    resolvingPath: record.resolvingPath,
+    grantId: record.grantId,
+    planId: record.planId,
+    receiptId: record.receiptId,
+    launchId: record.launchId,
+    capabilityCallId: record.capabilityCallId,
+    outcome: record.outcome,
+    failureCode: record.failureCode,
+    auditEventId: record.auditEventId,
+    usedAt: record.usedAt,
+    consumerWorkspaceId: record.consumerWorkspaceId ?? null,
+    shareId: record.shareId ?? null,
+    field: record.field ?? null,
+    injectionPath: record.injectionPath ?? null,
+    target: record.target ?? null,
+    connectionId: record.connectionId ?? null,
+    holderKind: record.holderKind ?? null,
+    holderId: record.holderId ?? null,
+    deliveredAt: record.deliveredAt ?? null,
+    deliveryProof: record.deliveryProof ?? null,
+    valueExpiresAt: record.valueExpiresAt ?? null,
+    holderEndedAt: record.holderEndedAt ?? null,
+    holderEndProof: record.holderEndProof ?? null,
+  };
 }
 
 /** Uses the existing Vault failure owner for every non-enumerating Workspace access refusal. */

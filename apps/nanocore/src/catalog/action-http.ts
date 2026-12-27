@@ -11,6 +11,11 @@ const origins = {
   EU: 'https://openapi.eu.restosuite.ai',
 } as const;
 
+/** Resolves the fixed HTTPS origin for a Server connector connection region. */
+export function connectorOriginForRegion(region: keyof typeof origins): string {
+  return origins[region];
+}
+
 const endpoints = {
   '/api/v1/bo/shop/queryShopList': {
     kind: 'shops',

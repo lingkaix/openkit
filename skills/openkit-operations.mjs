@@ -540,6 +540,12 @@ export const operationExclusions = [
       'A pairing challenge is delivered only in the authenticated Web account flow; it is not an access token or a CLI output.',
     owner: 'legacy:docs/specs/20260930-pending_requests.md',
   },
+  ...['vault.secret-reveal', 'vault.user-secret-reveal'].map((name) => ({
+    source: 'app-api',
+    name,
+    reason: 'Only a person in an own signed-in session may confirm and see a Vault value.',
+    owner: 'docs/core/vault.md#A-VLT-3',
+  })),
   {
     source: 'core-projection',
     name: 'meta',

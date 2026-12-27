@@ -68,7 +68,11 @@ beforeAll(async () => {
     await core.call('vault.server-mcp-secret-create', { material }, operator)
   );
   const { grantId } = ok(
-    await core.call('vault.server-mcp-grant-create', { referenceId }, operator)
+    await core.call(
+      'vault.server-mcp-grant-create',
+      { referenceId, destination: new URL(upstream.url).origin },
+      operator
+    )
   );
   shared = { referenceId, grantId };
   await bindToolServer(core, {
@@ -140,6 +144,7 @@ const forWorkspace = (referenceId: string) => ({
   ownerScope: 'workspace',
   lifetime: 'workspace',
   injectionPath: 'gateway-only',
+  destination: 'https://tool.example.test',
 });
 
 const forToolServer = (over: object = {}) => ({
@@ -147,6 +152,7 @@ const forToolServer = (over: object = {}) => ({
   ownerScope: 'server',
   lifetime: 'server',
   injectionPath: 'gateway-only',
+  destination: new URL(upstream.url).origin,
   mcpSource: { serverId: TOOL_SERVER, slot: SLOT },
   ...over,
 });

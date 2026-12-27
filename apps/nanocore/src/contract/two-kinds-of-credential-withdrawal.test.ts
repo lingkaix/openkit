@@ -105,7 +105,12 @@ describe('two kinds of credential withdrawal', () => {
     const gatewayGrant = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId: disclosureSecret.referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId: disclosureSecret.referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     ) as { grantId: string };
@@ -206,6 +211,7 @@ describe('two kinds of credential withdrawal', () => {
           workspaceId,
           referenceId: ownerSecretOrdinary.referenceId,
           injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
         },
         administrator.session
       )
@@ -383,7 +389,12 @@ describe('two kinds of credential withdrawal', () => {
     const ownerOwnGrant = ok(
       await core.call(
         'vault.grant-create',
-        { workspaceId, referenceId: ownerOwnSecret.referenceId, injectionPath: 'gateway-only' },
+        {
+          workspaceId,
+          referenceId: ownerOwnSecret.referenceId,
+          injectionPath: 'gateway-only',
+          destination: 'https://tool.example.test',
+        },
         administrator.session
       )
     ) as { grantId: string };

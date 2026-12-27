@@ -42,13 +42,15 @@ export interface ProviderRegistrySummary {
 /** Existing consuming operation facts for the linked Vault Audit, never credential authority. */
 export interface ProviderCredentialUseContext {
   /** Actual actor admitted by the consuming operation. */
-  readonly actor: ActorRef;
+  readonly actor?: ActorRef;
   /** Existing consuming Workspace audience when available. */
   readonly consumerWorkspaceId?: string;
   /** Existing consuming AgentSession when available. */
   readonly launchId?: string;
   /** Existing capability call correlation when available. */
   readonly capabilityCallId?: string;
+  /** Canonical HTTP(S) origin of the provider endpoint being called, when configured. */
+  readonly destination?: string;
 }
 
 /**
