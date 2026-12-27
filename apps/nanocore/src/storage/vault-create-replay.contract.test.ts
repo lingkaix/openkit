@@ -176,11 +176,12 @@ it('checks every field privately on an identical repeat (A-VLT-6/23)', async () 
 
 it('does not replay a later version or a withdrawn item as the original (A-PRT-106)', async () => {
   const { send, caller } = command('server');
-  const referenceId = result(await send(), 'referenceId');
+  const created = await send();
+  const referenceId = result(created, 'referenceId');
   result(
     await core.call(
       'vault.server-mcp-secret-rotate',
-      { referenceId, material: randomUUID() },
+      { referenceId, expectedVersion: created.body.currentVersion, material: randomUUID() },
       caller
     ),
     'referenceId'
@@ -411,7 +412,8 @@ it('keeps the owner identity through restart, expiry, pruning and incomplete evi
     ] as const) {
       if (kind === 'expired-rotated' && (route === 'grant' || route === 'share')) continue;
       const request = await creation(route);
-      const id = result(await request.send(), request.key);
+      const created = await request.send();
+      const id = result(created, request.key);
       if (kind === 'expired-rotated') {
         const op =
           route === 'server'
@@ -419,7 +421,12 @@ it('keeps the owner identity through restart, expiry, pruning and incomplete evi
             : route === 'user'
               ? 'vault.user-secret-rotate'
               : 'vault.secret-rotate';
-        const target = route === 'workspace' ? { workspaceId: team.workspaceId } : {};
+        const target =
+          route === 'server'
+            ? { expectedVersion: created.body.currentVersion }
+            : route === 'workspace'
+              ? { workspaceId: team.workspaceId }
+              : {};
         const actor =
           route === 'server'
             ? operator
