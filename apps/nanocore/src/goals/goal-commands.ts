@@ -435,34 +435,99 @@ function batchWithinSubtreeScope(
   return true;
 }
 
-/** Decide inside the mutation transaction. Only a live delegation can name the whole Goal. */
-function boardChangeDirectAllowed(
+/** Every command declares whether it binds the board, only records work, or belongs to a person. */
+function commandAuthority(input: Change) {
+  switch (input.operation) {
+    case 'goal.create':
+    case 'goal.intent.revise':
+    case 'goal.settings.update':
+    case 'goal.pause':
+    case 'goal.resume':
+    case 'goal.cancel':
+    case 'goal.conversation.link':
+      return { kind: 'person' } as const;
+    case COMPLETION_ACCEPTANCE:
+      // The command offers a result. Only the person who answers the request can accept.
+      return { kind: 'open' } as const;
+    case BOARD_CHANGE_APPROVAL:
+      return input.applyDirectly
+        ? ({ kind: 'binding', input } as const)
+        : ({ kind: 'open' } as const);
+    case 'goal.card.create':
+      return input.disposition === 'proposed'
+        ? ({ kind: 'open' } as const)
+        : ({ kind: 'binding', input } as const);
+    case 'goal.card.edit':
+    case 'goal.card.cancel':
+      return { kind: 'binding', input } as const;
+    case 'goal.entry.add':
+      switch (input.entry.kind) {
+        case 'note':
+        case 'measurement':
+        case 'summary':
+          return { kind: 'open' } as const;
+        case 'review':
+          return input.entry.outcome === 'finding'
+            ? ({ kind: 'open' } as const)
+            : ({ kind: 'binding', input } as const);
+        case 'decision':
+          return { kind: 'binding', input } as const;
+        default:
+          return input.entry satisfies never;
+      }
+    default:
+      return input satisfies never;
+  }
+}
+
+/** The board and grant used here are the ones inside the mutation transaction. */
+function directActionAllowed(
   tx: StorageReadTx,
   row: GoalRow,
-  input: Extract<
-    Change,
-    {
-      operation:
-        | typeof BOARD_CHANGE_APPROVAL
-        | 'goal.card.create'
-        | 'goal.card.edit'
-        | 'goal.card.cancel';
-    }
-  >,
+  command: Change,
   nowMs: number
 ): boolean {
-  if (input.operation === BOARD_CHANGE_APPROVAL && !input.applyDirectly) return false;
-  if (input.actor.userId !== row.goal.responsibleUserId) {
-    return (
-      input.operation === 'goal.card.create' &&
-      input.disposition === 'proposed' &&
-      !coordinatorTurnOf(input)
-    );
-  }
+  const action = commandAuthority(command);
+  if (action.kind === 'person') return !coordinatorTurnOf(command);
+  if (action.kind === 'open') return command.operation !== BOARD_CHANGE_APPROVAL;
+  const { input } = action;
+  if (input.actor.userId !== row.goal.responsibleUserId) return false;
   if (!coordinatorTurnOf(input)) return true;
   const grant = resolveCurrentGoalDelegation(row, nowMs);
   if (!grant) return false;
   const { rootCardId } = grant.delegation.source;
+  if (input.operation === 'goal.entry.add') {
+    const { entry } = input;
+    const { workspaceId, threadId, goalId } = row.goal;
+    const cards = new Map(readCards(tx, goalId).map((card) => [card.cardId, card]));
+    const inScope = (cardId: string | null) =>
+      rootCardId === null || (!!cardId && cardInsideSubtree(cards, cardId, rootCardId));
+    if (entry.kind === 'review') return inScope(entry.cardId);
+    if (
+      entry.kind !== 'decision' ||
+      !inScope(entry.cardId) ||
+      (rootCardId !== null && entry.scope !== 'card')
+    )
+      return false;
+    if (!entry.replacesItemId) return true;
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const output = readThreadRow(tx, owner, threadId)?.thread;
+    if (!output) return false;
+    const readable = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
+      (id) => {
+        const origin = readThreadRow(tx, owner, id)?.thread;
+        return origin && mayUseThreadForDestination(origin, input.caller, { output });
+      }
+    );
+    const prior = activeGoalDecisionsInTx(tx, workspaceId, goalId, readable).find(
+      (item) => item.id === entry.replacesItemId
+    )?.goalEntry;
+    return (
+      prior?.kind === 'decision' &&
+      (rootCardId === null || prior.scope === 'card') &&
+      inScope(prior.cardId)
+    );
+  }
   const operations =
     input.operation === BOARD_CHANGE_APPROVAL
       ? input.operations
@@ -757,7 +822,7 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: ['Active'] }];
   if (input.operation === BOARD_CHANGE_APPROVAL) {
     const { pendingRequestId, turnId, createNewTurn, itemId } = boardChangeIds(ctx.tx, input);
-    if (boardChangeDirectAllowed(ctx.tx, row, input, Date.now())) {
+    if (directActionAllowed(ctx.tx, row, input, Date.now())) {
       const cancels = input.operations.flatMap((op) =>
         op.op === 'card.cut'
           ? stopCardEffects(reader, row, op.cardId)
@@ -1166,12 +1231,8 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       throw new StorageOperationRefusalError('forbidden');
     requireTaskGrant(tx, row, link.cardId, worker.agentId, Date.parse(now));
   }
-  if (
-    (input.operation === 'goal.card.create' ||
-      input.operation === 'goal.card.edit' ||
-      input.operation === 'goal.card.cancel') &&
-    !boardChangeDirectAllowed(tx, row, input, Date.parse(now))
-  ) {
+  const direct = directActionAllowed(tx, row, input, Date.parse(now));
+  if (!direct && input.operation !== BOARD_CHANGE_APPROVAL) {
     throw new StorageOperationRefusalError('forbidden', {
       owner: 'History',
       check: 'goal-board-authority',
@@ -1333,7 +1394,7 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       affectedCardRevisions,
       assignedCardIds: {},
     });
-    if (boardChangeDirectAllowed(tx, row, input, Date.parse(now))) {
+    if (direct) {
       const { assignedCardIds } = applyBoardChangeOperations(
         ctx,
         row,
