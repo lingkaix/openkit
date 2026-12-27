@@ -59,6 +59,101 @@ export interface VaultRestoreResetProjection {
   readonly unreadableOwners: readonly { readonly owner: string; readonly reason: string }[];
 }
 
+/**
+ * Non-secret Vault reference identity and version metadata supplied by M2 to M1 for restore
+ * comparisons. Contains zero secret bytes, nonces, ciphertexts, or human labels.
+ */
+export interface VaultRestoreReferenceMetadata {
+  readonly referenceId: string;
+  readonly secretKind: string;
+  readonly status: string;
+  readonly currentVersion: number;
+  readonly endedAt: string | null;
+  readonly hasMaterial: boolean;
+}
+
+/** Non-secret comparison of Vault reference identity and versions between backup copy and live store. */
+export interface VaultRestoreReferenceComparison {
+  readonly readable: boolean;
+  readonly backupReferences: readonly VaultRestoreReferenceMetadata[];
+  readonly liveReferences: readonly VaultRestoreReferenceMetadata[] | null;
+  readonly addedAfterCaptureReferenceIds: readonly string[] | null;
+  readonly rotatedAfterCaptureReferenceIds: readonly string[] | null;
+  readonly withdrawnAfterCaptureReferenceIds: readonly string[] | null;
+}
+
+/** Reads non-secret Vault reference identity and version metadata from one read-only SQLite tx. */
+export function readVaultReferenceMetadataForRestore(
+  tx: StorageReadTx
+): readonly VaultRestoreReferenceMetadata[] {
+  const result: VaultRestoreReferenceMetadata[] = [];
+  for (const item of rows<Item & { secret_kind?: string }>(
+    tx,
+    'vault_references',
+    'reference_id'
+  )) {
+    const mat = value(tx, item.reference_id);
+    result.push({
+      referenceId: item.reference_id,
+      secretKind: typeof item.secret_kind === 'string' ? item.secret_kind : 'unknown',
+      status: item.status,
+      currentVersion: version(item),
+      endedAt: item.ended_at,
+      hasMaterial: mat !== undefined && mat !== null,
+    });
+  }
+  return result;
+}
+
+/**
+ * Compares non-secret Vault reference identity and version metadata between a backup copy and the
+ * replaced live Vault store so M1/F1 can report later secret additions, rotations, and withdrawals
+ * without exposing any secret values.
+ */
+export function compareVaultReferenceMetadataForRestore(input: {
+  readonly copy: StorageReadTx;
+  readonly replaced: StorageReadTx | null;
+}): VaultRestoreReferenceComparison {
+  const backupReferences = readVaultReferenceMetadataForRestore(input.copy);
+  if (!input.replaced) {
+    return {
+      readable: false,
+      backupReferences,
+      liveReferences: null,
+      addedAfterCaptureReferenceIds: null,
+      rotatedAfterCaptureReferenceIds: null,
+      withdrawnAfterCaptureReferenceIds: null,
+    };
+  }
+  const liveReferences = readVaultReferenceMetadataForRestore(input.replaced);
+  const backupById = new Map(backupReferences.map((ref) => [ref.referenceId, ref]));
+  const addedAfterCaptureReferenceIds: string[] = [];
+  const rotatedAfterCaptureReferenceIds: string[] = [];
+  const withdrawnAfterCaptureReferenceIds: string[] = [];
+  for (const live of liveReferences) {
+    const saved = backupById.get(live.referenceId);
+    if (!saved) {
+      addedAfterCaptureReferenceIds.push(live.referenceId);
+      continue;
+    }
+    const savedEnded = saved.status === 'revoked' || saved.endedAt !== null;
+    const liveEnded = live.status === 'revoked' || live.endedAt !== null;
+    if (liveEnded && !savedEnded) {
+      withdrawnAfterCaptureReferenceIds.push(live.referenceId);
+    } else if (!liveEnded && live.currentVersion > saved.currentVersion) {
+      rotatedAfterCaptureReferenceIds.push(live.referenceId);
+    }
+  }
+  return {
+    readable: true,
+    backupReferences,
+    liveReferences,
+    addedAfterCaptureReferenceIds: addedAfterCaptureReferenceIds.sort(),
+    rotatedAfterCaptureReferenceIds: rotatedAfterCaptureReferenceIds.sort(),
+    withdrawnAfterCaptureReferenceIds: withdrawnAfterCaptureReferenceIds.sort(),
+  };
+}
+
 // The three owners have different columns. Keep the row intact and page by immutable ID.
 function* rows<T extends Row>(
   tx: StorageReadTx,

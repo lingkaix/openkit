@@ -3,12 +3,14 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { validatePolicyDocument } from '../policy/statements.js';
 import {
+  compareVaultReferenceMetadataForRestore,
   evaluateVaultAccess,
   hasReadableEndingActors,
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
   projectWorkspaceVaultRestoreReset,
+  readVaultReferenceMetadataForRestore,
 } from '../vault/vault-port.js';
 import { controlStoreFor } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -343,5 +345,78 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
         .prepare('SELECT status, ended_reason FROM vault_references WHERE reference_id=?')
         .get(refKept)
     ).toEqual({ status: 'revoked', ended_reason: 'restore' });
+  });
+
+  it('supplies non-secret Vault reference identity and version metadata to M1 without exposing ciphertext, nonce, or labels', () => {
+    const copyWs = makeWorkspaceVaultDb();
+    const liveWs = makeWorkspaceVaultDb();
+    const refRotated = allocateEntityId('vault');
+    const refWithdrawn = allocateEntityId('vault');
+    const refAdded = allocateEntityId('vault');
+    const actorJson = JSON.stringify({ kind: 'user', id: adminId });
+
+    const insertRef = (
+      db: Database.Database,
+      refId: string,
+      versionNum: number,
+      status: string,
+      endedAt: string | null
+    ) => {
+      db.prepare(
+        `INSERT INTO vault_references (
+           reference_id, display_name, secret_kind, backend_locator,
+           status, current_version, created_at, updated_at,
+           ended_at, ended_reason, ended_by_json
+         ) VALUES (?, 'DO_NOT_LEAK_LABEL', 'api-key', ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        refId,
+        endedAt ? null : `loc-${refId}`,
+        status,
+        endedAt ? 0 : versionNum,
+        AT,
+        NOW,
+        endedAt,
+        endedAt ? 'withdrawn' : null,
+        endedAt ? actorJson : null
+      );
+      if (!endedAt) {
+        db.prepare(
+          `INSERT INTO vault_material (reference_id, material_version, format_version, nonce, ciphertext, created_at)
+           VALUES (?, ?, 1, ?, ?, ?)`
+        ).run(refId, versionNum, Buffer.alloc(12, 7), Buffer.from('TOP_SECRET_CIPHERTEXT'), AT);
+      }
+    };
+
+    insertRef(copyWs.sqlite, refRotated, 1, 'active', null);
+    insertRef(copyWs.sqlite, refWithdrawn, 1, 'active', null);
+
+    insertRef(liveWs.sqlite, refRotated, 2, 'active', null);
+    insertRef(liveWs.sqlite, refWithdrawn, 1, 'revoked', NOW);
+    insertRef(liveWs.sqlite, refAdded, 1, 'active', null);
+
+    const backupMeta = readVaultReferenceMetadataForRestore(copyWs.tx);
+    expect(backupMeta).toHaveLength(2);
+    const serialized = JSON.stringify(backupMeta);
+    expect(serialized).not.toContain('DO_NOT_LEAK_LABEL');
+    expect(serialized).not.toContain('TOP_SECRET_CIPHERTEXT');
+    expect(serialized).not.toContain('nonce');
+    expect(serialized).not.toContain('ciphertext');
+
+    const compared = compareVaultReferenceMetadataForRestore({
+      copy: copyWs.tx,
+      replaced: liveWs.tx,
+    });
+    expect(compared.readable).toBe(true);
+    expect(compared.addedAfterCaptureReferenceIds).toEqual([refAdded]);
+    expect(compared.rotatedAfterCaptureReferenceIds).toEqual([refRotated]);
+    expect(compared.withdrawnAfterCaptureReferenceIds).toEqual([refWithdrawn]);
+
+    const unreadable = compareVaultReferenceMetadataForRestore({
+      copy: copyWs.tx,
+      replaced: null,
+    });
+    expect(unreadable.readable).toBe(false);
+    expect(unreadable.liveReferences).toBeNull();
+    expect(unreadable.addedAfterCaptureReferenceIds).toBeNull();
   });
 });

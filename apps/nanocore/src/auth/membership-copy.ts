@@ -1,5 +1,6 @@
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { WorkspaceInvitationSchema, WorkspaceMemberSchema } from '@openkit/protocol/retained';
 import { selectThreadBoundaries } from '../policy/policy-port.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
@@ -417,6 +418,133 @@ export function projectWorkspaceRestoreAuthority(
     accessDiff,
     revokedPendingInvitationIds: revokedPendingInvitationIds.sort(),
     managedAudiences,
+  };
+}
+
+/** Joined M1/M2 access projection matching M1 `WorkspaceRestoreAccessProjection` (`workspace-restore-evidence.ts`). */
+export interface JoinedWorkspaceRestoreAccessProjection {
+  readonly valid: boolean;
+  readonly ownerUserId: string;
+  readonly ownerActiveInCapturedMembership: boolean;
+  readonly ownerActiveOnServer: boolean;
+  readonly capturedActiveMemberIds: readonly string[];
+  readonly liveActiveMemberIds: readonly string[] | null;
+  readonly resultingActiveMemberIds: readonly string[];
+  readonly gainedMemberIds: readonly string[] | null;
+  readonly lostMemberIds: readonly string[] | null;
+  readonly droppedInactiveServerUserIds: readonly string[];
+  readonly pendingInvitationCount: number;
+  readonly policyChanged: boolean | 'unknown';
+  readonly knowledgeMaskChange: {
+    readonly capturedMaskPageIds: readonly string[];
+    readonly liveMaskPageIds: readonly string[] | null;
+    readonly lostLaterMaskPageIds: readonly string[] | null;
+    readonly restoredMaskPageIds: readonly string[] | null;
+  };
+  readonly blockingIssues: readonly {
+    readonly code:
+      | 'owner_not_active_in_captured_membership'
+      | 'owner_inactive_on_server'
+      | 'access_reference_invalid';
+    readonly message: string;
+    readonly details?: Readonly<Record<string, unknown>> | undefined;
+  }[];
+  readonly authorityProjection: WorkspaceRestoreAuthorityProjection;
+}
+
+/**
+ * Joins M2's single `projectWorkspaceRestoreAuthority` decision with M1's assembled live
+ * comparison and Knowledge mask facts into M1's `WorkspaceRestoreAccessProjection` contract.
+ * A null/unknown registry owner or unreadable Server Policy fails closed with `valid: false`
+ * and an `access_reference_invalid` blocker.
+ */
+export function mapWorkspaceRestoreAuthorityToEvidence(input: {
+  readonly authorityInput: WorkspaceRestoreAuthorityProjectionInput;
+  readonly liveWorkspacePolicy?: { readonly readable: boolean; readonly raw: unknown } | undefined;
+  readonly knowledgeMaskChange: JoinedWorkspaceRestoreAccessProjection['knowledgeMaskChange'];
+}): JoinedWorkspaceRestoreAccessProjection {
+  const projection = projectWorkspaceRestoreAuthority(input.authorityInput);
+  const ownerUserId = projection.ownerTransfer.ownerUserId ?? '';
+  const ownerActiveOnServer =
+    projection.ownerTransfer.ownerUserId !== null &&
+    input.authorityInput.currentServerUsers?.get(projection.ownerTransfer.ownerUserId) === 'active';
+
+  const capturedActiveMemberIds = projection.resultingMembers
+    .filter((member) => member.capturedStatus === 'active')
+    .map((member) => member.userId)
+    .sort();
+  const liveActiveMemberIds = input.authorityInput.currentMembers
+    ? input.authorityInput.currentMembers
+        .filter((member) => member.status === 'active')
+        .map((member) => member.user_id)
+        .sort()
+    : null;
+  const resultingActiveMemberIds = projection.resultingMembers
+    .filter((member) => member.effectiveAccess)
+    .map((member) => member.userId)
+    .sort();
+  const droppedInactiveServerUserIds = projection.resultingMembers
+    .filter(
+      (member) => member.capturedStatus === 'active' && member.currentServerUserStatus !== 'active'
+    )
+    .map((member) => member.userId)
+    .sort();
+
+  let policyChanged: boolean | 'unknown' = 'unknown';
+  if (
+    input.liveWorkspacePolicy?.readable &&
+    !projection.blockingIssues.some((issue) => issue.code === 'workspace_policy_invalid')
+  ) {
+    try {
+      const capturedDoc = parseWorkspacePolicyDocument(
+        input.authorityInput.workspaceId,
+        input.authorityInput.capturedWorkspacePolicy
+      );
+      const liveDoc = parseWorkspacePolicyDocument(
+        input.authorityInput.workspaceId,
+        input.liveWorkspacePolicy.raw
+      );
+      policyChanged = policyDigest(capturedDoc) !== policyDigest(liveDoc);
+    } catch {
+      policyChanged = 'unknown';
+    }
+  }
+
+  const blockingIssues: JoinedWorkspaceRestoreAccessProjection['blockingIssues'] =
+    projection.blockingIssues.map((issue) => {
+      const code =
+        issue.code === 'owner_not_active_at_capture'
+          ? ('owner_not_active_in_captured_membership' as const)
+          : issue.code === 'owner_user_inactive_or_missing'
+            ? ('owner_inactive_on_server' as const)
+            : ('access_reference_invalid' as const);
+      return {
+        code,
+        message: issue.message,
+        details: {
+          authorityCode: issue.code,
+          ...(issue.subjectId ? { subjectId: issue.subjectId } : {}),
+          ...(issue.resourceId ? { resourceId: issue.resourceId } : {}),
+        },
+      };
+    });
+
+  return {
+    valid: projection.status === 'allowed',
+    ownerUserId,
+    ownerActiveInCapturedMembership: projection.ownerTransfer.activeAtCapture,
+    ownerActiveOnServer,
+    capturedActiveMemberIds,
+    liveActiveMemberIds,
+    resultingActiveMemberIds,
+    gainedMemberIds: projection.accessDiff?.gainedUserIds ?? null,
+    lostMemberIds: projection.accessDiff?.lostUserIds ?? null,
+    droppedInactiveServerUserIds,
+    pendingInvitationCount: projection.revokedPendingInvitationIds.length,
+    policyChanged,
+    knowledgeMaskChange: input.knowledgeMaskChange,
+    blockingIssues,
+    authorityProjection: projection,
   };
 }
 

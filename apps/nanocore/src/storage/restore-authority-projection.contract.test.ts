@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   enforceWorkspaceRestoreAuthorityInTx,
+  mapWorkspaceRestoreAuthorityToEvidence,
   membershipCopy,
   projectWholeDeploymentRestoreAuthority,
   projectWorkspaceRestoreAuthority,
@@ -410,5 +411,180 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
         .prepare('SELECT status, code_digest FROM workspace_invitations WHERE invitation_id = ?')
         .get(invPending)
     ).toEqual({ status: 'revoked', code_digest: null });
+  });
+
+  it('joins M2 restore authority with M1 WorkspaceRestoreAccessProjection and blocks null/unknown registry owner or unreadable Server Policy', () => {
+    const disabledMember = allocateEntityId('usr');
+    const captured = {
+      members: [
+        {
+          workspace_id: wsId,
+          user_id: ownerA,
+          status: 'active' as const,
+          invitation_id: null,
+          joined_at: AT,
+          removed_at: null,
+          revision: 1,
+          created_at: AT,
+          updated_at: AT,
+        },
+        {
+          workspace_id: wsId,
+          user_id: ownerB,
+          status: 'active' as const,
+          invitation_id: null,
+          joined_at: AT,
+          removed_at: null,
+          revision: 1,
+          created_at: AT,
+          updated_at: AT,
+        },
+        {
+          workspace_id: wsId,
+          user_id: disabledMember,
+          status: 'active' as const,
+          invitation_id: null,
+          joined_at: AT,
+          removed_at: null,
+          revision: 1,
+          created_at: AT,
+          updated_at: AT,
+        },
+      ],
+      invitations: [
+        {
+          invitation_id: allocateEntityId('inv'),
+          workspace_id: wsId,
+          invitee_user_id: memberC,
+          inviter_user_id: ownerA,
+          status: 'pending' as const,
+          code_digest: 'sha256:pending',
+          expires_at: NOW,
+          accepted_at: null,
+          declined_at: null,
+          revoked_at: null,
+          revision: 1,
+          created_at: AT,
+          updated_at: AT,
+        },
+      ],
+    };
+    const currentMembers = [
+      {
+        workspace_id: wsId,
+        user_id: ownerA,
+        status: 'active' as const,
+        invitation_id: null,
+        joined_at: AT,
+        removed_at: null,
+        revision: 1,
+        created_at: AT,
+        updated_at: AT,
+      },
+      {
+        workspace_id: wsId,
+        user_id: memberC,
+        status: 'active' as const,
+        invitation_id: null,
+        joined_at: NOW,
+        removed_at: null,
+        revision: 1,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ];
+    const currentServerUsers = new Map<string, 'active' | 'disabled'>([
+      [ownerA, 'active'],
+      [ownerB, 'active'],
+      [memberC, 'active'],
+      [disabledMember, 'disabled'],
+    ]);
+    const masks = {
+      capturedMaskPageIds: ['page-a'],
+      liveMaskPageIds: ['page-a', 'page-b'],
+      lostLaterMaskPageIds: ['page-b'],
+      restoredMaskPageIds: [],
+    };
+
+    // Positive joined projection: valid, diffs computed, disabled user dropped, pending invitation counted.
+    const allowed = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: {
+        workspaceId: wsId,
+        captured,
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+        currentMembers,
+        currentServerUsers,
+        currentRegistryOwnerUserId: ownerB,
+        currentServerPolicy: { schemaVersion: 1, statements: [] },
+      },
+      liveWorkspacePolicy: { readable: true, raw: { schemaVersion: 1, statements: [] } },
+      knowledgeMaskChange: masks,
+    });
+    expect(allowed.valid).toBe(true);
+    expect(allowed.ownerUserId).toBe(ownerB);
+    expect(allowed.ownerActiveInCapturedMembership).toBe(true);
+    expect(allowed.ownerActiveOnServer).toBe(true);
+    expect(allowed.capturedActiveMemberIds).toEqual([ownerA, ownerB, disabledMember].sort());
+    expect(allowed.liveActiveMemberIds).toEqual([ownerA, memberC].sort());
+    expect(allowed.resultingActiveMemberIds).toEqual([ownerA, ownerB].sort());
+    expect(allowed.droppedInactiveServerUserIds).toEqual([disabledMember]);
+    expect(allowed.gainedMemberIds).toEqual([ownerB]);
+    expect(allowed.lostMemberIds).toEqual([memberC]);
+    expect(allowed.pendingInvitationCount).toBe(1);
+    expect(allowed.policyChanged).toBe(false);
+    expect(allowed.knowledgeMaskChange).toEqual(masks);
+    expect(allowed.blockingIssues).toEqual([]);
+
+    // Blocked/unknown control 1: null/unknown registry owner blocks with non-null ownerUserId='' and access_reference_invalid.
+    const nullOwner = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: {
+        workspaceId: wsId,
+        captured,
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+        currentMembers,
+        currentServerUsers,
+        currentRegistryOwnerUserId: null,
+        currentServerPolicy: { schemaVersion: 1, statements: [] },
+      },
+      liveWorkspacePolicy: { readable: true, raw: { schemaVersion: 1, statements: [] } },
+      knowledgeMaskChange: masks,
+    });
+    expect(nullOwner.valid).toBe(false);
+    expect(nullOwner.ownerUserId).toBe('');
+    expect(nullOwner.ownerActiveInCapturedMembership).toBe(false);
+    expect(nullOwner.ownerActiveOnServer).toBe(false);
+    expect(nullOwner.blockingIssues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'access_reference_invalid',
+          details: expect.objectContaining({ authorityCode: 'registry_owner_unknown' }),
+        }),
+      ])
+    );
+
+    // Blocked/unknown control 2: unreadable Server Policy blocks with access_reference_invalid.
+    const unreadableServerPolicy = mapWorkspaceRestoreAuthorityToEvidence({
+      authorityInput: {
+        workspaceId: wsId,
+        captured,
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+        currentMembers,
+        currentServerUsers,
+        currentRegistryOwnerUserId: ownerB,
+        currentServerPolicy: { unreadable: true },
+      },
+      liveWorkspacePolicy: { readable: false, raw: undefined },
+      knowledgeMaskChange: masks,
+    });
+    expect(unreadableServerPolicy.valid).toBe(false);
+    expect(unreadableServerPolicy.policyChanged).toBe('unknown');
+    expect(unreadableServerPolicy.blockingIssues).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'access_reference_invalid',
+          details: expect.objectContaining({ authorityCode: 'server_policy_unreadable' }),
+        }),
+      ])
+    );
   });
 });

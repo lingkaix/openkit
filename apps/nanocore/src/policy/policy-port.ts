@@ -406,11 +406,13 @@ export function evaluateThreadVisibility(input: {
   readonly administratorEligible?: boolean | undefined;
   readonly personalWorkspaceId?: string | undefined;
   readonly policy: unknown;
+  /** Set false when that side's Workspace Policy is unreadable so callers fail closed instead of treating missing policy as unrestricted. */
+  readonly policyReadable?: boolean | undefined;
   readonly operation?: string | undefined;
   readonly actor?: ThreadPolicyActor | undefined;
   readonly getThread?: ((workspaceId: string, threadId: string) => Thread) | undefined;
 }): boolean {
-  if (!input.userId) return false;
+  if (!input.userId || input.policyReadable === false) return false;
   try {
     if (input.thread.owner.kind !== 'workspace') return false;
     if (workspaceIdForOwner(input.thread.owner) !== input.workspaceId) return false;

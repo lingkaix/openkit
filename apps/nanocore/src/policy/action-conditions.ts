@@ -464,6 +464,8 @@ export function evaluateDisclosureAuthority(
     readonly workspaceId: string;
     readonly thread?: Thread | undefined;
     readonly workspacePolicy?: unknown;
+    /** Set false when the inspected side's Workspace Policy is unreadable; fails closed and withholds Thread identity/title. */
+    readonly workspacePolicyReadable?: boolean | undefined;
     readonly personalWorkspaceId?: string | undefined;
     readonly getThread?: ((workspaceId: string, threadId: string) => Thread) | undefined;
     readonly now?: Date | undefined;
@@ -519,6 +521,9 @@ export function evaluateDisclosureAuthority(
       return { decision: 'deny', reason: 'workspace_disclosure_denied' };
     }
     if (input.thread) {
+      if (input.workspacePolicyReadable === false) {
+        return { decision: 'deny', reason: 'thread_policy_unreadable' };
+      }
       const visible = evaluateThreadVisibility({
         thread: input.thread,
         workspaceId: input.workspaceId,
@@ -526,6 +531,7 @@ export function evaluateDisclosureAuthority(
         administratorEligible: admin,
         personalWorkspaceId: input.personalWorkspaceId,
         policy: input.workspacePolicy,
+        policyReadable: input.workspacePolicyReadable,
         operation: 'thread.read',
         getThread: input.getThread,
       });

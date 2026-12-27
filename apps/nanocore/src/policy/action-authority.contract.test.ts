@@ -21,6 +21,7 @@ import {
   evaluateDisclosureAuthority,
 } from './action-conditions.js';
 import { compileServerPolicy, runWithAdmittedPolicySnapshot } from './admitted-document.js';
+import { evaluateThreadVisibility } from './policy-port.js';
 import { checkPolicyDocument, validatePolicyDocument } from './statements.js';
 
 const dataRoot = '/tmp/m2-action-authority-test';
@@ -785,5 +786,214 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
     );
     expect(missingAuthority.decision).toBe('unknown');
     expect(missingAuthority.unknownReason).toBe('authority_snapshot_unavailable');
+  });
+
+  it('enforces A-POL-75 per-side Thread disclosure: denies an administrator outside named restricted members, handles different sides, ancestor boundaries, unreadable side Policy, and mid-request revocation', async () => {
+    const restrictedThreadId = allocateEntityId('th');
+    const childThreadId = allocateEntityId('th');
+    const wsOwner = { kind: 'workspace' as const, workspaceId: workspaceA };
+    const threadRecord: ReturnType<typeof ThreadSchema.parse> = {
+      id: restrictedThreadId,
+      owner: wsOwner,
+      name: 'Confidential Board Thread',
+      preview: 'Board summary',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: past,
+      updatedAt: past,
+    };
+    const childRecord: ReturnType<typeof ThreadSchema.parse> = {
+      ...threadRecord,
+      id: childThreadId,
+      name: 'Child of Restricted Thread',
+      parentThreadId: restrictedThreadId,
+    };
+    const getThread = (_wsId: string, id: string) =>
+      id === restrictedThreadId ? threadRecord : childRecord;
+
+    const unrestrictedPolicy: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
+    const restrictedToAlicePolicy: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: [
+        {
+          id: 'mb-board',
+          kind: 'managed-boundary',
+          state: 'active',
+          author: { kind: 'human', id: adminId },
+          authority: { kind: 'human', userId: adminId },
+          authoredAt: past,
+          lifetime: { anchor: workspaceAnchor(workspaceA) },
+          scope: {
+            subjects: [],
+            actions: [],
+            resources: [
+              {
+                kind: 'container',
+                container: { owner: wsOwner, kind: 'thread', id: restrictedThreadId },
+              },
+            ],
+          },
+        },
+        {
+          id: 'allow-alice-board',
+          kind: 'permission',
+          state: 'active',
+          effect: 'allow',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: adminId },
+          authority: { kind: 'human', userId: adminId },
+          authoredAt: past,
+          lifetime: { anchor: workspaceAnchor(workspaceA) },
+          scope: {
+            subjects: [{ kind: 'human', id: aliceId }],
+            actions: ['thread.read'],
+            resources: [
+              {
+                kind: 'container',
+                container: { owner: wsOwner, kind: 'thread', id: restrictedThreadId },
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    const adminSessionCaller: ActionAuthorityCaller = {
+      kind: 'direct',
+      actor: { kind: 'session', userId: adminId, sessionId: 'sess-admin', adminTokenId },
+      actorRef: { kind: 'user', id: adminId },
+    };
+
+    // 1. Worker-safe predicate: administrator outside named members is denied on visibility:'workspace' restricted Thread (A-POL-75).
+    expect(
+      evaluateThreadVisibility({
+        thread: threadRecord,
+        workspaceId: workspaceA,
+        userId: adminId,
+        administratorEligible: true,
+        policy: restrictedToAlicePolicy,
+        operation: 'thread.read',
+        getThread,
+      })
+    ).toBe(false);
+
+    // Ancestor restriction also denies the administrator on child Thread.
+    expect(
+      evaluateThreadVisibility({
+        thread: childRecord,
+        workspaceId: workspaceA,
+        userId: adminId,
+        administratorEligible: true,
+        policy: restrictedToAlicePolicy,
+        operation: 'thread.read',
+        getThread,
+      })
+    ).toBe(false);
+
+    // Named member Alice is permitted on the restricted Thread and its child.
+    expect(
+      evaluateThreadVisibility({
+        thread: threadRecord,
+        workspaceId: workspaceA,
+        userId: aliceId,
+        administratorEligible: false,
+        policy: restrictedToAlicePolicy,
+        operation: 'thread.read',
+        getThread,
+      })
+    ).toBe(true);
+
+    // 2. Per-side difference: backup side unrestricted -> admin allowed; live side restricted -> admin denied.
+    const backupSideDecision = await runInAuthority({ actor: adminSessionCaller.actor }, (owner) =>
+      evaluateDisclosureAuthority(owner, {
+        caller: adminSessionCaller,
+        workspaceId: workspaceA,
+        thread: threadRecord,
+        workspacePolicy: unrestrictedPolicy,
+        workspacePolicyReadable: true,
+        getThread,
+        now,
+      })
+    );
+    expect(backupSideDecision).toEqual({ decision: 'allow', reason: 'disclosure_allowed' });
+
+    const liveSideDecision = await runInAuthority({ actor: adminSessionCaller.actor }, (owner) =>
+      evaluateDisclosureAuthority(owner, {
+        caller: adminSessionCaller,
+        workspaceId: workspaceA,
+        thread: threadRecord,
+        workspacePolicy: restrictedToAlicePolicy,
+        workspacePolicyReadable: true,
+        getThread,
+        now,
+      })
+    );
+    expect(liveSideDecision).toEqual({ decision: 'deny', reason: 'thread_audience_denied' });
+
+    // Named member Alice is allowed on the restricted live side.
+    const aliceLiveDecision = await runInAuthority({ actor: directSession.actor }, (owner) =>
+      evaluateDisclosureAuthority(owner, {
+        caller: directSession,
+        workspaceId: workspaceA,
+        thread: threadRecord,
+        workspacePolicy: restrictedToAlicePolicy,
+        workspacePolicyReadable: true,
+        getThread,
+        now,
+      })
+    );
+    expect(aliceLiveDecision).toEqual({ decision: 'allow', reason: 'disclosure_allowed' });
+
+    // 3. Unreadable side Workspace Policy fails closed (never treats undefined as unrestricted).
+    expect(
+      evaluateThreadVisibility({
+        thread: threadRecord,
+        workspaceId: workspaceA,
+        userId: adminId,
+        administratorEligible: true,
+        policy: undefined,
+        policyReadable: false,
+        operation: 'thread.read',
+        getThread,
+      })
+    ).toBe(false);
+
+    const unreadableSideDecision = await runInAuthority(
+      { actor: adminSessionCaller.actor },
+      (owner) =>
+        evaluateDisclosureAuthority(owner, {
+          caller: adminSessionCaller,
+          workspaceId: workspaceA,
+          thread: threadRecord,
+          workspacePolicy: undefined,
+          workspacePolicyReadable: false,
+          getThread,
+          now,
+        })
+    );
+    expect(unreadableSideDecision).toEqual({
+      decision: 'deny',
+      reason: 'thread_policy_unreadable',
+    });
+
+    // 4. Revocation of administrator credential mid-request (before final return) yields denial even on unrestricted backup side.
+    const revokedAdminDecision = await runInAuthority(
+      { actor: adminSessionCaller.actor, adminActive: false },
+      (owner) =>
+        evaluateDisclosureAuthority(owner, {
+          caller: adminSessionCaller,
+          workspaceId: workspaceA,
+          thread: threadRecord,
+          workspacePolicy: unrestrictedPolicy,
+          workspacePolicyReadable: true,
+          getThread,
+          now,
+        })
+    );
+    expect(revokedAdminDecision).toEqual({
+      decision: 'deny',
+      reason: 'workspace_disclosure_denied',
+    });
   });
 });
