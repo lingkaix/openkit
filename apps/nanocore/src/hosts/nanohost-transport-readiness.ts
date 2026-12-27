@@ -428,16 +428,19 @@ export function registerNanoHostTransportReadinessRoute(input: {
       claimedReadyConnections.add(physicalConnection);
 
       const sessionIdentity = input.sessionAuthority.sessionIdentity?.(physicalConnection) ?? null;
-      const identityId = sessionIdentity?.identityId || input.nanoHostConfig?.identityId;
-      const targetId = sessionIdentity?.targetId || identityId;
-      const deploymentId = sessionIdentity?.deploymentId || input.nanoHostConfig?.deploymentId;
-      if (!identityId || !targetId || !deploymentId) {
+      if (
+        !sessionIdentity?.identityId ||
+        !sessionIdentity.targetId ||
+        !sessionIdentity.deploymentId ||
+        sessionIdentity.deploymentId !== input.nanoHostConfig.deploymentId
+      ) {
         throw new ReadinessRouteError(
-          503,
-          'nanohost_transport_storage_unavailable',
-          'NanoHost deployment identity is not configured.'
+          409,
+          'nanohost_readiness_rejected',
+          'NanoHost physical connection has no matching admitted deployment.'
         );
       }
+      const { identityId, targetId, deploymentId } = sessionIdentity;
       const applied = await transitionAdmittedNanoHostRuntimeTarget(
         input.nativeStorage,
         {
@@ -629,12 +632,8 @@ export function registerNanoHostTransportReadinessRoute(input: {
 
   const readCurrentReadiness = (targetId?: string): NanoHostLiveReadiness | null => {
     if (targetId !== undefined) return readTargetReadiness(targetId);
-    const preferred = input.nanoHostConfig?.identityId;
-    if (preferred) {
-      const configuredReady = readTargetReadiness(preferred);
-      if (configuredReady) return configuredReady;
-    }
-    return listReadyTargets()[0] ?? null;
+    const configured = input.nanoHostConfig?.identityId;
+    return configured ? readTargetReadiness(configured) : null;
   };
 
   return {

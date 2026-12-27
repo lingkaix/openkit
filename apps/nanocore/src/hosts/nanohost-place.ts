@@ -172,6 +172,7 @@ async function takeFreePlace(
   const session = authority.admit({
     connectionGeneration: target.connectionGeneration,
     identityId: verified.ownerNanoHostIdentityId,
+    deploymentId: verified.deploymentId,
     targetId,
     physicalConnection,
     onClose: async (closed) => {

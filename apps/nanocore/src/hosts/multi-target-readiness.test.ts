@@ -6,6 +6,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
+import { completeAdmittedTransportAllocation } from './nanohost-place.js';
 import type { NanoHostRuntimeTargetRecord } from './nanohost-runtime-target.js';
 import type { AdmittedNanoHostTransportStorage } from './nanohost-transport-owner.js';
 import {
@@ -16,6 +17,7 @@ import {
   createNanoHostTransportSessionAuthority,
   readNanoHostPhysicalConnectionContext,
 } from './nanohost-transport-session.js';
+import type { NanoHostTransportTokenRecord } from './nanohost-transport-token-store.js';
 
 const stored = vi.hoisted(() => ({
   byTarget: new Map<string, NanoHostRuntimeTargetRecord>(),
@@ -45,6 +47,7 @@ let connectReady: (input: {
   readonly hostSequence: number;
 }) => Promise<object>;
 let close: () => Promise<void>;
+let admitConnection: () => Promise<void>;
 
 beforeEach(async () => {
   stored.byTarget.clear();
@@ -103,13 +106,68 @@ beforeEach(async () => {
   const clients: ReturnType<typeof connect>[] = [];
   const genByTarget = new Map<string, number>();
 
-  connectReady = async ({ targetId, physicalEpoch, receiptStoreId, slotCount, hostSequence }) => {
+  const connectPeer = async () => {
     const client = connect(`http://127.0.0.1:${port}`);
     clients.push(client);
     const request = once(server, 'request');
     client.request({ ':path': '/' }).on('error', () => {});
     const [incoming] = (await request) as [Http2ServerRequest];
     const physicalConnection = readNanoHostPhysicalConnectionContext(incoming)!;
+    return { incoming, physicalConnection };
+  };
+
+  admitConnection = async () => {
+    const { incoming, physicalConnection } = await connectPeer();
+    const verified: NanoHostTransportTokenRecord = {
+      tokenId: 'test-id',
+      ownerNanoHostIdentityId: hostB,
+      deploymentId,
+      tokenType: 'nanohost-transport',
+      scope: 'nanohost-transport',
+      status: 'active',
+      issuedAt: '2026-12-20T00:00:00Z',
+      expiresAt: '2027-01-20T00:00:00Z',
+      responsibleServerAdminActorId: 'administrator',
+      revokedAt: null,
+      predecessorTokenId: null,
+      rotationOverlapExpiresAt: null,
+      lastUsedAt: null,
+      lastUsedChannel: null,
+      lastUsedSource: null,
+    };
+    const admitted = await completeAdmittedTransportAllocation(
+      {
+        readCurrent: () => verified,
+        allocate: async (input) => ({
+          target: {
+            ...input,
+            connectionGeneration: 1,
+            predecessorFenced: true,
+            ready: false,
+            freshEmpty: false,
+            physicalEpoch: null,
+            receiptStoreId: null,
+            slotCount: 1,
+          },
+        }),
+        close: async () => {},
+      },
+      sessionAuthority,
+      verified,
+      physicalConnection,
+      incoming.stream.session!,
+      {}
+    );
+    expect(admitted.ok).toBe(true);
+    expect(sessionAuthority.sessionIdentity?.(physicalConnection)).toEqual({
+      identityId: hostB,
+      targetId: hostB,
+      deploymentId,
+    });
+  };
+
+  connectReady = async ({ targetId, physicalEpoch, receiptStoreId, slotCount, hostSequence }) => {
+    const { incoming, physicalConnection } = await connectPeer();
     const connectionGeneration = (genByTarget.get(targetId) ?? 0) + 1;
     genByTarget.set(targetId, connectionGeneration);
     sessionAuthority.admit({
@@ -191,4 +249,22 @@ it('tracks two simultaneously ready Hosts with independent per-target readiness 
   expect(lossesByTarget.get(hostA)).toBe(1);
   expect(controller.readConnectionReadiness(connB)?.targetId).toBe(hostB);
   expect(lossesByTarget.get(hostB) ?? 0).toBe(0);
+});
+
+it('keeps the configured Host unavailable when only another admitted target is ready', async () => {
+  await connectReady({
+    targetId: hostB,
+    physicalEpoch: epochB,
+    receiptStoreId: storeB,
+    slotCount: 3,
+    hostSequence: 1,
+  });
+  expect(controller.readCurrentReadiness(hostB)?.physicalEpoch).toBe(epochB);
+  expect(controller.listReadyTargets().map(({ targetId }) => targetId)).toEqual([hostB]);
+  expect(controller.readCurrentReadiness(hostA)).toBeNull();
+  expect(controller.readCurrentReadiness()?.targetId ?? null).toBeNull();
+});
+
+it('binds the verified deployment and identity at physical admission before readiness', async () => {
+  await admitConnection();
 });
