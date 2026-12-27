@@ -130,12 +130,12 @@ async function attach({ call, threadId }: Conversation, content: string, sensiti
 }
 
 describe('a Worker', () => {
-  it('learns where its context is, after the exact words of the person', async () => {
+  it('learns where its context is before the exact words of the person', async () => {
     const { core, host } = await openWorkers(seed);
     const { work } = await openThread(core, host);
     const { worker, given } = await work('Paint the door.');
     const { contextRoot } = workerSessionInputPaths(worker.lineage.launchId);
-    expect(worker.input.startsWith('Paint the door.\n\n')).toBe(true);
+    expect(worker.input.endsWith('\n\nThe request of the person:\nPaint the door.')).toBe(true);
     expect(worker.input).toContain(contextRoot);
     expect(given.text('instructions.md')).toBe('Paint the door.');
     expect(worker.package.workspace.inputs).toEqual([
@@ -282,7 +282,7 @@ describe('the Material of a Thread', () => {
     const [source] = given.manifest.sourceFiles;
     expect(given.original(source.originalDigest)).toBe(text);
     expect(given.text('instructions.md')).toBe(message);
-    expect(worker.input.startsWith(message)).toBe(true);
+    expect(worker.input.endsWith(`\n\nThe request of the person:\n${message}`)).toBe(true);
   });
 
   it('is shown to the person as the revision that the last Worker got, and that the one at work has', async () => {

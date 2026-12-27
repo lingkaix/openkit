@@ -227,7 +227,9 @@ it('completes a Task, and Core keeps all of it once, although the software loses
   expect(turn).toMatchObject({ status: 'completed', error: null });
   const answers = turn.items.filter(({ type }: { type: string }) => type === 'assistant-message');
   expect(answers).toMatchObject([{ text: ANSWER }]);
-  expect(inputs).toEqual([expect.stringMatching(/^Paint the gate\.\n\n/)]);
+  expect(inputs).toEqual([
+    expect.stringMatching(/\n\nThe request of the person:\nPaint the gate\.$/),
+  ]);
   await released(core, seed);
   const types = [...lost].map((body) => JSON.parse(body).record?.event.type ?? 'final');
   expect(types).toEqual([

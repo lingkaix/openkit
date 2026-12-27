@@ -124,7 +124,9 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       (await core.call('environment.snapshot-list', { workspaceId }, outsider.session)).status
     ).toBe(403);
     expect(host.turns).toHaveLength(1);
-    expect(host.turns[0]?.input).toMatch(/^Run inference and reply\.\n\n/);
+    expect(host.turns[0]?.input).toMatch(
+      /\n\nThe request of the person:\nRun inference and reply\.$/
+    );
 
     // Late interrupt on an already-completed Turn is refused 409.
     const lateInterrupt = await core.call(
@@ -483,7 +485,7 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const ended = await endOfTask(restarted, host, queued, owner);
     expect(ended.status).toBe('completed');
     expect(host.turns).toHaveLength(1);
-    expect(host.turns[0]?.input).toMatch(/^Run after restart\.\n\n/);
+    expect(host.turns[0]?.input).toMatch(/\n\nThe request of the person:\nRun after restart\.$/);
 
     await host.disconnect();
     await restarted.stop();
@@ -557,10 +559,9 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const sessionOpens = host.commands.filter((c) => c.operation === 'session.open');
     expect(sessionOpens).toHaveLength(2);
     expect(host.turns).toHaveLength(2);
-    expect(host.turns.map(({ input }) => input.split('\n\n')[0])).toEqual([
-      'Task one.',
-      'Task three.',
-    ]);
+    expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([first.turnId, third.turnId]);
+    expect(host.turns[0]?.input).toMatch(/\n\nThe request of the person:\nTask one\.$/);
+    expect(host.turns[1]?.input).toMatch(/\n\nThe request of the person:\nTask three\.$/);
     await eventually(
       'all execution attempts closed after queued cancel',
       async () => {
