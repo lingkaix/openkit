@@ -616,8 +616,8 @@ describe('Gateway stock IR convergence', () => {
         const result = new Response(stream).text();
         if (conflict) {
           await expect(result).rejects.toMatchObject({
-            code: 'unsupported_gateway_feature',
-            feature: 'pi-ai Chat conflicting reasoning completion',
+            code: 'gateway_invalid_model_output',
+            check: 'pi-ai Chat conflicting reasoning completion',
           });
           expect(usage).not.toHaveBeenCalled();
           return;
@@ -1079,7 +1079,7 @@ it.each([false, true])(
       stream
         ? client.createChatCompletionStream(provider, request).then(frames)
         : client.createChatCompletion(provider, request)
-    ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+    ).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
   }
 );
 
@@ -1508,7 +1508,7 @@ it.each([false, true])(
             messages: [],
             tools: [{ type: 'function', function: { name: 'lookup' } }],
           })
-    ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+    ).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
     if (stream) expect(providerSignal?.aborted).toBe(true);
   }
 );
@@ -1628,7 +1628,7 @@ it('rejects conflicting completed Chat arguments without replaying the upstream 
         stream: true,
       })
       .then(frames)
-  ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+  ).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
   expect(providerSignal?.aborted).toBe(true);
 });
 
@@ -1872,7 +1872,7 @@ it.each(['id', 'name'] as const)(
           stream: true,
         })
         .then(frames)
-    ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+    ).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
   }
 );
 
@@ -1926,7 +1926,7 @@ it('fails a late native gap that would renumber an already published semantic it
   });
   events.push({ type: 'done', reason: 'stop', message });
   events.end(message);
-  await expect(reader.read()).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+  await expect(reader.read()).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
 });
 
 it.each([false, true])(

@@ -482,11 +482,11 @@ describe('native historical pairs are context without callable authority', () =>
             wire += new TextDecoder().decode(chunk.value);
           }
         };
-        // The stock SDK wraps observer errors; this text still identifies the native validator, not its parser.
+        // The error identifies the native validator even when the adapter wraps it.
         await expect(run()).rejects.toThrow(
           Object.hasOwn(fields, 'arguments')
             ? 'pi-ai Responses function arguments'
-            : 'Gateway does not support this feature: pi-ai Responses'
+            : 'Invalid model output: pi-ai Responses'
         );
         expect(executeTool).not.toHaveBeenCalled();
         expect(wire).not.toContain('"type":"response.output_item.done"');

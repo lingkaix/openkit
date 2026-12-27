@@ -24,6 +24,8 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   internal_agent_deadline_limit: 'work',
   gateway_provider_rate_limited: 'system',
   gateway_provider_unavailable: 'system',
+  gateway_invalid_model_output: 'system',
+  worker_inference_provider_unavailable: 'needs-you',
   gateway_provider_authentication_failed: 'needs-you',
   gateway_provider_quota_exhausted: 'needs-you',
   gateway_provider_refused: 'needs-you',
@@ -114,10 +116,23 @@ export function providerProblem(code: string | null | undefined) {
         message:
           'The model provider refused the request. Choose another model, or ask an administrator to check Models and providers.',
       };
+    case 'gateway_invalid_model_output':
+      return {
+        code,
+        message:
+          'The model returned an answer that OpenKit could not use. Starting the Task again may help.',
+      };
+    case 'worker_inference_provider_unavailable':
+      return {
+        code,
+        message:
+          'This model no longer has a usable provider. Choose another model, or ask an administrator to check Models and providers.',
+      };
     case 'gateway_provider_unavailable':
       return {
         code,
-        message: 'The model provider did not answer. Try again later or choose another model.',
+        message:
+          'The model provider could not complete the request. Try again later or choose another model.',
       };
     default:
       return null;

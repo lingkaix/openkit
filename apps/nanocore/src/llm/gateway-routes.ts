@@ -111,7 +111,7 @@ import {
   withServerGatewayResponseProducer,
 } from './gateway-server-work.js';
 import { admitModelRequest, ModelRequestAdmissionError } from './model-request-admission.js';
-import { GatewayUnsupportedFeatureError } from './pi-ai-client.js';
+import { GatewayInvalidModelOutputError, GatewayUnsupportedFeatureError } from './pi-ai-client.js';
 import type { PiAiFailure, PiAiFailureKind } from './pi-ai-failure.js';
 
 export { LogicalModelRoutesExhaustedError } from './gateway-execution.js';
@@ -119,6 +119,7 @@ export { LogicalModelRoutesExhaustedError } from './gateway-execution.js';
 import { parseUsage, publicGatewayUsage } from './gateway-usage.js';
 import {
   collectEmptyShippedReasons,
+  hasSelectableAvailableLeaf,
   type LogicalModelSupply,
   type ResolvedLogicalModel,
   resolveEffectiveModelMetadata,
@@ -1545,18 +1546,19 @@ function asOpenAIGatewayError(error: unknown): Response {
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
   if (failure) {
     const code = GATEWAY_FAILURE_CODES[failure.kind];
-    const status =
-      failure.status ??
-      (
-        {
-          auth_rejected: 401,
-          quota_exhausted: 429,
-          rate_limited: 429,
-          provider_unavailable: 503,
-          cancelled: 499,
-        } as Partial<Record<PiAiFailureKind, number>>
-      )[failure.kind] ??
-      400;
+    const status = invalidOutput(error)
+      ? 502
+      : (failure.status ??
+        (
+          {
+            auth_rejected: 401,
+            quota_exhausted: 429,
+            rate_limited: 429,
+            provider_unavailable: 503,
+            cancelled: 499,
+          } as Partial<Record<PiAiFailureKind, number>>
+        )[failure.kind] ??
+        400);
     return Response.json(
       {
         error: {
@@ -1600,8 +1602,8 @@ interface GatewayTerminalStreamOptions {
   readonly heartbeatIntervalMs?: number;
   /** Request cancellation signal used to distinguish aborts from provider failures. */
   readonly signal?: AbortSignal;
-  /** Best-effort worker diagnostic for the first committed failure frame or read failure. */
-  readonly onFailure?: (error: unknown) => void;
+  /** Records the Worker diagnostic and returns its durable failure code. */
+  readonly onFailure?: (error: unknown) => string | undefined;
 }
 
 /**
@@ -1743,7 +1745,8 @@ function normalizeGatewayTerminalStream(
           return;
         }
         const envelopeFailureCode = options.failureCode ?? 'llm_gateway_stream_failed';
-        if (!cancelled && terminalFailureCode === undefined) options.onFailure?.(error);
+        const workerCode =
+          !cancelled && terminalFailureCode === undefined ? options.onFailure?.(error) : undefined;
         try {
           await finishDurableLlmGatewayStreamCall(
             options.durableCall ?? null,
@@ -1757,7 +1760,7 @@ function normalizeGatewayTerminalStream(
             terminalFailureCode ??
               (cancelled
                 ? (options.cancellationCode ?? 'llm_gateway_cancelled')
-                : projectGatewayFailure(error, envelopeFailureCode).code)
+                : (workerCode ?? projectGatewayFailure(error, envelopeFailureCode).code))
           );
         } finally {
           releaseReader();
@@ -1824,6 +1827,7 @@ function normalizeGatewayTerminalStream(
  * @param signal Request cancellation signal.
  * @param failureCode Stable ordinary failure code.
  * @param cancellationCode Stable cancellation code.
+ * @param workerErrorCode Fixed reason known to Core for a Worker's call.
  * @returns True when cancellation caused the failure.
  */
 async function finishDurableLlmGatewayFailure(
@@ -1831,11 +1835,10 @@ async function finishDurableLlmGatewayFailure(
   error: unknown,
   signal: AbortSignal,
   failureCode: string,
-  cancellationCode: string
+  cancellationCode: string,
+  workerErrorCode?: string
 ): Promise<boolean> {
   const cancelled = isGatewayCancellation(error, signal);
-  const workerProblem =
-    failureCode === 'worker_inference_failed' ? gatewayProviderProblem(error) : null;
   await finishDurableLlmGatewayCall(
     durableCall,
     cancelled ? 'aborted' : isGatewayTimeout(error) ? 'timed-out' : 'failed',
@@ -1846,7 +1849,7 @@ async function finishDurableLlmGatewayFailure(
         : error instanceof GatewayUnsupportedFeatureError ||
             (error as { failure?: PiAiFailure } | null)?.failure?.kind === 'unsupported'
           ? 'unsupported_gateway_feature'
-          : (workerProblem?.code ??
+          : (workerErrorCode ??
             (error instanceof LogicalModelRoutesExhaustedError ? error.code : failureCode))
   );
   return cancelled;
@@ -1950,6 +1953,7 @@ export function projectGatewayFailure(error: unknown, fallbackCode: string) {
     return { type: error.type, code: error.code };
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
   const type = 'provider_error';
+  if (invalidOutput(error)) return { type, code: 'provider_error' };
   if (failure)
     return {
       type: failure.kind === 'unsupported' ? 'invalid_request_error' : type,
@@ -1977,9 +1981,16 @@ const GATEWAY_FAILURE_CODES: Record<PiAiFailureKind, string> = {
   unknown: 'provider_error',
 };
 
+// Dispatch wraps attempt failures once. A committed stream can still report the original error.
+function invalidOutput(error: unknown) {
+  const original = error instanceof GatewayAttemptFailure ? error.cause : error;
+  return original instanceof GatewayInvalidModelOutputError ? original : undefined;
+}
+
 /** A Turn can explain the last attempted member even when the public Gateway reports exhaustion. */
 export function gatewayProviderProblem(error: unknown) {
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
+  if (invalidOutput(error)) return providerProblem('gateway_invalid_model_output');
   const kind =
     error instanceof LogicalModelRoutesExhaustedError
       ? error.cause
@@ -2238,17 +2249,27 @@ export function registerWorkerInferenceRoutes({
       };
       await assertAuthority();
       const currentConfig = runtimeConfig();
-      let admittedRoute: LogicalModelSupply | null = null;
-      try {
-        admittedRoute = resolveLogicalModelSupply(
-          currentConfig,
+      const resolveSupply = (config: typeof currentConfig) =>
+        resolveLogicalModelSupply(
+          config,
           route.model,
           providerSubscriptionAccountManager,
           providerCredentialConfigured
         );
+      let admittedRoute: LogicalModelSupply | null = null;
+      try {
+        admittedRoute = resolveSupply(currentConfig);
       } catch {
         admittedRoute = null;
       }
+      const requiredCapabilities = [endpoint === 'responses' ? 'responses' : 'chat-completions'];
+      const pinnedLimits = route.modelParameters
+        ? {
+            context: route.modelParameters.contextWindow,
+            output: route.modelParameters.maxOutputTokens,
+          }
+        : undefined;
+      let isLogicalModelAllowed: ((id: string) => boolean) | undefined;
       const scope = environmentPackage.scope;
       const rawKey = JSON.stringify([scope.workspaceId, scope.threadId, scope.turnId]);
       const rawGroup: NonNullable<ReturnType<typeof activeRawCalls.get>> = activeRawCalls.get(
@@ -2407,6 +2428,8 @@ export function registerWorkerInferenceRoutes({
       let correlation: { corr: string; attempt: number } | undefined;
       let activeExecution: GatewayAttemptContext | undefined;
       let observedFailure: PiAiFailure | undefined;
+      let requestCheck: string | undefined;
+      let providerCheck: 'provider_selection' | 'provider_profile' | undefined;
       let observedExceptionClass: ReturnType<typeof workerInferenceExceptionClass> | undefined;
       let observedHttpRejection: number | undefined;
       let observedProviderError: ProviderHttpErrorDiagnostic | undefined;
@@ -2414,13 +2437,45 @@ export function registerWorkerInferenceRoutes({
       function reportFailure(
         error: unknown,
         failurePhase: 'selection' | 'dispatch' | 'stream-prepare' | 'stream-read' = phase
-      ): void {
+      ): string | undefined {
+        const failure = (error as { failure?: PiAiFailure } | null)?.failure ?? observedFailure;
+        const kind =
+          failure?.kind ??
+          (error instanceof LogicalModelRoutesExhaustedError ? error.cause : undefined);
+        let code: string | undefined = gatewayProviderProblem(error)?.code;
+        const storageRefusal = isWorkerInferenceStorageRefusal(error) ? error : undefined;
+        let check = invalidOutput(error)?.check ?? requestCheck;
+        // Only local selection and provider authority failures ask about current supply.
+        // A provider rejection or invalid answer keeps its own reason across a reload.
+        if (providerCheck && !check && !storageRefusal && !durableCall.rawOutputFailureCode) {
+          code = 'gateway_provider_unavailable';
+          check = providerCheck;
+          try {
+            const live = resolveSupply(runtimeConfig());
+            if (
+              !live ||
+              !hasSelectableAvailableLeaf(live.logicalModel, isLogicalModelAllowed, (leaf) => {
+                const profile = live.registry.get(leaf.providerProfileId);
+                return (
+                  !!profile &&
+                  isGatewayMemberEligible(
+                    profile,
+                    leaf.providerModel,
+                    gatewayCapabilitiesForProfile(profile),
+                    requiredCapabilities,
+                    pinnedLimits
+                  )
+                );
+              })
+            ) {
+              code = 'worker_inference_provider_unavailable';
+              check = 'no_usable_provider';
+            }
+          } catch {
+            // An inconclusive lookup cannot prove the last provider is gone.
+          }
+        }
         try {
-          const failure = (error as { failure?: PiAiFailure } | null)?.failure ?? observedFailure;
-          const kind =
-            failure?.kind ??
-            (error instanceof LogicalModelRoutesExhaustedError ? error.cause : undefined);
-          const storageRefusal = isWorkerInferenceStorageRefusal(error) ? error : undefined;
           const status = storageRefusal?.status ?? failure?.status ?? observedHttpRejection;
           try {
             logRedactedErrorCause('worker.inference.failed', error, {
@@ -2440,6 +2495,7 @@ export function registerWorkerInferenceRoutes({
               message: 'Worker inference call failed.',
               phase: failurePhase,
               ...(storageRefusal ? { storageCode: storageRefusal.code } : {}),
+              check,
               failureKind: kind && Object.hasOwn(GATEWAY_FAILURE_CODES, kind) ? kind : 'unknown',
               ...(kind === undefined || kind === 'unknown'
                 ? { exceptionClass: observedExceptionClass ?? workerInferenceExceptionClass(error) }
@@ -2464,6 +2520,7 @@ export function registerWorkerInferenceRoutes({
         } catch {
           // Optional logging cannot replace the original failure or prevent durable closeout.
         }
+        return code;
       }
       try {
         if (!onRawOutputStop)
@@ -2521,6 +2578,7 @@ export function registerWorkerInferenceRoutes({
             'admission'
           );
         }
+        providerCheck = 'provider_selection';
         if (!admittedRoute) {
           throw new WorkerInferenceRouteError(
             'worker_inference_provider_unavailable',
@@ -2553,29 +2611,20 @@ export function registerWorkerInferenceRoutes({
           declaredAllowlist === 'all'
             ? null
             : new Set(declaredAllowlist ?? allowedWorkerLogicalModels);
+        if (allowedNestedLogicalModels)
+          isLogicalModelAllowed = (id) =>
+            id === logicalModel.id || allowedNestedLogicalModels.has(id);
         const result = await dispatchLogicalModel<Response>({
           ledger: durableCall,
-          ...(allowedNestedLogicalModels
-            ? {
-                isLogicalModelAllowed: (id) =>
-                  id === logicalModel.id || allowedNestedLogicalModels.has(id),
-              }
-            : {}),
+          ...(isLogicalModelAllowed ? { isLogicalModelAllowed } : {}),
           reasoningEffort: {
             ...(requestedEffort === undefined ? {} : { requested: requestedEffort }),
             ...(recordedEffort === undefined ? {} : { recorded: recordedEffort }),
             binding: turnBinding,
           },
           logicalModel,
-          ...(route.modelParameters
-            ? {
-                pinnedLimits: {
-                  context: route.modelParameters.contextWindow,
-                  output: route.modelParameters.maxOutputTokens,
-                },
-              }
-            : {}),
-          requiredCapabilities: endpoint === 'responses' ? ['responses'] : ['chat-completions'],
+          ...(pinnedLimits ? { pinnedLimits } : {}),
+          requiredCapabilities,
           ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
           ...(providerCredentialAuthority ? { providerCredentialAuthority } : {}),
           ...bindGatewayProvider(
@@ -2587,8 +2636,10 @@ export function registerWorkerInferenceRoutes({
           onAttemptStart: (context) => {
             correlation = context;
             phase = 'selection';
+            providerCheck = 'provider_selection';
             activeExecution = undefined;
             observedFailure = undefined;
+            requestCheck = undefined;
             observedExceptionClass = undefined;
             observedHttpRejection = undefined;
             observedProviderError = undefined;
@@ -2604,6 +2655,7 @@ export function registerWorkerInferenceRoutes({
           }) => {
             activeExecution = execution;
             phase = 'dispatch';
+            providerCheck = undefined;
             let admissionFailure:
               | GatewayAttemptFailure
               | ModelRequestAdmissionError
@@ -2639,8 +2691,16 @@ export function registerWorkerInferenceRoutes({
               const requestTurnState = c.req.header('x-codex-turn-state');
               const rawObserver = { pending: 0, started: 0, events: 0, locallyRefused: false };
               rawObservers.push(rawObserver);
+              const assertProviderAuthority = async () => {
+                try {
+                  await execution.assertAuthority?.();
+                } catch (error) {
+                  providerCheck = 'provider_profile';
+                  throw error;
+                }
+              };
               durableCall.assertAuthority = async () => {
-                await execution.assertAuthority?.();
+                await assertProviderAuthority();
                 await assertAuthority(rawSignal);
               };
               // The limits that this Turn started with, else those of the present contract.
@@ -2681,7 +2741,7 @@ export function registerWorkerInferenceRoutes({
                         ),
                         outputReserveTokens: final.outputReserveTokens,
                       });
-                      await execution.assertAuthority?.();
+                      await assertProviderAuthority();
                       const remaining = Math.max(0, execution.deadline - Date.now());
                       await assertAuthority(
                         AbortSignal.any([rawSignal, AbortSignal.timeout(Math.ceil(remaining))])
@@ -2860,6 +2920,7 @@ export function registerWorkerInferenceRoutes({
               );
               return workerResponse;
             } catch (error) {
+              if (error instanceof GatewayUnsupportedFeatureError) requestCheck = error.feature;
               observedExceptionClass = workerInferenceExceptionClass(error);
               // Stock can normalize callback errors; retain the trusted pre-inference refusal category.
               const failure =
@@ -2899,13 +2960,16 @@ export function registerWorkerInferenceRoutes({
               ? new WorkerRawOutputBudgetExceededError()
               : new WorkerRawOutputAuthorityError()
             : error;
-        if (!isGatewayCancellation(failure, c.req.raw.signal)) reportFailure(failure);
+        const workerCode = isGatewayCancellation(failure, c.req.raw.signal)
+          ? undefined
+          : reportFailure(failure);
         const cancelled = await finishDurableLlmGatewayFailure(
           durableCall,
           failure,
           c.req.raw.signal,
           'worker_inference_failed',
-          'worker_inference_cancelled'
+          'worker_inference_cancelled',
+          workerCode
         );
         if (cancelled)
           throw new WorkerInferenceRouteError(
@@ -2959,7 +3023,7 @@ export function registerWorkerInferenceRoutes({
  * @param durableCall Started capability call, when storage is available.
  * @param endpoint Worker inference endpoint family.
  * @param signal Worker request cancellation signal.
- * @param onFailure Best-effort diagnostic for the first committed failure frame or read failure.
+ * @param onFailure Records the Worker diagnostic and returns its durable failure code.
  * @param codexTurnState Optional final Codex turn state returned by the provider.
  * @returns OpenAI-compatible SSE response.
  */
@@ -2968,7 +3032,7 @@ function workerInferenceStreamResponse(
   durableCall: DurableLlmGatewayCall | null,
   endpoint: WorkerInferenceEndpoint,
   signal: AbortSignal,
-  onFailure: (error: unknown) => void,
+  onFailure: (error: unknown) => string | undefined,
   codexTurnState?: string
 ): Response {
   return new Response(
@@ -3089,6 +3153,38 @@ export function bindGatewayProvider(
       return resolve(id, model, context, supply);
     },
   };
+}
+
+function isGatewayMemberEligible(
+  profile: ProviderProfile,
+  model: string,
+  capabilities: ResolvedLLMProviderConfig['gatewayCapabilities'],
+  required: readonly string[],
+  pinnedLimits?: Pick<NonNullable<ResolvedLogicalModel['contract']>, 'context' | 'output'>
+) {
+  const metadata = resolveEffectiveModelMetadata(profile, model);
+  if (
+    (pinnedLimits?.context != null &&
+      metadata.limit?.context != null &&
+      metadata.limit.context < pinnedLimits.context) ||
+    (pinnedLimits?.output != null &&
+      metadata.limit?.output != null &&
+      metadata.limit.output < pinnedLimits.output)
+  )
+    return false;
+  return required.every((capability) => {
+    if (capability === 'responses') return capabilities.responses !== 'unsupported';
+    if (capability === 'chat-completions') return capabilities.chatCompletions !== 'unsupported';
+    if (capability === 'tool-calling') return metadata.tool_call === true;
+    if (capability === 'reasoning') return metadata.reasoning === true;
+    if (capability === 'attachment') return metadata.attachment === true;
+    if (capability === 'temperature') return metadata.temperature === true;
+    if (capability.startsWith('input:'))
+      return metadata.modalities?.input?.includes(capability.slice(6)) === true;
+    if (capability.startsWith('output:'))
+      return metadata.modalities?.output?.includes(capability.slice(7)) === true;
+    return false;
+  });
 }
 
 /**
@@ -3313,37 +3409,6 @@ export async function dispatchLogicalModel<T>(input: {
     }
   };
 
-  function eligible(
-    profile: ProviderProfile,
-    model: string,
-    capabilities: ResolvedLLMProviderConfig['gatewayCapabilities'],
-    required: readonly string[]
-  ) {
-    const metadata = resolveEffectiveModelMetadata(profile, model);
-    if (
-      (input.pinnedLimits?.context != null &&
-        metadata.limit?.context != null &&
-        metadata.limit.context < input.pinnedLimits.context) ||
-      (input.pinnedLimits?.output != null &&
-        metadata.limit?.output != null &&
-        metadata.limit.output < input.pinnedLimits.output)
-    )
-      return false;
-    return required.every((capability) => {
-      if (capability === 'responses') return capabilities.responses !== 'unsupported';
-      if (capability === 'chat-completions') return capabilities.chatCompletions !== 'unsupported';
-      if (capability === 'tool-calling') return metadata.tool_call === true;
-      if (capability === 'reasoning') return metadata.reasoning === true;
-      if (capability === 'attachment') return metadata.attachment === true;
-      if (capability === 'temperature') return metadata.temperature === true;
-      if (capability.startsWith('input:'))
-        return metadata.modalities?.input?.includes(capability.slice(6)) === true;
-      if (capability.startsWith('output:'))
-        return metadata.modalities?.output?.includes(capability.slice(7)) === true;
-      return false;
-    });
-  }
-
   function liveAuthority(
     provider: ResolvedLLMProviderConfig,
     model: string,
@@ -3369,17 +3434,21 @@ export async function dispatchLogicalModel<T>(input: {
     ) {
       const disabled = live && !live.ok && live.reason === 'provider_not_dispatchable';
       throw new GatewayAttemptFailure(
-        { kind: disabled ? 'provider_unavailable' : 'auth_rejected', settled: true },
+        {
+          kind: disabled ? 'provider_unavailable' : 'auth_rejected',
+          settled: true,
+        },
         disabled ? live.reason : undefined,
         beforeDispatch
       );
     }
     if (
-      !eligible(
+      !isGatewayMemberEligible(
         profile,
         model,
         gatewayCapabilitiesForProfile(profile),
-        input.requiredCapabilities ?? []
+        input.requiredCapabilities ?? [],
+        input.pinnedLimits
       )
     )
       throw new GatewayAttemptFailure(
@@ -3432,7 +3501,7 @@ export async function dispatchLogicalModel<T>(input: {
           );
           if (!provider) return true; // Consume first owned failure once at attempt preflight.
           await assertSelectionWindow(selections);
-          return eligible(
+          return isGatewayMemberEligible(
             {
               id: provider.id,
               kind: 'direct',
@@ -3443,7 +3512,8 @@ export async function dispatchLogicalModel<T>(input: {
             },
             route.providerModel,
             provider.gatewayCapabilities,
-            required
+            required,
+            input.pinnedLimits
           );
         },
         {

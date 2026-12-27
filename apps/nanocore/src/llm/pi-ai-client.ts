@@ -44,7 +44,7 @@ import type {
   OpenAICompatibleResponsesRequest,
   OpenAICompatibleResponsesResponse,
 } from './openai-compatible-client.js';
-import { attachPiAiFailure, type PiAiFailure } from './pi-ai-failure.js';
+import { attachPiAiFailure, isTransientProviderStatus, type PiAiFailure } from './pi-ai-failure.js';
 import type {
   LLMGatewayTransportContext,
   ProviderHttpErrorDiagnostic,
@@ -111,6 +111,19 @@ export class GatewayUnsupportedFeatureError extends Error {
   }
 }
 
+/** A failed check on an answer is terminal for this attempt. It says nothing about request support. */
+export class GatewayInvalidModelOutputError extends Error {
+  public readonly code = 'gateway_invalid_model_output';
+  public readonly failure: PiAiFailure = { kind: 'unknown', settled: false };
+  public readonly check: string;
+
+  public constructor(check: string, options?: ErrorOptions) {
+    super(`Invalid model output: ${check}`, options);
+    this.name = 'GatewayInvalidModelOutputError';
+    this.check = check;
+  }
+}
+
 /** Validates admitted Chat fields before capture, credentials or stock mapping. */
 export function assertChatRequestAdmission(
   request: OpenAICompatibleChatCompletionRequest,
@@ -136,7 +149,7 @@ export function assertChatRequestAdmission(
   ]);
   for (const [field, value] of Object.entries(request))
     if (value !== undefined && !fields.has(field))
-      throw new GatewayUnsupportedFeatureError(`pi-ai chat ${field}`);
+      throw new GatewayUnsupportedFeatureError('pi-ai chat request field');
   if (request.stream === true && !allowStream)
     throw new GatewayUnsupportedFeatureError('pi-ai chat completions stream');
   if (request.store !== undefined && request.store !== false)
@@ -285,6 +298,22 @@ function prepareSubscriptionInference(
 ) {
   const handle = subscriptionInferenceHandle(models);
   let presented: SubscriptionInferenceAuth | undefined;
+  // Native Responses checks run inside the adapter, which can reduce their exception to text.
+  let invalidOutput: GatewayInvalidModelOutputError | undefined;
+  const observeEvent = options.onProviderStreamEvent;
+  if (observeEvent && isResponsesApi(model.api)) {
+    options.onProviderStreamEvent = async (event, selected) => {
+      try {
+        await observeEvent(event, selected);
+      } catch (error) {
+        if (error instanceof GatewayInvalidModelOutputError) invalidOutput = error;
+        // The native payload validators also check supplied history on input.
+        else if (error instanceof GatewayUnsupportedFeatureError)
+          invalidOutput = new GatewayInvalidModelOutputError(error.feature, { cause: error });
+        throw error;
+      }
+    };
+  }
   // Only these stock APIs report the HTTP response before flattening the rejection into text.
   let rejectionStatus: number | undefined;
   if (
@@ -299,16 +328,19 @@ function prepareSubscriptionInference(
     const observeResponse = options.onResponse;
     options.onResponse = (response, responseModel) => {
       if (modelsAreEqual(model, responseModel)) {
-        rejectionStatus = [401, 402, 404, 429].includes(response.status)
-          ? response.status
-          : undefined;
+        rejectionStatus =
+          [401, 402, 404, 429].includes(response.status) ||
+          isTransientProviderStatus(response.status)
+            ? response.status
+            : undefined;
       }
       return observeResponse?.(response, responseModel);
     };
   }
   const terminal = (message: AssistantMessage) => {
+    if (message.stopReason === 'error' && invalidOutput) throw invalidOutput;
     if (message.stopReason !== 'error' || rejectionStatus === undefined) return message;
-    // Only 402 and 404 change routing. A 401 or 429 can explain an otherwise opaque failure.
+    // Keep diagnostic-only statuses separate from affirmative settlement evidence.
     return rejectionStatus === 402 || rejectionStatus === 404
       ? { ...message, status: rejectionStatus }
       : { ...message, rejectionStatus };
@@ -395,7 +427,11 @@ function prepareSubscriptionInference(
         async next() {
           try {
             const result = await iterator.next();
-            if (!result.done && result.value.type === 'error' && rejectionStatus !== undefined) {
+            if (
+              !result.done &&
+              result.value.type === 'error' &&
+              (invalidOutput || rejectionStatus !== undefined)
+            ) {
               return {
                 done: false,
                 value: { ...result.value, error: terminal(result.value.error) },
@@ -403,7 +439,7 @@ function prepareSubscriptionInference(
             }
             return result;
           } catch (error) {
-            const failure = attachPiAiFailure(error) as Error;
+            const failure = invalidOutput ?? (attachPiAiFailure(error) as Error);
             if (handle && presented)
               await handle.observeInference(
                 presented,
@@ -1419,13 +1455,13 @@ export class PiAiGatewayClient {
           item.type as string
         )
       )
-        throw new GatewayUnsupportedFeatureError('pi-ai Responses native output');
+        throw new GatewayInvalidModelOutputError('pi-ai Responses native output');
       if (typeof item.id !== 'string') return;
       if (!Number.isInteger(index) || (index as number) < 0)
-        throw new GatewayUnsupportedFeatureError('pi-ai Responses native output index');
+        throw new GatewayInvalidModelOutputError('pi-ai Responses native output index');
       const previous = envelope.outputIndexes.get(item.id);
       if (previous !== undefined && previous !== index)
-        throw new GatewayUnsupportedFeatureError('pi-ai Responses native output position conflict');
+        throw new GatewayInvalidModelOutputError('pi-ai Responses native output position conflict');
       envelope.outputIndexes.set(item.id, index as number);
     };
     if (native)
@@ -1454,9 +1490,9 @@ export class PiAiGatewayClient {
               : [];
         for (const { item: value, index } of output) {
           if (!Number.isInteger(index) || (index as number) < 0)
-            throw new GatewayUnsupportedFeatureError('pi-ai Responses native output index');
+            throw new GatewayInvalidModelOutputError('pi-ai Responses native output index');
           const item = readRecord(value);
-          if (!item) throw new GatewayUnsupportedFeatureError('pi-ai Responses native output');
+          if (!item) throw new GatewayInvalidModelOutputError('pi-ai Responses native output');
           recordNativePosition(item, index);
           assertCompletedResponsesToolOutput(item, additionalTools, bridgeNames);
           if (item.type === 'reasoning') {
@@ -1470,13 +1506,13 @@ export class PiAiGatewayClient {
               typeof item.call_id !== 'string' ||
               !readRecord(item.arguments)
             )
-              throw new GatewayUnsupportedFeatureError('pi-ai Responses tool search output');
+              throw new GatewayInvalidModelOutputError('pi-ai Responses tool search output');
           } else continue;
           const existing = envelope.output.find(
             (entry) => entry.item.id === item.id || entry.index === index
           );
           if (existing && (existing.index !== index || !isDeepStrictEqual(existing.item, item)))
-            throw new GatewayUnsupportedFeatureError('pi-ai Responses native output conflict');
+            throw new GatewayInvalidModelOutputError('pi-ai Responses native output conflict');
           if (!existing) envelope.output = [...envelope.output, { index: index as number, item }];
         }
         envelope.output = envelope.output.toSorted((left, right) => left.index - right.index);
@@ -1758,7 +1794,7 @@ export class PiAiGatewayClient {
         ? accumulated.slice(0, Math.max(sent.published, accumulated.trimEnd().length))
         : accumulated;
       if (!publishable.startsWith(sent.text.slice(0, sent.published)))
-        throw new GatewayUnsupportedFeatureError('pi-ai Chat conflicting reasoning completion');
+        throw new GatewayInvalidModelOutputError('pi-ai Chat conflicting reasoning completion');
       const remaining = publishable.slice(sent.published);
       thinkingSent.set(index, { text: accumulated, published: publishable.length });
       if (!remaining) return drained;
@@ -1778,7 +1814,7 @@ export class PiAiGatewayClient {
     ) => {
       const sent = textSent.get(index) ?? '';
       if (!delta && !text.startsWith(sent))
-        throw new GatewayUnsupportedFeatureError('pi-ai Chat conflicting text completion');
+        throw new GatewayInvalidModelOutputError('pi-ai Chat conflicting text completion');
       const remaining = delta ? text : text.slice(sent.length);
       textSent.set(index, sent + remaining);
       if (!remaining) return false;
@@ -1800,13 +1836,13 @@ export class PiAiGatewayClient {
       const published = toolIndexes.get(index);
       const [callId] = splitResponsesToolCallId(toolCall.id);
       if (published && (published.id !== callId || published.name !== toolCall.name))
-        throw new GatewayUnsupportedFeatureError('pi-ai Chat conflicting tool identity');
+        throw new GatewayInvalidModelOutputError('pi-ai Chat conflicting tool identity');
       const suffix = chatToolArgumentSuffix(sent, toolCall.arguments);
       let toolIndex = published?.index;
       const missingStart = toolIndex === undefined;
       if (missingStart) {
         if (toolIds.has(callId))
-          throw new GatewayUnsupportedFeatureError('pi-ai Chat duplicate tool identity');
+          throw new GatewayInvalidModelOutputError('pi-ai Chat duplicate tool identity');
         toolIds.add(callId);
         toolIndex = toolIndexes.size;
         toolIndexes.set(index, { index: toolIndex, id: callId, name: toolCall.name });
@@ -1922,7 +1958,7 @@ export class PiAiGatewayClient {
             if (event.type === 'thinking_delta' || event.type === 'thinking_end') {
               const block = event.partial.content[event.contentIndex];
               if (!block || block.type !== 'thinking')
-                throw new GatewayUnsupportedFeatureError('pi-ai Chat reasoning stream');
+                throw new GatewayInvalidModelOutputError('pi-ai Chat reasoning stream');
               if (
                 enqueueThinking(
                   controller,
@@ -1940,7 +1976,7 @@ export class PiAiGatewayClient {
               const toolIndex = toolIndexes.size;
               const toolCall = readStreamToolCall(event.partial, event.contentIndex);
               if (!isDefaultResponsesNamespace(toolCall.namespace))
-                throw new GatewayUnsupportedFeatureError('pi-ai Chat tool namespace');
+                throw new GatewayInvalidModelOutputError('pi-ai Chat tool namespace');
               // Stock can expose a provisional identity before toolcall_end supplies it.
               // Only a complete current callable identity can be published as a call start.
               if (
@@ -1952,10 +1988,10 @@ export class PiAiGatewayClient {
                 continue;
               }
               if (toolIndexes.has(event.contentIndex))
-                throw new GatewayUnsupportedFeatureError('pi-ai Chat conflicting tool identity');
+                throw new GatewayInvalidModelOutputError('pi-ai Chat conflicting tool identity');
               const [callId] = splitResponsesToolCallId(toolCall.id);
               if (toolIds.has(callId))
-                throw new GatewayUnsupportedFeatureError('pi-ai Chat duplicate tool identity');
+                throw new GatewayInvalidModelOutputError('pi-ai Chat duplicate tool identity');
               toolIds.add(callId);
               toolIndexes.set(event.contentIndex, {
                 index: toolIndex,
@@ -1990,7 +2026,7 @@ export class PiAiGatewayClient {
               if (pendingToolCalls.has(event.contentIndex)) continue;
               const toolIndex = toolIndexes.get(event.contentIndex)?.index;
               if (toolIndex === undefined) {
-                throw new GatewayUnsupportedFeatureError('pi-ai chat tool call stream');
+                throw new GatewayInvalidModelOutputError('pi-ai chat tool call stream');
               }
               toolArguments.set(
                 event.contentIndex,
@@ -2239,11 +2275,18 @@ function applyProviderTransport(
     options.transport = 'sse';
     if (transport.codexTurnState)
       options.headers = { 'x-codex-turn-state': transport.codexTurnState };
+  }
+  if (
+    ['openai-codex-responses', 'google-generative-ai', 'anthropic-messages'].includes(
+      selectedModel.api
+    )
+  ) {
     options.onResponse = (response, responseModel) => {
       if (!modelsAreEqual(selectedModel, responseModel)) return;
       if (response.status >= 200 && response.status < 300) {
         const turnState = response.headers['x-codex-turn-state'];
-        if (turnState) transport.onCodexTurnState?.(turnState);
+        if (selectedModel.api === 'openai-codex-responses' && turnState)
+          transport.onCodexTurnState?.(turnState);
       } else if (
         Number.isInteger(response.status) &&
         response.status >= 400 &&
@@ -2356,7 +2399,7 @@ export function assertResponsesRequestAdmission(
   }
   for (const key of Object.keys(nativeRequest)) {
     if (!RESPONSES_REQUEST_FIELDS.has(key)) {
-      throw new GatewayUnsupportedFeatureError(`pi-ai Responses ${key}`);
+      throw new GatewayUnsupportedFeatureError('pi-ai Responses request field');
     }
   }
   if (request.stream === true && !allowStream) {
@@ -3708,14 +3751,14 @@ function assertCompletedResponsesToolOutput(
     (item.status !== undefined && item.status !== 'completed') ||
     (kind === 'custom' ? typeof item.input !== 'string' : item.arguments === undefined)
   )
-    throw new GatewayUnsupportedFeatureError('pi-ai Responses provider tool output');
+    throw new GatewayInvalidModelOutputError('pi-ai Responses provider tool output');
   if (kind === 'function') assertNativeResponsesFunctionArguments(item.arguments);
   const identity = bridgeNames?.get(item.name);
   if (
     bridgeNames &&
     (!identity || kind !== 'function' || !isDefaultResponsesNamespace(item.namespace))
   )
-    throw new GatewayUnsupportedFeatureError('pi-ai Responses undeclared provider tool output');
+    throw new GatewayInvalidModelOutputError('pi-ai Responses undeclared provider tool output');
   const declaredKind = additionalTools?.kinds.get(
     responsesToolKey(
       identity?.name ?? item.name,
@@ -3727,14 +3770,14 @@ function assertCompletedResponsesToolOutput(
     declaredKind === 'custom' &&
     typeof parseToolArguments(item.arguments).input !== 'string'
   )
-    throw new GatewayUnsupportedFeatureError('pi-ai Responses custom tool input');
+    throw new GatewayInvalidModelOutputError('pi-ai Responses custom tool input');
   const search =
     kind === 'function' &&
     item.name === WORKER_CLIENT_TOOL_SEARCH_FUNCTION &&
     additionalTools?.hasToolSearch === true &&
     isDefaultResponsesNamespace(item.namespace);
   if (!search && (identity ? declaredKind === undefined : declaredKind !== kind))
-    throw new GatewayUnsupportedFeatureError('pi-ai Responses undeclared provider tool output');
+    throw new GatewayInvalidModelOutputError('pi-ai Responses undeclared provider tool output');
 }
 
 /**
@@ -3757,7 +3800,7 @@ function responsesToolCallItem(
   if (bridgeNames) {
     const identity = bridgeNames.get(block.name);
     if (!identity || !isDefaultResponsesNamespace(block.namespace)) {
-      throw new GatewayUnsupportedFeatureError('pi-ai Responses undeclared provider tool output');
+      throw new GatewayInvalidModelOutputError('pi-ai Responses undeclared provider tool output');
     }
     block = { ...block, ...identity };
   }
@@ -3768,7 +3811,7 @@ function responsesToolCallItem(
       !isDefaultResponsesNamespace(block.namespace) ||
       !readRecord(block.arguments)
     ) {
-      throw new GatewayUnsupportedFeatureError('pi-ai Responses tool search output');
+      throw new GatewayInvalidModelOutputError('pi-ai Responses tool search output');
     }
     return {
       arguments: empty ? {} : block.arguments,
@@ -3781,12 +3824,12 @@ function responsesToolCallItem(
   }
   const kind = additionalTools?.kinds.get(responsesToolKey(block.name, block.namespace));
   if (!bridgeNames && kind === undefined) {
-    throw new GatewayUnsupportedFeatureError('pi-ai Responses undeclared provider tool output');
+    throw new GatewayInvalidModelOutputError('pi-ai Responses undeclared provider tool output');
   }
   if (kind === 'custom') {
     const input = empty ? '' : block.arguments.input;
     if (typeof input !== 'string') {
-      throw new GatewayUnsupportedFeatureError('pi-ai Responses custom tool input');
+      throw new GatewayInvalidModelOutputError('pi-ai Responses custom tool input');
     }
     return {
       call_id: callId,
@@ -3940,7 +3983,7 @@ function toResponsesSseStream(
       for (const entry of envelope?.output ?? []) if (entry.index <= index) index++;
     const published = publishedIndexes.get(contentIndex);
     if (published !== undefined && published !== index)
-      throw new GatewayUnsupportedFeatureError(
+      throw new GatewayInvalidModelOutputError(
         'pi-ai Responses conflicting native output position'
       );
     if (publish) publishedIndexes.set(contentIndex, index);
@@ -4123,7 +4166,7 @@ function toResponsesSseStream(
           if (event.type === 'text_end') {
             const block = event.partial.content[event.contentIndex];
             if (!block || block.type !== 'text') {
-              throw new GatewayUnsupportedFeatureError('pi-ai Responses text stream');
+              throw new GatewayInvalidModelOutputError('pi-ai Responses text stream');
             }
             const item = responsesTextItem(block, `message_${itemNamespace}_${event.contentIndex}`);
             const itemId = item.id;
@@ -4183,7 +4226,7 @@ function toResponsesSseStream(
           if (event.type === 'thinking_end') {
             const block = event.partial.content[event.contentIndex];
             if (!block || block.type !== 'thinking') {
-              throw new GatewayUnsupportedFeatureError('pi-ai Responses reasoning stream');
+              throw new GatewayInvalidModelOutputError('pi-ai Responses reasoning stream');
             }
             if (block.redacted) continue;
             const item = responsesReasoningItem(
@@ -4204,7 +4247,7 @@ function toResponsesSseStream(
             for (const [summaryIndex, value] of summaries.entries()) {
               const part = readRecord(value);
               if (part?.type !== 'summary_text' || typeof part.text !== 'string')
-                throw new GatewayUnsupportedFeatureError('pi-ai Responses reasoning summary');
+                throw new GatewayInvalidModelOutputError('pi-ai Responses reasoning summary');
               const identity = {
                 item_id: itemId,
                 output_index: outputIndex(event.contentIndex, true),
@@ -4329,7 +4372,7 @@ function toResponsesSseStream(
             if (event.toolCall.name !== WORKER_CLIENT_TOOL_SEARCH_FUNCTION && kind === 'custom') {
               const input = event.toolCall.arguments.input;
               if (typeof input !== 'string') {
-                throw new GatewayUnsupportedFeatureError('pi-ai Responses custom tool input');
+                throw new GatewayInvalidModelOutputError('pi-ai Responses custom tool input');
               }
               if (input) {
                 controller.enqueue(
@@ -4399,7 +4442,7 @@ function toResponsesSseStream(
             for (const contentIndex of pendingReasoning) {
               const block = event.message.content[contentIndex];
               if (!block || block.type !== 'thinking') {
-                throw new GatewayUnsupportedFeatureError('pi-ai Responses reasoning stream');
+                throw new GatewayInvalidModelOutputError('pi-ai Responses reasoning stream');
               }
               const item = responsesReasoningItem(
                 block,
@@ -4407,7 +4450,7 @@ function toResponsesSseStream(
                 preserveNativeTextIdentity
               );
               if (typeof item.encrypted_content !== 'string') {
-                throw new GatewayUnsupportedFeatureError(
+                throw new GatewayInvalidModelOutputError(
                   'pi-ai Responses reasoning encrypted content'
                 );
               }
@@ -4569,7 +4612,7 @@ function toPiMessage(
     };
   }
 
-  throw new GatewayUnsupportedFeatureError(`pi-ai chat ${message.role}`);
+  throw new GatewayUnsupportedFeatureError('pi-ai chat message role');
 }
 
 /**
@@ -4701,7 +4744,7 @@ function toOpenAIChatToolCalls(
       assertChatToolCall(block, declaredTools);
       const [id] = splitResponsesToolCallId(block.id);
       if (ids.has(id))
-        throw new GatewayUnsupportedFeatureError('pi-ai Chat duplicate tool identity');
+        throw new GatewayInvalidModelOutputError('pi-ai Chat duplicate tool identity');
       ids.add(id);
       return {
         id,
@@ -4725,7 +4768,7 @@ function createChatToolValidator(declaredTools: ReadonlySet<string>) {
     const [id] = splitResponsesToolCallId(block.id);
     const known = identities.get(index);
     if (known && (known.id !== id || known.name !== block.name))
-      throw new GatewayUnsupportedFeatureError('pi-ai Chat conflicting tool identity');
+      throw new GatewayInvalidModelOutputError('pi-ai Chat conflicting tool identity');
     chatToolArgumentSuffix(argumentsByIndex.get(index) ?? '', block.arguments);
     identities.set(index, { id, name: block.name });
     argumentsByIndex.set(index, JSON.stringify(block.arguments));
@@ -4733,10 +4776,10 @@ function createChatToolValidator(declaredTools: ReadonlySet<string>) {
   return (event: AssistantMessageEvent): void => {
     if (event.type === 'toolcall_start') {
       if (identities.has(event.contentIndex))
-        throw new GatewayUnsupportedFeatureError('pi-ai Chat duplicate tool identity');
+        throw new GatewayInvalidModelOutputError('pi-ai Chat duplicate tool identity');
       const block = readStreamToolCall(event.partial, event.contentIndex);
       if (!isDefaultResponsesNamespace(block.namespace))
-        throw new GatewayUnsupportedFeatureError('pi-ai Chat tool namespace');
+        throw new GatewayInvalidModelOutputError('pi-ai Chat tool namespace');
       identities.set(
         event.contentIndex,
         typeof block.id === 'string' && block.id && declaredTools.has(block.name)
@@ -4746,7 +4789,7 @@ function createChatToolValidator(declaredTools: ReadonlySet<string>) {
       argumentsByIndex.set(event.contentIndex, '');
     } else if (event.type === 'toolcall_delta') {
       if (!identities.has(event.contentIndex))
-        throw new GatewayUnsupportedFeatureError('pi-ai chat tool call stream');
+        throw new GatewayInvalidModelOutputError('pi-ai chat tool call stream');
       argumentsByIndex.set(
         event.contentIndex,
         (argumentsByIndex.get(event.contentIndex) ?? '') + event.delta
@@ -4756,14 +4799,14 @@ function createChatToolValidator(declaredTools: ReadonlySet<string>) {
       // A successful terminal cannot abandon a call whose start was already observed.
       for (const index of identities.keys())
         if (event.message.content[index]?.type !== 'toolCall')
-          throw new GatewayUnsupportedFeatureError('pi-ai Chat incomplete tool call');
+          throw new GatewayInvalidModelOutputError('pi-ai Chat incomplete tool call');
       const ids = new Set<string>();
       event.message.content.forEach((block, index) => {
         if (block.type !== 'toolCall') return;
         complete(index, block);
         const [id] = splitResponsesToolCallId(block.id);
         if (ids.has(id))
-          throw new GatewayUnsupportedFeatureError('pi-ai Chat duplicate tool identity');
+          throw new GatewayInvalidModelOutputError('pi-ai Chat duplicate tool identity');
         ids.add(id);
       });
     }
@@ -4781,18 +4824,18 @@ function chatToolArgumentSuffix(sent: string, argumentsValue: ToolCall['argument
   }
   const completed = JSON.stringify(argumentsValue);
   if (!completed.startsWith(sent))
-    throw new GatewayUnsupportedFeatureError('pi-ai Chat conflicting tool arguments');
+    throw new GatewayInvalidModelOutputError('pi-ai Chat conflicting tool arguments');
   return completed.slice(sent.length);
 }
 
 /** Validates a completed Chat call against current declarations without promoting history or repairing arguments. */
 function assertChatToolCall(block: ToolCall, declaredTools: ReadonlySet<string>): void {
   if (!isDefaultResponsesNamespace(block.namespace))
-    throw new GatewayUnsupportedFeatureError('pi-ai Chat tool namespace');
+    throw new GatewayInvalidModelOutputError('pi-ai Chat tool namespace');
   if (typeof block.id !== 'string' || !block.id || !declaredTools.has(block.name))
-    throw new GatewayUnsupportedFeatureError('pi-ai Chat undeclared provider tool output');
+    throw new GatewayInvalidModelOutputError('pi-ai Chat undeclared provider tool output');
   if (!readRecord(block.arguments))
-    throw new GatewayUnsupportedFeatureError('pi-ai Chat tool arguments');
+    throw new GatewayInvalidModelOutputError('pi-ai Chat tool arguments');
 }
 
 /**
@@ -4805,7 +4848,7 @@ function assertChatToolCall(block: ToolCall, declaredTools: ReadonlySet<string>)
 function readStreamToolCall(message: AssistantMessage, contentIndex: number) {
   const block = message.content[contentIndex];
   if (!block || block.type !== 'toolCall') {
-    throw new GatewayUnsupportedFeatureError('pi-ai chat tool call stream');
+    throw new GatewayInvalidModelOutputError('pi-ai chat tool call stream');
   }
   return block;
 }
@@ -4874,17 +4917,17 @@ function readTextContent(message: OpenAICompatibleChatMessage): string {
       .map((part) => {
         const record = readRecord(part);
         if (!record) {
-          throw new GatewayUnsupportedFeatureError(`pi-ai chat ${message.role} non-text content`);
+          throw new GatewayUnsupportedFeatureError('pi-ai chat non-text content');
         }
         if (record.type === 'text' && typeof record.text === 'string') {
           return record.text;
         }
-        throw new GatewayUnsupportedFeatureError(`pi-ai chat ${message.role} non-text content`);
+        throw new GatewayUnsupportedFeatureError('pi-ai chat non-text content');
       })
       .join('');
   }
 
-  throw new GatewayUnsupportedFeatureError(`pi-ai chat ${message.role} non-text content`);
+  throw new GatewayUnsupportedFeatureError('pi-ai chat non-text content');
 }
 
 /**

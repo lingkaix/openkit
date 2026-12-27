@@ -34,6 +34,7 @@ import type {
 } from './openai-compatible-client.js';
 import {
   assertResponsesRequestAdmission,
+  GatewayInvalidModelOutputError,
   GatewayUnsupportedFeatureError,
   PiAiGatewayClient,
   PiAiGatewayConfigurationError,
@@ -2195,7 +2196,7 @@ describe('PiAiGatewayClient', () => {
         {},
         models
       )
-    ).rejects.toBeInstanceOf(GatewayUnsupportedFeatureError);
+    ).rejects.toBeInstanceOf(GatewayInvalidModelOutputError);
   });
 
   it.each(['gpt-5.6-sol', 'gpt-6-astra'])(
@@ -3128,8 +3129,8 @@ describe('PiAiGatewayClient', () => {
       models
     );
     await expect(new Response(missingCapsuleStream).text()).rejects.toMatchObject({
-      code: 'unsupported_gateway_feature',
-      feature: 'pi-ai Responses reasoning encrypted content',
+      code: 'gateway_invalid_model_output',
+      check: 'pi-ai Responses reasoning encrypted content',
     });
     expect(missingCapsuleUsage).toHaveLength(1);
   });

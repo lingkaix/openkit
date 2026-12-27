@@ -120,7 +120,7 @@ async function expectRefusal(
       streamed = { wire: '', frames: [], error };
     }
     const result = streamed;
-    expect(result.error).toMatchObject({ code: 'unsupported_gateway_feature' });
+    expect(result.error).toMatchObject({ code: 'gateway_invalid_model_output' });
     expect(result.wire).not.toContain('[DONE]');
     expect(
       result.frames.flatMap((frame) => frame.choices ?? []).some((choice) => choice.finish_reason)
@@ -129,7 +129,7 @@ async function expectRefusal(
     await expect(
       subject.client.createChatCompletion(subject.provider, request)
     ).rejects.toMatchObject({
-      code: 'unsupported_gateway_feature',
+      code: 'gateway_invalid_model_output',
     });
   }
   expect(subject.invoke).toHaveBeenCalledOnce();
@@ -521,7 +521,7 @@ describe('Chat declaration validation through the stock completions parser', () 
               expect(choices.at(-1).finish_reason).toBe('tool_calls');
               expect(result.wire).toContain('[DONE]');
             } else {
-              expect(result.error).toMatchObject({ code: 'unsupported_gateway_feature' });
+              expect(result.error).toMatchObject({ code: 'gateway_invalid_model_output' });
               expect(choices.some((choice) => choice.finish_reason)).toBe(false);
               expect(result.wire).not.toContain('[DONE]');
             }
@@ -541,7 +541,7 @@ describe('Chat declaration validation through the stock completions parser', () 
             });
           } else {
             await expect(client.createChatCompletion(provider, request)).rejects.toMatchObject({
-              code: 'unsupported_gateway_feature',
+              code: 'gateway_invalid_model_output',
             });
           }
           expect(fetchMock).toHaveBeenCalledOnce();
@@ -614,7 +614,7 @@ describe('refused Chat output remains observable for model capture', () => {
               transport
             )
           );
-          expect(result.error).toMatchObject({ code: 'unsupported_gateway_feature' });
+          expect(result.error).toMatchObject({ code: 'gateway_invalid_model_output' });
           expect(result.wire).not.toContain('[DONE]');
           expect(
             result.frames
@@ -624,7 +624,7 @@ describe('refused Chat output remains observable for model capture', () => {
         } else {
           await expect(
             subject.client.createChatCompletion(subject.provider, request, undefined, transport)
-          ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+          ).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
         }
         expect(subject.invoke).toHaveBeenCalledOnce();
         if (terminalOnly) {
@@ -648,4 +648,19 @@ describe('refused Chat output remains observable for model capture', () => {
       }
     );
   }
+});
+
+it('distinguishes an unsupported request from an undeclared tool in the answer', async () => {
+  const subject = fixture(
+    fauxAssistantMessage([fauxToolCall('unknown', {})], { stopReason: 'toolUse' })
+  );
+  const request = { model: 'physical', messages: [], tools: [declaration] };
+  await expect(
+    subject.client.createChatCompletion(subject.provider, { ...request, unsupported: true })
+  ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
+  expect(subject.invoke).not.toHaveBeenCalled();
+  await expect(
+    subject.client.createChatCompletion(subject.provider, request)
+  ).rejects.toMatchObject({ code: 'gateway_invalid_model_output' });
+  expect(subject.invoke).toHaveBeenCalledOnce();
 });

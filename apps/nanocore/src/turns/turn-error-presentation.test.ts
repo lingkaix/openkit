@@ -130,7 +130,7 @@ it.each([
   ],
   [
     'gateway_provider_unavailable',
-    'The model provider did not answer. Try again later or choose another model.',
+    'The model provider could not complete the request. Try again later or choose another model.',
   ],
 ])('explains %s from its code without copying or changing stored text', (code, summary) => {
   const error = Object.freeze({ code, message: 'Private provider detail.' });

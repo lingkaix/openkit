@@ -39,6 +39,14 @@ function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+/** An actual timeout or server error can mention parameters without rejecting their use. */
+export function isTransientProviderStatus(status: unknown): boolean {
+  return (
+    status === 408 ||
+    (typeof status === 'number' && Number.isInteger(status) && status >= 500 && status <= 599)
+  );
+}
+
 /**
  * Classifies thrown errors and terminal pi-ai events/results using exposed evidence only.
  * Stock-wrapped errors default to uncertain unless affirmative Provider or pre-send evidence exists.
@@ -144,7 +152,9 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
       text
     )
   )
-    kind = 'unsupported';
+    kind = isTransientProviderStatus(status ?? source.rejectionStatus)
+      ? 'provider_unavailable'
+      : 'unsupported';
   else if (
     status === 429 ||
     /\brate[_ -]?limit(?:_exceeded|_error|ed)?\b|too many requests|^Throttling error:|\bThrottlingException\b|^429(?:\s|:|$)/i.test(
@@ -161,8 +171,7 @@ export function classifyPiAiFailure(input: unknown): PiAiFailure | undefined {
   // Terminal evidence precedes pi-ai's deliberately broad transient patterns (500, timeout, terminated).
   // Keep only exposed HTTP status, Node codes absent upstream, and this adapter's stream diagnostics local.
   else if (
-    status === 408 ||
-    (status !== undefined && status >= 500) ||
+    isTransientProviderStatus(status) ||
     /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\b|Provider stream (?:failed|ended)/i.test(
       text
     ) ||

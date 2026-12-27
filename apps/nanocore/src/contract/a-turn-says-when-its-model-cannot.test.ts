@@ -1,4 +1,6 @@
 // openkit-test-platform: posix
+import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { disposeCores, joinWorkspace, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -180,6 +182,224 @@ it.each([
         expect(read.raw).not.toContain('private-provider-detail-523');
       }
     }
+  },
+  120_000
+);
+
+// A-MED-19 and A-MED-20. A provider failure and a bad answer do not require another route.
+it.each([
+  {
+    reason: 'temporary failure',
+    answer: { status: 503, message: PROVIDER_DETAIL },
+    code: 'gateway_provider_unavailable',
+    message:
+      'The model provider could not complete the request. Try again later or choose another model.',
+  },
+  {
+    reason: 'call to an undeclared tool',
+    answer: { toolCalls: [{ name: 'undeclared_9917', arguments: {} }] },
+    code: 'gateway_invalid_model_output',
+    message:
+      'The model returned an answer that OpenKit could not use. Starting the Task again may help.',
+  },
+])(
+  'a Worker explains a $reason without exposing the answer',
+  async ({ answer, code, message }) => {
+    provider.answer = () => answer;
+    const before = provider.requests.length;
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    let wire = '';
+    host.worker = async (turn) => {
+      await turn.start();
+      wire = (await turn.infer('Do the work.')).text;
+      await turn.finish({ status: 'failed', stopReason: 'model_error' });
+    };
+    const task = await startTask(core, workspaceId, owner);
+    await workerTurn(host, task);
+    const end = await endOfTask(core, host, task, owner);
+    expect(end).toMatchObject({
+      status: 'failed',
+      error: { code, message, presentation: { summary: message } },
+    });
+    expect(wire).not.toContain('9917');
+    expect(wire).not.toContain('unsupported_gateway_feature');
+    if ('toolCalls' in answer) {
+      expect(provider.requests.length - before).toBe(1);
+      expect(wire).not.toContain('tool_calls');
+      expect(wire).toContain('provider_error');
+      expect(core.output().includes('"check":"pi-ai Chat undeclared provider tool output"')).toBe(
+        true
+      );
+    } else {
+      expect(core.output().includes('"httpStatus":503')).toBe(true);
+    }
+  },
+  120_000
+);
+
+it('a running Worker loses its provider between two calls and the reason survives restart', async () => {
+  provider.answer = () => ({ text: 'First answer.' });
+  const { core, host } = await openWorkers(seed);
+  const { workspaceId, owner, administrator } = seed.team;
+  const before = provider.requests.length;
+  host.worker = async (turn) => {
+    await turn.start();
+    expect((await turn.infer('First question.')).text).toContain('First answer.');
+    await unlink(join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'));
+    expect(
+      ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
+    ).toBe('applied');
+    expect((await turn.infer('Second question.')).status).toBe(503);
+    await turn.finish({ status: 'failed', stopReason: 'model_error' });
+  };
+  const task = await startTask(core, workspaceId, owner);
+  await workerTurn(host, task);
+  const end = await endOfTask(core, host, task, owner);
+  expect(provider.requests.length - before).toBe(1);
+  const message =
+    'This model no longer has a usable provider. Choose another model, or ask an administrator to check Models and providers.';
+  expect(core.output().includes('"check":"no_usable_provider"')).toBe(true);
+  const expected = { status: 'failed', error: { message, presentation: { summary: message } } };
+  expect(end).toMatchObject(expected);
+  await host.disconnect();
+  await core.kill();
+  const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  expect(ok(await later.call('turn.read', { ...task }, owner.session))).toMatchObject(expected);
+  await later.stop();
+}, 120_000);
+
+it.each([
+  {
+    outcome: 'a valid answer',
+    answer: { text: 'Do not release this answer.' },
+    diagnostic: '"check":"no_usable_provider"',
+    message:
+      'This model no longer has a usable provider. Choose another model, or ask an administrator to check Models and providers.',
+  },
+  {
+    outcome: 'a provider refusal',
+    answer: { status: 401, message: 'invalid_api_key' },
+    diagnostic: '"httpStatus":401',
+    message:
+      'The model provider refused the request. Choose another model, or ask an administrator to check Models and providers.',
+  },
+  {
+    outcome: 'a broken tool call',
+    answer: { toolCalls: [{ name: 'undeclared_9917', arguments: {} }] },
+    diagnostic: '"check":"pi-ai Chat undeclared provider tool output"',
+    message:
+      'The model returned an answer that OpenKit could not use. Starting the Task again may help.',
+  },
+])(
+  'a running Worker loses its provider while $outcome is in flight',
+  async ({ answer, message, diagnostic }) => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner, administrator } = seed.team;
+    const before = provider.requests.length;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    provider.answer = async () => {
+      entered.resolve();
+      await release.promise;
+      return answer;
+    };
+    failedAfterInfer(host);
+    const task = await startTask(core, workspaceId, owner);
+    await workerTurn(host, task);
+    try {
+      await entered.promise;
+      await unlink(join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'));
+      expect(
+        ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
+      ).toBe('applied');
+    } finally {
+      release.resolve();
+    }
+    const end = await endOfTask(core, host, task, owner);
+    expect(provider.requests.length - before).toBe(1);
+    expect(end).toMatchObject({ status: 'failed', error: { message } });
+    expect(core.output().includes(diagnostic)).toBe(true);
+  },
+  120_000
+);
+
+it.each(['retry wait', 'stream with another provider', 'stream with reduced context'])(
+  'the selected provider becomes unusable during a %s',
+  async (when) => {
+    const streaming = when !== 'retry wait';
+    const reducedContext = when === 'stream with reduced context';
+    const backup = when === 'stream with another provider';
+    const { core, host } = await openWorkers(seed, async (root) => {
+      if (!streaming) return;
+      const config = join(root, 'config');
+      const profiles = join(config, 'providers');
+      const path = join(profiles, 'stand-in.provider.jsonc');
+      const profile = JSON.parse(await readFile(path, 'utf8'));
+      if (reducedContext) {
+        // A Worker pins limits only when the provider declares complete model parameters.
+        const metadata = profile.modelMetadata['stand-in-model'];
+        metadata.limit.output = 8192;
+        metadata.modalities = { input: ['text'], output: ['text'] };
+        await writeFile(path, JSON.stringify(profile));
+        return;
+      }
+      profile.id = 'provider_backup';
+      await writeFile(join(profiles, 'backup.provider.jsonc'), JSON.stringify(profile));
+      const file = join(config, 'gateway.jsonc');
+      const gateway = JSON.parse(await readFile(file, 'utf8'));
+      const model = gateway.logicalModels.find(({ id }: { id: string }) => id === 'core');
+      model.routing = { strategy: 'order' };
+      model.routes.push({ ...model.routes[0], id: 'backup', providerProfileId: profile.id });
+      await writeFile(file, JSON.stringify(gateway));
+    });
+    const { workspaceId, owner, administrator } = seed.team;
+    const before = provider.requests.length;
+    provider.answer = streaming
+      ? () => ({ text: 'Started.', hold: true })
+      : () => ({ status: 429, message: 'rate_limit_exceeded: temporary limit' });
+    failedAfterInfer(host);
+    const task = await startTask(core, workspaceId, owner);
+    const turn = await workerTurn(host, task);
+    try {
+      await eventually(
+        when,
+        async () =>
+          (streaming ? provider.waiting() : provider.requests.length - before) || undefined,
+        host
+      );
+      const profilePath = join(core.dataRoot, 'config', 'providers', 'stand-in.provider.jsonc');
+      if (reducedContext) {
+        const coreRoute = turn.package.llm.routes.find(
+          ({ model }: { model: string }) => model === 'core'
+        );
+        expect(coreRoute.modelParameters?.contextWindow).toBe(200_000);
+        const profile = JSON.parse(await readFile(profilePath, 'utf8'));
+        const limit = profile.modelMetadata['stand-in-model'].limit;
+        expect(limit.context).toBe(200_000);
+        limit.context = 190_000;
+        await writeFile(profilePath, JSON.stringify(profile));
+      } else {
+        await unlink(profilePath);
+      }
+      expect(
+        ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session)).status
+      ).toBe('applied');
+    } finally {
+      provider.settle('complete');
+    }
+    const end = await endOfTask(core, host, task, owner);
+    expect(provider.requests.length - before).toBe(1);
+    expect(end).toMatchObject({
+      status: 'failed',
+      error: {
+        message: backup
+          ? 'The model provider could not complete the request. Try again later or choose another model.'
+          : 'This model no longer has a usable provider. Choose another model, or ask an administrator to check Models and providers.',
+      },
+    });
+    const check = backup ? 'provider_profile' : 'no_usable_provider';
+    expect(core.output().includes(`"check":"${check}"`)).toBe(true);
   },
   120_000
 );

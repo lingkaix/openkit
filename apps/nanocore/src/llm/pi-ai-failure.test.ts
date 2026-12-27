@@ -759,3 +759,16 @@ describe('Round 3 stock-wrapped transport cannot replay', () => {
     }
   }
 });
+
+it.each([408, 500, 503, 599])(
+  'HTTP %i takes precedence over unsupported parameter wording',
+  (status) => {
+    expect(
+      classifyPiAiFailure({ status, message: 'unsupported_parameter: temperature' })
+    ).toMatchObject({
+      kind: 'provider_unavailable',
+      status,
+      settled: true,
+    });
+  }
+);

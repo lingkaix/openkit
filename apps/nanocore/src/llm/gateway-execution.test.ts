@@ -716,3 +716,31 @@ it.each([
   ).rejects.toMatchObject({ failure });
   expect(attempt).toHaveBeenCalledTimes(1);
 });
+
+// A-MED-19 and A-MED-20. Bad output is not a request capability or a reason to replay.
+it.each([false, true])(
+  'keeps an invalid model answer terminal, committed=%s',
+  async (committed) => {
+    const { GatewayInvalidModelOutputError } = await import('./pi-ai-client.js');
+    const { gatewayProviderProblem, projectGatewayFailure } = await import('./gateway-routes.js');
+    const output = new GatewayInvalidModelOutputError('pi-ai Chat tool arguments');
+    const attempted: string[] = [];
+    const error = await executeGatewayPlan({
+      selections,
+      signal: new AbortController().signal,
+      async attempt({ route }, context) {
+        attempted.push(route.id);
+        if (committed) context.commit();
+        throw output;
+      },
+    }).catch((error: unknown) => error);
+    expect(attempted).toEqual(['primary']);
+    for (const failure of [output, error]) {
+      expect(projectGatewayFailure(failure, 'gateway_stream_failed')).toEqual({
+        type: 'provider_error',
+        code: 'provider_error',
+      });
+      expect(gatewayProviderProblem(failure)?.code).toBe('gateway_invalid_model_output');
+    }
+  }
+);
