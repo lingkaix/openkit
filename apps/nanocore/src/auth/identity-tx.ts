@@ -609,7 +609,6 @@ export function setDefaultServerAdminTokenIdInTx(
   ) {
     return false;
   }
-  const previousEffectiveTokenId = resolveSessionAdminToken(reader, ownerUserId, now);
   readDefaultServerAdminTokenIdInTx(tx, ownerUserId);
   tx.run(
     `INSERT INTO server_settings (key, value, updated_at, schema_version)
@@ -620,26 +619,6 @@ export function setDefaultServerAdminTokenIdInTx(
     now.toISOString(),
     writeRetainedV1({}).schemaVersion
   );
-  // Record an explicit Audit transition ONLY when the effective session admin token actually
-  // changes so unchanged same-token selection preserves continuity while A -> B -> A is detected.
-  if (previousEffectiveTokenId !== null && previousEffectiveTokenId !== tokenId) {
-    appendAuditEvent(
-      tx,
-      prepareAuditEvent({
-        workspaceId: null,
-        action: 'auth.token.default-admin-change',
-        category: 'system',
-        actor: { kind: 'system', id: 'openkit-identity', responsibleUserId: ownerUserId },
-        subject: { kind: 'user', id: ownerUserId },
-        outcome: 'succeeded',
-        resource: `user:${ownerUserId}`,
-        severity: 'info',
-        now,
-        occurredAt: now,
-        summary: 'Default server-admin token changed.',
-      })
-    );
-  }
   return true;
 }
 
@@ -838,52 +817,13 @@ export function verifyGoalAdminAuthorityOccurrenceInTx(
     return false;
   }
   const token = reader.readToken(occurrence.credentialId);
-  if (
-    !token ||
-    token.ownerUserId !== input.responsibleUserId ||
-    token.scope !== 'server-admin' ||
-    !evaluateOpenKitAccessTokenUsability(token, now).usable ||
-    readTokenLineage(reader, token, now) === null
-  ) {
-    return false;
-  }
-  if (resolveSessionAdminToken(reader, input.responsibleUserId, now) !== occurrence.credentialId) {
-    return false;
-  }
-  // Explicit A -> B -> A default switch leaves a durable system Audit; unchanged A -> A does not.
-  if (
-    hasAuditAtOrAfterInTx(
-      coreTx,
-      'auth.token.default-admin-change',
-      sinceMs,
-      `user:${input.responsibleUserId}`
-    )
-  ) {
-    return false;
-  }
-  // Implicit fallback A -> B -> A: without an explicit default pinned to this token, any newer
-  // owned server-admin token that was usable at/after `since` preempted newest-first selection.
-  const explicitDefault = readDefaultServerAdminTokenIdInTx(coreTx, input.responsibleUserId);
-  if (explicitDefault === null) {
-    const owned = listOwnedServerAdminTokenRecordsInTx(coreTx, input.responsibleUserId);
-    for (const other of owned) {
-      if (other.tokenId === token.tokenId) continue;
-      const newerThanGrantToken =
-        other.issuedAt > token.issuedAt ||
-        (other.issuedAt === token.issuedAt && other.tokenId > token.tokenId);
-      if (!newerThanGrantToken) continue;
-      const otherRevokedMs = other.revokedAt
-        ? Date.parse(other.revokedAt)
-        : Number.POSITIVE_INFINITY;
-      const otherExpiresMs = other.expiresAt
-        ? Date.parse(other.expiresAt)
-        : Number.POSITIVE_INFINITY;
-      if (otherRevokedMs >= sinceMs && otherExpiresMs > sinceMs) {
-        return false;
-      }
-    }
-  }
-  return true;
+  return (
+    token !== null &&
+    token.ownerUserId === input.responsibleUserId &&
+    token.scope === 'server-admin' &&
+    evaluateOpenKitAccessTokenUsability(token, now).usable &&
+    readTokenLineage(reader, token, now) !== null
+  );
 }
 
 /** Revokes every active or rotation-grace token owned by a disabled user inside a write tx. */

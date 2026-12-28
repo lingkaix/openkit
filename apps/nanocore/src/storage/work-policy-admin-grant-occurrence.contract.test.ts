@@ -636,12 +636,10 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         })
       ).toBe(false);
 
-      // Explicit A -> B -> A default switch breaks session-grant continuity permanently!
+      // Unrelated preferred-token change (A -> B) alone does NOT end or replace the session grant
+      // while both original sessionA and original selected tokenA remain usable (d8c904d0/3472943d).
       expect(
         setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokenB, new Date(Date.parse(t2) + 2_000))
-      ).toBe(true);
-      expect(
-        setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokenA, new Date(Date.parse(t2) + 3_000))
       ).toBe(true);
       expect(
         verifyGoalDelegationWorkGrantInTx(ws.tx, {
@@ -649,11 +647,67 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
           goalId: goalSessId,
           responsibleUserId: adminId,
           delegation: delSess,
+          nowMs: Date.parse(t2) + 3_000,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(true);
+
+      // A real replacement (goal.intent.revise) uses the live selected token (tokenB).
+      const reqSessRevise = randomUUID();
+      const delSessRevise = makeGoalDelegation({
+        workspaceId: wsId,
+        goalId: goalSessId,
+        userId: adminId,
+        requestId: reqSessRevise,
+        now: new Date(Date.parse(t2) + 3_500).toISOString(),
+      });
+      const audSessRevise = insertFoundingGoalAudit(ws.tx, {
+        workspaceId: wsId,
+        goalId: goalSessId,
+        userId: adminId,
+        requestId: reqSessRevise,
+        action: 'goal.intent.revise',
+        now: new Date(Date.parse(t2) + 3_500).toISOString(),
+      });
+      syncGoalDelegationWorkGrantInTx(ws.tx, {
+        workspaceId: wsId,
+        goalId: goalSessId,
+        responsibleUserId: adminId,
+        actor: { kind: 'user', id: adminId },
+        authActor: {
+          userId: adminId,
+          kind: 'session',
+          sessionId: sessionA,
+          adminTokenId: tokenB,
+        },
+        coreTx: core.tx,
+        coreMode: 'server',
+        commandAuditEventId: audSessRevise,
+        commandRequestId: reqSessRevise,
+        now: new Date(Date.parse(t2) + 3_500).toISOString(),
+        mode: 'revise',
+        delegation: delSessRevise,
+        credentialId: tokenB,
+      });
+      expect(
+        inspectWorkPolicyStatementHistoryInTx(ws.tx, audSessRevise)?.statement.authority
+      ).toEqual({
+        kind: 'administrator-auth-session',
+        authSessionId: sessionA,
+        credentialId: tokenB,
+      });
+      expect(
+        verifyGoalDelegationWorkGrantInTx(ws.tx, {
+          workspaceId: wsId,
+          goalId: goalSessId,
+          responsibleUserId: adminId,
+          delegation: delSessRevise,
           nowMs: Date.parse(t2) + 4_000,
           coreTx: core.tx,
           coreMode: 'server',
         })
-      ).toBe(false);
+      ).toBe(true);
 
       // 2. Dual-role administrator (BOTH member AND server-admin bearer Token): admin wins over
       //    member, and revoking the Token ends the grant even while active membership stays!
@@ -1037,7 +1091,7 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
     }
   });
 
-  it('refuses overlapping restore work statements with differing authority occurrences and detects implicit newest-first fallback A -> B -> A', () => {
+  it('refuses overlapping restore work statements with differing authority occurrences and keeps session grant valid across preferred-token change until original Token is revoked despite usable alternative (d8c904d0/3472943d)', () => {
     const wsId = allocateEntityId('ws');
     const core = openMigratedDb('core');
     const copy = openMigratedDb('workspace', wsId);
@@ -1113,7 +1167,8 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         })
       ).toBe(true);
 
-      // Issue newer server-admin tokB (preempts newest-first fallback), then revoke tokB (A -> B -> A).
+      // Issue newer server-admin tokB and switch preferred default to tokB: unrelated preference
+      // change alone keeps the grant valid while original sessA and original tokA remain usable.
       insertOpenKitAccessTokenRecordInTx(core.tx, {
         tokenId: tokB,
         tokenHash: 'b'.repeat(64),
@@ -1124,7 +1179,22 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         issuedAt: t2,
         expiresAt: '2026-12-28T12:00:00.000Z',
       });
-      revokeOpenKitAccessTokenRecordInTx(core.tx, tokB, new Date(Date.parse(t2) + 1_000));
+      expect(setDefaultServerAdminTokenIdInTx(core.tx, adminId, tokB, new Date(t2))).toBe(true);
+      expect(
+        verifyGoalDelegationWorkGrantInTx(copy.tx, {
+          workspaceId: wsId,
+          goalId,
+          responsibleUserId: adminId,
+          delegation: del,
+          nowMs: Date.parse(t2) + 500,
+          coreTx: core.tx,
+          coreMode: 'server',
+        })
+      ).toBe(true);
+
+      // Revoking original tokA immediately ends the grant even though usable alternative tokB
+      // remains active and preferred!
+      revokeOpenKitAccessTokenRecordInTx(core.tx, tokA, new Date(Date.parse(t2) + 1_000));
       expect(
         verifyGoalDelegationWorkGrantInTx(copy.tx, {
           workspaceId: wsId,
