@@ -662,6 +662,9 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     ];
     const first = await runOpenKitOperatorCli(args, { now: () => NOW, write() {} });
     const retry = await runOpenKitOperatorCli(args, { now: () => NOW, write() {} });
+    if (!('tokenId' in first) || !('tokenId' in retry)) {
+      throw new Error('Expected recovery summary.');
+    }
     expect(retry.tokenId).toBe(first.tokenId);
     expect(retry.auditEventId).toBe(first.auditEventId);
 
