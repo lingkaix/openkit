@@ -6403,6 +6403,7 @@ export function createWorkerTurnRunner(deps: {
             collectTranscript(
               (name, presence) =>
                 exportTranscriptFile(hosts.objectExchange, {
+                  runtimeTargetId: collectedWorker.runtimeTargetId,
                   ...{ turnId, attemptId, launchId, packageSnapshotId, presence, signal },
                   sandboxRuntimeId: incarnationId,
                   relativePath: `${captureRelativeDir}/${name}`,
