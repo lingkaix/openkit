@@ -360,6 +360,7 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
     'aria-expanded',
     'true'
   );
+  await expect(page.getByLabel('server.runtime JSON Schema')).toContainText('"schemaVersion"');
 
   const agentButton = page.getByRole('button', { name: /^Agent · / }).first();
   if ((await agentButton.count()) > 0) {
@@ -478,7 +479,6 @@ test('only a signed-in administrator can remove standing configuration from the 
   expect(after.selectedRevision?.removed).toBe(false);
 });
 
-// FINDING (S2 11d73d21): stays red until S2 adds `connectors` + `openkit.agent-connectors.v1` to AgentConfigV2Schema and agentKindDescriptor.
 test('confirms and saves an Agent outside-systems selection on a fresh S2 Server', async ({
   page,
 }) => {

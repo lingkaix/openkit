@@ -828,24 +828,26 @@ function EnvironmentPreparation({
         : null,
     [agentConfig.data]
   );
-  const currentRevisionId =
+  const agentConfiguration =
     agentConfig.data?.key.kind === 'agent' &&
     agentConfig.data.key.instanceId === selectedAgentId &&
     agentConfig.data.selectedRevision &&
-    !agentConfig.data.selectedRevision.removed
-      ? agentConfig.data.currentRevisionId
+    !agentConfig.data.selectedRevision.removed &&
+    agentConfig.data.currentRevisionId
+      ? {
+          expectedRevision: agentConfig.data.currentRevisionId,
+          targetGeneration: agentConfig.data.targetGeneration,
+        }
       : null;
   const replaceNow =
     replaceMode === 'now' && workspaceId && selectedThreadId && prompt.trim()
       ? { prompt: prompt.trim(), threadId: selectedThreadId, workspaceId }
       : null;
   const prepareInput =
-    administrationThreadId && currentRevisionId && source
+    administrationThreadId && agentConfiguration && source
       ? prepareRequest({
           administrationThreadId,
-          configuration: {
-            expectedRevision: currentRevisionId,
-          },
+          configuration: agentConfiguration,
           declaration: source.declaration,
           replaceNow,
           requestId: '00000000-0000-4000-8000-000000000000',
@@ -864,7 +866,10 @@ function EnvironmentPreparation({
         return { accepted };
       }
       const { mode: _mode, ...request } = input;
-      return { recovered: await client.operations['worker-environment.recover'](request) };
+      const recoveredResponse = await client.operations['worker-environment.recover'](request);
+      const recovered = tryPreparedCandidateFromResponse(recoveredResponse);
+      if (!recovered) throw new Error('Recovered candidate confirmation mismatch.');
+      return { recovered };
     },
     onSettled: () => {
       if (administrationWorkspaceId && administrationThreadId) {
@@ -925,6 +930,10 @@ function EnvironmentPreparation({
         threadId: administrationThreadId,
       });
       signal.throwIfAborted();
+      const resolvedCandidate =
+        turn.preparation?.state === 'resolved'
+          ? tryPreparedCandidateFromResponse(turn.preparation.result)
+          : null;
       if (
         turn.id !== accepted.turnId ||
         turn.threadId !== administrationThreadId ||
@@ -933,6 +942,7 @@ function EnvironmentPreparation({
         (receipt && !turn.preparation) ||
         (turn.preparation?.state === 'resolved' &&
           (turn.status !== 'completed' ||
+            !resolvedCandidate ||
             turn.preparation.result.requestId !== requestId ||
             (expectedCandidate &&
               !sameCandidateRef(expectedCandidate, turn.preparation.result.authoredCandidate)))) ||
@@ -943,6 +953,7 @@ function EnvironmentPreparation({
         throw new Error('Preparation observation unavailable.');
       return {
         preparation: turn.preparation,
+        resolvedCandidate,
         running: !isSealedTurnTerminal(turn.status) || turn.preparation?.state === 'pending',
         failureText: recordedFailureText(turn.error, null),
       };
@@ -960,9 +971,9 @@ function EnvironmentPreparation({
   const preparing =
     prepare.isPending ||
     Boolean(accepted && (preparationTurn?.running || (!preparationTurn && !observation.isError)));
-  const resolved = observed?.state === 'resolved' ? observed.result : recovered;
-  const displayedCandidate = resolved
-    ? preparedCandidateFromResponse(resolved)
+  const resolvedCandidate = preparationTurn?.resolvedCandidate ?? recovered;
+  const displayedCandidate = resolvedCandidate
+    ? resolvedCandidate
     : observed?.state === 'recovery-required' &&
         authored &&
         sameCandidateRef(authored.recoverFrom, observed.authoredCandidate)
@@ -1092,10 +1103,13 @@ function EnvironmentPreparation({
               declaration.
             </p>
           ) : null}
-          {source && currentRevisionId ? (
+          {source && agentConfiguration ? (
             <div className="text-xs text-fg-muted">
               <p>Agent {source.agentId}</p>
-              <p className="break-all">Configuration revision {currentRevisionId}</p>
+              <p className="break-all">
+                Configuration revision {agentConfiguration.expectedRevision}
+              </p>
+              <p className="break-all">Target generation {agentConfiguration.targetGeneration}</p>
             </div>
           ) : null}
           {replaceMode === 'now' ? (
@@ -1248,7 +1262,8 @@ function RecoverableCandidateCard({
           </div>
           <p className="mt-1 break-all text-sm text-fg">
             Agent {candidate.details.target.agentId} · configuration revision{' '}
-            {candidate.details.configuration.expectedRevision}
+            {candidate.details.configuration.expectedRevision} · target generation{' '}
+            {candidate.details.configuration.targetGeneration}
           </p>
         </div>
         <Button isDisabled={disabled} aria-describedby={waitDescription} onPress={onRecover}>
@@ -1335,7 +1350,8 @@ function PreparedCandidateReview({
                 and profiles
               </p>
               <p className="break-all text-xs text-fg-muted">
-                Configuration revision {candidate.details.configuration.expectedRevision}
+                Configuration revision {candidate.details.configuration.expectedRevision} · target
+                generation {candidate.details.configuration.targetGeneration}
               </p>
             </>
           )}
@@ -1407,6 +1423,7 @@ function CandidateFacts({
       </p>
       <p>Agent {details.target.agentId}</p>
       <p className="break-all">Configuration revision {details.configuration.expectedRevision}</p>
+      <p className="break-all">Target generation {details.configuration.targetGeneration}</p>
       <p>
         Image {details.image.digest} · {details.image.platform.os}/
         {details.image.platform.architecture}
@@ -1787,21 +1804,32 @@ async function discoverAdministrationCandidates(
   return { configuration, environment };
 }
 
-function preparedCandidateFromResponse(
+function tryPreparedCandidateFromResponse(
   response: PrepareWorkerEnvironmentResponse
-): PreparedCandidate {
+): PreparedCandidate | null {
+  const parsed = WorkerEnvironmentResolvedCandidateArtifactSchema.safeParse({
+    affectedStorage: response.affectedStorage,
+    authoredCandidate: response.authoredCandidate,
+    configuration: response.configuration,
+    image: response.image,
+    kind: 'worker-environment-resolved-candidate',
+    replaceNow: response.replaceNow,
+    schemaVersion: 1,
+    target: response.target,
+  });
+  if (!parsed.success) return null;
+  const expectedConfirmation = workerEnvironmentActivationConfirmation({
+    affectedStorage: parsed.data.affectedStorage,
+    configuration: parsed.data.configuration,
+    image: parsed.data.image,
+    replaceNow: parsed.data.replaceNow,
+    resolvedCandidate: response.resolvedCandidate,
+    target: parsed.data.target,
+  });
+  if (response.activationConfirmation !== expectedConfirmation) return null;
   return {
-    activationConfirmation: response.activationConfirmation,
-    details: WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
-      affectedStorage: response.affectedStorage,
-      authoredCandidate: response.authoredCandidate,
-      configuration: response.configuration,
-      image: response.image,
-      kind: 'worker-environment-resolved-candidate',
-      replaceNow: response.replaceNow,
-      schemaVersion: 1,
-      target: response.target,
-    }),
+    activationConfirmation: expectedConfirmation,
+    details: parsed.data,
     kind: 'resolved',
     resolvedCandidate: response.resolvedCandidate,
   };
@@ -1825,6 +1853,7 @@ function prepareRequest(
 function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareInput): boolean {
   return (
     candidate.details.configuration.expectedRevision === input.configuration.expectedRevision &&
+    candidate.details.configuration.targetGeneration === input.configuration.targetGeneration &&
     candidate.details.target.agentId === input.target.agentId &&
     JSON.stringify(candidate.details.replaceNow) === JSON.stringify(input.replaceNow)
   );
@@ -1834,6 +1863,7 @@ function samePrepareInput(left: PrepareInput, right: PrepareInput): boolean {
   return (
     left.administrationThreadId === right.administrationThreadId &&
     left.configuration.expectedRevision === right.configuration.expectedRevision &&
+    left.configuration.targetGeneration === right.configuration.targetGeneration &&
     left.target.agentId === right.target.agentId &&
     JSON.stringify(left.declaration) === JSON.stringify(right.declaration) &&
     JSON.stringify(left.replaceNow) === JSON.stringify(right.replaceNow)

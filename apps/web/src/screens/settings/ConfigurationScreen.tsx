@@ -813,7 +813,7 @@ function SchemaReference({ kind }: { kind: ConfigKindId }) {
     gcTime: 0,
     retry: false,
   });
-  const entry = catalog.data?.schemas.find((schema) => (schema.kind as string) === kind);
+  const entry = catalog.data?.schemas.find((schema) => schema.kind === kind);
 
   return (
     <Card className="flex min-w-0 flex-col gap-3">
