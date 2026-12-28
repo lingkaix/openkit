@@ -2,46 +2,105 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { ConfigurationScreen } from './ConfigurationScreen';
+import {
+  type ConfigEntityKey,
+  configKeyId,
+  serverConfigKey,
+  workspaceConfigKey,
+} from './config-draft';
 
-const TIMESTAMP = '2026-08-30T00:00:00.000Z';
-const PLAN = {
-  previousVersion: 1,
-  nextVersion: 2,
-  applied: [],
-  deferred: [],
-  requiresRestart: [],
-  rejected: [],
-  warnings: [],
+const TIMESTAMP = '2026-12-28T00:00:00.000Z';
+const TARGET_GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
+const REV_1 = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
+const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
+const REV_PROVIDER_1 = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
+const REV_OTHER = 'sha256:4444444444444444444444444444444444444444444444444444444444444444';
+const REV_ACK = 'sha256:5555555555555555555555555555555555555555555555555555555555555555';
+
+const SERVER_KEY = serverConfigKey('server.runtime');
+const PROVIDER_KEY = serverConfigKey('provider', 'openai');
+
+function summaryFor(key: ConfigEntityKey, revisionId: string, removed = false) {
+  const version = key.kind === 'provider' || key.kind === 'agent' ? 2 : 1;
+  return {
+    key,
+    revisionId,
+    predecessorId: null,
+    documentDigest: revisionId,
+    documentVersion: version,
+    schemaVersion: version,
+    origin: 'publication' as const,
+    removed,
+    publishedAt: TIMESTAMP,
+    decisionId: 'dec_1',
+    auditEventId: 'aud_1',
+    reason: null,
+  };
+}
+
+function readResponse(
+  key: ConfigEntityKey,
+  revisionId: string | null,
+  document: Record<string, unknown> | null,
+  targetGeneration = TARGET_GEN
+) {
+  return {
+    key,
+    targetGeneration,
+    currentRevisionId: revisionId,
+    selectedRevision: revisionId ? summaryFor(key, revisionId, false) : null,
+    document,
+  };
+}
+
+function applyResponse(
+  key: ConfigEntityKey,
+  revisionId: string,
+  extra?: {
+    horizons?: Array<{
+      fieldPath: string;
+      horizon: 'immediate' | 'turn-admission' | 'sandbox-quiescence' | 'process-restart';
+    }>;
+    warnings?: Array<{ path: string; key: string; message: string }>;
+  }
+) {
+  return {
+    outcome: 'active' as const,
+    key,
+    revisionId,
+    predecessorId: REV_1,
+    documentDigest: revisionId,
+    removed: false,
+    decisionId: 'dec_2',
+    auditEventId: 'aud_2',
+    publishedAt: TIMESTAMP,
+    horizons: extra?.horizons ?? [{ fieldPath: 'defaults', horizon: 'immediate' as const }],
+    warnings: extra?.warnings ?? [],
+    replayed: false,
+  };
+}
+
+const DEFAULT_LIST = {
+  targetGeneration: TARGET_GEN,
+  items: [summaryFor(SERVER_KEY, REV_1), summaryFor(PROVIDER_KEY, REV_PROVIDER_1)],
 };
-const RUNTIME_CONFIG = {
-  currentVersion: 1,
-  loadedAt: TIMESTAMP,
-  lastReload: null,
-  lastFailedReload: null,
-  pendingRestart: [],
+
+const DEFAULT_SERVER_DOC = {
+  schemaVersion: 1,
+  defaults: { defaultAgentId: 'pi' },
 };
-const FILES = {
-  files: [
-    {
-      id: 'server.jsonc',
-      kind: 'server' as const,
-      path: 'server.jsonc',
-      exists: true,
-      revision: 'revision-1',
-      updatedAt: TIMESTAMP,
-    },
-    {
-      id: 'providers/openai.provider.jsonc',
-      kind: 'provider' as const,
-      path: 'providers/openai.provider.jsonc',
-      exists: true,
-      revision: 'provider-revision-1',
-      updatedAt: TIMESTAMP,
-    },
-  ],
+
+const DEFAULT_PROVIDER_DOC = {
+  schemaVersion: 2,
+  id: 'openai',
+  displayName: 'OpenAI',
+  kind: 'direct',
+  models: ['gpt-5'],
+  credentialSource: { kind: 'vault-key', secretRef: 'vault://vault_1' },
 };
 
 function deferred<T>() {
@@ -54,42 +113,47 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function makeClient(listFiles: CoreClient['operations']['runtime.file-list']): CoreClient {
+function makeClient(
+  listConfigs: CoreClient['operations']['config.list'] = vi.fn().mockResolvedValue(DEFAULT_LIST)
+): CoreClient {
   return {
     operations: {
-      'runtime.file-list': listFiles,
+      'workspace.list': vi.fn().mockResolvedValue({ items: [] }),
+      'config.list': listConfigs,
+      'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => {
+        if (key.kind === 'provider') {
+          return readResponse(key, REV_PROVIDER_1, DEFAULT_PROVIDER_DOC);
+        }
+        return readResponse(key, REV_1, DEFAULT_SERVER_DOC);
+      }),
+      'config.validate': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => ({
+        valid: true,
+        key,
+        targetGeneration: TARGET_GEN,
+        documentDigest: REV_2,
+        warnings: [],
+        horizons: [{ fieldPath: 'defaults', horizon: 'immediate' as const }],
+        unavailableDependents: [],
+        widening: false,
+        nonLockoutOk: true,
+        errors: [],
+      })),
+      'config.apply': vi
+        .fn()
+        .mockImplementation(async ({ key }: { key: ConfigEntityKey }) => applyResponse(key, REV_2)),
       'runtime.schemas': vi.fn().mockResolvedValue({
         schemas: [
           {
-            kind: 'server',
-            title: 'Server configuration',
-            schema: { type: 'object', properties: { bind: { type: 'object' } } },
+            kind: 'server.runtime',
+            title: 'Server runtime configuration',
+            schema: { type: 'object', properties: { defaults: { type: 'object' } } },
           },
           {
             kind: 'provider',
-            title: 'Provider configuration',
-            schema: { type: 'object', properties: { baseUrl: { type: 'string' } } },
+            title: 'Provider profile configuration',
+            schema: { type: 'object', properties: { kind: { type: 'string' } } },
           },
         ],
-      }),
-      'runtime.file-read': vi.fn().mockResolvedValue({
-        file: FILES.files[0],
-        content: '{\n  // Public URL\n  "mode": "server"\n}\n',
-      }),
-      'runtime.validate': vi.fn().mockResolvedValue({
-        valid: true,
-        diagnostics: [],
-        plan: PLAN,
-        runtimeConfig: RUNTIME_CONFIG,
-      }),
-      'runtime.file-update': vi.fn().mockResolvedValue({
-        file: { ...FILES.files[0], revision: 'revision-2' },
-        diagnostics: [],
-      }),
-      'runtime.reload': vi.fn().mockResolvedValue({
-        status: 'applied',
-        plan: PLAN,
-        runtimeConfig: RUNTIME_CONFIG,
       }),
     },
   } as unknown as CoreClient;
@@ -100,7 +164,9 @@ function renderScreen(client: CoreClient) {
   const rendered = render(
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
-        <ConfigurationScreen />
+        <MemoryRouter>
+          <ConfigurationScreen />
+        </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
   );
@@ -138,29 +204,32 @@ function makeWorkspaceAdmission(id: string, name: string) {
 it.each([false, true])(
   'keeps the original Agent selection on an unrelated edit (confirmed=%s)',
   async (confirmed) => {
-    const path = 'agents/reports.agent.jsonc';
-    const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
-    const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
-    const source = JSON.stringify(
-      {
-        schemaVersion: 1,
-        id: 'reports',
-        displayName: 'Reports',
-        models: { preferredLogicalModelId: 'main', allowedLogicalModelIds: ['main'] },
-        runtime: {
-          kind: 'future',
-          adapter: 'future',
-          image: { kind: 'reference', ref: 'fixture:1', pullPolicy: 'if-not-present' },
-          binaries: [{ id: 'node', path: '/usr/local/bin/node' }],
-        },
-        ...(confirmed ? { requiredFeatures: ['openkit.agent-connectors.v1'] } : {}),
+    const key = serverConfigKey('agent', 'reports');
+    const doc = {
+      schemaVersion: 2,
+      id: 'reports',
+      displayName: 'Reports',
+      connectors: ['ledger'],
+      models: { preferredLogicalModelId: 'main', allowedLogicalModelIds: ['main'] },
+      runtime: {
+        kind: 'future',
+        adapter: 'future',
+        image: { kind: 'reference', ref: 'fixture:1', pullPolicy: 'if-not-present' },
+        binaries: [{ id: 'node', path: '/usr/local/bin/node' }],
       },
-      null,
-      2
-    ).replace(/^\{/, '{\n  // Keep this list.\n  "connectors": ["ledger"],');
-    vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
-    const update = vi.mocked(client.operations['runtime.file-update']);
-    update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+      ...(confirmed ? { requiredFeatures: ['openkit.agent-connectors.v1'] } : {}),
+    };
+    const listConfigs = vi
+      .fn()
+      .mockImplementation(async ({ scopeKind }: { scopeKind: string }) =>
+        scopeKind === 'server'
+          ? { targetGeneration: TARGET_GEN, items: [summaryFor(key, REV_1)] }
+          : { targetGeneration: TARGET_GEN, items: [] }
+      );
+    const client = makeClient(listConfigs);
+    vi.mocked(client.operations['config.read']).mockResolvedValue(readResponse(key, REV_1, doc));
+    const apply = vi.mocked(client.operations['config.apply']);
+    apply.mockResolvedValue(applyResponse(key, REV_2));
     renderScreen({
       ...client,
       operations: {
@@ -176,32 +245,44 @@ it.each([false, true])(
         }),
       },
     });
-    const editor = await screen.findByRole('textbox', { name: `${path} source` });
+    const editor = await screen.findByRole('textbox', { name: 'Agent · reports source' });
     const warning = screen.queryByText(/listed but not in use/i);
-    expect(update).not.toHaveBeenCalled();
-    const content = source.replace('Reports', 'Daily reports');
+    expect(apply).not.toHaveBeenCalled();
+    const content = (editor as HTMLTextAreaElement).value.replace('Reports', 'Daily reports');
     fireEvent.change(editor, { target: { value: content } });
-    await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-    expect(update.mock.calls[0]?.[0]).toMatchObject({
-      id: path,
-      expectedRevision: file.revision,
-      content,
+    await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    expect(apply.mock.calls[0]?.[0]).toMatchObject({
+      key,
+      targetGeneration: TARGET_GEN,
+      expectedRevisionId: REV_1,
+      text: content,
+      remove: false,
     });
     if (confirmed) expect(warning).toBeNull();
     else expect(warning).not.toBeNull();
   }
 );
 
-it('uses live administration.connector-worker-check, preserves JSONC comments on confirmation, and rechecks after apply', async () => {
-  const path = 'agents/ops.agent.jsonc';
-  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
-  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
-  const source =
-    '{\n  // Preserve operator comment\n  "schemaVersion": 1,\n  "id": "ops",\n  "displayName": "Ops Worker",\n  "connectors": ["stale-system"]\n}\n';
-  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
-  const update = vi.mocked(client.operations['runtime.file-update']);
-  update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+it('uses live administration.connector-worker-check, preserves JSONC comments on confirmation, and rechecks after save', async () => {
+  const key = serverConfigKey('agent', 'ops');
+  const doc = {
+    schemaVersion: 2,
+    id: 'ops',
+    displayName: 'Ops Worker',
+    connectors: ['stale-system'],
+  };
+  const listConfigs = vi
+    .fn()
+    .mockImplementation(async ({ scopeKind }: { scopeKind: string }) =>
+      scopeKind === 'server'
+        ? { targetGeneration: TARGET_GEN, items: [summaryFor(key, REV_1)] }
+        : { targetGeneration: TARGET_GEN, items: [] }
+    );
+  const client = makeClient(listConfigs);
+  vi.mocked(client.operations['config.read']).mockResolvedValue(readResponse(key, REV_1, doc));
+  const apply = vi.mocked(client.operations['config.apply']);
+  apply.mockResolvedValue(applyResponse(key, REV_2));
   const workerCheck = vi
     .fn()
     .mockResolvedValueOnce({
@@ -262,23 +343,29 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
       agentId: 'ops',
     })
   );
-  expect(await screen.findByText(/stale-system is unavailable to Workers in Alpha/i)).toBeVisible();
-  expect(screen.getByText('Available to Workers')).toBeVisible();
+  expect(await screen.findByText(/Not ready for Workers in Alpha: stale-system/i)).toBeVisible();
+  expect(screen.getByText('Available to Workers in Alpha')).toBeVisible();
   expect(screen.getByText(/These systems are listed but not in use/i)).toBeVisible();
+
+  const editor = screen.getByRole('textbox', { name: 'Agent · ops source' }) as HTMLTextAreaElement;
+  fireEvent.change(editor, {
+    target: {
+      value:
+        '{\n  // Preserve operator comment\n  "schemaVersion": 2,\n  "id": "ops",\n  "displayName": "Ops Worker",\n  "connectors": ["stale-system"]\n}\n',
+    },
+  });
 
   await userEvent.click(screen.getByRole('switch', { name: 'stale-system' }));
   await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
   await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
-  await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
 
-  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-  const saved = update.mock.calls[0]?.[0]?.content ?? '';
+  await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+  const saved = apply.mock.calls[0]?.[0]?.text ?? '';
   expect(saved).toContain('// Preserve operator comment');
   expect(saved).toContain('"orders"');
   expect(saved).not.toContain('"stale-system"');
   expect(saved).toContain('"openkit.agent-connectors.v1"');
-
-  await userEvent.click(screen.getByRole('button', { name: 'Apply saved configuration' }));
   await waitFor(() => expect(workerCheck).toHaveBeenCalledTimes(2));
 });
 
@@ -288,13 +375,24 @@ it.each([
 ])(
   'refuses structured outside-systems confirmation on %s connectors key, keeps the draft untouched, and lets the admin repair it',
   async (_label, duplicateLine) => {
-    const path = 'agents/dup.agent.jsonc';
-    const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
-    const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
-    const source = `{\n  // Keep operator comment\n  "schemaVersion": 1,\n  "id": "dup",\n  "displayName": "Duplicate Agent",\n  ${duplicateLine}\n}\n`;
-    vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
-    const update = vi.mocked(client.operations['runtime.file-update']);
-    update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+    const key = serverConfigKey('agent', 'dup');
+    const doc = {
+      schemaVersion: 2,
+      id: 'dup',
+      displayName: 'Duplicate Agent',
+      connectors: ['alpha'],
+    };
+    const listConfigs = vi
+      .fn()
+      .mockImplementation(async ({ scopeKind }: { scopeKind: string }) =>
+        scopeKind === 'server'
+          ? { targetGeneration: TARGET_GEN, items: [summaryFor(key, REV_1)] }
+          : { targetGeneration: TARGET_GEN, items: [] }
+      );
+    const client = makeClient(listConfigs);
+    vi.mocked(client.operations['config.read']).mockResolvedValue(readResponse(key, REV_1, doc));
+    const apply = vi.mocked(client.operations['config.apply']);
+    apply.mockResolvedValue(applyResponse(key, REV_2));
     renderScreen({
       ...client,
       operations: {
@@ -311,19 +409,21 @@ it.each([
       },
     });
 
-    await screen.findByText('Outside systems for Duplicate Agent');
+    const editor = (await screen.findByRole('textbox', {
+      name: 'Agent · dup source',
+    })) as HTMLTextAreaElement;
+    const duplicateSource = `{\n  // Keep operator comment\n  "schemaVersion": 2,\n  "id": "dup",\n  "displayName": "Duplicate Agent",\n  ${duplicateLine}\n}\n`;
+    fireEvent.change(editor, { target: { value: duplicateSource } });
+
     expect(await screen.findByText(/defines connectors more than once/i)).toBeVisible();
     expect(
       screen.queryByRole('button', { name: /Confirm no systems|Confirm these systems/i })
     ).not.toBeInTheDocument();
+    expect(editor.value).toBe(duplicateSource);
+    expect(apply).not.toHaveBeenCalled();
 
-    const editor = screen.getByRole('textbox', { name: `${path} source` }) as HTMLTextAreaElement;
-    expect(editor.value).toBe(source);
-    expect(update).not.toHaveBeenCalled();
-
-    // Once the administrator removes the duplicate key in the raw editor, confirmation works cleanly.
     const repaired =
-      '{\n  // Keep operator comment\n  "schemaVersion": 1,\n  "id": "dup",\n  "displayName": "Duplicate Agent",\n  "connectors": ["beta"]\n}\n';
+      '{\n  // Keep operator comment\n  "schemaVersion": 2,\n  "id": "dup",\n  "displayName": "Duplicate Agent",\n  "connectors": ["beta"]\n}\n';
     fireEvent.change(editor, { target: { value: repaired } });
     await userEvent.click(await screen.findByRole('switch', { name: 'beta' }));
     await userEvent.click(screen.getByRole('button', { name: 'Confirm no systems' }));
@@ -334,12 +434,23 @@ it.each([
 );
 
 it('never guesses Worker availability from connector-list when administration.connector-worker-check fails', async () => {
-  const path = 'agents/ops.agent.jsonc';
-  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
-  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
-  const source =
-    '{\n  "schemaVersion": 1,\n  "id": "ops",\n  "displayName": "Ops Worker",\n  "connectors": ["orders"],\n  "requiredFeatures": ["openkit.agent-connectors.v1"]\n}\n';
-  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const key = serverConfigKey('agent', 'ops');
+  const doc = {
+    schemaVersion: 2,
+    id: 'ops',
+    displayName: 'Ops Worker',
+    connectors: ['orders'],
+    requiredFeatures: ['openkit.agent-connectors.v1'],
+  };
+  const listConfigs = vi
+    .fn()
+    .mockImplementation(async ({ scopeKind }: { scopeKind: string }) =>
+      scopeKind === 'server'
+        ? { targetGeneration: TARGET_GEN, items: [summaryFor(key, REV_1)] }
+        : { targetGeneration: TARGET_GEN, items: [] }
+    );
+  const client = makeClient(listConfigs);
+  vi.mocked(client.operations['config.read']).mockResolvedValue(readResponse(key, REV_1, doc));
   const workerCheck = vi
     .fn()
     .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
@@ -388,25 +499,35 @@ it('never guesses Worker availability from connector-list when administration.co
       /We couldn’t check which systems are available\. Your selection hasn’t changed\./i
     )
   ).toBeVisible();
-  expect(screen.queryByText('Available to Workers')).not.toBeInTheDocument();
+  expect(screen.queryByText(/Available to Workers/i)).not.toBeInTheDocument();
 
   await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('Unavailable to Workers')).toBeVisible();
-  expect(screen.getByText(/orders is unavailable to Workers in Alpha/i)).toBeVisible();
+  expect(await screen.findByText('Not ready for Workers in Alpha')).toBeVisible();
+  expect(screen.getByText(/Not ready for Workers in Alpha: orders/i)).toBeVisible();
 });
 
 it('allows confirming an explicit empty outside-systems list and keeps selection unchanged if connector listing fails', async () => {
-  const path = 'agents/empty.agent.jsonc';
-  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
-  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
-  const source = '{\n  "schemaVersion": 1,\n  "id": "empty",\n  "displayName": "Empty Agent"\n}\n';
-  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const key = serverConfigKey('agent', 'empty');
+  const doc = {
+    schemaVersion: 2,
+    id: 'empty',
+    displayName: 'Empty Agent',
+  };
+  const listConfigs = vi
+    .fn()
+    .mockImplementation(async ({ scopeKind }: { scopeKind: string }) =>
+      scopeKind === 'server'
+        ? { targetGeneration: TARGET_GEN, items: [summaryFor(key, REV_1)] }
+        : { targetGeneration: TARGET_GEN, items: [] }
+    );
+  const client = makeClient(listConfigs);
+  vi.mocked(client.operations['config.read']).mockResolvedValue(readResponse(key, REV_1, doc));
   const listConnectors = vi
     .fn()
     .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
     .mockResolvedValue({ revision: 2, entries: [] });
-  const update = vi.mocked(client.operations['runtime.file-update']);
-  update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+  const apply = vi.mocked(client.operations['config.apply']);
+  apply.mockResolvedValue(applyResponse(key, REV_2));
   renderScreen({
     ...client,
     operations: {
@@ -432,46 +553,46 @@ it('allows confirming an explicit empty outside-systems list and keeps selection
 
   await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
   await userEvent.click(await screen.findByRole('button', { name: 'Confirm no systems' }));
-  await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
 
-  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-  const saved = update.mock.calls[0]?.[0]?.content ?? '';
+  await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+  const saved = apply.mock.calls[0]?.[0]?.text ?? '';
   expect(saved).toContain('"connectors": []');
   expect(saved).toContain('"openkit.agent-connectors.v1"');
 });
 
 describe('Configuration settings', () => {
-  it('preserves edits made after a save without replacing them from a background file read', async () => {
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+  it('preserves edits made after a save without replacing them from a background read', async () => {
+    const client = makeClient();
     const { queryClient } = renderScreen(client);
-    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    fireEvent.change(editor, { target: { value: '{"mode":"local"}' } });
-    await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    fireEvent.change(editor, { target: { value: '{"schemaVersion":1,"defaults":{}}' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(client.operations['runtime.file-read']).toHaveBeenCalledTimes(1);
-    fireEvent.change(editor, { target: { value: '{"mode":"local","futureOption":true}' } });
+    expect(client.operations['config.read']).toHaveBeenCalledTimes(1);
+    fireEvent.change(editor, {
+      target: { value: '{"schemaVersion":1,"defaults":{"defaultAgentId":"codex"}}' },
+    });
     await act(async () => {
       await Promise.resolve();
     });
-    expect(editor).toHaveValue('{"mode":"local","futureOption":true}');
+    expect(editor).toHaveValue('{"schemaVersion":1,"defaults":{"defaultAgentId":"codex"}}');
     expect(screen.getByText('Unsaved')).toBeInTheDocument();
   });
 
-  it('does not publish a late save into a replacement account file cache', async () => {
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    let finish!: (
-      value: Awaited<ReturnType<CoreClient['operations']['runtime.file-update']>>
-    ) => void;
-    vi.mocked(client.operations['runtime.file-update']).mockImplementation(
+  it('does not publish a late save into a replacement account cache', async () => {
+    const client = makeClient();
+    let finish!: (value: Awaited<ReturnType<CoreClient['operations']['config.apply']>>) => void;
+    vi.mocked(client.operations['config.apply']).mockImplementation(
       () =>
         new Promise((resolve) => {
           finish = resolve;
         })
     );
     const { unmount, queryClient } = renderScreen(client);
-    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    fireEvent.change(editor, { target: { value: '{"mode":"local"}' } });
-    await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    fireEvent.change(editor, { target: { value: '{"schemaVersion":1}' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(finish).toBeTypeOf('function'));
     const pending = queryClient
       .getMutationCache()
@@ -479,109 +600,123 @@ describe('Configuration settings', () => {
       .find((item) => item.state.status === 'pending');
     unmount();
     queryClient.removeQueries({ queryKey: ['settings'] });
-    const key = ['settings', 'configuration', 'file', 'server.jsonc'];
-    const current = { file: { ...FILES.files[0], revision: 'current-account' }, content: '{}' };
-    queryClient.setQueryData(key, current);
+    const cacheKey = ['settings', 'configuration', 'entity', configKeyId(SERVER_KEY)];
+    const current = readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1 });
+    queryClient.setQueryData(cacheKey, current);
     await act(async () => {
-      finish({ file: { ...FILES.files[0]!, revision: 'old-account-save' }, diagnostics: [] });
+      finish(applyResponse(SERVER_KEY, REV_2));
     });
     await waitFor(() => expect(pending?.state.status).toBe('success'));
-    expect(queryClient.getQueryData(key)).toEqual(current);
+    expect(queryClient.getQueryData(cacheKey)).toEqual(current);
     expect(queryClient.getMutationCache().getAll()).toContain(pending);
   });
 
-  it('shows located warnings after applying otherwise valid configuration', async () => {
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const message = 'DATA_ROOT/config/server.jsonc: Unknown key futureOption is ignored.';
-    vi.mocked(client.operations['runtime.reload']).mockResolvedValue({
-      status: 'applied',
-      plan: { ...PLAN, warnings: [{ code: 'authored_config.unknown_key', message }] },
-      runtimeConfig: RUNTIME_CONFIG,
-    });
+  it('shows located extension warnings and activation horizons after saving valid settings', async () => {
+    const client = makeClient();
+    vi.mocked(client.operations['config.apply']).mockResolvedValue(
+      applyResponse(SERVER_KEY, REV_2, {
+        horizons: [{ fieldPath: 'server', horizon: 'process-restart' }],
+        warnings: [
+          {
+            path: 'extensions.futureOption',
+            key: 'futureOption',
+            message: 'Unknown key futureOption is ignored.',
+          },
+        ],
+      })
+    );
     renderScreen(client);
-    await userEvent.click(await screen.findByRole('button', { name: 'Apply saved configuration' }));
-    expect(await screen.findByText('Configuration applied')).toBeInTheDocument();
-    expect(screen.getByText(message)).toBeInTheDocument();
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    fireEvent.change(editor, { target: { value: '{"schemaVersion":1}' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
+    expect(await screen.findByText('Configuration saved')).toBeInTheDocument();
+    expect(screen.getByText('Restart required to take effect')).toBeInTheDocument();
+    expect(
+      screen.getByText('extensions.futureOption: Unknown key futureOption is ignored.')
+    ).toBeInTheDocument();
   });
 
-  it('lists config files as a tree and validates, saves, and applies one JSONC draft', async () => {
+  it('lists Server and active Workspace settings grouped by scope and validates and saves atomically', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const wsKey = workspaceConfigKey(WORKSPACE_ALPHA_ID, 'workspace.settings');
+    const listConfigs = vi
+      .fn()
+      .mockImplementation(async ({ scopeKind }: { scopeKind: string }) =>
+        scopeKind === 'server'
+          ? DEFAULT_LIST
+          : { targetGeneration: TARGET_GEN, items: [summaryFor(wsKey, REV_1)] }
+      );
+    const client = makeClient(listConfigs);
+    vi.mocked(client.operations['workspace.list']).mockResolvedValue({
+      items: [makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha')],
+    });
     const { container } = renderScreen(client);
 
-    expect(
-      await screen.findByRole('treegrid', { name: 'Configuration files' })
-    ).toBeInTheDocument();
-    expect(screen.getByText('providers')).toBeInTheDocument();
-    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    expect(container.querySelector('[data-jsonc-token="comment"]')).not.toBeNull();
+    expect(await screen.findByRole('region', { name: 'Server' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'Workspaces' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Workspace settings · Alpha' })).toBeInTheDocument();
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
 
-    const draft = '{\n  "mode": "local"\n}\n';
+    const draft = '{\n  // Comment\n  "schemaVersion": 1,\n  "defaults": {}\n}\n';
     fireEvent.change(editor, { target: { value: draft } });
+    expect(container.querySelector('[data-jsonc-token="comment"]')).not.toBeNull();
     await user.click(screen.getByRole('button', { name: 'Validate draft' }));
     await waitFor(() =>
-      expect(client.operations['runtime.validate']).toHaveBeenLastCalledWith({
-        files: [{ id: 'server.jsonc', content: draft }],
-        mode: 'safe',
+      expect(client.operations['config.validate']).toHaveBeenLastCalledWith({
+        key: SERVER_KEY,
+        expectedRevisionId: REV_1,
+        text: draft,
+        remove: false,
       })
     );
     expect(await screen.findByText('Draft is valid')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Save file' }));
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() =>
-      expect(client.operations['runtime.file-update']).toHaveBeenCalledWith({
-        id: 'server.jsonc',
-        kind: 'server',
-        content: draft,
-        expectedRevision: 'revision-1',
-      })
+      expect(client.operations['config.apply']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          key: SERVER_KEY,
+          targetGeneration: TARGET_GEN,
+          expectedRevisionId: REV_1,
+          text: draft,
+          remove: false,
+          requestId: expect.any(String),
+        })
+      )
     );
     expect(await screen.findByText('Saved')).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'Apply saved configuration' }));
-    await waitFor(() =>
-      expect(client.operations['runtime.reload']).toHaveBeenCalledWith({
-        dryRun: false,
-        mode: 'safe',
-      })
-    );
-    expect(await screen.findByText('Configuration applied')).toBeInTheDocument();
+    expect(screen.getByText('Configuration saved')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Apply saved configuration/i })).toBeNull();
   });
 
-  it('keeps selection when discarding is cancelled and opens the exact nested file after confirmation', async () => {
+  it('keeps selection when discarding is cancelled and opens another setting after confirmation', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    vi.mocked(client.operations['runtime.file-read']).mockImplementation(async ({ id }) => ({
-      file: FILES.files.find((file) => file.id === id)!,
-      content: id === 'server.jsonc' ? '{}' : '// Provider\n{}',
-    }));
+    const client = makeClient();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     renderScreen(client);
-    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
     fireEvent.change(editor, { target: { value: '// Draft\n{}' } });
-    await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
+    await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
     expect(confirm).toHaveBeenCalledWith('Discard the unsaved configuration draft?');
     expect(editor).toHaveValue('// Draft\n{}');
-    expect(screen.getByRole('row', { name: 'server.jsonc' })).toHaveAttribute(
-      'aria-selected',
+    expect(screen.getByRole('button', { name: 'Server runtime' })).toHaveAttribute(
+      'aria-current',
       'true'
     );
-    expect(client.operations['runtime.file-read']).toHaveBeenCalledTimes(1);
+    expect(client.operations['config.read']).toHaveBeenCalledTimes(1);
 
     confirm.mockReturnValue(true);
-    await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
-    expect(
-      await screen.findByRole('textbox', { name: 'providers/openai.provider.jsonc source' })
-    ).toHaveValue('// Provider\n{}');
-    expect(
-      screen.getByRole('heading', { name: 'providers/openai.provider.jsonc' })
-    ).toBeInTheDocument();
-    expect(screen.getByRole('row', { name: 'openai.provider.jsonc' })).toHaveAttribute(
-      'aria-selected',
+    await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+    expect(await screen.findByRole('textbox', { name: 'Provider · openai source' })).toHaveValue(
+      `${JSON.stringify(DEFAULT_PROVIDER_DOC, null, 2)}\n`
+    );
+    expect(screen.getByRole('heading', { name: 'Provider · openai' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Provider · openai' })).toHaveAttribute(
+      'aria-current',
       'true'
     );
-    expect(client.operations['runtime.file-read']).toHaveBeenLastCalledWith({
-      id: 'providers/openai.provider.jsonc',
+    expect(client.operations['config.read']).toHaveBeenLastCalledWith({
+      key: PROVIDER_KEY,
     });
     expect(screen.getByRole('link', { name: 'Open Administration' })).toHaveAttribute(
       'href',
@@ -592,199 +727,193 @@ describe('Configuration settings', () => {
 
   it('shows access denied with retry and never asks for a server-admin token', async () => {
     const user = userEvent.setup();
-    const listFiles = vi.fn().mockRejectedValue(
+    const listConfigs = vi.fn().mockRejectedValue(
       new ApiCallError(403, 'Current deployment administrator authority is required.', {
         code: 'deployment_admin_required',
       })
     );
-    const client = makeClient(listFiles);
+    const client = makeClient(listConfigs);
     renderScreen(client);
 
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
     expect(screen.queryByLabelText('Server admin token')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Show schema' })).not.toBeInTheDocument();
-    expect(client.operations['runtime.schemas']).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(listFiles).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listConfigs).toHaveBeenCalledTimes(2));
   });
 
   // A-STO-43 and DESIGN.md §9.12. A read cannot discard work or change its base.
-  it('keeps a conflicting draft until the person reviews and explicitly accepts the latest file', async () => {
+  it('keeps a conflicting draft until the person reviews and explicitly accepts the latest setting', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const read = vi.mocked(client.operations['runtime.file-read']);
-    const update = vi.mocked(client.operations['runtime.file-update']);
-    const latest = {
-      file: { ...FILES.files[0], revision: 'other-editor' },
-      content: '{"mode":"server","futureOption":42}',
-    };
-    update.mockRejectedValueOnce(
-      new ApiCallError(409, 'conflict', { code: 'config_file_revision_conflict' })
+    const client = makeClient();
+    const read = vi.mocked(client.operations['config.read']);
+    const apply = vi.mocked(client.operations['config.apply']);
+    const latestDoc = { schemaVersion: 1, defaults: { defaultAgentId: 'codex' } };
+    const latest = readResponse(SERVER_KEY, REV_OTHER, latestDoc);
+    apply.mockRejectedValueOnce(
+      new ApiCallError(409, 'conflict', { code: 'config_revision_conflict' })
     );
     const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(true);
     renderScreen(client);
-    const editor = () => screen.getByRole('textbox', { name: 'server.jsonc source' });
-    await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    const draft = '{"mode":"local"}';
+    const editor = () => screen.getByRole('textbox', { name: 'Server runtime source' });
+    await screen.findByRole('textbox', { name: 'Server runtime source' });
+    const draft = '{"schemaVersion":1,"defaults":{"defaultAgentId":"local"}}';
     fireEvent.change(editor(), { target: { value: draft } });
     read.mockResolvedValue(latest);
-    const save = () => screen.getByRole('button', { name: 'Save file' });
+    const save = () => screen.getByRole('button', { name: 'Save settings' });
     await user.click(save());
-    expect(await screen.findByText(/file changed/i)).toBeVisible();
+    expect(await screen.findByText(/setting changed/i)).toBeVisible();
     expect(editor()).toHaveValue(draft);
-    expect(update.mock.calls[0]?.[0]).toMatchObject({
-      content: draft,
-      expectedRevision: 'revision-1',
+    expect(apply.mock.calls[0]?.[0]).toMatchObject({
+      text: draft,
+      expectedRevisionId: REV_1,
     });
     expect(save()).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: 'Reload file' }));
+    await user.click(screen.getByRole('button', { name: 'Reload setting' }));
     const discard = await screen.findByRole('button', { name: /discard edits and use latest/i });
     expect(confirm).not.toHaveBeenCalled();
-    expect(screen.getByText(/latest version/i)).toBeVisible();
-    expect(document.body).toHaveTextContent('futureOption');
+    expect(screen.getByText(/latest revision/i)).toBeVisible();
+    expect(document.body).toHaveTextContent('codex');
     expect(editor()).toHaveValue(draft);
     expect(save()).toBeDisabled();
-    expect(update).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledTimes(1);
     await user.click(discard);
-    await waitFor(() => expect(editor()).toHaveValue(latest.content));
-    const edited = latest.content.replace('server', 'local');
+    const expectedLatestText = `${JSON.stringify(latestDoc, null, 2)}\n`;
+    await waitFor(() => expect(editor()).toHaveValue(expectedLatestText));
+    const edited = expectedLatestText.replace('codex', 'edited');
     fireEvent.change(editor(), { target: { value: edited } });
     await user.click(save());
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
-    expect(update.mock.calls[1][0]).toMatchObject({
-      content: edited,
-      expectedRevision: 'other-editor',
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]?.[0]).toMatchObject({
+      text: edited,
+      expectedRevisionId: REV_OTHER,
     });
   });
 
   it.each(['clean', 'dirty'])(
-    'keeps typing that starts after Reload file on a %s editor',
+    'keeps typing that starts after Reload setting on a %s editor',
     async (initial) => {
       const user = userEvent.setup();
-      const client = makeClient(vi.fn().mockResolvedValue(FILES));
-      const read = vi.mocked(client.operations['runtime.file-read']);
+      const client = makeClient();
+      const read = vi.mocked(client.operations['config.read']);
       const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(true);
       const { queryClient } = renderScreen(client);
-      const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
+      const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
       if (initial === 'dirty') fireEvent.change(editor, { target: { value: '// First\n{}' } });
       const pending = deferred<Awaited<ReturnType<typeof read>>>();
       read.mockReturnValueOnce(pending.promise);
-      await user.click(screen.getByRole('button', { name: 'Reload file' }));
+      await user.click(screen.getByRole('button', { name: 'Reload setting' }));
       await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
       const draft = '// Later typing\n{}';
       fireEvent.change(editor, { target: { value: draft } });
       await act(async () =>
-        pending.resolve({
-          file: { ...FILES.files[0], revision: 'newer' },
-          content: '// Other person\n{}',
-        })
+        pending.resolve(readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1, defaults: {} }))
       );
       await waitFor(() => expect(queryClient.isFetching()).toBe(0));
       await waitFor(() => {
-        expect(screen.getByRole('textbox', { name: 'server.jsonc source' })).toHaveValue(draft);
-        expect(screen.getByText(/file changed/i)).toBeVisible();
+        expect(screen.getByRole('textbox', { name: 'Server runtime source' })).toHaveValue(draft);
+        expect(screen.getByText(/setting changed/i)).toBeVisible();
       });
-      expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
       expect(confirm).not.toHaveBeenCalled();
-      expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+      expect(client.operations['config.apply']).not.toHaveBeenCalled();
     }
   );
 
   it.each(['old content', 'error'])(
-    'ignores a superseded refresh that returns %s after the newer file',
+    'ignores a superseded refresh that returns %s after the newer revision',
     async (outcome) => {
       const user = userEvent.setup();
-      const client = makeClient(vi.fn().mockResolvedValue(FILES));
-      const read = vi.mocked(client.operations['runtime.file-read']);
+      const client = makeClient();
+      const read = vi.mocked(client.operations['config.read']);
       const { queryClient } = renderScreen(client);
-      const name = 'server.jsonc source';
-      const original = ((await screen.findByRole('textbox', { name })) as HTMLTextAreaElement)
-        .value;
+      const name = 'Server runtime source';
+      await screen.findByRole('textbox', { name });
       const slow = deferred<Awaited<ReturnType<typeof read>>>();
-      read.mockReturnValueOnce(slow.promise).mockResolvedValue({
-        file: { ...FILES.files[0], revision: 'current' },
-        content: '// Latest\n{}',
-      });
-      // The first background refresh resolves after the second one.
+      const newerDoc = { schemaVersion: 1, defaults: { defaultAgentId: 'latest' } };
+      read
+        .mockReturnValueOnce(slow.promise)
+        .mockResolvedValue(readResponse(SERVER_KEY, REV_OTHER, newerDoc));
       const earlier = queryClient.refetchQueries();
       await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
       await act(async () => queryClient.refetchQueries());
       await waitFor(() =>
-        expect(screen.getByRole('textbox', { name })).toHaveValue('// Latest\n{}')
+        expect(screen.getByRole('textbox', { name })).toHaveValue(
+          `${JSON.stringify(newerDoc, null, 2)}\n`
+        )
       );
-      const draft = '// Edit of latest\n{}';
+      const draft = '// Edit of latest\n{"schemaVersion":1}';
       fireEvent.change(screen.getByRole('textbox', { name }), { target: { value: draft } });
       await act(async () => {
         if (outcome === 'error') slow.reject(new ApiCallError(503, 'late'));
-        else slow.resolve({ file: FILES.files[0], content: original });
+        else slow.resolve(readResponse(SERVER_KEY, REV_1, DEFAULT_SERVER_DOC));
         await earlier;
       });
       expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: 'Save file' }));
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
       await waitFor(() =>
-        expect(client.operations['runtime.file-update']).toHaveBeenCalledWith({
-          id: 'server.jsonc',
-          kind: 'server',
-          content: draft,
-          expectedRevision: 'current',
-        })
+        expect(client.operations['config.apply']).toHaveBeenCalledWith(
+          expect.objectContaining({
+            key: SERVER_KEY,
+            text: draft,
+            expectedRevisionId: REV_OTHER,
+          })
+        )
       );
     }
   );
 
-  it('keeps edits and blocks Save when a refreshed file is missing and the next check fails', async () => {
+  it('keeps edits and blocks Save when a refreshed setting is missing and the next check fails', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const read = vi.mocked(client.operations['runtime.file-read']);
+    const client = makeClient();
+    const read = vi.mocked(client.operations['config.read']);
     const { queryClient } = renderScreen(client);
-    const name = 'server.jsonc source';
-    const draft = '// Keep me\n{}';
+    const name = 'Server runtime source';
+    const draft = '// Keep me\n{"schemaVersion":1}';
     fireEvent.change(await screen.findByRole('textbox', { name }), { target: { value: draft } });
     read
       .mockRejectedValueOnce(new ApiCallError(404, 'gone'))
       .mockRejectedValueOnce(new ApiCallError(503, 'offline'));
     await act(async () => queryClient.refetchQueries());
-    const retry = await screen.findByRole('button', { name: /try again|check file/i });
+    const retry = await screen.findByRole('button', { name: /try again|check settings/i });
     expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
-    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
     await user.click(retry);
     await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
-    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
-    expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+    expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
   it('saves only the submitted text and keeps later typing on the acknowledged revision', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const update = vi.mocked(client.operations['runtime.file-update']);
-    const pending = deferred<Awaited<ReturnType<typeof update>>>();
-    update.mockReturnValueOnce(pending.promise);
+    const client = makeClient();
+    const apply = vi.mocked(client.operations['config.apply']);
+    const pending = deferred<Awaited<ReturnType<typeof apply>>>();
+    apply.mockReturnValueOnce(pending.promise);
     const { queryClient } = renderScreen(client);
-    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    const save = () => screen.getByRole('button', { name: 'Save file' });
-    const submitted = '// Submitted\n{}';
-    const later = '// Typed later\n{}';
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    const save = () => screen.getByRole('button', { name: 'Save settings' });
+    const submitted = '// Submitted\n{"schemaVersion":1}';
+    const later = '// Typed later\n{"schemaVersion":1}';
     fireEvent.change(editor, { target: { value: submitted } });
     await user.click(save());
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     expect(save()).toBeDisabled();
     fireEvent.change(editor, { target: { value: later } });
-    await act(async () =>
-      pending.resolve({ file: { ...FILES.files[0], revision: 'ack' }, diagnostics: [] })
-    );
+    await act(async () => pending.resolve(applyResponse(SERVER_KEY, REV_ACK)));
     await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(screen.getByRole('textbox', { name: 'server.jsonc source' })).toHaveValue(later);
+    expect(screen.getByRole('textbox', { name: 'Server runtime source' })).toHaveValue(later);
     expect(screen.getByText('Unsaved')).toBeVisible();
     await user.click(save());
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
     expect(
-      update.mock.calls.map(([{ content, expectedRevision }]) => [content, expectedRevision])
+      apply.mock.calls.map(([{ text, expectedRevisionId }]) => [text, expectedRevisionId])
     ).toEqual([
-      [submitted, 'revision-1'],
-      [later, 'ack'],
+      [submitted, REV_1],
+      [later, REV_ACK],
     ]);
   });
 
@@ -792,195 +921,275 @@ describe('Configuration settings', () => {
     'protects a return to the original text during a save whose outcome is %s',
     async (outcome) => {
       const user = userEvent.setup();
-      const client = makeClient(vi.fn().mockResolvedValue(FILES));
-      const original = '{}';
-      const submitted = '// Submitted\n{}';
-      vi.mocked(client.operations['runtime.file-read']).mockImplementation(async ({ id }) => ({
-        file: FILES.files.find((file) => file.id === id)!,
-        content: id === 'server.jsonc' ? original : '// Provider\n{}',
-      }));
-      const update = vi.mocked(client.operations['runtime.file-update']);
-      const pending = deferred<Awaited<ReturnType<typeof update>>>();
-      update.mockReturnValueOnce(pending.promise);
+      const client = makeClient();
+      const original = `${JSON.stringify(DEFAULT_SERVER_DOC, null, 2)}\n`;
+      const submitted = '// Submitted\n{"schemaVersion":1}';
+      const apply = vi.mocked(client.operations['config.apply']);
+      const pending = deferred<Awaited<ReturnType<typeof apply>>>();
+      apply.mockReturnValueOnce(pending.promise);
       const { queryClient } = renderScreen(client);
-      const source = { name: 'server.jsonc source' };
+      const source = { name: 'Server runtime source' };
       const editor = await screen.findByRole('textbox', source);
       expect(editor).toHaveValue(original);
       fireEvent.change(editor, { target: { value: submitted } });
-      await user.click(screen.getByRole('button', { name: 'Save file' }));
-      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-      expect(update.mock.calls[0][0]).toMatchObject({
-        content: submitted,
-        expectedRevision: 'revision-1',
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      expect(apply.mock.calls[0]?.[0]).toMatchObject({
+        text: submitted,
+        expectedRevisionId: REV_1,
       });
       fireEvent.change(editor, { target: { value: original } });
       if (outcome === 'unknown') {
         await act(async () => pending.reject(new Error('connection lost')));
-        expect(await screen.findByRole('button', { name: 'Check file' })).toBeVisible();
+        expect(await screen.findByRole('button', { name: 'Check settings' })).toBeVisible();
         expect(screen.queryByText('Saved')).not.toBeInTheDocument();
         expect(screen.getByRole('textbox', source)).toHaveValue(original);
-        expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
-        expect(update).toHaveBeenCalledTimes(1);
+        expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+        expect(apply).toHaveBeenCalledTimes(1);
         return;
       }
 
       const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(false);
-      await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
-      await act(async () =>
-        pending.resolve({ file: { ...FILES.files[0], revision: 'ack' }, diagnostics: [] })
-      );
+      await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+      await act(async () => pending.resolve(applyResponse(SERVER_KEY, REV_ACK)));
       await waitFor(() => expect(queryClient.isMutating()).toBe(0));
       expect(confirm).toHaveBeenCalledTimes(1);
       expect(screen.getByRole('textbox', source)).toHaveValue(original);
       expect(screen.getByText('Unsaved')).toBeVisible();
-      await user.click(screen.getByRole('button', { name: 'Save file' }));
-      await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
-      expect(update.mock.calls[1][0]).toMatchObject({
-        id: 'server.jsonc',
-        content: original,
-        expectedRevision: 'ack',
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+      expect(apply.mock.calls[1]?.[0]).toMatchObject({
+        key: SERVER_KEY,
+        text: original,
+        expectedRevisionId: REV_ACK,
       });
     }
   );
 
-  it('keeps the selected file and its revision when a save of another file finishes late', async () => {
+  it('keeps the selected setting and its revision when a save of another setting finishes late', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const [server, provider] = FILES.files;
-    vi.mocked(client.operations['runtime.file-read']).mockImplementation(async ({ id }) => ({
-      file: id === server.id ? server : provider,
-      content: id === server.id ? '{}' : '// Provider\n{}',
-    }));
-    const update = vi.mocked(client.operations['runtime.file-update']);
-    const pending = deferred<Awaited<ReturnType<typeof update>>>();
-    update
+    const client = makeClient();
+    const apply = vi.mocked(client.operations['config.apply']);
+    const pending = deferred<Awaited<ReturnType<typeof apply>>>();
+    apply
       .mockReturnValueOnce(pending.promise)
-      .mockResolvedValue({ file: { ...provider, revision: 'saved-provider' }, diagnostics: [] });
+      .mockResolvedValue(applyResponse(PROVIDER_KEY, REV_2));
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     const { queryClient } = renderScreen(client);
-    fireEvent.change(await screen.findByRole('textbox', { name: 'server.jsonc source' }), {
-      target: { value: '// Server\n{}' },
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Server runtime source' }), {
+      target: { value: '// Server\n{"schemaVersion":1}' },
     });
-    await user.click(screen.getByRole('button', { name: 'Save file' }));
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
-    const name = `${provider.path} source`;
-    const draft = '// My provider\n{}';
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+    const name = 'Provider · openai source';
+    const draft = '// My provider\n{"schemaVersion":2}';
     fireEvent.change(await screen.findByRole('textbox', { name }), { target: { value: draft } });
-    await act(async () =>
-      pending.resolve({
-        file: { ...FILES.files[0], revision: 'late-server-save' },
-        diagnostics: [],
-      })
-    );
+    await act(async () => pending.resolve(applyResponse(SERVER_KEY, REV_OTHER)));
     await waitFor(() => expect(queryClient.isMutating()).toBe(0));
     expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
-    await user.click(screen.getByRole('button', { name: 'Save file' }));
-    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
-    expect(update.mock.calls[1][0]).toMatchObject({
-      id: provider.id,
-      kind: provider.kind,
-      expectedRevision: provider.revision,
-      content: draft,
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]?.[0]).toMatchObject({
+      key: PROVIDER_KEY,
+      expectedRevisionId: REV_PROVIDER_1,
+      text: draft,
     });
   });
 
   it('checks an unknown save without replaying the write or discarding the draft', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const update = vi
-      .mocked(client.operations['runtime.file-update'])
+    const client = makeClient();
+    const apply = vi
+      .mocked(client.operations['config.apply'])
       .mockRejectedValueOnce(new Error('connection lost'));
-    const read = vi.mocked(client.operations['runtime.file-read']);
+    const read = vi.mocked(client.operations['config.read']);
     renderScreen(client);
-    const draft = '// My draft\n{}';
-    fireEvent.change(await screen.findByRole('textbox', { name: 'server.jsonc source' }), {
+    const draft = '// My draft\n{"schemaVersion":1}';
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Server runtime source' }), {
       target: { value: draft },
     });
-    await user.click(screen.getByRole('button', { name: 'Save file' }));
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
     expect(
       await screen.findByText(/could not confirm|couldn't confirm|unknown|not sure/i)
     ).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
     expect(screen.queryByText('Saved')).not.toBeInTheDocument();
-    read.mockResolvedValue({
-      file: { ...FILES.files[0], revision: 'different' },
-      content: '// Different\n{}',
-    });
-    await user.click(screen.getByRole('button', { name: 'Check file' }));
+    read.mockResolvedValue(readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1, defaults: {} }));
+    await user.click(screen.getByRole('button', { name: 'Check settings' }));
     await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText(/file changed/i)).toBeVisible();
-    expect(screen.getByRole('textbox', { name: 'server.jsonc source' })).toHaveValue(draft);
-    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
-    expect(update).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(/setting changed/i)).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'Server runtime source' })).toHaveValue(draft);
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+    expect(apply).toHaveBeenCalledTimes(1);
   });
 
-  it('loads the server-owned schema on demand and follows the selected file kind', async () => {
+  it('loads the server-owned schema on demand and follows the selected setting kind', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const client = makeClient();
+    const schemas = vi.mocked(client.operations['runtime.schemas']);
     renderScreen(client);
 
-    await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    expect(client.operations['runtime.schemas']).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Show schema' }));
-    expect(
-      await screen.findByRole('heading', { name: 'Server configuration' })
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText('server JSON Schema')).toHaveTextContent('"bind"');
-    expect(client.operations['runtime.schemas']).toHaveBeenCalledWith({});
+    await screen.findByRole('textbox', { name: 'Server runtime source' });
+    expect(schemas).not.toHaveBeenCalled();
 
-    vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({
-      file: FILES.files[1],
-      content: '{}',
-    });
-    await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
+    const toggle = screen.getByRole('button', { name: 'Show schema' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+
     expect(
-      await screen.findByRole('heading', { name: 'Provider configuration' })
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText('provider JSON Schema')).toHaveTextContent('"baseUrl"');
-    expect(screen.queryByLabelText('server JSON Schema')).not.toBeInTheDocument();
+      await screen.findByRole('heading', { name: 'Server runtime configuration' })
+    ).toBeVisible();
+    expect(screen.getByLabelText('server.runtime JSON Schema')).toHaveTextContent('"defaults"');
+    expect(schemas).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+    await screen.findByRole('textbox', { name: 'Provider · openai source' });
+    expect(
+      await screen.findByRole('heading', { name: 'Provider profile configuration' })
+    ).toBeVisible();
+    expect(screen.getByLabelText('provider JSON Schema')).toHaveTextContent('"kind"');
+    expect(schemas).toHaveBeenCalledTimes(1);
+
     await user.click(screen.getByRole('button', { name: 'Hide schema' }));
-    expect(screen.queryByLabelText('provider JSON Schema')).not.toBeInTheDocument();
-    expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
-    expect(client.operations['runtime.reload']).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Show schema' })).toHaveAttribute(
+      'aria-expanded',
+      'false'
+    );
   });
 
   it.each([403, 500])(
     'retries a schema failure (%s) without losing the configuration draft',
     async (status) => {
       const user = userEvent.setup();
-      const client = makeClient(vi.fn().mockResolvedValue(FILES));
-      vi.mocked(client.operations['runtime.schemas']).mockRejectedValueOnce(
-        new ApiCallError(status, 'Unavailable')
-      );
+      const client = makeClient();
+      const schemas = vi
+        .mocked(client.operations['runtime.schemas'])
+        .mockRejectedValueOnce(
+          new ApiCallError(status, status === 403 ? 'Forbidden' : 'Server error')
+        );
       renderScreen(client);
 
-      const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
-      fireEvent.change(editor, { target: { value: '{"mode":"local"}' } });
+      const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+      fireEvent.change(editor, { target: { value: '// Keep this draft\n{"schemaVersion":1}' } });
+
       await user.click(screen.getByRole('button', { name: 'Show schema' }));
       expect(
         await screen.findByText(
-          status === 403
-            ? 'Schema access denied. Deployment-admin authority is required.'
-            : "Couldn't load configuration schemas."
+          status === 403 ? /schema access denied/i : /couldn't load configuration schemas/i
         )
-      ).toBeInTheDocument();
-      expect(screen.queryByLabelText('server JSON Schema')).not.toBeInTheDocument();
-      expect(screen.queryByLabelText('Server admin token')).not.toBeInTheDocument();
+      ).toBeVisible();
+      expect(editor).toHaveValue('// Keep this draft\n{"schemaVersion":1}');
+
       await user.click(screen.getByRole('button', { name: 'Try again' }));
-      expect(await screen.findByLabelText('server JSON Schema')).toHaveTextContent('"bind"');
-      expect(editor).toHaveValue('{"mode":"local"}');
-      expect(client.operations['runtime.schemas']).toHaveBeenCalledTimes(2);
+      expect(
+        await screen.findByRole('heading', { name: 'Server runtime configuration' })
+      ).toBeVisible();
+      expect(schemas).toHaveBeenCalledTimes(2);
+      expect(editor).toHaveValue('// Keep this draft\n{"schemaVersion":1}');
     }
   );
 
-  it('reports a missing file-kind schema without inventing one', async () => {
+  it('reports a missing setting-kind schema without inventing one', async () => {
     const user = userEvent.setup();
-    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const client = makeClient();
     vi.mocked(client.operations['runtime.schemas']).mockResolvedValue({ schemas: [] });
     renderScreen(client);
-    await user.click(await screen.findByRole('button', { name: 'Show schema' }));
-    expect(await screen.findByText('No schema available for server.')).toBeInTheDocument();
-    expect(screen.queryByLabelText('server JSON Schema')).not.toBeInTheDocument();
+
+    await screen.findByRole('textbox', { name: 'Server runtime source' });
+    await user.click(screen.getByRole('button', { name: 'Show schema' }));
+    expect(await screen.findByText('No schema available for server.runtime.')).toBeVisible();
+  });
+
+  it('surfaces a revision conflict instead of a draft error when config.validate reports only a stale expected revision', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    vi.mocked(client.operations['config.validate']).mockResolvedValueOnce({
+      valid: false,
+      key: SERVER_KEY,
+      targetGeneration: TARGET_GEN,
+      documentDigest: REV_2,
+      warnings: [],
+      horizons: [],
+      unavailableDependents: [],
+      widening: false,
+      nonLockoutOk: true,
+      errors: [`Expected revision ${REV_1} does not match current head ${REV_OTHER}.`],
+    });
+    vi.mocked(client.operations['config.apply']).mockRejectedValueOnce(
+      new ApiCallError(409, 'Operation conflict.', { code: 'conflict' })
+    );
+    renderScreen(client);
+
+    const draft = '{"schemaVersion":1,"workDataCapture":{"value":"off"}}';
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    fireEvent.change(editor, { target: { value: draft } });
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+
+    expect(
+      await screen.findByText('This setting changed. Your edits are still here.')
+    ).toBeVisible();
+    expect(editor).toHaveValue(draft);
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+  });
+
+  it('lists Policy, subscription, local AI, and outside-system catalog settings with links to their dedicated pages instead of a raw editor', async () => {
+    const user = userEvent.setup();
+    const policyKey = serverConfigKey('policy');
+    const subscriptionKey = serverConfigKey('subscription', 'openai-codex-primary');
+    const localAiKey = serverConfigKey('local-ai', 'speech');
+    const supplyKey = serverConfigKey('supply.catalog');
+    const client = makeClient(
+      vi.fn().mockResolvedValue({
+        targetGeneration: TARGET_GEN,
+        items: [
+          summaryFor(SERVER_KEY, REV_1),
+          summaryFor(policyKey, REV_2),
+          summaryFor(subscriptionKey, REV_2),
+          summaryFor(localAiKey, REV_2),
+          summaryFor(supplyKey, REV_2),
+        ],
+      })
+    );
+    renderScreen(client);
+    await screen.findByRole('textbox', { name: 'Server runtime source' });
+    const readsAfterInitial = vi.mocked(client.operations['config.read']).mock.calls.length;
+
+    await user.click(screen.getByRole('button', { name: 'Policy' }));
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save settings' })).not.toBeInTheDocument();
+    expect(
+      screen
+        .getAllByRole('link', { name: 'Open Administration' })
+        .some((link) => link.getAttribute('href') === '/settings/administration')
+    ).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Subscription · openai-codex-primary' }));
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open Models and providers' })).toHaveAttribute(
+      'href',
+      '/settings/gateway'
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Local AI · speech' }));
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open Models and providers' })).toHaveAttribute(
+      'href',
+      '/settings/gateway'
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Supply catalog' }));
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open Outside systems' })).toHaveAttribute(
+      'href',
+      '/settings/outside-systems'
+    );
+    expect(screen.getByRole('link', { name: 'Open Shared MCP' })).toHaveAttribute(
+      'href',
+      '/settings/shared-mcp'
+    );
+
+    expect(client.operations['config.read']).toHaveBeenCalledTimes(readsAfterInitial);
+    expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 });

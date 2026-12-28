@@ -1,11 +1,8 @@
 import {
   ProviderApiKeyProfileIdSchema,
   type ProviderRegistryEntry,
-  type RuntimeConfigFileDiagnostic,
-  type RuntimeConfigFileWriteResponse,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, getNodeValue, modify, type ParseError, parse, parseTree } from 'jsonc-parser';
 import {
@@ -35,39 +32,29 @@ import {
   TextField,
   useObservedQuery,
 } from '../../primitives';
+import {
+  ActivationNotices,
+  type ConfigApplyResult,
+  createConfigRequestId,
+  isConfigUnknownOutcome,
+  serverConfigKey,
+  useConfigDraft,
+} from './config-draft';
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
-import { useFileDraft } from './file-draft';
 import { assertNoDuplicateJsoncKeys } from './jsonc-keys';
 import { projectSafeValue, redactSecretShapedText } from './secret-safe';
 
 const PROVIDER_READINESS_STALE_AFTER_MS = 5 * 60_000;
 type ClientAppDiagnostics = Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>>;
 type Gateway = ClientAppDiagnostics['gateway'];
-type FileRead = Awaited<ReturnType<CoreClient['operations']['runtime.file-read']>>;
 
-/** Announce each save message once. A warning takes precedence over the same advice. */
-export function SaveDiagnostics({
-  diagnostics = [],
-}: {
-  diagnostics?: RuntimeConfigFileDiagnostic[];
-}) {
-  const messages = new Map<string, 'warning' | 'info'>();
-  for (const { severity, message } of diagnostics) {
-    if (severity !== 'warning' && severity !== 'info') continue;
-    const text = redactSecretShapedText(message);
-    if (severity === 'warning' || !messages.has(text)) messages.set(text, severity);
-  }
-  return Array.from(messages, ([text, severity]) =>
-    severity === 'warning' ? (
-      <InlineAlert key={text} variant="notice" message={text} />
-    ) : (
-      <p key={text} role="status" className="text-xs text-fg-muted">
-        {text}
-      </p>
-    )
-  );
-}
+const DEFAULT_MODEL_CATALOG_TEXT = `${JSON.stringify({ schemaVersion: 1, providers: {} }, null, 2)}\n`;
+const DEFAULT_MODEL_PRESETS_TEXT = `${JSON.stringify(
+  { schemaVersion: 1, tiers: { pro: [], core: [], flash: [], lite: [] } },
+  null,
+  2
+)}\n`;
 
 type GatewayRouteMember = NonNullable<GatewayModel['routes']>[number];
 type GatewayRoutingStrategy = 'order' | 'manual' | 'rotate' | 'smart';
@@ -282,7 +269,11 @@ function failureMessage(error: unknown, action: string): string {
       return 'The provider key is being updated or removed. Reload the provider before saving the key.';
     if (error.code === 'provider_not_found')
       return 'The provider no longer exists. Reload Models and providers.';
-    if (error.code === 'config_revision_conflict' || (error.status === 409 && error.code === null))
+    if (
+      error.code === 'config_revision_conflict' ||
+      error.code === 'conflict' ||
+      (error.status === 409 && error.code === null)
+    )
       return `${action}: source revision changed. Reload the source explicitly; your draft is retained.`;
   }
   return `${action} failed. Inspect the owning configuration or account and retry explicitly.`;
@@ -329,10 +320,13 @@ export function ProviderHeader({
 
 function removalFailure(error: unknown): string {
   if (accessDenied(error)) return 'The Provider was not removed. Access denied.';
+  if (isConfigUnknownOutcome(error))
+    return 'Core could not confirm provider removal. Check Models and providers and the Vault before trying again.';
   if (error instanceof ApiCallError) {
     switch (error.code) {
       case 'config_revision_conflict':
-        return 'The provider settings changed. Reload the provider before removing it.';
+      case 'conflict':
+        return 'The provider settings changed or its key is being updated. Reload the provider before removing it.';
       case 'provider_api_key_update_active':
         return 'The provider key is being updated. Wait for the update to finish before removing the provider.';
       case 'vault_mutation_failed':
@@ -342,16 +336,37 @@ function removalFailure(error: unknown): string {
       case 'vault_backend_not_available':
       case 'vault_storage_unavailable':
         return 'The Vault is unavailable. Check the Vault before removing the provider.';
-      case 'config_file_delete_failed':
-        return 'Core could not confirm file removal. Check the provider file and the Vault before trying again.';
-      case 'config_file_not_found':
-        return 'The provider file was not found. Reload Models and providers.';
+      case 'not_found':
+        return 'The provider configuration was not found. Reload Models and providers.';
     }
   }
   return 'Core could not confirm provider removal. Check the provider settings and the Vault before trying again.';
 }
 
-/** Removes the exact authored profile through the contained CAS owner; account slots remain separate. */
+function externalErasureMessage(erasure: NonNullable<ConfigApplyResult['externalErasure']>): {
+  readonly variant: 'status' | 'notice';
+  readonly text: string;
+} {
+  switch (erasure.status) {
+    case 'confirmed':
+      return {
+        variant: 'status',
+        text: 'Saved API key withdrawn and erased from Vault storage.',
+      };
+    case 'failed':
+      return {
+        variant: 'notice',
+        text: 'Provider removed and key withdrawn, but Vault backend erasure failed. Check the Vault.',
+      };
+    case 'unknown':
+      return {
+        variant: 'notice',
+        text: 'Provider removed and key withdrawn, but Vault backend erasure outcome is unknown. Check the Vault.',
+      };
+  }
+}
+
+/** Removes the exact authored profile through S2 `config.apply`; account slots remain separate. */
 export function ProfileRemoval({
   client,
   profile,
@@ -372,26 +387,36 @@ export function ProfileRemoval({
         feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
     },
     mutationFn: async () => {
-      // File names need not equal the profile ID; read the catalog and match the actual authored identity.
-      const listed = await client.operations['runtime.file-list']({});
-      const candidates = listed.files.filter((file) => file.kind === 'provider');
-      let selected: FileRead | undefined;
-      for (const candidate of candidates) {
-        const source = await client.operations['runtime.file-read']({ id: candidate.id });
-        if (parseObject(source.content).id === profile.id) {
-          selected = source;
-          break;
-        }
+      const key = serverConfigKey('provider', profile.id);
+      const selected = await client.operations['config.read']({ key });
+      if (
+        !selected.currentRevisionId ||
+        !selected.selectedRevision ||
+        selected.selectedRevision.removed
+      ) {
+        throw new ApiCallError(404, 'Provider configuration was not found.', {
+          code: 'not_found',
+        });
       }
-      if (!selected?.file.revision) throw new Error('Provider source unavailable.');
-      await client.operations['runtime.file-delete']({
-        id: selected.file.id,
-        kind: 'provider',
-        expectedRevision: selected.file.revision,
+      const applied = await client.operations['config.apply']({
+        requestId: createConfigRequestId(),
+        key,
+        targetGeneration: selected.targetGeneration,
+        expectedRevisionId: selected.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: `Remove provider ${profile.id}`,
+        ...(selected.providerKeyBinding
+          ? { expectedProviderKey: selected.providerKeyBinding }
+          : {}),
       });
       onChanged();
+      return applied;
     },
   });
+  const erasure = remove.data?.externalErasure
+    ? externalErasureMessage(remove.data.externalErasure)
+    : null;
   return (
     <div className="flex flex-col gap-2">
       {refusal ? (
@@ -400,10 +425,19 @@ export function ProfileRemoval({
         <InlineAlert message={removalFailure(remove.error)} />
       ) : null}
       {remove.isSuccess ? (
-        <p role="status" className="text-xs text-fg-muted">
-          Profile removed from persisted configuration; restart required. Active registry retained
-          until restart.
-        </p>
+        <>
+          <p role="status" className="text-xs text-fg-muted">
+            Provider removed · revision {remove.data.revisionId}.
+          </p>
+          <ActivationNotices horizons={remove.data.horizons} warnings={remove.data.warnings} />
+          {erasure?.variant === 'notice' ? (
+            <InlineAlert variant="notice" message={erasure.text} />
+          ) : erasure ? (
+            <p role="status" className="text-xs text-fg-muted">
+              {erasure.text}
+            </p>
+          ) : null}
+        </>
       ) : null}
       <div>
         <Button
@@ -414,7 +448,7 @@ export function ProfileRemoval({
           onPress={() => {
             if (
               window.confirm(
-                `Remove Provider ${profile.displayName}? Its model routes will stay authored. Subscription slots are retained. Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider file cannot bring that key back.`
+                `Remove Provider ${profile.displayName}? Its model routes will stay authored. Subscription slots are retained. Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider later cannot bring that key back.`
               )
             )
               remove.mutate();
@@ -428,51 +462,53 @@ export function ProfileRemoval({
 }
 
 type ProviderSource = {
-  fileId: string;
-  revision: string;
-  content: string;
+  targetGeneration: string;
+  revisionId: string;
+  document: Record<string, unknown>;
   secretRef: string | null;
 };
 
-// One read per provider across all cards. The file name need not match the profile ID.
-async function readProviderSources(client: CoreClient) {
-  const { files } = await client.operations['runtime.file-list']({});
-  const sources = new Map<string, ProviderSource>();
-  // An unreadable file leaves its own card unavailable. Other providers remain editable.
-  await Promise.allSettled(
-    files
-      .filter((file) => file.kind === 'provider')
-      .map(async ({ id }) => {
-        const { file, content } = await client.operations['runtime.file-read']({ id });
-        const profile = parseObject(content);
-        if (typeof profile.id !== 'string' || !file.revision) return;
-        sources.set(profile.id, {
-          fileId: id,
-          revision: file.revision,
-          content,
-          secretRef: typeof profile.secretRef === 'string' ? profile.secretRef : null,
-        });
-      })
-  );
-  return sources;
+function readProviderSecretRef(document: Record<string, unknown> | null): string | null {
+  const source = document?.credentialSource;
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    const record = source as Record<string, unknown>;
+    if (record.kind === 'vault-key' && typeof record.secretRef === 'string') {
+      return record.secretRef;
+    }
+  }
+  return null;
 }
 
-type RemovedKeyRecoveryState =
-  | ({ phase: 'ready' } & ProviderSource)
-  | {
-      phase: 'key-save-pending';
-      fileId: string;
-      newRef: string;
-      message: string;
-    }
+async function readProviderSource(
+  client: CoreClient,
+  providerId: string
+): Promise<ProviderSource | null> {
+  const read = await client.operations['config.read']({
+    key: serverConfigKey('provider', providerId),
+  });
+  if (
+    !read.currentRevisionId ||
+    !read.selectedRevision ||
+    read.selectedRevision.removed ||
+    !read.document
+  ) {
+    return null;
+  }
+  return {
+    targetGeneration: read.targetGeneration,
+    revisionId: read.currentRevisionId,
+    document: read.document,
+    secretRef: readProviderSecretRef(read.document),
+  };
+}
+
+type KeyBindingNotice =
   | {
       phase: 'binding-changed';
       message: string;
     }
   | {
-      phase: 'reload-pending';
-      fileId: string;
-      newRef: string;
+      phase: 'reference-removed';
       message: string;
     };
 
@@ -480,7 +516,7 @@ function isRemovedProviderKeyError(error: unknown): boolean {
   return error instanceof ApiCallError && error.code === 'provider_api_key_reference_removed';
 }
 
-/** Submit-only API-key replacement, with its typed response as the sole success proof. */
+/** Submit-only API-key replacement at the current Vault reference so a failed save leaves the old key working. */
 export function KeyProviderCard({
   client,
   profile,
@@ -497,28 +533,28 @@ export function KeyProviderCard({
   retained?: boolean;
 }) {
   const [key, setKey] = useState('');
-  const [recovery, setRecovery] = useState<RemovedKeyRecoveryState | null>(null);
+  const [bindingNotice, setBindingNotice] = useState<KeyBindingNotice | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
   const queryClient = useQueryClient();
   const mutationKey = ['settings', 'provider-api-key-set', profile.id];
 
   const acceptsKey = ['direct', 'llm-gateway', 'custom'].includes(profile.kind);
-  const sources = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'provider-sources'],
-    queryFn: () => readProviderSources(client),
+  const sourceQuery = useQuery({
+    queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id],
+    queryFn: () => readProviderSource(client, profile.id),
     enabled: acceptsKey && !disconnected,
     staleTime: Infinity,
     refetchOnMount: 'always',
     gcTime: 0,
     retry: false,
   });
-  const current = sources.data?.get(profile.id);
+  const current = sourceQuery.data ?? null;
   const [draft, setDraft] = useState<ProviderSource | null>(null);
   function bindingChanged(error: unknown) {
     if (!(error instanceof ApiCallError && error.code === 'provider_api_key_reference_changed'))
       return false;
-    setRecovery({ phase: 'binding-changed', message: error.message });
+    setBindingNotice({ phase: 'binding-changed', message: error.message });
     return true;
   }
 
@@ -535,7 +571,12 @@ export function KeyProviderCard({
         return;
       }
       if (bindingChanged(error)) return;
-      if (isRemovedProviderKeyError(error) && draft) setRecovery({ phase: 'ready', ...draft });
+      if (isRemovedProviderKeyError(error)) {
+        setBindingNotice({
+          phase: 'reference-removed',
+          message: `The API-key Vault reference for provider ${profile.id} was removed and cannot be reused. Remove this provider and create a new provider with an API key.`,
+        });
+      }
     },
     mutationFn: () => {
       if (!draft) throw new Error('Provider source unavailable.');
@@ -547,133 +588,15 @@ export function KeyProviderCard({
     },
     onSuccess: () => {
       setKey('');
-      setRecovery(null);
+      setBindingNotice(null);
       setDraft(null);
       setSavedNotice('API key saved.');
-      void sources.refetch();
+      void sourceQuery.refetch();
       onChanged();
     },
   });
 
-  const saveAsNewKey = useMutation({
-    mutationKey: ['settings', 'provider-api-key-new-ref', profile.id],
-    retry: false,
-    onMutate: () => {
-      setSavedNotice(null);
-    },
-    mutationFn: async () => {
-      const state = recovery;
-      if (
-        !state ||
-        (state.phase !== 'ready' &&
-          state.phase !== 'key-save-pending' &&
-          state.phase !== 'reload-pending')
-      ) {
-        throw new Error('Provider recovery state is not ready.');
-      }
-      const submittedKey = key;
-      const fileId = state.fileId;
-      let newRef: string;
-      if (state.phase === 'ready') {
-        newRef = `vault://${allocateEntityId('vault')}`;
-        const updatedContent = applyEdits(
-          state.content,
-          modify(state.content, ['secretRef'], newRef, {
-            formattingOptions: { insertSpaces: true, tabSize: 2 },
-          })
-        );
-        await client.operations['runtime.file-update']({
-          id: state.fileId,
-          kind: 'provider',
-          expectedRevision: state.revision,
-          content: updatedContent,
-        });
-      } else {
-        newRef = state.newRef;
-      }
-
-      if (state.phase !== 'reload-pending') {
-        try {
-          await client.operations['vault.provider-api-key-set']({
-            providerId: profile.id,
-            expectedSecretRef: newRef,
-            apiKey: submittedKey,
-          });
-        } catch (error) {
-          setKey('');
-          if (bindingChanged(error)) return { completed: false as const };
-          setRecovery({
-            phase: 'key-save-pending',
-            fileId,
-            newRef,
-            message: accessDenied(error)
-              ? `Updated ${fileId} to new Vault reference ${newRef}, but saving the API key was denied. Sign in with Vault authority and choose Save as a new key without creating another reference.`
-              : `Updated ${fileId} to new Vault reference ${newRef}, but saving the API key did not finish or its outcome is unknown. Enter the API key again and choose Save as a new key to finish storing it without creating another reference.`,
-          });
-          return { completed: false as const };
-        }
-      }
-
-      try {
-        const reloaded = await client.operations['runtime.reload']({ mode: 'safe' });
-        if (reloaded.status === 'failed' || reloaded.status === 'rejected') {
-          throw new Error('Configuration reload did not apply.');
-        }
-        const heldProviders = reloaded.plan?.requiresRestart?.find(
-          (entry) => entry.path === 'providers'
-        );
-        if (heldProviders) {
-          setKey('');
-          setRecovery({
-            phase: 'reload-pending',
-            fileId,
-            newRef,
-            message: `Updated ${fileId} to ${newRef} and stored the API key, but the provider registry change is held (${heldProviders.summary}). Resolve the held provider or restart NanoCore, then choose Reload configuration without creating another reference.`,
-          });
-          return { completed: false as const };
-        }
-      } catch {
-        setKey('');
-        setRecovery({
-          phase: 'reload-pending',
-          fileId,
-          newRef,
-          message: `Updated ${fileId} to ${newRef} and stored the API key, but reloading configuration did not finish. Reload configuration to activate the new key without creating another reference.`,
-        });
-        return { completed: false as const };
-      }
-
-      return { completed: true as const };
-    },
-    onError: (error) => {
-      setKey('');
-      if (accessDenied(error)) {
-        setRecovery(null);
-        feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
-      } else if (error instanceof ApiCallError && error.code === 'config_revision_conflict') {
-        setRecovery({
-          phase: 'binding-changed',
-          message: `Provider "${profile.id}" changed. Reload the provider before saving the API key.`,
-        });
-      }
-    },
-    onSuccess: (result) => {
-      if (!result.completed) return;
-      setKey('');
-      setRecovery(null);
-      save.reset();
-      setDraft(null);
-      void sources.refetch();
-      setSavedNotice('API key saved under a new Vault reference and configuration reloaded.');
-      onChanged();
-    },
-  });
-
-  const busy = save.isPending || saveAsNewKey.isPending;
-  const inNewKeyFlow =
-    recovery?.phase === 'ready' ||
-    recovery?.phase === 'key-save-pending' ||
-    recovery?.phase === 'reload-pending';
+  const busy = save.isPending;
 
   return (
     <Card>
@@ -681,12 +604,12 @@ export function KeyProviderCard({
         <ProviderHeader profile={profile} retained={retained} />
         <p className="text-sm text-fg">Used by: {affected.join(', ') || 'None'}</p>
         {acceptsKey && !current && !draft ? (
-          sources.isPending ? (
+          sourceQuery.isPending ? (
             <Skeleton />
           ) : (
             <InlineAlert
-              message="Could not read the provider file. Reload the provider before saving an API key."
-              onRetry={() => void sources.refetch()}
+              message="Could not read the provider configuration. Reload the provider before saving an API key."
+              onRetry={() => void sourceQuery.refetch()}
             />
           )
         ) : acceptsKey ? (
@@ -702,88 +625,42 @@ export function KeyProviderCard({
                 feedback?.setRefusal(profile.id, null);
                 setSavedNotice(null);
                 save.reset();
-                saveAsNewKey.reset();
               }}
               isDisabled={
                 disconnected ||
                 busy ||
-                recovery?.phase === 'reload-pending' ||
-                recovery?.phase === 'binding-changed'
+                bindingNotice?.phase === 'binding-changed' ||
+                bindingNotice?.phase === 'reference-removed'
               }
             />
             {save.isError &&
             !isRemovedProviderKeyError(save.error) &&
-            recovery?.phase !== 'binding-changed' &&
+            bindingNotice?.phase !== 'binding-changed' &&
             !(feedback && accessDenied(save.error)) ? (
               <InlineAlert message={failureMessage(save.error, 'API-key replacement')} />
             ) : null}
-            {saveAsNewKey.isError &&
-            recovery?.phase !== 'binding-changed' &&
-            !(feedback && accessDenied(saveAsNewKey.error)) ? (
-              <InlineAlert message={failureMessage(saveAsNewKey.error, 'Save as a new key')} />
-            ) : null}
-            {recovery?.phase === 'ready' ? (
-              <InlineAlert
-                message={`This provider API-key Vault reference was removed and cannot be reused. Enter a new API key and choose Save as a new key to update ${recovery.fileId} with a fresh reference and store the key.`}
-              />
-            ) : null}
-            {recovery?.phase === 'key-save-pending' ||
-            recovery?.phase === 'reload-pending' ||
-            recovery?.phase === 'binding-changed' ? (
-              <InlineAlert message={recovery.message} />
-            ) : null}
+            {bindingNotice ? <InlineAlert message={bindingNotice.message} /> : null}
             {savedNotice ? (
               <p role="status" className="text-xs text-positive-fg">
                 {savedNotice}
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">
-              {recovery?.phase === 'binding-changed' ? (
+              {bindingNotice?.phase === 'binding-changed' ? (
                 <Button
                   size="sm"
-                  isDisabled={disconnected || sources.isFetching}
+                  isDisabled={disconnected || sourceQuery.isFetching}
                   onPress={async () => {
-                    const result = await sources.refetch();
+                    const result = await sourceQuery.refetch();
                     if (result.isError) return;
                     setDraft(null);
-                    setRecovery(null);
+                    setBindingNotice(null);
                     save.reset();
-                    saveAsNewKey.reset();
                   }}
                 >
                   Reload provider
                 </Button>
-              ) : recovery?.phase === 'reload-pending' ? (
-                <Button
-                  size="sm"
-                  isDisabled={disconnected || busy}
-                  onPress={() => {
-                    if (
-                      !queryClient.isMutating({
-                        mutationKey: ['settings', 'provider-api-key-new-ref', profile.id],
-                      })
-                    )
-                      saveAsNewKey.mutate();
-                  }}
-                >
-                  Reload configuration
-                </Button>
-              ) : inNewKeyFlow ? (
-                <Button
-                  size="sm"
-                  isDisabled={disconnected || busy || !key.trim()}
-                  onPress={() => {
-                    if (
-                      !queryClient.isMutating({
-                        mutationKey: ['settings', 'provider-api-key-new-ref', profile.id],
-                      })
-                    )
-                      saveAsNewKey.mutate();
-                  }}
-                >
-                  Save as a new key
-                </Button>
-              ) : (
+              ) : bindingNotice?.phase === 'reference-removed' ? null : (
                 <Button
                   size="sm"
                   isDisabled={disconnected || busy || !key.trim()}
@@ -843,7 +720,7 @@ export function GuidedSubscriptionSetup({
   const [request, setRequest] = useState<SetupRequest | null>(null);
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
-  const [profile, setProfile] = useState<RuntimeConfigFileWriteResponse | null>(null);
+  const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -863,24 +740,38 @@ export function GuidedSubscriptionSetup({
             accountSlotId: input.slot,
           });
         if (step === 1) {
-          const result = await client.operations['runtime.file-create']({
-            id: `providers/${input.id}.provider.jsonc`,
-            kind: 'provider',
-            content: `${JSON.stringify(
-              writeRetainedV1({
+          const providerKey = serverConfigKey('provider', input.id);
+          const existing = await client.operations['config.read']({ key: providerKey });
+          if (existing.selectedRevision && !existing.selectedRevision.removed) {
+            throw new ApiCallError(409, `Provider "${input.id}" already exists.`, {
+              code: 'config_revision_conflict',
+            });
+          }
+          const result = await client.operations['config.apply']({
+            requestId: createConfigRequestId(),
+            key: providerKey,
+            targetGeneration: existing.targetGeneration,
+            expectedRevisionId: existing.currentRevisionId,
+            text: `${JSON.stringify(
+              {
+                schemaVersion: 2,
                 id: input.id,
                 displayName: input.id,
                 kind: 'oauth',
                 vendor: VENDORS[input.provider],
                 models: input.models,
                 defaultModel: input.models[0],
-                extensions: {
-                  openkit: { subscriptionAccount: { accountSlotId: input.slot } },
+                credentialSource: {
+                  kind: 'subscription',
+                  subscriptionProviderId: input.provider,
+                  accountSlotId: input.slot,
                 },
-              }),
+              },
               null,
               2
             )}\n`,
+            remove: false,
+            reason: `Create subscription provider ${input.id}`,
           });
           setProfile(result);
         }
@@ -1005,14 +896,13 @@ export function GuidedSubscriptionSetup({
             ))}
           </div>
         ) : null}
-        {profile?.file.revision ? (
+        {profile?.revisionId ? (
           <>
-            <p className="text-xs text-fg">Profile persisted revision: {profile.file.revision}</p>
-            <SaveDiagnostics diagnostics={profile.diagnostics} />
+            <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
+            <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
             <p className="text-xs text-fg-muted">
-              Provider activation: reload configuration after device login completes (or restart
-              required if the provider registry is held). Device login alone does not activate the
-              profile.
+              Complete device login to connect the account slot. The provider profile activates as
+              reported above once saved and signed in.
             </p>
           </>
         ) : null}
@@ -1502,7 +1392,7 @@ function RouteChainEditor({
   );
 }
 
-/** An exact catalog-entry or ordered-route editor over the existing file validation, CAS and reload owners. */
+/** An exact catalog-entry, preset, or ordered-route editor over S2 config operations. */
 function GatewayEditor({
   client,
   disconnected,
@@ -1520,18 +1410,18 @@ function GatewayEditor({
     | { type: 'transcription' };
   onChanged: () => void;
 }) {
-  const id =
+  const configKey =
     target.type === 'metadata'
-      ? 'model-catalog.jsonc'
+      ? serverConfigKey('model-catalog')
       : target.type === 'preset'
-        ? 'model-presets.jsonc'
-        : 'gateway.jsonc';
-  const kind =
+        ? serverConfigKey('model-presets')
+        : serverConfigKey('gateway');
+  const defaultContent =
     target.type === 'metadata'
-      ? 'model-catalog'
+      ? DEFAULT_MODEL_CATALOG_TEXT
       : target.type === 'preset'
-        ? 'model-preset'
-        : 'gateway';
+        ? DEFAULT_MODEL_PRESETS_TEXT
+        : undefined;
   const decode = useCallback(
     (content: string) => {
       const fields = {
@@ -1582,13 +1472,6 @@ function GatewayEditor({
     },
     [target]
   );
-  const reload = useMutation({
-    mutationFn: async () => {
-      const result = await client.operations['runtime.reload']({ mode: 'safe' });
-      onChanged();
-      return projectSafeValue(result) as typeof result;
-    },
-  });
   type Fields = ReturnType<typeof decode>;
   function encode(
     content: string,
@@ -1670,12 +1553,24 @@ function GatewayEditor({
     }
     return content;
   }
-  const editor = useFileDraft(
+  const editor = useConfigDraft(
     client,
-    id,
-    [...settingsKeys.aiInterface, 'source', id],
+    configKey,
+    [...settingsKeys.aiInterface, 'source', configKey.kind],
     decode,
-    encode
+    encode,
+    {
+      allowAbsent: target.type === 'metadata' || target.type === 'preset',
+      ...(defaultContent ? { defaultContent } : {}),
+      reason:
+        target.type === 'metadata'
+          ? `Update model catalog entry ${target.key}/${target.model}`
+          : target.type === 'preset'
+            ? `Update model preset tier ${target.tier}`
+            : target.type === 'transcription'
+              ? 'Update transcription route chain'
+              : `Update routes for model ${target.id}`,
+    }
   );
   const { current, read, save, invalid } = editor;
   const fields = current?.value;
@@ -1687,19 +1582,12 @@ function GatewayEditor({
   function submit() {
     if (cannotSave) return;
     editor.submit(() => {
-      void read.refetch();
       onChanged();
     });
   }
-  const create = useMutation({
-    mutationFn: () => client.operations['runtime.file-create']({ id, kind }),
-    onSuccess: () => {
-      void read.refetch();
-    },
-  });
   if (!visible) {
-    return save.isError || create.isError ? (
-      <InlineAlert message={failureMessage(save.error ?? create.error, 'Configuration save')} />
+    return save.isError ? (
+      <InlineAlert message={failureMessage(save.error, 'Configuration save')} />
     ) : (
       <Skeleton lines={3} />
     );
@@ -1709,35 +1597,13 @@ function GatewayEditor({
       {read.isLoading ? (
         <Skeleton lines={3} />
       ) : read.isError && !invalid ? (
-        <>
-          <InlineAlert message={failureMessage(read.error, 'Source read')} onRetry={editor.check} />
-          {!current &&
-          read.error instanceof ApiCallError &&
-          read.error.status === 404 &&
-          (target.type === 'metadata' || target.type === 'preset') ? (
-            <Button
-              size="sm"
-              isDisabled={disconnected || create.isPending}
-              onPress={() => create.mutate()}
-            >
-              {target.type === 'preset'
-                ? 'Create default model preset'
-                : 'Create extension catalog'}
-            </Button>
-          ) : null}
-        </>
-      ) : null}
-      {create.isError ? (
-        <InlineAlert
-          message={failureMessage(create.error, 'Catalog creation')}
-          onRetry={() => create.mutate()}
-        />
+        <InlineAlert message={failureMessage(read.error, 'Source read')} onRetry={editor.check} />
       ) : null}
       {invalid ? (
         <InlineAlert
           message={
             target.type === 'preset'
-              ? 'model-presets.jsonc contains invalid structure, duplicate keys, or unsupported fields and cannot be edited here. Inspect model-presets.jsonc in Configuration and retry.'
+              ? 'Model presets contain invalid structure, duplicate keys, or unsupported fields and cannot be edited here. Inspect Model presets in Configuration and retry.'
               : 'Authored source is invalid or the selected model route is missing. Inspect Configuration and retry.'
           }
           onRetry={editor.check}
@@ -1760,7 +1626,7 @@ function GatewayEditor({
       {current && fields ? (
         <>
           <p role="status" className="text-sm text-fg-muted">
-            Read revision: {current.base.file.revision}
+            Read revision: {current.base.currentRevisionId ?? 'Not created yet'}
           </p>
           {target.type === 'preset' ? (
             <PresetTierEditor
@@ -1840,16 +1706,20 @@ function GatewayEditor({
           ) : null}
           {(save.isError || save.data?.checked.valid === false) && !editor.issue ? (
             <InlineAlert
-              message={failureMessage(save.error, 'Configuration save')}
+              message={
+                save.data?.checked.valid === false && save.data.checked.errors.length > 0
+                  ? save.data.checked.errors.map(redactSecretShapedText).join(' ')
+                  : failureMessage(save.error, 'Configuration save')
+              }
               onRetry={cannotSave ? undefined : submit}
             />
           ) : null}
-          {save.data?.revision ? (
+          {save.data?.revisionId ? (
             <>
               <p role="status" className="text-xs text-fg">
-                Persisted revision: {save.data.revision}
+                Saved revision: {save.data.revisionId}
               </p>
-              <SaveDiagnostics diagnostics={save.data.diagnostics} />
+              <ActivationNotices horizons={save.data.horizons} warnings={save.data.warnings} />
             </>
           ) : null}
           <div className="flex flex-wrap gap-2">
@@ -1872,24 +1742,9 @@ function GatewayEditor({
             >
               Reload source revision
             </Button>
-            {target.type === 'routing' ||
-            target.type === 'preset' ||
-            target.type === 'transcription' ? (
-              <Button
-                variant="secondary"
-                isDisabled={disconnected || reload.isPending}
-                onPress={() => reload.mutate()}
-              >
-                Reload configuration
-              </Button>
-            ) : null}
           </div>
           <p className="text-sm text-fg-muted">
-            {target.type === 'metadata'
-              ? 'Activation requires restart; the active values above remain authoritative.'
-              : target.type === 'preset'
-                ? 'Saving the preset does not apply it. Use Reload configuration to apply it.'
-                : 'Persisting routes does not apply them. Use Reload configuration to apply them.'}
+            Saving commits and activates according to the server-reported activation horizon.
           </p>
         </>
       ) : null}
@@ -2319,7 +2174,7 @@ function titleChoice(content: string): string | null {
   return id;
 }
 
-/** Binds fresh thread titles to one logical model through the existing Gateway save and reload. */
+/** Binds fresh thread titles to one model through S2 `config.apply`. */
 export function TitleModelBinding({
   client,
   disconnected,
@@ -2332,10 +2187,10 @@ export function TitleModelBinding({
   onChanged: () => void;
 }) {
   const active = diagnostics?.gateway.titleModelId ?? null;
-  const editor = useFileDraft(
+  const editor = useConfigDraft(
     client,
-    diagnostics ? 'gateway.jsonc' : null,
-    [...settingsKeys.aiInterface, 'source', 'gateway.jsonc'],
+    diagnostics ? serverConfigKey('gateway') : null,
+    [...settingsKeys.aiInterface, 'source', 'gateway'],
     titleChoice,
     (content, selected) =>
       applyEdits(
@@ -2343,53 +2198,33 @@ export function TitleModelBinding({
         modify(content, ['titleLogicalModelId'], selected ?? undefined, {
           formattingOptions: { insertSpaces: true, tabSize: 2 },
         })
-      )
+      ),
+    { reason: 'Update title model in Models and providers' }
   );
   const { current, read, save } = editor;
   const selected = current?.value;
   const persisted = current && titleChoice(current.base.content);
-  const reload = useMutation({
-    mutationFn: async () => {
-      try {
-        const result = await client.operations['runtime.reload']({ mode: 'safe' });
-        return result.status === 'applied'
-          ? null
-          : 'Title model saved but not yet active. Reload failed.';
-      } catch (error) {
-        return accessDenied(error)
-          ? 'Title model saved but not yet active. Access denied when reloading.'
-          : 'Title model saved. Could not confirm that the configuration reloaded.';
-      }
-    },
-    onSuccess: (message) => {
-      if (message === null) onChanged();
-    },
-  });
-  const pending = save.isPending || reload.isPending;
+  const pending = save.isPending;
   const blocked = disconnected || editor.blocked || pending || selected === persisted;
   function submit() {
     if (blocked) return;
-    reload.reset();
-    editor.submit(() => reload.mutate());
+    editor.submit(() => {
+      onChanged();
+    });
   }
-  const showReload = !diagnostics || (save.data?.revision && selected === persisted);
-  const feedback = reload.isPending ? (
-    <p role="status">Title model saved. Reloading configuration…</p>
-  ) : showReload && reload.data ? (
-    <InlineAlert
-      message={reload.data}
-      onRetry={
-        diagnostics && !disconnected && !pending && !editor.blocked
-          ? () => reload.mutate()
-          : undefined
-      }
-    />
-  ) : (save.isError || save.data?.checked.valid === false) && !editor.issue ? (
-    <InlineAlert
-      message={failureMessage(save.error, 'Save title model')}
-      onRetry={diagnostics && !blocked ? submit : undefined}
-    />
-  ) : null;
+  const feedback =
+    (save.isError || save.data?.checked.valid === false) && !editor.issue ? (
+      <InlineAlert
+        message={
+          save.data?.checked.valid === false && save.data.checked.errors.length > 0
+            ? save.data.checked.errors.map(redactSecretShapedText).join(' ')
+            : failureMessage(save.error, 'Save title model')
+        }
+        onRetry={diagnostics && !blocked ? submit : undefined}
+      />
+    ) : save.data?.revisionId ? (
+      <ActivationNotices horizons={save.data.horizons} warnings={save.data.warnings} />
+    ) : null;
   if (!diagnostics) return feedback;
   const items = [
     { id: 'none', model: null, label: 'Off' },
@@ -2757,25 +2592,8 @@ export function GatewayConfiguration({
   );
 }
 
-/** Applies a saved Gateway file through runtime.reload. Restart stays a reported status. */
-export function GatewayActivation({
-  client,
-  disconnected,
-  diagnostics,
-  onChanged,
-}: {
-  client: CoreClient;
-  disconnected: boolean;
-  diagnostics: ClientAppDiagnostics;
-  onChanged: () => void;
-}) {
-  const reload = useMutation({
-    mutationFn: async () => {
-      const result = await client.operations['runtime.reload']({ mode: 'safe' });
-      onChanged();
-      return projectSafeValue(result) as typeof result;
-    },
-  });
+/** Displays active Gateway runtime status and any restart-required items from diagnostics. */
+export function GatewayActivation({ diagnostics }: { diagnostics: ClientAppDiagnostics }) {
   const runtime = diagnostics.runtimeConfig;
   return (
     <section aria-label="Gateway configuration activation">
@@ -2785,51 +2603,9 @@ export function GatewayActivation({
           Pending restart (last diagnostics read):{' '}
           {runtime.pendingRestart.map((entry) => entry.path).join(', ') || 'None reported'}
         </p>
-        {reload.data ? (
-          <div role="status" className="flex flex-col gap-1 text-sm text-fg">
-            <p>
-              Reload application: {reload.data.status} · runtime version{' '}
-              {reload.data.runtimeConfig.currentVersion}
-            </p>
-            <p>
-              Applied: {reload.data.plan.applied.map((change) => change.path).join(', ') || 'None'}
-            </p>
-            <p>
-              Deferred:{' '}
-              {reload.data.plan.deferred.map((change) => change.path).join(', ') || 'None'}
-            </p>
-            <p>
-              Restart-required activation:{' '}
-              {reload.data.plan.requiresRestart.map((change) => change.path).join(', ') ||
-                'None reported'}
-            </p>
-            <p>
-              Rejected:{' '}
-              {reload.data.plan.rejected.map((change) => change.path).join(', ') || 'None'}
-            </p>
-            {reload.data.plan.warnings.map((warning) => (
-              <p key={warning.code}>
-                {warning.code}: {warning.message}
-              </p>
-            ))}
-          </div>
-        ) : null}
-        {reload.isError ? (
-          <InlineAlert
-            message={failureMessage(reload.error, 'Gateway reload')}
-            onRetry={() => reload.mutate()}
-          />
-        ) : null}
         <div className="flex flex-wrap items-center gap-3">
-          <Button
-            variant="secondary"
-            isDisabled={disconnected || reload.isPending}
-            onPress={() => reload.mutate()}
-          >
-            Reload configuration
-          </Button>
           <a className="text-sm text-accent underline" href="/settings/configuration">
-            Edit Provider and server-default JSONC in Configuration
+            Edit standing settings in Configuration
           </a>
         </div>
       </Card>

@@ -208,21 +208,22 @@ describe('client-level command denial invalidation', () => {
       scope: { kind: 'server' } as const,
     },
     {
-      surface: 'AI interface runtime file create command',
-      operation: 'runtime.file-create',
-      input: { id: 'providers/demo.provider.jsonc' },
+      surface: 'Configuration apply command',
+      operation: 'config.apply',
+      input: {
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'model-catalog',
+          instanceId: 'default',
+        },
+      },
       scope: { kind: 'server' } as const,
     },
     {
-      surface: 'AI interface runtime file command',
-      operation: 'runtime.file-update',
-      input: { id: 'model-catalog.jsonc' },
-      scope: { kind: 'server' } as const,
-    },
-    {
-      surface: 'AI interface runtime file delete command',
-      operation: 'runtime.file-delete',
-      input: { id: 'providers/demo.provider.jsonc' },
+      surface: 'Configuration bundle apply command',
+      operation: 'config.bundle-apply',
+      input: { scopeKind: 'server', ownerId: 'server' },
       scope: { kind: 'server' } as const,
     },
     {
@@ -424,7 +425,7 @@ describe('client-level command denial invalidation', () => {
 
   it('marks a homogeneous observed fan-out unverified through the same rule', async () => {
     const user = userEvent.setup();
-    const operation = 'runtime.file-update';
+    const operation = 'config.apply';
     const refetch = deferred<{ account: string }>();
     const queryFn = vi
       .fn()
@@ -433,7 +434,14 @@ describe('client-level command denial invalidation', () => {
       .mockResolvedValue({ account: 'primary' });
     renderOwner({
       command: operation,
-      input: { id: 'model-catalog.jsonc' },
+      input: {
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'model-catalog',
+          instanceId: 'default',
+        },
+      },
       probes: (
         <ObservedFanoutProbe
           queryKey={['account-fanout']}

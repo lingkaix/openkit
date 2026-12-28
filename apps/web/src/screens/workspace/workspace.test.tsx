@@ -7752,7 +7752,7 @@ function welcomeClient(role: 'administrator' | 'member', workspaces: { items: un
         canManageServerCredentials: role === 'administrator',
         canManageOperationsDelegation: false,
       }),
-      'runtime.file-create': vi.fn(),
+      'config.apply': vi.fn(),
     },
   });
 }
@@ -7770,7 +7770,7 @@ async function expectWelcome(client: CoreClient, role: 'administrator' | 'member
   expect(main).not.toHaveTextContent(
     /Create a Worker agent|runtime\.file-create|create (?:a|an|the) (?:Agent manifest|agent file)/i
   );
-  expect(client.operations['runtime.file-create']).not.toHaveBeenCalled();
+  expect(client.operations['config.apply']).not.toHaveBeenCalled();
 
   // The first Task path connects a provider and Host before activating the shipped environment.
   for (const step of [

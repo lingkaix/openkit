@@ -1,57 +1,148 @@
-import { randomUUID } from 'node:crypto';
-import { RuntimeConfigFileWriteResponseSchema } from '@openkit/app-api-schemas';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  ConfigApplyResponseSchema,
+  ConfigBundleApplyResponseSchema,
+} from '@openkit/app-api-schemas';
 import { expect, type Page, type Response, test } from '@playwright/test';
 import {
   type IsolatedWebStack,
   signInWithSupplyOperator,
   startIsolatedWebStack,
 } from './_lib/servers.js';
-import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
 /**
- * Desktop initial navigation for Gateway.
- * The viewport is set before the first document load. Width stays at or above the
- * 800px persistent sidebar. The 360px initial opening belongs to the phone acceptance.
- * Request checks use operation names, statuses, and a few public field flags.
- * They do not print headers, revisions, or file bodies.
+ * Desktop Web settings end-to-end verification against a fresh S2 Server.
+ * Proves zero Web calls to retired file operations (`runtime.file-*`, `runtime.reload`,
+ * `runtime.validate`), Vault API-key binding + verified removal with `expectedProviderKey`,
+ * atomic provider + route bundle creation, immediate activation without reload, persistence
+ * across reload, conflicting save preservation, and non-admin refusal on `config.apply`.
  */
 
-const LOCAL_PROFILE_ID = 'desk-local';
-const LOCAL_PROFILE_NAME = 'Desktop local profile';
-const LOCAL_MODEL = 'desktop-local-model';
-const SEEDED_ROUTE = `[
-  {
-    "id": "simulator",
-    "providerProfileId": "agent-openrouter",
-    "providerModel": "openai/gpt-5.2"
-  }
-]
-`;
+const KEY_PROVIDER_ID = 'desk-openai';
+const KEY_PROVIDER_NAME = 'Desktop OpenAI';
+const KEY_NATIVE_MODEL = 'gpt-desk';
+const LOCAL_PROVIDER_ID = 'desk-local';
+const LOCAL_PROVIDER_NAME = 'Desktop Local';
+const FRESH_MODEL_ID = 'desk-model';
+const FRESH_MODEL_NAME = 'Desktop model';
+const FRESH_NATIVE_MODEL = 'local-desk';
+const SYNTHETIC_API_KEY = 'sk-FAKE_desk_e2e_1234';
+const SYNTHETIC_ROTATED_KEY = 'sk-FAKE_desk_e2e_5678';
+
+const RETIRED_OPERATIONS = new Set([
+  'runtime.file-list',
+  'runtime.file-read',
+  'runtime.file-create',
+  'runtime.file-update',
+  'runtime.file-delete',
+  'runtime.reload',
+  'runtime.validate',
+]);
 
 let stack: IsolatedWebStack | null = null;
+let keyDir: string | null = null;
 
 test.afterEach(async () => {
   const current = stack;
   stack = null;
   if (current) await current.stop();
+  const currentKeyDir = keyDir;
+  keyDir = null;
+  if (currentKeyDir) await rm(currentKeyDir, { recursive: true, force: true });
 });
 
-test('opens Gateway from desktop Settings and edits the seeded route', async ({ page }) => {
+async function prepareFreshS2ServerRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'openkit-fresh-s2-root-'));
+  keyDir = await mkdtemp(join(tmpdir(), 'openkit-fresh-s2-key-'));
+  const keyFilePath = join(keyDir, 'vault.key');
+  await writeFile(keyFilePath, randomBytes(32), { mode: 0o600 });
+  await chmod(keyFilePath, 0o600);
+  await mkdir(join(root, 'config'), { recursive: true });
+  await writeFile(
+    join(root, 'config', 'boot.jsonc'),
+    JSON.stringify(
+      {
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '127.0.0.1', port: 4000 } },
+        vault: { encryptedFile: { keyFilePath } },
+      },
+      null,
+      2
+    )
+  );
+  return root;
+}
+
+const SERVER_RUNTIME_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'server.runtime' as const,
+  instanceId: 'default',
+};
+
+async function configureBrowserOriginOnFreshServer(
+  reader: Awaited<ReturnType<typeof signInWithSupplyOperator>>['reader'],
+  running: IsolatedWebStack,
+  options: { readonly allowSignup?: boolean } = {}
+): Promise<void> {
+  const current = await reader.operations['config.read']({ key: SERVER_RUNTIME_KEY });
+  const existingDoc = (current.document ?? { schemaVersion: 1 }) as Record<string, unknown>;
+  const existingServer =
+    existingDoc.server && typeof existingDoc.server === 'object'
+      ? (existingDoc.server as Record<string, unknown>)
+      : {};
+  const nextDoc: Record<string, unknown> = {
+    ...existingDoc,
+    server: {
+      ...existingServer,
+      cors: { origins: [running.webUrl] },
+      publicBaseUrl: running.coreUrl,
+    },
+    ...(options.allowSignup ? { auth: { signup: { enabled: true } } } : {}),
+  };
+  await reader.operations['config.apply']({
+    requestId: randomUUID(),
+    key: SERVER_RUNTIME_KEY,
+    targetGeneration: current.targetGeneration,
+    expectedRevisionId: current.currentRevisionId,
+    text: `${JSON.stringify(nextDoc, null, 2)}\n`,
+    remove: false,
+    reason: 'Trust isolated Playwright web origin on fresh S2 server',
+  });
+}
+
+test('manages providers, keys, routes, persistence across reload, and conflicting saves on a fresh S2 Server', async ({
+  page,
+}) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1280, height: 800 });
-  const counts = { validate: 0, update: 0, reload: 0, vault: 0, login: 0, usage: 0 };
-  trackOperations(page, counts);
+  const retiredCalls: string[] = [];
+  const counts = { validate: 0, apply: 0, bundleApply: 0, vaultSet: 0 };
+  trackOperations(page, retiredCalls, counts);
 
-  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withGateway: true });
+  const dataRoot = await prepareFreshS2ServerRoot();
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, dataRoot });
   const { reader } = await signInWithSupplyOperator(stack, page);
+  await configureBrowserOriginOnFreshServer(reader, stack);
+
+  // Confirm this fresh Server retired legacy file operations.
+  const retiredProbe = await fetch(`${stack.coreUrl}/api/app/operations/runtime.file-list`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}',
+  });
+  expect(retiredProbe.status).toBeGreaterThanOrEqual(400);
+  await retiredProbe.body?.cancel();
+
   await page.goto(stack.webUrl);
   await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
 
   const navigation = page.getByRole('navigation', { name: 'Primary workspace navigation' });
-  await expect(navigation).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Sections', exact: true })).toHaveCount(0);
   await navigation.getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeVisible();
   await expect(page).toHaveURL(/\/settings\/account$/);
 
   const settings = page.getByRole('navigation', { name: 'Settings sections' });
@@ -60,242 +151,294 @@ test('opens Gateway from desktop Settings and edits the seeded route', async ({ 
   await expect(
     page.getByRole('heading', { name: 'Models and providers', exact: true })
   ).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Refresh status', exact: true })).toBeVisible();
-  await expect(page.getByText('Access denied', { exact: true })).toHaveCount(0);
-  await expect(page.getByLabel('Server admin token')).toHaveCount(0);
-  await expect(page.getByRole('combobox', { name: /Tool/ })).toHaveCount(0);
-  await expect(page.getByRole('heading', { name: 'Usage & audit', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Reload configuration/i })).toHaveCount(0);
 
-  await expect(page.getByRole('heading', { name: 'In use', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Providers', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Not set up', exact: true })).toBeVisible();
-  await expect(page.getByText('Default: reasoning', { exact: true })).toBeVisible();
+  // Create a brand-new key-backed Provider in ONE config.apply with initialProviderApiKey (9062).
+  await page.getByText('Add a Provider profile manually', { exact: true }).click();
+  await page.getByRole('textbox', { name: 'Provider id', exact: true }).fill(KEY_PROVIDER_ID);
+  await page
+    .getByRole('textbox', { name: 'Provider display name', exact: true })
+    .fill(KEY_PROVIDER_NAME);
+  await page.getByRole('button', { name: /Provider kind/ }).click();
+  await page.getByRole('listbox').getByRole('option', { name: 'custom', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Vendor', exact: true }).fill('openai');
+  await page
+    .getByRole('textbox', { name: 'Base URL', exact: true })
+    .fill('https://api.example.test/v1');
+  await page.getByRole('textbox', { name: 'Provider models', exact: true }).fill(KEY_NATIVE_MODEL);
+  await page.getByRole('textbox', { name: 'Default model', exact: true }).fill(KEY_NATIVE_MODEL);
+  const initialKeyInput = page.getByLabel('Initial API key');
+  await initialKeyInput.fill(SYNTHETIC_API_KEY);
 
-  const reasoning = page.getByRole('region', { name: 'Reasoning' });
-  await expect(reasoning.getByText('1 Primary', { exact: true })).toBeVisible();
+  const createdKeyProvider = page.waitForResponse(operation('config.apply'));
+  await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
+  const keyProviderResponse = await createdKeyProvider;
+  expect(keyProviderResponse.status()).toBe(200);
+  const keyCreateRequest = keyProviderResponse.request().postDataJSON() as {
+    text?: string;
+    initialProviderApiKey?: string;
+  };
+  expect(keyCreateRequest.initialProviderApiKey).toBe(SYNTHETIC_API_KEY);
+  expect(keyCreateRequest.text ?? '').not.toContain(SYNTHETIC_API_KEY);
+  await expect(initialKeyInput).toHaveValue('');
+  await expect(page.locator('body')).not.toContainText(SYNTHETIC_API_KEY);
+
+  const keyProviderCard = page.getByRole('region', { name: KEY_PROVIDER_NAME, exact: true });
+  await expect(keyProviderCard).toBeVisible();
   await expect(
-    reasoning.getByText('Agent OpenRouter test local · openai/gpt-5.2', { exact: true })
+    keyProviderCard.getByText(`${KEY_PROVIDER_ID} · custom`, { exact: true })
   ).toBeVisible();
-  await expect(reasoning.getByText('available', { exact: true }).first()).toBeVisible();
-  await expect(reasoning.getByText('Strategy: order', { exact: true })).toBeVisible();
-  await expect(
-    reasoning.getByText(
-      'Members are tried in order. If one fails, the next available member is used.',
-      { exact: true }
-    )
-  ).toBeVisible();
-  await expect(reasoning.getByText('Primary: simulator', { exact: true })).toBeHidden();
-  await expect(reasoning.getByRole('button', { name: 'Edit route', exact: true })).toBeVisible();
 
-  const seeded = page.getByRole('region', { name: 'Agent OpenRouter test local' });
-  await expect(
-    seeded.getByText(
-      `Used by: Reasoning (primary), ${STAND_IN_LOGICAL_MODEL.displayName} (primary)`,
-      { exact: true }
-    )
-  ).toBeVisible();
-  await expect(seeded.getByText('agent-openrouter · local', { exact: true })).toBeVisible();
-  await expect(seeded.getByRole('textbox', { name: 'Provider API key' })).toHaveCount(0);
-  await expect(seeded.getByRole('button', { name: 'Remove Provider', exact: true })).toBeVisible();
+  const persistedKeyProviderV1 = await reader.operations['config.read']({
+    key: {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: KEY_PROVIDER_ID,
+    },
+  });
+  expect(JSON.stringify(persistedKeyProviderV1.document)).not.toContain(SYNTHETIC_API_KEY);
+  expect(persistedKeyProviderV1.providerKeyBinding?.state).toBe('active');
+  expect(persistedKeyProviderV1.providerKeyBinding?.materialVersion).toBe(1);
 
-  const direct = page.getByRole('region', { name: 'OpenAI', exact: true });
-  await expect(direct.getByRole('textbox', { name: 'Provider API key' })).toBeVisible();
-  await expect(direct.getByRole('button', { name: 'Save or Replace API key' })).toBeDisabled();
-  // F28 (WEB-UX A4): two locked providers share one Vault alert with one next step.
-  await expect(page.getByText('Vault is locked.', { exact: true })).toHaveCount(1);
-  await expect(page.getByRole('link', { name: 'Open Vault', exact: true })).toHaveCount(1);
-  await expect(page.getByText('Nothing waiting to be set up', { exact: true })).toBeVisible();
-  await expect(
-    page.getByRole('heading', { name: 'Add subscription Provider', exact: true })
-  ).toBeVisible();
-  await expect(
-    page.getByRole('button', { name: 'Add subscription Provider', exact: true })
-  ).toBeDisabled();
+  // Rotate the active key in place via vault.provider-api-key-set (leaves old key working on failure).
+  const rotateKeyInput = keyProviderCard.getByLabel('Provider API key');
+  await rotateKeyInput.fill(SYNTHETIC_ROTATED_KEY);
+  const keySaved = page.waitForResponse(operation('vault.provider-api-key-set'));
+  await keyProviderCard
+    .getByRole('button', { name: 'Save or Replace API key', exact: true })
+    .click();
+  expect((await keySaved).status()).toBe(200);
+  await expect(keyProviderCard.getByText('API key saved.', { exact: true })).toBeVisible();
+  await expect(rotateKeyInput).toHaveValue('');
+  await expect(page.locator('body')).not.toContainText(SYNTHETIC_ROTATED_KEY);
 
-  await page.setViewportSize({ width: 900, height: 800 });
-  await expect(page.getByRole('navigation', { name: 'Settings sections' })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Sections', exact: true })).toHaveCount(0);
-  await expect(
-    page.getByRole('heading', { name: 'Models and providers', exact: true })
-  ).toBeVisible();
-  await expect(reasoning.getByText('Strategy: order', { exact: true })).toBeVisible();
-  await page.setViewportSize({ width: 1280, height: 800 });
+  const persistedKeyProviderV2 = await reader.operations['config.read']({
+    key: {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: KEY_PROVIDER_ID,
+    },
+  });
+  expect(persistedKeyProviderV2.providerKeyBinding?.state).toBe('active');
+  expect(persistedKeyProviderV2.providerKeyBinding?.materialVersion).toBe(2);
 
-  await reasoning.getByRole('button', { name: 'Edit route', exact: true }).click();
+  // Create a new local provider + new model setup atomically through config.bundle-apply.
+  await page.getByRole('textbox', { name: 'Provider id', exact: true }).fill(LOCAL_PROVIDER_ID);
+  await page
+    .getByRole('textbox', { name: 'Provider display name', exact: true })
+    .fill(LOCAL_PROVIDER_NAME);
+  await page.getByRole('button', { name: /Provider kind/ }).click();
+  await page.getByRole('listbox').getByRole('option', { name: 'local', exact: true }).click();
+  await page
+    .getByRole('textbox', { name: 'Base URL', exact: true })
+    .fill('http://127.0.0.1:11434/v1');
+  await page
+    .getByRole('textbox', { name: 'Provider models', exact: true })
+    .fill(FRESH_NATIVE_MODEL);
+  await page.getByRole('textbox', { name: 'Default model', exact: true }).fill(FRESH_NATIVE_MODEL);
+  await page
+    .getByRole('textbox', { name: 'Add to model setup id (optional)', exact: true })
+    .fill(FRESH_MODEL_ID);
+  await page
+    .getByRole('textbox', { name: 'Model setup display name (optional)', exact: true })
+    .fill(FRESH_MODEL_NAME);
+
+  const bundled = page.waitForResponse(operation('config.bundle-apply'));
+  await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
+  const bundleResponse = await bundled;
+  expect(bundleResponse.status()).toBe(200);
+  const bundleBody = ConfigBundleApplyResponseSchema.parse(await bundleResponse.json());
+  expect(bundleBody.results.map((item) => `${item.key.kind}/${item.key.instanceId}`)).toEqual([
+    `provider/${LOCAL_PROVIDER_ID}`,
+    'gateway/default',
+  ]);
+  const bundleRequestText = bundleResponse.request().postData() ?? '';
+  expect(bundleRequestText).not.toContain(SYNTHETIC_API_KEY);
+  expect(bundleRequestText).not.toContain(SYNTHETIC_ROTATED_KEY);
+
+  // Provider and model setup become live immediately without any reload step.
+  const providerCard = page.getByRole('region', { name: LOCAL_PROVIDER_NAME, exact: true });
+  await expect(providerCard).toBeVisible();
+  await expect(
+    providerCard.getByText(`${LOCAL_PROVIDER_ID} · local`, { exact: true })
+  ).toBeVisible();
+  const modelCard = page.getByRole('region', { name: FRESH_MODEL_NAME, exact: true });
+  await expect(modelCard).toBeVisible();
+  await expect(
+    modelCard.getByText(`${LOCAL_PROVIDER_NAME} · ${FRESH_NATIVE_MODEL}`, { exact: true })
+  ).toBeVisible();
+
+  // Edit route strategy on the new model setup through config.validate + config.apply.
+  await modelCard.getByRole('button', { name: 'Edit route', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Edit route' });
   const strategyPicker = dialog.getByRole('button', { name: /Routing strategy/ });
-  await expect(strategyPicker).toContainText('Order');
-  await dialog.getByText('Route source', { exact: true }).click();
-  const draft = dialog.getByRole('textbox', { name: 'Ordered routes JSON', exact: true });
-  await draft.fill('{');
-  await expect(
-    dialog.getByText(
-      'Route list is not an ordered array. Correct the route source, then the member chain can move.',
-      {
-        exact: true,
-      }
-    )
-  ).toBeVisible();
-  const validateBefore = counts.validate;
-  const updateBefore = counts.update;
-  await dialog.getByRole('button', { name: 'Save routes', exact: true }).click();
-  await expect(
-    dialog.getByText(
-      'Configuration save failed. Inspect the owning configuration or account and retry explicitly.',
-      { exact: true }
-    )
-  ).toBeVisible();
-  expect(counts.validate).toBe(validateBefore);
-  expect(counts.update).toBe(updateBefore);
-  expect(counts.reload).toBe(0);
-
-  await draft.fill(SEEDED_ROUTE);
   await strategyPicker.click();
   await page.getByRole('listbox').getByRole('option', { name: 'Manual', exact: true }).click();
   await expect(strategyPicker).toContainText('Manual');
-  const prior = await reader.operations['runtime.file-read']({ id: 'gateway.jsonc' });
-  const validated = page.waitForResponse(operation('runtime.validate'));
-  const updated = page.waitForResponse(operation('runtime.file-update'));
+
+  const validated = page.waitForResponse(operation('config.validate'));
+  const applied = page.waitForResponse(operation('config.apply'));
   await dialog.getByRole('button', { name: 'Save routes', exact: true }).click();
-  const validateResponse = await validated;
-  const updateResponse = await updated;
-  expect(validateResponse.status()).toBe(200);
-  expect(updateResponse.status()).toBe(200);
-  expect(fileIds(validateResponse)).toEqual(['gateway.jsonc']);
-  expect(wroteStrategyManual(updateResponse)).toBe(true);
-  const update = updateResponse.request().postDataJSON();
-  expect(prior.file.revision).toBe(update.expectedRevision);
-  const saved = RuntimeConfigFileWriteResponseSchema.parse(await updateResponse.json());
-  expect(saved.file.revision).toBeTruthy();
-  expect(saved.file.revision).not.toBe(prior.file.revision);
-  const persisted = await reader.operations['runtime.file-read']({ id: update.id });
-  expect(persisted.file.revision).toBe(saved.file.revision);
-  await expect(dialog.getByRole('status').filter({ hasText: 'Persisted revision:' })).toHaveText(
-    `Persisted revision: ${saved.file.revision}`
-  );
-  await expect(
-    dialog.getByText(
-      'Persisting routes does not apply them. Use Reload configuration to apply them.',
-      { exact: true }
-    )
-  ).toBeVisible();
-  await expect(reasoning.getByText('Strategy: order', { exact: true })).toBeVisible();
-  expect(counts.reload).toBe(0);
-
-  const reloaded = page.waitForResponse(operation('runtime.reload'));
-  await dialog.getByRole('button', { name: 'Reload configuration', exact: true }).click();
-  expect((await reloaded).status()).toBe(200);
+  expect((await validated).status()).toBe(200);
+  const applyResponse = await applied;
+  expect(applyResponse.status()).toBe(200);
+  const appliedGateway = ConfigApplyResponseSchema.parse(await applyResponse.json());
+  await expect(dialog.getByText(`Saved revision: ${appliedGateway.revisionId}`)).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-  await expect(reasoning.getByText('Strategy: manual', { exact: true })).toBeVisible();
-  await expect(
-    reasoning.getByText(
-      'Only the selected member is used. Other members at this layer stay dormant.',
-      { exact: true }
-    )
-  ).toBeVisible();
-  await expect(reasoning.getByText('Strategy: order', { exact: true })).toHaveCount(0);
+  await expect(modelCard.getByText('Strategy: manual', { exact: true })).toBeVisible();
 
-  await page.getByText('Add a Provider profile manually', { exact: true }).click();
-  await page.getByRole('textbox', { name: 'Provider id', exact: true }).fill(LOCAL_PROFILE_ID);
-  await page
-    .getByRole('textbox', { name: 'Provider display name', exact: true })
-    .fill(LOCAL_PROFILE_NAME);
-  await page.getByRole('button', { name: /Provider kind/ }).click();
-  await page.getByRole('listbox').getByRole('option', { name: 'local', exact: true }).click();
-  await page.getByRole('textbox', { name: 'Provider models', exact: true }).fill(LOCAL_MODEL);
-  await page.getByRole('textbox', { name: 'Default model', exact: true }).fill(LOCAL_MODEL);
-  const created = page.waitForResponse(operation('runtime.file-create'));
-  await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
-  const createResponse = await created;
-  expect(createResponse.status()).toBe(200);
-  expect(createdLocalProfile(createResponse)).toBe(true);
-  const create = createResponse.request().postDataJSON();
-  const createdProfile = RuntimeConfigFileWriteResponseSchema.parse(await createResponse.json());
-  expect(createdProfile.file.id).toBe(create.id);
-  expect(createdProfile.file.revision).toBeTruthy();
-  await expect(page.getByText(/Provider persisted revision:/)).toContainText(
-    `Provider persisted revision: ${createdProfile.file.revision}`
+  // Reload the page and confirm both providers, model setup, and manual strategy persist.
+  await page.reload();
+  await expect(page.getByRole('region', { name: KEY_PROVIDER_NAME, exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: LOCAL_PROVIDER_NAME, exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole('region', { name: FRESH_MODEL_NAME, exact: true })
+      .getByText('Strategy: manual', { exact: true })
+  ).toBeVisible();
+
+  // Open Settings -> Configuration and verify flat scope list, schema notice, and conflicting save.
+  await settings.getByRole('button', { name: 'Configuration', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/configuration$/);
+  await expect(page.getByRole('heading', { name: 'Configuration', exact: true })).toBeVisible();
+  await expect(page.getByRole('treegrid')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Server runtime', exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: `Provider · ${KEY_PROVIDER_ID}`, exact: true })
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: `Provider · ${LOCAL_PROVIDER_ID}`, exact: true })
+  ).toBeVisible();
+
+  const editor = page.getByRole('textbox', { name: 'Server runtime source', exact: true });
+  await expect(editor).toBeVisible();
+  const initialText = await editor.inputValue();
+  const browserDraft = JSON.stringify(
+    {
+      ...(JSON.parse(initialText) as Record<string, unknown>),
+      workDataCapture: { value: 'off' },
+    },
+    null,
+    2
   );
-  const checkActiveProviders = async () => {
-    const diagnostics = await reader.operations['diagnostics.app']({});
-    const profiles = diagnostics.providers.registry.map((profile) => profile.id);
-    expect(profiles).toContain('agent-openrouter');
-    expect(profiles).not.toContain(LOCAL_PROFILE_ID);
+  await editor.fill(browserDraft);
+
+  // Concurrent administrator publishes a newer revision before the browser saves.
+  const currentServer = await reader.operations['config.read']({ key: SERVER_RUNTIME_KEY });
+  const concurrentDoc = {
+    ...(currentServer.document ?? { schemaVersion: 1 }),
+    auth: { signup: { enabled: true } },
   };
-  await checkActiveProviders();
-  await expect(page.getByRole('region', { name: LOCAL_PROFILE_NAME })).toHaveCount(0);
+  const concurrentSaved = await reader.operations['config.apply']({
+    requestId: randomUUID(),
+    key: SERVER_RUNTIME_KEY,
+    targetGeneration: currentServer.targetGeneration,
+    expectedRevisionId: currentServer.currentRevisionId,
+    text: `${JSON.stringify(concurrentDoc, null, 2)}\n`,
+    remove: false,
+    reason: 'Concurrent test update to trigger conflict',
+  });
 
-  const existing = await reader.operations['runtime.file-read']({
-    id: 'providers/agent-openrouter.provider.jsonc',
+  const conflictResponse = page.waitForResponse(operation('config.apply'));
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  expect((await conflictResponse).status()).toBe(409);
+  await expect(page.getByText('This setting changed. Your edits are still here.')).toBeVisible();
+  await expect(editor).toHaveValue(browserDraft);
+  await expect(page.getByRole('button', { name: 'Save settings', exact: true })).toBeDisabled();
+
+  await page.getByRole('button', { name: 'Reload setting', exact: true }).click();
+  await expect(page.getByText(`Latest revision: ${concurrentSaved.revisionId}`)).toBeVisible();
+  await expect(editor).toHaveValue(browserDraft);
+  await page.getByRole('button', { name: 'Discard edits and use latest', exact: true }).click();
+  await expect(editor).toContainText('"enabled": true');
+
+  // Inspect Schema reference disclosure and Agent outside-systems confirmation panel.
+  await page.getByRole('button', { name: 'Show schema', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Hide schema', exact: true })).toHaveAttribute(
+    'aria-expanded',
+    'true'
+  );
+
+  const agentButton = page.getByRole('button', { name: /^Agent · / }).first();
+  if ((await agentButton.count()) > 0) {
+    await agentButton.click();
+    await expect(page.getByText(/^Outside systems for /)).toBeVisible();
+  }
+
+  // Return to Models and providers and remove the created key-backed provider with expectedProviderKey.
+  await settings.getByRole('button', { name: 'Models and providers', exact: true }).click();
+  const providerToRemove = page.getByRole('region', {
+    name: KEY_PROVIDER_NAME,
+    exact: true,
   });
-  let removalConfirmed = false;
-  page.once('dialog', (dialogEvent) => {
-    removalConfirmed = dialogEvent
-      .message()
-      .startsWith('Remove Provider Agent OpenRouter test local?');
-    void dialogEvent.accept();
+  await expect(providerToRemove).toBeVisible();
+  page.once('dialog', (confirmDialog) => {
+    expect(confirmDialog.message()).toContain(`Remove Provider ${KEY_PROVIDER_NAME}?`);
+    void confirmDialog.accept();
   });
-  const removed = page.waitForResponse(operation('runtime.file-delete'));
-  await seeded.getByRole('button', { name: 'Remove Provider', exact: true }).click();
+  const removed = page.waitForResponse(operation('config.apply'));
+  await providerToRemove.getByRole('button', { name: 'Remove Provider', exact: true }).click();
   const removeResponse = await removed;
-  expect(removeResponse.status()).toBe(204);
-  expect(removalConfirmed).toBe(true);
-  expect(removedSeededProfile(removeResponse)).toBe(true);
-  const remove = removeResponse.request().postDataJSON();
-  expect(existing.file.revision).toBe(remove.expectedRevision);
-  await expect(seeded.getByText(/Profile removed from persisted configuration/)).toBeVisible();
-  const inventory = await reader.operations['runtime.file-list']({});
-  expect(inventory.files.some((file) => file.id === remove.id && file.exists)).toBe(false);
-  expect(inventory.files.find((file) => file.id === create.id)).toMatchObject({
-    exists: true,
-    revision: createdProfile.file.revision,
-  });
-  await checkActiveProviders();
-  await expect(reasoning.getByText('Strategy: manual', { exact: true })).toBeVisible();
-  await expect(
-    seeded.getByText(
-      `Used by: Reasoning (primary), ${STAND_IN_LOGICAL_MODEL.displayName} (primary)`,
-      { exact: true }
-    )
-  ).toBeVisible();
+  expect(removeResponse.status()).toBe(200);
+  const removeRequest = removeResponse.request().postDataJSON() as {
+    remove?: boolean;
+    expectedProviderKey?: { state?: string };
+  };
+  expect(removeRequest.remove).toBe(true);
+  expect(removeRequest.expectedProviderKey?.state).toBe('active');
+  const removeBody = ConfigApplyResponseSchema.parse(await removeResponse.json());
+  expect(removeBody.removed).toBe(true);
+  expect(removeBody.externalErasure?.status).toBe('confirmed');
 
-  expect(counts.validate).toBe(1);
-  expect(counts.update).toBe(1);
-  expect(counts.reload).toBe(1);
-  expect(counts.vault).toBe(0);
-  expect(counts.login).toBe(0);
-  expect(counts.usage).toBe(0);
-
-  await page.getByRole('button', { name: 'Back to app', exact: true }).click();
-  await expect(
-    page.getByRole('navigation', { name: 'Primary workspace navigation' })
-  ).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Sections', exact: true })).toHaveCount(0);
-  await page
-    .getByRole('navigation', { name: 'Primary workspace navigation' })
-    .getByRole('button', { name: 'Settings', exact: true })
-    .click();
-  await page
-    .getByRole('navigation', { name: 'Settings sections' })
-    .getByRole('button', { name: 'Models and providers', exact: true })
-    .click();
-  await expect(page).toHaveURL(/\/settings\/gateway$/);
-  await expect(
-    page.getByRole('region', { name: 'Reasoning' }).getByText('Strategy: manual', { exact: true })
-  ).toBeVisible();
-  await expect(page.getByText('Access denied', { exact: true })).toHaveCount(0);
-  expect(counts.vault).toBe(0);
-  expect(counts.login).toBe(0);
-  expect(counts.usage).toBe(0);
+  expect(retiredCalls).toEqual([]);
+  expect(counts.bundleApply).toBe(1);
+  expect(counts.vaultSet).toBe(1);
+  expect(counts.validate).toBeGreaterThanOrEqual(1);
+  expect(counts.apply).toBeGreaterThanOrEqual(2);
 });
 
-// A-POL-60: a signed-in person without administrator authority cannot remove a Provider.
-test('only a signed-in administrator can manage supply from the browser', async ({ page }) => {
-  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withGateway: true });
-  const { reader } = await signInWithSupplyOperator(stack, page);
-  const id = 'providers/agent-openrouter.provider.jsonc';
-  const { file } = await reader.operations['runtime.file-read']({ id });
-  expect(file.revision).toBeTruthy();
+// A-POL-60: a signed-in person without administrator authority cannot remove a Provider via config.apply.
+test('only a signed-in administrator can remove standing configuration from the browser', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const dataRoot = await prepareFreshS2ServerRoot();
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, dataRoot });
+  const { client, reader } = await signInWithSupplyOperator(stack, page);
+
+  // Trust the Web origin and enable signup so a non-admin member can sign up, then create one provider to protect.
+  await configureBrowserOriginOnFreshServer(reader, stack, { allowSignup: true });
+
+  const providerKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider' as const,
+    instanceId: 'protected-local',
+  };
+  const existingProvider = await reader.operations['config.read']({ key: providerKey });
+  const created = await client.operations['config.apply']({
+    requestId: randomUUID(),
+    key: providerKey,
+    targetGeneration: existingProvider.targetGeneration,
+    expectedRevisionId: existingProvider.currentRevisionId,
+    text: `${JSON.stringify(
+      {
+        schemaVersion: 2,
+        id: 'protected-local',
+        displayName: 'Protected Local',
+        kind: 'local',
+        models: ['local-a'],
+        defaultModel: 'local-a',
+        credentialSource: { kind: 'none' },
+      },
+      null,
+      2
+    )}\n`,
+    remove: false,
+    reason: 'Seed provider for A-POL-60 check',
+  });
 
   await page.context().clearCookies();
   const signup = await page.request.post(`${stack.coreUrl}/api/auth/sign-up/email`, {
@@ -305,9 +448,10 @@ test('only a signed-in administrator can manage supply from the browser', async 
   expect(signup.status()).toBe(200);
   await page.goto(stack.webUrl);
   await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
+
   const status = await page.evaluate(
     async (input) => {
-      const response = await fetch('/api/app/operations/runtime.file-delete', {
+      const response = await fetch('/api/app/operations/config.apply', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -317,39 +461,75 @@ test('only a signed-in administrator can manage supply from the browser', async 
       });
       return response.status;
     },
-    { id, kind: 'provider', expectedRevision: file.revision }
+    {
+      requestId: randomUUID(),
+      key: providerKey,
+      targetGeneration: existingProvider.targetGeneration,
+      expectedRevisionId: created.revisionId,
+      text: null,
+      remove: true,
+      reason: 'Unauthorized removal attempt',
+    }
   );
   expect(status).toBe(403);
-  const after = await reader.operations['runtime.file-read']({ id });
-  expect(after.file.revision).toBe(file.revision);
-  const active = await reader.operations['diagnostics.app']({});
-  expect(active.providers.registry.some((profile) => profile.id === 'agent-openrouter')).toBe(true);
+
+  const after = await reader.operations['config.read']({ key: providerKey });
+  expect(after.currentRevisionId).toBe(created.revisionId);
+  expect(after.selectedRevision?.removed).toBe(false);
+});
+
+// FINDING (S2 11d73d21): stays red until S2 adds `connectors` + `openkit.agent-connectors.v1` to AgentConfigV2Schema and agentKindDescriptor.
+test('confirms and saves an Agent outside-systems selection on a fresh S2 Server', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const dataRoot = await prepareFreshS2ServerRoot();
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, dataRoot });
+  const { reader } = await signInWithSupplyOperator(stack, page);
+  await configureBrowserOriginOnFreshServer(reader, stack);
+
+  await page.goto(stack.webUrl);
+  await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible();
+  const navigation = page.getByRole('navigation', { name: 'Primary workspace navigation' });
+  await navigation.getByRole('button', { name: 'Settings', exact: true }).click();
+  const settings = page.getByRole('navigation', { name: 'Settings sections' });
+  await settings.getByRole('button', { name: 'Configuration', exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/configuration$/);
+
+  const agentButton = page.getByRole('button', { name: /^Agent · / }).first();
+  await expect(agentButton).toBeVisible();
+  await agentButton.click();
+  await expect(page.getByText(/^Outside systems for /)).toBeVisible();
+
+  await page.getByRole('button', { name: 'Confirm no systems', exact: true }).click();
+  const validated = page.waitForResponse(operation('config.validate'));
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  const validateBody = (await (await validated).json()) as { valid?: boolean; errors?: string[] };
+  expect(
+    validateBody.valid,
+    `Agent connectors validation failed: ${validateBody.errors?.join('; ')}`
+  ).toBe(true);
+  await expect(page.getByText('Configuration saved', { exact: true })).toBeVisible();
 });
 
 function trackOperations(
   page: Page,
-  counts: {
-    validate: number;
-    update: number;
-    reload: number;
-    vault: number;
-    login: number;
-    usage: number;
-  }
+  retiredCalls: string[],
+  counts: { validate: number; apply: number; bundleApply: number; vaultSet: number }
 ): void {
   page.on('request', (request) => {
     if (request.method() !== 'POST') return;
     const name = operationName(request.url());
-    if (name === 'vault.provider-api-key-set') counts.vault += 1;
-    if (name === 'provider-subscription.login-start') counts.login += 1;
-    if (name === 'usage.read') counts.usage += 1;
+    if (RETIRED_OPERATIONS.has(name)) retiredCalls.push(name);
   });
   page.on('response', (response) => {
     if (response.request().method() !== 'POST' || response.status() !== 200) return;
     const name = operationName(response.url());
-    if (name === 'runtime.validate') counts.validate += 1;
-    if (name === 'runtime.file-update') counts.update += 1;
-    if (name === 'runtime.reload') counts.reload += 1;
+    if (name === 'config.validate') counts.validate += 1;
+    if (name === 'config.apply') counts.apply += 1;
+    if (name === 'config.bundle-apply') counts.bundleApply += 1;
+    if (name === 'vault.provider-api-key-set') counts.vaultSet += 1;
   });
 }
 
@@ -360,57 +540,4 @@ function operation(name: string): (response: Response) => boolean {
 
 function operationName(url: string): string {
   return new URL(url).pathname.split('/').pop() ?? '';
-}
-
-function fileIds(response: Response): string[] {
-  const body = response.request().postDataJSON() as { files?: Array<{ id?: string }> };
-  return (body.files ?? []).map((file) => file.id ?? '');
-}
-
-function wroteStrategyManual(response: Response): boolean {
-  const body = response.request().postDataJSON() as {
-    id?: string;
-    kind?: string;
-    content?: string;
-  };
-  return (
-    body.id === 'gateway.jsonc' &&
-    body.kind === 'gateway' &&
-    typeof body.content === 'string' &&
-    /"strategy"\s*:\s*"manual"/.test(body.content) &&
-    !body.content.includes('autoFailover') &&
-    !body.content.includes('secretRef') &&
-    !body.content.includes('vault://')
-  );
-}
-
-function createdLocalProfile(response: Response): boolean {
-  const body = response.request().postDataJSON() as {
-    id?: string;
-    kind?: string;
-    content?: string;
-  };
-  return (
-    body.id === `providers/${LOCAL_PROFILE_ID}.provider.jsonc` &&
-    body.kind === 'provider' &&
-    typeof body.content === 'string' &&
-    body.content.includes('"schemaVersion": 1') &&
-    body.content.includes('"kind": "local"') &&
-    !body.content.includes('secretRef') &&
-    !body.content.includes('vault://')
-  );
-}
-
-function removedSeededProfile(response: Response): boolean {
-  const body = response.request().postDataJSON() as {
-    id?: string;
-    kind?: string;
-    expectedRevision?: string;
-  };
-  return (
-    body.id === 'providers/agent-openrouter.provider.jsonc' &&
-    body.kind === 'provider' &&
-    typeof body.expectedRevision === 'string' &&
-    body.expectedRevision.length > 0
-  );
 }

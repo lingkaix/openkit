@@ -82,7 +82,6 @@ const CANDIDATE_PAYLOAD = {
   authoredCandidate: AUTHORED_CANDIDATE,
   configuration: {
     expectedRevision: CONFIG_REVISION,
-    fileId: 'agents/codex.agent.jsonc',
   },
   image: {
     digest: `sha256:${'f'.repeat(64)}`,
@@ -273,8 +272,11 @@ function makeClient(
     operations: {
       'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
       ...app,
-      'runtime.file-list': vi.fn().mockResolvedValue({ files: [] }),
-      'runtime.file-read': vi.fn(),
+      'config.list': vi.fn().mockResolvedValue({
+        targetGeneration: `sha256:${'0'.repeat(64)}`,
+        items: [],
+      }),
+      'config.read': vi.fn(),
       ...operations,
       'thread.list': vi.fn().mockResolvedValue({ items: [] }),
       'thread.read': vi
@@ -936,9 +938,7 @@ describe('Administration', () => {
                     disposition,
                   },
                 ],
-          configuration: established
-            ? { fileId: candidatePayload.configuration.fileId, revision: CONFIG_REVISION }
-            : null,
+          configuration: established ? { revision: CONFIG_REVISION } : null,
           replaceNow: candidatePayload.replaceNow,
           requestId: input.requestId,
           resolvedCandidate: RESOLVED_CANDIDATE,
@@ -1078,7 +1078,6 @@ describe('Administration', () => {
               affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
               configuration: {
                 expectedRevision: CONFIG_REVISION,
-                fileId: 'agents/codex.agent.jsonc',
               },
               replaceNow: {
                 prompt: 'Continue from the retained files with the prepared environment.',
@@ -1092,7 +1091,6 @@ describe('Administration', () => {
             authoredCandidate: AUTHORED_CANDIDATE,
             configuration: {
               expectedRevision: CONFIG_REVISION,
-              fileId: 'agents/codex.agent.jsonc',
             },
             image: CANDIDATE_PAYLOAD.image,
             preparedAt: TIMESTAMP,
@@ -1134,16 +1132,26 @@ describe('Administration', () => {
         ),
       },
       {
-        'runtime.file-read': vi.fn().mockResolvedValue({
-          file: {
-            exists: true,
-            id: 'agents/codex.agent.jsonc',
-            kind: 'agent',
-            path: 'agents/codex.agent.jsonc',
-            revision: CONFIG_REVISION,
-            updatedAt: TIMESTAMP,
+        'config.read': vi.fn().mockResolvedValue({
+          key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          currentRevisionId: CONFIG_REVISION,
+          selectedRevision: {
+            key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
+            revisionId: CONFIG_REVISION,
+            predecessorId: null,
+            documentDigest: CONFIG_REVISION,
+            documentVersion: 2,
+            schemaVersion: 2,
+            origin: 'publication',
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_1',
+            auditEventId: 'aud_1',
+            reason: null,
           },
-          content: JSON.stringify({
+          document: {
+            schemaVersion: 2,
             id: 'codex',
             runtime: {
               image: {
@@ -1152,17 +1160,24 @@ describe('Administration', () => {
                 ref: `sha256:${'f'.repeat(64)}`,
               },
             },
-          }),
+          },
         }),
-        'runtime.file-list': vi.fn().mockResolvedValue({
-          files: [
+        'config.list': vi.fn().mockResolvedValue({
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          items: [
             {
-              exists: true,
-              id: 'agents/codex.agent.jsonc',
-              kind: 'agent',
-              path: 'agents/codex.agent.jsonc',
-              revision: CONFIG_REVISION,
-              updatedAt: TIMESTAMP,
+              key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
+              revisionId: CONFIG_REVISION,
+              predecessorId: null,
+              documentDigest: CONFIG_REVISION,
+              documentVersion: 2,
+              schemaVersion: 2,
+              origin: 'publication',
+              removed: false,
+              publishedAt: TIMESTAMP,
+              decisionId: 'dec_1',
+              auditEventId: 'aud_1',
+              reason: null,
             },
           ],
         }),
@@ -1187,7 +1202,6 @@ describe('Administration', () => {
       administrationThreadId: ADMIN_THREAD.id,
       configuration: {
         expectedRevision: CONFIG_REVISION,
-        fileId: 'agents/codex.agent.jsonc',
       },
       declaration: {
         kind: 'reference',
@@ -1207,13 +1221,24 @@ describe('Administration', () => {
 
   describe('preparing the same Worker environment again', () => {
     const secondTurnId = 'tu_00000000-0000-71df-9e29-90f5b5578e47';
-    const file = {
-      exists: true,
-      id: AUTHORED_PAYLOAD.configuration.fileId,
-      kind: 'agent',
-      path: AUTHORED_PAYLOAD.configuration.fileId,
-      revision: CONFIG_REVISION,
-      updatedAt: TIMESTAMP,
+    const agentSummary = {
+      key: {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent' as const,
+        instanceId: 'codex',
+      },
+      revisionId: CONFIG_REVISION,
+      predecessorId: null,
+      documentDigest: CONFIG_REVISION,
+      documentVersion: 2,
+      schemaVersion: 2,
+      origin: 'publication' as const,
+      removed: false,
+      publishedAt: TIMESTAMP,
+      decisionId: 'dec_1',
+      auditEventId: 'aud_1',
+      reason: null,
     };
     const firstTurn = {
       id: AUTHORED_ITEM.turnId,
@@ -1256,13 +1281,20 @@ describe('Administration', () => {
             body: JSON.stringify({ ...AUTHORED_PAYLOAD, affectedStorage: [], replaceNow: null }),
           },
         })),
-        'runtime.file-list': vi.fn().mockResolvedValue({ files: [file] }),
-        'runtime.file-read': vi.fn().mockResolvedValue({
-          file,
-          content: JSON.stringify({
+        'config.list': vi.fn().mockResolvedValue({
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          items: [agentSummary],
+        }),
+        'config.read': vi.fn().mockResolvedValue({
+          key: agentSummary.key,
+          targetGeneration: `sha256:${'0'.repeat(64)}`,
+          currentRevisionId: CONFIG_REVISION,
+          selectedRevision: agentSummary,
+          document: {
+            schemaVersion: 2,
             id: 'codex',
             runtime: { image: AUTHORED_PAYLOAD.declaration },
-          }),
+          },
         }),
       });
       const { queryClient } = renderScreen(client);

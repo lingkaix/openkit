@@ -39,7 +39,7 @@ function renderAccount(options?: {
     'credential.revoke': vi.fn().mockResolvedValue({ status: 'revoked' }),
     'vault.status': vi.fn().mockRejectedValue(DENIED),
     'token.my-admin-list': vi.fn().mockResolvedValue({ items: [] }),
-    'runtime.file-list': vi.fn().mockRejectedValue(DENIED),
+    'config.list': vi.fn().mockRejectedValue(DENIED),
     'provider-subscription.provider-list': vi.fn().mockRejectedValue(DENIED),
   };
   const email = {

@@ -109,6 +109,36 @@ describe('Gateway model anchor', () => {
 });
 
 const voice = { id: 'voice', providerProfileId: 'speech', providerModel: 'whisper-1' };
+const GATEWAY_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'gateway' as const,
+  instanceId: 'default',
+};
+const GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
+
+function gatewayRead(revisionId: string, document: Record<string, unknown>) {
+  return {
+    key: GATEWAY_KEY,
+    targetGeneration: GEN,
+    currentRevisionId: revisionId,
+    selectedRevision: {
+      key: GATEWAY_KEY,
+      revisionId,
+      predecessorId: null,
+      documentDigest: revisionId,
+      documentVersion: 1,
+      schemaVersion: 1,
+      origin: 'publication' as const,
+      removed: false,
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      decisionId: 'dec_1',
+      auditEventId: 'aud_1',
+      reason: null,
+    },
+    document,
+  };
+}
 
 it.each([
   { name: 'absent', transcription: undefined, count: 0 },
@@ -117,14 +147,12 @@ it.each([
 ])('opens the transcription editor with $name', async ({ transcription, count }) => {
   const client = {
     operations: {
-      'runtime.file-read': async () => ({
-        content: JSON.stringify({
+      'config.read': async () =>
+        gatewayRead('sha256:1111111111111111111111111111111111111111111111111111111111111111', {
           schemaVersion: 1,
-          requiredFeatures: ['gateway.routing.v1'],
-          transcription,
+          requiredFeatures: ['openkit.gateway-routing.v1'],
+          ...(transcription !== undefined ? { transcription } : {}),
         }),
-        file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'one' },
-      }),
     },
   } as unknown as CoreClient;
   renderGateway('/settings/gateway', client);
@@ -142,25 +170,22 @@ it.each([
 
 it('withholds Save when a reloaded source has transcription without routes', async () => {
   const user = userEvent.setup();
-  let source = {
-    file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'one' },
-    content: JSON.stringify({ schemaVersion: 1, requiredFeatures: ['gateway.routing.v1'] }),
-  };
+  let source = gatewayRead(
+    'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+    { schemaVersion: 1, requiredFeatures: ['openkit.gateway-routing.v1'] }
+  );
   const client = {
-    operations: { 'runtime.file-read': async () => source },
+    operations: { 'config.read': async () => source },
   } as unknown as CoreClient;
   renderGateway('/settings/gateway', client);
   await user.click(screen.getByRole('button', { name: 'Edit transcription chain' }));
   const save = { name: 'Save transcription chain' };
   expect(await screen.findByRole('button', save)).toBeEnabled();
-  source = {
-    file: { id: 'gateway.jsonc', kind: 'gateway', revision: 'two' },
-    content: JSON.stringify({
-      schemaVersion: 1,
-      requiredFeatures: ['gateway.routing.v1'],
-      transcription: voice,
-    }),
-  };
+  source = gatewayRead('sha256:2222222222222222222222222222222222222222222222222222222222222222', {
+    schemaVersion: 1,
+    requiredFeatures: ['openkit.gateway-routing.v1'],
+    transcription: voice,
+  });
   await user.click(screen.getByRole('button', { name: 'Reload source revision' }));
   expect(await screen.findByText(/Authored source is invalid/)).toBeVisible();
   expect(screen.queryByRole('button', save)).not.toBeInTheDocument();

@@ -4,7 +4,7 @@ import {
   type ProviderSubscriptionResetResponse,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -25,6 +25,15 @@ import {
   useObservedQueries,
   useObservedQuery,
 } from '../../primitives';
+import {
+  ActivationNotices,
+  applyConfigBundle,
+  type ConfigExtensionWarning,
+  type ConfigFieldHorizon,
+  createConfigRequestId,
+  isConfigUnknownOutcome,
+  serverConfigKey,
+} from './config-draft';
 import {
   type ConnectedAppCodexHeldReason,
   type ConnectedAppProviderRow,
@@ -47,7 +56,6 @@ import {
   ProviderHeader,
   ProviderWriteFeedback,
   type ProviderWriteRefusal,
-  SaveDiagnostics,
   usedByLabels,
 } from './GatewayConfiguration';
 import { projectSafeValue, providerSubscriptionAccountStatusLabel } from './secret-safe';
@@ -231,7 +239,10 @@ export function AiInterfaceScreen() {
       queryKey: [...settingsKeys.aiInterface, 'diagnostics'],
     });
     void queryClient.invalidateQueries({
-      queryKey: [...settingsKeys.aiInterface, 'server'],
+      queryKey: [...settingsKeys.aiInterface, 'source'],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: [...settingsKeys.aiInterface, 'provider-source'],
     });
   }, [queryClient]);
   const slotNames = Object.fromEntries(
@@ -440,14 +451,7 @@ export function AiInterfaceScreen() {
           onAccessDenied={(providerId, slot) => setQuotaAccessDenied({ providerId, slot })}
         />
       ) : null}
-      {showPiles && diagnosticsData ? (
-        <GatewayActivation
-          client={client}
-          disconnected={disconnected}
-          diagnostics={diagnosticsData}
-          onChanged={onProfilesChanged}
-        />
-      ) : null}
+      {showPiles && diagnosticsData ? <GatewayActivation diagnostics={diagnosticsData} /> : null}
     </Page>
   );
 }
@@ -1746,7 +1750,7 @@ function ProviderProfiles({
         Providers
       </h2>
       <p className="text-sm text-fg-muted">
-        Active server state. Provider registry changes require restart.
+        Active server state. Changes take effect according to the reported activation horizon.
       </p>
       {profiles.length === 0 ? (
         <EmptyState
@@ -1833,7 +1837,7 @@ export function dependencyMessage(error: unknown, dependency: string): string {
       : `Couldn't load ${dependency}.`;
 }
 
-/** Creates one provider profile document through runtime-config createFile. */
+/** Creates one Provider v2 standing configuration (optionally bundled with a Gateway model route). */
 function ProviderProfileForm({
   client,
   disconnected,
@@ -1855,8 +1859,12 @@ function ProviderProfileForm({
   const [baseUrl, setBaseUrl] = useState('');
   const [models, setModels] = useState('');
   const [defaultModel, setDefaultModel] = useState('');
+  const [initialApiKey, setInitialApiKey] = useState('');
   const [oauthAccountKey, setOauthAccountKey] = useState<string | null>(null);
+  const [routeModelId, setRouteModelId] = useState('');
+  const [routeDisplayName, setRouteDisplayName] = useState('');
   const providerIdValid = ProviderApiKeyProfileIdSchema.safeParse(id.trim()).success;
+  const needsInitialKey = kind === 'direct' || kind === 'llm-gateway' || kind === 'custom';
   const oauthSlots = accounts.flatMap((provider) =>
     provider.accounts.map((account) => ({
       id: `${provider.subscriptionProviderId}:${account.accountSlotId}`,
@@ -1866,18 +1874,33 @@ function ProviderProfileForm({
     }))
   );
   const create = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (): Promise<{
+      revisionId: string | null;
+      horizons: readonly ConfigFieldHorizon[];
+      warnings: readonly ConfigExtensionWarning[];
+    }> => {
       const providerId = id.trim();
+      const submittedKey = initialApiKey.trim();
       const modelList = models
         .split(/[,\n]/)
         .map((model) => model.trim())
         .filter(Boolean);
+      const selectedDefault = defaultModel.trim();
+      let credentialSource:
+        | { kind: 'none' }
+        | { kind: 'vault-key'; secretRef: string }
+        | {
+            kind: 'subscription';
+            subscriptionProviderId: SubscriptionProviderId;
+            accountSlotId: string;
+          };
       const profile: Record<string, unknown> = {
+        schemaVersion: 2,
         id: providerId,
         displayName: displayName.trim(),
         kind,
         models: modelList,
-        defaultModel: defaultModel.trim(),
+        defaultModel: selectedDefault,
       };
       if (kind === 'oauth') {
         const selected = oauthSlots.find((slot) => slot.id === oauthAccountKey);
@@ -1885,26 +1908,128 @@ function ProviderProfileForm({
           throw new Error('Select an existing subscription account slot.');
         }
         profile.vendor = OAUTH_VENDORS[selected.subscriptionProviderId];
-        profile.extensions = {
-          openkit: {
-            subscriptionAccount: { accountSlotId: selected.accountSlotId },
-          },
+        credentialSource = {
+          kind: 'subscription',
+          subscriptionProviderId: selected.subscriptionProviderId,
+          accountSlotId: selected.accountSlotId,
         };
       } else {
         if (vendor.trim()) profile.vendor = vendor.trim();
         if (baseUrl.trim()) profile.baseUrl = baseUrl.trim();
-        if (kind === 'direct' || kind === 'llm-gateway' || kind === 'custom') {
+        if (needsInitialKey) {
+          if (!submittedKey) {
+            throw new Error('Enter an initial API key for this provider.');
+          }
           if (vaultCandidate.current?.providerId !== providerId)
             vaultCandidate.current = { providerId, referenceId: allocateEntityId('vault') };
-          profile.secretRef = `vault://${vaultCandidate.current.referenceId}`;
+          credentialSource = {
+            kind: 'vault-key',
+            secretRef: `vault://${vaultCandidate.current.referenceId}`,
+          };
+        } else {
+          credentialSource = { kind: 'none' };
         }
       }
-      const content = `${JSON.stringify(writeRetainedV1(profile), null, 2)}\n`;
-      return client.operations['runtime.file-create']({
-        id: `providers/${providerId}.provider.jsonc`,
-        kind: 'provider',
-        content,
+      profile.credentialSource = credentialSource;
+      const providerKey = serverConfigKey('provider', providerId);
+      const existingProvider = await client.operations['config.read']({ key: providerKey });
+      if (existingProvider.selectedRevision && !existingProvider.selectedRevision.removed) {
+        throw new ApiCallError(409, `Provider "${providerId}" already exists.`, {
+          code: 'config_revision_conflict',
+        });
+      }
+      if (needsInitialKey && existingProvider.currentRevisionId !== null) {
+        throw new ApiCallError(
+          409,
+          `Provider "${providerId}" was previously removed. Choose a new provider id to create a key-backed provider.`,
+          { code: 'config_revision_conflict' }
+        );
+      }
+      const providerText = `${JSON.stringify(profile, null, 2)}\n`;
+      const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
+      if (bundledModelId) {
+        const gatewayKey = serverConfigKey('gateway');
+        const gatewayRead = await client.operations['config.read']({ key: gatewayKey });
+        const gatewayBase =
+          gatewayRead.document &&
+          gatewayRead.selectedRevision &&
+          !gatewayRead.selectedRevision.removed
+            ? gatewayRead.document
+            : {
+                schemaVersion: 1,
+                requiredFeatures: ['openkit.gateway-routing.v1'],
+                enabled: true,
+                logicalModels: [],
+              };
+        const existingModels = Array.isArray(gatewayBase.logicalModels)
+          ? [...(gatewayBase.logicalModels as Record<string, unknown>[])]
+          : [];
+        const newRoute = {
+          id: `${providerId}-${selectedDefault}`.replace(/[^A-Za-z0-9._-]/g, '-'),
+          providerProfileId: providerId,
+          providerModel: selectedDefault,
+        };
+        const matchIndex = existingModels.findIndex((item) => item.id === bundledModelId);
+        if (matchIndex >= 0) {
+          const target = existingModels[matchIndex]!;
+          const routes = Array.isArray(target.routes) ? [...target.routes, newRoute] : [newRoute];
+          existingModels[matchIndex] = { ...target, routes };
+        } else {
+          existingModels.push({
+            id: bundledModelId,
+            displayName: routeDisplayName.trim() || bundledModelId,
+            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+            routes: [newRoute],
+          });
+        }
+        const gatewayText = `${JSON.stringify(
+          { ...gatewayBase, logicalModels: existingModels },
+          null,
+          2
+        )}\n`;
+        const bundleResult = await applyConfigBundle(client, {
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: existingProvider.targetGeneration,
+          members: [
+            {
+              key: providerKey,
+              expectedRevisionId: existingProvider.currentRevisionId,
+              text: providerText,
+            },
+            {
+              key: gatewayKey,
+              expectedRevisionId: gatewayRead.currentRevisionId,
+              text: gatewayText,
+            },
+          ],
+          reason: `Create provider ${providerId} with model route ${bundledModelId}`,
+        });
+        const providerMember = bundleResult.results.find((item) => item.key.kind === 'provider');
+        return {
+          revisionId: providerMember?.revisionId ?? null,
+          horizons: bundleResult.results.flatMap((item) => item.horizons),
+          warnings: bundleResult.results.flatMap((item) => item.warnings),
+        };
+      }
+      const applied = await client.operations['config.apply']({
+        requestId: createConfigRequestId(),
+        key: providerKey,
+        targetGeneration: existingProvider.targetGeneration,
+        expectedRevisionId: existingProvider.currentRevisionId,
+        text: providerText,
+        remove: false,
+        reason: `Create provider profile ${providerId}`,
+        ...(needsInitialKey ? { initialProviderApiKey: submittedKey } : {}),
       });
+      return {
+        revisionId: applied.revisionId,
+        horizons: applied.horizons,
+        warnings: applied.warnings,
+      };
+    },
+    onError: () => {
+      setInitialApiKey('');
     },
     onSuccess: () => {
       vaultCandidate.current = null;
@@ -1914,7 +2039,10 @@ function ProviderProfileForm({
       setBaseUrl('');
       setModels('');
       setDefaultModel('');
+      setInitialApiKey('');
       setOauthAccountKey(null);
+      setRouteModelId('');
+      setRouteDisplayName('');
       onCreated();
     },
   });
@@ -1951,6 +2079,7 @@ function ProviderProfileForm({
             PROVIDER_KINDS.includes(key as (typeof PROVIDER_KINDS)[number])
           ) {
             setKind(key as (typeof PROVIDER_KINDS)[number]);
+            setInitialApiKey('');
           }
         }}
         isDisabled={disconnected}
@@ -1988,19 +2117,55 @@ function ProviderProfileForm({
         onChange={setDefaultModel}
         isDisabled={disconnected}
       />
+      {needsInitialKey ? (
+        <TextField
+          label="Initial API key"
+          type="password"
+          autoComplete="off"
+          value={initialApiKey}
+          onChange={setInitialApiKey}
+          isDisabled={disconnected || create.isPending}
+          description="Stored in Vault with the provider in one save; never written into configuration text."
+        />
+      ) : (
+        <>
+          <TextField
+            label="Add to model setup id (optional)"
+            value={routeModelId}
+            onChange={setRouteModelId}
+            isDisabled={disconnected}
+            description="When set, saves this provider and its model route together in one change."
+          />
+          {routeModelId.trim() ? (
+            <TextField
+              label="Model setup display name (optional)"
+              value={routeDisplayName}
+              onChange={setRouteDisplayName}
+              isDisabled={disconnected}
+            />
+          ) : null}
+        </>
+      )}
       {create.isError ? (
         <InlineAlert
-          message={dependencyMessage(create.error, "Couldn't create that provider profile.")}
-          onRetry={() => create.mutate()}
+          message={
+            isConfigUnknownOutcome(create.error)
+              ? 'Could not confirm whether the provider profile was saved. Refresh before retrying.'
+              : dependencyMessage(create.error, "Couldn't create that provider profile.")
+          }
+          onRetry={
+            needsInitialKey || isConfigUnknownOutcome(create.error)
+              ? undefined
+              : () => create.mutate()
+          }
         />
       ) : null}
       {create.isSuccess ? (
         <>
           <p role="status" className="text-xs text-fg-muted">
-            Provider persisted revision: {create.data?.file.revision}. Provider activation: restart
-            required; apply saved configuration to inspect the reload plan.
+            Provider saved{create.data.revisionId ? ` · revision ${create.data.revisionId}` : ''}.
           </p>
-          <SaveDiagnostics diagnostics={create.data.diagnostics} />
+          <ActivationNotices horizons={create.data.horizons} warnings={create.data.warnings} />
         </>
       ) : null}
       <div className="flex justify-end">
@@ -2013,6 +2178,7 @@ function ProviderProfileForm({
             !displayName.trim() ||
             !models.trim() ||
             !defaultModel.trim() ||
+            (needsInitialKey && !initialApiKey.trim()) ||
             (kind === 'oauth' && !oauthAccountKey)
           }
           onPress={() => create.mutate()}
