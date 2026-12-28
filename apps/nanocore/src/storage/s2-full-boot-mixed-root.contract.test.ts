@@ -1,0 +1,293 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
+import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
+
+afterAll(disposeCores);
+
+describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)', () => {
+  it('refuses a fileless local S2 root that acquires legacy config/server.jsonc alone during the config boot phase before parsing server.jsonc, creating templates, binding listeners, opening Vault, or consuming stale mode', async () => {
+    const dataRoot = join(await fixtureRoot(), 'data');
+
+    // 1. Boot a real fileless local Core process and persist an S2 SQLite config head.
+    const first = await startCore({ dataRoot });
+    let workspaceId: string;
+    let committedRevisionId: string;
+    try {
+      const wsBody = ok(
+        await first.call('workspace.create', {
+          name: 'Full Boot Mixed WS',
+        })
+      );
+      workspaceId = wsBody.id as string;
+
+      const wsKey = {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      };
+      const initialRead = ok(await first.call('config.read', { key: wsKey }));
+      expect(typeof initialRead.currentRevisionId).toBe('string');
+
+      const applyRequestId = randomUUID();
+      const applied = ok(
+        await first.call(
+          'config.apply',
+          {
+            requestId: applyRequestId,
+            key: wsKey,
+            targetGeneration: 'gen_1',
+            expectedRevisionId: initialRead.currentRevisionId,
+            text: JSON.stringify({
+              schemaVersion: 2,
+              channels: 'off',
+              agents: [],
+              internalRoles: [],
+              roots: [],
+            }),
+            remove: false,
+            reason: 'Persist S2 workspace.settings head on fileless local root',
+          },
+          undefined,
+          applyRequestId
+        )
+      );
+      committedRevisionId = applied.revisionId as string;
+    } finally {
+      expect(await first.stop()).toBe(0);
+    }
+
+    // Confirm fileless local S2 root has neither boot.jsonc, server.jsonc, nor legacy templates.
+    expect(existsSync(bootConfigPath(dataRoot))).toBe(false);
+    expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
+    expect(existsSync(join(dataRoot, 'config', 'gateway.jsonc'))).toBe(false);
+    expect(existsSync(join(dataRoot, 'config', 'model-presets.jsonc'))).toBe(false);
+    expect(existsSync(join(dataRoot, 'config', 'internal-role-profiles.jsonc'))).toBe(false);
+    expect(
+      existsSync(join(dataRoot, 'config', 'agents'))
+        ? readdirSync(join(dataRoot, 'config', 'agents'))
+        : []
+    ).toEqual([]);
+
+    // 2. Introduce legacy config/server.jsonc ALONE carrying stale server mode, an invalid Vault
+    //    key path, and an unbindable privileged port. If full boot parsed server.jsonc or reached
+    //    auth-secret / listener / Vault / template setup before refusing, a different error or
+    //    side effect would occur.
+    const strayLegacyPath = legacyMixedServerConfigPath(dataRoot);
+    const strayLegacyBytes = `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '127.0.0.1', port: 1 } },
+        vault: { encryptedFile: { keyFilePath: join(dataRoot, 'nonexistent-legacy-vault.key') } },
+      },
+      null,
+      2
+    )}\n`;
+    mkdirSync(join(dataRoot, 'config'), { recursive: true });
+    writeFileSync(strayLegacyPath, strayLegacyBytes);
+
+    // 3. Full real Core boot MUST fail closed during the critical "config" phase with
+    //    unconverted_mixed_root BEFORE any legacy template, auth secret, listener, Vault, or
+    //    recovery step runs.
+    let bootFailureMessage = '';
+    try {
+      await startCore({
+        dataRoot,
+        env: { OPENKIT_CORE_MODE: '' },
+      });
+      throw new Error('Expected full Core boot to refuse mixed fileless S2 root.');
+    } catch (error) {
+      bootFailureMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(bootFailureMessage).toContain('critical phase "config"');
+    expect(bootFailureMessage).toContain('unconverted mixed config/server.jsonc');
+    expect(bootFailureMessage).not.toContain('BETTER_AUTH_SECRET');
+    expect(bootFailureMessage).not.toContain('nonexistent-legacy-vault.key');
+
+    // Legacy template seeding did not run, and config/server.jsonc bytes are untouched.
+    expect(existsSync(join(dataRoot, 'config', 'gateway.jsonc'))).toBe(false);
+    expect(existsSync(join(dataRoot, 'config', 'model-presets.jsonc'))).toBe(false);
+    expect(existsSync(join(dataRoot, 'config', 'internal-role-profiles.jsonc'))).toBe(false);
+    expect(
+      existsSync(join(dataRoot, 'config', 'agents'))
+        ? readdirSync(join(dataRoot, 'config', 'agents'))
+        : []
+    ).toEqual([]);
+    expect(readFileSync(strayLegacyPath, 'utf8')).toBe(strayLegacyBytes);
+
+    // 4. Removing ONLY the stray config/server.jsonc lets full Core boot recover cleanly with the
+    //    exact persisted S2 head intact and no lingering instance lock.
+    rmSync(strayLegacyPath);
+    const recovered = await startCore({ dataRoot });
+    try {
+      const health = await recovered.request('/api/health', { method: 'GET' });
+      expect(health.status).toBe(200);
+      const readAfter = ok(
+        await recovered.call('config.read', {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: workspaceId,
+            kind: 'workspace.settings',
+            instanceId: 'default',
+          },
+        })
+      );
+      expect(readAfter.currentRevisionId).toBe(committedRevisionId);
+      expect(readAfter.document?.channels).toBe('off');
+    } finally {
+      expect(await recovered.stop()).toBe(0);
+    }
+  });
+
+  it('drains and closes the temporary Storage Worker before prepareDatabases on unconverted legacy startup, blocks preparation on close failure, and retains lock ownership through process end', async () => {
+    /**
+     * Instruments compiled boot modules in the child process without changing production behavior:
+     * records exact ordering of `shutdownCoreStorageClient`, `prepareDatabases`, and `lock.release`,
+     * and optionally injects a failure on the early Storage Worker close.
+     */
+    const withBootOrderObserver = (traceFile: string, failEarlyClose: boolean): string => {
+      const traceLit = JSON.stringify(traceFile);
+      const source = `
+import { registerHooks } from 'node:module';
+const traceFile = ${traceLit};
+const failClose = ${JSON.stringify(failEarlyClose)};
+registerHooks({
+  load(url, context, next) {
+    if (url.includes('/node_modules/')) return next(url, context);
+    if (url.endsWith('/storage/core-write-entry.js')) {
+      const real = JSON.stringify(url + '?real');
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: [
+          "import { appendFileSync } from 'node:fs';",
+          'import * as realMod from ' + real + ';',
+          'export * from ' + real + ';',
+          'let closeCalls = 0;',
+          'export async function shutdownCoreStorageClient(...args) {',
+          '  closeCalls += 1;',
+          '  if (' + String(failClose) + ' && closeCalls === 1) {',
+          '    appendFileSync(' + JSON.stringify(traceFile) + ', ' + JSON.stringify('shutdownCoreStorageClient:failed\\n') + ');',
+          "    throw new Error('injected_early_storage_close_failure');",
+          '  }',
+          '  const out = await realMod.shutdownCoreStorageClient(...args);',
+          '  appendFileSync(' + JSON.stringify(traceFile) + ', ' + JSON.stringify('shutdownCoreStorageClient:ok\\n') + ');',
+          '  return out;',
+          '}',
+        ].join('\\n'),
+      };
+    }
+    if (url.endsWith('/storage/boot-preparation.js')) {
+      const real = JSON.stringify(url + '?real');
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: [
+          "import { appendFileSync } from 'node:fs';",
+          'import * as realMod from ' + real + ';',
+          'export * from ' + real + ';',
+          'export async function prepareDatabases(...args) {',
+          '  appendFileSync(' + JSON.stringify(traceFile) + ', ' + JSON.stringify('prepareDatabases:start\\n') + ');',
+          '  return await realMod.prepareDatabases(...args);',
+          '}',
+        ].join('\\n'),
+      };
+    }
+    if (url.endsWith('/bootstrap/lock.js')) {
+      const real = JSON.stringify(url + '?real');
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source: [
+          "import { appendFileSync } from 'node:fs';",
+          'import * as realMod from ' + real + ';',
+          'export * from ' + real + ';',
+          'export function acquireDataRootLock(...args) {',
+          '  const handle = realMod.acquireDataRootLock(...args);',
+          '  appendFileSync(' + JSON.stringify(traceFile) + ', ' + JSON.stringify('lock:acquired\\n') + ');',
+          '  return {',
+          '    ...handle,',
+          '    release() {',
+          '      appendFileSync(' + JSON.stringify(traceFile) + ', ' + JSON.stringify('lock:released\\n') + ');',
+          '      return handle.release();',
+          '    },',
+          '  };',
+          '}',
+        ].join('\\n'),
+      };
+    }
+    return next(url, context);
+  },
+});`;
+      return `--import=data:text/javascript,${encodeURIComponent(source)}`;
+    };
+
+    const rootDir = await fixtureRoot();
+    const dataRoot = join(rootDir, 'data');
+
+    // 1. Seed a genuine unconverted legacy Data Root (config/server.jsonc present from first boot,
+    //    no boot.jsonc, zero persisted S2 config_heads).
+    mkdirSync(join(dataRoot, 'config'), { recursive: true });
+    writeFileSync(
+      legacyMixedServerConfigPath(dataRoot),
+      `${JSON.stringify({ schemaVersion: 1, mode: 'local' })}\n`
+    );
+    const seeded = await startCore({ dataRoot });
+    expect(await seeded.stop()).toBe(0);
+
+    // 2. Ordinary unconverted legacy startup: acquires lock, runs early S2 head probe, drains and
+    //    closes the temporary Storage Worker STRICTLY BEFORE prepareDatabases runs, and boots ok.
+    const okTraceFile = join(rootDir, 'order-ok.trace');
+    const legacyBoot = await startCore({
+      dataRoot,
+      env: { NODE_OPTIONS: withBootOrderObserver(okTraceFile, false) },
+    });
+    try {
+      const health = await legacyBoot.request('/api/health', { method: 'GET' });
+      expect(health.status).toBe(200);
+      const events = readFileSync(okTraceFile, 'utf8').trim().split('\n');
+      const lockIdx = events.indexOf('lock:acquired');
+      const closeIdx = events.indexOf('shutdownCoreStorageClient:ok');
+      const prepIdx = events.indexOf('prepareDatabases:start');
+      expect(lockIdx).toBeGreaterThanOrEqual(0);
+      expect(closeIdx).toBeGreaterThan(lockIdx);
+      expect(prepIdx).toBeGreaterThan(closeIdx);
+    } finally {
+      expect(await legacyBoot.stop()).toBe(0);
+    }
+
+    // 3. Injected early Storage Worker close error: blocks prepareDatabases, keeps original error
+    //    visible in critical phase "config", and does NOT call lock.release() before process exit.
+    const failTraceFile = join(rootDir, 'order-fail.trace');
+    let failMessage = '';
+    try {
+      await startCore({
+        dataRoot,
+        env: { NODE_OPTIONS: withBootOrderObserver(failTraceFile, true) },
+      });
+      throw new Error('Expected boot to fail when early Storage Worker close fails.');
+    } catch (error) {
+      failMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(failMessage).toContain('critical phase "config"');
+    expect(failMessage).toContain('injected_early_storage_close_failure');
+    const failEvents = readFileSync(failTraceFile, 'utf8').trim().split('\n');
+    expect(failEvents).toContain('lock:acquired');
+    expect(failEvents).toContain('shutdownCoreStorageClient:failed');
+    expect(failEvents).not.toContain('prepareDatabases:start');
+    expect(failEvents).not.toContain('lock:released');
+
+    // 4. After the failed process ends, the kernel has released flock and clean restart succeeds.
+    const restarted = await startCore({ dataRoot });
+    try {
+      expect((await restarted.request('/api/health', { method: 'GET' })).status).toBe(200);
+    } finally {
+      expect(await restarted.stop()).toBe(0);
+    }
+  });
+});

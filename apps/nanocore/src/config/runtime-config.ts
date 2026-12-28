@@ -881,9 +881,12 @@ export function loadStartupBootAndConfig(options: {
   readonly dataRoot: string;
   readonly env?: BootProcessEnv | undefined;
   readonly runtimeConfigOptions?: LoadRuntimeConfigOptions | undefined;
+  readonly hasActiveS2Config?: boolean | undefined;
 }): StartupConfigResolution {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
-  const authority = classifyDataRootConfigAuthority(dataRoot);
+  const authority = classifyDataRootConfigAuthority(dataRoot, {
+    hasActiveS2Config: options.hasActiveS2Config,
+  });
   if (authority === 'unconverted-mixed' || authority === 's2-sqlite') {
     const boot = loadBootConfig({ dataRoot, env });
     const initialSnapshot = createBootRuntimeConfigSnapshot(
