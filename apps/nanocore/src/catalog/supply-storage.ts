@@ -19,13 +19,11 @@ import {
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import {
-  AnyConnectorConnectionSchema,
+  ConnectorConnectionSchema,
   ConnectorDeclarationSchema,
+  ConnectorEndpointSchema,
   ConnectorIdSchema,
   type ConnectorSelection,
-  GeneralConnectorEndpointSchema,
-  isGeneralConnectorConnection,
-  isGeneralConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import {
@@ -426,6 +424,9 @@ const ServerCatalogScopeSchema = z.strictObject({
 });
 
 const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
+  expectedProposalDigest: digestSchema.optional(),
+  proposedEndpoint: ConnectorEndpointSchema.optional(),
+  expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
@@ -434,12 +435,17 @@ const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
 });
 
 const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
+  expectedProposalDigest: digestSchema.optional(),
+  expectedPolicyWrites: revisionSchema.optional(),
+  confirmedVersionHeaders: z
+    .array(z.strictObject({ name: z.string(), value: z.string() }))
+    .optional(),
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
-  connection: AnyConnectorConnectionSchema,
+  connection: ConnectorConnectionSchema,
 });
 
 const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
@@ -451,7 +457,7 @@ const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
 
 const SupplyServerConnectorStageInputSchema = z.strictObject({
   expectedProposalDigest: digestSchema.optional(),
-  proposedEndpoint: GeneralConnectorEndpointSchema.optional(),
+  proposedEndpoint: ConnectorEndpointSchema.optional(),
   expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
@@ -471,7 +477,7 @@ const SupplyServerConnectorSelectInputSchema = z.strictObject({
   expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
-  connection: AnyConnectorConnectionSchema,
+  connection: ConnectorConnectionSchema,
 });
 
 const SupplyServerConnectorSimpleInputSchema = z.strictObject({
@@ -1960,6 +1966,8 @@ function inspectSupplyAdmission(
       const checked = runSupplyCatalog('workspace-connector-stage-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
+          expectedProposalDigest: payload.input.expectedProposalDigest,
+          proposedEndpoint: payload.input.proposedEndpoint,
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
@@ -1974,6 +1982,8 @@ function inspectSupplyAdmission(
       runSupplyCatalog('workspace-connector-select-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
+          expectedProposalDigest: payload.input.expectedProposalDigest,
+          confirmedVersionHeaders: payload.input.confirmedVersionHeaders,
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
@@ -2036,9 +2046,6 @@ function publicationRestrictions(
 function serverSelectionGrantsCurrent(tx: StorageReadTx, selection: ConnectorSelection): boolean {
   const { owner, entryId, version, connection } = selection;
   if (owner.kind !== 'server') return false;
-  if (!isGeneralConnectorDeclaration(version.declaration))
-    return !isGeneralConnectorConnection(connection);
-  if (!isGeneralConnectorConnection(connection)) return false;
   const { authentication } = version.declaration;
   if (authentication.kind === 'none') return true;
   // Both audiences must still qualify on this Core transaction at the same instant.
@@ -5223,6 +5230,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       const result = runSupplyCatalog('workspace-connector-stage', () =>
         connectorCatalog.publishConnector({
           baseCatalog: current,
+          expectedProposalDigest: input.expectedProposalDigest,
+          proposedEndpoint: input.proposedEndpoint,
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
@@ -5340,6 +5349,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         connectorCatalog.publishConnector({
           baseCatalog: current,
           policyRestrictions: publicationRestrictions(ctx, payload, input.catalogScope),
+          expectedProposalDigest: input.expectedProposalDigest,
+          confirmedVersionHeaders: input.confirmedVersionHeaders,
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,

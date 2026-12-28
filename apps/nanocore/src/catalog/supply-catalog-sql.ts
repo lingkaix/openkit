@@ -50,10 +50,8 @@ export function supplyCatalogDdlStatements(scope: 'server' | 'workspace'): reado
       uploaded_source_id TEXT,
       plugin_version_digest TEXT,
       plugin_member_key TEXT,
-      mcp_transport_kind TEXT CHECK (mcp_transport_kind IS NULL OR mcp_transport_kind IN ('http', 'stdio')),
+      mcp_transport_kind TEXT CHECK (mcp_transport_kind IS NULL OR mcp_transport_kind = 'http'),
       mcp_endpoint TEXT,
-      mcp_command TEXT,
-      mcp_cwd TEXT,
       mcp_package_root_digest TEXT,
       definition_json TEXT,
       schema_version INTEGER NOT NULL CHECK (schema_version = 1),
@@ -79,15 +77,6 @@ export function supplyCatalogDdlStatements(scope: 'server' | 'workspace'): reado
       header_value TEXT NOT NULL,
       PRIMARY KEY (entry_id, digest, ordinal),
       UNIQUE (entry_id, digest, header_name)
-    )`,
-    `CREATE TABLE IF NOT EXISTS supply_mcp_stdio_items (
-      entry_id TEXT NOT NULL,
-      digest TEXT NOT NULL,
-      item_kind TEXT NOT NULL CHECK (item_kind IN ('arg', 'env', 'env-slot')),
-      ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-      name TEXT NOT NULL,
-      value TEXT NOT NULL,
-      PRIMARY KEY (entry_id, digest, item_kind, ordinal)
     )`,
     `CREATE TABLE IF NOT EXISTS supply_plugin_members (
       entry_id TEXT NOT NULL,
@@ -1049,9 +1038,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('skill', ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL)`,
+         ) VALUES ('skill', ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 1, NULL)`,
         v.entryId,
         v.digest,
         v.digestFormat,
@@ -1124,9 +1113,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('mcp', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, 1, NULL)`,
+         ) VALUES ('mcp', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 1, NULL)`,
         v.entryId,
         v.digest,
         v.digestFormat,
@@ -1211,9 +1200,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('plugin', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL)`,
+         ) VALUES ('plugin', ?, ?, ?, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL)`,
         v.entryId,
         v.digest,
         v.digestFormat,
@@ -1276,9 +1265,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('connector', ?, ?, 'openkit-connector-v1', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
+         ) VALUES ('connector', ?, ?, 'openkit-connector-v1', ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
         v.entryId,
         v.digest,
         v.createdAt,
@@ -1325,9 +1314,9 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
            producer_kind, producer_id, publisher_label, publisher_version,
            base_digest, parent_digest, source_locator, source_commit, source_subpath,
            uploaded_source_id, plugin_version_digest, plugin_member_key,
-           mcp_transport_kind, mcp_endpoint, mcp_command, mcp_cwd, mcp_package_root_digest,
+           mcp_transport_kind, mcp_endpoint, mcp_package_root_digest,
            definition_json, schema_version, extensions_json
-         ) VALUES ('light-app', ?, ?, 'openkit-light-app-v1', ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
+         ) VALUES ('light-app', ?, ?, 'openkit-light-app-v1', ?, ?, ?, NULL, NULL, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?, 1, NULL)`,
         v.entryId,
         v.digest,
         v.createdAt,
@@ -1449,40 +1438,25 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
     const mcpVersions = revVersions
       .filter((v) => v.family === 'mcp')
       .map((v) => {
-        let declaration: Record<string, unknown>;
-        if (v.mcp_transport_kind === 'http') {
-          const headerRows = tx.all<{ header_name: string; header_value: string }>(
-            `SELECT header_name, header_value FROM supply_mcp_headers WHERE entry_id = ? AND digest = ? ORDER BY ordinal ASC`,
-            v.entry_id,
-            v.digest
+        if (v.mcp_transport_kind !== 'http') {
+          throw new OperationError(
+            'recovery_required',
+            `Retired local-process (stdio) MCP server "${String(v.entry_id)}" is no longer supported (A-SUP-22); remove this stdio entry from the catalog before upgrading or starting, and configure an HTTP MCP server instead.`,
+            409
           );
-          const headers: Record<string, string> = {};
-          for (const h of headerRows) headers[h.header_name] = h.header_value;
-          declaration = { kind: 'http', endpoint: v.mcp_endpoint, headers };
-        } else {
-          const stdioRows = tx.all<{ item_kind: string; name: string; value: string }>(
-            `SELECT item_kind, name, value FROM supply_mcp_stdio_items WHERE entry_id = ? AND digest = ? ORDER BY item_kind ASC, ordinal ASC`,
-            v.entry_id,
-            v.digest
-          );
-          const args: string[] = [];
-          const environment: Record<string, string> = {};
-          const environmentSlots: Record<string, { credentialSlot: string }> = {};
-          for (const item of stdioRows) {
-            if (item.item_kind === 'arg') args.push(item.value);
-            else if (item.item_kind === 'env') environment[item.name] = item.value;
-            else if (item.item_kind === 'env-slot')
-              environmentSlots[item.name] = { credentialSlot: item.value };
-          }
-          declaration = {
-            kind: 'stdio',
-            command: v.mcp_command,
-            args,
-            cwd: v.mcp_cwd,
-            environment,
-            environmentSlots,
-          };
         }
+        const headerRows = tx.all<{ header_name: string; header_value: string }>(
+          `SELECT header_name, header_value FROM supply_mcp_headers WHERE entry_id = ? AND digest = ? ORDER BY ordinal ASC`,
+          v.entry_id,
+          v.digest
+        );
+        const headers: Record<string, string> = {};
+        for (const h of headerRows) headers[h.header_name] = h.header_value;
+        const declaration: Record<string, unknown> = {
+          kind: 'http',
+          endpoint: v.mcp_endpoint,
+          headers,
+        };
         return {
           createdAt: v.created_at,
           declaration,

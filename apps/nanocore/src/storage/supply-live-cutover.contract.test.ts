@@ -17,6 +17,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import {
   CatalogIntegrityError,
   importWorkspaceSkill,
@@ -129,41 +130,51 @@ function skillTree(name: string, body: string) {
   ];
 }
 
+const SAMPLE_CONNECTOR_ENDPOINT = 'https://records.example.invalid/api';
+
 function sampleConnectorDecl(purpose: string): ConnectorDeclaration {
   return {
-    kind: 'http',
-    authentication: 'restosuite-signature',
+    kind: 'http-openapi',
+    authentication: { kind: 'none' },
+    connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
-        id: 'list_shops',
+        id: 'list_records',
         purpose,
         effect: 'read',
-        objectType: 'Shop',
-        targets: ['corporationId'],
-        input: { type: 'object', properties: {}, required: [] },
-        output: {
-          type: 'object',
-          properties: {
-            list: {
-              type: 'array',
-              maxItems: 10,
-              items: {
-                type: 'object',
-                properties: {
-                  shopId: { type: 'string', dataClass: 'workspace', maxLength: 64 },
-                },
-                required: ['shopId'],
-              },
+        objectType: 'Record',
+        targets: ['orgSlug'],
+        dataClass: 'workspace',
+        openapi: {
+          method: 'GET',
+          path: '/orgs/{org}/records',
+          parameters: [
+            {
+              name: 'org',
+              in: 'path',
+              required: true,
+              schema: { connectionField: 'orgSlug' },
             },
-          },
-          required: ['list'],
-        },
-        http: {
-          method: 'POST',
-          path: '/api/v1/bo/shop/queryShopList',
-          response: 'biz-data',
-          body: {
-            corporationId: { from: 'connection', field: 'corporationId' },
+          ],
+          response: {
+            successStatus: [200],
+            schema: {
+              type: 'object',
+              properties: {
+                items: {
+                  type: 'array',
+                  maxItems: 10,
+                  items: {
+                    type: 'object',
+                    properties: {
+                      recordId: { type: 'string', maxLength: 64 },
+                    },
+                    required: ['recordId'],
+                  },
+                },
+              },
+              required: ['items'],
+            },
           },
         },
       },
@@ -601,15 +612,21 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     // 1. Server Connector: stage V1 -> select (binding_revision 1) -> stage inactive V2 (source-only: binding_revision stays 1!)
     //    -> disable (2) -> re-enable (3).
     const conn: ConnectorConnection = {
-      connectionId: 'merchant-1',
-      region: 'SEA',
-      corporationId: 'corp-1',
+      kind: 'http-openapi',
+      connectionId: 'records-primary',
+      endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+      accountId: 'acct-1',
+      connectionValues: { orgSlug: 'org-1' },
       workspaceIds: [workspaceId],
-      grants: {
-        appKey: allocateEntityId('grant'),
-        secretKey: allocateEntityId('grant'),
-      },
+      audiences: { people: true, workers: false },
+      grants: {},
     };
+    const declV1 = sampleConnectorDecl('Records v1');
+    const v1ProposalDigest = computeConnectorProposalDigest({
+      entryId: 'records',
+      endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+      declaration: declV1,
+    });
     const staged1 = await stageConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -617,8 +634,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: 0,
-        entryId: 'pos',
-        declaration: sampleConnectorDecl('Shops v1'),
+        entryId: 'records',
+        declaration: declV1,
+        proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
+        expectedProposalDigest: v1ProposalDigest,
       },
     });
     const selected1 = await selectConnectorOffMain(dataRoot, {
@@ -628,9 +647,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: staged1.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
+        expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
       reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
@@ -641,6 +661,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(rev1Head.document!.connectors.entries[0]!.binding?.revision).toBe(1);
 
     // Stage inactive V2 -> V1 historical revision export remains byte-exact, and binding_revision stays 1!
+    const declV2 = sampleConnectorDecl('Records v2 inactive');
     const staged2 = await stageConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -648,8 +669,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: selected1.value.revision,
-        entryId: 'pos',
-        declaration: sampleConnectorDecl('Shops v2 inactive'),
+        entryId: 'records',
+        declaration: declV2,
+        proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
+        expectedProposalDigest: computeConnectorProposalDigest({
+          entryId: 'records',
+          endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+          declaration: declV2,
+        }),
       },
     });
     const rev1ReadBack = readConfigRevisionInTx(
@@ -673,7 +700,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: staged2.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
       },
     });
     const reenabled = await selectConnectorOffMain(dataRoot, {
@@ -683,9 +710,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: disabled.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
+        expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
       reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
