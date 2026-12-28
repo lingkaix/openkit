@@ -86,12 +86,13 @@ function pendingDashboard(sandboxDrain: {
   readonly state: 'draining';
   readonly cutoffAt: string | null;
 }) {
-  const base = runningDashboard(TURN, sandboxDrain);
+  const base = runningDashboard(NEXT_TURN, sandboxDrain);
   return {
     ...base,
-    turns: [{ ...base.turns[0]!, status: 'pending' as const, startedAt: null }],
+    turns: [{ ...base.turns[0]!, id: NEXT_TURN, status: 'pending' as const, startedAt: null }],
     now: {
       ...base.now,
+      turnId: NEXT_TURN,
       status: 'pending' as const,
       lastEventAt: null,
     },
