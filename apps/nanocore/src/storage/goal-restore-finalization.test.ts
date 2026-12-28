@@ -1191,9 +1191,6 @@ it('isolates terminal cleanup_unresolved as the sole remaining work, refuses wit
       `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
     )
     .run(wsId);
-  controlStoreFor(wsDb).write((tx) => {
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: wsId });
-  });
   wsDb
     .prepare(
       `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
@@ -1251,6 +1248,9 @@ it('isolates terminal cleanup_unresolved as the sole remaining work, refuses wit
         },
       })
     );
+  controlStoreFor(wsDb).write((tx) => {
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: wsId });
+  });
   wsDb.close();
   mkdirSync(join(sourceRoot, 'config'), { recursive: true });
   writeFileSync(
