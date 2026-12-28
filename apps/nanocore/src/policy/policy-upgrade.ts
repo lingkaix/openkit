@@ -23,7 +23,11 @@ import {
   ensureInitialPolicyRevisionInTx,
   type PolicyInitInput,
 } from './policy-revision-kind.js';
-import { readInitialPolicyRevisionInTx, readPolicyHeadIdInTx } from './policy-revision-sql.js';
+import {
+  isStandingPolicyDocument,
+  readInitialPolicyRevisionInTx,
+  readPolicyHeadIdInTx,
+} from './policy-revision-sql.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
 import { checkPolicyDocument, EMPTY_POLICY_DOCUMENT } from './statements.js';
 
@@ -203,12 +207,12 @@ function classifyLegacyServerPolicy(
   }
 
   const checked = checkPolicyDocument(rawMediation);
-  if (checked instanceof Error) {
+  if (checked instanceof Error || !isStandingPolicyDocument(checked)) {
     throw new OperationError(
       'recovery_required',
       'Legacy Server Policy mediation document is invalid; refusing conversion.',
       409,
-      { cause: checked }
+      checked instanceof Error ? { cause: checked } : undefined
     );
   }
   const hasActive = checked.statements.some((s) => s.state !== 'inactive');

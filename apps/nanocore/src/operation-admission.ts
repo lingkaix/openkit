@@ -1051,10 +1051,23 @@ async function admitScope(
       const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
         entry.actor.userId
       ]?.personalWorkspaceId;
-      return {
-        scope: { kind: 'server' },
-        caller: await threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []),
-      };
+      // Preparation and recovery read the administrator's Thread. Activation reads its candidate.
+      // Other deployment operations must still work when a Workspace cannot be opened.
+      const readCaller = () =>
+        threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []);
+      const needsAdministrationThread =
+        call.id === 'worker-environment.prepare' ||
+        call.id === 'worker-environment.recover' ||
+        call.id === 'worker-environment.activate';
+      const caller =
+        personalWorkspaceId && needsAdministrationThread
+          ? await withWorkerWorkspaceMembership(
+              owner,
+              workspaceAuthority(owner, entry.actor, personalWorkspaceId),
+              readCaller
+            )
+          : await readCaller();
+      return { scope: { kind: 'server' }, caller };
     }
     case 'authorized-workspace-set': {
       if (entry.kind === 'worker') throw denied();

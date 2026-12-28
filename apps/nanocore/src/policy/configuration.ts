@@ -57,6 +57,7 @@ import {
   type StoredPermissionDecisionRecord,
   toStoragePolicyActor,
 } from './permission-decisions.js';
+import { isStandingPolicyDocument } from './policy-revision-sql.js';
 import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import {
   groupWithoutSwitch,
@@ -260,6 +261,12 @@ export async function preparePolicyConfiguration(input: {
   }
   const currentDocument = validatePolicyDocument(active.document);
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
+  if (!isStandingPolicyDocument(proposed))
+    throw new RuntimeConfigFileServiceError(
+      'policy_goal_owner_required',
+      'Goal-domain changes require their Goal owner.',
+      409
+    );
   // The investigation agent needs a responsible person, so it starts with the first Policy that a
   // person writes. After a write took effect it is not added again, also when somebody removed it.
   const isEmpty = currentDocument.statements.length === 0;
@@ -531,29 +538,6 @@ export async function preparePolicyConfiguration(input: {
       }
     }
   }
-
-  // Only the authenticated Goal command can issue or withdraw a delegation.
-  const currentGoals = currentDocument.statements.filter(
-    (statement) => statement.kind === 'delegation'
-  );
-  const proposedGoals = prepared.document.statements.filter(
-    (statement) => statement.kind === 'delegation'
-  );
-  if (
-    currentGoals.length !== proposedGoals.length ||
-    currentGoals.some(
-      (previous) =>
-        !proposedGoals.some(
-          (statement) =>
-            statement.id === previous.id && policyDigest(statement) === policyDigest(previous)
-        )
-    )
-  )
-    throw new RuntimeConfigFileServiceError(
-      'policy_goal_owner_required',
-      'Goal-domain changes require their Goal owner.',
-      409
-    );
 
   // Activation is a distinct human decision over previously observed exact shadow bytes.
   for (const binding of prepared.document.statements) {
