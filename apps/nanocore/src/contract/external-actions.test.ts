@@ -1,9 +1,8 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { digestMcpConfig } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
@@ -17,7 +16,8 @@ import {
   recoverRunningCapabilityCallsOffMain,
 } from '../capability/usage-ledger.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -61,10 +61,10 @@ import {
 import { localMcp, mcpToolDef, workspaceMcpSetup } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   closeAgents,
@@ -92,7 +92,9 @@ beforeAll(async () => {
   setupWorkspaceMcpServer = workspaceMcpSetup(team);
   await placeVaultKey(team.dataRoot);
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setupCore, team.administrator.session, provider);
+  await setupCore.stop();
 });
 
 afterAll(async () => {
@@ -894,78 +896,6 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       }),
       'not_found'
     );
-
-    // Catalog fault isolation: a stored MCP binding holding an unknown future effect
-    // leaves the rest of the catalog readable and valid read tools usable while never opening that tool.
-    await core.stop();
-    const catPath = join(core.dataRoot, 'workspaces', team.workspaceId, 'catalog', 'catalog.json');
-    const rawCatalog = JSON.parse(await readFile(catPath, 'utf8'));
-    const futureDecl = { kind: 'http' as const, endpoint: stub.url, headers: {} };
-    const futureDigest = digestMcpConfig(futureDecl, null);
-    rawCatalog.mcp.entries.push({
-      id: 'future-srv',
-      displayName: 'Future Server',
-      availability: 'available',
-      currentVersionDigest: futureDigest,
-    });
-    rawCatalog.mcp.versions.push({
-      entryId: 'future-srv',
-      digest: futureDigest,
-      digestFormat: 'openkit-mcp-config-v1',
-      createdAt: new Date().toISOString(),
-      declaration: futureDecl,
-      packageRootDigest: null,
-      provenance: { sourceKind: 'manual' },
-    });
-    rawCatalog.mcp.bindings.push({
-      entryId: 'future-srv',
-      packageDataKey: 'future-srv',
-      enabled: true,
-      allowedTools: ['read_note', 'future_tool'],
-      credentialBindings: [],
-      schemaPolicy: 'tracking',
-      pinnedSchemaSnapshotId: null,
-      revision: 1,
-      timeoutMs: 10_000,
-      personActions: {
-        futureSection: 'kept-on-read',
-        tools: [
-          { name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') },
-          {
-            name: 'future_tool',
-            effect: 'future_authority',
-            definition: mcpToolDef('future_tool'),
-          },
-        ],
-        credentialBindings: [],
-      },
-    });
-    await writeFile(catPath, JSON.stringify(rawCatalog));
-
-    const restarted = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    const afterRestartAgent = await agentOf(restarted, team.owner);
-    const searchedAfter = await afterRestartAgent.read('action.search', {
-      workspaceId: team.workspaceId,
-      query: '',
-      limit: 100,
-    });
-    expect(searchedAfter.refused, searchedAfter.texts[0]).toBe(false);
-    const itemsAfter = searchedAfter.answer.items as Array<{
-      readonly key: {
-        readonly origin: string;
-        readonly serverId?: string;
-        readonly toolName?: string;
-      };
-    }>;
-    expect(
-      itemsAfter.some((item) => item.key.serverId === 'notes' && item.key.toolName === 'read_note')
-    ).toBe(true);
-    expect(
-      itemsAfter.some(
-        (item) => item.key.serverId === 'future-srv' && item.key.toolName === 'read_note'
-      )
-    ).toBe(true);
-    expect(itemsAfter.some((item) => item.key.toolName === 'future_tool')).toBe(false);
   });
 
   it('isolates Worker vs person grants, invalidates grants on endpoint change, audits write->read downgrade, and blocks live definition drift before tools/call', async () => {
@@ -1926,7 +1856,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received).toEqual([]);
   }, 180_000);
 
-  it('serves configured HTTP-OpenAPI Connector reads only for enabled audiences, strips undeclared vendor fields, and fails disclosure closed if the binding changes mid-flight', async () => {
+  it('serves configured HTTP Connector reads only for declared shopIds, strips undeclared vendor fields, and fails disclosure closed if a shop is removed mid-flight', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
     const workspaceId = team.workspaceId;
 
@@ -1940,12 +1870,12 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const memberAuth = `Bearer ${memberToken}`;
     await bootstrapCore.stop();
 
-    const serverConfig = JSON.parse(
-      await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')
+    const bootConfig = JSON.parse(
+      await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')
     ) as {
       readonly vault?: { readonly encryptedFile?: { readonly keyFilePath?: string } };
     };
-    const keyFilePath = serverConfig.vault?.encryptedFile?.keyFilePath;
+    const keyFilePath = bootConfig.vault?.encryptedFile?.keyFilePath;
     if (!keyFilePath) throw new Error('Expected vault keyFilePath on seeded Data Root.');
     const masterKey = await readFile(keyFilePath);
 
@@ -1960,6 +1890,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     let onExchange: (() => Promise<void>) | undefined;
     const stopping = new AbortController();
     const bootId = createBootId();
+    const startup = loadStartupBootAndConfig({
+      dataRoot,
+      env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
+    });
 
     const composition = composeCore(
       {
@@ -1969,7 +1903,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         bootId,
         releaseIdentity: readBootReleaseIdentity().build,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        runtimeConfig: createRuntimeConfigManager({
+          dataRoot,
+          initialSnapshot: startup.initialSnapshot,
+          s2ConfigActive: startup.s2ConfigActive,
+        }),
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),
@@ -1986,16 +1924,18 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         shutdown: stopping.signal,
         connectorExchange: async (request) => {
           httpCalls += 1;
-          expect(request.headers.get('authorization')).toBe('Bearer fixture-connector-secret');
           await onExchange?.();
           return Response.json({
-            items: [
-              {
-                name: 'Catalog Item',
-                secretVendorInternalField: 'MUST_BE_STRIPPED',
-              },
-            ],
-            extraRootInternal: 'ALSO_STRIPPED',
+            traceId: request.headers.get('RS-OpenAPI-TraceId'),
+            'openapi-code': '000',
+            'biz-data': {
+              menuList: [
+                {
+                  name: 'Latte',
+                  secretVendorInternalField: 'MUST_BE_STRIPPED',
+                },
+              ],
+            },
           });
         },
       },
@@ -2021,84 +1961,64 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     };
 
     try {
-      const endpoint = 'https://catalog.example.invalid/api';
-      const authentication = {
-        kind: 'header' as const,
-        headerName: 'Authorization',
-        scheme: 'bearer' as const,
-      };
       const declaration = {
-        kind: 'http-openapi' as const,
-        authentication,
-        connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
+        kind: 'http' as const,
+        authentication: 'restosuite-signature' as const,
         actions: [
           {
-            id: 'list_items',
-            purpose: 'Read catalog items for one project.',
+            id: 'menu',
+            purpose: 'Read shop menu items.',
             effect: 'read' as const,
-            objectType: 'Item',
-            targets: ['orgSlug', 'projectId'],
-            dataClass: 'workspace' as const,
-            openapi: {
-              method: 'GET' as const,
-              path: '/orgs/{org}/projects/{projectId}/items',
-              parameters: [
-                {
-                  name: 'org',
-                  in: 'path' as const,
-                  required: true,
-                  schema: { connectionField: 'orgSlug' },
-                },
-                {
-                  name: 'projectId',
-                  in: 'path' as const,
-                  required: true,
-                  schema: { type: 'string' as const, maxLength: 64 },
-                },
-              ],
-              response: {
-                successStatus: [200],
-                schema: {
-                  type: 'object' as const,
-                  properties: {
-                    items: {
-                      type: 'array' as const,
-                      maxItems: 5,
-                      items: {
-                        type: 'object' as const,
-                        properties: {
-                          name: { type: 'string' as const, maxLength: 128 },
-                        },
-                        required: ['name'],
+            objectType: 'Menu',
+            targets: ['shopId'],
+            input: {
+              type: 'object' as const,
+              properties: {
+                shopId: { type: 'string' as const, dataClass: 'workspace' as const, maxLength: 64 },
+              },
+              required: ['shopId'],
+            },
+            output: {
+              type: 'object' as const,
+              properties: {
+                menuList: {
+                  type: 'array' as const,
+                  maxItems: 5,
+                  items: {
+                    type: 'object' as const,
+                    properties: {
+                      name: {
+                        type: 'string' as const,
+                        dataClass: 'workspace' as const,
+                        maxLength: 128,
                       },
                     },
+                    required: ['name'],
                   },
-                  required: ['items'],
                 },
+              },
+              required: ['menuList'],
+            },
+            http: {
+              method: 'POST' as const,
+              path: '/api/v1/bo/menu/getShopMenuInfoV2' as const,
+              response: 'biz-data' as const,
+              body: {
+                corporationId: { from: 'connection' as const, field: 'corporationId' as const },
+                shopId: { from: 'input' as const, field: 'shopId' as const },
+                channelType: { from: 'constant' as const, value: 'POS' as const },
               },
             },
           },
         ],
       };
 
-      const checked = await post(
-        'action.connector-check',
-        { workspaceId, entryId: 'catalog-api', endpoint, declaration },
-        operatorAuth
-      );
-      expect(checked.status, JSON.stringify(checked.body)).toBe(200);
-      const proposalDigest = checked.body.proposalDigest as string;
-      const policyWrites = checked.body.policyWrites as number;
-
       const staged = await post(
         'administration.connector-stage',
         {
           catalogScope: { kind: 'server' },
-          entryId: 'catalog-api',
+          entryId: 'pos',
           expectedRevision: 0,
-          expectedProposalDigest: proposalDigest,
-          proposedEndpoint: endpoint,
-          expectedPolicyWrites: policyWrites,
           requestId: randomUUID(),
           declaration,
         },
@@ -2107,65 +2027,81 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       expect(staged.status, JSON.stringify(staged.body)).toBe(200);
       const versionDigest = staged.body.versionDigest as string;
 
-      const secretRef = (
+      const appKeyRef = (
         await post(
           'vault.server-mcp-secret-create',
           {
             requestId: randomUUID(),
-            material: 'fixture-connector-secret',
+            material: 'fixture-app-key-material',
+          },
+          operatorAuth
+        )
+      ).body.referenceId as string;
+      const secretKeyRef = (
+        await post(
+          'vault.server-mcp-secret-create',
+          {
+            requestId: randomUUID(),
+            material: 'fixture-secret-key-material',
           },
           operatorAuth
         )
       ).body.referenceId as string;
 
-      const selectConnection = async (
+      const selectWithShops = async (
         expectedRevision: number,
-        options: { readonly people: boolean; readonly orgSlug: string }
+        shopIds?: readonly string[]
       ): Promise<number> => {
         const connectionBase = {
-          kind: 'http-openapi' as const,
-          connectionId: 'catalog-main',
-          endpoint,
-          accountId: 'acct-1',
-          connectionValues: { orgSlug: options.orgSlug },
+          connectionId: 'pos-us',
+          region: 'US' as const,
+          corporationId: 'corp_1',
           workspaceIds: [workspaceId],
+          ...(shopIds === undefined ? {} : { shopIds: [...shopIds] }),
         };
-        const grants: { people?: { secret: string } } = {};
-        if (options.people) {
-          const grantRes = await post(
+        const appKeyGrant = (
+          await post(
             'vault.server-mcp-grant-create',
             {
               requestId: randomUUID(),
-              referenceId: secretRef,
+              referenceId: appKeyRef,
               connectorTarget: {
-                entryId: 'catalog-api',
+                entryId: 'pos',
                 versionDigest,
-                slot: 'secret',
-                audience: 'people',
-                authentication,
-                expectedVersion: 1,
                 connection: connectionBase,
+                slot: 'appKey',
               },
             },
             operatorAuth
-          );
-          expect(grantRes.status, JSON.stringify(grantRes.body)).toBe(200);
-          grants.people = { secret: grantRes.body.grantId as string };
-        }
+          )
+        ).body.grantId as string;
+        const secretKeyGrant = (
+          await post(
+            'vault.server-mcp-grant-create',
+            {
+              requestId: randomUUID(),
+              referenceId: secretKeyRef,
+              connectorTarget: {
+                entryId: 'pos',
+                versionDigest,
+                connection: connectionBase,
+                slot: 'secretKey',
+              },
+            },
+            operatorAuth
+          )
+        ).body.grantId as string;
         const selected = await post(
           'administration.connector-select',
           {
             catalogScope: { kind: 'server' },
-            entryId: 'catalog-api',
+            entryId: 'pos',
             expectedRevision,
-            expectedProposalDigest: proposalDigest,
-            expectedPolicyWrites: policyWrites,
             requestId: randomUUID(),
             versionDigest,
             connection: {
               ...connectionBase,
-              audiences: { people: options.people, workers: false },
-              grants,
+              grants: { appKey: appKeyGrant, secretKey: secretKeyGrant },
             },
           },
           operatorAuth
@@ -2174,55 +2110,39 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         return selected.body.revision as number;
       };
 
-      // 1. Disabled people audience: hidden from search and refused with zero HTTP calls.
-      const revDisabled = await selectConnection(staged.body.revision as number, {
-        people: false,
-        orgSlug: 'org-alpha',
-      });
-      const searchDisabled = await post('action.search', { workspaceId, query: '', limit: 50 });
-      expect(searchDisabled.status).toBe(200);
-      expect(searchDisabled.body.items).toEqual([]);
-      const readDisabled = await post('action.read', {
+      // 1. Absent shopIds means NO shop may be read: hidden from search and refused with zero HTTP calls.
+      const revAbsent = await selectWithShops(staged.body.revision as number, undefined);
+      const searchAbsent = await post('action.search', { workspaceId, query: '', limit: 50 });
+      expect(searchAbsent.status).toBe(200);
+      expect(searchAbsent.body.items).toEqual([]);
+      const readAbsent = await post('action.read', {
         workspaceId,
-        key: {
-          origin: 'connector',
-          scope: { kind: 'server' },
-          entryId: 'catalog-api',
-          actionId: 'list_items',
-        },
+        key: { origin: 'connector', scope: { kind: 'server' }, entryId: 'pos', actionId: 'menu' },
         version: versionDigest,
         bindingRevision: 1,
-        arguments: { projectId: 'proj-1' },
+        arguments: { shopId: 'shop_1' },
       });
-      expect(readDisabled.status).toBe(404);
+      expect(readAbsent.status).toBe(404);
       expect(httpCalls).toBe(0);
 
-      // 2. Enabled people audience: action.search / action.describe / action.read return ONLY declared fields + externallyInfluenced=true.
-      const revEnabled = await selectConnection(revDisabled, {
-        people: true,
-        orgSlug: 'org-alpha',
-      });
-      const searchEnabled = await post('action.search', { workspaceId, query: '', limit: 50 });
-      expect(searchEnabled.status).toBe(200);
-      const items = searchEnabled.body.items as Array<Record<string, unknown>>;
+      // 2. Declared shopIds: action.search / action.describe / action.read return ONLY declared fields + externallyInfluenced=true.
+      const revWithShop = await selectWithShops(revAbsent, ['shop_1']);
+      const searchWithShop = await post('action.search', { workspaceId, query: '', limit: 50 });
+      expect(searchWithShop.status).toBe(200);
+      const items = searchWithShop.body.items as Array<Record<string, unknown>>;
       expect(items).toHaveLength(1);
       const pin = items[0]!;
       expect(pin).toMatchObject({
         effect: 'read',
-        key: {
-          origin: 'connector',
-          scope: { kind: 'server' },
-          entryId: 'catalog-api',
-          actionId: 'list_items',
-        },
+        key: { origin: 'connector', scope: { kind: 'server' }, entryId: 'pos', actionId: 'menu' },
       });
 
       // Workspace-scoped connector keys are never bound and always answer 404 not_found.
       const workspaceScopedConnectorKey = {
         origin: 'connector' as const,
         scope: { kind: 'workspace' as const, workspaceId },
-        entryId: 'catalog-api',
-        actionId: 'list_items',
+        entryId: 'pos',
+        actionId: 'menu',
       };
       const describeWorkspaceConnector = await post('action.describe', {
         workspaceId,
@@ -2236,7 +2156,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         key: workspaceScopedConnectorKey,
         version: pin.version,
         bindingRevision: pin.bindingRevision,
-        arguments: { projectId: 'proj-1' },
+        arguments: { shopId: 'shop_1' },
       });
       expect(readWorkspaceConnector.status).toBe(404);
 
@@ -2253,41 +2173,40 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         key: pin.key,
         version: pin.version,
         bindingRevision: pin.bindingRevision,
-        arguments: { projectId: 'proj-1' },
+        arguments: { shopId: 'shop_1' },
       });
       expect(readAllowed.status, JSON.stringify(readAllowed.body)).toBe(200);
       expect(readAllowed.body).toEqual({
-        result: { items: [{ name: 'Catalog Item' }] },
+        result: { menuList: [{ name: 'Latte' }] },
         externallyInfluenced: true,
       });
       expect(JSON.stringify(readAllowed.body)).not.toContain('MUST_BE_STRIPPED');
-      expect(JSON.stringify(readAllowed.body)).not.toContain('ALSO_STRIPPED');
       expect(httpCalls).toBe(1);
 
-      // Attempting to override a connectionField fails closed before dispatch (zero extra HTTP calls).
-      const readOverride = await post('action.read', {
+      // Unlisted shop fails closed before dispatch (zero extra HTTP calls).
+      const readUnlisted = await post('action.read', {
         workspaceId,
         key: pin.key,
         version: pin.version,
         bindingRevision: pin.bindingRevision,
-        arguments: { projectId: 'proj-1', org: 'other-org' },
+        arguments: { shopId: 'shop_2' },
       });
-      expect(readOverride.status).toBe(400);
+      expect(readUnlisted.status).toBe(404);
       expect(httpCalls).toBe(1);
 
-      // 3. Changing the binding mid-flight (after HTTP response arrives, before release) fails disclosure closed!
+      // 3. Removing shop_1 from shopIds mid-flight (after HTTP response arrives, before release) fails disclosure closed!
       onExchange = async () => {
-        await selectConnection(revEnabled, { people: true, orgSlug: 'org-beta' });
+        await selectWithShops(revWithShop, ['shop_other']);
       };
-      const readChangedMidFlight = await post('action.read', {
+      const readRemovedMidFlight = await post('action.read', {
         workspaceId,
         key: pin.key,
         version: pin.version,
         bindingRevision: pin.bindingRevision,
-        arguments: { projectId: 'proj-1' },
+        arguments: { shopId: 'shop_1' },
       });
-      expect(readChangedMidFlight.status).toBe(404);
-      expect(JSON.stringify(readChangedMidFlight.body)).not.toContain('Catalog Item');
+      expect(readRemovedMidFlight.status).toBe(404);
+      expect(JSON.stringify(readRemovedMidFlight.body)).not.toContain('Latte');
     } finally {
       stopping.abort();
       vault.lock();
@@ -2543,9 +2462,19 @@ for (const first of ['unknown', 'succeeded'] as const) {
     let calls = 0;
     try {
       await vault.unlock({ masterKey: await readFile(keyPath) });
+      const startup = loadStartupBootAndConfig({
+        dataRoot,
+        env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
+      });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
       const owner = {
         dataRoot,
-        runtimeConfig: createRuntimeConfigManager({ dataRoot }),
+        runtimeConfig,
         readers: {},
       };
       const result = { content: [{ type: 'text' as const, text: 'delayed' }] };

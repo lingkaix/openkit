@@ -13,8 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { CONFIG_KIND_IDS, type ConfigScopeKind } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
-import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
-import { StoredWorkspaceV1Schema, writeRetainedV1 } from '@openkit/storage';
+import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
@@ -41,6 +40,7 @@ import {
 } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { startedTurnIdForCommand } from '../history/history-tx.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { workspaceUserCaller } from '../history/thread-access.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createAutomationTurn } from '../history/work-history-writes.js';
@@ -59,6 +59,7 @@ import {
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
 import { prepareDatabases } from './boot-preparation.js';
+import type { StorageStatementRunResult, StorageWriteTx } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { admitDataRootForBoot, type CoreDb } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
@@ -667,6 +668,11 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       });
       const committedRevisionId = applied.revisionId;
       expect(runtimeConfig.refusesChannels(ws.id)).toBe(true);
+      const wsBundle = await client.operations['config.bundle-export']({
+        scopeKind: 'workspace',
+        ownerId: ws.id,
+        keys: [{ kind: 'workspace.settings', instanceId: 'default' }],
+      });
 
       // Introduce legacy config/server.jsonc AFTER startup (still no config/boot.jsonc).
       mkdirSync(dirname(strayLegacyPath), { recursive: true });
@@ -717,21 +723,12 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           scopeKind: 'workspace',
           ownerId: ws.id,
           targetGeneration: initialWsHead.targetGeneration,
+          expectedRevisions: { 'workspace.settings/default': committedRevisionId },
+          manifest: wsBundle.manifest,
+          files: wsBundle.files,
+          bindings: { credentials: {}, principals: {}, resources: {} },
+          dryRun: false,
           reason: 'Must fail closed on bundle write while stray server.jsonc exists',
-          changes: [
-            {
-              kind: 'workspace.settings',
-              instanceId: 'default',
-              expectedRevisionId: committedRevisionId,
-              text: JSON.stringify({
-                schemaVersion: 2,
-                agents: [],
-                internalRoles: [],
-                roots: [],
-              }),
-              remove: false,
-            },
-          ],
         })
       ).rejects.toMatchObject({
         status: 409,
@@ -768,14 +765,15 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           'INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, ?, 1, ?)'
         )
         .run(wsId, stagedWsRow.schemaVersion, JSON.stringify(stagedWsRow));
-      const stagedTx: ConfigSqlHandle = {
+      const stagedTx: ConfigSqlHandle & Pick<StorageWriteTx, 'run'> = {
         get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
           stagedDb.prepare(sql).get(...params) as T | undefined,
         all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
           stagedDb.prepare(sql).all(...params) as T[],
-        run: (sql: string, ...params: unknown[]) => ({
-          changes: stagedDb.prepare(sql).run(...params).changes,
-        }),
+        run: (sql: string, ...params: unknown[]): StorageStatementRunResult => {
+          const result = stagedDb.prepare(sql).run(...params);
+          return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
+        },
       };
       initializeConfigRevisionInTx(stagedTx, workspaceSettingsKindDescriptor, {
         key: {

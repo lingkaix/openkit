@@ -1,14 +1,20 @@
 // openkit-test-platform: posix
 
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
-import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  copyRoot,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -964,6 +970,71 @@ describe('durable emergency withdrawal stop wishes', () => {
         administrator.session
       )
     ) as { readonly grantId: string };
+    const FILE_AGENT = 'codex-file-mixed';
+    const sshAgentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    };
+    const fileAgentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: FILE_AGENT,
+    };
+    const currentSshAgent = await readStandingConfig(setupCore, administrator.session, sshAgentKey);
+    const sshAgentDoc = structuredClone(currentSshAgent.document);
+    const fileAgentDoc = structuredClone(currentSshAgent.document);
+    sshAgentDoc.sandbox = {
+      ...sshAgentDoc.sandbox,
+      credentialDeclarations: [
+        {
+          id: 'mixed-ssh',
+          requirementId: 'mixed-cred',
+          required: true,
+          visibility: 'external-handle',
+          consumer: 'ssh-agent',
+          purpose: 'Sign SSH challenges without reading private key bytes.',
+        },
+      ],
+    };
+    fileAgentDoc.id = FILE_AGENT;
+    fileAgentDoc.displayName = 'Codex File Mixed';
+    fileAgentDoc.sandbox = {
+      ...fileAgentDoc.sandbox,
+      credentialDeclarations: [
+        {
+          id: 'mixed-file',
+          requirementId: 'mixed-cred',
+          required: true,
+          visibility: 'runtime-file',
+          targetPath: SECRET_FILE,
+          purpose: 'Write key file into Sandbox.',
+        },
+      ],
+    };
+    await applyStandingConfig(
+      setupCore,
+      administrator.session,
+      sshAgentKey,
+      sshAgentDoc,
+      currentSshAgent,
+      'Declare external-handle SSH credential on Worker agent for mixed grant test.'
+    );
+    const currentFileAgent = await readStandingConfig(
+      setupCore,
+      administrator.session,
+      fileAgentKey
+    );
+    await applyStandingConfig(
+      setupCore,
+      administrator.session,
+      fileAgentKey,
+      fileAgentDoc,
+      currentFileAgent,
+      'Create runtime-file Worker agent for mixed grant test.'
+    );
     await setupCore.stop();
 
     // Widen the single grant to allow both external-handle (SSH signing) and runtime-file.
@@ -976,43 +1047,21 @@ describe('durable emergency withdrawal stop wishes', () => {
       wsDb.close();
     }
 
-    const FILE_AGENT = 'codex-file-mixed';
-    const { core, host } = await openWorkers(
-      { ...seed, team: { ...seed.team, dataRoot: root } },
-      async (place) => {
-        const sshAgentPath = join(place, 'config', 'agents', 'codex.agent.jsonc');
-        const sshAgent = JSON.parse(await readFile(sshAgentPath, 'utf8'));
-        const fileAgent = structuredClone(sshAgent);
-        sshAgent.sandbox.credentialDeclarations = [
-          {
-            id: 'mixed-ssh',
-            requirementId: 'mixed-cred',
-            required: true,
-            visibility: 'external-handle',
-            consumer: 'ssh-agent',
-            purpose: 'Sign SSH challenges without reading private key bytes.',
-          },
-        ];
-        fileAgent.id = FILE_AGENT;
-        fileAgent.displayName = 'Codex File Mixed';
-        fileAgent.sandbox.credentialDeclarations = [
-          {
-            id: 'mixed-file',
-            requirementId: 'mixed-cred',
-            required: true,
-            visibility: 'runtime-file',
-            targetPath: SECRET_FILE,
-            purpose: 'Write key file into Sandbox.',
-          },
-        ];
-        await writeFile(sshAgentPath, JSON.stringify(sshAgent));
-        await writeFile(
-          join(place, 'config', 'agents', `${FILE_AGENT}.agent.jsonc`),
-          JSON.stringify(fileAgent)
-        );
-        const wsConfigPath = join(place, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-        const wsConfig = JSON.parse(await readFile(wsConfigPath, 'utf8'));
-        wsConfig.workspace.agents = [
+    const { core, host } = await openWorkers({ ...seed, team: { ...seed.team, dataRoot: root } });
+    const wsSettingsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const currentWsSettings = await readStandingConfig(core, administrator.session, wsSettingsKey);
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      wsSettingsKey,
+      {
+        ...currentWsSettings.document,
+        agents: [
           {
             agentId: WORKER_AGENT,
             credentialBindings: [{ requirementId: 'mixed-cred', vaultGrantId: grantId }],
@@ -1021,9 +1070,10 @@ describe('durable emergency withdrawal stop wishes', () => {
             agentId: FILE_AGENT,
             credentialBindings: [{ requirementId: 'mixed-cred', vaultGrantId: grantId }],
           },
-        ];
-        await writeFile(wsConfigPath, JSON.stringify(wsConfig));
-      }
+        ],
+      },
+      currentWsSettings,
+      'Bind SSH-handle and runtime-file agents to the widened mixed grant.'
     );
 
     await host.disconnect();

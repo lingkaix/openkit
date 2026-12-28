@@ -7,7 +7,7 @@ import {
   projectWholeDeploymentRestoreAuthority,
   readWorkspaceMembershipForRestoreInTx,
 } from '../auth/membership-copy.js';
-import { readResourceCatalogAt, resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
+import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
 import {
   copyRoot,
   disposeCores,
@@ -20,8 +20,10 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceDbPath } from './fs-layout.js';
 import { createStagingReadTx } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let backupId: string;
@@ -138,10 +140,14 @@ it('keeps an unchanged connector declaration but requires a new human selection 
   );
   const { backupId } = ok(await core.call('backup.create', {}, admin));
   await core.stop();
-  const scope = { kind: 'server' } as const;
-  const read = () =>
-    readResourceCatalogAt(resourceCatalogDocumentPath(dataRoot, scope), scope).connectors;
-  const before = read();
+  const read = async () => {
+    try {
+      return (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).connectors;
+    } finally {
+      await shutdownCoreStorageClient(dataRoot, { drain: true });
+    }
+  };
+  const before = await read();
   expect(before?.entries.find(({ id }) => id === entryId)?.binding?.enabled).toBe(true);
   const run = await runRestoreCommand(
     '--backup-root',
@@ -150,7 +156,7 @@ it('keeps an unchanged connector declaration but requires a new human selection 
     dataRoot
   );
   expect(run.code, run.output).toBe(0);
-  const restored = read();
+  const restored = await read();
   expect(restored?.versions).toEqual(before?.versions);
   expect(restored?.entries.find(({ id }) => id === entryId)).toMatchObject({
     currentDigest: staged.versionDigest,

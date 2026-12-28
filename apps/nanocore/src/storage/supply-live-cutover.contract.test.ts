@@ -2128,7 +2128,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).toBe(0);
     expect(existsSync(wsCatalogDir)).toBe(false);
 
-    // 2) Mixed-root boundary with config/boot.jsonc beside config/server.jsonc refuses with 409 unconverted_mixed_root.
+    // 2) Mixed-root boundary with config/boot.jsonc beside config/server.jsonc refuses with 409 unconverted_root_requires_stopped_conversion.
     writeFileSync(bootJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
     await expect(
       createServerMcpOffMain(dataRoot, {
@@ -2143,7 +2143,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
         },
       })
-    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_root_requires_stopped_conversion' });
     await expect(
       importSkillOffMain(dataRoot, {
         caller: adminCaller,
@@ -2158,7 +2158,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         },
         tree: skillTree('p1-mixed-skill', 'must not stage on mixed root'),
       })
-    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_root_requires_stopped_conversion' });
     expect(countRows(fixture.core, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
     expect(countRows(fixture.workspace, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
     expect(existsSync(wsCatalogDir)).toBe(false);
@@ -2251,7 +2251,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     //    prevents startup and new writes, including promotion.
     writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
     expect(() => loadBootConfig({ dataRoot, env: {}, explicitMode: 'local' })).toThrow(
-      /unconverted mixed/i
+      /This Data Root comes from an earlier release/i
     );
 
     const promoteReqId = randomUUID();
@@ -2268,7 +2268,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           expectedCurrentDigest: skillOk.value.version.digest,
         },
       })
-    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_root_requires_stopped_conversion' });
     const wsRead = new Database(
       workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
       { readonly: true }

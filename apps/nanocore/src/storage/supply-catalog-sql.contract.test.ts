@@ -32,6 +32,7 @@ import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
+  readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 
 function makeWsDb(): ConfigSqlHandle {
