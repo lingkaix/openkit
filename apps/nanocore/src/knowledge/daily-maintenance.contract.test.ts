@@ -2,11 +2,11 @@
 // Anchors: A-KNW-15 in docs/core/knowledge.md. The accepted section "Knowledge Manager daily maintenance"
 // in legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md. A scheduled run is the same
 // maintenance a person can ask for, at most once each UTC day, and a skip stays visible.
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   copyRoot,
@@ -14,6 +14,7 @@ import {
   ok,
   openSession,
   type Person,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -62,16 +63,40 @@ async function startDay(dataRoot: string, daysLater = 0): Promise<Day> {
   return { core, owner: await openSession(core, 'owner') };
 }
 
-async function enableSchedule(dataRoot: string): Promise<void> {
-  const workspacePath = join(dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
-  const workspace = JSON.parse(await readFile(workspacePath, 'utf8'));
-  workspace.workspace.knowledgeMaintenance = maintenance;
-  await writeFile(workspacePath, JSON.stringify(workspace));
-  const userDir = join(dataRoot, 'users', team.owner.userId, 'config');
-  await mkdir(userDir, { recursive: true });
-  await writeFile(
-    join(userDir, 'user.jsonc'),
-    JSON.stringify({ schemaVersion: 1, knowledgeMaintenance: maintenance })
+async function enableSchedule(core: Core): Promise<void> {
+  const workspaceKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: team.workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const workspace = await readStandingConfig(core, team.administrator.session, workspaceKey);
+  await applyStandingConfig(
+    core,
+    team.administrator.session,
+    workspaceKey,
+    { ...workspace.document, knowledgeMaintenance: maintenance },
+    workspace,
+    'Enable the daily knowledge maintenance schedule of this Workspace.'
+  );
+  const userKey = {
+    scopeKind: 'user' as const,
+    ownerId: team.owner.userId,
+    kind: 'user.preferences',
+    instanceId: 'default',
+  };
+  const owner = await openSession(core, 'owner');
+  const user = await readStandingConfig(core, team.administrator.session, userKey);
+  await applyStandingConfig(
+    core,
+    owner.session,
+    userKey,
+    {
+      ...(user.document ?? { schemaVersion: 1, workspaces: [] }),
+      knowledgeMaintenance: maintenance,
+    },
+    user,
+    'Enable the daily knowledge maintenance schedule of this person.'
   );
 }
 
@@ -203,8 +228,8 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
   });
   const before = provider.requests.length;
   const root = await copyRoot(team.dataRoot);
-  await enableSchedule(root);
   let day = await startDay(root);
+  await enableSchedule(day.core);
   const first = await untilScheduled(day, 1);
   expect(first).toHaveLength(1);
   expect(first[0]?.status).toBe('completed');
@@ -310,12 +335,9 @@ it('records a pause and calls no model', async () => {
   });
   const before = provider.requests.length;
   const root = await copyRoot(team.dataRoot);
-  await enableSchedule(root);
-  const serverPath = join(root, 'config', 'server.jsonc');
-  const server = JSON.parse(await readFile(serverPath, 'utf8'));
-  server.security = { ...server.security, pauseAgentWork: true };
-  await writeFile(serverPath, JSON.stringify(server));
   const { core } = await startDay(root);
+  await enableSchedule(core);
+  await pauseAgentWork(core, team.administrator, true);
   const deadline = Date.now() + 15_000;
   let paused = false;
   while (Date.now() < deadline) {
@@ -359,7 +381,9 @@ it('one daily pass learns the next batch and tells readers what still waits (A-K
     );
   }
   await core.stop();
-  await enableSchedule(root);
+  const scheduledDay = await startDay(root);
+  await enableSchedule(scheduledDay.core);
+  await scheduledDay.core.stop();
   const learned: string[][] = [];
   provider.answer = (request) => {
     const text = JSON.stringify(request.body.messages);

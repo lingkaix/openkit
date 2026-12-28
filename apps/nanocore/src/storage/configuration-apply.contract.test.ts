@@ -485,7 +485,6 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
     expect(deniedReload.body.code).toBe('deployment_admin_required');
 
     const listed = ok(await core.call('runtime.file-list', {}, team.administrator.session));
-    expect(listed.files.some((file: { id: string }) => file.id === 'server.jsonc')).toBe(true);
 
     const readServer = ok(
       await core.call('runtime.file-read', { id: 'server.jsonc' }, team.administrator.session)

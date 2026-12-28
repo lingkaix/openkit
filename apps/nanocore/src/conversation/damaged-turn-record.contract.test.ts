@@ -1,10 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { copyRoot, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import {
+  applyStandingConfig,
+  copyRoot,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import { breakTurnRecordJson, removeTurnRow } from '../test-support/damaged-turn-record.js';
 import {
   configureModelProvider,
@@ -42,10 +48,23 @@ beforeAll(async () => {
   workers = await seedWorkers(provider);
   const { dataRoot, administrator, workspaceId } = workers.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
-  const path = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.workspace.defaultAgentId = WORKER_AGENT;
-  await writeFile(path, JSON.stringify(config));
+  const workerSetup = await startCore({ dataRoot, mode: 'server' });
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(workerSetup, administrator.session, key);
+  await applyStandingConfig(
+    workerSetup,
+    administrator.session,
+    key,
+    { ...current.document, defaultAgentId: WORKER_AGENT },
+    current,
+    'Set the Workspace default Worker Agent.'
+  );
+  await workerSetup.stop();
 });
 
 afterAll(async () => {

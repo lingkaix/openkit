@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -11,6 +10,7 @@ import { deriveKnowledgeSourceId } from '../knowledge/knowledge-records.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   copyRoot,
@@ -18,6 +18,7 @@ import {
   fixtureRoot,
   ok,
   openSession,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -35,11 +36,7 @@ import { issueToken } from '../test-support/outside-agent.js';
 import { seedWorkers } from '../test-support/outside-host.js';
 import { runWorker, useTool } from '../test-support/worker-tools.js';
 import { page } from '../test-support/workspace-content.js';
-import {
-  readDataRootLayoutMarker,
-  serverStoragePath,
-  workspaceGenerationPath,
-} from './fs-layout.js';
+import { serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let seed: string;
@@ -618,8 +615,7 @@ it('checks the current mode on restart for a tell kept in local mode (A-POL-80)'
   const dataRoot = join(await fixtureRoot(), 'data');
   const local = () => startCore({ dataRoot, mode: 'local', identified: true });
   core = await local();
-  const targetGeneration = readDataRootLayoutMarker(dataRoot).deploymentId;
-  const server = { scopeKind: 'server', ownerId: 'server' };
+  const server = { scopeKind: 'server' as const, ownerId: 'server' };
   const profile = {
     schemaVersion: 2,
     ...standInProviderFields(provider),
@@ -627,53 +623,33 @@ it('checks the current mode on restart for a tell kept in local mode (A-POL-80)'
   };
   const providerKey = { ...server, kind: 'provider', instanceId: profile.id };
   const gatewayKey = { ...server, kind: 'gateway', instanceId: 'default' };
-  const read = async (key: typeof gatewayKey) => ok(await core.call('config.read', { key }, {}));
-  const apply = async (
-    key: typeof gatewayKey,
-    expectedRevisionId: string | null,
-    document: object
-  ) => {
-    const requestId = randomUUID();
-    const result = ok(
-      await core.call(
-        'config.apply',
-        {
-          requestId,
-          key,
-          targetGeneration,
-          expectedRevisionId,
-          text: JSON.stringify(document),
-          remove: false,
-          reason: 'Route local notebook maintenance to the test provider.',
-        },
-        {},
-        requestId
-      )
-    );
-    expect(result.outcome).toBe('active');
-    return result.revisionId;
-  };
-  const gateway = await read(gatewayKey);
-  let current = gateway.document;
-  if (gateway.currentRevisionId === null) {
-    // A fresh root has no authored gateway. Keep the shipped models and omit its empty legacy envelope.
-    const { extensions, ...shipped } = JSON.parse(
-      await readFile(new URL('../../data-templates/config/gateway.jsonc', import.meta.url), 'utf8')
-    );
-    expect(extensions).toEqual({});
-    current = shipped;
-  }
-  const routed = withStandInRoutes(current);
-  const providerRevision = await apply(providerKey, null, profile);
-  const gatewayRevision = await apply(gatewayKey, gateway.currentRevisionId, routed);
+  const providerHead = await readStandingConfig(core, {}, providerKey);
+  const gatewayHead = await readStandingConfig(core, {}, gatewayKey);
+  const routed = withStandInRoutes(gatewayHead.document);
+  const providerApplied = await applyStandingConfig(
+    core,
+    {},
+    providerKey,
+    profile,
+    providerHead,
+    'Route local notebook maintenance to the test provider.'
+  );
+  const gatewayApplied = await applyStandingConfig(
+    core,
+    {},
+    gatewayKey,
+    routed,
+    gatewayHead,
+    'Route local notebook maintenance to the test provider.'
+  );
   await core.stop();
   core = await local();
-  expect(await read(providerKey)).toMatchObject({
-    currentRevisionId: providerRevision,
+  expect(await readStandingConfig(core, {}, providerKey)).toMatchObject({
+    currentRevisionId: providerApplied.currentRevisionId,
     document: profile,
   });
-  expect(await read(gatewayKey)).toMatchObject({
-    currentRevisionId: gatewayRevision,
+  expect(await readStandingConfig(core, {}, gatewayKey)).toMatchObject({
+    currentRevisionId: gatewayApplied.currentRevisionId,
     document: routed,
   });
   const end = await busy('knowledge.server.maintain', {}, {});

@@ -1,14 +1,14 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Caller,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -407,11 +407,25 @@ describe('thread.history.read', () => {
 describe('skill.read', () => {
   beforeAll(async () => {
     await core.stop();
-    const path = join(team.dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
-    const config = JSON.parse(await readFile(path, 'utf8'));
-    config.workspace.assistant = { resources: { skillIds: [SKILL, 'skill-that-is-gone'] } };
-    await writeFile(path, JSON.stringify(config));
     core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    const key = {
+      scopeKind: 'workspace' as const,
+      ownerId: team.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const current = await readStandingConfig(core, team.administrator.session, key);
+    await applyStandingConfig(
+      core,
+      team.administrator.session,
+      key,
+      {
+        ...current.document,
+        assistant: { resources: { skillIds: [SKILL, 'skill-that-is-gone'] } },
+      },
+      current,
+      'Select the Assistant Skills of this Workspace.'
+    );
   });
 
   it('lists only the Skills that the Workspace selected for its Assistant', async () => {

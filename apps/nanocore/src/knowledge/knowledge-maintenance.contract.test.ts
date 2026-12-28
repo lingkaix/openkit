@@ -1,14 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
   type Reply,
+  readStandingConfig,
   runningCore,
   seedTeam,
   startCore,
@@ -394,11 +394,25 @@ it('Knowledge Manager: publishes on the authority that the Workspace gave, excep
   // Automatic Learning And Evidence Assessment: the delegation governs publication, and edits of
   // people since the run before are inputs.
   await core.stop();
-  const path = join(team.dataRoot, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.workspace.knowledgeMaintenance = { enabled: true, reviewRequiredPageIds: ['ferry'] };
-  await writeFile(path, JSON.stringify(config));
   core = await start();
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: team.workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(core, team.administrator.session, key);
+  await applyStandingConfig(
+    core,
+    team.administrator.session,
+    key,
+    {
+      ...current.document,
+      knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: ['ferry'] },
+    },
+    current,
+    'Publish Workspace knowledge maintenance authority.'
+  );
   await write('bread', 'Bread', 'Knead the dough for ten minutes.');
   const readThen = (path: string, change: object, seen?: (task: Any) => void) => [
     (_: Any, request: ModelRequest) => {
