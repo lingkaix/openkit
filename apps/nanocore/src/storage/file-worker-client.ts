@@ -64,6 +64,13 @@ import type {
   listWorkspaceBackups,
   WorkspaceBackupPostureSummary,
 } from '../workspace/workspace-backup-shelf.js';
+import type {
+  ClosedWorkspaceInput,
+  ClosedWorkspaceInventory,
+  InspectedRestoreCopy,
+  RestoreCopyInput,
+  RestoreServerAuthority,
+} from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
@@ -99,7 +106,9 @@ import type {
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceDamage,
   FileWorkerWorkspaceExportVerifyResult,
-  FileWorkerWorkspaceRestoreSlotEntry,
+  FileWorkerWorkspaceLoss,
+  FileWorkerWorkspaceRestoreScan,
+  FileWorkerWorkspaceRestoreSlots,
   FileWorkerWriteExportInput,
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
@@ -177,6 +186,8 @@ type FileWorkerCallRequest =
   | ({ readonly kind: 'capture-data-root' } & CaptureDataRootInput)
   | ({ readonly kind: 'seal-data-root-backup' } & SealDataRootBackupInput)
   | { readonly kind: 'verify-data-root-backup'; readonly backupRoot: string }
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-restore-copy' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-closed-workspace-inventory' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-workspace-damage' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'keep-workspace-as-found' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-workspace-backup' }>, 'id'>
@@ -186,6 +197,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-kept-workspace' }>, 'id'>
   | ({ readonly kind: 'retire-workspace-restore-slot' } & FileWorkerRetireRestoreSlotInput)
   | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'scan-workspace-restore-slots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-unsupported-workspace-record' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
@@ -1165,6 +1177,7 @@ export function fileWorkerCaptureWorkspaceBackup(
     readonly knowledgeBaseIds?: readonly string[] | undefined;
     readonly omittedVolumes?: readonly string[] | undefined;
     readonly createdAt: string;
+    readonly expectedWorkerLossDigest?: string | null | undefined;
     readonly maxAllowedBytes?: number | undefined;
   },
   signal?: AbortSignal
@@ -1216,14 +1229,38 @@ export function fileWorkerVerifyDataRootBackup(
 }
 
 /** Checks a closed Workspace. It fails when the check cannot finish. */
-export function fileWorkerFindWorkspaceDamage(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly sourceGeneration: number;
-  },
+export function fileWorkerReadRestoreCopy(
+  input: RestoreCopyInput,
   signal?: AbortSignal
-): Promise<FileWorkerWorkspaceDamage | null> {
+): Promise<InspectedRestoreCopy> {
+  return sharedFileWorker.call({ kind: 'read-workspace-restore-copy', input }, signal);
+}
+
+export function fileWorkerReadClosedWorkspaceInventory(
+  input: ClosedWorkspaceInput,
+  signal?: AbortSignal
+): Promise<ClosedWorkspaceInventory> {
+  return sharedFileWorker.call({ kind: 'read-closed-workspace-inventory', input }, signal);
+}
+
+type DamageTarget = {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly sourceGeneration: number;
+};
+
+export function fileWorkerFindWorkspaceDamage(
+  input: DamageTarget & { readonly includeWorkerLoss: true },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null>;
+export function fileWorkerFindWorkspaceDamage(
+  input: DamageTarget & { readonly includeWorkerLoss?: false },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDamage | null>;
+export function fileWorkerFindWorkspaceDamage(
+  input: DamageTarget & { readonly includeWorkerLoss?: boolean },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null> {
   return sharedFileWorker.call({ kind: 'find-workspace-damage', ...input }, signal);
 }
 
@@ -1261,6 +1298,8 @@ export function fileWorkerStageWorkspaceRestoreTree(
     readonly previousGeneration: number;
     readonly nextGeneration: number;
     readonly ownerUserId: string;
+    readonly server: RestoreServerAuthority;
+    readonly accessChangesDigest: string | undefined;
     readonly failedChecks: readonly string[];
     readonly restoredBy: { readonly userId: string; readonly requestId: string };
     readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
@@ -1315,10 +1354,8 @@ export function fileWorkerVerifyKeptWorkspace(
     readonly kept: FileWorkerKeptWorkspace;
   },
   signal?: AbortSignal
-): Promise<void> {
-  return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'verify-kept-workspace', ...input }, signal)
-    .then(() => undefined);
+): Promise<{ readonly manifestDigest: string }> {
+  return sharedFileWorker.call({ kind: 'verify-kept-workspace', ...input }, signal);
 }
 
 export function fileWorkerRetireWorkspaceRestoreSlot(
@@ -1330,14 +1367,29 @@ export function fileWorkerRetireWorkspaceRestoreSlot(
     .then(() => undefined);
 }
 
-export function fileWorkerListWorkspaceRestoreSlots(
-  input: { readonly dataRoot: string },
+/** Only boot needs to discover restore slots outside the selected Workspace. */
+export function fileWorkerScanWorkspaceRestoreSlots(
+  dataRoot: string
+): Promise<FileWorkerWorkspaceRestoreScan> {
+  return sharedFileWorker.call<FileWorkerWorkspaceRestoreScan>({
+    kind: 'scan-workspace-restore-slots',
+    dataRoot,
+  });
+}
+
+export async function fileWorkerListWorkspaceRestoreSlots(
+  input: { readonly dataRoot: string; readonly workspaceId: string },
   signal?: AbortSignal
-): Promise<readonly FileWorkerWorkspaceRestoreSlotEntry[]> {
-  return sharedFileWorker.call<readonly FileWorkerWorkspaceRestoreSlotEntry[]>(
-    { kind: 'list-workspace-restore-slots', ...input },
-    signal
-  );
+): Promise<FileWorkerWorkspaceRestoreSlots> {
+  try {
+    return await sharedFileWorker.call<FileWorkerWorkspaceRestoreSlots>(
+      { kind: 'list-workspace-restore-slots', ...input },
+      signal
+    );
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
 }
 
 export function fileWorkerVerifyPlacedWorkspaceRestore(

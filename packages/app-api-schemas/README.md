@@ -31,6 +31,10 @@ One family is exported but not part of the running API: the product integrity ch
 
 The [Turn read](src/turn-operations.ts) can include `childActivity`. Show “This Harness does not report child activity” for `unsupported`. Only `complete` with zero counts establishes a reported zero. `unknown` means there is no report to rely on, and `partial` counts only what Core observed. When the four counts add up to more than the length of `children`, show that the list is cut.
 
+In `workspace.backup-restore-preview`, a failed inspection returns `selected.kept.kind: "unknown"` and `selected.canonicalChoice: null`. The administrator can repeat the comparison but cannot submit it for replacement. In `selected.access`, the returning owner's ID and display name can each be unknown. Neither field falls back to the present owner. Preview and result use `presentation.savedSecrets` for a separate paragraph under **Kept**. A null value omits that paragraph. The `saved_secrets_unknown` blocker prevents replacement when Core cannot establish which secrets would be used.
+
+When Core can identify a restore slot but cannot read its contents, `workspace.recovery-inspect` reports `Restore slot contents` in `currentState.unreadableState`. A null flag in `outcome` or `currentState.leftoverRestoreSlots` means **Not known**. Only a successful check can report absence as `false`.
+
 In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and providers. Core returns `null` when the default is usable.
 
 ## Add or change an operation

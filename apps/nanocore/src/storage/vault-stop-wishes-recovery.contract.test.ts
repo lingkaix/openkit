@@ -1,10 +1,12 @@
 // openkit-test-platform: posix
+
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -265,6 +267,10 @@ describe('durable emergency withdrawal stop wishes', () => {
       )
     );
 
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const earlier = await reviewedRestore(core, workspaceId, olderBackupId, administrator.session);
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
+
     let running = () => {};
     const workerStarted = new Promise<void>((resolve) => {
       running = resolve;
@@ -325,12 +331,19 @@ describe('durable emergency withdrawal stop wishes', () => {
       randomUUID()
     );
     expect(archiving.status).toBe(409);
-    const restoreWhileHeld = await core.call(
-      'workspace.backup-restore',
-      { workspaceId, backupId: olderBackupId, acknowledgeLostSafety: true },
+    const selected = await restorePreview(
+      core,
+      { workspaceId, backupId: olderBackupId },
       administrator.session
     );
-    expect(restoreWhileHeld.status).toBe(409);
+    expect(selected.canRestore).toBe(false);
+    expect(selected.blockers).toContainEqual(
+      expect.objectContaining({ code: 'workspace_not_archived' })
+    );
+
+    expect(
+      (await core.call('workspace.backup-restore', earlier, administrator.session)).status
+    ).toBe(409);
 
     // Direct stored-data carryover proof: restoring an older Workspace DB (zero vault_use_records)
     // over a replaced live DB with an open stop_requested_at carries the open wish row over intact.

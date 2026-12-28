@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -141,7 +143,10 @@ describe('a tool server that a restore brings back', () => {
         { timeout: 30_000 }
       )
       .toBe('archived');
-    const restore = { input: { ...backup, acknowledgeLostSafety: true }, requestId: randomUUID() };
+    const restore = {
+      input: await reviewedRestore(core, workspaceId, backupId, operator),
+      requestId: randomUUID(),
+    };
     const sendRestore = () =>
       call(core, 'workspace.backup-restore', restore.input, operator, restore.requestId);
     const report = ok(await sendRestore());

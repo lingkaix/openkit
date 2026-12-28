@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -157,10 +159,11 @@ async function restoreAfter(
   expect(last.error?.code ?? null).toBe(problem);
 
   ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-  await asAdministrator(core, 'workspace.backup-restore', {
-    backupId,
-    acknowledgeLostSafety: true,
-  });
+  await asAdministrator(
+    core,
+    'workspace.backup-restore',
+    await reviewedRestore(core, workspaceId, backupId, administrator.session)
+  );
   await host.disconnect();
   await core.stop();
   await takeSecretFromAgent(core, seed);

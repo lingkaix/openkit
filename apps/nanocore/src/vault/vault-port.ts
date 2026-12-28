@@ -21,6 +21,8 @@ export {
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
+  projectWorkspaceGrantEndCount,
+  projectWorkspaceSavedSecrets,
   projectWorkspaceVaultRestoreReset,
   readVaultRestoreSideMetadata,
   restoreActor,
@@ -28,6 +30,7 @@ export {
   type VaultRestoreReferenceMetadata,
   type VaultRestoreResetProjection,
   type VaultRestoreSideMetadata,
+  type WorkspaceSavedSecrets,
   workspaceVaultRestoreId,
 } from './vault-restore-merge.js';
 export {

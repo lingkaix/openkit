@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -13,8 +14,9 @@ import {
 import { openNotebook } from '../test-support/notebook.js';
 
 /*
- * A backup is older than what an administrator decided after it. A restored Workspace shows no page that
- * was masked at the moment of the restore. (A-KNW-28)
+ * A Workspace restore returns the captured Knowledge pages and masks together as one point in time.
+ * Masks captured in the backup return active, while masks or unmasks made after the backup are
+ * reverted to the capture point. (A-KNW-28)
  */
 
 /** Codes with which Core says that another storage operation holds the Workspace for a moment. */
@@ -90,9 +92,15 @@ async function openEmptyWorkspace(name: string) {
       ok(await call('workspace.backup-capture', { ...backup, purpose: 'backup' }, administrator));
       return async () => {
         ok(await call('workspace.archive', { workspaceId }, owner));
-        const input = { ...backup, acknowledgeLostSafety: true };
-        const { disposition } = ok(await call('workspace.backup-restore', input, administrator));
-        expect(disposition).toBe('restored');
+        const input = await reviewedRestore(
+          core,
+          workspaceId,
+          backup.backupId,
+          administrator.session
+        );
+        const restored = ok(await call('workspace.backup-restore', input, administrator));
+        expect(restored.disposition).toBe('restored');
+        return restored;
       };
     },
   };
@@ -105,63 +113,77 @@ async function openWorkspace(name: string) {
   return workspace;
 }
 
-describe('a page that an administrator masked', () => {
-  it('stays gone after the restore of a backup from before the mask', async () => {
-    const { notebook, backup, mask, masked } = await openWorkspace('Older backup');
+describe('Knowledge masks across Workspace restore (A-KNW-28)', () => {
+  it('returns captured masks and reverts masks made after the backup', async () => {
+    const { notebook, backup, mask, masked } = await openWorkspace('Point in time');
     ok(await notebook.create('dock', notebook.text('dock', 'The dock is new.')));
-    const shown = await notebook.revision();
+    ok(await notebook.create('pier', notebook.text('pier', 'The pier is closed.')));
+    const pierRev = await notebook.revision();
+    await mask('pier');
+
     const restore = await backup();
     await mask('ferry');
+    expect([...(await masked())].sort()).toEqual(['ferry', 'pier']);
+
     await restore();
 
-    expect(await masked()).toEqual(['ferry']);
-    expect(await notebook.ids()).toEqual(['dock']);
+    // Captured mask on pier remains active; post-backup mask on ferry is reverted to capture state.
+    expect(await masked()).toEqual(['pier']);
+    expect(await notebook.ids()).toEqual(['dock', 'ferry']);
     for (const operation of ['knowledge.notebook.history', 'knowledge.retrieval']) {
-      const input = operation.endsWith('retrieval') ? { query: 'late' } : {};
-      expect((await notebook.call(operation, input)).raw).not.toContain('The ferry');
+      const input = operation.endsWith('retrieval')
+        ? { query: 'pier', sourceScope: 'workspace' }
+        : {};
+      const reply = await notebook.call(operation, input);
+      ok(reply);
+      expect(reply.raw).not.toContain('The pier is closed.');
     }
-    const back = await notebook.restore('ferry', shown);
+    const back = await notebook.restore('pier', pierRev);
     expect(back.status, back.raw).toBeGreaterThanOrEqual(400);
+    expect(await notebook.ids()).toEqual(['dock', 'ferry']);
   });
 
-  it('stays gone after the restore of a backup in which the same mask was taken back', async () => {
-    const { notebook, backup, mask, unmask, masked } = await openWorkspace('Lifted in the backup');
+  it('restores a page that was masked in the backup as masked even when unmasked later', async () => {
+    const { notebook, backup, mask, unmask, masked } = await openWorkspace('Mask and unmask');
     await mask('ferry');
     const whileMasked = await backup();
     const lastRevision = await unmask('ferry');
+    ok(await notebook.restore('ferry', lastRevision));
     const afterwards = await backup();
+
+    // Restoring the earlier backup brings back the captured active mask.
     await whileMasked();
     expect(await masked()).toEqual(['ferry']);
+    expect(await notebook.ids()).toEqual([]);
 
+    // Restoring the later backup brings back the captured unmasked state.
     await afterwards();
-    expect(await masked()).toEqual(['ferry']);
-    const early = await notebook.restore('ferry', lastRevision);
-    expect(early.status, early.raw).toBeGreaterThanOrEqual(400);
-
-    // The administrator can still take it back, and then it is the page that it was.
-    ok(await notebook.restore('ferry', await unmask('ferry')));
+    expect(await masked()).toEqual([]);
     expect((await notebook.list()).map(({ content }) => content)).toEqual([
       expect.stringContaining('The ferry is late.'),
     ]);
   });
 
-  it('stays gone after the restore of a backup in which the Workspace had another notebook', async () => {
-    const { notebook, backup, write, mask, unmask, masked } =
+  it('returns the captured notebook without a later notebook’s mask for the same page ID', async () => {
+    const { notebook, backup, write, mask, masked, unmask } =
       await openEmptyWorkspace('Another notebook');
     const withoutNotebook = await backup();
     ok(await write('ferry', 'The ferry is late.'));
     ok(await write('dock', 'The dock is new.'));
+    const first = ok(await notebook.call('knowledge.notebook.list')).knowledgeBaseId;
+    expect(first).toEqual(expect.any(String));
     const withFirstNotebook = await backup();
     await withoutNotebook();
     ok(await write('ferry', 'The ferry is early.'));
+    const second = ok(await notebook.call('knowledge.notebook.list')).knowledgeBaseId;
+    expect(second).toEqual(expect.any(String));
+    expect(second).not.toBe(first);
     await mask('ferry');
-    await withFirstNotebook();
-
     expect(await masked()).toEqual(['ferry']);
-    expect(await notebook.ids()).toEqual(['dock']);
 
-    // The mask belongs to the notebook that is there now: it is taken back and made as anywhere else.
-    ok(await notebook.restore('ferry', await unmask('ferry')));
+    await withFirstNotebook();
+    expect(ok(await notebook.call('knowledge.notebook.list')).knowledgeBaseId).toBe(first);
+    expect(await masked()).toEqual([]);
     expect((await notebook.list()).map(({ content }) => content)).toEqual([
       expect.stringContaining('The dock is new.'),
       expect.stringContaining('The ferry is late.'),
@@ -169,28 +191,33 @@ describe('a page that an administrator masked', () => {
     const repeat = await mask('ferry');
     await repeat();
     expect(await notebook.ids()).toEqual(['dock']);
+    ok(await notebook.restore('ferry', await unmask('ferry')));
+    expect((await notebook.list()).find(({ id }) => id === 'ferry')?.content).toContain(
+      'The ferry is late.'
+    );
   });
 
-  it('stays gone after the restore of a backup from before the first notebook', async () => {
-    const { notebook, backup, write, mask, unmask, masked } =
-      await openEmptyWorkspace('No notebook yet');
+  it('restores a backup from before the first notebook without carrying later masks over', async () => {
+    const { notebook, backup, write, mask, masked } =
+      await openEmptyWorkspace('Pre-notebook capture');
     const withoutNotebook = await backup();
     ok(await write('ferry', 'The ferry is late.'));
     await mask('ferry');
-    await withoutNotebook();
-
     expect(await masked()).toEqual(['ferry']);
-    ok(await write('dock', 'The dock is new.'));
-    expect(await masked()).toEqual(['ferry']);
-    const again = await write('ferry', 'The ferry is late.');
-    expect(again.status, again.raw).toBeGreaterThanOrEqual(400);
-    expect(await notebook.ids()).toEqual(['dock']);
 
-    // After the administrator took it back, the page is written and masked as any other.
-    await unmask('ferry');
+    const restored = await withoutNotebook();
+    expect(restored.outcome.kind).toBe('completed');
+    expect(restored.outcome.knowledgeSchemaChange).toMatchObject({
+      status: 'changed',
+      restoredSchemaVersion: null,
+      restoredSchemaDigest: null,
+      replacedSchemaVersion: 'openkit-scope-knowledge-schema-v2',
+    });
+    expect(await masked()).toEqual([]);
     ok(await write('ferry', 'The ferry is early.'));
+    expect(await notebook.ids()).toEqual(['ferry']);
     const repeat = await mask('ferry');
     await repeat();
-    expect(await notebook.ids()).toEqual(['dock']);
+    expect(await notebook.ids()).toEqual([]);
   });
 });

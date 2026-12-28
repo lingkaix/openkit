@@ -8,13 +8,53 @@ import {
   selectThreadBoundaries,
 } from '../policy/policy-port.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
+import type { UserStorageCaller } from '../storage/storage-caller.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
+import type { Actor } from './identity.js';
+import {
+  isCredentialUsableInTx,
+  isCurrentDeploymentAdministratorInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
+} from './identity-tx.js';
 import {
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
 } from './workspace-membership-context.js';
+
+/** Recheck the admitted credential in current Core before each restore effect. The caller's closed sets still apply to disclosure. */
+export function isCurrentWorkspaceRestoreAdministratorInTx(
+  tx: StorageReadTx,
+  caller: UserStorageCaller,
+  actor: Actor,
+  now = new Date()
+): boolean {
+  if (
+    !caller.isDeploymentAdministrator ||
+    caller.userId !== actor.userId ||
+    !Number.isFinite(now.getTime())
+  )
+    return false;
+  if (!isCredentialUsableInTx(tx, actor, now)) return false;
+  switch (actor.kind) {
+    case 'local':
+      return (
+        tx.get<{ kind: string }>(
+          "SELECT kind FROM users WHERE id=? AND status='active'",
+          actor.userId
+        )?.kind === 'local'
+      );
+    case 'token':
+      return isCurrentDeploymentAdministratorInTx(tx, actor, now);
+    case 'session':
+      return (
+        !!actor.sessionId &&
+        !!actor.adminTokenId &&
+        resolveSessionDeploymentAdminTokenIdInTx(tx, actor.userId, now) === actor.adminTokenId
+      );
+  }
+}
 
 /** Safe typed blocking issue preventing publication of an invalid or unknown restore authority state. */
 export interface RestoreAuthorityBlockingIssue {

@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
+
 import { mkdir, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -144,7 +146,7 @@ describe('a Workspace that nobody backs up', () => {
     ok(
       await core.call(
         'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, workspaceId, backupId, administrator),
         administrator
       )
     );

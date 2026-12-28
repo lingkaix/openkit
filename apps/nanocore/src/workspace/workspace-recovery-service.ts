@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { WorkspaceRecoveryReport, WorkspaceSnapshotSelection } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type {
@@ -25,15 +26,24 @@ import {
 } from '../storage/file-worker-client.js';
 import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
-import { withWorkspaceMembershipGate } from './workspace-provisioning.js';
+import {
+  type WorkspaceRestoreCanonicalChoice,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
+import {
+  checkWorkspaceRestoreSlot,
+  withWorkspaceMembershipGate,
+} from './workspace-provisioning.js';
 import {
   admitReturned,
   keptWorkspaceOf,
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
+  type RestoreAdmission,
+  recheckRestore,
   restoreBudget,
+  restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
 import {
@@ -45,72 +55,149 @@ import {
 
 /** How a person deals with a restore that stopped, or with a Workspace that Core cannot trust. */
 
-interface RecoveryInput {
-  readonly caller: UserStorageCaller;
+interface RecoveryInput extends RestoreAdmission {
   readonly workspaceId: string;
   readonly selection: WorkspaceSnapshotSelection;
+  readonly w7Revision?: number | undefined;
+  readonly actorUserId?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
+/** Exact attempt-pinned recovery input (never translated back to a bare selection). */
+export interface ExactRecoveryAttemptInput extends RestoreAdmission {
+  readonly workspaceId: string;
+  readonly restoreOriginalKey: string;
+  readonly w7Revision: number;
+  readonly requestId: string;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/** Fresh choice reconstruction callback run under exclusion before continuing a stopped restore. */
+export type ReconstructFreshRestoreChoice = (context: {
+  readonly workspaceId: string;
+  readonly backupId: string;
+  readonly fromGeneration: number;
+  readonly fromRevision: number;
+  readonly acceptDamagedState?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}) => Promise<WorkspaceRestoreCanonicalChoice>;
+
 type Restore = Awaited<ReturnType<typeof readRestore>>;
 
-/** Reads what Core recorded about the restore that a person selected. */
+/** A missing hint says nothing about other attempts in the Workspace. */
+export function restoreAttemptNotFound(stoppedRequestId: string | null): OperationError {
+  return new OperationError(
+    'not_found',
+    stoppedRequestId
+      ? `No matching restore. The stopped restore has request ${stoppedRequestId}.`
+      : 'No matching Workspace restore attempt was recorded for this selector.',
+    404
+  );
+}
+
+/** Reads what Core recorded about the restore that a person selected or pinned by exact attempt key. */
 async function readRestore(
   dataRoot: string,
-  input: RecoveryInput & { readonly restoreOriginalKey?: string | undefined }
+  input: RestoreAdmission & {
+    readonly workspaceId: string;
+    readonly selection?: WorkspaceSnapshotSelection | undefined;
+    readonly w7Revision?: number | undefined;
+    readonly actorUserId?: string | undefined;
+    readonly restoreOriginalKey?: string | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }
 ) {
-  const { caller, workspaceId, selection, restoreOriginalKey, signal } = input;
-  const { record, w7, w1, w2, isLatest, stoppedRequestId } = await getCoreStorageClient(
-    dataRoot
-  ).read(
-    coreTarget(dataRoot),
-    workspaceStorageOperations.ops.restoreOriginalLookup,
-    { caller, query: { workspaceId, selection, restoreOriginalKey } },
-    { signal }
-  );
-  if (!record) throw new OperationError('not_found', 'There is no such Workspace.', 404);
-  if (!w7)
-    throw new OperationError(
-      'not_found',
-      stoppedRequestId
-        ? `No restore of this Workspace has this request or backup. The restore that is stopped has the request ${stoppedRequestId}.`
-        : 'No restore of this Workspace has this request or backup, and no restore of it is stopped.',
-      404
+  const { workspaceId, selection, w7Revision, actorUserId, restoreOriginalKey, signal } = input;
+  const { record, w7, w1, w2, isLatest, stoppedRequestId, pendingVaultConfirmation } =
+    await getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.restoreOriginalLookup,
+      {
+        ...restorePrincipal(input),
+        query: {
+          workspaceId,
+          ...(selection !== undefined ? { selection } : {}),
+          ...(w7Revision !== undefined ? { w7Revision } : {}),
+          ...(actorUserId !== undefined ? { actorUserId } : {}),
+          ...(restoreOriginalKey !== undefined ? { restoreOriginalKey } : {}),
+        },
+      },
+      { signal }
     );
+  if (!record) throw new OperationError('not_found', 'There is no such Workspace.', 404);
+  if (!w7) throw restoreAttemptNotFound(stoppedRequestId);
   // Core closes a Workspace after a committed restore only for that restore, which is the last one.
   const failure =
     isLatest && record.lifecycleState !== 'restoring'
       ? recoveryFailure(dataRoot, workspaceId)
       : undefined;
-  return { record, w7, w1, w2, failure };
+  return { record, w7, w1, w2, isLatest, pendingVaultConfirmation, failure };
 }
 
-/**
- * Reads the restore that a request to finish or abandon it means. The first attempt binds the request
- * to that restore before anything changes, so a repeat never acts on a later one. (A-PRT-104)
- */
-async function bindRestore(
+type RecoveryOperation =
+  | typeof workspaceStorageOperations.ops.recoveryFinishRequest
+  | typeof workspaceStorageOperations.ops.recoveryAbandonRequest;
+
+/** A freeze can checkpoint a cold journal. Check the exact request before freezing and again inside. */
+async function checkRecoveryRequest(
   dataRoot: string,
-  { caller, workspaceId, selection, requestId, signal }: RecoveryInput & { requestId: string },
-  operation:
-    | typeof workspaceStorageOperations.ops.recoveryFinishRequest
-    | typeof workspaceStorageOperations.ops.recoveryAbandonRequest
+  input: ExactRecoveryAttemptInput,
+  operation: RecoveryOperation
 ) {
   const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
-  const command = { caller, workspaceId, selection, requestId };
-  const input = { caller, workspaceId, selection, signal };
-  const earlier = await client.findReplay(
-    core,
-    operation,
-    { ...command, restoreOriginalKey: 'not-read-yet' },
-    { signal }
-  );
-  if (earlier) return readRestore(dataRoot, { ...input, ...earlier.value });
-  const restore = await readRestore(dataRoot, input);
-  await client.write(core, operation, {
-    ...command,
+  const { workspaceId, restoreOriginalKey, w7Revision, requestId, signal } = input;
+  const replayProbe = {
+    ...restorePrincipal(input),
+    workspaceId,
+    requestId,
+    restoreOriginalKey,
+    w7Revision,
+  };
+  const earlier = await client.findReplay(core, operation, replayProbe, { signal });
+  const restore = earlier
+    ? await readRestore(dataRoot, {
+        ...restorePrincipal(input),
+        recheck: input.recheck,
+        workspaceId,
+        restoreOriginalKey: earlier.value.restoreOriginalKey,
+        w7Revision: earlier.value.w7Revision,
+        signal,
+      })
+    : await readRestore(dataRoot, input);
+  // Replays can still move files. They need the same evidence as a new request.
+  const { slot, unreadable } = await inspectKnownSlot(dataRoot, input, restore.w7.toRevision);
+  if (unreadable || (restore.w1 && slot?.hasCandidate) || (restore.w2 && slot?.hasPredecessor))
+    throw new OperationError(
+      'recovery_required',
+      'The restore slot cannot be inspected. Everything is kept.',
+      409
+    );
+  // A-FLT-64. W1 records the digest, but the kept copy must still verify before retirement.
+  if (restore.w1 && slot?.hasPredecessor)
+    await fileWorkerVerifyKeptWorkspace(
+      { dataRoot, workspaceId, kept: keptWorkspaceOf(restore) },
+      signal
+    );
+  return { restore, replay: !!earlier };
+}
+
+/** A-PRT-104. Only the check inside the freeze may bind this administrator's request. */
+async function bindRestore(
+  dataRoot: string,
+  input: ExactRecoveryAttemptInput,
+  operation: RecoveryOperation
+) {
+  const { restore, replay } = await checkRecoveryRequest(dataRoot, input, operation);
+  if (replay) return restore;
+  const { workspaceId, requestId } = input;
+  await input.recheck();
+  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), operation, {
+    ...restorePrincipal(input),
+    workspaceId,
+    requestId,
     restoreOriginalKey: restore.w7.originalKey,
+    w7Revision: restore.w7.toRevision,
   });
   return restore;
 }
@@ -147,32 +234,95 @@ export async function inspectWorkspaceRecovery(
   return withWorkspacePublisherGate(dataRoot, input.workspaceId, async () => {
     try {
       const restore = await readRestore(dataRoot, input);
-      return report('inspect', restore, input.selection, await describe(dataRoot, input, restore));
+      const description = await describe(dataRoot, input, restore);
+      await input.recheck();
+      const current = await readRestore(dataRoot, input);
+      if (!isDeepStrictEqual(current, restore))
+        throw new OperationError('conflict', 'The restore changed during inspection.', 409);
+      return report('inspect', restore, input.selection, description);
     } catch (error) {
       mapBackupWorkerError(error);
     }
   });
 }
 
+async function inspectKnownSlot(
+  dataRoot: string,
+  input: RestoreAdmission & {
+    readonly workspaceId: string;
+    readonly signal?: AbortSignal | undefined;
+  },
+  w7Revision: number
+) {
+  const { workspaceId, signal } = input;
+  signal?.throwIfAborted();
+  const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot, workspaceId }, signal);
+  const slot = slots?.find((entry) => entry.w7Revision === w7Revision);
+  if (!slots || slots.some((entry) => entry.hasCandidate === null || entry.hasPredecessor === null))
+    return { slot, unreadable: true };
+  // The selected restore was just read under the publisher gate. Check its siblings as well.
+  for (const other of slots) {
+    if (other === slot) continue;
+    try {
+      await checkWorkspaceRestoreSlot(dataRoot, other, restorePrincipal(input), signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof OperationError && error.status !== 409) throw error;
+      return { slot, unreadable: true };
+    }
+  }
+  return { slot, unreadable: false };
+}
+
 async function describe(
   dataRoot: string,
-  { workspaceId, signal }: RecoveryInput,
+  input: RecoveryInput,
   restore: Restore
 ): Promise<Pick<WorkspaceRecoveryReport, 'disposition' | 'nextAction' | 'reason'>> {
-  const { w7, w1, w2, failure } = restore;
+  const { workspaceId, signal } = input;
+  const { record, w7, w1, w2, isLatest, pendingVaultConfirmation, failure } = restore;
+  const { slot, unreadable } = await inspectKnownSlot(dataRoot, input, w7.toRevision);
+  if (unreadable)
+    return {
+      disposition: 'quarantined',
+      nextAction: 'inspect',
+      reason:
+        'Core cannot inspect the restore slot. Everything is kept. Repair the storage and inspect again.',
+    };
   if (w1) {
-    if (!failure) return { disposition: 'restored', nextAction: 'none' };
+    if (!failure) {
+      if (record.lifecycleState === 'restoring') {
+        return {
+          disposition: 'quarantined',
+          nextAction: 'inspect',
+          reason:
+            'Core recorded a completed restore for this attempt, but the Workspace is currently restoring another attempt. Inspect the active restore separately.',
+        };
+      }
+      if (pendingVaultConfirmation) {
+        return {
+          disposition: 'restored',
+          nextAction: 'inspect',
+          reason: `The backup is in place, but credential changes after ${pendingVaultConfirmation.backupStartedAt} require confirmation before Vault permissions can be granted again.`,
+        };
+      }
+      if (!isLatest || record.activeDbGeneration !== w1.toGeneration) {
+        return {
+          disposition: 'restored',
+          nextAction: 'none',
+          reason: `This restore completed for generation ${w1.toGeneration}; the Workspace is now on generation ${record.activeDbGeneration ?? 'none'} (${record.lifecycleState}).`,
+        };
+      }
+      return { disposition: 'restored', nextAction: 'none' };
+    }
     try {
-      const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, signal);
-      const replaced = slots.find(
-        (slot) => slot.workspaceId === workspaceId && slot.w7Revision === w7.toRevision
-      );
-      if (replaced?.hasPredecessor)
+      if (slot?.hasPredecessor)
         await fileWorkerVerifyKeptWorkspace(
           { dataRoot, workspaceId, kept: keptWorkspaceOf(restore) },
           signal
         );
     } catch (error) {
+      signal?.throwIfAborted();
       console.warn('The state that a restore replaced cannot be removed.', error);
       return {
         disposition: 'quarantined',
@@ -212,6 +362,7 @@ async function describe(
       signal
     );
   } catch (error) {
+    signal?.throwIfAborted();
     console.warn('The files of a stopped restore cannot be told apart.', error);
     return {
       disposition: 'quarantined',
@@ -221,7 +372,7 @@ async function describe(
     };
   }
   try {
-    await verifyFinishable(dataRoot, restore, workspaceId, signal);
+    await verifyKeptAndSourceBackup(dataRoot, restore, workspaceId, signal);
   } catch (error) {
     console.warn('A stopped restore cannot be finished.', error);
     return {
@@ -249,48 +400,100 @@ function requireStopped({ record, w7 }: Restore): void {
     );
 }
 
-/** Reads again everything that a stopped restore needs to go on, exactly as its start recorded it. */
-async function verifyFinishable(
+/** Verifies kept predecessor and source backup seals BEFORE moving any restore slot files. */
+async function verifyKeptAndSourceBackup(
   dataRoot: string,
   { w7 }: Restore,
   workspaceId: string,
   signal: AbortSignal | undefined
 ) {
   const { request, sourceBackupId: backupId, preservationBackupId } = w7;
-  if (!request?.preservationManifestDigest || !backupId || !preservationBackupId)
+  if (!request || !backupId || !preservationBackupId)
     throw new OperationError(
       'recovery_required',
       'Core cannot verify what it kept when this restore started. Abandon the restore.',
       409
     );
-  const command = {
+  const baseCommand = {
     workspaceId,
     backupId,
-    acknowledgeLostSafety: true,
+    acknowledgeLostSafety: true as const,
     ...(request.acceptDamagedState ? { acceptDamagedState: request.acceptDamagedState } : {}),
-  } as const;
-  const { preservationManifestDigest } = request;
-  await fileWorkerVerifyKeptWorkspace(
-    {
-      dataRoot,
-      workspaceId,
-      kept: keptWorkspaceOf({ w7, w1: { preservationManifestDigest } }),
-    },
+  };
+  const { manifestDigest: preservationManifestDigest } = await fileWorkerVerifyKeptWorkspace(
+    { dataRoot, workspaceId, kept: keptWorkspaceOf({ w7 }) },
     signal
   );
   const verified = await fileWorkerVerifyWorkspaceBackup(
     { dataRoot, workspaceId, backupId, expectedPurposes: ['backup', 'preservation'] },
     signal
   );
-  if (
-    verified.manifestDigest !== request.sourceManifestDigest ||
-    sha256CanonicalJson(command) !== request.inputHash
-  )
+  if (verified.manifestDigest !== request.sourceManifestDigest) {
     throw new OperationError(
       'recovery_required',
-      'The backup or the request is not the one that this restore started with. Abandon the restore.',
+      'The backup is not the one that this restore started with. Abandon the restore.',
       409
     );
+  }
+  return {
+    request,
+    backupId,
+    preservationBackupId,
+    preservationManifestDigest,
+    baseCommand,
+    verified,
+  };
+}
+
+/** Verifies fresh choice proof under exclusion after the kept predecessor is back at its live place. */
+async function verifyFinishableChoice(
+  { w7 }: Restore,
+  workspaceId: string,
+  sealed: Awaited<ReturnType<typeof verifyKeptAndSourceBackup>>,
+  signal: AbortSignal | undefined,
+  reconstructFreshChoice: ReconstructFreshRestoreChoice
+) {
+  const {
+    request,
+    backupId,
+    preservationBackupId,
+    preservationManifestDigest,
+    baseCommand,
+    verified,
+  } = sealed;
+  if (request.inputHash === sha256CanonicalJson(baseCommand)) {
+    throw new OperationError(
+      'recovery_required',
+      'This stopped restore has no confirmed choice fingerprint; abandon it and start a fresh reviewed restore.',
+      409,
+      { details: { reason: 'restore_choice_unverified' } }
+    );
+  }
+  if (w7.fromRevision === null) {
+    throw new OperationError(
+      'recovery_required',
+      'Fresh choice verification is unavailable for this stopped restore; abandon it and start a new review.',
+      409,
+      { details: { reason: 'restore_reverification_unavailable' } }
+    );
+  }
+  const freshChoice = await reconstructFreshChoice({
+    workspaceId,
+    backupId,
+    fromGeneration: w7.fromGeneration,
+    fromRevision: w7.fromRevision,
+    acceptDamagedState: request.acceptDamagedState,
+    signal,
+  });
+  const command = { ...baseCommand, confirmedChoice: freshChoice } as const;
+  if (sha256CanonicalJson(command) !== request.inputHash) {
+    throw new OperationError(
+      'conflict',
+      'Workspace state, access, or coverage changed since this restore was admitted. Abandon it and review fresh evidence.',
+      409,
+      { details: { reason: 'restore_choice_changed' } }
+    );
+  }
   return {
     ...request,
     preservationManifestDigest,
@@ -300,30 +503,30 @@ async function verifyFinishable(
   };
 }
 
-/** Finishes the selected restore: from its verified backup, or only what was left after it. */
-export async function finishWorkspaceRecovery(
+async function executeFinishRecovery(
   dataRoot: string,
-  input: RecoveryInput & {
-    readonly requestId: string;
+  input: ExactRecoveryAttemptInput & {
+    readonly reconstructFreshChoice: ReconstructFreshRestoreChoice;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
   }
-): Promise<WorkspaceRecoveryReport> {
+): Promise<{ readonly report: WorkspaceRecoveryReport; readonly restore: Restore }> {
   requireAdministratorCaller(input.caller);
-  const { caller, workspaceId, selection, requestId, signal } = input;
+  const { workspaceId, requestId, signal } = input;
   return withWorkspacePublisherGate(dataRoot, workspaceId, async () => {
     try {
+      const operation = workspaceStorageOperations.ops.recoveryFinishRequest;
+      await checkRecoveryRequest(dataRoot, input, operation);
       return await getCoreStorageClient(dataRoot).withWorkspaceFreeze(
         workspaceId,
         async () => {
-          let restore = await bindRestore(
-            dataRoot,
-            input,
-            workspaceStorageOperations.ops.recoveryFinishRequest
-          );
+          let restore = await bindRestore(dataRoot, input, operation);
           const again = {
-            ...input,
+            ...restorePrincipal(input),
+            recheck: input.recheck,
+            workspaceId,
             restoreOriginalKey: restore.w7.originalKey,
+            w7Revision: restore.w7.toRevision,
             signal: undefined,
           };
           if (restore.w2)
@@ -333,19 +536,30 @@ export async function finishWorkspaceRecovery(
               409
             );
           let made: Pick<WorkspaceRecoveryReport, 'capture'> = {};
+          // Resolve completed outcomes FIRST (never require fresh preview/replacement if W1 already committed).
           if (!restore.w1) {
             requireStopped(restore);
-            const known = await verifyFinishable(dataRoot, restore, workspaceId, signal);
             const { fromGeneration: predecessorGeneration, toRevision: w7Revision } = restore.w7;
             const slot = { dataRoot, workspaceId, w7Revision };
             const budget = restoreBudget(undefined, signal);
-            // Whatever the stopped restore had built is built again from the verified backup.
+            // 1. Verify kept predecessor and source backup seals BEFORE moving any files in the restore slot (A-FLT-64).
+            const sealed = await verifyKeptAndSourceBackup(dataRoot, restore, workspaceId, signal);
+            // 2. Reverse any partial candidate stage so the kept predecessor is in place for fresh choice verification.
+            await recheckRestore(dataRoot, input);
             await fileWorkerInspectAndReverseWorkspaceRestore({
               ...slot,
               predecessorGeneration,
               candidateGeneration: predecessorGeneration + 1,
             });
             await fileWorkerRetireWorkspaceRestoreSlot({ ...slot, victim: 'candidate' });
+            // 3. Reconstruct fresh choice & authority facts under exclusion and verify against W7 inputHash.
+            const known = await verifyFinishableChoice(
+              restore,
+              workspaceId,
+              sealed,
+              signal,
+              input.reconstructFreshChoice
+            );
             const damage = await fileWorkerFindWorkspaceDamage(
               { dataRoot, workspaceId, sourceGeneration: predecessorGeneration },
               budget.signal()
@@ -356,7 +570,8 @@ export async function finishWorkspaceRecovery(
             try {
               ({ interruptedTurnIds, vault, knowledgeSchemaChange } = await placeRestore(dataRoot, {
                 ...known,
-                caller,
+                ...restorePrincipal(input),
+                recheck: input.recheck,
                 finish: { requestId, requestedBy: known.requestedBy },
                 replaced: restore.record,
                 failedChecks: damage?.failedChecks ?? [],
@@ -385,12 +600,19 @@ export async function finishWorkspaceRecovery(
           } else if (restore.failure) {
             await openAndSettle(dataRoot, input, restore.w7.toRevision);
           }
+          await recheckRestore(dataRoot, input);
+          const reportSelection: WorkspaceSnapshotSelection = restore.w7.requestId
+            ? { kind: 'admission', requestId: restore.w7.requestId }
+            : { kind: 'capture', backupId: restore.w7.sourceBackupId! };
           return {
-            ...report('finish', restore, selection, {
-              disposition: 'restored',
-              nextAction: 'none',
-            }),
-            ...made,
+            report: {
+              ...report('finish', restore, reportSelection, {
+                disposition: 'restored',
+                nextAction: 'none',
+              }),
+              ...made,
+            },
+            restore,
           };
         },
         { signal }
@@ -401,9 +623,47 @@ export async function finishWorkspaceRecovery(
   });
 }
 
+/**
+ * Exact attempt-pinned finish write port: pins `(workspaceId, restoreOriginalKey, w7Revision)`
+ * into the recovery receipt under exclusion, keeps acting administrator separate from W7 requester,
+ * resolves completed W1 first, and requires fresh choice reconstruction before any stopped replacement.
+ */
+export async function finishWorkspaceRestoreAttemptCore(
+  dataRoot: string,
+  input: ExactRecoveryAttemptInput & {
+    readonly reconstructFreshChoice: ReconstructFreshRestoreChoice;
+    readonly fileAdmission?: FileStorageAdmission | undefined;
+    readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
+  }
+): Promise<{
+  readonly report: WorkspaceRecoveryReport;
+  readonly attemptKey: {
+    readonly workspaceId: string;
+    readonly requestedBy: string | null;
+    readonly requestId: string | null;
+    readonly restoreOriginalKey: string;
+    readonly w7Revision: number;
+  };
+  readonly finishedBy: { readonly userId: string; readonly requestId: string };
+}> {
+  const { report: finishedReport, restore } = await executeFinishRecovery(dataRoot, input);
+  return {
+    report: finishedReport,
+    attemptKey: {
+      workspaceId: input.workspaceId,
+      requestedBy: restore.w7.requestedBy,
+      requestId: restore.w7.requestId,
+      restoreOriginalKey: restore.w7.originalKey,
+      w7Revision: restore.w7.toRevision,
+    },
+    finishedBy: { userId: input.caller.userId, requestId: input.requestId },
+  };
+}
+
 async function openAndSettle(
   dataRoot: string,
-  input: RecoveryInput & {
+  input: {
+    readonly workspaceId: string;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
   },
   w7Revision: number
@@ -428,8 +688,8 @@ async function settle(
 ): Promise<void> {
   const failure = recoveryFailure(dataRoot, workspaceId);
   if (!failure) return;
-  const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot });
-  if (slots.some((slot) => slot.workspaceId === workspaceId))
+  const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot, workspaceId });
+  if (slots === null || slots.length > 0)
     throw new OperationError(
       'recovery_required',
       'Files of a restore are still there that Core cannot remove or explain. The Workspace stays closed, and everything is kept.',
@@ -440,26 +700,22 @@ async function settle(
   if (closedBy) refuseScope(dataRoot, closedBy);
 }
 
-/** Abandons the selected restore: the Workspace is Archived again, as it was before the restore. */
-export async function abandonWorkspaceRecovery(
+async function executeAbandonRecovery(
   dataRoot: string,
-  input: RecoveryInput & {
-    readonly requestId: string;
-    readonly reloadRecoveredWorkspace: ReloadRestoredWorkspace | undefined;
+  input: ExactRecoveryAttemptInput & {
+    readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
   }
-): Promise<WorkspaceRecoveryReport> {
+): Promise<{ readonly report: WorkspaceRecoveryReport; readonly restore: Restore }> {
   requireAdministratorCaller(input.caller);
-  const { caller, workspaceId, selection, requestId, signal } = input;
+  const { workspaceId, requestId, signal } = input;
   return withWorkspacePublisherGate(dataRoot, workspaceId, async () => {
     try {
+      const operation = workspaceStorageOperations.ops.recoveryAbandonRequest;
+      await checkRecoveryRequest(dataRoot, input, operation);
       return await getCoreStorageClient(dataRoot).withWorkspaceFreeze(
         workspaceId,
         async () => {
-          let restore = await bindRestore(
-            dataRoot,
-            input,
-            workspaceStorageOperations.ops.recoveryAbandonRequest
-          );
+          let restore = await bindRestore(dataRoot, input, operation);
           if (restore.w1)
             throw new OperationError(
               'workspace_lifecycle_conflict',
@@ -471,14 +727,18 @@ export async function abandonWorkspaceRecovery(
             requireStopped(restore);
             const closedBy = await reverseRestore(dataRoot, {
               ...slot,
-              caller,
+              ...restorePrincipal(input),
+              recheck: input.recheck,
               requestId,
               predecessorGeneration: restore.w7.fromGeneration,
               reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
             });
             restore = await readRestore(dataRoot, {
-              ...input,
+              ...restorePrincipal(input),
+              recheck: input.recheck,
+              workspaceId,
               restoreOriginalKey: restore.w7.originalKey,
+              w7Revision: restore.w7.toRevision,
               signal: undefined,
             });
             await settle(dataRoot, workspaceId, closedBy);
@@ -491,10 +751,17 @@ export async function abandonWorkspaceRecovery(
             );
             await settle(dataRoot, workspaceId, closedBy);
           }
-          return report('abandon', restore, selection, {
-            disposition: 'abandoned',
-            nextAction: 'none',
-          });
+          await recheckRestore(dataRoot, input);
+          const reportSelection: WorkspaceSnapshotSelection = restore.w7.requestId
+            ? { kind: 'admission', requestId: restore.w7.requestId }
+            : { kind: 'capture', backupId: restore.w7.sourceBackupId! };
+          return {
+            report: report('abandon', restore, reportSelection, {
+              disposition: 'abandoned',
+              nextAction: 'none',
+            }),
+            restore,
+          };
         },
         { signal }
       );
@@ -502,6 +769,40 @@ export async function abandonWorkspaceRecovery(
       mapBackupWorkerError(error);
     }
   });
+}
+
+/**
+ * Exact attempt-pinned abandon write port: pins `(workspaceId, restoreOriginalKey, w7Revision)`
+ * into the recovery receipt under exclusion while keeping acting administrator separate.
+ */
+export async function abandonWorkspaceRestoreAttemptCore(
+  dataRoot: string,
+  input: ExactRecoveryAttemptInput & {
+    readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
+  }
+): Promise<{
+  readonly report: WorkspaceRecoveryReport;
+  readonly attemptKey: {
+    readonly workspaceId: string;
+    readonly requestedBy: string | null;
+    readonly requestId: string | null;
+    readonly restoreOriginalKey: string;
+    readonly w7Revision: number;
+  };
+  readonly abandonedBy: { readonly userId: string; readonly requestId: string };
+}> {
+  const { report: abandonedReport, restore } = await executeAbandonRecovery(dataRoot, input);
+  return {
+    report: abandonedReport,
+    attemptKey: {
+      workspaceId: input.workspaceId,
+      requestedBy: restore.w7.requestedBy,
+      requestId: restore.w7.requestId,
+      restoreOriginalKey: restore.w7.originalKey,
+      w7Revision: restore.w7.toRevision,
+    },
+    abandonedBy: { userId: input.caller.userId, requestId: input.requestId },
+  };
 }
 
 /**

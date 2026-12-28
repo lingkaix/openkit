@@ -1,9 +1,12 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
+import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -28,7 +31,14 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { type ContentRead, importFile, writeKnowledge } from '../test-support/workspace-content.js';
-import { workspaceGenerationPath } from './fs-layout.js';
+import {
+  inspectWorkspaceRestoreComparison,
+  restoreWorkspaceWithChoice,
+} from '../workspace/workspace-restore-evidence.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { shutdownFileWorker } from './file-worker-client.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 /** A new identity for a backup. */
 const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
@@ -160,7 +170,11 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     expect(checked.disposition).toBe('verified');
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
     const restored = ok(
-      await ask(core, 'workspace.backup-restore', { backupId, acknowledgeLostSafety: true })
+      await ask(
+        core,
+        'workspace.backup-restore',
+        await reviewedRestore(core, workspaceId, backupId, seed.team.administrator.session)
+      )
     );
     expect(restored.disposition).toBe('restored');
     expect(lostIn(checked)).toEqual(lostIn(captured));
@@ -224,7 +238,11 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
 
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
     const restored = ok(
-      await ask(core, 'workspace.backup-restore', { backupId, acknowledgeLostSafety: true })
+      await ask(
+        core,
+        'workspace.backup-restore',
+        await reviewedRestore(core, workspaceId, backupId, seed.team.administrator.session)
+      )
     );
     expect(restored.disposition).toBe('restored');
     expect(lostIn(restored)).toEqual(lost);
@@ -315,6 +333,144 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     await close(core, path);
     expect(await namedByAll(core)).toEqual(missing([path]));
   }, 300_000);
+
+  /** Exercise the real restore admission on a stopped copy, with one change outside Core. */
+  const expectStaleLoss = async (
+    core: Core,
+    backupId: string,
+    when: 'after review' | 'before preservation',
+    change: () => Promise<void>
+  ) => {
+    const { workspaceId, administrator, owner } = seed.team;
+    const { dataRoot } = core;
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    await core.stop();
+    const caller = {
+      kind: 'user' as const,
+      userId: administrator.userId,
+      isDeploymentAdministrator: true,
+    };
+    const target = { caller, actor: seedRestoreActor(dataRoot, caller), workspaceId, backupId };
+    try {
+      const preview = await inspectWorkspaceRestoreComparison(dataRoot, {
+        ...target,
+        recheck: async () => {},
+      });
+      expect(preview.canRestore).toBe(true);
+      expect(preview.coverage.liveDamage.status).toBe('clean');
+      expect(preview.live).toMatchObject({ lifecycleState: 'archived', generation: 1 });
+      if (when === 'after review') await change();
+      let checks = 0;
+      await expect(
+        restoreWorkspaceWithChoice(dataRoot, {
+          ...target,
+          requestId: randomUUID(),
+          confirmedChoice: preview.canonicalChoice!,
+          recheck: async () => {
+            // The first check closes the fresh comparison. The next one precedes the safety copy.
+            checks++;
+            if (when === 'before preservation' && checks === 2) await change();
+          },
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        code: 'conflict',
+        details: { reason: 'restore_choice_changed' },
+      });
+      expect(checks).toBe(when === 'before preservation' ? 2 : 1);
+      const db = new Database(coreDbPath(dataRoot), { readonly: true });
+      try {
+        expect(
+          db
+            .prepare("SELECT count(*) FROM lifecycle_original_commits WHERE edge_id='W7'")
+            .pluck()
+            .get()
+        ).toBe(0);
+        expect(
+          db
+            .prepare(
+              'SELECT lifecycle_state, active_db_generation, revision FROM workspace_registry WHERE workspace_id=?'
+            )
+            .get(workspaceId)
+        ).toEqual({
+          lifecycle_state: 'archived',
+          active_db_generation: 1,
+          revision: preview.live.registryRevision,
+        });
+      } finally {
+        db.close();
+      }
+    } finally {
+      await shutdownAllCoreStorageClients({ drain: true });
+      await shutdownFileWorker();
+    }
+  };
+
+  it('refuses an absent file that returns unreadable after comparison and before preservation', async () => {
+    // A-STO-30, A-STO-95
+    const core = await start(await copyRoot(written));
+    const backupId = newBackupId();
+    expect(lostIn(ok(await backUp(core, backupId)))).toEqual([]);
+    const path = join(contextOf(task), 'instructions.md');
+    const file = join(placeOf(core), path);
+    const putBack = await lose(core, path, 'missing');
+    expect(lostIn(ok(await backUp(core)))).toEqual([
+      { turnId: task.turnId, path, state: 'missing' },
+    ]);
+    await expectStaleLoss(core, backupId, 'before preservation', async () => {
+      await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      await putBack();
+      await close(core, path);
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'EACCES' });
+    });
+    expect((await stat(file)).mode & 0o777).toBe(0);
+  }, 180_000);
+
+  it('binds a changed index even when only the whole Context Package can be named', async () => {
+    // A-STO-30, A-STO-95. A launch without independent proof of the placed context.
+    const dataRoot = await copyRoot(written);
+    const place = join(dataRoot, 'workspaces', task.workspaceId);
+    let removed = 0;
+    for (const path of await filesBelow(place, 'runtime/launches')) {
+      if (!path.includes('/aep-snapshots/') || !path.endsWith('.json')) continue;
+      const file = join(place, path);
+      const record = JSON.parse(await readFile(file, 'utf8'));
+      if (record.turnId !== task.turnId) continue;
+      for (const input of record.snapshot.workspace.inputs) {
+        if (input.materialization?.slotId !== 'context') continue;
+        expect(typeof input.materialization.contentDigest).toBe('string');
+        delete input.materialization;
+        removed++;
+      }
+      record.contentDigest = sha256Hex(JSON.stringify(record.snapshot));
+      await chmod(file, 0o600);
+      await writeFile(file, JSON.stringify(record));
+    }
+    expect(removed).toBeGreaterThan(0);
+    const core = await start(dataRoot);
+    const backupId = newBackupId();
+    expect(lostIn(ok(await backUp(core, backupId)))).toEqual([]);
+    const path = contextOf(task);
+    const record = join(place, `${path}.json`);
+    const description = await readFile(record, 'utf8');
+    const index = join(place, path, 'package.json');
+    const original = await readFile(index, 'utf8');
+    await chmod(index, 0o600);
+    // Both parse as the original index but neither has the bytes proved by the record.
+    for (const suffix of ['\t', ' ']) {
+      await writeFile(index, original + suffix);
+      expect(lostIn(ok(await backUp(core)))).toEqual([
+        { turnId: task.turnId, path, state: 'damaged' },
+      ]);
+    }
+    await expectStaleLoss(core, backupId, 'after review', async () => {
+      await writeFile(index, `${original}\t`);
+    });
+    const changed = await readFile(index, 'utf8');
+    expect(changed === `${original}\t`).toBe(true);
+    expect(JSON.stringify(JSON.parse(changed)) === JSON.stringify(JSON.parse(original))).toBe(true);
+    expect((await readFile(record, 'utf8')) === description).toBe(true);
+  }, 180_000);
 
   it('is refused when Core lost something of its own', async () => {
     // A-STO-30
