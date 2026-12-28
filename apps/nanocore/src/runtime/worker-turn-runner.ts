@@ -223,7 +223,6 @@ import {
   workerStorageCarriage,
   workerStorageLayoutDigest,
 } from './worker-storage-binding-records.js';
-import { readWorkerStorageBindingOffMain } from './worker-storage-binding-storage-ops.js';
 import {
   activateWorkerStorageAttachment,
   admitWorkerStorageContributor,
@@ -918,6 +917,11 @@ export function createWorkerTurnRunner(deps: {
     if (active) {
       if (active.reason === 'earlier_worker_ending') return active;
       if (isAgentWorkPaused()) return { reason: 'agent_work_paused', since: active.since };
+      if (
+        active.reason === 'no_host_connected' &&
+        !readHostReadinessFor(preparingTargetByTurnId.get(turnId))
+      )
+        return active;
       if (!hasAnyReadyHost()) return { reason: 'no_host_connected', since: active.since };
       return active.reason === 'host_places_in_use' ? active : null;
     }
@@ -3877,12 +3881,91 @@ export function createWorkerTurnRunner(deps: {
     );
     const allowSharingCandidate =
       maxActiveTurnsPerSandbox > 1 && isJobSharingCandidate({ start, storedTurn });
-    let pinnedTargetId: string | null = null;
+    const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
+    workerKind = adapterKind;
+    const contributorUserId = responsibleUserId ?? 'usr_system';
+
+    // Resolve existing storage before inspecting any Host. Only its owner can supply the files.
+    const readSource = () =>
+      readWorkerSource(runtimeConfig.current(), agent, history, { workspaceId, threadId });
+    const canShareAttachedStorage = (
+      storageRef: string,
+      attachedBindRef: string,
+      runtimeTargetId: string
+    ): boolean => {
+      if (!allowSharingCandidate) return false;
+      const live = liveSandboxByBindingRef.get(attachedBindRef);
+      return Boolean(
+        live &&
+          live.runtimeTargetId === runtimeTargetId &&
+          live.workspaceId === workspaceId &&
+          live.imageDigest === imageDigest &&
+          live.storageRef === storageRef &&
+          !live.draining &&
+          !live.fenced &&
+          !live.wholeStopping &&
+          Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
+            live.maxActiveTurns &&
+          ![...live.storedOpenParticipants.values()].some((w) => w.threadId === threadId)
+      );
+    };
+    const selectPlace = (allowAttachedShare: boolean) =>
+      selectWorkerPlace(
+        dataRoot,
+        {
+          workspaceId,
+          threadId,
+          responsibleUserId: contributorUserId,
+          software: {
+            agentId: agent.id,
+            adapterId: adapterKind,
+            runtimeFamily: agent.runtime.kind,
+          },
+          // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
+          choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
+          mayLookAgain: storageRelease(turnId, untilStopped),
+          ...(allowAttachedShare ? { canShareAttachedStorage } : {}),
+        },
+        shutdown
+      );
+    let place: WorkerWorkPlace;
+    let source: WorkerSource | null;
+    try {
+      source = await readSource();
+      assertAdmittedSource(claim.workspaceRootsJson, source);
+      place = await selectPlace(allowSharingCandidate);
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
+      assertSourceFitsFiles(source, place.cursor, place);
+    } catch (error) {
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
+      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+      job.queueWait.finish('failure');
+      logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
+      await closeUnplacedAttempt(turn, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'work_place_refused',
+      });
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
+          message: errorMessageOf(error, 'The storage of this Thread could not be read.'),
+        },
+        requestId: start.requestId,
+      });
+      return;
+    }
+
+    const pinnedTargetId = place.runtimeTargetId;
+    if (pinnedTargetId) preparingTargetByTurnId.set(turnId, pinnedTargetId);
     // 3. Confirm the live ready Host target and initial Sync before inspecting the image.
     let slot: Awaited<ReturnType<typeof awaitLiveReadyHost>>;
     try {
       slot = await whileYieldingPlacement(() =>
         awaitLiveReadyHost(turnId, untilStopped, {
+          pinnedTargetId,
           preferredTargetId: preferredTargetId ?? null,
           workspaceId,
           threadId,
@@ -4089,93 +4172,6 @@ export function createWorkerTurnRunner(deps: {
     let harnessHandleId = `hnd_${randomUUID()}`;
     let participantId = allocateEntityId('sp');
     let identity = { backendSessionId, packageSnapshotId };
-    const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
-    workerKind = adapterKind;
-    const contributorUserId = responsibleUserId ?? 'usr_system';
-
-    // 4a. Decide what the Worker works on: its storage and directory, the conversation that it opens
-    //     again, and the repository in it.
-    const readSource = () =>
-      readWorkerSource(runtimeConfig.current(), agent, history, { workspaceId, threadId });
-    const canShareAttachedStorage = (storageRef: string, attachedBindRef: string): boolean => {
-      if (!allowSharingCandidate) return false;
-      const live = liveSandboxByBindingRef.get(attachedBindRef);
-      return Boolean(
-        live &&
-          live.runtimeTargetId === slot.targetId &&
-          live.workspaceId === workspaceId &&
-          live.imageDigest === imageDigest &&
-          live.storageRef === storageRef &&
-          !live.draining &&
-          !live.fenced &&
-          !live.wholeStopping &&
-          Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
-            live.maxActiveTurns &&
-          ![...live.storedOpenParticipants.values()].some((w) => w.threadId === threadId)
-      );
-    };
-    const selectPlace = (allowAttachedShare: boolean) =>
-      selectWorkerPlace(
-        dataRoot,
-        {
-          workspaceId,
-          threadId,
-          responsibleUserId: contributorUserId,
-          software: {
-            agentId: agent.id,
-            adapterId: adapterKind,
-            runtimeFamily: agent.runtime.kind,
-          },
-          // Nobody chose for a scheduled run, so it goes on with the conversation of its Thread.
-          choice: storedTurn.triggerActor.kind === 'automation' ? null : start.storageChoice,
-          mayLookAgain: storageRelease(turnId, untilStopped),
-          ...(allowAttachedShare ? { canShareAttachedStorage } : {}),
-        },
-        shutdown
-      );
-    let place: WorkerWorkPlace;
-    let source: WorkerSource | null;
-    try {
-      source = await readSource();
-      assertAdmittedSource(claim.workspaceRootsJson, source);
-      place = await selectPlace(allowSharingCandidate);
-      clearActiveWaitReason(turnId, 'earlier_worker_ending');
-      assertSourceFitsFiles(source, place.cursor, place);
-      if (place.storage !== null) {
-        const pinnedBinding = await readWorkerStorageBindingOffMain(
-          dataRoot,
-          place.storage.storageRef
-        );
-        if (pinnedBinding?.runtimeTargetId) {
-          pinnedTargetId = pinnedBinding.runtimeTargetId;
-          if (slot.targetId !== pinnedTargetId) {
-            const pinnedLayout = await ensureReadyEpochAndImageLayout({ forceReadyCheck: true });
-            if (!pinnedLayout) return;
-            storageLayout = pinnedLayout;
-          }
-        }
-      }
-    } catch (error) {
-      clearActiveWaitReason(turnId, 'earlier_worker_ending');
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-      logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
-      await closeUnplacedAttempt(turn, {
-        kind: 'close',
-        attemptId,
-        terminalCause: 'work_place_refused',
-      });
-      await safeEndTurn(workspaceId, turnId, {
-        outcome: 'failed',
-        completedAt: new Date().toISOString(),
-        error: {
-          code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
-          message: errorMessageOf(error, 'The storage of this Thread could not be read.'),
-        },
-        requestId: start.requestId,
-      });
-      return;
-    }
-
     const now = new Date().toISOString();
     const launchAuthority = {
       workspaceId,
@@ -5145,6 +5141,13 @@ export function createWorkerTurnRunner(deps: {
       if (place.attachedSandboxBindingRef) {
         try {
           place = await selectPlace(false);
+          if (place.runtimeTargetId !== pinnedTargetId) {
+            throw new OperationError(
+              'worker_storage_unavailable',
+              'The target of the selected storage changed.',
+              409
+            );
+          }
           clearActiveWaitReason(turnId, 'earlier_worker_ending');
           assertSourceFitsFiles(source, place.cursor, place);
         } catch (error) {
