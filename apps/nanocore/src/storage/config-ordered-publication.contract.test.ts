@@ -2075,4 +2075,540 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         ?.config.workspace
     ).toMatchObject({ defaultAgentId: 'agent-b2', channels: 'off' });
   });
+
+  it('refuses adding a new Gateway logical-model route to an already-removed Provider/model pair while permitting the unchanged retained route (90e00f5c Finding 1)', async () => {
+    const h = createOrderedPubHarness('server');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+    const provKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_route_occ',
+    };
+    const gwKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+
+    const provCreated = await h.ops['config.apply'](
+      {
+        key: provKey,
+        expectedRevisionId: null,
+        text: JSON.stringify(
+          {
+            schemaVersion: 2,
+            id: 'prov_route_occ',
+            kind: 'direct',
+            vendor: 'openai',
+            displayName: 'Route Occurrence Provider',
+            models: ['gpt-5'],
+            credentialSource: { kind: 'none' },
+          },
+          null,
+          2
+        ),
+        remove: false,
+        reason: 'Create provider for route occurrence check',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(provCreated.replayed).toBe(false);
+
+    const buildGatewayDoc = (includeExtraLogicalModel: boolean, coreDisplayName: string): string =>
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          enabled: true,
+          logicalModels: [
+            {
+              id: 'core',
+              displayName: coreDisplayName,
+              contextManagement: [{ type: 'compaction', compactThreshold: 120_000 }],
+              routes: [
+                {
+                  id: 'r1',
+                  providerProfileId: 'prov_route_occ',
+                  providerModel: 'gpt-5',
+                },
+              ],
+            },
+            ...(includeExtraLogicalModel
+              ? [
+                  {
+                    id: 'secondary',
+                    displayName: 'Secondary',
+                    contextManagement: [{ type: 'compaction', compactThreshold: 120_000 }],
+                    routes: [
+                      {
+                        id: 'r2',
+                        providerProfileId: 'prov_route_occ',
+                        providerModel: 'gpt-5',
+                      },
+                    ],
+                  },
+                ]
+              : []),
+          ],
+        },
+        null,
+        2
+      );
+
+    const gwCreated = await h.ops['config.apply'](
+      {
+        key: gwKey,
+        expectedRevisionId: null,
+        text: buildGatewayDoc(false, 'Core Initial'),
+        remove: false,
+        reason: 'Create initial gateway route r1',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(gwCreated.replayed).toBe(false);
+
+    const provRemoved = await h.ops['config.apply'](
+      {
+        key: provKey,
+        expectedRevisionId: provCreated.revisionId,
+        text: null,
+        remove: true,
+        reason: 'Remove provider leaving retained unavailable route r1',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(provRemoved.removed).toBe(true);
+
+    // Control: keeping the original retained route r1 unchanged still succeeds (S2 §4.8).
+    const gwRetainedOnly = await h.ops['config.apply'](
+      {
+        key: gwKey,
+        expectedRevisionId: gwCreated.revisionId,
+        text: buildGatewayDoc(false, 'Core Retained'),
+        remove: false,
+        reason: 'Keep unchanged retained route r1 after provider removal',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(gwRetainedOnly.replayed).toBe(false);
+
+    const revCountBefore = h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all().length;
+    const decCountBefore = h.fixture.core
+      .prepare(`SELECT 1 FROM permission_decisions`)
+      .all().length;
+    const auditCountBefore = h.fixture.core.prepare(`SELECT 1 FROM audit_events`).all().length;
+
+    // Discriminator: retaining r1 while adding a NEW logical model route pointing to the SAME
+    // unavailable provider/model pair MUST refuse without writing any revision, decision, or Audit.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: gwKey,
+          expectedRevisionId: gwRetainedOnly.revisionId,
+          text: buildGatewayDoc(true, 'Core Retained'),
+          remove: false,
+          reason: 'Introduce new logical model route to already-removed provider/model pair',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(
+      revCountBefore
+    );
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(
+      decCountBefore
+    );
+    expect(h.fixture.core.prepare(`SELECT 1 FROM audit_events`).all()).toHaveLength(
+      auditCountBefore
+    );
+  });
+
+  it('refuses recovery_required on exact bundle retry when a fresh receipt is lost and only one member has an aged published_at (90e00f5c Finding 2a exact)', async () => {
+    const h = createOrderedPubHarness('server');
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const bundle = buildBundle('workspace', [
+      {
+        kind: 'workspace.settings',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-mixed-1' }, null, 2),
+      },
+      {
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, sources: [] }, null, 2),
+      },
+    ]);
+    const reqId = randomUUID();
+    const bundleInput = {
+      scopeKind: 'workspace' as const,
+      ownerId: h.workspaceId,
+      targetGeneration: wsGen,
+      expectedRevisions: {
+        'workspace.settings/default': null,
+        'workspace.data-sources/default': null,
+      },
+      manifest: bundle.manifest,
+      files: bundle.files,
+      bindings: { credentials: {}, principals: {}, resources: {} },
+      dryRun: false,
+      reason: 'Initial mixed-age exact check',
+      requestId: reqId,
+    };
+
+    const committed = await h.ops['config.bundle-apply'](
+      bundleInput,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(committed.results).toHaveLength(2);
+
+    // Private damage copy: lose the fresh required receipt and age ONLY member 1's published_at,
+    // leaving member 2 from the same commit at its fresh timestamp (inconsistent durable time).
+    const wsDbPath = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const damageDb = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      const triggerRow = damageDb
+        .prepare(
+          `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
+        )
+        .get() as { sql: string } | undefined;
+      if (triggerRow) damageDb.exec(`DROP TRIGGER config_revisions_no_update`);
+      try {
+        damageDb
+          .prepare(`UPDATE config_revisions SET published_at = ? WHERE revision_id = ?`)
+          .run('2019-12-25T00:00:00.000Z', committed.results[0]!.revisionId);
+      } finally {
+        if (triggerRow) damageDb.exec(triggerRow.sql);
+      }
+      damageDb.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(reqId);
+    } finally {
+      damageDb.close();
+    }
+
+    const revCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM config_revisions`)
+      .all().length;
+    const decCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM permission_decisions`)
+      .all().length;
+    const auditCountBefore = h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all().length;
+
+    await expect(
+      h.ops['config.bundle-apply'](
+        bundleInput,
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(
+      revCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(
+      decCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all()).toHaveLength(
+      auditCountBefore
+    );
+  });
+
+  it('refuses recovery_required on changed bundle retry when a fresh receipt is lost and only one member has an aged published_at (90e00f5c Finding 2a changed)', async () => {
+    const h = createOrderedPubHarness('server');
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const bundle = buildBundle('workspace', [
+      {
+        kind: 'workspace.settings',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-mixed-2' }, null, 2),
+      },
+      {
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, sources: [] }, null, 2),
+      },
+    ]);
+    const reqId = randomUUID();
+    const bundleInput = {
+      scopeKind: 'workspace' as const,
+      ownerId: h.workspaceId,
+      targetGeneration: wsGen,
+      expectedRevisions: {
+        'workspace.settings/default': null,
+        'workspace.data-sources/default': null,
+      },
+      manifest: bundle.manifest,
+      files: bundle.files,
+      bindings: { credentials: {}, principals: {}, resources: {} },
+      dryRun: false,
+      reason: 'Initial mixed-age changed check',
+      requestId: reqId,
+    };
+
+    const committed = await h.ops['config.bundle-apply'](
+      bundleInput,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(committed.results).toHaveLength(2);
+
+    const wsDbPath = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const damageDb = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      const triggerRow = damageDb
+        .prepare(
+          `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
+        )
+        .get() as { sql: string } | undefined;
+      if (triggerRow) damageDb.exec(`DROP TRIGGER config_revisions_no_update`);
+      try {
+        damageDb
+          .prepare(`UPDATE config_revisions SET published_at = ? WHERE revision_id = ?`)
+          .run('2019-12-25T00:00:00.000Z', committed.results[0]!.revisionId);
+      } finally {
+        if (triggerRow) damageDb.exec(triggerRow.sql);
+      }
+      damageDb.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(reqId);
+    } finally {
+      damageDb.close();
+    }
+
+    const revCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM config_revisions`)
+      .all().length;
+    const decCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM permission_decisions`)
+      .all().length;
+    const auditCountBefore = h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all().length;
+
+    await expect(
+      h.ops['config.bundle-apply'](
+        { ...bundleInput, reason: 'Changed reason on mixed-age damaged commit' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(
+      revCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(
+      decCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all()).toHaveLength(
+      auditCountBefore
+    );
+  });
+
+  it('verifies durable proof before returning idempotency_key_conflict on a live-receipt changed-reason single apply retry (90e00f5c Finding 2b single)', async () => {
+    const h = createOrderedPubHarness('server');
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const key: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: h.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const reqId = randomUUID();
+    const applyInput = {
+      key,
+      expectedRevisionId: null,
+      text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-live-proof' }, null, 2),
+      remove: false,
+      reason: 'Original single apply reason',
+      requestId: reqId,
+      targetGeneration: wsGen,
+    };
+
+    const committed = await h.ops['config.apply'](
+      applyInput,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(committed.replayed).toBe(false);
+
+    // Intact control: live receipt + changed reason returns idempotency_key_conflict with zero writes.
+    await expect(
+      h.ops['config.apply'](
+        { ...applyInput, reason: 'Different single reason while proof intact' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // Damage durable proof while leaving the live receipt, revision, and Audit intact.
+    const wsDbPath = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const damageDb = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      const deleted = damageDb
+        .prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`)
+        .run(committed.decisionId);
+      expect(deleted.changes).toBe(1);
+    } finally {
+      damageDb.close();
+    }
+
+    const revCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM config_revisions`)
+      .all().length;
+    const decCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM permission_decisions`)
+      .all().length;
+    const auditCountBefore = h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all().length;
+    expect(
+      h.fixture.workspace
+        .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
+        .all(reqId)
+    ).toHaveLength(1);
+
+    // Discriminator: live receipt + missing decision + changed reason MUST refuse recovery_required.
+    await expect(
+      h.ops['config.apply'](
+        { ...applyInput, reason: 'Different single reason after decision deleted' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(
+      revCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(
+      decCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all()).toHaveLength(
+      auditCountBefore
+    );
+  });
+
+  it('verifies durable proof before returning idempotency_key_conflict on a live-receipt changed-reason bundle retry (90e00f5c Finding 2b bundle)', async () => {
+    const h = createOrderedPubHarness('server');
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const bundle = buildBundle('workspace', [
+      {
+        kind: 'workspace.settings',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-live-bundle' }, null, 2),
+      },
+      {
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, sources: [] }, null, 2),
+      },
+    ]);
+    const reqId = randomUUID();
+    const bundleInput = {
+      scopeKind: 'workspace' as const,
+      ownerId: h.workspaceId,
+      targetGeneration: wsGen,
+      expectedRevisions: {
+        'workspace.settings/default': null,
+        'workspace.data-sources/default': null,
+      },
+      manifest: bundle.manifest,
+      files: bundle.files,
+      bindings: { credentials: {}, principals: {}, resources: {} },
+      dryRun: false,
+      reason: 'Original bundle apply reason',
+      requestId: reqId,
+    };
+
+    const committed = await h.ops['config.bundle-apply'](
+      bundleInput,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(committed.results).toHaveLength(2);
+
+    // Intact control: live receipt + changed reason returns idempotency_key_conflict with zero writes.
+    await expect(
+      h.ops['config.bundle-apply'](
+        { ...bundleInput, reason: 'Different bundle reason while proof intact' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // Damage member 1's durable decision while keeping the live receipt, revisions, and Audits intact.
+    const wsDbPath = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const damageDb = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      const member1Rev = damageDb
+        .prepare(`SELECT decision_id FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[0]!.revisionId) as { readonly decision_id: string } | undefined;
+      expect(member1Rev?.decision_id).toBeTruthy();
+      const deleted = damageDb
+        .prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`)
+        .run(member1Rev!.decision_id);
+      expect(deleted.changes).toBe(1);
+    } finally {
+      damageDb.close();
+    }
+
+    const revCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM config_revisions`)
+      .all().length;
+    const decCountBefore = h.fixture.workspace
+      .prepare(`SELECT 1 FROM permission_decisions`)
+      .all().length;
+    const auditCountBefore = h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all().length;
+    expect(
+      h.fixture.workspace
+        .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
+        .all(reqId)
+    ).toHaveLength(1);
+
+    // Discriminator: live receipt + missing decision + changed reason MUST refuse recovery_required.
+    await expect(
+      h.ops['config.bundle-apply'](
+        { ...bundleInput, reason: 'Different bundle reason after decision deleted' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(
+      revCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(
+      decCountBefore
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM audit_events`).all()).toHaveLength(
+      auditCountBefore
+    );
+  });
 });
