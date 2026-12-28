@@ -446,6 +446,7 @@ const CAPABILITY_USAGE = {
 const WORKSPACE_AUDIT_EVENTS = {
   workspaceId: WORKSPACE.id,
   token: 'audit-response-poison-should-never-render',
+  actionLinks: [],
   auditEvents: [
     {
       id: 'aud_00000000-0000-70e2-abff-6e1084ebf069',
@@ -1482,6 +1483,7 @@ describe('Usage and audit settings (board 17)', () => {
       operations: {
         'audit.workspace-list': vi.fn().mockResolvedValue({
           workspaceId: WORKSPACE.id,
+          actionLinks: [],
           auditEvents: [
             {
               ...WORKSPACE_AUDIT_EVENTS.auditEvents[0],
@@ -1776,7 +1778,7 @@ describe('Usage and audit settings (board 17)', () => {
     const listWorkspaceAuditEvents = vi.fn(
       async (input: { workspaceId: string; cursor?: string }) =>
         input.cursor === cursor
-          ? { workspaceId: WORKSPACE.id, auditEvents: [older], nextCursor: null }
+          ? { workspaceId: WORKSPACE.id, actionLinks: [], auditEvents: [older], nextCursor: null }
           : { ...WORKSPACE_AUDIT_EVENTS, nextCursor: cursor }
     );
     const client = makeClient({
@@ -1832,7 +1834,7 @@ describe('Usage and audit settings (board 17)', () => {
     };
     const listWorkspaceAuditEvents = vi.fn(async (input: { cursor?: string }) =>
       input.cursor === auditCursor
-        ? { workspaceId: WORKSPACE.id, auditEvents: [older], nextCursor: null }
+        ? { workspaceId: WORKSPACE.id, actionLinks: [], auditEvents: [older], nextCursor: null }
         : { ...WORKSPACE_AUDIT_EVENTS, nextCursor: auditCursor }
     );
     const readUsage = vi.fn(async (input: { cursor?: string }) =>

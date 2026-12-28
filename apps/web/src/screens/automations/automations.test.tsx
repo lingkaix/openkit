@@ -208,6 +208,22 @@ it('closes event history when a refresh hides the same schedule', async () => {
   ).toBeInTheDocument();
 });
 
+it('explains that changing who a schedule runs for does not alter a run already started', async () => {
+  const user = userEvent.setup();
+  fixture();
+  expect(
+    await screen.findByText(
+      'Changing who a schedule runs for doesn’t change a run that already started.'
+    )
+  ).toBeVisible();
+  await user.click(screen.getByRole('button', { name: 'Resume Poll status' }));
+  expect(
+    screen.getByText(
+      /Starting this schedule makes you the person it runs for\. Its runs use your ordinary Workspace rights\. Changing who a schedule runs for doesn’t change a run that already started\./i
+    )
+  ).toBeVisible();
+});
+
 it('exposes whether automation history is expanded', async () => {
   const user = userEvent.setup();
   fixture();

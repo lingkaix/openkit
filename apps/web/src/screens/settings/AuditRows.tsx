@@ -5,7 +5,11 @@ import type { ThreadAudience } from '../chat/timeline/audience';
 import { useThreadAudience } from '../chat/timeline/audience';
 import { BackLink, linkClass } from '../chat/timeline/BackLink';
 import { hrefOf, resolve } from '../chat/timeline/resolve';
-import type { AuditEventDisplayRow, PermissionDecisionDisplayRow } from './data';
+import type {
+  AuditActionLinkDisplay,
+  AuditEventDisplayRow,
+  PermissionDecisionDisplayRow,
+} from './data';
 
 /**
  * Reads conversation.navigation for the workspaces on the loaded rows.
@@ -148,6 +152,10 @@ export function AuditEventRow({
         {event.requestId ? (
           <p className="break-all text-xs text-fg-muted">Request: {event.requestId}</p>
         ) : null}
+        {event.capabilityCallId ? (
+          <p className="break-all text-xs text-fg-muted">Call: {event.capabilityCallId}</p>
+        ) : null}
+        {event.actionLink ? <ActionLinkSummary link={event.actionLink} /> : null}
         {event.action === 'turn.interrupt' && event.outcome === 'succeeded' ? (
           <p className="text-xs text-fg-muted">
             Stop request accepted. Runtime cleanup is not confirmed by this event.
@@ -161,6 +169,79 @@ export function AuditEventRow({
       <StatusLight tone={status.tone}>{status.label}</StatusLight>
     </ListRow>
   );
+}
+
+/** Renders safe, typed Workspace Action facts, strictly separating decision from execution outcome. */
+function ActionLinkSummary({ link }: { link: AuditActionLinkDisplay }) {
+  const decisionLine = formatActionLinkDecision(link.gate);
+  const outcomeLine = formatActionLinkOutcome(link.call, link.operation);
+  const incompleteLine = formatActionLinkIncomplete(link.incomplete);
+  return (
+    <div className="mt-1 flex flex-col gap-0.5 border-s border-separator ps-2 text-xs text-fg-muted">
+      {link.pin ? (
+        <p className="break-all">
+          Action: {link.pin.entryId} · {link.pin.actionId} (revision {link.pin.bindingRevision})
+        </p>
+      ) : null}
+      {link.targetKeys && link.targetKeys.length > 0 ? (
+        <p className="break-all">Target fields: {link.targetKeys.join(', ')}</p>
+      ) : null}
+      <p className="break-all">Action request: {link.requestId}</p>
+      <p className="break-all">Represented person: {link.representedPerson}</p>
+      {decisionLine ? <p className="break-all">Decision: {decisionLine}</p> : null}
+      {outcomeLine ? <p className="break-all">Outcome: {outcomeLine}</p> : null}
+      {link.call?.resultOmittedReason === 'result_too_large' ? (
+        <p>The result was too large to keep.</p>
+      ) : null}
+      {incompleteLine ? <p>{incompleteLine}</p> : null}
+    </div>
+  );
+}
+
+function formatActionLinkDecision(gate: AuditActionLinkDisplay['gate']): string | null {
+  if (!gate) return null;
+  if (gate.answer) {
+    const actor = `${gate.answer.actor.kind} · ${gate.answer.actor.id}`;
+    if (gate.resolution === 'granted') return `Approved by ${actor}.`;
+    if (gate.resolution === 'denied') return `Denied by ${actor}.`;
+    return `Answered by ${actor}.`;
+  }
+  if (gate.state === 'pending') return 'Waiting for approval.';
+  if (gate.resolution === 'granted') return 'Approved.';
+  if (gate.resolution === 'denied') return 'Denied.';
+  if (gate.ending) return `Closed without a decision (${gate.ending}).`;
+  return null;
+}
+
+function formatActionLinkOutcome(
+  call: AuditActionLinkDisplay['call'],
+  operation: AuditActionLinkDisplay['operation']
+): string | null {
+  if (!call) return null;
+  if (call.status === 'succeeded') {
+    if (call.destinationObservation === 'http-202-accepted') {
+      return 'Accepted by the outside system. Completion hasn’t been confirmed.';
+    }
+    if (call.destinationObservationUnavailable) {
+      return 'Finished in OpenKit. Outside system observation is unavailable.';
+    }
+    return 'Completed.';
+  }
+  if (call.status === 'queued' || call.status === 'running') return 'In progress.';
+  if (call.status === 'denied' || call.status === 'cancelled') return 'Not sent.';
+  if (call.status === 'failed' || call.status === 'error') {
+    return operation === 'action.call' ? 'The change failed.' : 'The read failed.';
+  }
+  return 'Outcome unknown.';
+}
+
+function formatActionLinkIncomplete(
+  incomplete: AuditActionLinkDisplay['incomplete']
+): string | null {
+  if (incomplete === 'missing') return 'Some linked records are missing.';
+  if (incomplete === 'ambiguous') return 'Linked records are ambiguous.';
+  if (incomplete === 'unavailable') return 'Some linked details are unavailable.';
+  return null;
 }
 
 /**

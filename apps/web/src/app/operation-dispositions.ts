@@ -16,17 +16,19 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
     disposition: { kind: 'workflow', surface: 'thread' },
   },
   { key: 'action.call', disposition: { kind: 'workflow', surface: 'thread' } },
-  { key: 'action.connector-check', disposition: { kind: 'roadmap', issue: 1115 } },
+  { key: 'action.connector-check', disposition: { kind: 'live', surface: 'outside-systems' } },
   { key: 'action.describe', disposition: { kind: 'workflow', surface: 'thread' } },
-  // An App exports only Actions that change something, so there is no Action to read with yet.
-  { key: 'action.read', disposition: { kind: 'roadmap', issue: 1132 } },
+  { key: 'action.read', disposition: { kind: 'live', surface: 'outside-systems' } },
   { key: 'action.search', disposition: { kind: 'workflow', surface: 'thread' } },
   { key: 'administration.attempt-abandon', disposition: { kind: 'roadmap', issue: 954 } },
   {
     key: 'administration.configuration-apply',
     disposition: { kind: 'live', surface: 'administration' },
   },
-  { key: 'administration.connector-worker-check', disposition: { kind: 'roadmap', issue: 1115 } },
+  {
+    key: 'administration.connector-worker-check',
+    disposition: { kind: 'live', surface: 'configuration' },
+  },
   {
     key: 'administration.conversation-submit',
     disposition: { kind: 'live', surface: 'administration' },
@@ -38,7 +40,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'app.search', disposition: { kind: 'live', surface: 'search' } },
   { key: 'approval.respond', disposition: { kind: 'live', surface: 'needs-you' } },
   { key: 'artifact.download', disposition: { kind: 'live', surface: 'artifacts' } },
-  { key: 'artifact.file-read', disposition: { kind: 'roadmap', issue: 954 } },
+  { key: 'artifact.file-read', disposition: { kind: 'live', surface: 'outside-systems' } },
   { key: 'artifact.folder-extract', disposition: { kind: 'live', surface: 'artifacts' } },
   { key: 'artifact.folder-read', disposition: { kind: 'live', surface: 'artifacts' } },
   { key: 'artifact.import', disposition: { kind: 'live', surface: 'artifacts' } },

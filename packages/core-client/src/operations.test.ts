@@ -330,6 +330,45 @@ describe('timeline evidence client', () => {
     expect(await requests[0]!.json()).toEqual(input);
     expect(requests[0]!.headers.get('x-openkit-request-id')).toBeNull();
   });
+
+  it('forwards action.read requestId in both body and x-openkit-request-id header without inventing one when omitted', async () => {
+    const requests: { header: string | null; body: unknown }[] = [];
+    const client = createCoreClient({
+      baseUrl: 'http://nanocore.test',
+      fetch: async (url, init) => {
+        const request = new Request(url, init);
+        requests.push({
+          header: request.headers.get('x-openkit-request-id'),
+          body: await request.json(),
+        });
+        return Response.json({ result: { items: [] }, externallyInfluenced: true });
+      },
+    });
+    const baseInput = {
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      key: {
+        origin: 'connector' as const,
+        scope: { kind: 'server' as const },
+        entryId: 'tracker',
+        actionId: 'list_tickets',
+      },
+      version: `sha256:${'a'.repeat(64)}`,
+      bindingRevision: 1,
+      arguments: { projectId: 'proj-1' },
+    };
+    const explicitId = '019a0000-0000-7000-8000-000000000111';
+    const optionId = '019a0000-0000-7000-8000-000000000222';
+
+    await client.operations['action.read']({ ...baseInput, requestId: explicitId });
+    await client.operations['action.read'](baseInput, { requestId: optionId });
+    await client.operations['action.read'](baseInput);
+
+    expect(requests).toEqual([
+      { header: explicitId, body: { ...baseInput, requestId: explicitId } },
+      { header: optionId, body: { ...baseInput, requestId: optionId } },
+      { header: null, body: baseInput },
+    ]);
+  });
 });
 
 describe('bounded timeline client', () => {

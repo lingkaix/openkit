@@ -28,13 +28,14 @@ export function WorkspaceMcpRules({
       .map((tool) => tool.trim())
       .filter(Boolean);
   return (
-    <section aria-label={`${server.displayName} tool rules`} className="flex flex-col gap-3">
+    <section aria-label={`${server.displayName} configured tools`} className="flex flex-col gap-3">
       <p className="text-xs text-fg-muted">
-        Save changes only after review. Allowing a tool does not approve a captured invocation.
+        Save changes only after review. Listing a tool here configures the connection; Policy still
+        decides whether a call may run.
       </p>
       <TextField
-        label={`${server.displayName} allowed tools`}
-        description={`Current allowed tools: ${server.allowedTools.join(', ') || 'None'}`}
+        label={`${server.displayName} configured tools`}
+        description={`Current configured tools: ${server.allowedTools.join(', ') || 'None'}`}
         value={allowed}
         onChange={setAllowed}
         isDisabled={disabled}
@@ -55,12 +56,12 @@ export function WorkspaceMcpRules({
           })
         }
       >
-        Save {server.displayName} tool rules
+        Save {server.displayName} configured tools
       </Button>
-      {change.isSuccess ? <p role="status">Tool rules saved.</p> : null}
+      {change.isSuccess ? <p role="status">Configured tools saved.</p> : null}
       {change.isError ? (
         <>
-          <InlineAlert message="Tool-rule save could not be confirmed. Refresh and inspect the current binding before another change." />
+          <InlineAlert message="Configured tools save could not be confirmed. Refresh and inspect the current binding before another change." />
           <Button
             size="sm"
             isDisabled={refreshBlocked}
@@ -68,7 +69,7 @@ export function WorkspaceMcpRules({
               if (await onRefresh()) change.reset();
             }}
           >
-            Refresh {server.displayName} rules
+            Refresh {server.displayName} tools
           </Button>
         </>
       ) : null}
