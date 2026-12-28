@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { type Turn, writeRetainedV1 } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import type { Turn } from '@openkit/protocol';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { deliverOutcomes } from '../history/gate-delivery.js';
 import { type StartCommand, type TurnMetadata, workerInputItemId } from '../history/history-tx.js';
@@ -155,7 +155,7 @@ export async function readWorkerMessageForLaunch(
       actor: turn.triggerActor,
       agentId: turn.agentId,
       messageId: message.id,
-      messageDigest: `sha256:${sha256Hex(JSON.stringify(writeRetainedV1(message)))}`,
+      messageDigest: `sha256:${sha256CanonicalJson(message)}`,
       outcomesDigest: outcomesDigest(held.outcomes),
     },
   };

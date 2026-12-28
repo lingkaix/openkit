@@ -3768,9 +3768,8 @@ export function createWorkerTurnRunner(deps: {
               reader.caller.userId
             );
         const scope = workspaceHistory(dataRoot, workspaceId, caller);
-        const storedTurn: Turn | Omit<Turn, 'items'> = reader.isOwnOpen
-          ? await getTurn(scope, turnId)
-          : await getTurnMetadata(scope, turnId);
+        const fullTurn = reader.isOwnOpen ? await getTurn(scope, turnId) : undefined;
+        const storedTurn = fullTurn ?? (await getTurnMetadata(scope, turnId));
         if (
           storedTurn.threadId !== threadId ||
           storedTurn.agentId !== job.storedTurn.agentId ||
@@ -3781,11 +3780,11 @@ export function createWorkerTurnRunner(deps: {
             'Worker Turn changed after admission.',
             409
           );
-        if (!('items' in storedTurn)) {
+        if (!fullTurn) {
           ready = await readWorkerMessageForLaunch(history, scope, storedTurn, job.inputRef);
           return permission;
         }
-        const workerInput = await readWorkerInput(scope, storedTurn);
+        const workerInput = await readWorkerInput(scope, fullTurn);
         if (
           !workerInput ||
           workerInput.itemId !== job.inputRef.inputId ||
@@ -3797,7 +3796,7 @@ export function createWorkerTurnRunner(deps: {
             409
           );
         }
-        ready = { storedTurn, workerInput };
+        ready = { storedTurn: fullTurn, workerInput };
         return permission;
       } catch (cause) {
         if (

@@ -12,6 +12,7 @@ import {
   ThreadSchema,
   TurnSchema,
 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
 import {
@@ -59,7 +60,12 @@ import {
 } from './agent-turns.js';
 import { workerInputId } from './core-run-turns.js';
 import { decidedGateEffect } from './gate-outcomes.js';
-import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
+import {
+  decodeStoredItem,
+  type HistoryWriter,
+  readStoredItem,
+  refuseHistoryConflict,
+} from './history-events.js';
 import { isRecordedItem, putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
@@ -69,8 +75,6 @@ import {
 } from './history-operations.js';
 import {
   historyIntegrityError,
-  readItemDigest,
-  readItemEntry,
   readThreadRow,
   readTurnRow,
   type ThreadRow,
@@ -250,7 +254,8 @@ function releaseWithheldOutcomes(
   const proof = input.withheld;
   if (!proof) return;
   const { tx } = ctx;
-  const message = readItemEntry(tx, input.owner, proof.messageId);
+  const row = readStoredItem(tx, proof.messageId);
+  const message = row && decodeStoredItem(writerOf(ctx, input), row);
   const held = outcomesInTurn({ tx, owner: input.owner }, turn.id);
   const gates = unconfirmed(tx, turn.id);
   if (
@@ -260,9 +265,10 @@ function releaseWithheldOutcomes(
     turn.agentId !== proof.agentId ||
     !isDeepStrictEqual(turn.triggerActor, proof.actor) ||
     proof.messageId !== workerInputId(turn.id) ||
-    message?.turnId !== turn.id ||
+    message?.type !== 'user-message' ||
+    message.turnId !== turn.id ||
     message.threadId !== turn.threadId ||
-    readItemDigest(tx, proof.messageId)?.digest !== proof.messageDigest ||
+    `sha256:${sha256CanonicalJson(message)}` !== proof.messageDigest ||
     !held ||
     gates.length === 0 ||
     gates.length !== held.outcomes.length ||
