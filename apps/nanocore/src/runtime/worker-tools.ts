@@ -6,12 +6,19 @@ import {
   Server,
   type Tool,
 } from '@modelcontextprotocol/server';
-import type { AgentEnvironmentPackage } from '@openkit/config-schema';
+import {
+  type AgentEnvironmentPackage,
+  isBoundedMcpJsonSchema,
+  isKnownMcpPersonActionEffect,
+  resolveWorkspaceMcpServer,
+} from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   allocateEntityId,
+  ConnectorDigestSchema,
   canonicalJsonText,
   deriveEntityId,
+  PolicyActionResourceV1Schema,
   type PolicyEvaluatedRulesV1,
   type PolicyEvaluatedRuleV1,
   PolicySubjectV1Schema,
@@ -29,7 +36,9 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { boundedJsonText } from '../bounded-read-text.js';
 import {
   finishCapabilityCallOffMain,
+  type McpToolDefinitionAdmission,
   mcpToolContactUsage,
+  readMcpToolSchemaSnapshotOffMain,
   type StartedCapabilityCall,
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
@@ -38,6 +47,14 @@ import {
   MCP_RESULT_TOO_LARGE_MESSAGE,
   WorkerMcpGatewayCallError,
 } from '../capability/worker-mcp-gateway.js';
+import {
+  hiddenServerMcpIds,
+  projectEffectiveWorkspaceMcpCatalog,
+} from '../catalog/resource-catalog.js';
+import {
+  readServerCatalogOffMain,
+  readWorkspaceCatalogOffMain,
+} from '../catalog/supply-storage.js';
 import type { CoreApp, CoreServices } from '../composition/core-module.js';
 import { type GoalTaskScope, goalTaskOperations } from '../goals/goal-task-operations.js';
 import { evaluateGoalTaskEnvelopeEffect } from '../goals/goal-task-plan.js';
@@ -55,10 +72,14 @@ import {
   WORKSPACE_ACCESS_DENIED,
   WorkerControlGatewayError,
 } from '../operation-error.js';
-import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
+import {
+  readAdmittedPolicyDocumentOffMain,
+  resolveAdmittedPolicySnapshot,
+} from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
   currentWorkspaceAuthority,
+  isCurrentServerPolicyAuthor,
   type WorkspaceAuthority,
   type WorkspaceAuthorityOptions,
 } from '../policy/operation-authorizer.js';
@@ -68,6 +89,8 @@ import {
 } from '../policy/policy-storage.js';
 import {
   type PolicyProposal,
+  selectExternalActionWriteExceptions,
+  selectHumanActionConditions,
   selectHumanToolConditions,
   selectPolicyBindings,
 } from '../policy/statements.js';
@@ -99,6 +122,7 @@ import {
   createOpenkitWorkTools,
   pendingResult,
 } from './openkit-work-tools.js';
+import { toolDefinitionDigest } from './tool-definition-review.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
 import {
@@ -160,6 +184,10 @@ interface PolicyWorker extends CallingWorker {
   readonly kernel: PolicyDecision;
   readonly goal: GoalTaskScope | null;
   readonly decisionSubject: Pick<TurnDecisionSubject, 'subject' | 'restrictingPrincipals'>;
+  /** Admitted Server Policy revision whose human authors were checked in this authority snapshot. */
+  readonly policyAuthorSnapshotRevision: string | null;
+  /** Human author IDs verified as current Server administrators in this authority snapshot (A-POL-93). */
+  readonly currentServerPolicyAuthors: ReadonlySet<string>;
 }
 type AuthorizeWorker = (operation?: ToolOperation) => Promise<PolicyWorker>;
 /** What a person, or the Goal of a Worker, says about one Tool. No condition means that it is free. */
@@ -271,6 +299,36 @@ export function createWorkerTools(
   const isAgentCurrent = (agentId: string) =>
     runtimeConfig.current().agentManifests.some((manifest) => manifest.id === agentId);
 
+  /** Evaluates current Server administrator authority for active Server Policy authors inside an authority snapshot. */
+  function collectCurrentServerPolicyAuthors(): {
+    readonly policyAuthorSnapshotRevision: string | null;
+    readonly currentServerPolicyAuthors: ReadonlySet<string>;
+  } {
+    const document = resolveAdmittedPolicySnapshot(dataRoot)?.serverPolicy?.document;
+    if (!document) {
+      return { policyAuthorSnapshotRevision: null, currentServerPolicyAuthors: new Set() };
+    }
+    const current = new Set<string>();
+    const seen = new Set<string>();
+    for (const statement of document.statements) {
+      if (statement.author.kind !== 'human') continue;
+      const authorId = statement.author.id;
+      if (seen.has(authorId)) continue;
+      seen.add(authorId);
+      try {
+        if (isCurrentServerPolicyAuthor(admission, authorId)) {
+          current.add(authorId);
+        }
+      } catch {
+        // Fail closed: an author whose current Server admin authority cannot be proved never activates an allow exception.
+      }
+    }
+    return {
+      policyAuthorSnapshotRevision: policyDigest(document),
+      currentServerPolicyAuthors: current,
+    };
+  }
+
   async function readGoalScope(
     workspaceId: string,
     threadId: string,
@@ -304,6 +362,10 @@ export function createWorkerTools(
     if (!record) throw turnIsOver();
     let decisionSubject: TurnDecisionSubject | null = null;
     let closed: ClosedThreads | undefined;
+    let policyAuthors: ReturnType<typeof collectCurrentServerPolicyAuthors> = {
+      policyAuthorSnapshotRevision: null,
+      currentServerPolicyAuthors: new Set(),
+    };
     const person = selectorForSchedulerAdmission(record);
     const authors = policyAuthorFacts(admission, workspaceId);
     const extraUserIds = [
@@ -335,6 +397,7 @@ export function createWorkerTools(
               options
             );
             if (!authority) return null;
+            policyAuthors = collectCurrentServerPolicyAuthors();
             closed = await closedThreadsOf(
               admission,
               {
@@ -362,7 +425,7 @@ export function createWorkerTools(
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
       throw new OperationError(code, message, status);
     }
-    return { ...worker, goal, decisionSubject };
+    return { ...worker, goal, decisionSubject, ...policyAuthors };
   }
 
   /**
@@ -383,6 +446,10 @@ export function createWorkerTools(
     }
     const goal = await readGoalScope(workspaceId, threadId, turnId);
     let closed: ClosedThreads | undefined;
+    let policyAuthors: ReturnType<typeof collectCurrentServerPolicyAuthors> = {
+      policyAuthorSnapshotRevision: null,
+      currentServerPolicyAuthors: new Set(),
+    };
     const authors = policyAuthorFacts(admission, workspaceId);
     const worker = await callingWorker(
       environment,
@@ -408,6 +475,7 @@ export function createWorkerTools(
               options
             );
             if (!authority) return null;
+            policyAuthors = collectCurrentServerPolicyAuthors();
             closed = await closedThreadsOf(
               admission,
               { kind: 'public', actor: { kind: 'local', userId } },
@@ -434,6 +502,7 @@ export function createWorkerTools(
         subject,
         restrictingPrincipals: [{ kind: 'human', id: userId }],
       },
+      ...policyAuthors,
     };
   }
 
@@ -501,7 +570,10 @@ export function createWorkerTools(
       });
     };
     return {
+      document,
       policyRevision: policyDigest(document),
+      isInTask,
+      matchedStatementsOf,
       conditionsOf:
         (serverId: string) =>
         (toolName: string): readonly ToolCondition[] => {
@@ -543,6 +615,239 @@ export function createWorkerTools(
         return buildEvaluatedRulesOrUndefined(entries);
       },
     };
+  }
+
+  /**
+   * Resolves the administrator's read classification from the confirmed catalog and this Turn's
+   * bound tool definition for an outside MCP server (SUP-MCP-WORKER-ASK-DEFAULT-1228).
+   *
+   * Unknown, missing, shadowed, drifted, or self-declared-only tools count as outside writes.
+   */
+  async function readOutsideMcpToolFacts(
+    environment: AgentEnvironmentPackage,
+    serverId: string,
+    toolName: string,
+    signal: AbortSignal
+  ): Promise<{
+    readonly classifiedRead: boolean;
+    readonly boundTool: McpToolDefinitionAdmission['tools'][number] | null;
+  }> {
+    const supplied = environment.supply.mcpServers.find(({ id }) => id === serverId);
+    if (!supplied) return { classifiedRead: false, boundTool: null };
+    const { workspaceId, threadId, turnId, launchId } = environment.scope;
+    let boundTool: McpToolDefinitionAdmission['tools'][number] | null = null;
+    try {
+      const bound = (await readMcpToolSchemaSnapshotOffMain(dataRoot, {
+        kind: 'turn',
+        workspaceId,
+        catalogEntryId: serverId,
+        threadId,
+        turnId,
+        launchId,
+        packageSnapshotId: environment.snapshotId,
+        schemaPolicy: supplied.schemaPolicy,
+        pinnedSchemaSnapshotId: supplied.pinnedSchemaSnapshotId,
+      })) as Pick<McpToolDefinitionAdmission, 'tools'> | null;
+      boundTool = bound?.tools.find((tool) => tool.name === toolName) ?? null;
+    } catch {
+      return { classifiedRead: false, boundTool: null };
+    }
+    const workspaceCatalog = await readWorkspaceCatalogOffMain(
+      dataRoot,
+      workspaceId,
+      CORE_CALLER,
+      signal,
+      { confirmedTargetKinds: ['mcp', 'shared-mcp-disable'] }
+    );
+    if (supplied.bindingScope === 'server' && hiddenServerMcpIds(workspaceCatalog).has(serverId)) {
+      return { classifiedRead: false, boundTool };
+    }
+    const catalog =
+      supplied.bindingScope === 'server'
+        ? await readServerCatalogOffMain(dataRoot, CORE_CALLER, signal, {
+            confirmedTargetKinds: ['mcp'],
+          })
+        : workspaceCatalog;
+    const entry = catalog.mcp.entries.find(
+      (item) => item.id === serverId && item.availability === 'available'
+    );
+    const binding = catalog.mcp.bindings.find((item) => item.entryId === serverId && item.enabled);
+    const versionRecord = catalog.mcp.versions.find(
+      (item) => item.entryId === serverId && item.digest === entry?.currentVersionDigest
+    );
+    if (
+      !entry ||
+      !binding ||
+      !versionRecord ||
+      versionRecord.declaration.kind !== 'http' ||
+      !binding.allowedTools.includes(toolName) ||
+      (supplied.componentVersionDigest !== undefined &&
+        versionRecord.digest !== supplied.componentVersionDigest)
+    ) {
+      return { classifiedRead: false, boundTool };
+    }
+    let currentCatalogDigest: string;
+    try {
+      currentCatalogDigest = resolveWorkspaceMcpServer({
+        catalog: projectEffectiveWorkspaceMcpCatalog(catalog),
+        serverId,
+      }).catalogDigest;
+    } catch {
+      return { classifiedRead: false, boundTool };
+    }
+    if (currentCatalogDigest !== supplied.catalogDigest) {
+      return { classifiedRead: false, boundTool };
+    }
+    const matching = (binding.personActions?.tools ?? []).filter((item) => item.name === toolName);
+    const classified = matching.length === 1 ? matching[0] : undefined;
+    if (
+      !classified ||
+      classified.definition.name !== toolName ||
+      !isKnownMcpPersonActionEffect(classified.effect) ||
+      classified.effect !== 'read' ||
+      !isBoundedMcpJsonSchema(classified.definition.inputSchema)
+    ) {
+      return { classifiedRead: false, boundTool };
+    }
+    if (
+      boundTool &&
+      toolDefinitionDigest(boundTool) !== toolDefinitionDigest(classified.definition)
+    ) {
+      return { classifiedRead: false, boundTool };
+    }
+    return { classifiedRead: true, boundTool };
+  }
+
+  /**
+   * Evaluates one outside MCP tool call under A-POL-102 and SUP-MCP-WORKER-ASK-DEFAULT-1228:
+   * administrator-classified reads default to run (unless restricted by Policy), unknown/write
+   * tools default to ask unless an exact A-POL-102 external-action Policy exception matches while
+   * stronger restrictions, Goal envelope limits, and author authority remain independent.
+   */
+  async function evaluateOutsideMcpCall(
+    worker: PolicyWorker,
+    limits: Awaited<ReturnType<typeof readToolLimits>>,
+    server: Pick<ToolServer, 'id' | 'catalogRevision'>,
+    toolName: string,
+    signal: AbortSignal
+  ) {
+    const { workspaceId } = worker.environment.scope;
+    const supplied = worker.environment.supply.mcpServers.find(({ id }) => id === server.id);
+    const { classifiedRead, boundTool } = await readOutsideMcpToolFacts(
+      worker.environment,
+      server.id,
+      toolName,
+      signal
+    );
+    const humanUserIds = [
+      ...new Set([
+        ...(worker.decisionSubject.subject.responsibleHumanId
+          ? [worker.decisionSubject.subject.responsibleHumanId]
+          : []),
+        ...worker.decisionSubject.restrictingPrincipals
+          .filter((p): p is { readonly kind: 'human'; readonly id: string } => p.kind === 'human')
+          .map((p) => p.id),
+      ]),
+    ];
+    const member =
+      supplied !== undefined
+        ? PolicyActionResourceV1Schema.safeParse({
+            kind: 'action',
+            workspaceId,
+            sourceKind: 'mcp',
+            sourceScope: supplied.bindingScope,
+            sourceId: server.id,
+            memberName: toolName,
+          })
+        : null;
+    const actionConditionStatements =
+      humanUserIds.length > 0
+        ? selectHumanActionConditions({
+            document: limits.document,
+            workspaceId,
+            userIds: humanUserIds,
+            action: classifiedRead ? 'action.read' : 'action.execute',
+            ...(member?.success ? { member: member.data } : {}),
+            agentId: worker.environment.agent.agentId,
+          })
+        : [];
+    const seenConditionIds = new Set<string>();
+    const combinedStatements = [
+      ...limits.matchedStatementsOf(server.id)(toolName),
+      ...actionConditionStatements,
+    ].filter((statement) => {
+      if (seenConditionIds.has(statement.id)) return false;
+      seenConditionIds.add(statement.id);
+      return true;
+    });
+    const baseConditions: ToolCondition[] = combinedStatements.map(({ effect }) => effect);
+    const conditions: readonly ToolCondition[] = limits.isInTask(server.id, toolName)
+      ? baseConditions
+      : [...baseConditions, 'prohibit'];
+    const writeExceptions =
+      !classifiedRead &&
+      conditions.length === 0 &&
+      boundTool !== null &&
+      humanUserIds.length > 0 &&
+      ConnectorDigestSchema.safeParse(server.catalogRevision).success
+        ? selectExternalActionWriteExceptions({
+            document: limits.document,
+            target: {
+              workspaceId,
+              actionOrigin: 'mcp',
+              connectionId: server.catalogRevision,
+              actionId: toolName,
+              actionVersion: `sha256:${toolDefinitionDigest(boundTool)}`,
+            },
+            userIds: humanUserIds,
+            authorCurrent: (authorId) =>
+              worker.policyAuthorSnapshotRevision === limits.policyRevision &&
+              worker.currentServerPolicyAuthors.has(authorId),
+          })
+        : [];
+    const needsApproval =
+      conditions.includes('require_approval') || (!classifiedRead && writeExceptions.length === 0);
+    const evaluatedRulesOf = (
+      outcome: 'allow' | 'deny' | 'require_approval' | 'other_deny'
+    ): PolicyEvaluatedRulesV1 | undefined => {
+      const kernelRules = evaluatedRulesOfKernelDecision(worker.kernel);
+      if (kernelRules === undefined) return undefined;
+      const entries: PolicyEvaluatedRuleV1[] = [];
+      for (const entry of kernelRules) {
+        entries.push({
+          ...entry,
+          role:
+            entry.role === 'decided' &&
+            ((outcome === 'allow' && worker.kernel.effect !== 'allow') ||
+              (outcome === 'deny' && worker.kernel.effect !== 'deny') ||
+              outcome === 'require_approval' ||
+              outcome === 'other_deny')
+              ? 'matched'
+              : entry.role,
+        });
+      }
+      for (const statement of combinedStatements) {
+        const decidedByStatement =
+          (statement.effect === 'prohibit' && outcome === 'deny') ||
+          (statement.effect === 'require_approval' && outcome === 'require_approval');
+        entries.push({
+          document: 'server',
+          statementId: statement.id,
+          digest: effectivePolicyStatementDigest(statement, limits.document),
+          role: decidedByStatement ? 'decided' : 'matched',
+        });
+      }
+      for (const exception of writeExceptions) {
+        entries.push({
+          document: 'server',
+          statementId: exception.id,
+          digest: effectivePolicyStatementDigest(exception, limits.document),
+          role: outcome === 'allow' ? 'decided' : 'matched',
+        });
+      }
+      return buildEvaluatedRulesOrUndefined(entries);
+    };
+    return { conditions, needsApproval, evaluatedRulesOf };
   }
 
   /**
@@ -798,6 +1103,7 @@ export function createWorkerTools(
     const isDecisionRefusal = (error: unknown) =>
       Boolean(error && typeof error === 'object' && decidedRefusal in error);
     const turnMayBeOver = Boolean(approval && server.worksAfterTurn?.(toolName));
+    const isOutsideMcpServer = !server.needsRunningTurn && !builtIn.has(server.id);
     const connector =
       server.id === OPENKIT_GENERATIVE_MCP_ID &&
       (toolName === 'action_call' || toolName === 'action_read') &&
@@ -850,30 +1156,35 @@ export function createWorkerTools(
         try {
           const worker = await authorize(operation);
           if (!isSending) return worker;
-          const refuseIfHeld = (limits: Awaited<ReturnType<typeof readToolLimits>>) => {
-            const conditions = limits.conditionsOf(server.id)(toolName);
+          const refuseIfHeld = async (limits: Awaited<ReturnType<typeof readToolLimits>>) => {
+            const outside = isOutsideMcpServer
+              ? await evaluateOutsideMcpCall(worker, limits, server, toolName, signal)
+              : null;
+            const conditions = outside
+              ? outside.conditions
+              : limits.conditionsOf(server.id)(toolName);
+            const needsApprovalNow = outside ? outside.needsApproval : conditions.length > 0;
             if (
               conditions.includes('prohibit') ||
-              (conditions.length > 0 && !approval && !checkingAction)
+              (needsApprovalNow && !approval && !checkingAction)
             ) {
               const error = new OperationError(
                 'tool_unavailable',
                 'The Policy of this Tool changed before the call was sent, so nothing was sent.',
                 409
               );
+              const outcome = conditions.includes('prohibit') ? 'deny' : 'require_approval';
               attachDecisionEvidence(error, {
                 policyRevision: limits.policyRevision,
-                evaluatedRules: limits.evaluatedRulesOf(
-                  server.id,
-                  toolName,
-                  conditions.includes('prohibit') ? 'deny' : 'require_approval'
-                ),
+                evaluatedRules: outside
+                  ? outside.evaluatedRulesOf(outcome)
+                  : limits.evaluatedRulesOf(server.id, toolName, outcome),
               });
               throw error;
             }
           };
           let limits = await readToolLimits(worker);
-          refuseIfHeld(limits);
+          await refuseIfHeld(limits);
           if (!server.needsRunningTurn && gateRevision !== limits.policyRevision) {
             const gate = await askRequiredGate(
               environment,
@@ -900,7 +1211,7 @@ export function createWorkerTools(
             }
             if (gate.policyRevision !== limits.policyRevision) {
               limits = await readToolLimits(worker);
-              refuseIfHeld(limits);
+              await refuseIfHeld(limits);
               if (gate.policyRevision !== limits.policyRevision) {
                 const error = new OperationError(
                   'tool_unavailable',
@@ -935,12 +1246,21 @@ export function createWorkerTools(
         observedSubject = worker.decisionSubject.subject;
         const limits = await readToolLimits(worker);
         policyRevision = limits.policyRevision;
-        const conditions = limits.conditionsOf(server.id)(toolName);
+        const outside = isOutsideMcpServer
+          ? await evaluateOutsideMcpCall(worker, limits, server, toolName, signal)
+          : null;
+        const conditions = outside ? outside.conditions : limits.conditionsOf(server.id)(toolName);
+        const evaluatedRulesFor = (
+          outcome: 'allow' | 'deny' | 'require_approval' | 'other_deny'
+        ) =>
+          outside
+            ? outside.evaluatedRulesOf(outcome)
+            : limits.evaluatedRulesOf(server.id, toolName, outcome);
         if (server.refusal) {
           const { code, message } = server.refusal;
           return {
             policyRevision,
-            evaluatedRules: limits.evaluatedRulesOf(server.id, toolName, 'allow'),
+            evaluatedRules: evaluatedRulesFor('allow'),
             refusal: ended('denied', code, message),
             decided: false,
           };
@@ -950,9 +1270,7 @@ export function createWorkerTools(
           const refusal = ended('denied', 'tool_unavailable', 'This Tool is not available.');
           return {
             policyRevision,
-            evaluatedRules: limits.evaluatedRulesOf(
-              server.id,
-              toolName,
+            evaluatedRules: evaluatedRulesFor(
               conditions.includes('prohibit') ? 'deny' : 'other_deny'
             ),
             refusal,
@@ -960,12 +1278,10 @@ export function createWorkerTools(
           };
         }
         createSecretCheck(ports.secretsOf(turnId))(Buffer.from(textsIn(input).join('\n')));
-        const needsApproval = conditions.length > 0;
+        const needsApproval = outside ? outside.needsApproval : conditions.length > 0;
         return {
           policyRevision,
-          evaluatedRules: limits.evaluatedRulesOf(
-            server.id,
-            toolName,
+          evaluatedRules: evaluatedRulesFor(
             needsApproval && !approval ? 'require_approval' : 'allow'
           ),
           worker,
@@ -1159,6 +1475,7 @@ export function createWorkerTools(
           )
         : undefined;
     const startWasAllowed = startDecision?.result === 'allow' || isRoutineBaselineAllow;
+    let allowRecorded = startWasAllowed;
     const baselineAdmissionProof =
       isRoutineBaselineAllow && recordsTeamDecision
         ? ({
@@ -1296,8 +1613,15 @@ export function createWorkerTools(
           now.evaluatedRules !== undefined &&
           now.evaluatedRules.entries.length === 0 &&
           !now.evaluatedRules.truncated;
-        if (recordsTeamDecision && !startDecision && !gateRecorded && !nowIsRoutineBaselineAllow)
+        if (
+          recordsTeamDecision &&
+          !startDecision &&
+          !gateRecorded &&
+          (!nowIsRoutineBaselineAllow || !baselineAdmissionProof)
+        ) {
           await storeLater(decidedOf(now, true));
+          allowRecorded = true;
+        }
         try {
           isSending = true;
           const result = await call.run(id);
@@ -1323,7 +1647,7 @@ export function createWorkerTools(
           if (pendingAction)
             return { status: 'denied', code: 'approval_required', result: pendingAction };
           used = !isWithoutContact(error, server);
-          if (recordsTeamDecision && isDecisionRefusal(error) && startWasAllowed) {
+          if (recordsTeamDecision && isDecisionRefusal(error) && allowRecorded) {
             const evidence = decisionEvidenceOf(error);
             await storeLater(
               decidedOf(
