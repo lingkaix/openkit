@@ -1107,7 +1107,8 @@ describe('Vault rows only the storage owner can arrange', () => {
     expect(issued).toHaveLength(1);
   });
   it('allocates genuine UUIDv7 grant IDs via receipt.allocatedIdField and rejects expired-receipt replays on prior effect (round 2 A3)', async () => {
-    const { dataRoot, coreDb, localActor, context, unlockState } = await setupVaultFixture();
+    const { dataRoot, coreDb, workspaceDb, localActor, context, unlockState } =
+      await setupVaultFixture();
     const serverMcpOps = createServerMcpVaultOperationImplementations({
       dataRoot,
       vaultUnlockState: unlockState,
@@ -1194,8 +1195,13 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(replayedNarrow.grant.grantId).toBe(narrowed.grant.grantId);
 
         // Expiring the receipt (exact 7-day default TTL window in the past) refuses 409 recovery_required via subject/audit prior-effect check.
+        // Release both arrangement handles before the worker checks for a clean close.
+        for (const handle of [workspaceDb.sqlite, coreDb.sqlite]) {
+          handle.close();
+          const index = openDbs.indexOf(handle);
+          if (index !== -1) openDbs.splice(index, 1);
+        }
         await shutdownCoreStorageClient(dataRoot, { drain: true });
-        coreDb.sqlite.close();
         const stopped = openCoreDb(dataRoot);
         try {
           const expired = stopped.sqlite
