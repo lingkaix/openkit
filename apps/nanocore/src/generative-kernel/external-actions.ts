@@ -1496,13 +1496,9 @@ export async function executeConnectorActionWrite(
     errorCode: string | null,
     actionReceipt?: ActionReceiptExtension
   ) => {
-    const recovery = (cause?: unknown) =>
-      new OperationError(
-        'recovery_required',
-        'The connector write outcome could not be confirmed. Inspect the external system before making a new request.',
-        409,
-        { details: { capabilityCallId: started.id }, cause }
-      );
+    const message =
+      'The connector write outcome could not be confirmed. Inspect the external system before making a new request.';
+    const details = { capabilityCallId: started.id };
     const now = new Date().toISOString();
     try {
       await finishCapabilityCallOffMain(owner, {
@@ -1523,9 +1519,9 @@ export async function executeConnectorActionWrite(
       )
         return;
     } catch (error) {
-      throw recovery(error);
+      throw new OperationError('recovery_required', message, 409, { details, cause: error });
     }
-    throw recovery();
+    throw new OperationError('recovery_required', message, 409, { details, cause: undefined });
   };
 
   const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
