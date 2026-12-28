@@ -1,0 +1,675 @@
+import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import {
+  type PurgeResult,
+  workerEnvironmentHistoryStorageOperations,
+} from '../worker-environments/worker-environment-storage-ops.js';
+import { controlStoreFor, executeRunnerStatement } from './control-store.js';
+import {
+  createStorageOperationRegistry,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  executeRegisteredStorageRead,
+  executeRegisteredStorageWrite,
+  executeRunnerIdempotencyReceiptDelete,
+  storageIdempotencyKey,
+} from './core-write-operation-table.js';
+import { applyNativeScopeMigrations } from './migrate.js';
+import type { StorageCaller } from './storage-caller.js';
+import { StorageOperationRefusalError } from './storage-operation-refusal.js';
+
+const registry = createStorageOperationRegistry([workerEnvironmentHistoryStorageOperations]);
+const openDbs: Database.Database[] = [];
+
+afterEach(() => {
+  vi.useRealTimers();
+  while (openDbs.length > 0) {
+    openDbs.pop()?.close();
+  }
+});
+
+function createWorkspaceDb(workspaceId: string) {
+  const db = new Database(':memory:');
+  db.pragma('foreign_keys = ON');
+  applyNativeScopeMigrations(db, 'workspace');
+  db.prepare(
+    `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
+  ).run(workspaceId);
+  openDbs.push(db);
+  return db;
+}
+
+function adminCaller(userId: string): StorageCaller {
+  return { kind: 'user', userId, isDeploymentAdministrator: true };
+}
+
+function unauthorizedCaller(userId: string): StorageCaller {
+  return { kind: 'user', userId, isDeploymentAdministrator: false };
+}
+
+function expectRefusal(fn: () => unknown, code: string, status: number): void {
+  let caught: unknown;
+  try {
+    fn();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(StorageOperationRefusalError);
+  const refusal = caught as StorageOperationRefusalError;
+  expect(refusal.code).toBe(code);
+  expect(refusal.status).toBe(status);
+}
+
+function countPurgeAudits(
+  db: Database.Database,
+  workspaceId: string,
+  requestId: string,
+  storageRef: string
+): number {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM audit_events
+       WHERE workspace_id = ?
+         AND action = 'worker_environment.purge.recorded'
+         AND request_id = ?
+         AND resource = ?`
+    )
+    .get(workspaceId, requestId, storageRef) as { readonly count: number };
+  return row.count;
+}
+
+describe('Worker environment purge receipt interval & expiry contracts (A-PRT-103/105/106/109)', () => {
+  it('refuses malformed present purge receipt intervals before classifying expiry, including null, invalid dates, equality, reversed, and non-7-day TTL', () => {
+    vi.useFakeTimers();
+    const baseMs = Date.parse('2026-12-20T10:00:00.000Z');
+    vi.setSystemTime(baseMs);
+
+    const workspaceId = allocateEntityId('ws');
+    const db = createWorkspaceDb(workspaceId);
+    const actorId = allocateEntityId('usr');
+    const caller = adminCaller(actorId);
+    const dbKey = `workspace:${workspaceId}`;
+    const scope = 'workspace' as const;
+
+    const recordOne = (storageRef: string, requestId: string) => {
+      const semanticInput = { storageRef, expectedRevision: 3, requestId };
+      const purgeResult: PurgeResult = {
+        outcome: 'purged',
+        state: 'purged',
+        revision: 4,
+        updatedAt: new Date(baseMs).toISOString(),
+      };
+      const write = executeRegisteredStorageWrite<{
+        readonly storageRef: string;
+        readonly purgeResult: PurgeResult;
+      }>(registry, db, dbKey, scope, undefined, 'history.worker-env.record-purge-receipt', {
+        workspaceId,
+        caller,
+        storageRef,
+        requestId,
+        purgeResult,
+        semanticInput,
+      });
+      const requestKey = storageIdempotencyKey('worker_environment.purge', requestId, {
+        actorId,
+        storageRef,
+        workspaceId,
+      });
+      return { requestKey, semanticInput, purgeResult: write.value.purgeResult };
+    };
+
+    const cases: readonly {
+      readonly label: string;
+      readonly createdAt: string;
+      readonly expiresAt: string | null;
+      readonly checkAtMs: number;
+    }[] = [
+      {
+        label: 'null expires_at',
+        createdAt: new Date(baseMs).toISOString(),
+        expiresAt: null,
+        checkAtMs: baseMs + 1_000,
+      },
+      {
+        label: 'invalid expires_at date',
+        createdAt: new Date(baseMs).toISOString(),
+        expiresAt: 'not-a-valid-iso-date',
+        checkAtMs: baseMs + DEFAULT_IDEMPOTENCY_TTL_MS + 1_000,
+      },
+      {
+        label: 'invalid created_at date',
+        createdAt: 'not-a-valid-iso-date',
+        expiresAt: new Date(baseMs + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString(),
+        checkAtMs: baseMs + DEFAULT_IDEMPOTENCY_TTL_MS + 1_000,
+      },
+      {
+        label: 'equal created_at and expires_at',
+        createdAt: new Date(baseMs).toISOString(),
+        expiresAt: new Date(baseMs).toISOString(),
+        checkAtMs: baseMs + 1_000,
+      },
+      {
+        label: 'reversed expires_at before created_at',
+        createdAt: new Date(baseMs).toISOString(),
+        expiresAt: new Date(baseMs - 60_000).toISOString(),
+        checkAtMs: baseMs + 1_000,
+      },
+      {
+        label: 'non-7-day TTL (1 hour)',
+        createdAt: new Date(baseMs).toISOString(),
+        expiresAt: new Date(baseMs + 3_600_000).toISOString(),
+        checkAtMs: baseMs + DEFAULT_IDEMPOTENCY_TTL_MS + 1_000,
+      },
+    ];
+
+    for (const c of cases) {
+      vi.setSystemTime(baseMs);
+      const storageRef = `vol_${c.label.replace(/[^a-z0-9]+/gi, '_')}`;
+      const requestId = randomUUID();
+      const { requestKey, semanticInput, purgeResult } = recordOne(storageRef, requestId);
+
+      controlStoreFor(db).write((tx) => {
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'UPDATE' }],
+          `UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?`,
+          [c.createdAt, c.expiresAt, requestKey]
+        );
+      });
+
+      vi.setSystemTime(c.checkAtMs);
+      expectRefusal(
+        () =>
+          executeRegisteredStorageRead(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.check-purge-receipt',
+            { workspaceId, caller, storageRef, requestId, semanticInput }
+          ),
+        'recovery_required',
+        409
+      );
+      expectRefusal(
+        () =>
+          executeRegisteredStorageWrite(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.record-purge-receipt',
+            { workspaceId, caller, storageRef, requestId, purgeResult, semanticInput }
+          ),
+        'recovery_required',
+        409
+      );
+    }
+  });
+
+  it('treats a valid expired purge receipt identically whether retained (even with differing payload) or pruned, letting intact durable proof govern replay and conflict', () => {
+    vi.useFakeTimers();
+    const t0 = Date.parse('2026-12-20T10:00:00.000Z');
+    const tExpiry = t0 + DEFAULT_IDEMPOTENCY_TTL_MS;
+    vi.setSystemTime(t0);
+
+    const workspaceId = allocateEntityId('ws');
+    const db = createWorkspaceDb(workspaceId);
+    const actorId = allocateEntityId('usr');
+    const caller = adminCaller(actorId);
+    const outsider = unauthorizedCaller(allocateEntityId('usr'));
+    const dbKey = `workspace:${workspaceId}`;
+    const scope = 'workspace' as const;
+    const storageRef = 'vol_expired_parity';
+    const requestId = randomUUID();
+    const semanticInput = { storageRef, expectedRevision: 5, requestId };
+    const changedInput = { storageRef, expectedRevision: 6, requestId };
+    const originalResult: PurgeResult = {
+      outcome: 'purged',
+      state: 'purged',
+      revision: 6,
+      updatedAt: new Date(t0).toISOString(),
+    };
+
+    const recorded = executeRegisteredStorageWrite<{
+      readonly storageRef: string;
+      readonly purgeResult: PurgeResult;
+    }>(registry, db, dbKey, scope, undefined, 'history.worker-env.record-purge-receipt', {
+      workspaceId,
+      caller,
+      storageRef,
+      requestId,
+      purgeResult: originalResult,
+      semanticInput,
+    });
+    expect(recorded.value).toEqual({ storageRef, purgeResult: originalResult });
+    expect(countPurgeAudits(db, workspaceId, requestId, storageRef)).toBe(1);
+
+    const requestKey = storageIdempotencyKey('worker_environment.purge', requestId, {
+      actorId,
+      storageRef,
+      workspaceId,
+    });
+
+    // Mutate the receipt's payload/response metadata while keeping its exact valid 7-day interval.
+    const differingFacts = JSON.stringify({
+      purgeResult: {
+        outcome: 'retained',
+        state: 'purge-pending',
+        revision: 99,
+        updatedAt: new Date(t0).toISOString(),
+      },
+    });
+    controlStoreFor(db).write((tx) => {
+      executeRunnerStatement(
+        tx,
+        [{ table: 'idempotency_requests', action: 'UPDATE' }],
+        `UPDATE idempotency_requests
+         SET input_hash = ?, response_id = ?, response_json = ?
+         WHERE request_key = ?`,
+        ['f'.repeat(64), 'vol_other_expired_receipt', differingFacts, requestKey]
+      );
+    });
+
+    // Before expiry (1ms left), live contradiction MUST still refuse recovery_required.
+    vi.setSystemTime(tExpiry - 1);
+    expectRefusal(
+      () =>
+        executeRegisteredStorageRead(
+          registry,
+          db,
+          dbKey,
+          scope,
+          undefined,
+          'history.worker-env.check-purge-receipt',
+          { workspaceId, caller, storageRef, requestId, semanticInput }
+        ),
+      'recovery_required',
+      409
+    );
+
+    // At exact expiry boundary (expiresAtMs === now) AND strictly after expiry, retained valid
+    // expired receipt MUST behave identically to pruned: durable decision replays & conflicts.
+    for (const checkAt of [tExpiry, tExpiry + 60_000]) {
+      vi.setSystemTime(checkAt);
+      // Authorization still runs before any replay or conflict disclosure.
+      expectRefusal(
+        () =>
+          executeRegisteredStorageRead(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.check-purge-receipt',
+            { workspaceId, caller: outsider, storageRef, requestId, semanticInput: changedInput }
+          ),
+        'workspace_access_denied',
+        403
+      );
+      const checkedRetained = executeRegisteredStorageRead<{
+        readonly storageRef: string;
+        readonly purgeResult: PurgeResult;
+      } | null>(registry, db, dbKey, scope, undefined, 'history.worker-env.check-purge-receipt', {
+        workspaceId,
+        caller,
+        storageRef,
+        requestId,
+        semanticInput,
+      });
+      expect(checkedRetained).toEqual({ storageRef, purgeResult: originalResult });
+
+      const replayedRetained = executeRegisteredStorageWrite<{
+        readonly storageRef: string;
+        readonly purgeResult: PurgeResult;
+      }>(registry, db, dbKey, scope, undefined, 'history.worker-env.record-purge-receipt', {
+        workspaceId,
+        caller,
+        storageRef,
+        requestId,
+        purgeResult: {
+          outcome: 'unknown',
+          state: 'unknown',
+          revision: 999,
+          updatedAt: new Date(checkAt).toISOString(),
+        },
+        semanticInput,
+      });
+      expect(replayedRetained.replayed).toBe(true);
+      expect(replayedRetained.value).toEqual({ storageRef, purgeResult: originalResult });
+      expect(countPurgeAudits(db, workspaceId, requestId, storageRef)).toBe(1);
+
+      expectRefusal(
+        () =>
+          executeRegisteredStorageRead(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.check-purge-receipt',
+            { workspaceId, caller, storageRef, requestId, semanticInput: changedInput }
+          ),
+        'idempotency_key_conflict',
+        409
+      );
+      expectRefusal(
+        () =>
+          executeRegisteredStorageWrite(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.record-purge-receipt',
+            {
+              workspaceId,
+              caller,
+              storageRef,
+              requestId,
+              purgeResult: originalResult,
+              semanticInput: changedInput,
+            }
+          ),
+        'idempotency_key_conflict',
+        409
+      );
+    }
+
+    // Now prune the expired receipt and confirm identical replay and conflict behavior.
+    controlStoreFor(db).write((tx) => {
+      executeRunnerIdempotencyReceiptDelete(
+        tx,
+        `DELETE FROM idempotency_requests WHERE request_key = ?`,
+        [requestKey]
+      );
+    });
+    vi.setSystemTime(tExpiry + 120_000);
+    const checkedPruned = executeRegisteredStorageRead<{
+      readonly storageRef: string;
+      readonly purgeResult: PurgeResult;
+    } | null>(registry, db, dbKey, scope, undefined, 'history.worker-env.check-purge-receipt', {
+      workspaceId,
+      caller,
+      storageRef,
+      requestId,
+      semanticInput,
+    });
+    expect(checkedPruned).toEqual({ storageRef, purgeResult: originalResult });
+
+    const replayedPruned = executeRegisteredStorageWrite<{
+      readonly storageRef: string;
+      readonly purgeResult: PurgeResult;
+    }>(registry, db, dbKey, scope, undefined, 'history.worker-env.record-purge-receipt', {
+      workspaceId,
+      caller,
+      storageRef,
+      requestId,
+      purgeResult: originalResult,
+      semanticInput,
+    });
+    expect(replayedPruned.replayed).toBe(true);
+    expect(replayedPruned.value).toEqual({ storageRef, purgeResult: originalResult });
+    expect(countPurgeAudits(db, workspaceId, requestId, storageRef)).toBe(1);
+
+    expectRefusal(
+      () =>
+        executeRegisteredStorageRead(
+          registry,
+          db,
+          dbKey,
+          scope,
+          undefined,
+          'history.worker-env.check-purge-receipt',
+          { workspaceId, caller, storageRef, requestId, semanticInput: changedInput }
+        ),
+      'idempotency_key_conflict',
+      409
+    );
+  });
+
+  it('keeps refusals on premature loss, missing decision behind a present receipt (live or expired), and incomplete or contradictory durable proof', () => {
+    vi.useFakeTimers();
+    const t0 = Date.parse('2026-12-20T10:00:00.000Z');
+    vi.setSystemTime(t0);
+
+    const workspaceId = allocateEntityId('ws');
+    const db = createWorkspaceDb(workspaceId);
+    const actorId = allocateEntityId('usr');
+    const caller = adminCaller(actorId);
+    const dbKey = `workspace:${workspaceId}`;
+    const scope = 'workspace' as const;
+
+    // 1. Premature loss before 7d expiry (pruned receipt while decision is recent).
+    const reqPremature = randomUUID();
+    const refPremature = 'vol_premature_loss';
+    const inputPremature = {
+      storageRef: refPremature,
+      expectedRevision: 1,
+      requestId: reqPremature,
+    };
+    const resultPremature: PurgeResult = {
+      outcome: 'purged',
+      state: 'purged',
+      revision: 2,
+      updatedAt: new Date(t0).toISOString(),
+    };
+    executeRegisteredStorageWrite(
+      registry,
+      db,
+      dbKey,
+      scope,
+      undefined,
+      'history.worker-env.record-purge-receipt',
+      {
+        workspaceId,
+        caller,
+        storageRef: refPremature,
+        requestId: reqPremature,
+        purgeResult: resultPremature,
+        semanticInput: inputPremature,
+      }
+    );
+    const keyPremature = storageIdempotencyKey('worker_environment.purge', reqPremature, {
+      actorId,
+      storageRef: refPremature,
+      workspaceId,
+    });
+    controlStoreFor(db).write((tx) => {
+      executeRunnerIdempotencyReceiptDelete(
+        tx,
+        `DELETE FROM idempotency_requests WHERE request_key = ?`,
+        [keyPremature]
+      );
+    });
+    vi.setSystemTime(t0 + 60_000);
+    expectRefusal(
+      () =>
+        executeRegisteredStorageRead(
+          registry,
+          db,
+          dbKey,
+          scope,
+          undefined,
+          'history.worker-env.check-purge-receipt',
+          {
+            workspaceId,
+            caller,
+            storageRef: refPremature,
+            requestId: reqPremature,
+            semanticInput: inputPremature,
+          }
+        ),
+      'recovery_required',
+      409
+    );
+
+    // 2. Orphan present receipt with missing durable decision — both live AND valid-expired MUST refuse.
+    for (const expired of [false, true]) {
+      vi.setSystemTime(t0);
+      const reqOrphan = randomUUID();
+      const refOrphan = expired ? 'vol_orphan_expired' : 'vol_orphan_live';
+      const inputOrphan = { storageRef: refOrphan, expectedRevision: 1, requestId: reqOrphan };
+      const keyOrphan = storageIdempotencyKey('worker_environment.purge', reqOrphan, {
+        actorId,
+        storageRef: refOrphan,
+        workspaceId,
+      });
+      const createdAt = new Date(t0).toISOString();
+      const expiresAt = new Date(t0 + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+      controlStoreFor(db).write((tx) => {
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'worker_environment.purge', ?, '{}', ?, 'worker_environment', ?, ?, ?)`,
+          [keyOrphan, reqOrphan, 'a'.repeat(64), refOrphan, createdAt, expiresAt]
+        );
+      });
+      vi.setSystemTime(expired ? t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000 : t0 + 60_000);
+      expectRefusal(
+        () =>
+          executeRegisteredStorageRead(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.check-purge-receipt',
+            {
+              workspaceId,
+              caller,
+              storageRef: refOrphan,
+              requestId: reqOrphan,
+              semanticInput: inputOrphan,
+            }
+          ),
+        'recovery_required',
+        409
+      );
+    }
+
+    // 3. Contradictory durable Audit decisions for the same purge request MUST refuse even after expiry.
+    vi.setSystemTime(t0);
+    const reqContra = randomUUID();
+    const refContra = 'vol_contradictory_durable';
+    const inputContra = { storageRef: refContra, expectedRevision: 2, requestId: reqContra };
+    executeRegisteredStorageWrite(
+      registry,
+      db,
+      dbKey,
+      scope,
+      undefined,
+      'history.worker-env.record-purge-receipt',
+      {
+        workspaceId,
+        caller,
+        storageRef: refContra,
+        requestId: reqContra,
+        purgeResult: {
+          outcome: 'purged',
+          state: 'purged',
+          revision: 3,
+          updatedAt: new Date(t0).toISOString(),
+        },
+        semanticInput: inputContra,
+      }
+    );
+    controlStoreFor(db).write((tx) => {
+      appendAuditEvent(
+        tx,
+        prepareAuditEvent({
+          workspaceId,
+          requestId: reqContra,
+          actor: { kind: 'user', id: actorId },
+          category: 'system',
+          action: 'worker_environment.purge.recorded',
+          resource: refContra,
+          outcome: 'unknown',
+          summary: 'Contradictory durable purge decision',
+          now: new Date(t0 + 1_000),
+        }),
+        {
+          purgeDecision: {
+            inputHash: 'b'.repeat(64),
+            outcome: 'unknown',
+            state: 'unknown',
+            revision: 9,
+            decidedAt: new Date(t0 + 1_000).toISOString(),
+          },
+        }
+      );
+    });
+    vi.setSystemTime(t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000);
+    expectRefusal(
+      () =>
+        executeRegisteredStorageRead(
+          registry,
+          db,
+          dbKey,
+          scope,
+          undefined,
+          'history.worker-env.check-purge-receipt',
+          {
+            workspaceId,
+            caller,
+            storageRef: refContra,
+            requestId: reqContra,
+            semanticInput: inputContra,
+          }
+        ),
+      'recovery_required',
+      409
+    );
+
+    // 4. Incomplete/corrupt durable proof (null typed columns + non-JSON summary) MUST refuse.
+    vi.setSystemTime(t0);
+    const reqCorrupt = randomUUID();
+    const refCorrupt = 'vol_corrupt_durable';
+    const inputCorrupt = { storageRef: refCorrupt, expectedRevision: 2, requestId: reqCorrupt };
+    controlStoreFor(db).write((tx) => {
+      appendAuditEvent(
+        tx,
+        prepareAuditEvent({
+          workspaceId,
+          requestId: reqCorrupt,
+          actor: { kind: 'user', id: actorId },
+          category: 'system',
+          action: 'worker_environment.purge.recorded',
+          resource: refCorrupt,
+          outcome: 'succeeded',
+          summary: 'unparseable-durable-summary',
+          now: new Date(t0),
+        })
+      );
+    });
+    vi.setSystemTime(t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000);
+    expectRefusal(
+      () =>
+        executeRegisteredStorageRead(
+          registry,
+          db,
+          dbKey,
+          scope,
+          undefined,
+          'history.worker-env.check-purge-receipt',
+          {
+            workspaceId,
+            caller,
+            storageRef: refCorrupt,
+            requestId: reqCorrupt,
+            semanticInput: inputCorrupt,
+          }
+        ),
+      'recovery_required',
+      409
+    );
+  });
+});

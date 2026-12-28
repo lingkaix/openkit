@@ -431,6 +431,7 @@ interface StoredReceiptRow {
   readonly inputHash: string;
   readonly responseKind: string;
   readonly responseId: string;
+  readonly createdAt: string;
   readonly expiresAt: string | null;
 }
 
@@ -444,7 +445,7 @@ function readIdempotencyReceipt(
   return (
     tx.get<StoredReceiptRow>(
       `SELECT request_key AS requestKey, input_hash AS inputHash, response_kind AS responseKind,
-              response_id AS responseId, expires_at AS expiresAt
+              response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
        FROM idempotency_requests
        WHERE request_key = ?`,
       requestKey
@@ -659,6 +660,8 @@ function readPriorPurgeDecisionInTx(
     input.requestId,
     input.storageRef
   );
+  let matched: (z.infer<typeof StoredPurgeDecisionSchema> & { readonly decidedAt: string }) | null =
+    null;
   for (const row of rows) {
     if (row.version !== 1) refuseWorkerEnv('recovery_required', 'purge-prior-version', 'load');
     if (!row.actorJson) continue;
@@ -676,6 +679,7 @@ function readPriorPurgeDecisionInTx(
     ) {
       continue;
     }
+    let candidate: z.infer<typeof StoredPurgeDecisionSchema> & { readonly decidedAt: string };
     if (hasTyped && row.purgeInputHash !== null && row.purgeInputHash !== undefined) {
       const parsedTyped = StoredPurgeDecisionSchema.safeParse({
         inputHash: row.purgeInputHash,
@@ -690,29 +694,63 @@ function readPriorPurgeDecisionInTx(
       if (!parsedTyped.success || parsedTyped.data.storageRef !== input.storageRef) {
         refuseWorkerEnv('recovery_required', 'purge-prior-typed-shape', 'load');
       }
-      return { ...parsedTyped.data, decidedAt: row.decidedAt };
+      candidate = { ...parsedTyped.data, decidedAt: row.decidedAt };
+    } else {
+      let summary: unknown;
+      try {
+        summary = JSON.parse(row.summary);
+      } catch {
+        refuseWorkerEnv('recovery_required', 'purge-prior-summary-json', 'load');
+      }
+      const parsed = StoredPurgeDecisionSchema.safeParse(summary);
+      if (!parsed.success || parsed.data.storageRef !== input.storageRef) {
+        refuseWorkerEnv('recovery_required', 'purge-prior-summary-shape', 'load');
+      }
+      candidate = { ...parsed.data, decidedAt: row.decidedAt };
     }
-    let summary: unknown;
-    try {
-      summary = JSON.parse(row.summary);
-    } catch {
-      refuseWorkerEnv('recovery_required', 'purge-prior-summary-json', 'load');
+    if (!matched) {
+      matched = candidate;
+      continue;
     }
-    const parsed = StoredPurgeDecisionSchema.safeParse(summary);
-    if (!parsed.success || parsed.data.storageRef !== input.storageRef) {
-      refuseWorkerEnv('recovery_required', 'purge-prior-summary-shape', 'load');
+    if (
+      matched.inputHash !== candidate.inputHash ||
+      !isDeepStrictEqual(matched.purgeResult, candidate.purgeResult)
+    ) {
+      refuseWorkerEnv('recovery_required', 'purge-prior-contradicts', 'load');
     }
-    return { ...parsed.data, decidedAt: row.decidedAt };
   }
-  return null;
+  return matched;
+}
+
+/**
+ * Verifies a present purge receipt's lifetime interval before classifying it as live or expired
+ * (`A-PRT-109`, mirroring `core-write-operation-table.ts` receipt interval checks).
+ */
+function classifyPurgeReceiptInTx(receipt: StoredReceiptRow, nowMs: number): 'live' | 'expired' {
+  if (receipt.expiresAt === null) {
+    refuseWorkerEnv('recovery_required', 'purge-receipt-expiry-missing', 'load');
+  }
+  const createdAtMs = Date.parse(receipt.createdAt);
+  const expiresAtMs = Date.parse(receipt.expiresAt);
+  if (
+    !Number.isFinite(createdAtMs) ||
+    !Number.isFinite(expiresAtMs) ||
+    expiresAtMs - createdAtMs !== DEFAULT_IDEMPOTENCY_TTL_MS
+  ) {
+    refuseWorkerEnv('recovery_required', 'purge-receipt-expiry-invalid', 'load');
+  }
+  return expiresAtMs > nowMs ? 'live' : 'expired';
 }
 
 /**
  * What an earlier request with this key decided, or null when there was none.
  *
  * The receipt and the recorded decision commit together, and only the receipt ends, after its time.
- * So a decision without a receipt before that time, or a receipt without a decision, is lost
- * evidence, whatever the caller asks now.
+ * Present receipts always have their lifetime interval verified first; an orphan present receipt
+ * (live or expired), premature receipt loss, live contradiction, or incomplete/contradictory
+ * durable proof refuses with `recovery_required`. Once a valid receipt has reached or passed
+ * expiry (`A-PRT-109`), the intact durable decision governs equally whether the receipt is
+ * retained or pruned.
  */
 function readPurgeDecisionInTx(
   tx: StorageReadTx,
@@ -727,23 +765,34 @@ function readPurgeDecisionInTx(
   const { actorId, storageRef, workspaceId, requestId } = input;
   const scope = { actorId, storageRef, workspaceId };
   const receipt = readIdempotencyReceipt(tx, 'worker_environment.purge', requestId, scope);
+  const receiptState = receipt ? classifyPurgeReceiptInTx(receipt, now) : null;
   const decision = readPriorPurgeDecisionInTx(tx, input);
   if (!receipt && !decision) return null;
-  const hasReceiptEnded =
-    !!decision && Date.parse(decision.decidedAt) + DEFAULT_IDEMPOTENCY_TTL_MS <= now;
-  if (!decision || !(receipt || hasReceiptEnded))
+  if (!decision) {
     return refuseWorkerEnv('recovery_required', 'purge-evidence-missing', 'load');
-  if (
-    receipt &&
-    (receipt.responseKind !== 'worker_environment' ||
+  }
+  const decidedAtMs = Date.parse(decision.decidedAt);
+  if (!Number.isFinite(decidedAtMs)) {
+    return refuseWorkerEnv('recovery_required', 'purge-prior-decided-at', 'load');
+  }
+  const hasReceiptEnded = decidedAtMs + DEFAULT_IDEMPOTENCY_TTL_MS <= now;
+  if (receipt && receiptState === 'live') {
+    if (
+      receipt.responseKind !== 'worker_environment' ||
       receipt.responseId !== decision.storageRef ||
       receipt.inputHash !== decision.inputHash ||
       !isDeepStrictEqual(
         readKeptFacts(PurgeReceiptFactsSchema, tx, receipt.requestKey, 'History').purgeResult,
         decision.purgeResult
-      ))
-  )
-    return refuseWorkerEnv('recovery_required', 'purge-evidence-contradicts', 'load');
+      )
+    ) {
+      return refuseWorkerEnv('recovery_required', 'purge-evidence-contradicts', 'load');
+    }
+    return decision;
+  }
+  if (!hasReceiptEnded) {
+    return refuseWorkerEnv('recovery_required', 'purge-evidence-missing', 'load');
+  }
   return decision;
 }
 
@@ -3068,12 +3117,12 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
       },
       authorizeReplay: (ctx, input: RecordPurgeReceiptInput) =>
         authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput) => {
+      checkPriorEffectOnMiss: (tx, input: RecordPurgeReceiptInput, _expired, nowMs) => {
         if (input.caller.kind !== 'user') return 'never-happened';
         const decision = readPurgeDecisionInTx(
           tx,
           { ...input, actorId: input.caller.userId },
-          Date.now()
+          nowMs
         );
         if (!decision) return 'never-happened';
         return decision.inputHash === sha256CanonicalJson(input.semanticInput)
