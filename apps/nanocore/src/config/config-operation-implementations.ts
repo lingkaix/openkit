@@ -14,6 +14,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -543,7 +544,9 @@ export async function hasPersistedS2ConfigHeadsInExistingDbs(
       { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
       { signal }
     );
-    if (coreHeads.length > 0) return true;
+    // `supply.catalog` is SQLite-only across all roots (retired catalog.json) and never competes
+    // with legacy config/server.jsonc; any other persisted S2 config head proves active S2 config.
+    if (coreHeads.some((head) => head.kind !== 'supply.catalog')) return true;
   } catch (error) {
     if (error instanceof ControlStoreWorkerError && error.code === 'owner-unsupported') {
       // Pre-S2 Core schema awaiting boot migrations cannot hold Core config_heads yet; still
@@ -573,7 +576,7 @@ export async function hasPersistedS2ConfigHeadsInExistingDbs(
         { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
         { signal }
       );
-      if (wsHeads.length > 0) return true;
+      if (wsHeads.some((head) => head.kind !== 'supply.catalog')) return true;
     }
   }
 
@@ -630,7 +633,54 @@ export async function hydrateRuntimeConfigFromS2Storage(
         409
       );
     }
-    return { hydratedCount: 0 };
+    if (!existsSync(coreDbPath(dataRoot))) {
+      return { hydratedCount: 0 };
+    }
+    // Even on an unconverted-legacy root, Supply catalogs live exclusively in SQLite
+    // `supply.catalog/default`; hydrate them off-Main without latching S2 config authority.
+    const legacyClient = getCoreStorageClient(dataRoot);
+    let supplyHydrated = 0;
+    const hydrateSupplyOnly = async (
+      target: StorageDbTarget<'core' | 'workspace'>,
+      scopeKind: 'server' | 'workspace',
+      ownerId: string
+    ) => {
+      const key: ConfigEntityKey = {
+        scopeKind,
+        ownerId,
+        kind: 'supply.catalog',
+        instanceId: 'default',
+      };
+      const read = await legacyClient.read(
+        target,
+        configStorageOperations.ops.readHeadOrRevision,
+        { key },
+        { signal }
+      );
+      if (read.selected && !read.selected.removed && read.selected.document !== null) {
+        runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false, {
+          revisionId: read.selected.revisionId,
+          documentDigest: read.selected.documentDigest,
+        });
+        supplyHydrated += 1;
+      }
+    };
+    await hydrateSupplyOnly(coreTarget(dataRoot), 'server', 'server');
+    const activeWorkspaces = await legacyClient.read(
+      coreTarget(dataRoot),
+      workspaceTargetOperations.ops.activeSelections,
+      {},
+      { signal }
+    );
+    for (const ws of activeWorkspaces) {
+      const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
+        access: 'read',
+        signal,
+      });
+      if (!existsSync(wsTarget.dbPath)) continue;
+      await hydrateSupplyOnly(wsTarget, 'workspace', ws.workspaceId);
+    }
+    return { hydratedCount: supplyHydrated };
   }
   if (!existsSync(coreDbPath(dataRoot))) {
     return { hydratedCount: 0 };
@@ -695,6 +745,53 @@ export async function hydrateRuntimeConfigFromS2Storage(
   }
 
   return { hydratedCount };
+}
+
+/**
+ * Refreshes one Workspace's committed `supply.catalog/default` projection off-Main from its active
+ * Workspace SQLite generation into `runtimeConfig`, with zero legacy `catalog.json` reads or file
+ * fallback (S2 §4.8, d762defc).
+ */
+export async function refreshWorkspaceSupplyCatalogFromS2Storage(
+  dataRoot: string,
+  workspaceId: string,
+  runtimeConfig: Pick<RuntimeConfigManager, 'publishCommittedConfigRevision'>,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{
+  readonly revisionId: string | null;
+  readonly documentDigest: string | null;
+}> {
+  const client = getCoreStorageClient(dataRoot);
+  const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal: options?.signal,
+  });
+  const supplyKey: ConfigEntityKey = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const read = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key: supplyKey },
+    { signal: options?.signal }
+  );
+  if (!read.selected || read.selected.removed || read.selected.document === null) {
+    runtimeConfig.publishCommittedConfigRevision(supplyKey, null, true);
+    return { revisionId: null, documentDigest: null };
+  }
+  runtimeConfig.publishCommittedConfigRevision(supplyKey, read.selected.document, false, {
+    revisionId: read.selected.revisionId,
+    documentDigest: read.selected.documentDigest,
+  });
+  return {
+    revisionId: read.selected.revisionId,
+    documentDigest: read.selected.documentDigest,
+  };
 }
 
 /**
@@ -763,6 +860,36 @@ export async function refreshRestoredWorkspaceConfigFromS2Storage(
         }
       : null;
 
+  const supplyKey: ConfigEntityKey = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'supply.catalog',
+    instanceId: 'default',
+  };
+  const supplyRead = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key: supplyKey },
+    { signal: options?.signal }
+  );
+  const workspaceMcpCatalog =
+    supplyRead.selected && !supplyRead.selected.removed && supplyRead.selected.document !== null
+      ? (() => {
+          const projected = projectCommittedSupplyMcpSnapshot({
+            key: supplyKey,
+            revisionId: supplyRead.selected.revisionId,
+            documentDigest: supplyRead.selected.documentDigest,
+            document: supplyRead.selected.document,
+          });
+          return {
+            revisionId: projected.revisionId,
+            documentDigest: projected.documentDigest,
+            catalog: projected.catalog,
+            entryIdentities: projected.entryIdentities,
+          };
+        })()
+      : null;
+
   return runtimeConfig.reloadRecoveredWorkspaceFromSql(
     workspaceId,
     {
@@ -772,6 +899,7 @@ export async function refreshRestoredWorkspaceConfigFromS2Storage(
         document: settingsRead.selected.document as WorkspaceSettingsConfigV2,
       },
       workspaceDataSources,
+      workspaceMcpCatalog,
     },
     options?.assertCurrent
   );

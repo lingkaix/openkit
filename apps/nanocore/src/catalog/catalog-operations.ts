@@ -3,6 +3,7 @@ import { type ResourceCatalogDocument, ResourceCatalogIdSchema } from '@openkit/
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import { refreshWorkspaceSupplyCatalogFromS2Storage } from '../config/config-operation-implementations.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AdmittedOperationContext,
@@ -81,7 +82,13 @@ import {
 export interface SupplyOperationDependencies {
   readonly dataRoot: string;
   readonly runtimeConfig?:
-    | Pick<RuntimeConfigManager, 'current' | 'reload' | 'matchesWorkspaceMcpEntry'>
+    | (Pick<RuntimeConfigManager, 'current' | 'matchesWorkspaceMcpEntry'> &
+        Partial<
+          Pick<
+            RuntimeConfigManager,
+            'reload' | 'publishCommittedConfigRevision' | 'invalidateWorkspaceMcpCatalog'
+          >
+        >)
     | undefined;
   readonly vaultUnlockState?: VaultUnlockState | undefined;
 }
@@ -99,29 +106,60 @@ function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
 /** Joins catalog definitions to immutable supply and off-Main Workspace storage operations. */
 export function createCatalogOperationImplementations(dependencies: SupplyOperationDependencies) {
   const { dataRoot, runtimeConfig, vaultUnlockState } = dependencies;
-  const afterMutation = async () => {
-    await runtimeConfig?.reload({ dryRun: false, mode: 'safe' });
+  const afterMutation = async (workspaceId: string, signal?: AbortSignal) => {
+    if (runtimeConfig?.publishCommittedConfigRevision) {
+      await refreshWorkspaceSupplyCatalogFromS2Storage(
+        dataRoot,
+        workspaceId,
+        { publishCommittedConfigRevision: runtimeConfig.publishCommittedConfigRevision },
+        { signal }
+      );
+      return;
+    }
+    await runtimeConfig?.reload?.({ dryRun: false, mode: 'safe' });
   };
 
   /** Reports actual activation once the revision and its required Audit have settled. */
   const activateSavedMcpCatalog = async (
     workspaceId: string,
     entryId: string,
-    saved: ResourceCatalogDocument
+    saved: ResourceCatalogDocument,
+    signal?: AbortSignal
   ) => {
     let reloadStatus: 'failed' | 'rejected' | 'superseded' | 'unknown' = 'unknown';
     let cause: unknown;
-    try {
-      const reload = await runtimeConfig?.reload({ dryRun: false, mode: 'safe' });
-      if (runtimeConfig && reload?.status === 'applied') {
+    if (runtimeConfig?.publishCommittedConfigRevision) {
+      try {
+        await refreshWorkspaceSupplyCatalogFromS2Storage(
+          dataRoot,
+          workspaceId,
+          { publishCommittedConfigRevision: runtimeConfig.publishCommittedConfigRevision },
+          { signal }
+        );
         const confirmed = runtimeConfig.matchesWorkspaceMcpEntry(workspaceId, entryId, saved);
         if (confirmed === true) return;
-        if (confirmed === false) reloadStatus = 'superseded';
-      } else if (reload?.status === 'failed' || reload?.status === 'rejected') {
-        reloadStatus = reload.status;
+        if (confirmed === false) {
+          reloadStatus = 'superseded';
+        } else {
+          runtimeConfig.invalidateWorkspaceMcpCatalog?.(workspaceId);
+        }
+      } catch (error) {
+        cause = error;
+        runtimeConfig.invalidateWorkspaceMcpCatalog?.(workspaceId);
       }
-    } catch (error) {
-      cause = error;
+    } else {
+      try {
+        const reload = await runtimeConfig?.reload?.({ dryRun: false, mode: 'safe' });
+        if (runtimeConfig && reload?.status === 'applied') {
+          const confirmed = runtimeConfig.matchesWorkspaceMcpEntry(workspaceId, entryId, saved);
+          if (confirmed === true) return;
+          if (confirmed === false) reloadStatus = 'superseded';
+        } else if (reload?.status === 'failed' || reload?.status === 'rejected') {
+          reloadStatus = reload.status;
+        }
+      } catch (error) {
+        cause = error;
+      }
     }
     throw new OperationError(
       reloadStatus === 'unknown'
@@ -351,7 +389,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'skill_remove_failed');
@@ -369,7 +407,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'skill_purge_failed');
@@ -426,7 +464,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
             },
             signal: context.signal,
           });
-          if (!replayed) await afterMutation();
+          if (!replayed) await afterMutation(input.workspaceId, context.signal);
           return value;
         }
         await context.recheckAdmission?.();
@@ -440,7 +478,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         return value;
       } catch (error) {
         catalogFailure(error, 'skill_import_failed');
@@ -538,7 +576,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         await context.recheckAdmission?.();
         revalidate(input.workspaceId, 'catalog.skill-candidate-submit', context);
         if (input.artifact !== undefined) {
@@ -601,7 +639,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         await checkCandidateEvidenceAccess(input.workspaceId, value.evidenceRefs, context);
         return { revision: value.revision };
       } catch (error) {
@@ -678,7 +716,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         await checkCandidateEvidenceAccess(input.workspaceId, value.evidenceRefs, context);
         return { revision: value.revision };
       } catch (error) {
@@ -697,7 +735,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'skill_select_failed');
@@ -715,7 +753,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           },
           signal: context.signal,
         });
-        if (!replayed) await afterMutation();
+        if (!replayed) await afterMutation(input.workspaceId, context.signal);
         return { revision: value.revision };
       } catch (error) {
         catalogFailure(error, 'skill_pin_failed');
@@ -748,7 +786,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           signal: context.signal,
         });
         if (!replayed) {
-          await activateSavedMcpCatalog(input.workspaceId, value.entry.id, value.catalog);
+          await activateSavedMcpCatalog(
+            input.workspaceId,
+            value.entry.id,
+            value.catalog,
+            context.signal
+          );
         }
         return {
           entry: value.entry,
@@ -772,7 +815,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           signal: context.signal,
         });
         if (!replayed) {
-          await afterMutation();
+          await afterMutation(input.workspaceId, context.signal);
         }
         return {
           entry: value.entry,
@@ -796,7 +839,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           signal: context.signal,
         });
         if (!replayed) {
-          await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+          await activateSavedMcpCatalog(
+            input.workspaceId,
+            input.mcpId,
+            value.catalog,
+            context.signal
+          );
         }
         return { revision: value.revision };
       } catch (error) {
@@ -817,7 +865,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           signal: context.signal,
         });
         if (!replayed) {
-          await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+          await activateSavedMcpCatalog(
+            input.workspaceId,
+            input.mcpId,
+            value.catalog,
+            context.signal
+          );
         }
         return { revision: value.revision };
       } catch (error) {
@@ -910,7 +963,12 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           signal: context.signal,
         });
         if (!replayed) {
-          await activateSavedMcpCatalog(input.workspaceId, input.mcpId, value.catalog);
+          await activateSavedMcpCatalog(
+            input.workspaceId,
+            input.mcpId,
+            value.catalog,
+            context.signal
+          );
         }
         const savedBinding = value.catalog.mcp.bindings.find(
           (item) => item.entryId === input.mcpId
@@ -951,7 +1009,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           signal: context.signal,
         });
         if (!replayed) {
-          await afterMutation();
+          await afterMutation(input.workspaceId, context.signal);
         }
         return {
           diagnostics: value.diagnostics,

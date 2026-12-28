@@ -55,6 +55,7 @@ import {
   parseLoadedResourceCatalogText,
   projectEffectiveWorkspaceMcpCatalog,
 } from '../catalog/resource-catalog.js';
+import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import { carryWorkerImageNotices } from '../diagnostics/setup.js';
 import {
   assertConfiguredModelsHaveKnownContext,
@@ -67,6 +68,7 @@ import {
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
+import { OperationError } from '../operation-error-core.js';
 import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
 import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
@@ -470,6 +472,12 @@ export interface RuntimeConfigManager {
     removed: boolean,
     meta?: { readonly revisionId: string; readonly documentDigest: string } | undefined
   ): void;
+  /**
+   * Drops the cached Workspace MCP server catalog and its `supply.catalog/default` committed ref
+   * when post-commit activation cannot confirm the committed SQLite revision, so stale pre-change
+   * authorization never remains active on uncertainty.
+   */
+  invalidateWorkspaceMcpCatalog(workspaceId: string): void;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
     workspaceId: string,
@@ -1187,11 +1195,29 @@ export function createRuntimeConfigManager(
     tree: ConfigFileTreeSnapshot,
     mode: RuntimeConfigReloadRequest['mode']
   ) {
-    const candidate = loadRuntimeConfigFromTree(requireDataRoot(options.dataRoot), tree, {
+    const dataRoot = requireDataRoot(options.dataRoot);
+    const rawCandidate = loadRuntimeConfigFromTree(dataRoot, tree, {
       version: current.version + 1,
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
+    const sqliteMcpCatalogs = current.workspaceMcpServerCatalogs.filter((entry) =>
+      entry.path.startsWith('sqlite://')
+    );
+    const candidate =
+      sqliteMcpCatalogs.length === 0
+        ? rawCandidate
+        : createRuntimeConfigSnapshot({
+            ...rawCandidate,
+            dataRoot,
+            workspaceMcpServerCatalogs: [
+              ...rawCandidate.workspaceMcpServerCatalogs.filter(
+                (entry) => !sqliteMcpCatalogs.some((s) => s.workspaceId === entry.workspaceId)
+              ),
+              ...sqliteMcpCatalogs,
+            ],
+            committedConfigRefs: current.committedConfigRefs,
+          });
     return planCandidateSnapshot(candidate, mode);
   }
 
@@ -1304,7 +1330,9 @@ export function createRuntimeConfigManager(
       });
     },
     publishCommittedConfigRevision: (key, document, removed, meta) => {
-      s2ConfigActive = true;
+      if (key.kind !== 'supply.catalog') {
+        s2ConfigActive = true;
+      }
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       const nextRefs = new Map(current.committedConfigRefs);
@@ -1316,6 +1344,97 @@ export function createRuntimeConfigManager(
           revisionId: meta.revisionId,
           documentDigest: meta.documentDigest,
         });
+      }
+      if (key.kind === 'supply.catalog') {
+        if (key.scopeKind === 'workspace') {
+          if (removed || !document) {
+            installSnapshot(
+              createRuntimeConfigSnapshot({
+                ...current,
+                dataRoot,
+                version: current.version + 1,
+                loadedAt: now,
+                workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+                  current.workspaceMcpServerCatalogs,
+                  [],
+                  key.ownerId
+                ),
+                committedConfigRefs: nextRefs,
+              })
+            );
+            return;
+          }
+          if (!meta) {
+            throw new OperationError(
+              'recovery_required',
+              'Committed supply.catalog projection requires verified revisionId and documentDigest.',
+              409
+            );
+          }
+          const projected = projectCommittedSupplyMcpSnapshot({
+            key,
+            revisionId: meta.revisionId,
+            documentDigest: meta.documentDigest,
+            document,
+          });
+          nextRefs.set(configEntityRefKey(key), {
+            key,
+            revisionId: projected.revisionId,
+            documentDigest: projected.documentDigest,
+          });
+          installSnapshot(
+            createRuntimeConfigSnapshot({
+              ...current,
+              dataRoot,
+              version: current.version + 1,
+              loadedAt: now,
+              workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+                current.workspaceMcpServerCatalogs,
+                [
+                  {
+                    workspaceId: key.ownerId,
+                    path: `sqlite://workspaces/${key.ownerId}/supply.catalog/default`,
+                    catalog: projected.catalog,
+                    entryIdentities: projected.entryIdentities,
+                  },
+                ],
+                key.ownerId
+              ),
+              committedConfigRefs: nextRefs,
+            })
+          );
+          return;
+        }
+        if (!removed && document) {
+          if (!meta) {
+            throw new OperationError(
+              'recovery_required',
+              'Committed supply.catalog projection requires verified revisionId and documentDigest.',
+              409
+            );
+          }
+          const projected = projectCommittedSupplyMcpSnapshot({
+            key,
+            revisionId: meta.revisionId,
+            documentDigest: meta.documentDigest,
+            document,
+          });
+          nextRefs.set(configEntityRefKey(key), {
+            key,
+            revisionId: projected.revisionId,
+            documentDigest: projected.documentDigest,
+          });
+        }
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
       }
       if (key.kind === 'server.runtime' && !removed && document) {
         const sr = document as ServerRuntimeConfigV1;
@@ -1551,6 +1670,33 @@ export function createRuntimeConfigManager(
           dataRoot,
           version: current.version + 1,
           loadedAt: now,
+          committedConfigRefs: nextRefs,
+        })
+      );
+    },
+    invalidateWorkspaceMcpCatalog: (workspaceId) => {
+      WorkspaceIdSchema.parse(workspaceId);
+      const dataRoot = options.dataRoot;
+      const nextRefs = new Map(current.committedConfigRefs);
+      nextRefs.delete(
+        configEntityRefKey({
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'supply.catalog',
+          instanceId: 'default',
+        })
+      );
+      installSnapshot(
+        createRuntimeConfigSnapshot({
+          ...current,
+          dataRoot,
+          version: current.version + 1,
+          loadedAt: new Date().toISOString(),
+          workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+            current.workspaceMcpServerCatalogs,
+            [],
+            workspaceId
+          ),
           committedConfigRefs: nextRefs,
         })
       );
