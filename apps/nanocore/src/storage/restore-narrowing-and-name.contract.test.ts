@@ -18,13 +18,15 @@ import {
   PolicyDocumentV1Schema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { bootConfigPath } from '../config/boot-config.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import {
+  narrowPolicyOnRestoreInTx,
+  planPolicyRestoreNarrowing,
   readPolicyHeadIdInTx,
   readPolicyRevisionInTx,
   writePublishedPolicyRevisionInTx,
@@ -36,6 +38,8 @@ import {
 } from '../policy/work-policy-grants.js';
 import {
   setControlWorkspaceNameForConversionInTx,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
@@ -44,18 +48,32 @@ import { DATABASE_CHECK } from '../workspace/workspace-backup-bundle.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import {
+  finishWorkspaceRestoreAttempt,
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
 import { stageWorkspaceRestoreTreeAsync } from '../workspace/workspace-restore-files.js';
-import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
+import {
+  placeRestore,
+  readRestoreServerAuthority,
+  restoreBudget,
+} from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor, type StorageWriteTx } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  executeRegisteredStorageWrite,
+} from './core-write-operation-table.js';
 import { listDataRootEntitiesReadOnly, openCoreDb } from './db.js';
 import {
   fileWorkerEnsureWorkspaceKnowledgeConfig,
+  fileWorkerKeepWorkspaceAsFound,
+  fileWorkerSwapWorkspaceRestoreRoots,
+  fileWorkerVerifyPlacedWorkspaceRestore,
+  fileWorkerVerifyWorkspaceBackup,
   shutdownFileWorker,
 } from './file-worker-client.js';
 import {
@@ -66,10 +84,10 @@ import {
   workspaceLiveDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations, createStagingReadTx } from './migrate.js';
-import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS, type UserStorageCaller } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { exportWorkspaceRecords, WorkspaceCopy } from './workspace-copy.js';
-import { workspaceTarget } from './workspace-target.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -1203,5 +1221,1125 @@ describe('C+S3 continuity-narrowing parity across single-Workspace preview/stagi
     } finally {
       gen2Db.close();
     }
+  });
+});
+
+describe('SUP-RESTORE-HEAD-BINDING-1228 (7604f8d1, 0b7a1991, 58dc0f84)', () => {
+  const emptyDoc = PolicyDocumentV1Schema.parse({
+    schemaVersion: 1,
+    groups: [],
+    statements: [],
+  });
+
+  function readServerHeadId(dataRoot: string): string {
+    const db = new Database(coreDbPath(dataRoot), { readonly: true });
+    try {
+      const head = readPolicyHeadIdInTx(createStagingReadTx(db), { kind: 'server' });
+      expect(head).toBeTruthy();
+      return head!;
+    } finally {
+      db.close();
+    }
+  }
+
+  function makeIsolatedFiniteAllowDoc(workspaceId: string, adminId: string, statementId: string) {
+    const nowIso = '2026-12-28T10:00:00.000Z';
+    return PolicyDocumentV1Schema.parse({
+      schemaVersion: 1,
+      groups: [],
+      statements: [
+        {
+          id: statementId,
+          kind: 'permission',
+          state: 'active',
+          effect: 'allow',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'agent', id: 'goal-coordinator' },
+          authority: {
+            kind: 'delegation',
+            statement: { id: 'goal-root', digest: policyDigest('goal-root') },
+          },
+          authoredAt: nowIso,
+          scope: {
+            subjects: [{ kind: 'agent', id: 'goal-worker-1' }],
+            actions: ['thread.read'],
+            resources: [
+              {
+                kind: 'container',
+                container: {
+                  owner: { kind: 'workspace', workspaceId },
+                  kind: 'workspace',
+                  id: workspaceId,
+                },
+              },
+            ],
+          },
+          lifetime: {
+            anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'goal_2' },
+            uses: 1,
+          },
+        },
+        {
+          id: 'srv-keep-prohibit',
+          kind: 'permission',
+          state: 'active',
+          effect: 'prohibit',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: adminId },
+          authority: { kind: 'human', userId: adminId },
+          authoredAt: nowIso,
+          scope: {
+            subjects: [{ kind: 'human', id: adminId }],
+            actions: ['thread.read'],
+            resources: [
+              {
+                kind: 'container',
+                container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+              },
+            ],
+          },
+          lifetime: {
+            anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+          },
+        },
+      ],
+    });
+  }
+
+  it('refuses Server Policy head changes (incl. equal document under a new head) and changed removals at both W7 and W1 boundaries for sound and no-removal damaged restores', async () => {
+    const fx = await createConvertedFixture('Head Binding Harbor');
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+
+    // 1. Sound restore: preview at head rev-1, then advance to rev-2 with an EQUAL empty document.
+    const rev1 = readServerHeadId(fx.dataRoot);
+    const soundPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    expect(soundPreview.canRestore).toBe(true);
+    expect(soundPreview.resets.authorityNarrowing).toBeUndefined();
+
+    await shutdownAllCoreStorageClients({ drain: true });
+    const rev2 = publishServerPolicyDocument(fx.dataRoot, fx.adminId, emptyDoc);
+    expect(rev2).not.toBe(rev1);
+
+    await expect(
+      restoreWorkspaceWithChoice(fx.dataRoot, {
+        ...fx.restore,
+        workspaceId: fx.workspaceId,
+        backupId,
+        requestId: randomUUID(),
+        confirmedChoice: soundPreview.canonicalChoice!,
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+
+    // 2. W7 Core transaction boundary: stale head rev-1 (equal doc to rev-2) and wrong plan digest both fail before W7.
+    const freshSoundPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    expect(freshSoundPreview.canRestore).toBe(true);
+    const w7ReqId = randomUUID();
+    const soundCommand = {
+      workspaceId: fx.workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      confirmedChoice: freshSoundPreview.canonicalChoice!,
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const client = getCoreStorageClient(fx.dataRoot);
+    const preservation = await client.withWorkspaceFreeze(fx.workspaceId, (withinFreeze) =>
+      captureWorkspaceBackupOffMain(fx.dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId: fx.workspaceId,
+        backupId: preservationBackupId,
+        purpose: 'preservation',
+        withinFreeze,
+        requestBinding: {
+          command: 'workspace.backup-restore',
+          requestId: w7ReqId,
+          actorId: fx.adminId,
+          inputHash: sha256CanonicalJson(soundCommand),
+        },
+      })
+    );
+    const soundDigest = workspaceRestoreServerPolicyNarrowingDigest(
+      { finite: [], writes: [] },
+      { removed: [], blocked: [] }
+    );
+    await expect(
+      client.write(coreTarget(fx.dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        start: {
+          ...soundCommand,
+          dataRoot: fx.dataRoot,
+          expectedRegistryRevision: freshSoundPreview.live.registryRevision,
+          requestId: w7ReqId,
+          sourceManifestDigest: freshSoundPreview.backup.manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: preservation.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: rev1,
+          serverPolicyNarrowingDigest: soundDigest,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    const wrongPlanDigest = workspaceRestoreServerPolicyNarrowingDigest(
+      { finite: [{ kind: 'workspace', workspaceId: fx.workspaceId }], writes: [] },
+      { removed: [], blocked: [] }
+    );
+    await expect(
+      client.write(coreTarget(fx.dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        start: {
+          ...soundCommand,
+          dataRoot: fx.dataRoot,
+          expectedRegistryRevision: freshSoundPreview.live.registryRevision,
+          requestId: w7ReqId,
+          sourceManifestDigest: freshSoundPreview.backup.manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: preservation.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: rev2,
+          serverPolicyNarrowingDigest: wrongPlanDigest,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // 3. No-removal damaged restore: commit W7 at rev-2 (empty policy -> 0 removals), then advance to rev-3 (equal doc)
+    //    and then rev-4 (new Workspace finite allow -> changed removals); both fail BEFORE swap!
+    const gen1Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    writeFileSync(gen1Path, 'corrupt-db-bytes', 'utf8');
+    const dmgProbe = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const damageDigest = dmgProbe.coverage.liveDamage.damageDigest!;
+    const dmgPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest,
+    });
+    expect(dmgPreview.canRestore).toBe(true);
+    expect(dmgPreview.resets.authorityNarrowing?.removedServerPolicyStatements).toEqual([]);
+
+    const dmgReqId = randomUUID();
+    const dmgCommand = {
+      workspaceId: fx.workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      acceptDamagedState: damageDigest,
+      confirmedChoice: dmgPreview.canonicalChoice!,
+    };
+    const dmgPreservationId = allocateEntityId('wsbak');
+    const dmgKept = await fileWorkerKeepWorkspaceAsFound({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      sourceGeneration: 1,
+      capturedRevision: dmgPreview.live.registryRevision,
+      backupId: dmgPreservationId,
+      purpose: 'preservation',
+      request: {
+        command: 'workspace.backup-restore',
+        requestId: dmgReqId,
+        actorId: fx.adminId,
+        inputHash: sha256CanonicalJson(dmgCommand),
+      },
+      createdAt: new Date().toISOString(),
+      damageDigest,
+      failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+    });
+    const noOpLoss = {
+      finite: [{ kind: 'workspace' as const, workspaceId: fx.workspaceId }],
+      writes: [{ workspaceId: fx.workspaceId }],
+    };
+    const noOpDigest = workspaceRestoreServerPolicyNarrowingDigest(noOpLoss, {
+      removed: [],
+      blocked: [],
+    });
+    const w7 = await client.write(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreStartCommit,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        start: {
+          ...dmgCommand,
+          dataRoot: fx.dataRoot,
+          expectedRegistryRevision: dmgPreview.live.registryRevision,
+          requestId: dmgReqId,
+          sourceManifestDigest: dmgPreview.backup.manifestDigest,
+          preservationBackupId: dmgPreservationId,
+          preservationManifestDigest: dmgKept.manifestDigest,
+          expectedServerPolicyHeadRevisionId: rev2,
+          serverPolicyNarrowingDigest: noOpDigest,
+        },
+      }
+    );
+
+    // Advance Policy head rev-2 -> rev-3 with EQUAL empty document -> placeRestore must refuse BEFORE swap.
+    await shutdownAllCoreStorageClients({ drain: true });
+    const rev3 = publishServerPolicyDocument(fx.dataRoot, fx.adminId, emptyDoc);
+    expect(rev3).not.toBe(rev2);
+    const verifiedSource = await fileWorkerVerifyWorkspaceBackup({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      backupId,
+      expectedPurposes: ['backup', 'preservation'],
+    });
+    await expect(
+      placeRestore(fx.dataRoot, {
+        ...fx.restore,
+        command: dmgCommand,
+        requestId: dmgReqId,
+        replaced: w7.value,
+        verified: {
+          manifestDigest: verifiedSource.manifestDigest,
+          totalBytes: verifiedSource.totalBytes,
+        },
+        preservationBackupId: dmgPreservationId,
+        preservationManifestDigest: dmgKept.manifestDigest,
+        failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+        channelsBlocked: () => false,
+        fileAdmission: undefined,
+        budget: restoreBudget(),
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+
+    // Advance Policy head rev-3 -> rev-4 adding a Workspace finite allow (changed removals) -> also refused BEFORE swap!
+    await shutdownAllCoreStorageClients({ drain: true });
+    publishServerPolicyDocument(
+      fx.dataRoot,
+      fx.adminId,
+      makeIsolatedFiniteAllowDoc(fx.workspaceId, fx.adminId, 'ws-added-after-w7')
+    );
+    await expect(
+      placeRestore(fx.dataRoot, {
+        ...fx.restore,
+        command: dmgCommand,
+        requestId: dmgReqId,
+        replaced: w7.value,
+        verified: {
+          manifestDigest: verifiedSource.manifestDigest,
+          totalBytes: verifiedSource.totalBytes,
+        },
+        preservationBackupId: dmgPreservationId,
+        preservationManifestDigest: dmgKept.manifestDigest,
+        failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+        channelsBlocked: () => false,
+        fileAdmission: undefined,
+        budget: restoreBudget(),
+      })
+    ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+    expect(existsSync(gen1Path)).toBe(true);
+    expect(
+      existsSync(
+        workspaceGenerationPath(workspaceLiveDir(fx.dataRoot, fx.workspaceId), fx.workspaceId, 2)
+      )
+    ).toBe(false);
+  });
+
+  it('distinguishes recovery finisher from original requester, refuses unbound finish requests, and lets a valid second admin finish after requester loses authority', async () => {
+    const fx = await createConvertedFixture('Finisher Distinction Harbor');
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+
+    // Seed second deployment administrator adminB.
+    await shutdownAllCoreStorageClients({ drain: true });
+    const adminBId = allocateEntityId('usr');
+    const revBefore = publishServerPolicyDocument(
+      fx.dataRoot,
+      fx.adminId,
+      makeIsolatedFiniteAllowDoc(fx.workspaceId, fx.adminId, 'ws-finite-finish')
+    );
+    {
+      const coreDb = new Database(coreDbPath(fx.dataRoot));
+      try {
+        coreDb
+          .prepare(
+            `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
+             VALUES (?, 'Second Admin', 'admin2@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`
+          )
+          .run(adminBId);
+      } finally {
+        coreDb.close();
+      }
+    }
+    const callerB: UserStorageCaller = {
+      kind: 'user',
+      userId: adminBId,
+      isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
+    };
+    const actorB = seedRestoreActor(fx.dataRoot, callerB);
+    const restoreB = { caller: callerB, actor: actorB, recheck: async () => undefined };
+
+    // Damage gen-1 and commit W7 as adminA (stopping before W1).
+    const gen1Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    writeFileSync(gen1Path, 'corrupt-before-finish', 'utf8');
+    const dmgProbe = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const damageDigest = dmgProbe.coverage.liveDamage.damageDigest!;
+    const dmgPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest,
+    });
+    expect(dmgPreview.canRestore).toBe(true);
+
+    const w7ReqId = randomUUID();
+    const dmgCommand = {
+      workspaceId: fx.workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      acceptDamagedState: damageDigest,
+      confirmedChoice: dmgPreview.canonicalChoice!,
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const client = getCoreStorageClient(fx.dataRoot);
+    const kept = await fileWorkerKeepWorkspaceAsFound({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      sourceGeneration: 1,
+      capturedRevision: dmgPreview.live.registryRevision,
+      backupId: preservationBackupId,
+      purpose: 'preservation',
+      request: {
+        command: 'workspace.backup-restore',
+        requestId: w7ReqId,
+        actorId: fx.adminId,
+        inputHash: sha256CanonicalJson(dmgCommand),
+      },
+      createdAt: new Date().toISOString(),
+      damageDigest,
+      failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+    });
+    const loss = {
+      finite: [{ kind: 'workspace' as const, workspaceId: fx.workspaceId }],
+      writes: [{ workspaceId: fx.workspaceId }],
+    };
+    const plan = {
+      removed: dmgPreview.resets.authorityNarrowing!.removedServerPolicyStatements,
+      blocked: [],
+    };
+    const w7 = await client.write(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreStartCommit,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        start: {
+          ...dmgCommand,
+          dataRoot: fx.dataRoot,
+          expectedRegistryRevision: dmgPreview.live.registryRevision,
+          requestId: w7ReqId,
+          sourceManifestDigest: dmgPreview.backup.manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: kept.manifestDigest,
+          expectedServerPolicyHeadRevisionId: revBefore,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(loss, plan),
+        },
+      }
+    );
+    const restoreOriginalKey = workspaceRestoreW7OriginalKey(fx.workspaceId, fx.adminId, w7ReqId);
+
+    // Revoke adminA's deployment admin token so adminA can no longer act.
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const coreDb = new Database(coreDbPath(fx.dataRoot));
+      try {
+        coreDb
+          .prepare(
+            `UPDATE openkit_access_tokens
+             SET status = 'revoked', revoked_at = '2026-12-28T11:00:00.000Z'
+             WHERE owner_user_id = ?`
+          )
+          .run(fx.adminId);
+      } finally {
+        coreDb.close();
+      }
+    }
+
+    // Calling placeRestore directly as adminB with an UNBOUND finish requestId fails in restoreActivateCommit.
+    const verifiedSource = await fileWorkerVerifyWorkspaceBackup({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      backupId,
+      expectedPurposes: ['backup', 'preservation'],
+    });
+    await expect(
+      placeRestore(fx.dataRoot, {
+        ...restoreB,
+        command: dmgCommand,
+        requestId: w7ReqId,
+        finish: { requestId: randomUUID(), requestedBy: fx.adminId },
+        replaced: w7.value,
+        verified: {
+          manifestDigest: verifiedSource.manifestDigest,
+          totalBytes: verifiedSource.totalBytes,
+        },
+        preservationBackupId,
+        preservationManifestDigest: kept.manifestDigest,
+        failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+        channelsBlocked: () => false,
+        fileAdmission: undefined,
+        budget: restoreBudget(),
+      })
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // Now finish properly through finishWorkspaceRestoreAttempt as adminB -> binds recoveryFinishRequest and succeeds!
+    const finishReqId = randomUUID();
+    const finished = await finishWorkspaceRestoreAttempt(fx.dataRoot, {
+      ...restoreB,
+      workspaceId: fx.workspaceId,
+      restoreOriginalKey,
+      w7Revision: w7.value.registryRevision,
+      requestId: finishReqId,
+    });
+    expect(finished.report.disposition).toBe('restored');
+    expect(finished.attempt.attempt.requestedBy).toBe(fx.adminId);
+    expect(finished.attempt.attempt.finishedBy).toEqual({
+      id: adminBId,
+      requestId: finishReqId,
+    });
+
+    await shutdownAllCoreStorageClients({ drain: true });
+    const coreDb = new Database(coreDbPath(fx.dataRoot), { readonly: true });
+    try {
+      const headId = readPolicyHeadIdInTx(createStagingReadTx(coreDb), { kind: 'server' });
+      expect(headId).not.toBe(revBefore);
+      const narrowedRev = readPolicyRevisionInTx(
+        createStagingReadTx(coreDb),
+        { kind: 'server' },
+        headId!
+      );
+      expect(narrowedRev?.origin).toBe('restore-authority-narrowing');
+      expect(narrowedRev?.document.statements.map((s) => s.id)).toEqual(['srv-keep-prohibit']);
+      const finishAudit = coreDb
+        .prepare(
+          `SELECT actor_json, subject_json, request_id
+           FROM audit_events
+           WHERE workspace_id = ? AND action = 'workspace.recovery-finish' AND outcome = 'succeeded'`
+        )
+        .get(fx.workspaceId) as
+        | {
+            readonly actor_json: string;
+            readonly subject_json: string | null;
+            readonly request_id: string | null;
+          }
+        | undefined;
+      expect(finishAudit?.request_id).toBe(finishReqId);
+      expect(JSON.parse(finishAudit!.actor_json)).toEqual({ kind: 'user', id: adminBId });
+      expect(JSON.parse(finishAudit!.subject_json!)).toEqual({ kind: 'user', id: fx.adminId });
+    } finally {
+      coreDb.close();
+    }
+  });
+
+  it('rolls back W1, Policy narrowing, Audit, and receipt with zero partial effects when credential expires in beforeCommit', async () => {
+    const fx = await createConvertedFixture('PreCommit Expiry Harbor');
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+
+    await shutdownAllCoreStorageClients({ drain: true });
+    const revBefore = publishServerPolicyDocument(
+      fx.dataRoot,
+      fx.adminId,
+      makeIsolatedFiniteAllowDoc(fx.workspaceId, fx.adminId, 'ws-finite-expiry')
+    );
+
+    const gen1Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    writeFileSync(gen1Path, 'corrupt-expiry-test', 'utf8');
+    const dmgProbe = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const damageDigest = dmgProbe.coverage.liveDamage.damageDigest!;
+    const dmgPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest,
+    });
+    const w7ReqId = randomUUID();
+    const dmgCommand = {
+      workspaceId: fx.workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      acceptDamagedState: damageDigest,
+      confirmedChoice: dmgPreview.canonicalChoice!,
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const client = getCoreStorageClient(fx.dataRoot);
+    const kept = await fileWorkerKeepWorkspaceAsFound({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      sourceGeneration: 1,
+      capturedRevision: dmgPreview.live.registryRevision,
+      backupId: preservationBackupId,
+      purpose: 'preservation',
+      request: {
+        command: 'workspace.backup-restore',
+        requestId: w7ReqId,
+        actorId: fx.adminId,
+        inputHash: sha256CanonicalJson(dmgCommand),
+      },
+      createdAt: new Date().toISOString(),
+      damageDigest,
+      failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+    });
+    const loss = {
+      finite: [{ kind: 'workspace' as const, workspaceId: fx.workspaceId }],
+      writes: [{ workspaceId: fx.workspaceId }],
+    };
+    const plan = {
+      removed: dmgPreview.resets.authorityNarrowing!.removedServerPolicyStatements,
+      blocked: [],
+    };
+    const w7 = await client.write(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreStartCommit,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        start: {
+          ...dmgCommand,
+          dataRoot: fx.dataRoot,
+          expectedRegistryRevision: dmgPreview.live.registryRevision,
+          requestId: w7ReqId,
+          sourceManifestDigest: dmgPreview.backup.manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: kept.manifestDigest,
+          expectedServerPolicyHeadRevisionId: revBefore,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(loss, plan),
+        },
+      }
+    );
+
+    // Stage, swap, and verify candidate gen-2 on disk so restoreActivateCommit reaches COMMIT.
+    const verifiedSource = await fileWorkerVerifyWorkspaceBackup({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      backupId,
+      expectedPurposes: ['backup', 'preservation'],
+    });
+    const server = await readRestoreServerAuthority(fx.dataRoot, fx.caller, fx.adminId, [
+      { userId: fx.adminId, status: 'active' },
+    ]);
+    const staged = await stageWorkspaceRestoreTreeAsync({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      w7Revision: w7.value.registryRevision,
+      backupId,
+      previousGeneration: 1,
+      nextGeneration: 2,
+      restoredBy: { userId: fx.adminId, requestId: w7ReqId },
+      ownerUserId: fx.adminId,
+      server,
+      accessChangesDigest: dmgCommand.confirmedChoice.accessChangesDigest,
+      failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+      expectedPurposes: ['backup', 'preservation'],
+      channelsBlocked: false,
+    });
+    await fileWorkerSwapWorkspaceRestoreRoots({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      w7Revision: w7.value.registryRevision,
+      previousGeneration: 1,
+      nextGeneration: 2,
+    });
+    const placed = await fileWorkerVerifyPlacedWorkspaceRestore({
+      dataRoot: fx.dataRoot,
+      workspaceId: fx.workspaceId,
+      w7Revision: w7.value.registryRevision,
+      backupId,
+      predecessorGeneration: 1,
+      nextGeneration: 2,
+      expectedManifestDigest: verifiedSource.manifestDigest,
+      expectedInventoryDigest: staged.inventoryDigest,
+      expectedPurposes: ['backup', 'preservation'],
+    });
+
+    await shutdownAllCoreStorageClients({ drain: true });
+
+    // Set admin token to expire at T0 + 30s; advance fake clock by 60s right before SQLite COMMIT.
+    const t0 = new Date('2026-12-28T12:00:00.000Z');
+    const coreDb = new Database(coreDbPath(fx.dataRoot));
+    try {
+      coreDb
+        .prepare('UPDATE openkit_access_tokens SET expires_at = ? WHERE owner_user_id = ?')
+        .run(new Date(t0.getTime() + 30_000).toISOString(), fx.adminId);
+      const serverUsers = coreDb
+        .prepare('SELECT id AS userId, status FROM users ORDER BY id')
+        .all() as { userId: string; status: 'active' | 'disabled' }[];
+      const authorityDigest = `sha256:${sha256CanonicalJson({
+        ownerUserId: fx.adminId,
+        serverUsers,
+      })}`;
+      const restoreOriginalKey = workspaceRestoreW7OriginalKey(fx.workspaceId, fx.adminId, w7ReqId);
+
+      vi.useFakeTimers();
+      vi.setSystemTime(t0);
+      const registry = createStorageOperationRegistry([workspaceStorageOperations]);
+      let beforeCommitRan = false;
+      let caughtError: unknown;
+      try {
+        try {
+          executeRegisteredStorageWrite(
+            registry,
+            coreDb,
+            coreTarget(fx.dataRoot).dbKey,
+            'core',
+            undefined,
+            workspaceStorageOperations.ops.restoreActivateCommit.op,
+            {
+              caller: fx.caller,
+              actor: fx.restore.actor,
+              activate: {
+                ...dmgCommand,
+                dataRoot: fx.dataRoot,
+                sourceManifestDigest: verifiedSource.manifestDigest,
+                authorityDigest,
+                preservationBackupId,
+                preservationManifestDigest: kept.manifestDigest,
+                restoreOriginalKey,
+                placedInventoryDigest: placed.placedInventoryDigest,
+                placementProof: placed.placementProof,
+                generation: 2,
+                expectedRegistryRevision: w7.value.registryRevision,
+                requestId: w7ReqId,
+                interruptedTurnIds: [...staged.interruptedTurnIds],
+                vault: staged.vault,
+                expectedServerPolicyHeadRevisionId: revBefore,
+                serverPolicyNarrowing: {
+                  expectedHeadRevisionId: revBefore,
+                  loss,
+                  plan: {
+                    removed: [...plan.removed],
+                    blocked: [...plan.blocked],
+                  },
+                },
+              },
+            },
+            {
+              dataRoot: fx.dataRoot,
+              beforeCommit: () => {
+                beforeCommitRan = true;
+                vi.advanceTimersByTime(60_000);
+              },
+            }
+          );
+        } catch (error) {
+          caughtError = error;
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(beforeCommitRan).toBe(true);
+      expect(caughtError).toMatchObject({
+        code: 'deployment_admin_required',
+        diagnostic: {
+          check: 'workspace-restore-before-commit',
+          stage: 'commit',
+        },
+      });
+
+      // Verify ZERO partial effects committed!
+      const reg = coreDb
+        .prepare(
+          'SELECT lifecycle_state, active_db_generation FROM workspace_registry WHERE workspace_id = ?'
+        )
+        .get(fx.workspaceId) as { lifecycle_state: string; active_db_generation: number };
+      expect(reg).toEqual({ lifecycle_state: 'restoring', active_db_generation: 1 });
+      const w1Count = (
+        coreDb
+          .prepare(
+            "SELECT COUNT(*) AS c FROM lifecycle_original_commits WHERE edge_id = 'W1' AND original_key LIKE 'workspace-w1-restore:%' AND json_extract(intent_json, '$.subjectId') = ?"
+          )
+          .get(fx.workspaceId) as { c: number }
+      ).c;
+      expect(w1Count).toBe(0);
+      expect(readPolicyHeadIdInTx(createStagingReadTx(coreDb), { kind: 'server' })).toBe(revBefore);
+      const narrowingRevs = (
+        coreDb
+          .prepare(
+            "SELECT COUNT(*) AS c FROM policy_revisions WHERE origin = 'restore-authority-narrowing'"
+          )
+          .get() as { c: number }
+      ).c;
+      expect(narrowingRevs).toBe(0);
+      const restoreAudits = (
+        coreDb
+          .prepare(
+            "SELECT COUNT(*) AS c FROM audit_events WHERE action IN ('workspace.backup-restore', 'policy.restore-authority-narrowing')"
+          )
+          .get() as { c: number }
+      ).c;
+      expect(restoreAudits).toBe(0);
+      const receipts = (
+        coreDb
+          .prepare(
+            "SELECT COUNT(*) AS c FROM idempotency_requests WHERE command_name = 'workspace.restore'"
+          )
+          .get() as { c: number }
+      ).c;
+      expect(receipts).toBe(0);
+    } finally {
+      coreDb.close();
+    }
+  });
+
+  it('verifies historical W1 Policy proof across later publications and pruned receipts without current-head equality, and refuses damaged or orphan proof', async () => {
+    const fx = await createConvertedFixture('Historical Proof Harbor');
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+
+    await shutdownAllCoreStorageClients({ drain: true });
+    const rev1 = publishServerPolicyDocument(
+      fx.dataRoot,
+      fx.adminId,
+      makeIsolatedFiniteAllowDoc(fx.workspaceId, fx.adminId, 'ws-finite-history')
+    );
+
+    const gen1Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    writeFileSync(gen1Path, 'corrupt-historical-proof', 'utf8');
+    const dmgProbe = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const damageDigest = dmgProbe.coverage.liveDamage.damageDigest!;
+    const dmgPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest,
+    });
+    const reqId = randomUUID();
+    const restored = await restoreWorkspaceWithChoice(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      requestId: reqId,
+      acceptDamagedState: damageDigest,
+      confirmedChoice: dmgPreview.canonicalChoice!,
+    });
+    expect(restored.report.disposition).toBe('restored');
+    const rev2 = readServerHeadId(fx.dataRoot);
+    expect(rev2).not.toBe(rev1);
+
+    // Publish a LATER Server Policy rev-3 so rev-2 is NO LONGER today's head!
+    await shutdownAllCoreStorageClients({ drain: true });
+    const rev3 = publishServerPolicyDocument(fx.dataRoot, fx.adminId, emptyDoc);
+    expect(rev3).not.toBe(rev2);
+
+    const client = getCoreStorageClient(fx.dataRoot);
+    const query = {
+      workspaceId: fx.workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      acceptDamagedState: damageDigest,
+      confirmedChoice: dmgPreview.canonicalChoice!,
+      requestId: reqId,
+    };
+
+    // Live replay still succeeds even though policy_heads === rev-3 !== rev-2!
+    const liveReplay = await client.read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreReceiptRead,
+      { caller: fx.caller, actor: fx.restore.actor, query }
+    );
+    expect(liveReplay.status).toBe('match');
+
+    const lookup = await client.read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreOriginalLookup,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        query: {
+          workspaceId: fx.workspaceId,
+          restoreOriginalKey: restored.attemptKey.restoreOriginalKey,
+          w7Revision: restored.attemptKey.w7Revision,
+        },
+      }
+    );
+    expect(lookup.w1?.serverPolicyNarrowing).toMatchObject({
+      outcome: 'narrowed',
+      expectedHeadRevisionId: rev1,
+      successorRevisionId: rev2,
+    });
+
+    // Age W1 committed_at past DEFAULT_IDEMPOTENCY_TTL_MS and prune the idempotency receipt!
+    await shutdownAllCoreStorageClients({ drain: true });
+    const oldTime = new Date(Date.now() - DEFAULT_IDEMPOTENCY_TTL_MS - 60_000).toISOString();
+    {
+      const coreDb = new Database(coreDbPath(fx.dataRoot));
+      try {
+        coreDb
+          .prepare(
+            "UPDATE lifecycle_original_commits SET committed_at = ? WHERE edge_id = 'W1' AND request_id = ?"
+          )
+          .run(oldTime, reqId);
+        coreDb
+          .prepare("DELETE FROM idempotency_requests WHERE command_name = 'workspace.restore'")
+          .run();
+      } finally {
+        coreDb.close();
+      }
+    }
+
+    // Post-expiry & post-pruning replay STILL succeeds against historical policy_revisions!
+    const prunedReplay = await getCoreStorageClient(fx.dataRoot).read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreReceiptRead,
+      { caller: fx.caller, actor: fx.restore.actor, query }
+    );
+    expect(prunedReplay.status).toBe('match');
+
+    // Contradicting/missing historical Policy successor proof on W1 refuses replay with 409 recovery_required!
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const coreDb = new Database(coreDbPath(fx.dataRoot));
+      try {
+        const w1Row = coreDb
+          .prepare(
+            "SELECT original_key, intent_json FROM lifecycle_original_commits WHERE edge_id = 'W1' AND request_id = ?"
+          )
+          .get(reqId) as { readonly original_key: string; readonly intent_json: string };
+        const tampered = JSON.parse(w1Row.intent_json) as {
+          serverPolicyNarrowing: { successorRevisionId: string };
+        };
+        tampered.serverPolicyNarrowing.successorRevisionId = `sha256:${'0'.repeat(64)}`;
+        coreDb
+          .prepare(
+            'UPDATE lifecycle_original_commits SET intent_json = ?, receipt_digest = ? WHERE original_key = ?'
+          )
+          .run(JSON.stringify(tampered), sha256CanonicalJson(tampered), w1Row.original_key);
+      } finally {
+        coreDb.close();
+      }
+    }
+    await expect(
+      getCoreStorageClient(fx.dataRoot).read(
+        coreTarget(fx.dataRoot),
+        workspaceStorageOperations.ops.restoreReceiptRead,
+        { caller: fx.caller, actor: fx.restore.actor, query }
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // Separately, on a completed sound restore (outcome 'not_needed'), an orphan narrowing revision refuses replay!
+    const fxSound = await createConvertedFixture('Orphan Proof Harbor');
+    const soundBackupId = await fxSound.backupNow();
+    await fxSound.archiveNow();
+    const soundPreview = await inspectWorkspaceRestoreComparison(fxSound.dataRoot, {
+      ...fxSound.restore,
+      workspaceId: fxSound.workspaceId,
+      backupId: soundBackupId,
+    });
+    const soundReqId = randomUUID();
+    const soundRestored = await restoreWorkspaceWithChoice(fxSound.dataRoot, {
+      ...fxSound.restore,
+      workspaceId: fxSound.workspaceId,
+      backupId: soundBackupId,
+      requestId: soundReqId,
+      confirmedChoice: soundPreview.canonicalChoice!,
+    });
+    expect(soundRestored.report.disposition).toBe('restored');
+    await shutdownAllCoreStorageClients({ drain: true });
+    const orphanHead = publishServerPolicyDocument(
+      fxSound.dataRoot,
+      fxSound.adminId,
+      makeIsolatedFiniteAllowDoc(fxSound.workspaceId, fxSound.adminId, 'ws-orphan-allow')
+    );
+    {
+      const coreDb = new Database(coreDbPath(fxSound.dataRoot));
+      try {
+        controlStoreFor(coreDb).write((tx) => {
+          const doc = readPolicyRevisionInTx(tx, { kind: 'server' }, orphanHead)!.document;
+          const loss = {
+            finite: [{ kind: 'workspace' as const, workspaceId: fxSound.workspaceId }],
+            writes: [],
+          };
+          const plan = planPolicyRestoreNarrowing(doc, loss, fxSound.workspaceId);
+          // Use the real narrowing helper to insert a contradictory orphan narrowing revision for soundReqId.
+          narrowPolicyOnRestoreInTx(tx, {
+            expectedHeadRevisionId: orphanHead,
+            loss,
+            plan,
+            restore: {
+              kind: 'workspace',
+              workspaceId: fxSound.workspaceId,
+              generation: 2,
+              requestedBy: fxSound.adminId,
+              requestId: soundReqId,
+            },
+            now: '2026-12-28T12:30:00.000Z',
+          });
+        });
+      } finally {
+        coreDb.close();
+      }
+    }
+    await expect(
+      getCoreStorageClient(fxSound.dataRoot).read(
+        coreTarget(fxSound.dataRoot),
+        workspaceStorageOperations.ops.restoreReceiptRead,
+        {
+          caller: fxSound.caller,
+          actor: fxSound.restore.actor,
+          query: {
+            workspaceId: fxSound.workspaceId,
+            backupId: soundBackupId,
+            acknowledgeLostSafety: true,
+            confirmedChoice: soundPreview.canonicalChoice!,
+            requestId: soundReqId,
+          },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+  });
+
+  it('preserves completed legacy W7/W1 records and refuses unsupported versions, unknown fields, missing v2 proof, and mixed legacy/v2 pairs', async () => {
+    const fx = await createConvertedFixture('Legacy Compatibility Harbor');
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+    const preview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const reqId = randomUUID();
+    const restored = await restoreWorkspaceWithChoice(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      requestId: reqId,
+      confirmedChoice: preview.canonicalChoice!,
+    });
+    const w7Key = restored.attemptKey.restoreOriginalKey;
+    const w7Rev = restored.attemptKey.w7Revision;
+
+    await shutdownAllCoreStorageClients({ drain: true });
+    const coreDb = new Database(coreDbPath(fx.dataRoot));
+    let originalW7Json = '';
+    let originalW1Json = '';
+    let w1Key = '';
+    const oldTime = new Date(Date.now() - DEFAULT_IDEMPOTENCY_TTL_MS - 60_000).toISOString();
+    try {
+      const w7Row = coreDb
+        .prepare('SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?')
+        .get(w7Key) as { intent_json: string };
+      const w1Row = coreDb
+        .prepare(
+          "SELECT original_key, intent_json FROM lifecycle_original_commits WHERE edge_id = 'W1' AND json_extract(intent_json, '$.restoreOriginalKey') = ?"
+        )
+        .get(w7Key) as { original_key: string; intent_json: string };
+      originalW7Json = w7Row.intent_json;
+      originalW1Json = w1Row.intent_json;
+      w1Key = w1Row.original_key;
+      coreDb
+        .prepare('UPDATE lifecycle_original_commits SET committed_at = ? WHERE original_key = ?')
+        .run(oldTime, w1Key);
+      coreDb
+        .prepare("DELETE FROM idempotency_requests WHERE command_name = 'workspace.restore'")
+        .run();
+    } finally {
+      coreDb.close();
+    }
+
+    const rewriteIntent = (key: string, obj: Record<string, unknown>) => {
+      const db = new Database(coreDbPath(fx.dataRoot));
+      try {
+        const json = JSON.stringify(obj);
+        db.prepare(
+          'UPDATE lifecycle_original_commits SET intent_json = ?, receipt_digest = ? WHERE original_key = ?'
+        ).run(json, sha256CanonicalJson(obj), key);
+      } finally {
+        db.close();
+      }
+    };
+
+    const readLookup = () =>
+      getCoreStorageClient(fx.dataRoot).read(
+        coreTarget(fx.dataRoot),
+        workspaceStorageOperations.ops.restoreOriginalLookup,
+        {
+          caller: fx.caller,
+          actor: fx.restore.actor,
+          query: { workspaceId: fx.workspaceId, restoreOriginalKey: w7Key, w7Revision: w7Rev },
+        }
+      );
+
+    // 1. Completed legacy W7 + legacy W1 (no intentVersion) -> preserved and readable!
+    const legacyW7 = { ...(JSON.parse(originalW7Json) as Record<string, unknown>) };
+    delete legacyW7.intentVersion;
+    delete legacyW7.serverPolicyHeadRevisionId;
+    delete legacyW7.serverPolicyNarrowingDigest;
+    const legacyW1 = { ...(JSON.parse(originalW1Json) as Record<string, unknown>) };
+    delete legacyW1.intentVersion;
+    delete legacyW1.serverPolicyHeadRevisionId;
+    delete legacyW1.serverPolicyNarrowingDigest;
+    delete legacyW1.serverPolicyNarrowing;
+    rewriteIntent(w7Key, legacyW7);
+    rewriteIntent(w1Key, legacyW1);
+    const legacyResult = await readLookup();
+    expect(legacyResult.w7?.serverPolicyHeadRevisionId).toBeNull();
+    expect(legacyResult.w1?.toGeneration).toBe(2);
+
+    // 2. Mixed legacy W7 + v2 W1 -> refused (publication-version)!
+    await shutdownAllCoreStorageClients({ drain: true });
+    rewriteIntent(w1Key, JSON.parse(originalW1Json) as Record<string, unknown>);
+    await expect(readLookup()).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 3. Unknown field on W7 -> refused (original-shape)!
+    await shutdownAllCoreStorageClients({ drain: true });
+    rewriteIntent(w7Key, {
+      ...(JSON.parse(originalW7Json) as Record<string, unknown>),
+      unexpectedField: 'boom',
+    });
+    await expect(readLookup()).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 4. Unsupported intentVersion: 3 -> refused (original-shape)!
+    await shutdownAllCoreStorageClients({ drain: true });
+    rewriteIntent(w7Key, {
+      ...(JSON.parse(originalW7Json) as Record<string, unknown>),
+      intentVersion: 3,
+    });
+    await expect(readLookup()).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 5. v2 W7 missing required serverPolicyHeadRevisionId -> refused (original-shape)!
+    await shutdownAllCoreStorageClients({ drain: true });
+    const missingHeadW7 = { ...(JSON.parse(originalW7Json) as Record<string, unknown>) };
+    delete missingHeadW7.serverPolicyHeadRevisionId;
+    rewriteIntent(w7Key, missingHeadW7);
+    await expect(readLookup()).rejects.toMatchObject({ code: 'recovery_required' });
   });
 });

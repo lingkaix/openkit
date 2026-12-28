@@ -42,6 +42,7 @@ import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
   type WorkspaceRestoreCanonicalChoice,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -81,7 +82,7 @@ export async function recheckRestore(
   );
 }
 
-async function admittedServerPolicyWithHead(
+export async function admittedServerPolicyWithHead(
   dataRoot: string,
   signal?: AbortSignal
 ): Promise<{
@@ -106,27 +107,37 @@ async function admittedServerPolicyWithHead(
   }
 }
 
-async function admittedServerPolicy(
-  dataRoot: string,
-  signal?: AbortSignal
-): Promise<RestoreServerAuthority['currentServerPolicy']> {
-  return (await admittedServerPolicyWithHead(dataRoot, signal)).document;
-}
-
-export async function readRestoreServerAuthority(
+export async function readRestoreServerAuthorityWithHead(
   dataRoot: string,
   _caller: UserStorageCaller,
   ownerUserId: string,
   users: readonly { userId: string; status: 'active' | 'disabled' }[],
   signal?: AbortSignal
-): Promise<RestoreServerAuthority> {
-  const currentServerPolicy = await admittedServerPolicy(dataRoot, signal);
+): Promise<{
+  readonly authority: RestoreServerAuthority;
+  readonly headRevisionId: string | null;
+}> {
+  const current = await admittedServerPolicyWithHead(dataRoot, signal);
   return {
-    currentRegistryOwnerUserId: ownerUserId,
-    currentServerUsers: new Map(users.map((user) => [user.userId, user.status])),
-    currentServerPolicy,
-    nowIso: new Date().toISOString(),
+    authority: {
+      currentRegistryOwnerUserId: ownerUserId,
+      currentServerUsers: new Map(users.map((user) => [user.userId, user.status])),
+      currentServerPolicy: current.document,
+      nowIso: new Date().toISOString(),
+    },
+    headRevisionId: current.headRevisionId,
   };
+}
+
+export async function readRestoreServerAuthority(
+  dataRoot: string,
+  caller: UserStorageCaller,
+  ownerUserId: string,
+  users: readonly { userId: string; status: 'active' | 'disabled' }[],
+  signal?: AbortSignal
+): Promise<RestoreServerAuthority> {
+  return (await readRestoreServerAuthorityWithHead(dataRoot, caller, ownerUserId, users, signal))
+    .authority;
 }
 
 const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
@@ -217,12 +228,24 @@ export async function placeRestore(
   const nextGeneration = previousGeneration + 1;
   const place = { dataRoot, workspaceId, w7Revision };
   const restoredFor = input.finish?.requestedBy ?? input.caller.userId;
-  const { record, serverUsers } = await getCoreStorageClient(dataRoot).read(
-    coreTarget(dataRoot),
-    workspaceStorageOperations.ops.restoreInventoryRead,
-    { ...restorePrincipal(input), query: { workspaceId } },
-    { signal: budget.signal() }
-  );
+  const restoreOriginalKey = workspaceRestoreW7OriginalKey(workspaceId, restoredFor, requestId);
+  const [{ record, serverUsers }, w7Lookup] = await Promise.all([
+    getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.restoreInventoryRead,
+      { ...restorePrincipal(input), query: { workspaceId } },
+      { signal: budget.signal() }
+    ),
+    getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.restoreOriginalLookup,
+      {
+        ...restorePrincipal(input),
+        query: { workspaceId, restoreOriginalKey, w7Revision },
+      },
+      { signal: budget.signal() }
+    ),
+  ]);
   if (
     !record ||
     record.registryRevision !== w7Revision ||
@@ -231,7 +254,26 @@ export async function placeRestore(
     throw new OperationError('conflict', 'Workspace authority changed before staging.', 409, {
       details: { reason: 'restore_choice_changed' },
     });
+  const w7ServerPolicyHeadId = w7Lookup.w7?.serverPolicyHeadRevisionId ?? null;
+  const w7ServerPolicyNarrowingDigest = w7Lookup.w7?.serverPolicyNarrowingDigest ?? null;
+  if (!w7ServerPolicyHeadId || !w7ServerPolicyNarrowingDigest) {
+    throw new OperationError(
+      'recovery_required',
+      'Stopped Workspace restore is missing versioned Server Policy head proof; abandon and review again.',
+      409
+    );
+  }
   const serverPolicyAtStage = await admittedServerPolicyWithHead(dataRoot, budget.signal());
+  if (
+    !serverPolicyAtStage.headRevisionId ||
+    serverPolicyAtStage.headRevisionId !== w7ServerPolicyHeadId ||
+    !serverPolicyAtStage.document ||
+    'unreadable' in serverPolicyAtStage.document
+  ) {
+    throw new OperationError('conflict', 'Server Policy changed before staging.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
+  }
   const server: RestoreServerAuthority = {
     currentRegistryOwnerUserId: replaced.ownerUserId,
     currentServerUsers: new Map(serverUsers.map((user) => [user.userId, user.status])),
@@ -277,8 +319,30 @@ export async function placeRestore(
     reservation?.release();
   }
 
+  const stagedNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+    staged.serverPolicyNarrowing?.loss ?? { finite: [], writes: [] },
+    staged.serverPolicyNarrowing?.plan ?? { removed: [], blocked: [] }
+  );
+  if (stagedNarrowingDigest !== w7ServerPolicyNarrowingDigest) {
+    throw new OperationError('conflict', 'Server Policy narrowing plan changed before swap.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
+  }
+
   // Staging can outlast the authority that admitted it. Check again before either rename.
   await recheckRestore(dataRoot, { ...input, workspaceId, signal: budget.signal() });
+  const preSwapPolicy = await admittedServerPolicyWithHead(dataRoot, budget.signal());
+  if (
+    !preSwapPolicy.headRevisionId ||
+    preSwapPolicy.headRevisionId !== w7ServerPolicyHeadId ||
+    !preSwapPolicy.document ||
+    'unreadable' in preSwapPolicy.document ||
+    !isDeepStrictEqual(preSwapPolicy.document, server.currentServerPolicy)
+  ) {
+    throw new OperationError('conflict', 'Server Policy changed before swap.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
+  }
   await fileWorkerSwapWorkspaceRestoreRoots(
     { ...place, previousGeneration, nextGeneration },
     budget.signal()
@@ -302,19 +366,11 @@ export async function placeRestore(
     !currentPolicy ||
     'unreadable' in currentPolicy ||
     !isDeepStrictEqual(currentPolicy, server.currentServerPolicy) ||
-    currentPolicyState.headRevisionId !== serverPolicyAtStage.headRevisionId
+    currentPolicyState.headRevisionId !== w7ServerPolicyHeadId
   )
     throw new OperationError('conflict', 'Server Policy changed before activation.', 409, {
       details: { reason: 'restore_choice_changed' },
     });
-  if (staged.serverPolicyNarrowing && !serverPolicyAtStage.headRevisionId) {
-    throw new OperationError(
-      'conflict',
-      'Server Policy revision head is required to commit restore continuity narrowing.',
-      409,
-      { details: { reason: 'restore_choice_changed' } }
-    );
-  }
   budget.check();
   await input.recheck();
   budget.check();
@@ -330,7 +386,7 @@ export async function placeRestore(
         authorityDigest: `sha256:${sha256CanonicalJson({ ownerUserId: replaced.ownerUserId, serverUsers })}`,
         preservationBackupId: input.preservationBackupId,
         preservationManifestDigest: input.preservationManifestDigest,
-        restoreOriginalKey: workspaceRestoreW7OriginalKey(workspaceId, restoredFor, requestId),
+        restoreOriginalKey,
         placedInventoryDigest: placed.placedInventoryDigest,
         placementProof: placed.placementProof,
         deadlineMonotonicNs: budget.deadlineNs.toString(),
@@ -343,10 +399,11 @@ export async function placeRestore(
         ...(staged.knowledgeSchemaChange !== undefined
           ? { knowledgeSchemaChange: staged.knowledgeSchemaChange }
           : {}),
-        ...(staged.serverPolicyNarrowing && serverPolicyAtStage.headRevisionId
+        expectedServerPolicyHeadRevisionId: w7ServerPolicyHeadId,
+        ...(staged.serverPolicyNarrowing
           ? {
               serverPolicyNarrowing: {
-                expectedHeadRevisionId: serverPolicyAtStage.headRevisionId,
+                expectedHeadRevisionId: w7ServerPolicyHeadId,
                 loss: {
                   finite: [...staged.serverPolicyNarrowing.loss.finite],
                   writes: [...staged.serverPolicyNarrowing.loss.writes],

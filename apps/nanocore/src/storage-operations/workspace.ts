@@ -109,9 +109,13 @@ import {
   readActiveCompiledPolicyInTx,
 } from '../policy/policy-revision-kind.js';
 import {
+  findPolicyRevisionByRequestKeyInTx,
   narrowPolicyOnRestoreInTx,
   type PolicyRestoreLoss,
+  type PolicyRestorePlan,
+  planPolicyRestoreNarrowing,
   readPolicyHeadIdInTx,
+  readPolicyRevisionInTx,
 } from '../policy/policy-revision-sql.js';
 import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
@@ -1667,6 +1671,21 @@ export function workspaceRestoreAccessDigest(
   return `sha256:${sha256CanonicalJson({ authorityDigest, secrets, grants })}`;
 }
 
+export function workspaceRestoreServerPolicyNarrowingDigest(
+  loss: PolicyRestoreLoss,
+  plan: PolicyRestorePlan
+): string {
+  return `sha256:${sha256CanonicalJson({ loss, plan })}`;
+}
+
+function workspacePolicyRestoreRequestKey(
+  workspaceId: string,
+  requestedBy: string,
+  requestId: string
+): string {
+  return `policy.restore:workspace:${workspaceId}:${requestedBy}:${requestId}`;
+}
+
 export const workspaceRestoreCommand = ({
   workspaceId,
   backupId,
@@ -1741,50 +1760,107 @@ const WorkspaceRestoreRequestSchema = z.strictObject({
   acceptDamagedState: SealedBackupDigestSchema.optional(),
 });
 
-const restoreEdge = z.object({
+const WorkspaceRestoreServerPolicyNarrowingProofSchema = z.discriminatedUnion('outcome', [
+  z.strictObject({
+    outcome: z.literal('not_needed'),
+    expectedHeadRevisionId: z.string().min(1),
+  }),
+  z.strictObject({
+    outcome: z.literal('no_op'),
+    expectedHeadRevisionId: z.string().min(1),
+  }),
+  z.strictObject({
+    outcome: z.literal('narrowed'),
+    expectedHeadRevisionId: z.string().min(1),
+    successorRevisionId: z.string().min(1),
+    auditEventId: z.string().min(1),
+    requestKey: z.string().min(1),
+    originalInputHash: z.string().min(1),
+  }),
+]);
+type WorkspaceRestoreServerPolicyNarrowingProof = z.infer<
+  typeof WorkspaceRestoreServerPolicyNarrowingProofSchema
+>;
+
+const restoreEdgeFields = {
   object: z.literal('Workspace'),
   subjectId: WorkspaceIdSchema,
   fromRevision: z.number().int().nonnegative(),
   toRevision: z.number().int().positive(),
   fromGeneration: z.number().int().positive(),
   toGeneration: z.number().int().positive(),
-});
-const restoreCommandEdge = restoreEdge.extend({
+} as const;
+const restoreCommandEdgeFields = {
+  ...restoreEdgeFields,
   command: z.literal('workspace.backup-restore'),
   requestId: RequestIdSchema,
-  actor: z.object({ kind: z.literal('user'), id: UserIdSchema }),
+  actor: z.strictObject({ kind: z.literal('user'), id: UserIdSchema }),
   inputHash: z.string().regex(/^[0-9a-f]{64}$/),
   sourceBackupId: WorkspaceBackupIdSchema,
   sourceManifestDigest: SealedBackupDigestSchema,
   preservationBackupId: WorkspaceBackupIdSchema,
-});
-const restoreStart = restoreCommandEdge.extend({
+} as const;
+const restoreStartLegacy = z.strictObject({
+  ...restoreCommandEdgeFields,
   edgeId: z.literal('W7'),
   nextState: z.literal('Restoring'),
   acceptDamagedState: SealedBackupDigestSchema.optional(),
 });
-const restorePublication = restoreCommandEdge.extend({
+const restoreStartV2 = z.strictObject({
+  ...restoreCommandEdgeFields,
+  intentVersion: z.literal(2),
+  edgeId: z.literal('W7'),
+  nextState: z.literal('Restoring'),
+  acceptDamagedState: SealedBackupDigestSchema.optional(),
+  serverPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowingDigest: SealedBackupDigestSchema,
+});
+const restoreStart = z.union([restoreStartV2, restoreStartLegacy]);
+type RestoreStartV2 = z.infer<typeof restoreStartV2>;
+function isRestoreStartV2(edge: z.infer<typeof restoreStart>): edge is RestoreStartV2 {
+  return 'intentVersion' in edge && edge.intentVersion === 2;
+}
+const restorePublicationCommonFields = {
+  ...restoreCommandEdgeFields,
   edgeId: z.literal('W1'),
   nextState: z.literal('Active'),
   restoreOriginalKey: z.string(),
   w7Revision: z.number().int().positive(),
   preservationManifestDigest: SealedBackupDigestSchema,
   placedInventoryDigest: SealedBackupDigestSchema,
+  placedLiveIno: z.string().regex(/^\d+$/).optional(),
+  placedDbIno: z.string().regex(/^\d+$/).optional(),
   interruptedTurnIds: z.array(z.string().min(1)),
   finishedBy: z
-    .object({ kind: z.literal('user'), id: UserIdSchema, requestId: RequestIdSchema })
+    .strictObject({ kind: z.literal('user'), id: UserIdSchema, requestId: RequestIdSchema })
     .optional(),
   vault: WorkspaceRestoreVaultSchema.optional(),
   knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
+} as const;
+const restorePublicationLegacy = z.strictObject(restorePublicationCommonFields);
+const restorePublicationV2 = z.strictObject({
+  ...restorePublicationCommonFields,
+  intentVersion: z.literal(2),
+  serverPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowingDigest: SealedBackupDigestSchema,
+  serverPolicyNarrowing: WorkspaceRestoreServerPolicyNarrowingProofSchema,
 });
-const restoreReversal = restoreEdge.extend({
+const restorePublication = z.union([restorePublicationV2, restorePublicationLegacy]);
+type RestorePublicationV2 = z.infer<typeof restorePublicationV2>;
+function isRestorePublicationV2(
+  edge: z.infer<typeof restorePublication>
+): edge is RestorePublicationV2 {
+  return 'intentVersion' in edge && edge.intentVersion === 2;
+}
+const restoreReversal = z.strictObject({
+  ...restoreEdgeFields,
   edgeId: z.literal('W2'),
   nextState: z.literal('Archived'),
   command: z.literal('workspace.restore-abort'),
   requestId: RequestIdSchema.nullable(),
   actor: z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('core'), id: z.literal('core') }),
-    z.object({ kind: z.literal('user'), id: UserIdSchema }),
+    z.strictObject({ kind: z.literal('core'), id: z.literal('core') }),
+    z.strictObject({ kind: z.literal('user'), id: UserIdSchema }),
   ]),
   inputHash: z.null(),
   restoreOriginalKey: z.string(),
@@ -1986,6 +2062,67 @@ function readRestoreProof(
     closed.preservationBackupId !== w7.preservationBackupId
   )
     uncertainRestore('publication');
+  const w7IsV2 = isRestoreStartV2(w7);
+  const w1IsV2 = isRestorePublicationV2(closed);
+  if (w7IsV2 !== w1IsV2) uncertainRestore('publication-version');
+  if (isRestoreStartV2(w7) && isRestorePublicationV2(closed)) {
+    if (
+      closed.serverPolicyHeadRevisionId !== w7.serverPolicyHeadRevisionId ||
+      closed.serverPolicyNarrowingDigest !== w7.serverPolicyNarrowingDigest ||
+      closed.serverPolicyNarrowing.expectedHeadRevisionId !== w7.serverPolicyHeadRevisionId
+    )
+      uncertainRestore('publication-policy-binding');
+    const expectedRequestKey = workspacePolicyRestoreRequestKey(
+      workspaceId,
+      w7.actor.id,
+      w7.requestId
+    );
+    // Verify historical Policy proof via policy_revisions without requiring it to remain today's head.
+    const predecessor = readPolicyRevisionInTx(
+      tx,
+      { kind: 'server' },
+      closed.serverPolicyHeadRevisionId
+    );
+    if (!predecessor) uncertainRestore('publication-policy-predecessor');
+    const byKey = findPolicyRevisionByRequestKeyInTx(tx, { kind: 'server' }, expectedRequestKey);
+    if (closed.serverPolicyNarrowing.outcome === 'narrowed') {
+      const narrowed = closed.serverPolicyNarrowing;
+      if (narrowed.requestKey !== expectedRequestKey)
+        uncertainRestore('publication-policy-request-key');
+      const byId = readPolicyRevisionInTx(tx, { kind: 'server' }, narrowed.successorRevisionId);
+      if (
+        !byId ||
+        !byKey ||
+        byId.revisionId !== byKey.revisionId ||
+        byId.origin !== 'restore-authority-narrowing' ||
+        byId.predecessorRevisionId !== narrowed.expectedHeadRevisionId ||
+        byId.auditEventId !== narrowed.auditEventId ||
+        byId.restore?.requestKey !== narrowed.requestKey ||
+        byId.restore?.originalInputHash !== narrowed.originalInputHash ||
+        byId.restore?.decidingActor.responsibleUserId !== w7.actor.id
+      )
+        uncertainRestore('publication-policy-successor');
+      const auditRow = tx.get<{
+        readonly resource: string | null;
+        readonly resource_revision: number | null;
+        readonly request_id: string | null;
+      }>(
+        `SELECT resource, resource_revision, request_id
+         FROM audit_events
+         WHERE audit_event_id = ?`,
+        narrowed.auditEventId
+      );
+      if (
+        !auditRow ||
+        auditRow.resource !== `workspace:${workspaceId}` ||
+        auditRow.resource_revision !== closed.toGeneration ||
+        auditRow.request_id !== w7.requestId
+      )
+        uncertainRestore('publication-policy-audit');
+    } else if (byKey !== null) {
+      uncertainRestore('publication-policy-orphan');
+    }
+  }
   // A pruned receipt is ordinary only after its required lifetime. Expiry never erases the originals.
   const committed = Date.parse(end.committed_at);
   if (
@@ -2035,6 +2172,8 @@ function projectRestoreStart(
       sourceBackupId: w7.sourceBackupId,
       sourceManifestDigest: w7.sourceManifestDigest,
       preservationBackupId: w7.preservationBackupId,
+      serverPolicyHeadRevisionId: isRestoreStartV2(w7) ? w7.serverPolicyHeadRevisionId : null,
+      serverPolicyNarrowingDigest: isRestoreStartV2(w7) ? w7.serverPolicyNarrowingDigest : null,
       request: {
         requestId: w7.requestId,
         requestedBy: w7.actor.id,
@@ -2065,6 +2204,8 @@ const WorkspaceRestoreStartCommitSchema = z.strictObject({
   sourceManifestDigest: SealedBackupDigestSchema,
   preservationBackupId: WorkspaceBackupIdSchema,
   preservationManifestDigest: SealedBackupDigestSchema,
+  expectedServerPolicyHeadRevisionId: z.string().min(1),
+  serverPolicyNarrowingDigest: SealedBackupDigestSchema,
 });
 
 const WorkspaceRestorePlacementProofSchema = z.strictObject({
@@ -2106,6 +2247,7 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
   interruptedTurnIds: z.array(z.string().min(1)).default([]),
   vault: WorkspaceRestoreVaultSchema.optional(),
   knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
+  expectedServerPolicyHeadRevisionId: z.string().min(1),
   serverPolicyNarrowing: z
     .strictObject({
       expectedHeadRevisionId: z.string().min(1),
@@ -2334,6 +2476,16 @@ function authorizeRestore(
   return isCurrentWorkspaceRestoreAdministratorInTx(ctx.tx, caller, actor)
     ? administrator
     : { allowed: false as const, refusal: 'deployment_admin_required' as const };
+}
+
+function assertAuthorizeRestoreBeforeCommit(
+  ctx: StorageReadContext,
+  input: { readonly caller: UserStorageCaller; readonly actor: Actor }
+): void {
+  const decision = authorizeRestore(ctx, input);
+  if (!decision.allowed) {
+    throw refusal(decision.refusal, 'workspace-restore-before-commit', 'commit');
+  }
 }
 
 function authorizeRestoreOrCore(
@@ -7965,6 +8117,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               sourceBackupId: z.string().nullable(),
               sourceManifestDigest: SealedBackupDigestSchema.nullable(),
               preservationBackupId: z.string().nullable(),
+              serverPolicyHeadRevisionId: z.string().min(1).nullable(),
+              serverPolicyNarrowingDigest: SealedBackupDigestSchema.nullable(),
               request: WorkspaceRestoreRequestSchema.nullable(),
             })
             .nullable(),
@@ -8000,6 +8154,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               interruptedTurnIds: z.array(z.string().min(1)),
               vault: WorkspaceRestoreVaultSchema.optional(),
               knowledgeSchemaChange: WorkspaceRestoreKnowledgeSchemaChangeSchema.optional(),
+              serverPolicyNarrowing: WorkspaceRestoreServerPolicyNarrowingProofSchema.optional(),
             })
             .nullable(),
           w2: z
@@ -8148,6 +8303,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               ...(w1.vault ? { vault: w1.vault } : {}),
               ...(w1.knowledgeSchemaChange
                 ? { knowledgeSchemaChange: w1.knowledgeSchemaChange }
+                : {}),
+              ...(isRestorePublicationV2(w1)
+                ? { serverPolicyNarrowing: w1.serverPolicyNarrowing }
                 : {}),
             }
           : null,
@@ -8786,9 +8944,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         );
       }
       // Fast metadata-only seal and digest proof on the shared writer (full verification ran on the file worker).
+      const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
       let verifiedSource: { readonly manifestDigest: string };
+      let preservationFailedChecks: readonly string[] = [];
       try {
-        const expectedDeploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
         verifiedSource = verifyServerWorkspaceBackupSealSync({
           bundleDir: resolveDataRootPath(
             dataRoot,
@@ -8821,6 +8980,79 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       const actorUserId = input.caller.userId;
       const restoreInputHash = sha256CanonicalJson(workspaceRestoreCommand(start));
+      try {
+        const preservation = verifyServerWorkspaceBackupSealSync({
+          bundleDir: workspaceBackupDir(dataRoot, start.workspaceId, start.preservationBackupId),
+          expectedWorkspaceId: start.workspaceId,
+          expectedBackupId: start.preservationBackupId,
+          expectedDeploymentId,
+          expectedPurposes: ['preservation'],
+          expectedSourceGeneration: row.active_db_generation,
+          expectedManifestDigest: start.preservationManifestDigest,
+          expectedRequest: {
+            command: 'workspace.backup-restore',
+            actorId: actorUserId,
+            requestId: start.requestId,
+            inputHash: restoreInputHash,
+          },
+          mayBeAsFound: true,
+        });
+        preservationFailedChecks = preservation.manifest.asFound?.failedChecks ?? [];
+      } catch (error) {
+        logRedactedErrorCause('workspace-restore-start-preservation-unverified', error);
+        throw new StorageOperationRefusalError(
+          'recovery_required',
+          {
+            owner: 'Workspace',
+            check: 'workspace-restore-start-preservation-unverified',
+            stage: 'execute',
+          },
+          { cause: error }
+        );
+      }
+      const currentServerPolicyHeadId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (
+        !currentServerPolicyHeadId ||
+        currentServerPolicyHeadId !== start.expectedServerPolicyHeadRevisionId
+      ) {
+        throw refusal('conflict', 'workspace-restore-start-policy-head', 'execute');
+      }
+      const baseServerPolicy = readPolicyRevisionInTx(
+        ctx.tx,
+        { kind: 'server' },
+        currentServerPolicyHeadId
+      );
+      if (!baseServerPolicy) {
+        throw refusal('recovery_required', 'workspace-restore-start-policy-unreadable', 'execute');
+      }
+      const lostPolicyHistory =
+        preservationFailedChecks.includes(DATABASE_CHECK) ||
+        preservationFailedChecks.includes(decisions.name);
+      const lostGatewayHistory =
+        preservationFailedChecks.includes(DATABASE_CHECK) ||
+        preservationFailedChecks.includes(gatewayCopy[0]!.name);
+      const expectedPolicyLoss: PolicyRestoreLoss = {
+        finite: lostPolicyHistory ? [{ kind: 'workspace', workspaceId: start.workspaceId }] : [],
+        writes: lostGatewayHistory ? [{ workspaceId: start.workspaceId }] : [],
+      };
+      const expectedPolicyPlan: PolicyRestorePlan =
+        lostPolicyHistory || lostGatewayHistory
+          ? planPolicyRestoreNarrowing(
+              baseServerPolicy.document,
+              expectedPolicyLoss,
+              start.workspaceId
+            )
+          : { removed: [], blocked: [] };
+      if (expectedPolicyPlan.blocked.length > 0) {
+        throw refusal('conflict', 'workspace-restore-start-policy-blocked', 'execute');
+      }
+      const actualPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+        expectedPolicyLoss,
+        expectedPolicyPlan
+      );
+      if (actualPolicyNarrowingDigest !== start.serverPolicyNarrowingDigest) {
+        throw refusal('conflict', 'workspace-restore-start-policy-plan', 'execute');
+      }
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',
@@ -8837,6 +9069,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         },
         committedAt: ctx.now,
         intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
+          intentVersion: 2 as const,
           object: 'Workspace',
           subjectId: start.workspaceId,
           edgeId: 'W7',
@@ -8853,12 +9086,28 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           sourceManifestDigest: verifiedSource.manifestDigest,
           preservationBackupId: start.preservationBackupId,
           ...(start.acceptDamagedState ? { acceptDamagedState: start.acceptDamagedState } : {}),
+          serverPolicyHeadRevisionId: currentServerPolicyHeadId,
+          serverPolicyNarrowingDigest: actualPolicyNarrowingDigest,
         }),
         decide: () => ({
           authorized: true,
           patch: { updatedAt: ctx.now },
         }),
       });
+    },
+    beforeCommit: (
+      ctx,
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly actor: Actor;
+        readonly start: z.infer<typeof WorkspaceRestoreStartCommitSchema>;
+      }
+    ) => {
+      assertAuthorizeRestoreBeforeCommit(ctx, input);
+      const headId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (!headId || headId !== input.start.expectedServerPolicyHeadRevisionId) {
+        throw refusal('conflict', 'workspace-restore-start-policy-head-commit', 'commit');
+      }
     },
   },
 
@@ -9028,6 +9277,57 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         w7Intent.preservationBackupId !== activate.preservationBackupId
       ) {
         throw refusal('recovery_required', 'workspace-restore-w7-mismatch', 'execute');
+      }
+      if (!isRestoreStartV2(w7Intent)) {
+        throw refusal('recovery_required', 'workspace-restore-w7-version', 'execute');
+      }
+      if (finish) {
+        const expectedFinishResource = `workspace_restore:${activate.restoreOriginalKey}`;
+        const finishAuditRows = ctx.tx.all<{ readonly resource: string | null }>(
+          `SELECT DISTINCT resource
+           FROM audit_events
+           WHERE workspace_id = ?
+             AND action = 'workspace.recovery-finish.request'
+             AND request_id = ?
+             AND json_extract(actor_json, '$.kind') = 'user'
+             AND json_extract(actor_json, '$.id') = ?
+           LIMIT 2`,
+          activate.workspaceId,
+          finish.requestId,
+          caller.userId
+        );
+        if (
+          finishAuditRows.length !== 1 ||
+          finishAuditRows[0]?.resource !== expectedFinishResource
+        ) {
+          throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+        }
+        const finishReceiptKey = storageIdempotencyKey(
+          'workspace.recovery-finish',
+          finish.requestId,
+          { workspaceId: activate.workspaceId, actorId: caller.userId }
+        );
+        const finishReceipt = ctx.tx.get<{
+          readonly input_hash: string;
+          readonly response_id: string;
+        }>(
+          `SELECT input_hash, response_id
+           FROM idempotency_requests
+           WHERE request_key = ?`,
+          finishReceiptKey
+        );
+        const expectedFinishHash = sha256CanonicalJson({
+          workspaceId: activate.workspaceId,
+          restoreOriginalKey: activate.restoreOriginalKey,
+          w7Revision: row.revision,
+        });
+        if (
+          finishReceipt &&
+          (finishReceipt.response_id !== activate.restoreOriginalKey ||
+            finishReceipt.input_hash !== expectedFinishHash)
+        ) {
+          throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+        }
       }
 
       // Verify intact predecessor generation n at P and zero legal holds.
@@ -9235,11 +9535,48 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         writes: lostGatewayHistory ? [{ workspaceId: activate.workspaceId }] : [],
       };
       const requiresServerPolicyNarrowing = lostPolicyHistory || lostGatewayHistory;
+      if (activate.expectedServerPolicyHeadRevisionId !== w7Intent.serverPolicyHeadRevisionId) {
+        throw refusal('conflict', 'workspace-restore-policy-head-changed', 'execute');
+      }
+      const currentServerPolicyHeadId = readPolicyHeadIdInTx(ctx.tx, { kind: 'server' });
+      if (
+        !currentServerPolicyHeadId ||
+        currentServerPolicyHeadId !== w7Intent.serverPolicyHeadRevisionId
+      ) {
+        throw refusal('conflict', 'workspace-restore-policy-head-changed', 'execute');
+      }
+      const baseServerPolicy = readPolicyRevisionInTx(
+        ctx.tx,
+        { kind: 'server' },
+        currentServerPolicyHeadId
+      );
+      if (!baseServerPolicy) {
+        throw refusal('recovery_required', 'workspace-restore-policy-unreadable', 'execute');
+      }
+      const currentPolicyPlan: PolicyRestorePlan = requiresServerPolicyNarrowing
+        ? planPolicyRestoreNarrowing(
+            baseServerPolicy.document,
+            expectedPolicyLoss,
+            activate.workspaceId
+          )
+        : { removed: [], blocked: [] };
+      if (currentPolicyPlan.blocked.length > 0) {
+        throw refusal('conflict', 'workspace-restore-policy-narrowing', 'execute');
+      }
+      const currentPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+        expectedPolicyLoss,
+        currentPolicyPlan
+      );
+      if (currentPolicyNarrowingDigest !== w7Intent.serverPolicyNarrowingDigest) {
+        throw refusal('conflict', 'workspace-restore-policy-plan-changed', 'execute');
+      }
       if (requiresServerPolicyNarrowing) {
         if (
           !activate.serverPolicyNarrowing ||
+          activate.serverPolicyNarrowing.expectedHeadRevisionId !== currentServerPolicyHeadId ||
           activate.serverPolicyNarrowing.plan.blocked.length > 0 ||
-          !isDeepStrictEqual(activate.serverPolicyNarrowing.loss, expectedPolicyLoss)
+          !isDeepStrictEqual(activate.serverPolicyNarrowing.loss, expectedPolicyLoss) ||
+          !isDeepStrictEqual(activate.serverPolicyNarrowing.plan, currentPolicyPlan)
         ) {
           throw refusal('conflict', 'workspace-restore-policy-narrowing', 'execute');
         }
@@ -9281,37 +9618,110 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           authorized: true,
           patch: { activeDbGeneration: activate.generation, updatedAt: ctx.now },
         }),
-        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => ({
-          object: 'Workspace',
-          subjectId: activate.workspaceId,
-          edgeId: 'W1',
-          nextState: 'Active',
-          command: 'workspace.backup-restore',
-          requestId: activate.requestId,
-          actor: { kind: 'user', id: actorUserId },
-          ...(finish
-            ? { finishedBy: { kind: 'user', id: caller.userId, requestId: finish.requestId } }
-            : {}),
-          inputHash: restoreInputHash,
-          fromGeneration: before.active_db_generation,
-          toGeneration: after.active_db_generation,
-          fromRevision: before.revision,
-          toRevision: after.revision,
-          restoreOriginalKey: activate.restoreOriginalKey,
-          w7Revision: before.revision,
-          sourceBackupId: activate.backupId,
-          sourceManifestDigest: activate.sourceManifestDigest,
-          preservationBackupId: activate.preservationBackupId,
-          preservationManifestDigest: activate.preservationManifestDigest,
-          placedInventoryDigest: activate.placedInventoryDigest,
-          placedLiveIno: activate.placementProof.liveIno,
-          placedDbIno: activate.placementProof.dbIno,
-          interruptedTurnIds: [...activate.interruptedTurnIds],
-          ...(activate.vault ? { vault: activate.vault } : {}),
-          ...(activate.knowledgeSchemaChange !== undefined
-            ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
-            : {}),
-        }),
+        intent: (before: RawWorkspaceRegistryRow, after: RawWorkspaceRegistryRow) => {
+          let serverPolicyNarrowingProof: WorkspaceRestoreServerPolicyNarrowingProof;
+          if (requiresServerPolicyNarrowing && activate.serverPolicyNarrowing) {
+            const successorRevisionId = narrowPolicyOnRestoreInTx(ctx.tx, {
+              expectedHeadRevisionId: currentServerPolicyHeadId,
+              loss: expectedPolicyLoss,
+              plan: currentPolicyPlan,
+              restore: {
+                kind: 'workspace',
+                workspaceId: activate.workspaceId,
+                generation: activate.generation,
+                requestedBy: actorUserId,
+                requestId: activate.requestId,
+              },
+              now: ctx.now,
+            });
+            if (currentPolicyPlan.removed.length > 0) {
+              if (!successorRevisionId) {
+                throw refusal(
+                  'recovery_required',
+                  'workspace-restore-policy-successor-missing',
+                  'execute'
+                );
+              }
+              const created = readPolicyRevisionInTx(
+                ctx.tx,
+                { kind: 'server' },
+                successorRevisionId
+              );
+              if (
+                !created ||
+                created.origin !== 'restore-authority-narrowing' ||
+                !created.restore ||
+                !created.auditEventId
+              ) {
+                throw refusal(
+                  'recovery_required',
+                  'workspace-restore-policy-successor-invalid',
+                  'execute'
+                );
+              }
+              serverPolicyNarrowingProof = {
+                outcome: 'narrowed',
+                expectedHeadRevisionId: currentServerPolicyHeadId,
+                successorRevisionId,
+                auditEventId: created.auditEventId,
+                requestKey: created.restore.requestKey,
+                originalInputHash: created.restore.originalInputHash,
+              };
+            } else {
+              if (successorRevisionId !== null) {
+                throw refusal(
+                  'recovery_required',
+                  'workspace-restore-policy-unexpected-successor',
+                  'execute'
+                );
+              }
+              serverPolicyNarrowingProof = {
+                outcome: 'no_op',
+                expectedHeadRevisionId: currentServerPolicyHeadId,
+              };
+            }
+          } else {
+            serverPolicyNarrowingProof = {
+              outcome: 'not_needed',
+              expectedHeadRevisionId: currentServerPolicyHeadId,
+            };
+          }
+          return {
+            intentVersion: 2 as const,
+            object: 'Workspace',
+            subjectId: activate.workspaceId,
+            edgeId: 'W1',
+            nextState: 'Active',
+            command: 'workspace.backup-restore',
+            requestId: activate.requestId,
+            actor: { kind: 'user', id: actorUserId },
+            ...(finish
+              ? { finishedBy: { kind: 'user', id: caller.userId, requestId: finish.requestId } }
+              : {}),
+            inputHash: restoreInputHash,
+            fromGeneration: before.active_db_generation,
+            toGeneration: after.active_db_generation,
+            fromRevision: before.revision,
+            toRevision: after.revision,
+            restoreOriginalKey: activate.restoreOriginalKey,
+            w7Revision: before.revision,
+            sourceBackupId: activate.backupId,
+            sourceManifestDigest: activate.sourceManifestDigest,
+            preservationBackupId: activate.preservationBackupId,
+            preservationManifestDigest: activate.preservationManifestDigest,
+            placedInventoryDigest: activate.placedInventoryDigest,
+            placedLiveIno: activate.placementProof.liveIno,
+            placedDbIno: activate.placementProof.dbIno,
+            interruptedTurnIds: [...activate.interruptedTurnIds],
+            ...(activate.vault ? { vault: activate.vault } : {}),
+            ...(activate.knowledgeSchemaChange !== undefined
+              ? { knowledgeSchemaChange: activate.knowledgeSchemaChange }
+              : {}),
+            serverPolicyHeadRevisionId: currentServerPolicyHeadId,
+            serverPolicyNarrowingDigest: currentPolicyNarrowingDigest,
+            serverPolicyNarrowing: serverPolicyNarrowingProof,
+          };
+        },
         audit: (tx) => {
           appendAuditEvent(
             tx,
@@ -9335,21 +9745,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           );
         },
       });
-      if (requiresServerPolicyNarrowing && activate.serverPolicyNarrowing) {
-        narrowPolicyOnRestoreInTx(ctx.tx, {
-          expectedHeadRevisionId: activate.serverPolicyNarrowing.expectedHeadRevisionId,
-          loss: expectedPolicyLoss,
-          plan: activate.serverPolicyNarrowing.plan,
-          restore: {
-            kind: 'workspace',
-            workspaceId: activate.workspaceId,
-            generation: activate.generation,
-            requestedBy: actorUserId,
-            requestId: activate.requestId,
-          },
-          now: ctx.now,
-        });
+    },
+    beforeCommit: (
+      ctx,
+      input: {
+        readonly caller: UserStorageCaller;
+        readonly actor: Actor;
+        readonly activate: z.infer<typeof WorkspaceRestoreActivateCommitSchema>;
       }
+    ) => {
+      assertAuthorizeRestoreBeforeCommit(ctx, input);
     },
   },
 

@@ -33,6 +33,7 @@ import {
   type WorkspaceRestoreCanonicalChoice,
   workspaceRestoreAccessDigest,
   workspaceRestoreCommand,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -53,7 +54,7 @@ import type {
 import {
   type ReloadRestoredWorkspace,
   type RestoreAdmission,
-  readRestoreServerAuthority,
+  readRestoreServerAuthorityWithHead,
   recheckRestore,
   restorePrincipal,
 } from './workspace-restore-steps.js';
@@ -580,6 +581,8 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
   readonly coverage: WorkspaceRestoreCoverageFacts;
   readonly liveWorkerLossDigest?: string | undefined;
   readonly resets: WorkspaceRestoreResetFacts;
+  readonly serverPolicyHeadRevisionId?: string | null | undefined;
+  readonly serverPolicyNarrowingDigest?: string | null | undefined;
 }): WorkspaceRestoreCanonicalChoice {
   const lossesDigest = `sha256:${sha256CanonicalJson({
     backupConversations: input.backupInventory.conversations,
@@ -617,7 +620,16 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
     ...(input.liveWorkerLossDigest ? { liveWorkerLossDigest: input.liveWorkerLossDigest } : {}),
     unknowns: input.coverage.unknowns,
   })}`;
-  const resetsDigest = `sha256:${sha256CanonicalJson({ resets: input.resets, liveWork: input.liveInventory.inFlightWork })}`;
+  const resetsDigest = `sha256:${sha256CanonicalJson({
+    resets: input.resets,
+    liveWork: input.liveInventory.inFlightWork,
+    ...(input.serverPolicyHeadRevisionId
+      ? { serverPolicyHeadRevisionId: input.serverPolicyHeadRevisionId }
+      : {}),
+    ...(input.serverPolicyNarrowingDigest
+      ? { serverPolicyNarrowingDigest: input.serverPolicyNarrowingDigest }
+      : {}),
+  })}`;
 
   return {
     scope: 'workspace',
@@ -729,6 +741,8 @@ async function compareClosedWorkspace(
 ): Promise<{
   readonly comparison: WorkspaceRestoreComparisonEvidence;
   readonly liveWorkerLossDigest: string | null;
+  readonly serverPolicyHeadRevisionId: string | null;
+  readonly serverPolicyNarrowingDigest: string | null;
 }> {
   requireAdministratorCaller(input.caller);
   try {
@@ -756,13 +770,14 @@ async function compareClosedWorkspace(
       { ...side, generation: effectiveGeneration },
       input.signal
     );
-    const server = await readRestoreServerAuthority(
-      dataRoot,
-      input.caller,
-      record.ownerUserId,
-      read.serverUsers,
-      input.signal
-    );
+    const { authority: server, headRevisionId: serverPolicyHeadRevisionId } =
+      await readRestoreServerAuthorityWithHead(
+        dataRoot,
+        input.caller,
+        record.ownerUserId,
+        read.serverUsers,
+        input.signal
+      );
     let liveWorkerLoss: FileWorkerWorkspaceLoss | undefined;
     let liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'] = {
       status: 'clean',
@@ -873,6 +888,13 @@ async function compareClosedWorkspace(
 
     const gatewayHistoryFamilyName = gatewayCopy[0]!.name;
     const narrowingBlockers: WorkspaceRestoreBlocker[] = [];
+    if (!serverPolicyHeadRevisionId) {
+      narrowingBlockers.push({
+        code: 'access_reference_invalid',
+        message: 'Current Server Policy revision head could not be verified before restore.',
+      });
+    }
+    let serverPolicyNarrowingDigest: string | null = null;
     let authorityNarrowing: NonNullable<WorkspaceRestoreResetFacts['authorityNarrowing']>;
     if (effectiveGeneration === null || liveDamage.status === 'inspection_failed') {
       authorityNarrowing = {
@@ -895,6 +917,10 @@ async function compareClosedWorkspace(
         liveDamage.failedChecks.includes(DATABASE_CHECK) ||
         liveDamage.failedChecks.includes(gatewayHistoryFamilyName);
       if (!lostPolicyHistory && !lostGatewayHistory) {
+        serverPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+          { finite: [], writes: [] },
+          { removed: [], blocked: [] }
+        );
         authorityNarrowing = {
           status: 'not_needed',
           lostPolicyHistory: false,
@@ -927,6 +953,7 @@ async function compareClosedWorkspace(
           loss,
           input.workspaceId
         );
+        serverPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(loss, plan);
         const closedWorkAllowGrantIds = lostPolicyHistory
           ? backup.inventory.capturedLiveWorkAllowGrantIds
           : [];
@@ -1072,6 +1099,8 @@ async function compareClosedWorkspace(
             coverage,
             liveWorkerLossDigest: liveWorkerLoss?.observationDigest,
             resets,
+            serverPolicyHeadRevisionId,
+            serverPolicyNarrowingDigest,
           })
         : null;
 
@@ -1106,7 +1135,12 @@ async function compareClosedWorkspace(
       canRestore: blockers.length === 0 && canonicalChoice !== null,
       blockers,
     };
-    return { comparison, liveWorkerLossDigest: liveWorkerLoss?.observationDigest ?? null };
+    return {
+      comparison,
+      liveWorkerLossDigest: liveWorkerLoss?.observationDigest ?? null,
+      serverPolicyHeadRevisionId,
+      serverPolicyNarrowingDigest,
+    };
   } catch (error) {
     mapBackupWorkerError(error);
   }
@@ -1316,7 +1350,13 @@ function provedDirectAccess(
   predecessor: VerifiedSide,
   secrets: WorkspaceSavedSecrets,
   grants: InspectedRestoreCopy['grants'],
-  admission: { fromGeneration: number; fromRevision: number; inputHash: string }
+  admission: {
+    fromGeneration: number;
+    fromRevision: number;
+    inputHash: string;
+    serverPolicyHeadRevisionId?: string | null | undefined;
+    serverPolicyNarrowingDigest?: string | null | undefined;
+  }
 ): WorkspaceRestoreAttemptInventories['effectiveAccess'] {
   const backup = source.inventory;
   const live = predecessor.inventory;
@@ -1390,6 +1430,8 @@ function provedDirectAccess(
       grants ?? null
     ),
     ...facts,
+    serverPolicyHeadRevisionId: admission.serverPolicyHeadRevisionId,
+    serverPolicyNarrowingDigest: admission.serverPolicyNarrowingDigest,
   });
   const command = workspaceRestoreCommand({
     workspaceId,
@@ -1552,6 +1594,8 @@ export async function inspectWorkspaceRestoreAttemptInventories(
                 fromGeneration: w7.fromGeneration,
                 fromRevision: w7.fromRevision,
                 inputHash: w7.request.inputHash,
+                serverPolicyHeadRevisionId: w7.serverPolicyHeadRevisionId,
+                serverPolicyNarrowingDigest: w7.serverPolicyNarrowingDigest,
               })
             : null,
         vaultChanges:
@@ -1705,7 +1749,12 @@ export async function restoreWorkspaceWithChoice(
     confirmedChoice: input.confirmedChoice,
     replayWithoutSourceBackup: true,
     recomputeChoiceUnderExclusion: async () => {
-      const { comparison: fresh, liveWorkerLossDigest } = await compareClosedWorkspace(dataRoot, {
+      const {
+        comparison: fresh,
+        liveWorkerLossDigest,
+        serverPolicyHeadRevisionId,
+        serverPolicyNarrowingDigest,
+      } = await compareClosedWorkspace(dataRoot, {
         ...restorePrincipal(input),
         recheck: input.recheck,
         workspaceId: input.workspaceId,
@@ -1743,14 +1792,19 @@ export async function restoreWorkspaceWithChoice(
           });
       }
       assertRestoreUnblocked(fresh, false);
-      if (!fresh.canonicalChoice) {
+      if (!fresh.canonicalChoice || !serverPolicyHeadRevisionId || !serverPolicyNarrowingDigest) {
         throw new OperationError(
           'recovery_required',
           'Restore choice cannot be recomputed under writer exclusion because required evidence is missing.',
           409
         );
       }
-      return { choice: fresh.canonicalChoice, liveWorkerLossDigest };
+      return {
+        choice: fresh.canonicalChoice,
+        liveWorkerLossDigest,
+        serverPolicyHeadRevisionId,
+        serverPolicyNarrowingDigest,
+      };
     },
     fileAdmission: input.fileAdmission,
     channelsBlocked: input.channelsBlocked,
