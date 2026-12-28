@@ -298,11 +298,6 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
     const db = new Database(':memory:');
     try {
       applyNativeScopeMigrations(db, 'workspace');
-      // Add S3 §4.4 proof columns for this owner contract proof (added in joined migration).
-      db.exec(`
-        ALTER TABLE capability_calls ADD COLUMN policy_snapshot_id TEXT;
-        ALTER TABLE capability_calls ADD COLUMN admission_decision_id TEXT;
-      `);
       const tx = wrapTx(db);
       const wsId = allocateEntityId('ws');
       const userId = allocateEntityId('usr');
@@ -431,10 +426,6 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
         db.pragma('foreign_keys = ON');
         applyNativeScopeMigrations(db, scope);
         const sqlText = readFileSync(resolve(process.cwd(), file), 'utf8');
-        for (const stmt of sqlText.split('--> statement-breakpoint')) {
-          const trimmed = stmt.trim();
-          if (trimmed.length > 0) db.exec(trimmed);
-        }
 
         if (scope === 'workspace') {
           const tx = wrapTx(db);
