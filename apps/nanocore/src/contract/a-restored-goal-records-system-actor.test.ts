@@ -291,7 +291,7 @@ it('ends open Goals with the closed openkit-restore system actor on offline whol
     '--data-root',
     restoredRoot,
     '--replaces',
-    'none'
+    sourceCore.dataRoot
   );
   expect(restoreResult.code, `openkit-restore output: ${restoreResult.output}`).toBe(0);
 

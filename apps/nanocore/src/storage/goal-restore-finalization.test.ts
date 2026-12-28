@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1248,6 +1248,16 @@ it('isolates terminal cleanup_unresolved as the sole remaining work, refuses wit
       })
     );
   wsDb.close();
+  mkdirSync(join(sourceRoot, 'config'), { recursive: true });
+  writeFileSync(
+    join(sourceRoot, 'config', 'server.jsonc'),
+    `${JSON.stringify({ schemaVersion: 1, mode: 'local', defaults: { defaultAgentId: 'agent_pi' } }, null, 2)}\n`
+  );
+  mkdirSync(join(wsDir, 'config'), { recursive: true });
+  writeFileSync(
+    join(wsDir, 'config', 'workspace.jsonc'),
+    `${JSON.stringify({ schemaVersion: 1, workspace: { name: 'Terminal unresolved' } }, null, 2)}\n`
+  );
 
   const captured = await captureDataRoot({
     dataRoot: sourceRoot,
