@@ -139,6 +139,7 @@ const LogicalModelRouteDiagnosticSchema = z.union([
 /** Closed server reasons why one authored preset entry is not currently serving a tier. */
 export const PresetEntryUnusedReasonSchema = z.enum([
   'provider_not_connected',
+  'provider_temporarily_unavailable',
   'provider_non_official_endpoint',
   'model_not_listed',
   'model_context_unknown',
