@@ -2418,3 +2418,100 @@ test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished th
   expect(recordedCalls).toHaveLength(2);
   await context.close();
 });
+
+test('saves a Workspace secret and creates its grant in Web Vault administration against real Core', async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  recordedCalls.length = 0;
+  stack = await startInProcessCoreAndWeb();
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+
+  const observed: {
+    readonly op: 'vault.secret-create' | 'vault.grant-create';
+    readonly requestId: string | null;
+    readonly hasBodyRequestId: boolean;
+    readonly status: number;
+  }[] = [];
+  for (const op of ['vault.secret-create', 'vault.grant-create'] as const) {
+    await page.route(`**/api/app/operations/${op}`, async (route) => {
+      const request = route.request();
+      const body = request.postDataJSON() as Record<string, unknown>;
+      const response = await route.fetch();
+      observed.push({
+        op,
+        requestId: request.headers()['x-openkit-request-id'] ?? null,
+        hasBodyRequestId: 'requestId' in body,
+        status: response.status(),
+      });
+      await route.fulfill({ response });
+    });
+  }
+
+  await openLoadedView(page, `${stack.webUrl}/settings/vault-admin`);
+  await expect(page.getByRole('heading', { level: 1, name: 'Vault administration' })).toBeVisible();
+
+  const workspaceVaultCard = page
+    .locator('.ok-card')
+    .filter({
+      has: page.getByRole('heading', { level: 2, name: 'Workspace secrets', exact: true }),
+    })
+    .first();
+  await expect(workspaceVaultCard).toBeVisible();
+
+  const secretValue = `ws-vault-${randomUUID()}`;
+  await workspaceVaultCard.getByLabel('Secret kind', { exact: true }).fill('api-key');
+  await workspaceVaultCard.getByLabel('Secret value', { exact: true }).fill(secretValue);
+  await workspaceVaultCard.getByRole('button', { name: 'Add secret', exact: true }).click();
+  const addDialog = page.getByRole('dialog');
+  await expect(addDialog).toBeVisible();
+  expect((await addDialog.textContent())?.includes(secretValue)).toBe(false);
+  await addDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(() => observed.length).toBe(1);
+  expect(observed[0]).toMatchObject({
+    op: 'vault.secret-create',
+    status: 200,
+    hasBodyRequestId: false,
+  });
+
+  await expect(workspaceVaultCard.getByText('api-key · version 1 · active')).toBeVisible();
+  await expect(workspaceVaultCard.getByText('0 active grants')).toBeVisible();
+
+  await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
+  const grantDialog = page.getByRole('dialog');
+  await expect(grantDialog).toBeVisible();
+  await grantDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(() => observed.length).toBe(2);
+  expect(observed[1]).toMatchObject({
+    op: 'vault.grant-create',
+    status: 200,
+    hasBodyRequestId: false,
+  });
+
+  await expect(workspaceVaultCard.getByText('1 active grant')).toBeVisible();
+  expect((await page.locator('body').textContent())?.includes(secretValue)).toBe(false);
+
+  expect(observed).toHaveLength(2);
+  for (const item of observed) {
+    expect(item.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+  }
+  expect(observed[0]?.requestId).not.toBe(observed[1]?.requestId);
+
+  const [references, grants] = await Promise.all([
+    stack.client.operations['vault.reference-list']({ workspaceId: stack.primaryWorkspaceId }),
+    stack.client.operations['vault.grant-list']({ workspaceId: stack.primaryWorkspaceId }),
+  ]);
+  expect(references.items).toHaveLength(1);
+  expect(references.items[0]).toMatchObject({
+    secretKind: 'api-key',
+    currentVersion: 1,
+    status: 'active',
+  });
+  expect(grants.items).toHaveLength(1);
+  expect(grants.items[0]).toMatchObject({
+    vaultReferenceId: references.items[0]!.referenceId,
+    status: 'active',
+  });
+  await context.close();
+});

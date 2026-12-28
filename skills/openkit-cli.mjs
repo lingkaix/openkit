@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
   ApiCallError,
   createCoreClient,
   createRequestId,
   ProtocolValidationError,
 } from '@openkit/core-client';
-import { PROTOCOL_VERSION } from '@openkit/protocol';
+import { PROTOCOL_VERSION, RequestIdSchema } from '@openkit/protocol';
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
 
 import packageMetadata from '../package.json' with { type: 'json' };
@@ -72,6 +73,7 @@ export async function run(argv, env = process.env) {
     operationEntry: undefined,
     requestId: undefined,
     inputRequestId: undefined,
+    sentRequestId: undefined,
     destination: undefined,
     endpoint: undefined,
     explicitEndpoint: Boolean(env.OPENKIT_NANOCORE_URL?.trim()),
@@ -95,8 +97,8 @@ export async function run(argv, env = process.env) {
     );
     return 0;
   } catch (error) {
-    // Keep the submitted Action or mutation input requestId instead of overwriting it with a transport ID.
-    if (error instanceof ApiCallError && error.requestId && !state.inputRequestId) {
+    // Keep the sent mutation or submitted Action requestId instead of overwriting it with a transport ID.
+    if (error instanceof ApiCallError && error.requestId && !state.sentRequestId) {
       state.requestId = error.requestId;
     }
     const failure = classifyFailure(error);
@@ -384,14 +386,14 @@ async function callOperation(operationId, env, state, destination) {
     throw usageFailure();
   }
   const rawInput = await readStdinObject();
-  const input = validateInput(operation, rawInput);
+  const { input, headerRequestId } = validateInput(operation, rawInput);
   if (operation.inputSensitivity.startsWith('secret')) {
-    // The validated User ID and invitation delivery path are public receipts. Keep contact selectors private.
-    let sensitive = input;
+    // The validated User ID, invitation delivery path, and request ID are non-secret receipts. Keep contact selectors and secret values private.
+    let sensitive = { ...input, requestId: undefined };
     if (operationId === 'user.registration-invite')
-      sensitive = { ...input, destination: undefined };
+      sensitive = { ...sensitive, destination: undefined };
     if (operationId === 'user.lookup') {
-      sensitive = { ...input, selector: { ...input.selector, targetUserId: undefined } };
+      sensitive = { ...sensitive, selector: { ...input.selector, targetUserId: undefined } };
     }
     state.secrets.push(...collectSensitiveStrings(sensitive));
   }
@@ -414,12 +416,22 @@ async function callOperation(operationId, env, state, destination) {
   if (credential) {
     state.secrets.push(credential.token);
   }
+  const definition = operation.appOperationId
+    ? OPERATION_DEFINITIONS[operation.appOperationId]
+    : undefined;
   state.inputRequestId =
-    typeof input.requestId === 'string' && input.requestId ? input.requestId : undefined;
+    typeof input.requestId === 'string' && input.requestId ? input.requestId : headerRequestId;
   state.requestId = state.inputRequestId ?? createRequestId();
+  const sendsRequestId =
+    definition?.mutating === true ||
+    (operationId === 'action.read' && Boolean(state.inputRequestId));
+  state.sentRequestId = sendsRequestId ? state.requestId : undefined;
   if (!LONG_WAIT_OPERATIONS.test(operationId)) {
     const client = createClient(endpoint, credential);
-    return operation.handler({ client, credentialStore, endpoint }, input);
+    return operation.handler(
+      { client, credentialStore, endpoint, requestId: state.sentRequestId },
+      input
+    );
   }
 
   // Current KM inputs carry no admitted deadline. Use the finite fallback, not a new input field.
@@ -446,18 +458,55 @@ async function callOperation(operationId, env, state, destination) {
       signal: callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline,
     });
   });
-  return operation.handler({ client, credentialStore, endpoint }, input);
+  return operation.handler(
+    { client, credentialStore, endpoint, requestId: state.sentRequestId },
+    input
+  );
 }
 
 /**
  * Validates input, withholding request-derived issue details for secret operations.
- * Supplies a request id only when the shared schema permits it.
+ * Supplies a request id when the shared schema permits it, and accepts an optional replay
+ * requestId on stdin for mutating JSON operations that carry request identity only in the header.
  *
- * @param {{mutating: boolean, source: string, inputSensitivity: string, inputSchema: {safeParse(value: unknown): {success: boolean, data?: object, error?: {issues: unknown[]}}}}} operation Catalog operation.
+ * @param {{id: string, appOperationId?: string, mutating: boolean, source: string, inputSensitivity: string, inputSchema: {safeParse(value: unknown): {success: boolean, data?: object, error?: {issues: unknown[]}}}}} operation Catalog operation.
  * @param {Record<string, unknown>} rawInput Parsed stdin object.
- * @returns {Record<string, unknown>} Strict validated input.
+ * @returns {{input: Record<string, unknown>, headerRequestId: string | undefined}} Strict validated input and optional header-only request id.
  */
 function validateInput(operation, rawInput) {
+  const definition = operation.appOperationId
+    ? OPERATION_DEFINITIONS[operation.appOperationId]
+    : undefined;
+  const acceptsHeaderRequestId =
+    operation.source !== 'local-only' &&
+    definition?.binding === 'json' &&
+    definition.mutating === true &&
+    !('shape' in definition.inputSchema && 'requestId' in definition.inputSchema.shape);
+  if (acceptsHeaderRequestId && Object.hasOwn(rawInput, 'requestId')) {
+    const parsedRequestId = RequestIdSchema.safeParse(rawInput.requestId);
+    if (!parsedRequestId.success) {
+      if (operation.inputSensitivity.startsWith('secret')) {
+        throw new CliFailure('invalid_input', 'Operation input failed schema validation.', 2);
+      }
+      throw new CliFailure('invalid_input', 'Operation input failed schema validation.', 2, {
+        issues: parsedRequestId.error.issues.map((issue) => ({
+          ...issue,
+          path: ['requestId', ...issue.path],
+        })),
+      });
+    }
+    const { requestId: _headerRequestId, ...rest } = rawInput;
+    const parsedBody = operation.inputSchema.safeParse(rest);
+    if (parsedBody.success) {
+      return { input: parsedBody.data, headerRequestId: parsedRequestId.data };
+    }
+    if (operation.inputSensitivity.startsWith('secret')) {
+      throw new CliFailure('invalid_input', 'Operation input failed schema validation.', 2);
+    }
+    throw new CliFailure('invalid_input', 'Operation input failed schema validation.', 2, {
+      issues: parsedBody.error.issues,
+    });
+  }
   const shouldGenerateRequestId =
     operation.source !== 'local-only' &&
     rawInput.requestId === undefined &&
@@ -467,12 +516,12 @@ function validateInput(operation, rawInput) {
     : rawInput;
   const withGenerated = operation.inputSchema.safeParse(generated);
   if (withGenerated.success) {
-    return withGenerated.data;
+    return { input: withGenerated.data, headerRequestId: undefined };
   }
   const withoutGenerated =
     generated === rawInput ? withGenerated : operation.inputSchema.safeParse(rawInput);
   if (withoutGenerated.success) {
-    return withoutGenerated.data;
+    return { input: withoutGenerated.data, headerRequestId: undefined };
   }
   if (operation.inputSensitivity.startsWith('secret')) {
     throw new CliFailure('invalid_input', 'Operation input failed schema validation.', 2);

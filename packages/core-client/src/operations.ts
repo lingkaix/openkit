@@ -6,6 +6,7 @@ import {
   operationHttpPath,
 } from '@openkit/app-api-schemas';
 import type { z } from 'zod';
+import { ProtocolValidationError } from './errors.js';
 import { createRequestId } from './request-id.js';
 import type { ClientRequestOptions, ClientTransport } from './transport.js';
 
@@ -56,14 +57,47 @@ export function createOperationClient(transport: ClientTransport): OperationClie
       .map(([id, definition]) => [
         id,
         async (value: Record<string, unknown>, options?: OperationRequestOptions) => {
+          const inputRequestId =
+            value && typeof value === 'object'
+              ? (value as Record<string, unknown>).requestId
+              : undefined;
+          if (options?.requestId !== undefined && options.requestId.trim().length === 0) {
+            throw new ProtocolValidationError({
+              path: ['requestId'],
+              code: 'custom',
+              message: 'requestId must not be empty.',
+            });
+          }
+          if (
+            inputRequestId !== undefined &&
+            options?.requestId !== undefined &&
+            inputRequestId !== options.requestId
+          ) {
+            throw new ProtocolValidationError({
+              path: ['requestId'],
+              code: 'custom',
+              message: 'The input names another requestId than the request.',
+            });
+          }
+          const hasBodyRequestId =
+            definition.mutating &&
+            'shape' in definition.inputSchema &&
+            'requestId' in definition.inputSchema.shape;
           const parsed = definition.inputSchema.parse(
-            definition.mutating && 'requestId' in definition.inputSchema.shape
-              ? { ...value, requestId: value.requestId ?? createRequestId() }
+            hasBodyRequestId
+              ? {
+                  ...value,
+                  requestId: inputRequestId ?? options?.requestId ?? createRequestId(),
+                }
               : value
           );
-          const { requestId = options?.requestId, ...body } = parsed as typeof parsed & {
+          const { requestId: parsedRequestId, ...body } = parsed as typeof parsed & {
             requestId?: string;
           };
+          const requestId =
+            parsedRequestId ??
+            options?.requestId ??
+            (definition.mutating ? createRequestId() : undefined);
           if (id === 'workspace.backup-download')
             return transport.getStream(
               operationHttpPath(id),
