@@ -14,15 +14,13 @@ import {
   InlineAlert,
   Page,
   PageHeader,
+  Picker,
   Skeleton,
   StatusLight,
   Switch,
 } from '../../primitives';
-import {
-  applyConfirmedAgentConnectors,
-  isConnectorAvailableForWorkers,
-  parseAgentConnectorSelection,
-} from './agent-connectors';
+import { applyConfirmedAgentConnectors, parseAgentConnectorSelection } from './agent-connectors';
+import { useCurrentWorkspaceId, useWorkspaces } from './data';
 import { useFileDraft } from './file-draft';
 
 type RuntimeConfigFileList = Awaited<ReturnType<CoreClient['operations']['runtime.file-list']>>;
@@ -96,6 +94,11 @@ export function ConfigurationScreen() {
   }
   const applyConfiguration = useMutation({
     mutationFn: () => client.operations['runtime.reload']({ dryRun: false, mode: 'safe' }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ['settings', 'configuration', 'connector-worker-check'],
+      });
+    },
   });
   const cannotApply = !listed || dirty || editor.blocked || applyConfiguration.isPending;
   const tree = useMemo(() => buildConfigTree(files.data?.files ?? []), [files.data?.files]);
@@ -293,7 +296,9 @@ export function ConfigurationScreen() {
               {selectedFile?.kind === 'agent' && current && !isAdminDenied(file.error) ? (
                 <AgentConnectorsCard
                   fileId={selectedFile.id}
+                  savedContent={current.base.content}
                   draft={draft}
+                  dirty={dirty}
                   disabled={editor.blocked || saveFile.isPending}
                   onConfirm={(nextContent) => {
                     editor.edit(nextContent);
@@ -319,17 +324,26 @@ export function ConfigurationScreen() {
 /** Explicit outside-system setup for one Base Agent document without silently rewriting unmarked lists. */
 function AgentConnectorsCard({
   fileId,
+  savedContent,
   draft,
+  dirty,
   disabled,
   onConfirm,
 }: {
   fileId: string;
+  savedContent: string;
   draft: string;
+  dirty: boolean;
   disabled: boolean;
   onConfirm: (nextContent: string) => void;
 }) {
   const client = useCoreClient();
+  const currentWorkspaceId = useCurrentWorkspaceId();
+  const workspacesQuery = useWorkspaces();
+  const [explicitWorkspaceId, setExplicitWorkspaceId] = useState<string | null>(null);
   const parsed = useMemo(() => parseAgentConnectorSelection(draft), [draft]);
+  const savedParsed = useMemo(() => parseAgentConnectorSelection(savedContent), [savedContent]);
+  const activeAgentId = savedParsed.agentId ?? parsed.agentId;
   const parsedKey = `${fileId}:${parsed.connectors.join(',')}:${parsed.confirmed}`;
   const [selectionState, setSelectionState] = useState<{
     key: string;
@@ -337,41 +351,80 @@ function AgentConnectorsCard({
   }>(() => ({ key: parsedKey, ids: parsed.connectors }));
   const chosenIds = selectionState.key === parsedKey ? selectionState.ids : parsed.connectors;
 
+  const workspaceChoices = useMemo(
+    () =>
+      (workspacesQuery.data ?? [])
+        .filter((workspace) => workspace.status === 'active')
+        .map((workspace) => ({ id: workspace.id, label: workspace.name })),
+    [workspacesQuery.data]
+  );
+  const checkWorkspaceId =
+    explicitWorkspaceId && workspaceChoices.some((choice) => choice.id === explicitWorkspaceId)
+      ? explicitWorkspaceId
+      : currentWorkspaceId && workspaceChoices.some((choice) => choice.id === currentWorkspaceId)
+        ? currentWorkspaceId
+        : (workspaceChoices[0]?.id ?? null);
+  const selectedWorkspaceLabel =
+    workspaceChoices.find((choice) => choice.id === checkWorkspaceId)?.label ?? checkWorkspaceId;
+
   const connectorsQuery = useQuery({
     queryKey: ['settings', 'configuration', 'server-connectors'],
-    queryFn: async () => {
-      const listConnectors = client.operations['administration.connector-list'];
-      if (typeof listConnectors !== 'function') {
-        throw new Error('Server connector list is unavailable.');
-      }
-      return listConnectors({});
-    },
+    queryFn: () => client.operations['administration.connector-list']({}),
+    gcTime: 0,
+    retry: false,
+  });
+
+  const workerCheckQuery = useQuery({
+    queryKey: [
+      'settings',
+      'configuration',
+      'connector-worker-check',
+      checkWorkspaceId,
+      activeAgentId,
+    ],
+    queryFn: () =>
+      client.operations['administration.connector-worker-check']({
+        workspaceId: checkWorkspaceId as string,
+        agentId: activeAgentId as string,
+      }),
+    enabled: Boolean(checkWorkspaceId && activeAgentId),
     gcTime: 0,
     retry: false,
   });
 
   const agentName = parsed.agentLabel ?? fileId;
   const catalogEntries = connectorsQuery.data?.entries ?? [];
-  const availableForWorkers = useMemo(() => {
-    const ids = new Set<string>();
-    for (const entry of catalogEntries) {
-      if (isConnectorAvailableForWorkers(entry)) ids.add(entry.id);
+  const workerUsability = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const selection of workerCheckQuery.data?.selections ?? []) {
+      map.set(selection.entryId, selection.usable);
     }
-    return ids;
-  }, [catalogEntries]);
+    return map;
+  }, [workerCheckQuery.data?.selections]);
 
   const selectableIds = useMemo(() => {
     const ids = new Set<string>();
     for (const entry of catalogEntries) {
       if (!entry.removed) ids.add(entry.id);
     }
+    for (const selection of workerCheckQuery.data?.selections ?? []) ids.add(selection.entryId);
     for (const id of chosenIds) ids.add(id);
     return [...ids];
-  }, [catalogEntries, chosenIds]);
+  }, [catalogEntries, workerCheckQuery.data?.selections, chosenIds]);
 
-  const unavailableChosen = connectorsQuery.isSuccess
-    ? chosenIds.filter((id) => !availableForWorkers.has(id))
+  const unavailableActive = workerCheckQuery.isSuccess
+    ? workerCheckQuery.data.selections
+        .filter((selection) => !selection.usable)
+        .map((selection) => selection.entryId)
     : [];
+  const workerCheckNotLoaded =
+    workerCheckQuery.error instanceof ApiCallError && workerCheckQuery.error.status === 404;
+  const workerCheckChanged =
+    workerCheckQuery.error instanceof ApiCallError &&
+    workerCheckQuery.error.code === 'configuration_changed';
+  const hasUncheckedSelections =
+    workerCheckQuery.isSuccess &&
+    (dirty || !parsed.confirmed || chosenIds.some((id) => !workerUsability.has(id)));
 
   function toggleConnector(id: string, selected: boolean) {
     const next = selected
@@ -407,6 +460,58 @@ function AgentConnectorsCard({
         />
       ) : null}
 
+      {workspaceChoices.length > 0 ? (
+        <div className="flex flex-wrap items-end gap-2">
+          <Picker
+            label="Workspace to check"
+            selectedKey={checkWorkspaceId ?? ''}
+            onSelectionChange={(key) => {
+              if (key !== null) setExplicitWorkspaceId(String(key));
+            }}
+            items={workspaceChoices}
+          />
+          {activeAgentId && checkWorkspaceId ? (
+            <ActionButton
+              isQuiet
+              size="sm"
+              isDisabled={workerCheckQuery.isFetching}
+              onPress={() => void workerCheckQuery.refetch()}
+            >
+              Check availability
+            </ActionButton>
+          ) : null}
+        </div>
+      ) : workspacesQuery.isError ? (
+        <InlineAlert
+          message="Couldn’t load Workspaces to check Worker availability."
+          onRetry={() => void workspacesQuery.refetch()}
+        />
+      ) : workspacesQuery.isSuccess ? (
+        <p className="text-xs text-fg-muted">
+          Create a Workspace to check which outside systems are available to Workers.
+        </p>
+      ) : null}
+
+      {!connectorsQuery.isError && workerCheckQuery.isError ? (
+        workerCheckNotLoaded ? (
+          <InlineAlert
+            variant="notice"
+            message="Save and apply this Agent configuration to check which outside systems are available to Workers."
+          />
+        ) : workerCheckChanged ? (
+          <InlineAlert
+            variant="notice"
+            message="Agent setup changed while checking. Check again."
+            onRetry={() => void workerCheckQuery.refetch()}
+          />
+        ) : (
+          <InlineAlert
+            message="We couldn’t check which systems are available. Your selection hasn’t changed."
+            onRetry={() => void workerCheckQuery.refetch()}
+          />
+        )
+      ) : null}
+
       {!parsed.parseable ? (
         <InlineAlert message="Fix JSONC syntax errors in this Agent file before confirming outside systems." />
       ) : connectorsQuery.isLoading ? (
@@ -425,7 +530,9 @@ function AgentConnectorsCard({
               <legend className="text-xs font-bold text-fg-strong">Choose systems</legend>
               {selectableIds.map((id) => {
                 const selected = chosenIds.includes(id);
-                const workerReady = availableForWorkers.has(id);
+                const checkedUsable = workerCheckQuery.isSuccess
+                  ? workerUsability.get(id)
+                  : undefined;
                 return (
                   <div key={id} className="flex flex-wrap items-center justify-between gap-2">
                     <Switch
@@ -435,9 +542,19 @@ function AgentConnectorsCard({
                     >
                       {id}
                     </Switch>
-                    <StatusLight tone={workerReady ? 'positive' : 'notice'} size="sm">
-                      {workerReady ? 'Available to Workers' : 'Unavailable to Workers'}
-                    </StatusLight>
+                    {checkedUsable === true ? (
+                      <StatusLight tone="positive" size="sm">
+                        Available to Workers
+                      </StatusLight>
+                    ) : checkedUsable === false ? (
+                      <StatusLight tone="notice" size="sm">
+                        Unavailable to Workers
+                      </StatusLight>
+                    ) : selected && workerCheckQuery.isSuccess ? (
+                      <StatusLight tone="neutral" size="sm">
+                        Not active yet
+                      </StatusLight>
+                    ) : null}
                   </div>
                 );
               })}
@@ -448,13 +565,19 @@ function AgentConnectorsCard({
             <p className="text-xs text-fg-muted">No systems selected.</p>
           ) : null}
 
-          {unavailableChosen.map((id) => (
+          {unavailableActive.map((id) => (
             <InlineAlert
               key={id}
               variant="notice"
-              message={`${id} is unavailable to Workers. Choose another system or remove it before starting ${agentName}.`}
+              message={`${id} is unavailable to Workers${selectedWorkspaceLabel ? ` in ${selectedWorkspaceLabel}` : ''}. Choose another system or remove it before starting ${agentName}.`}
             />
           ))}
+
+          {hasUncheckedSelections ? (
+            <p className="text-xs text-fg-muted">
+              Save and apply configuration to check updated selections for Workers.
+            </p>
+          ) : null}
 
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" size="sm" isDisabled={disabled} onPress={confirmSelection}>

@@ -230,7 +230,7 @@ describe('approval preview fields', () => {
       action: {
         requestId: 'req_typed_1',
         turnId: 'tu_2',
-        actor: { kind: 'agent', id: 'worker_ops' },
+        actor: { kind: 'agent', id: 'worker_ops', responsibleUserId: 'usr_alex' },
         representedPerson: 'usr_alex',
         requiredApprover: { kind: 'responsible-person-or-admin', responsibleUserId: 'usr_alex' },
         key: {
@@ -252,7 +252,7 @@ describe('approval preview fields', () => {
         conditionalWrite: { kind: 'header', name: 'If-Match', inputField: 'ifMatch' },
         consequence: 'OpenKit cannot undo this change.',
       },
-    } as Parameters<typeof plainApprovalEffect>[0]);
+    });
     expect(typedEffect).not.toBeNull();
     render(<ApprovalDetails effect={typedEffect!} />);
     const region = screen.getByRole('region', { name: 'Complete exact effect' });
@@ -266,13 +266,12 @@ describe('approval preview fields', () => {
     expect(fieldValue(region, 'Request ID')).toHaveTextContent('req_typed_1');
 
     // Malformed typed action arm must fail closed so Approve stays disabled.
-    expect(
-      plainApprovalEffect({
-        status: 'available',
-        summary: 'Broken',
-        detail: '{}',
-        action: { requestId: 'req_bad', effect: 'write' },
-      } as Parameters<typeof plainApprovalEffect>[0])
-    ).toBeNull();
+    const malformed: unknown = {
+      status: 'available',
+      summary: 'Broken',
+      detail: '{}',
+      action: { requestId: 'req_bad', effect: 'write' },
+    };
+    expect(plainApprovalEffect(malformed as Parameters<typeof plainApprovalEffect>[0])).toBeNull();
   });
 });

@@ -156,16 +156,13 @@ type TypedActionPreview = {
   consequence: string;
 };
 
-type ApprovalEffectWithOptionalAction = ApprovalEffectPreview & { action?: unknown };
-
 /** Projects only the authorized effect. Invalid or excessively nested detail cannot support a grant. */
 export function plainApprovalEffect(
   effect: ApprovalEffectPreview | null | undefined
 ): PlainApprovalEffect | null {
   if (effect?.status !== 'available') return null;
-  const typedActionRaw = (effect as ApprovalEffectWithOptionalAction).action;
-  if (typedActionRaw !== undefined) {
-    const typed = parseTypedActionPreview(typedActionRaw);
+  if (effect.action !== undefined) {
+    const typed = parseTypedActionPreview(effect.action);
     if (!typed) return null;
     return buildActionApprovalEffect(effect.summary, typed);
   }
@@ -303,14 +300,18 @@ function parseTypedActionPreview(raw: unknown): TypedActionPreview | null {
       !item.place ||
       typeof item.name !== 'string' ||
       !item.name ||
-      !['string', 'number', 'boolean'].includes(typeof item.value)
+      !(
+        typeof item.value === 'string' ||
+        typeof item.value === 'number' ||
+        typeof item.value === 'boolean'
+      )
     ) {
       return null;
     }
     constants.push({
       place: item.place,
       name: item.name,
-      value: item.value as string | number | boolean,
+      value: item.value,
     });
   }
   return {

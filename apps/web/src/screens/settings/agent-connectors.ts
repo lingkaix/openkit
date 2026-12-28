@@ -1,15 +1,12 @@
-import type { OperationOutput } from '@openkit/app-api-schemas';
 import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
 
 /** Required feature flag proving an administrator explicitly confirmed an Agent's connector list. */
 export const AGENT_CONNECTORS_FEATURE = 'openkit.agent-connectors.v1';
 
-export type ServerConnectorListEntry =
-  OperationOutput<'administration.connector-list'>['entries'][number];
-
 /** Non-destructive view of an Agent JSONC document's connector selection state. */
 export interface ParsedAgentConnectors {
   readonly parseable: boolean;
+  readonly agentId: string | null;
   readonly agentLabel: string | null;
   readonly hasConnectorsField: boolean;
   readonly connectors: readonly string[];
@@ -46,6 +43,7 @@ export function parseAgentConnectorSelection(content: string): ParsedAgentConnec
   if (!doc) {
     return {
       parseable: false,
+      agentId: null,
       agentLabel: null,
       hasConnectorsField: false,
       connectors: [],
@@ -59,9 +57,10 @@ export function parseAgentConnectorSelection(content: string): ParsedAgentConnec
   const requiredFeatures = distinctStrings(doc.requiredFeatures);
   const confirmed = requiredFeatures.includes(AGENT_CONNECTORS_FEATURE);
   const displayName = typeof doc.displayName === 'string' && doc.displayName.trim();
-  const id = typeof doc.id === 'string' && doc.id.trim();
+  const id = typeof doc.id === 'string' && doc.id.trim() ? doc.id.trim() : null;
   return {
     parseable: true,
+    agentId: id,
     agentLabel: displayName || id || null,
     hasConnectorsField,
     connectors,
@@ -96,15 +95,4 @@ export function applyConfirmedAgentConnectors(
   });
   updated = applyEdits(updated, featuresEdits);
   return updated;
-}
-
-/** True when a Server catalog entry is active and explicitly enabled for Workers. */
-export function isConnectorAvailableForWorkers(entry: ServerConnectorListEntry): boolean {
-  if (entry.removed || !entry.binding?.enabled) return false;
-  const connection = entry.binding.connection;
-  return (
-    'kind' in connection &&
-    connection.kind === 'http-openapi' &&
-    connection.audiences.workers === true
-  );
 }

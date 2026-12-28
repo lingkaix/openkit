@@ -135,7 +135,9 @@ function makeClient(
       }),
       'audit.workspace-list': vi.fn().mockResolvedValue({
         workspaceId: WORKSPACE_ID,
+        actionLinks: [],
         auditEvents: [DENIED_AUDIT_EVENT],
+        nextCursor: null,
       }),
       'permission.workspace-list': vi.fn().mockResolvedValue({
         workspaceId: WORKSPACE_ID,
@@ -279,7 +281,7 @@ describe('Usage & audit summaries and long lists (P8)', () => {
               operation: 'action.call',
               threadId: THREAD_ID,
               turnId: 'tu_action_1',
-              actor: { kind: 'agent', id: 'worker_ops' },
+              actor: { kind: 'agent', id: 'worker_ops', responsibleUserId: 'usr_alex' },
               representedPerson: 'usr_alex',
               pin: {
                 key: {

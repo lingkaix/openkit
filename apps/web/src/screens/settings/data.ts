@@ -557,7 +557,7 @@ export function projectUsageAndAudit(
       threadId: recordedId(record.threadId),
       turnId: recordedId(record.turnId),
     })),
-    ...projectAuditAndDecisions(audit, decisions, { includeActionLinks: true }),
+    ...projectAuditAndDecisions(audit, decisions, audit.actionLinks),
   };
 }
 
@@ -597,7 +597,7 @@ function recordedId(value: unknown): string | null {
  * Whitelists and redacts recorded audit identity, lineage and decision metadata before query caching.
  * @param audit Server or Workspace audit response.
  * @param decisions Server or Workspace permission response.
- * @param options Whether to project Workspace-only typed `actionLinks`.
+ * @param actionLinks Typed Workspace-only Action links from `audit.workspace-list`, omitted for Server audit.
  * @returns Only fields displayed by the read-only evidence rows.
  */
 function projectAuditAndDecisions(
@@ -610,13 +610,10 @@ function projectAuditAndDecisions(
       createdAt?: string;
     }[];
   },
-  options: { includeActionLinks?: boolean } = {}
+  actionLinks?: Awaited<ReturnType<CoreClient['operations']['audit.workspace-list']>>['actionLinks']
 ): Pick<UsageAndAuditProjection, 'auditEvents' | 'permissionDecisions'> {
   const survivingEventIds = new Set(audit.auditEvents.map((event) => event.id));
-  const rawLinks = options.includeActionLinks
-    ? (audit as { actionLinks?: unknown }).actionLinks
-    : undefined;
-  const actionLinksByEventId = projectActionLinks(rawLinks, survivingEventIds);
+  const actionLinksByEventId = projectActionLinks(actionLinks, survivingEventIds);
   return {
     auditEvents: audit.auditEvents.map((event) => {
       const actionLink = event.workspaceId ? actionLinksByEventId.get(event.id) : undefined;
