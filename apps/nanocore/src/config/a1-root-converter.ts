@@ -34,11 +34,20 @@ import {
   proposeSkillCandidateInTx,
   supplyCatalogKindDescriptor,
 } from '../catalog/supply-catalog-sql.js';
-import { openAppDbReadOnly, readVerifiedAppDefinition } from '../generative-kernel/app-db.js';
 import {
-  type AppMetadataRow,
+  type ConvertLightAppSqliteForA1Fn,
+  type ConvertLightAppSqliteInput,
+  type ConvertLightAppSqliteResult,
+  convertLightAppSqliteForA1,
+} from '../generative-kernel/app-database.js';
+import {
+  openAppDbReadOnly,
+  readVerifiedAppDefinition,
+  readVerifiedAppDefinitionSchema,
+} from '../generative-kernel/app-db.js';
+import {
   METADATA_SQL,
-  parseSchema,
+  type RawAppMetadataRow,
   verifyMetadata,
 } from '../generative-kernel/app-model.js';
 import {
@@ -100,46 +109,12 @@ const PriorLightAppSnapshotV1Schema = z.object({
 /** Retained Light App snapshot metadata matching `StoredLightAppSnapshotV1Schema` (A-GEN-20/21). */
 export type RetainedLightAppSnapshotMetadata = z.output<typeof PriorLightAppSnapshotV1Schema>;
 
-/**
- * Shared S2 <-> S3 stopped Light App SQLite conversion input (S2 §§5.4–5.5, A-GEN-20/21).
- *
- * Matches S3's frozen `convertLightAppSqliteForA1` export in `generative-kernel/app-database.ts`
- * (frozen at `0d12a07f2ddd`, integrated at `c647db4baf`, blob `f93b9819f680`) directly with zero
- * adapter layer. S2 invokes it strictly on private staged copies (live App DB and every
- * historic/pre-change snapshot) after verifying original seals, definitions, and protecting
- * originals in `recoveryCopyRoot`.
- */
-export interface ConvertLightAppSqliteInput {
-  readonly workspaceId: string;
-  readonly appId: string;
-  /** Staged SQLite file path to convert in place (private candidate staging only). */
-  readonly sqlitePath: string;
-  /** Directory of the staged Light App containing `definitions/<sha256>.json`. */
-  readonly appRoot: string;
-  /** Whether this staged file is the live app database or a retained snapshot copy. */
-  readonly role: 'live' | 'snapshot';
-  /** Snapshot UUID when `role === 'snapshot'`, otherwise `null`. */
-  readonly snapshotId: string | null;
-  /** Verified retained definition JSON bytes (`sha256:` matches `expectedDefinitionVersion`). */
-  readonly definitionJson: string;
-  /** Expected `sha256:<64hex>` definition digest from snapshot metadata or live `app_metadata`. */
-  readonly expectedDefinitionVersion: string;
-  /** Target `kernel_format_version` (current `LIGHT_APP_KERNEL_FORMAT_VERSION` = 1). */
-  readonly targetKernelFormatVersion: number;
-}
-
-/** Shared result contract returned by S3's `convertLightAppSqliteForA1` for resealing and verification. */
-export interface ConvertLightAppSqliteResult {
-  readonly appRevision: number;
-  readonly schemaRevision: number;
-  readonly definitionVersion: string;
-  readonly kernelFormatVersion: number;
-}
-
-/** Shared S2 <-> S3 stopped Light App SQLite conversion callback signature. */
-export type ConvertLightAppSqliteForA1Fn = (
-  input: ConvertLightAppSqliteInput
-) => ConvertLightAppSqliteResult;
+/** Re-exported S3-owned stopped Light App SQLite conversion contract (frozen at `0d12a07f2ddd`). */
+export type {
+  ConvertLightAppSqliteForA1Fn,
+  ConvertLightAppSqliteInput,
+  ConvertLightAppSqliteResult,
+};
 
 /** Conversion evidence binding an original Light App snapshot digest to its resealed counterpart. */
 export interface ResealedLightAppSnapshotProof {
@@ -206,10 +181,10 @@ export interface ConvertA1DataRootOptions {
   readonly targetAppKernelFormatVersion?: number | undefined;
   /**
    * Light App owner conversion hook (`S3` `convertLightAppSqliteForA1`).
-   * Required whenever any Workspace in `sourceRoot` has a populated Light App; omitted only for
-   * non-App Data Roots.
+   * Defaults to S3's concrete `convertLightAppSqliteForA1`; pass `null` only to test fail-closed
+   * refusal when no App converter is supplied for populated Light Apps.
    */
-  readonly convertLightAppSqlite?: ConvertLightAppSqliteForA1Fn | undefined;
+  readonly convertLightAppSqlite?: ConvertLightAppSqliteForA1Fn | null | undefined;
   /**
    * Optional override for automatic pre-change snapshot publishing; defaults to the real
    * production `publishPreChangeLightAppSnapshot` (which always runs for every populated App).
@@ -330,17 +305,48 @@ export function verifyFrozenA1Source(options: {
   return { deploymentId: layout.deploymentId };
 }
 
-/** Verifies a pre-change Light App database read-only (accepting prior kernelFormatVersion >= 1). */
+/** Core pre-change `app_metadata` identity columns common to both pre-0004 and post-0004 DBs. */
+interface PriorAppMetadataRow {
+  readonly appId: string;
+  readonly workspaceId: string;
+  readonly appRevision: number;
+  readonly schemaRevision: number;
+  readonly schemaDigest: string;
+  readonly lifecycle: string;
+  readonly kernelFormatVersion: number;
+  readonly title?: string | undefined;
+  readonly purpose?: string | undefined;
+  readonly schemaJson?: string | undefined;
+}
+
+/** Verifies a pre-change Light App database read-only (supporting both pre-0004 and already-0004 schemas). */
 function inspectPriorLightAppDb(
   dbPath: string,
   appRoot: string,
   workspaceId: string,
   appId: string
-): { readonly metadata: AppMetadataRow; readonly definitionJson: string } {
+): { readonly metadata: PriorAppMetadataRow; readonly definitionJson: string } {
   const db = openAppDbReadOnly(dbPath);
   try {
     assertSnapshotRelations(db);
-    const rows = db.prepare<[], AppMetadataRow>(METADATA_SQL).all();
+    const columns = new Set(
+      (db.pragma('table_info(app_metadata)') as Array<{ readonly name: string }>).map(
+        (col) => col.name
+      )
+    );
+    const hasLegacySchemaJson = columns.has('schema_json');
+    const selectSql = hasLegacySchemaJson
+      ? `SELECT app_id AS appId, workspace_id AS workspaceId, title, purpose,
+                app_revision AS appRevision, schema_revision AS schemaRevision,
+                schema_digest AS schemaDigest, schema_json AS schemaJson,
+                lifecycle, kernel_format_version AS kernelFormatVersion
+         FROM app_metadata`
+      : `SELECT app_id AS appId, workspace_id AS workspaceId,
+                app_revision AS appRevision, schema_revision AS schemaRevision,
+                schema_digest AS schemaDigest,
+                lifecycle, kernel_format_version AS kernelFormatVersion
+         FROM app_metadata`;
+    const rows = db.prepare<[], PriorAppMetadataRow>(selectSql).all();
     const row = rows[0];
     if (
       rows.length !== 1 ||
@@ -354,7 +360,9 @@ function inspectPriorLightAppDb(
       !Number.isSafeInteger(row.schemaRevision) ||
       row.schemaRevision < 1 ||
       !['active', 'retired'].includes(row.lifecycle) ||
-      row.schemaDigest !== `sha256:${sha256Hex(row.schemaJson)}`
+      (hasLegacySchemaJson &&
+        (typeof row.schemaJson !== 'string' ||
+          row.schemaDigest !== `sha256:${sha256Hex(row.schemaJson)}`))
     ) {
       throw new OperationError(
         'damaged_app_source',
@@ -362,12 +370,12 @@ function inspectPriorLightAppDb(
         409
       );
     }
-    const schema = parseSchema(row);
+    const defBytes = readVerifiedAppDefinition(appRoot, row.schemaDigest);
+    const schema = readVerifiedAppDefinitionSchema(appRoot, row.schemaDigest);
     if (
       schema.appId !== appId ||
       schema.schemaRevision !== row.schemaRevision ||
-      schema.title !== row.title ||
-      schema.purpose !== row.purpose
+      (hasLegacySchemaJson && (schema.title !== row.title || schema.purpose !== row.purpose))
     ) {
       throw new OperationError(
         'damaged_app_definition',
@@ -375,7 +383,6 @@ function inspectPriorLightAppDb(
         409
       );
     }
-    const defBytes = readVerifiedAppDefinition(appRoot, row.schemaDigest);
     return { metadata: row, definitionJson: defBytes.toString('utf8') };
   } finally {
     db.close();
@@ -597,7 +604,7 @@ export function verifyConvertedLightAppSnapshotWithRollbackReader(args: {
   try {
     assertSnapshotRelations(candidateDb);
     const saved = verifyMetadata(
-      candidateDb.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      candidateDb.prepare<[], RawAppMetadataRow>(METADATA_SQL).all(),
       args.candidateAppDir,
       args.workspaceId,
       args.appId
@@ -647,7 +654,7 @@ function verifyConvertedLiveLightApp(args: {
   try {
     assertSnapshotRelations(db);
     const saved = verifyMetadata(
-      db.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      db.prepare<[], RawAppMetadataRow>(METADATA_SQL).all(),
       args.candidateAppDir,
       args.workspaceId,
       args.appId
@@ -1330,7 +1337,12 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
     candidateRoot: options.candidateRoot,
   });
 
-  if (hasPopulatedLightApps(options.sourceRoot) && !options.convertLightAppSqlite) {
+  const appConverter =
+    options.convertLightAppSqlite === undefined
+      ? convertLightAppSqliteForA1
+      : options.convertLightAppSqlite;
+
+  if (hasPopulatedLightApps(options.sourceRoot) && !appConverter) {
     throw new OperationError(
       'missing_app_converter',
       'Refusing a1 conversion: populated Light Apps are present but convertLightAppSqlite is not configured.',
@@ -1858,7 +1870,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         for (const appId of readdirSync(lightAppsDir).sort()) {
           const srcAppDir = join(lightAppsDir, appId);
           if (!statSync(srcAppDir).isDirectory()) continue;
-          if (!options.convertLightAppSqlite) {
+          if (!appConverter) {
             throw new OperationError(
               'missing_app_converter',
               `Refusing a1 conversion for Light App "${appId}": convertLightAppSqlite is required.`,
@@ -1881,7 +1893,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
             targetKernelFormatVersion:
               options.targetAppKernelFormatVersion ?? LIGHT_APP_KERNEL_FORMAT_VERSION,
             publishPreChangeAppSnapshot: options.publishPreChangeAppSnapshot,
-            convertLightAppSqlite: options.convertLightAppSqlite,
+            convertLightAppSqlite: appConverter,
             verifyConvertedSnapshotRollback: options.verifyConvertedSnapshotRollback,
           });
           convertedLightApps.push(appProof);
