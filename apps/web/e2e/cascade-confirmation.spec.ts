@@ -32,7 +32,6 @@ test('a person sees what the cancel of a Goal affects before they confirm it, on
     threadId: createdGoal.goal.threadId,
     goalId: createdGoal.goal.goalId,
     description: 'Check the guide on a phone',
-    priority: 1,
   });
 
   await page.setViewportSize({ width: 1280, height: 800 });

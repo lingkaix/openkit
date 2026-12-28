@@ -20,6 +20,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { workerDelegation } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
@@ -576,7 +577,19 @@ it('refuses a busy tell by a Worker and a Goal Coordinator without storing it (A
       coordinatorCode = JSON.stringify(result).includes('thread_busy') ? 'thread_busy' : 'other';
       return { text: 'Finished.' };
     };
-    ok(await core.call('goal.create', { workspaceId, intent: 'Write one file.' }, owner.session));
+    const requestId = randomUUID();
+    ok(
+      await core.call(
+        'goal.create',
+        {
+          workspaceId,
+          intent: 'Write one file.',
+          delegation: workerDelegation(workspaceId, `g_${requestId}`),
+        },
+        owner.session,
+        requestId
+      )
+    );
     await expect.poll(() => coordinatorCode, { timeout: 15000 }).toBeDefined();
     expect([
       workerResult.code,
