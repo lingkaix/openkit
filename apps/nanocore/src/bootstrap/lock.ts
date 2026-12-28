@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname } from 'node:path';
-import { readCanonicalTextFile } from '@openkit/storage';
+import { ensureCanonicalDirectory, readCanonicalTextFile } from '@openkit/storage';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 
 const LOCK_FILE_NAME = 'nanocore.lock';
@@ -48,6 +48,10 @@ export interface DataRootLock {
 
 const liveDataRootLocks = new WeakMap<DataRootLock, (path: string) => (() => void) | null>();
 const dataRootLockRebinds = new WeakMap<DataRootLock, (dataRoot: string) => void>();
+const admissionDataRootLocks = new WeakMap<
+  DataRootLock,
+  { dataRootFd: number; runtimeFd: number | null; dataRoot: string }
+>();
 
 /** Keeps this exact acquired root locked until a trusted storage operation has settled. */
 export function retainDataRootLock(lock: DataRootLock, dataRoot: string): (() => void) | null {
@@ -116,24 +120,13 @@ export function dataRootLockPath(dataRoot: string): string {
  * @returns Lock handle retained until orderly shutdown.
  */
 export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput): DataRootLock {
-  let lockPath = dataRootLockPath(dataRoot);
+  const lockPath = dataRootLockPath(dataRoot);
   const fd = openSync(dirname(lockPath), 'r');
   try {
     // Lock the existing runtime directory; metadata can keep its stopped-server lifecycle.
     // flock locks the inherited open file description; Node retains it after this utility exits.
     // Unlike process-owned fcntl locks, unrelated metadata reads cannot release this ownership.
-    const attempt = spawnSync(
-      'flock',
-      ['--exclusive', '--nonblock', '--conflict-exit-code', String(LOCK_CONFLICT_EXIT_CODE), '3'],
-      { stdio: ['ignore', 'ignore', 'pipe', fd], env: { PATH: process.env.PATH } }
-    );
-    if (attempt.error) throw attempt.error;
-    if (attempt.status === LOCK_CONFLICT_EXIT_CODE) {
-      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
-    }
-    if (attempt.status !== 0) {
-      throw new Error(`NanoCore data-root kernel locking failed (flock exit ${attempt.status}).`);
-    }
+    flockExclusive(fd, lockPath);
     if (!sameDirectoryInode(fd, dirname(lockPath))) {
       throw new DataRootLockError(lockPath, readLockRecord(lockPath));
     }
@@ -153,60 +146,150 @@ export function acquireDataRootLock(dataRoot: string, input: DataRootLockInput):
     }
     // Written once: the kernel lock says that the holder lives, and a slow disk must not stop Core.
     writeLockRecord(lockPath, record);
-    let releasing = false;
-    let retained = 0;
-    const close = () => {
-      try {
-        if (sameDirectoryInode(fd, dirname(lockPath))) {
-          const entry = lstatSync(lockPath, { throwIfNoEntry: false });
-          const current = entry ? readLockRecord(lockPath) : null;
-          if (entry && (entry.isSymbolicLink() || isSameLockRecord(current, record))) {
-            unlinkSync(lockPath);
-          }
-        }
-      } finally {
-        closeSync(fd);
-      }
-    };
-    const lock: DataRootLock = {
-      acquisition: {
+    return bindOwnedDataRootLock(
+      fd,
+      lockPath,
+      {
         status: stale ? 'stale_broken' : 'acquired',
         lockPath,
         staleHolder,
       },
-      get path() {
-        return lockPath;
-      },
-      release() {
-        if (releasing) return;
-        releasing = true;
-        liveDataRootLocks.delete(lock);
-        dataRootLockRebinds.delete(lock);
-        if (retained === 0) close();
-      },
-    };
-    liveDataRootLocks.set(lock, (path) => {
-      if (path !== lockPath) return null;
-      retained += 1;
-      let released = false;
-      return () => {
-        if (released) return;
-        released = true;
-        if (--retained === 0 && releasing) close();
-      };
-    });
-    dataRootLockRebinds.set(lock, (nextDataRoot) => {
-      const nextLockPath = dataRootLockPath(nextDataRoot);
-      if (!sameDirectoryInode(fd, dirname(nextLockPath))) {
-        throw new Error('Data Root lock does not own the rebound runtime directory.');
-      }
-      lockPath = nextLockPath;
-    });
-    return lock;
+      record
+    );
   } catch (error) {
     closeSync(fd);
     throw error;
   }
+}
+
+/**
+ * Holds the kernel-backed whole-data-root lock without writing any files, so boot can decide
+ * whether a root is admitted before creating `server/runtime` or `nanocore.lock`.
+ *
+ * @param dataRoot NanoCore data root.
+ * @returns Lock handle whose release closes the kernel flock descriptor without touching disk.
+ */
+export function acquireAdmissionDataRootLock(dataRoot: string): DataRootLock {
+  const lockPath = dataRootLockPath(dataRoot);
+  const runtimeDir = dirname(lockPath);
+  if (!statDirectoryIfPresent(dataRoot)?.isDirectory()) {
+    throw new Error(`Data Root directory does not exist: ${dataRoot}`);
+  }
+  const dataRootFd = openSync(dataRoot, 'r');
+  let runtimeFd: number | null = null;
+  try {
+    // The data-root inode is always held so a later runtime directory cannot split ownership.
+    flockExclusive(dataRootFd, lockPath);
+    if (!sameDirectoryInode(dataRootFd, dataRoot)) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
+    if (statDirectoryIfPresent(runtimeDir)?.isDirectory()) {
+      runtimeFd = openSync(runtimeDir, 'r');
+      flockExclusive(runtimeFd, lockPath);
+      if (!sameDirectoryInode(runtimeFd, runtimeDir)) {
+        throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+      }
+    }
+    let released = false;
+    const lock: DataRootLock = {
+      acquisition: {
+        status: 'acquired',
+        lockPath,
+        staleHolder: null,
+      },
+      path: lockPath,
+      release() {
+        if (released) return;
+        released = true;
+        const held = admissionDataRootLocks.get(lock);
+        admissionDataRootLocks.delete(lock);
+        if (!held) return;
+        if (held.runtimeFd !== null) closeSync(held.runtimeFd);
+        closeSync(held.dataRootFd);
+      },
+    };
+    admissionDataRootLocks.set(lock, { dataRootFd, runtimeFd, dataRoot });
+    return lock;
+  } catch (error) {
+    if (runtimeFd !== null) closeSync(runtimeFd);
+    closeSync(dataRootFd);
+    throw error;
+  }
+}
+
+/**
+ * Turns a held admission lock into the normal owned lock after the root is admitted.
+ * Creates `server/runtime` only then, and keeps kernel ownership across that transition.
+ *
+ * @param admission Lock previously returned by {@link acquireAdmissionDataRootLock}.
+ * @param dataRoot NanoCore data root.
+ * @param input Lock owner input.
+ * @returns Owned lock handle retained until orderly shutdown.
+ */
+export function promoteAdmissionDataRootLock(
+  admission: DataRootLock,
+  dataRoot: string,
+  input: DataRootLockInput
+): DataRootLock {
+  const held = admissionDataRootLocks.get(admission);
+  if (!held || held.dataRoot !== dataRoot) {
+    throw new Error('Data Root admission lock is not active.');
+  }
+  const lockPath = dataRootLockPath(dataRoot);
+  const runtimeDir = dirname(lockPath);
+  ensureCanonicalDirectory(runtimeDir, 0o777, 'retry-creation');
+  if (held.runtimeFd === null) {
+    const runtimeFd = openSync(runtimeDir, 'r');
+    try {
+      flockExclusive(runtimeFd, lockPath);
+      if (!sameDirectoryInode(runtimeFd, runtimeDir)) {
+        throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+      }
+    } catch (error) {
+      closeSync(runtimeFd);
+      throw error;
+    }
+    held.runtimeFd = runtimeFd;
+  } else if (!sameDirectoryInode(held.runtimeFd, runtimeDir)) {
+    throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+  }
+  const runtimeFd = held.runtimeFd;
+  if (runtimeFd === null) {
+    throw new Error('Data Root admission lock did not take runtime ownership.');
+  }
+  admissionDataRootLocks.delete(admission);
+  const stale = existsSync(lockPath);
+  const staleHolder = stale ? readLockRecord(lockPath) : null;
+  const now = input.now ?? (() => new Date().toISOString());
+  const record: DataRootLockRecord = {
+    schemaVersion: 1,
+    bootId: input.bootId,
+    pid: input.pid ?? process.pid,
+    hostname: hostname(),
+    createdAt: now(),
+    updatedAt: now(),
+  };
+  try {
+    if (!sameDirectoryInode(runtimeFd, runtimeDir)) {
+      throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+    }
+    writeLockRecord(lockPath, record);
+  } catch (error) {
+    closeSync(runtimeFd);
+    closeSync(held.dataRootFd);
+    throw error;
+  }
+  closeSync(held.dataRootFd);
+  return bindOwnedDataRootLock(
+    runtimeFd,
+    lockPath,
+    {
+      status: stale ? 'stale_broken' : 'acquired',
+      lockPath,
+      staleHolder,
+    },
+    record
+  );
 }
 
 /**
@@ -337,6 +420,86 @@ export function verifyLockedHostOperatorDataRootLock(
   const postRecord = parseHostOperatorLockRecord(readLockRecord(lockPath));
   if (!postRecord || !isSameLockRecord(postRecord, initialRecord)) return null;
   return { bootId: postRecord.bootId, pid: postRecord.pid };
+}
+
+/** Takes a non-blocking exclusive kernel flock on an already-open directory descriptor. */
+function flockExclusive(fd: number, lockPath: string): void {
+  const attempt = spawnSync(
+    'flock',
+    ['--exclusive', '--nonblock', '--conflict-exit-code', String(LOCK_CONFLICT_EXIT_CODE), '3'],
+    { stdio: ['ignore', 'ignore', 'pipe', fd], env: { PATH: process.env.PATH } }
+  );
+  if (attempt.error) throw attempt.error;
+  if (attempt.status === LOCK_CONFLICT_EXIT_CODE) {
+    throw new DataRootLockError(lockPath, readLockRecord(lockPath));
+  }
+  if (attempt.status !== 0) {
+    throw new Error(`NanoCore data-root kernel locking failed (flock exit ${attempt.status}).`);
+  }
+}
+
+/**
+ * Binds an owned runtime-directory flock to the diagnostic lock record written for this holder.
+ *
+ * @param fd Open descriptor that holds the runtime-directory flock.
+ * @param initialLockPath Lock metadata path at acquisition.
+ * @param acquisition Acquisition summary returned to the caller.
+ * @param record Holder metadata written for this acquisition.
+ * @returns Owned lock handle retained until orderly shutdown.
+ */
+function bindOwnedDataRootLock(
+  fd: number,
+  initialLockPath: string,
+  acquisition: DataRootLockAcquisition,
+  record: DataRootLockRecord
+): DataRootLock {
+  let lockPath = initialLockPath;
+  let releasing = false;
+  let retained = 0;
+  const close = () => {
+    try {
+      if (sameDirectoryInode(fd, dirname(lockPath))) {
+        const entry = lstatSync(lockPath, { throwIfNoEntry: false });
+        const current = entry ? readLockRecord(lockPath) : null;
+        if (entry && (entry.isSymbolicLink() || isSameLockRecord(current, record))) {
+          unlinkSync(lockPath);
+        }
+      }
+    } finally {
+      closeSync(fd);
+    }
+  };
+  const lock: DataRootLock = {
+    acquisition,
+    get path() {
+      return lockPath;
+    },
+    release() {
+      if (releasing) return;
+      releasing = true;
+      liveDataRootLocks.delete(lock);
+      dataRootLockRebinds.delete(lock);
+      if (retained === 0) close();
+    },
+  };
+  liveDataRootLocks.set(lock, (path) => {
+    if (path !== lockPath) return null;
+    retained += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--retained === 0 && releasing) close();
+    };
+  });
+  dataRootLockRebinds.set(lock, (nextDataRoot) => {
+    const nextLockPath = dataRootLockPath(nextDataRoot);
+    if (!sameDirectoryInode(fd, dirname(nextLockPath))) {
+      throw new Error('Data Root lock does not own the rebound runtime directory.');
+    }
+    lockPath = nextLockPath;
+  });
+  return lock;
 }
 
 /** Returns metadata for an existing directory path, treating a missing or non-directory parent as absent. */
