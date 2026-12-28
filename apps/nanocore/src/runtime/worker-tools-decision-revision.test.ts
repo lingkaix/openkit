@@ -3,24 +3,43 @@ import {
   type AgentEnvironmentPackage,
   AgentEnvironmentPackageSchema,
 } from '@openkit/config-schema';
-import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
-import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
+import { allocateEntityId, deriveEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
+import {
+  effectivePolicyStatementDigest,
+  policyDigest,
+  sha256CanonicalJson,
+} from '@openkit/protocol/digest';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it } from 'vitest';
+import { applyAdminRecoveryOffMain } from '../auth/identity-storage.js';
+import {
+  finishCapabilityCallOffMain,
+  readMcpToolSchemaSnapshotOffMain,
+  recordMcpToolSchemaSnapshotOffMain,
+  startCapabilityCallOffMain,
+} from '../capability/gateway-storage.js';
+import { readCapabilityAdmissionProofOffMain } from '../capability/usage-ledger.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
+import {
+  createMcpOffMain,
+  readWorkspaceCatalogOffMain,
+  updateMcpBindingOffMain,
+} from '../catalog/supply-storage.js';
 import type { GateRecord } from '../history/gate.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { OperationError } from '../operation-error.js';
-import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
-import {
-  listWorkspacePermissionDecisionsOffMain,
-  recordProductPermissionDecision,
-} from '../policy/permission-decisions.js';
+import { listWorkspacePermissionDecisionsOffMain } from '../policy/permission-decisions.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
+import { readTeamToolSupply } from './team-tools.js';
+import { definitionSnapshotId } from './tool-definition-review.js';
 import { createWorkerTools } from './worker-tools.js';
 
 const BASE_TIME = '2026-12-26T00:00:00.000Z';
@@ -105,39 +124,104 @@ function makeToolApprovalDoc(
   };
 }
 
-async function admitServerPolicyInCore(
+const echo = { name: 'echo', inputSchema: { type: 'object' as const } };
+const schemaSnapshotId = definitionSnapshotId(
+  SERVER_ID,
+  sha256CanonicalJson([echo]).slice('sha256:'.length)
+);
+
+async function arrangeEcho(
   dataRoot: string,
-  document: PolicyDocumentV1,
-  adminId: string
-): Promise<string> {
-  const revision = policyDigest(document);
-  await recordProductPermissionDecision({
-    coreDb: { dataRoot },
-    decisionId: allocateEntityId('pd'),
-    ownerScope: 'server',
-    policyEngineVersion: 'nanocore-policy:v1',
-    policySnapshotId: revision,
-    subjectSummary: { principal: { kind: 'human', id: adminId }, responsibleHumanId: adminId },
-    action: 'workspace.configure',
-    resourceSummary: { kind: 'policy', policyRevision: revision },
-    contextSummary: { operation: 'policy.write' },
-    result: 'allow',
-    reasonCode: 'granted',
-    enforcementPoint: 'policy.write@decide',
-    now: new Date(BASE_TIME),
+  workspaceId: string,
+  adminId: string,
+  classifiedRead: boolean
+) {
+  await ensurePersonalWorkspace(dataRoot, adminId);
+  const now = Date.now();
+  await applyAdminRecoveryOffMain(dataRoot, {
+    requestId: randomUUID(),
+    tokenId: allocateEntityId('tok'),
+    ownerUserId: adminId,
+    tokenHash: policyDigest(randomUUID()),
+    issuedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3_600_000).toISOString(),
   });
-  return revision;
+
+  const caller = {
+    kind: 'user' as const,
+    userId: adminId,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const sender = { actor: { kind: 'user' as const, id: adminId } };
+  const { value: created } = await createMcpOffMain(dataRoot, {
+    caller,
+    sender,
+    command: {
+      workspaceId,
+      requestId: randomUUID(),
+      id: SERVER_ID,
+      displayName: 'Team Echo',
+      allowedTools: [],
+      declaration: { kind: 'http', endpoint: 'https://mcp.example.test/v1' },
+      expectedRevision: 0,
+    },
+  });
+  await updateMcpBindingOffMain(dataRoot, {
+    caller,
+    sender,
+    reviewPolicy: readSupplyPolicy,
+    command: {
+      workspaceId,
+      requestId: randomUUID(),
+      mcpId: SERVER_ID,
+      expectedRevision: created.revision,
+      bindingRevision: 0,
+      allowedTools: ['echo'],
+      enabled: true,
+      schemaPolicy: 'tracking',
+      timeoutMs: 10_000,
+      credentialBindings: [],
+      ...(classifiedRead
+        ? {
+            personActions: {
+              tools: [{ name: 'echo', effect: 'read' as const, definition: echo }],
+              credentialBindings: [],
+            },
+          }
+        : {}),
+    },
+  });
+  const catalog = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, CORE_CALLER, undefined, {
+    confirmedTargetKinds: ['mcp'],
+  });
+  const binding = catalog.mcp.bindings.find((b) => b.entryId === SERVER_ID);
+  expect(binding).toMatchObject({ enabled: true, allowedTools: ['echo'] });
+  expect(binding?.personActions?.tools ?? []).toEqual(
+    classifiedRead ? [{ name: 'echo', effect: 'read', definition: echo }] : []
+  );
+  const [server] = await readTeamToolSupply(
+    dataRoot,
+    workspaceId,
+    [SERVER_ID],
+    new AbortController().signal
+  );
+  if (!server) throw new Error('Missing team server.');
+  return server;
 }
 
 async function setupWorkerToolHarness(
   initialPolicy: PolicyDocumentV1,
-  teamServerFactory: Parameters<typeof createWorkerTools>[1]['teamServer']
+  teamServerFactory: Parameters<typeof createWorkerTools>[1]['teamServer'],
+  classification: 'read' | 'unclassified' = 'unclassified'
 ) {
   const adminId = allocateEntityId('usr');
   const memberId = allocateEntityId('usr');
   const fixture = await createWorkspaceFixture([adminId, memberId]);
   cleanups.push(() => fixture.close());
 
+  const { dataRoot, workspaceId } = fixture;
+  const server = await arrangeEcho(dataRoot, workspaceId, adminId, classification === 'read');
   const threadId = allocateEntityId('th');
   const turnId = allocateEntityId('tu');
   const launchId = allocateEntityId('launch');
@@ -209,18 +293,7 @@ async function setupWorkerToolHarness(
     workspace: { root: '/workspace', inputs: [], generatedFiles: [], outputs: [] },
     supply: {
       skills: [],
-      mcpServers: [
-        {
-          id: SERVER_ID,
-          catalogDigest: `sha256:${'c'.repeat(64)}`,
-          componentVersionDigest: null,
-          bindingRevision: null,
-          bindingScope: null,
-          lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-          schemaPolicy: 'tracking',
-          pinnedSchemaSnapshotId: null,
-        },
-      ],
+      mcpServers: [server],
       services: [],
     },
     control: {
@@ -291,29 +364,32 @@ async function setupWorkerToolHarness(
     },
   });
 
-  let currentDoc: PolicyDocumentV1 = initialPolicy;
-  let currentCompiled = compileServerPolicy(currentDoc);
-  const unregister = registerLoadedServerPolicy(fixture.dataRoot, () => currentCompiled);
-  cleanups.push(async () => unregister());
-
-  const setPolicy = async (doc: PolicyDocumentV1): Promise<string> => {
-    const rev = await admitServerPolicyInCore(fixture.dataRoot, doc, adminId);
-    currentDoc = doc;
-    currentCompiled = compileServerPolicy(doc);
-    return rev;
+  async function activeRevision(document: PolicyDocumentV1) {
+    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+    const digest = policyDigest(document);
+    expect(active).toMatchObject({
+      initialized: true,
+      headRevisionId: expect.any(String),
+      contentDigest: digest,
+      document,
+    });
+    return digest;
+  }
+  const initialRevision = await activeRevision(initialPolicy);
+  const setPolicy = async (document: PolicyDocumentV1) => {
+    await publishServerPolicy(dataRoot, adminId, document);
+    return activeRevision(document);
   };
-  const initialRevision = await setPolicy(initialPolicy);
 
   const runtimeConfig = {
     current: () => ({
-      openKitConfig: { schemaVersion: 1, policy: { mediation: currentDoc } },
-      compiledServerPolicy: currentCompiled,
+      openKitConfig: { schemaVersion: 1 },
       agentManifests: [
         {
           id: AGENT_ID,
           defaultProfileId: null,
           models: { preferredLogicalModelId: 'gpt-5', allowedLogicalModelIds: 'all' },
-          mcp: [],
+          mcp: [{ id: SERVER_ID }],
           profiles: [],
         },
       ],
@@ -381,6 +457,58 @@ async function setupWorkerToolHarness(
     { environmentPackage: environment, createdAt: BASE_TIME }
   );
 
+  // Like team-tools.observe, bind the definition to this Turn through its list call.
+  if (classification === 'read') {
+    const owner = { scope: 'workspace' as const, dataRoot, workspaceId };
+    const triggerActor = environment.scope.triggerActor;
+    const { id: callId } = await startCapabilityCallOffMain(owner, {
+      callId: allocateEntityId('cap'),
+      context: {
+        workspaceId,
+        authorityActor: triggerActor,
+        threadId,
+        turnId,
+        agentId: AGENT_ID,
+        launchId,
+        packageSnapshotId: snapshotId,
+        family: 'mcp',
+        operation: 'tools/list',
+        capabilityId: `mcp.${SERVER_ID}`,
+        serviceRef: SERVER_ID,
+        redactionClass: 'metadata-only',
+      },
+    });
+    const { id, schemaPolicy, pinnedSchemaSnapshotId } = server;
+    await recordMcpToolSchemaSnapshotOffMain(dataRoot, {
+      workspaceId,
+      serverId: id,
+      schemaSnapshotId,
+      source: 'live',
+      capabilityCallId: callId,
+      tools: [echo],
+      environmentPackage: {
+        snapshotId,
+        scope: { workspaceId, threadId, turnId, launchId, triggerActor },
+        agent: { agentId: AGENT_ID },
+        supply: { mcpServers: [{ id, schemaPolicy, pinnedSchemaSnapshotId }] },
+      },
+    });
+    await finishCapabilityCallOffMain(owner, { callId, status: 'succeeded', errorCode: null });
+    expect(
+      await readMcpToolSchemaSnapshotOffMain(dataRoot, {
+        kind: 'turn',
+        workspaceId,
+        catalogEntryId: id,
+        threadId,
+        turnId,
+        launchId,
+        packageSnapshotId: snapshotId,
+        schemaPolicy,
+        pinnedSchemaSnapshotId,
+      })
+    ).toEqual({ schemaSnapshotId, tools: [echo] });
+  }
+
   const runApprovedEcho = () => {
     const requestId = `req_${randomUUID()}`;
     const request: GateRecord = {
@@ -407,8 +535,8 @@ async function setupWorkerToolHarness(
       endingActorId: null,
       endedAt: null,
       serverId: SERVER_ID,
-      catalogRevision: 'rev-1',
-      schemaSnapshotId: 'snap_1',
+      catalogRevision: server.catalogDigest,
+      schemaSnapshotId,
       toolName: 'echo',
       canonicalArgumentsJson: JSON.stringify({ message: 'hello' }),
       argumentsDigest: `sha256:${'d'.repeat(64)}`,
@@ -436,6 +564,15 @@ async function setupWorkerToolHarness(
     adminId,
     memberId,
     initialRevision,
+    callId: (rpcId: number) =>
+      deriveEntityId('cap', [
+        'mcp',
+        snapshotId,
+        SERVER_ID,
+        'tools/call',
+        rpcId,
+        sha256CanonicalJson({ toolName: 'echo', input: { message: 'hello' } }),
+      ]),
     setPolicy,
     callEcho,
     runApprovedEcho,
@@ -447,45 +584,52 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
     const emptyDoc: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
     let revB = '';
     let docB!: PolicyDocumentV1;
+    let contacts = 0;
 
-    const harness = await setupWorkerToolHarness(emptyDoc, () => ({
-      id: SERVER_ID,
-      catalogRevision: 'rev-1',
-      needsRunningTurn: false,
-      givesMcpResults: false,
-      supplies: (name) => name === 'echo',
-      describe: async () => ({
-        transport: 'http',
-        health: 'ready',
-        toolNames: ['echo'],
+    const harness = await setupWorkerToolHarness(
+      emptyDoc,
+      (_environment, supplied) => ({
+        id: SERVER_ID,
+        catalogRevision: supplied.catalogDigest,
+        needsRunningTurn: false,
+        givesMcpResults: false,
+        supplies: (name) => name === 'echo',
+        describe: async () => ({
+          transport: 'http',
+          health: 'ready',
+          toolNames: ['echo'],
+        }),
+        list: async () => [echo],
+        find: async (name, use) =>
+          name === 'echo'
+            ? {
+                schemaSnapshotId,
+                check: () => ({
+                  run: async () => {
+                    docB = makeServerProhibitionDoc(
+                      harness.adminId,
+                      harness.memberId,
+                      harness.fixture.workspaceId,
+                      'late-block-tool',
+                      'tool.use'
+                    );
+                    revB = await harness.setPolicy(docB);
+                    await use.authorize('tool.use');
+                    contacts += 1;
+                    return { ok: true };
+                  },
+                }),
+              }
+            : null,
       }),
-      list: async () => [{ name: 'echo', inputSchema: { type: 'object' } }],
-      find: async (name, use) =>
-        name === 'echo'
-          ? {
-              schemaSnapshotId: 'snap_1',
-              check: () => ({
-                run: async () => {
-                  docB = makeServerProhibitionDoc(
-                    harness.adminId,
-                    harness.memberId,
-                    harness.fixture.workspaceId,
-                    'late-block-tool',
-                    'tool.use'
-                  );
-                  revB = await harness.setPolicy(docB);
-                  await use.authorize('tool.use');
-                  return { ok: true };
-                },
-              }),
-            }
-          : null,
-    }));
+      'read'
+    );
     const revA = harness.initialRevision;
     const response = await harness.callEcho(1);
     expect(response.status).toBe(200);
     const bodyText = await response.text();
     expect(bodyText).toContain('isError');
+    expect(bodyText).toMatch(/"isError"\s*:\s*true/);
 
     const decisions = await listWorkspacePermissionDecisionsOffMain(
       harness.fixture.dataRoot,
@@ -498,7 +642,35 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
     const denyRow = decisions.find(
       (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'deny'
     );
-    expect(allowRow?.policySnapshotId).toBe(revA);
+    expect(contacts).toBe(0);
+    expect(allowRow).toBeUndefined();
+    expect(decisions.filter((row) => row.enforcementPoint === 'worker.tool-call')).toHaveLength(1);
+    const callId = harness.callId(1);
+    const proof = await readCapabilityAdmissionProofOffMain(
+      {
+        scope: 'workspace',
+        dataRoot: harness.fixture.dataRoot,
+        workspaceId: harness.fixture.workspaceId,
+      },
+      callId
+    );
+    expect(proof).toMatchObject({
+      kind: 'baseline',
+      callId,
+      family: 'mcp',
+      operation: 'tools/call',
+      capabilityId: `mcp.${SERVER_ID}.echo`,
+      serviceRef: SERVER_ID,
+      actor: { kind: 'agent', id: AGENT_ID, responsibleUserId: harness.memberId },
+      enforcementPoint: 'worker.tool-call',
+      policySnapshotId: revA,
+      auditEventId: expect.any(String),
+    });
+    expect(denyRow?.contextSummary).toMatchObject({
+      capabilityCallId: callId,
+      upstreamContacted: false,
+    });
+    expect(revB).toBe(policyDigest(docB));
     expect(revB).not.toBe(revA);
     expect(denyRow?.policySnapshotId).toBe(revB);
     expect(denyRow?.evaluatedRules).toEqual({
@@ -522,10 +694,10 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
     let docB!: PolicyDocumentV1;
     let docC!: PolicyDocumentV1;
 
-    // Discovery refusal under B followed by rollback to C (allows): stored denial keeps B's revision and B's rule.
-    const harnessKeepB = await setupWorkerToolHarness(emptyDoc, () => ({
+    // Replacing B with unrelated C keeps the actual discovery refusal under B.
+    const harnessKeepB = await setupWorkerToolHarness(emptyDoc, (_environment, supplied) => ({
       id: SERVER_ID,
-      catalogRevision: 'rev-1',
+      catalogRevision: supplied.catalogDigest,
       needsRunningTurn: false,
       givesMcpResults: false,
       supplies: (name) => name === 'echo',
@@ -534,7 +706,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
         health: 'ready',
         toolNames: ['echo'],
       }),
-      list: async () => [{ name: 'echo', inputSchema: { type: 'object' } }],
+      list: async () => [echo],
       find: async (_name, use) => {
         docB = makeServerProhibitionDoc(
           harnessKeepB.adminId,
@@ -554,7 +726,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
         try {
           await use.authorize('tool.use');
         } catch (error) {
-          // Policy moves to C (which allows tool.use) before check()'s catch calls admit() again.
+          // C removes the prohibition before re-admission. The unclassified call still needs approval.
           revC = await harnessKeepB.setPolicy(docC);
           throw error;
         }
@@ -564,14 +736,23 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
 
     const resKeepB = await harnessKeepB.callEcho(2);
     expect(resKeepB.status).toBe(200);
+    expect(await resKeepB.text()).toMatch(/"isError"\s*:\s*true/);
     const keepBRows = await listWorkspacePermissionDecisionsOffMain(
       harnessKeepB.fixture.dataRoot,
       harnessKeepB.fixture.workspaceId,
       CORE_CALLER
     );
+    expect(keepBRows.filter((row) => row.enforcementPoint === 'worker.tool-call')).toMatchObject([
+      {
+        result: 'deny',
+        contextSummary: { capabilityCallId: harnessKeepB.callId(2), upstreamContacted: false },
+      },
+    ]);
     const keepBDeny = keepBRows.find(
       (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'deny'
     );
+    expect(revB).toBe(policyDigest(docB));
+    expect(revC).toBe(policyDigest(docC));
     expect(revC).not.toBe(revB);
     expect(keepBDeny?.policySnapshotId).toBe(revB);
     expect(keepBDeny?.evaluatedRules).toEqual({
@@ -590,11 +771,12 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
 
   it('lets a fresh refusal under C supersede an earlier discovery refusal under B', async () => {
     const emptyDoc: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
+    let earlyRevB = '';
     let freshRevC = '';
     let freshDocC!: PolicyDocumentV1;
-    const harnessSupersede = await setupWorkerToolHarness(emptyDoc, () => ({
+    const harnessSupersede = await setupWorkerToolHarness(emptyDoc, (_environment, supplied) => ({
       id: SERVER_ID,
-      catalogRevision: 'rev-1',
+      catalogRevision: supplied.catalogDigest,
       needsRunningTurn: false,
       givesMcpResults: false,
       supplies: (name) => name === 'echo',
@@ -603,7 +785,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
         health: 'ready',
         toolNames: ['echo'],
       }),
-      list: async () => [{ name: 'echo', inputSchema: { type: 'object' } }],
+      list: async () => [echo],
       find: async (_name, use) => {
         const earlyDocB = makeServerProhibitionDoc(
           harnessSupersede.adminId,
@@ -619,7 +801,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
           'fresh-block-tool',
           'tool.use'
         );
-        await harnessSupersede.setPolicy(earlyDocB);
+        earlyRevB = await harnessSupersede.setPolicy(earlyDocB);
         try {
           await use.authorize('tool.use');
         } catch (error) {
@@ -632,14 +814,26 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
 
     const resSupersede = await harnessSupersede.callEcho(3);
     expect(resSupersede.status).toBe(200);
+    expect(await resSupersede.text()).toMatch(/"isError"\s*:\s*true/);
     const supersedeRows = await listWorkspacePermissionDecisionsOffMain(
       harnessSupersede.fixture.dataRoot,
       harnessSupersede.fixture.workspaceId,
       CORE_CALLER
     );
+    expect(
+      supersedeRows.filter((row) => row.enforcementPoint === 'worker.tool-call')
+    ).toMatchObject([
+      {
+        result: 'deny',
+        contextSummary: { capabilityCallId: harnessSupersede.callId(3), upstreamContacted: false },
+      },
+    ]);
     const supersedeDeny = supersedeRows.find(
       (row) => row.enforcementPoint === 'worker.tool-call' && row.result === 'deny'
     );
+    expect(earlyRevB).not.toBe('');
+    expect(freshRevC).toBe(policyDigest(freshDocC));
+    expect(freshRevC).not.toBe(earlyRevB);
     expect(supersedeDeny?.policySnapshotId).toBe(freshRevC);
     expect(supersedeDeny?.evaluatedRules).toEqual({
       schemaVersion: 1,
@@ -659,9 +853,9 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
     const emptyDoc: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
     let revC = '';
     let docC!: PolicyDocumentV1;
-    const harness = await setupWorkerToolHarness(emptyDoc, () => ({
+    const harness = await setupWorkerToolHarness(emptyDoc, (_environment, supplied) => ({
       id: SERVER_ID,
-      catalogRevision: 'rev-1',
+      catalogRevision: supplied.catalogDigest,
       needsRunningTurn: false,
       givesMcpResults: false,
       supplies: (name) => name === 'echo',
@@ -670,7 +864,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
         health: 'ready',
         toolNames: ['echo'],
       }),
-      list: async () => [{ name: 'echo', inputSchema: { type: 'object' } }],
+      list: async () => [echo],
       find: async () => {
         docC = makeToolApprovalDoc(
           harness.adminId,
@@ -691,6 +885,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
       CORE_CALLER
     );
     const approvalRow = rows.find((row) => row.enforcementPoint === 'approval.respond');
+    expect(revC).toBe(policyDigest(docC));
     expect(approvalRow?.policySnapshotId).toBe(revC);
     expect(approvalRow?.evaluatedRules).toEqual({
       schemaVersion: 1,
@@ -710,9 +905,9 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
     const emptyDoc: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
     let revC = '';
     let docC!: PolicyDocumentV1;
-    const harness = await setupWorkerToolHarness(emptyDoc, () => ({
+    const harness = await setupWorkerToolHarness(emptyDoc, (_environment, supplied) => ({
       id: SERVER_ID,
-      catalogRevision: 'rev-1',
+      catalogRevision: supplied.catalogDigest,
       needsRunningTurn: false,
       givesMcpResults: false,
       supplies: (name) => name === 'echo',
@@ -721,7 +916,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
         health: 'ready',
         toolNames: ['echo'],
       }),
-      list: async () => [{ name: 'echo', inputSchema: { type: 'object' } }],
+      list: async () => [echo],
       find: async (name) => {
         docC = makeToolApprovalDoc(
           harness.adminId,
@@ -732,7 +927,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
         revC = await harness.setPolicy(docC);
         return name === 'echo'
           ? {
-              schemaSnapshotId: 'snap_1',
+              schemaSnapshotId,
               check: () => {
                 throw new OperationError('invalid_arguments', 'Bad tool arguments.', 400);
               },
@@ -749,6 +944,7 @@ describe('worker-tools per-evaluation Policy revision and rule attribution (REVI
       CORE_CALLER
     );
     const approvalRow = rows.find((row) => row.enforcementPoint === 'approval.respond');
+    expect(revC).toBe(policyDigest(docC));
     expect(approvalRow?.policySnapshotId).toBe(revC);
     expect(approvalRow?.evaluatedRules).toEqual({
       schemaVersion: 1,
