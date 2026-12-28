@@ -765,7 +765,7 @@
       "predecessorOwner": "docs/core/agent-supply.md; docs/core/protocol.md",
       "class": "additive retained catalog marker and completion Audit lineage evidence",
       "versionMarkerOrIdentity": "ResourceCatalogDocument schemaVersion 1 optional `publicationAuditRefs` map (`<targetKind>:<targetId>` -> admission Audit ID); `audit_events.supply_publication_json` version 1 (`scope`, `admissionAuditEventId`, `commandInputDigest`, `baseRevision`, `publishedRevision`, per-target `previousCompletionAuditEventId` and canonical `postPublicationDigest`)",
-      "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates closed target keys and Audit IDs; C/catalog/resource-catalog.ts computes canonical per-target digests excluding document revision, unrelated targets, and descriptive extensions; C/catalog/supply-storage.ts verifies unbroken linear per-target completion chains on every write pre-guard, first answer, live receipt hit, and expired lookup, failing closed with recovery_required without back-filling history.",
+      "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates legacy target keys and Audit IDs. C/catalog/supply-publication-proof.ts checks file publication markers against retained completion Audit evidence. C/storage/supply-live-cutover.contract.test.ts invokes this verifier directly. C/config/a1-root-converter.ts does not yet invoke it. Current catalog operations use SQLite revisions.",
       "fixtureSources": "C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Pre-CR completion Audit rows without supply_publication_json v1 cannot prove file continuity and refuse replay with recovery_required; old catalog files without publicationAuditRefs remain readable."
     }
@@ -907,9 +907,9 @@
       "predecessorOwner": "docs/core/agent-supply.md",
       "class": "retained Supply versions, bindings and selections",
       "versionMarkerOrIdentity": "J(core) 0015 and J(workspace) 0014. Family, entry ID and digest identify a version. Revisions identify selections. Version, payload state and candidate rows carry schema_version 1.",
-      "readerBoundary": "C/config/config-service.ts registers the Supply descriptor from C/catalog/supply-catalog-sql.ts. It reconstructs the selected catalog from revision and version rows. C/config/config-copy.ts includes binding, selection, version and candidate rows in Workspace copies and parses embedded JSON.",
-      "fixtureSources": "C/storage/supply-catalog-sql.contract.test.ts; C/storage/config-copy.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
-      "gapOrLimit": "Reading a catalog revision does not prove that live Skill candidate transitions or payload purges use these rows."
+      "readerBoundary": "C/config/config-service.ts registers the Supply descriptor from C/catalog/supply-catalog-sql.ts. C/catalog/supply-storage.ts reads and publishes Server and Workspace catalogs in SQLite and uses the same SQL owner for Skill candidate transitions and payload purges. C/generative-kernel/light-app-catalog.ts reads the catalog in the owning transaction. C/config/config-copy.ts owns the Workspace tables and checks embedded JSON. C/catalog/supply-copy.ts verifies payloads and calls C/catalog/catalog-portability.ts for export.",
+      "fixtureSources": "C/storage/supply-live-cutover.contract.test.ts; C/storage/supply-catalog-sql.contract.test.ts; C/storage/config-copy.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
+      "gapOrLimit": "The live catalog tests do not establish stopped conversion or complete restore coverage. C/workspace/workspace-restore-inventory.ts still checks for catalog.json before projecting tool resets. C/storage/file-worker-entry.ts and C/config/runtime-config.ts still inspect catalog files."
     }
   ],
   "providerSubscriptionAccounts": [
