@@ -36,7 +36,7 @@ The stopped operator establishes common lineage, known writer provenance and exc
 - `docs/core/fault-tolerance.md`: A-FLT-98 enforcer titles only.
 - `packages/protocol/src/operations.ts`, `packages/app-api-schemas/src/vault-operations.ts` and `apps/nanocore/src/policy/default-policy.ts`: operation metadata, inputs, outputs and entry classes for `vault.restore-status`, `vault.restore-confirm` and `vault.restore-declare-place`.
 - Under `apps/nanocore/src/storage/`, `membership-copy.test.ts`, `restore-keeps-endings.test.ts`, `restore-reconciles-supply.test.ts` and `restore-deployment-authority.test.ts` distinguish captured authority from outside proofs and test recovery and reauthorization. `vault-whole-restore.contract.test.ts` checks repeated recovery, conflicting rotations, withdrawal, holder history and confirmation. `restore-authority-projection.contract.test.ts` and `restore-settles-work-and-schedules.test.ts` use the corresponding restore setup.
-- `apps/nanocore/src/contract/a-whole-restore-uses-the-copied-channel-settings.test.ts` signs in the captured owner with fresh credentials when no deployment is replaced.
+- `apps/nanocore/src/contract/a-whole-restore-uses-the-copied-channel-settings.test.ts` and `apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts` sign in the captured owner with fresh credentials when no deployment is replaced.
 
 ## Reasoning
 
