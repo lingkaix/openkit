@@ -57,6 +57,7 @@ import {
   type StoredPermissionDecisionRecord,
   toStoragePolicyActor,
 } from './permission-decisions.js';
+import { isStandingPolicyDocument } from './policy-revision-sql.js';
 import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import {
   groupWithoutSwitch,
@@ -260,6 +261,12 @@ export async function preparePolicyConfiguration(input: {
   }
   const currentDocument = validatePolicyDocument(active.document);
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
+  if (!isStandingPolicyDocument(proposed))
+    throw new RuntimeConfigFileServiceError(
+      'policy_goal_owner_required',
+      'Goal-domain changes require their Goal owner.',
+      409
+    );
   // The investigation agent needs a responsible person, so it starts with the first Policy that a
   // person writes. After a write took effect it is not added again, also when somebody removed it.
   const isEmpty = currentDocument.statements.length === 0;

@@ -121,10 +121,20 @@ export function validatePolicyRevisionExtensions(
   return { schemaVersion: 1 };
 }
 
+/** Goal commands own their delegations. They are not standing Policy statements. */
+export function isStandingPolicyDocument(document: PolicyDocumentV1): boolean {
+  return !document.statements.some((statement) => statement.kind === 'delegation');
+}
+
+const StandingServerPolicySchema = PolicyDocumentV1Schema.refine(
+  isStandingPolicyDocument,
+  'A Goal delegation belongs to its Goal command.'
+);
+
 /** Parses and validates a Policy document for its exact scope (Server vs Workspace subset). */
 export function parsePolicyDocumentForScope(scope: RevisionScope, raw: unknown): PolicyDocumentV1 {
   return scope.kind === 'server'
-    ? PolicyDocumentV1Schema.parse(raw)
+    ? StandingServerPolicySchema.parse(raw)
     : parseWorkspacePolicyDocument(scope.workspaceId, raw);
 }
 

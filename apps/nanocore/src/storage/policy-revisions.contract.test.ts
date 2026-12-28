@@ -23,7 +23,7 @@ import {
 } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { runStoppedPolicyUpgrade } from '../policy/policy-upgrade.js';
-import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
+import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from '../policy/statements.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
@@ -1889,6 +1889,60 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     );
     expect(headAfter.headRevisionId).toBe(applied.revisionId);
     expect(headAfter.revision.document.statements.map((s) => s.id)).toEqual(['offline-ban']);
+  });
+
+  it('A-POL-33/91: refuses even an inactive Goal delegation on standing import without dropping the source', async () => {
+    const h = createHarness({ skipInitialPolicy: true });
+    cleanups.push(h.close);
+    const workspaceId = h.sharedWorkspaceId;
+    const delegation: PolicyDocumentV1['statements'][number] = {
+      id: 'goal-domain',
+      kind: 'delegation',
+      state: 'inactive',
+      purpose: 'goal-domain',
+      author: { kind: 'human', id: h.adminUserId },
+      authority: { kind: 'human', userId: h.adminUserId },
+      authoredAt: PAST,
+      delegate: { kind: 'agent', id: 'goal-coordinator' },
+      source: {
+        workspaceId,
+        goalId: 'goal',
+        intentRevision: 2,
+        commandRequestId: randomUUID(),
+        rootCardId: null,
+      },
+      scope: {
+        subjects: [{ kind: 'agent', id: 'design-worker' }],
+        actions: ['turn.run'],
+        resources: [{ kind: 'mcp-tool', workspaceId, serverId: 'issues', toolName: 'read' }],
+      },
+      lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'goal' } },
+    };
+    const document = { schemaVersion: 1 as const, statements: [delegation] };
+    expect(validatePolicyDocument(document)).toEqual(document);
+    const source = JSON.stringify({ schemaVersion: 1, policy: { mediation: document } });
+    mkdirSync(join(h.dataRoot, 'config'), { recursive: true });
+    const path = join(h.dataRoot, 'config', 'server.jsonc');
+    writeFileSync(path, source);
+    await expect(
+      runStoppedPolicyUpgrade(h.dataRoot, { verifiedBackupId: 'drb_goal_document' })
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+      message: 'Legacy Server Policy mediation document is invalid; refusing conversion.',
+    });
+    expect(readFileSync(path, 'utf8')).toBe(source);
+    const db = new Database(coreDbPath(h.dataRoot), { readonly: true });
+    try {
+      expect(db.prepare('SELECT COUNT(*) FROM policy_revisions').pluck().get()).toBe(0);
+      expect(
+        db
+          .prepare('SELECT COUNT(*) FROM sqlite_schema WHERE name=?')
+          .pluck()
+          .get('policy_revision_delegations')
+      ).toBe(0);
+    } finally {
+      db.close();
+    }
   });
 
   it('converts a1 roots offline distinguishing untouched shipped-defaults from explicit empty admitted-import, refuses damaged/unadmitted sources, verifies interrupted restart, and retires legacy policy.mediation', async () => {
