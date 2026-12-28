@@ -14,9 +14,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { closeAgents, issueToken } from '../test-support/outside-agent.js';
@@ -41,9 +41,9 @@ const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server', identi
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start(team.dataRoot);
+  await configureModelProvider(core, team.administrator.session, provider);
   notebooks = openThreeNotebooks({ core: () => core, provider, team });
   // Memory is used from a private conversation of its person.
   ok(

@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -8,23 +8,25 @@ import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseOkfDocument, stringFrontmatterField } from '../knowledge/okf.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   openSession,
+  readStandingConfig,
   runningCore,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelReply,
   type ModelRequest,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { openThreeNotebooks, THREE_NOTEBOOKS } from '../test-support/three-notebooks.js';
@@ -106,9 +108,9 @@ function playMaintenanceEdit(
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   notebooks = openThreeNotebooks({ core: () => core, provider, team });
   // Memory maintenance requires a private conversation of its person.
   ok(
@@ -659,22 +661,40 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
 
   it('daily scheduled maintenance revises an open Proposal whose page moved on head', async () => {
     const root = await copyRoot(team.dataRoot);
-    const workspacePath = join(root, 'workspaces', team.workspaceId, 'config', 'workspace.jsonc');
-    const wsConfig = JSON.parse(await readFile(workspacePath, 'utf8'));
-    wsConfig.workspace.knowledgeMaintenance = {
-      enabled: false,
-      schedule: { enabled: true },
-      reviewRequiredPageIds: [],
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: team.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
     };
-    await writeFile(workspacePath, JSON.stringify(wsConfig));
+    const setSchedule = async (at: Core, enabled: boolean) => {
+      const admin = await openSession(at, 'administrator');
+      const current = await readStandingConfig(at, admin.session, wsKey);
+      const doc = current.document ?? { schemaVersion: 2 };
+      await applyStandingConfig(
+        at,
+        admin.session,
+        wsKey,
+        {
+          ...doc,
+          knowledgeMaintenance: {
+            enabled: false,
+            schedule: { enabled },
+            reviewRequiredPageIds: [],
+          },
+        },
+        current,
+        enabled
+          ? 'Enable daily knowledge maintenance schedule.'
+          : 'Disable daily knowledge maintenance schedule.'
+      );
+    };
 
     // Seed an open stale Proposal on the copied Data Root before starting the scheduled Core.
     let scheduledCore: Core | null = null;
     try {
-      // First start without schedule enabled? No — turn schedule off while seeding, then enable and restart.
-      wsConfig.workspace.knowledgeMaintenance.schedule.enabled = false;
-      await writeFile(workspacePath, JSON.stringify(wsConfig));
       scheduledCore = await startCore({ dataRoot: root, mode: 'server', identified: true });
+      await setSchedule(scheduledCore, false);
       const owner = await openSession(scheduledCore, 'owner');
       const ws = openNotebook(() => scheduledCore!, team.workspaceId, owner);
       const thread = await ws.thread('workspace');
@@ -691,11 +711,10 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
           summary: 'Move jetty to cedar',
         })
       );
+      await setSchedule(scheduledCore, true);
       await scheduledCore.stop();
 
-      // Enable daily schedule and restart Core; stub model handles both daily pass and stale Proposal v2.
-      wsConfig.workspace.knowledgeMaintenance.schedule.enabled = true;
-      await writeFile(workspacePath, JSON.stringify(wsConfig));
+      // Restart Core with daily schedule enabled; stub model handles both daily pass and stale Proposal v2.
       const revisedPages = new Set<string>();
       provider.answer = (request) => {
         const task = maintenanceTask(request);

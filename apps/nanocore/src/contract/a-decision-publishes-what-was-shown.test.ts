@@ -13,9 +13,9 @@ import {
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { openThreeNotebooks, THREE_NOTEBOOKS } from '../test-support/three-notebooks.js';
@@ -35,9 +35,9 @@ let notebooks: ReturnType<typeof openThreeNotebooks>;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   notebooks = openThreeNotebooks({ core: () => core, provider, team });
   // Memory is used from a private conversation of its person.
   const mine = { workspaceId: team.workspaceId, name: 'Mine' };

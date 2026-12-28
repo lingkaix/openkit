@@ -11,9 +11,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 /*
@@ -28,7 +28,9 @@ describe('a change of the configuration that an administrator confirmed', () => 
   beforeAll(async () => {
     team = await seedTeam();
     provider = await startModelProvider();
-    await useModelProvider(team.dataRoot, provider);
+    const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    await configureModelProvider(setupCore, team.administrator.session, provider);
+    await setupCore.stop();
   });
   afterAll(async () => {
     await disposeCores();
