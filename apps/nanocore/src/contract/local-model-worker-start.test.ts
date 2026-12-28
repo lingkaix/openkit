@@ -14,13 +14,14 @@ import {
   WorkerHarness,
 } from '../../../../packages/worker-shim/src/index.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
   type HarnessAnswer,
   type OutsideHost,
   openBeforeTheHost,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -444,5 +445,78 @@ it('surfaces model settings refusals and missing limit.context warnings through 
         message: expect.stringContaining('local/missing-b'),
       }),
     ])
+  );
+}, 120_000);
+
+it('ends an already-admitted Task with the member-facing refusal when setup changes before launch', async () => {
+  const { workspaceId, owner, administrator } = seed.team;
+  const { core } = await openBeforeTheHost(seed, (root) => authorLocalModels(root, 'local-chat'));
+
+  // 1. Admit a Task while local-chat routes to a text-capable model and no Host is connected yet.
+  const task = await startTask(core, workspaceId, owner, undefined, 'Wait until setup changes.');
+  await expect
+    .poll(async () => (await readTask(core, task, owner)).startWait?.reason, { timeout: 30_000 })
+    .toBe('no_host_connected');
+
+  // 2. Stop Core, change local-chat to route only to the image-only model, and restart so the
+  //    runner re-resolves setup for the already-admitted pending Turn before placement.
+  await core.stop();
+  const gatewayPath = join(core.dataRoot, 'config', 'gateway.jsonc');
+  const gateway = JSON.parse(await readFile(gatewayPath, 'utf8'));
+  const updatedGateway = {
+    ...gateway,
+    logicalModels: gateway.logicalModels.map((entry: { id: string; routes: unknown[] }) =>
+      entry.id === 'local-chat'
+        ? {
+            ...entry,
+            routes: [
+              {
+                id: 'primary',
+                providerProfileId: 'local-custom',
+                providerModel: 'local/image-only',
+              },
+            ],
+          }
+        : entry
+    ),
+  };
+  await writeFile(gatewayPath, JSON.stringify(updatedGateway));
+  const restarted = await startCore({
+    dataRoot: core.dataRoot,
+    mode: 'server',
+    identified: true,
+  });
+
+  // 3. The failed Turn and Thread dashboard expose only the logical-model member refusal.
+  await expect
+    .poll(async () => (await readTask(restarted, task, owner)).status, { timeout: 30_000 })
+    .toBe('failed');
+  const failed = await readTask(restarted, task, owner);
+  expect(failed.error?.code).toBe('agent_not_ready');
+  expect(failed.error?.message).toContain('local-chat');
+  expect(failed.error?.message).toContain('text input');
+  expect(failed.error?.message).not.toContain('local-custom');
+  expect(failed.error?.message).not.toContain('local/image-only');
+
+  const dashboard = ok(
+    await restarted.call(
+      'thread.dashboard',
+      { workspaceId: task.workspaceId, threadId: task.threadId },
+      owner.session
+    )
+  );
+  const dashboardText = JSON.stringify(dashboard);
+  expect(dashboardText).not.toContain('local-custom');
+  expect(dashboardText).not.toContain('local/image-only');
+
+  // 4. Administrator diagnostics still show the full contributing member and input kinds.
+  const setup = ok(await restarted.call('diagnostics.setup', {}, administrator.session));
+  const piSetup = setup.agents.find((agent: { id: string }) => agent.id === 'agent_pi');
+  expect(piSetup.setup.status).toBe('blocked');
+  expect(piSetup.setup.diagnostics).toContainEqual(
+    expect.objectContaining({
+      code: 'agent_setup.model_incompatible_inputs',
+      message: expect.stringContaining('local-custom/local/image-only (image)'),
+    })
   );
 }, 120_000);
