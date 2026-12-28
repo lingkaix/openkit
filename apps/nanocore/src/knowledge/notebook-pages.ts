@@ -1,7 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { KnowledgeOwnerScope } from '@openkit/protocol';
 import type { KnowledgeRetrievalExclusion } from '@openkit/protocol/retained';
-import { readOpenSources, type WorkSources } from '../history/source-lineage-read.js';
+import {
+  readOpenSources,
+  readSourcesOpenToEveryMember,
+  type WorkSources,
+} from '../history/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
 import type { FileWorkerStoredNotebook } from '../storage/file-worker-protocol.js';
@@ -309,6 +313,125 @@ export async function readStoredNotebook(
     pointers,
     pointerTexts: stored.pointerTexts,
   };
+}
+
+/**
+ * Returns the sorted IDs of Knowledge pages readable by every member of the Workspace and its
+ * agents (Point 34: workspace-wide origins, non-sensitive, non-suppressed, and either Workspace-wide
+ * or scoped to `allowedOpenGoalId`). Never initializes a missing notebook.
+ */
+export async function readWorkspaceWideNotebookPageIds(
+  scope: WorkspaceHistoryScope,
+  allowedOpenGoalId: string | null = null
+): Promise<readonly string[]> {
+  const { dataRoot, caller, owner, signal } = scope;
+  if (caller.kind === 'core') return [];
+  const { workspaceId } = owner;
+  const current = await readHeadOffMain(dataRoot, workspaceId, caller, { signal });
+  if (!current.head) return [];
+  const head = current.head;
+  const suppressions = indexActiveSuppressions('workspace', current.suppressions);
+  const ownerRoot = resolveDataRootPath(dataRoot, 'workspaces', workspaceId);
+  const { notebook, scopeSchemaText } = await loadNotebookForHead(
+    workspaceId,
+    ownerRoot,
+    head,
+    signal
+  );
+  const stored = await readStoredNotebook(
+    {
+      ownerRoot,
+      rawRoot: `${ownerRoot}/knowledge/raw`,
+      ownerScope: { kind: 'workspace', workspaceId },
+      notebook,
+      revision: head.notebookCommit,
+      knowledgeBaseId: head.knowledgeBaseId,
+      scopeSchemaText,
+    },
+    (texts) => decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, texts),
+    signal
+  );
+  const work = workBehind(stored.read, stored.pointers.values());
+  const openRaw = await readSourcesOpenToEveryMember(scope, work);
+  const open: WorkSources = {
+    ...openRaw,
+    ...(allowedOpenGoalId !== null ? { goalIds: [allowedOpenGoalId] } : {}),
+  };
+  const threadIds = new Set(open.threadIds);
+  const turnIds = new Set(open.turnIds);
+  const isOpenSource = ({ source: { originatingThreadId, originatingTurnId } }: SourcePointer) =>
+    (!originatingThreadId || threadIds.has(originatingThreadId)) &&
+    (!originatingTurnId || turnIds.has(originatingTurnId));
+  const digests = new Map(stored.read.map(({ contentDigest, id }) => [id, contentDigest]));
+  const earlierPaths = stored.read
+    .filter(({ sourceReferences }) =>
+      sourceReferences.some((reference) => {
+        const cited = parseKnowledgePageSourceReference(reference, stored.pageScopeId);
+        return (
+          cited?.contentDigest && digests.get(cited.reference.objectId) !== cited.contentDigest
+        );
+      })
+    )
+    .map(({ id }) => `${id}.md`)
+    .sort();
+  let closedEarlier = new Set<string>();
+  if (earlierPaths.length > 0) {
+    const view = {
+      scope,
+      repoPath: notebook.path,
+      identity: {
+        ownerScope: stored.ownerScope,
+        knowledgeBaseId: stored.knowledgeBaseId,
+        scopeSchemaText,
+      },
+    };
+    const origins = await originsAtRevision(view, stored.revision, earlierPaths);
+    const allEarlierWork: WorkSources = {
+      threadIds: [...new Set(origins.flatMap((entry) => entry?.threadIds ?? []))],
+      turnIds: [...new Set(origins.flatMap((entry) => entry?.turnIds ?? []))],
+      itemIds: [...new Set(origins.flatMap((entry) => entry?.itemIds ?? []))],
+      goalIds: [...new Set(origins.flatMap((entry) => entry?.goalIds ?? []))],
+    };
+    const openEarlier = await readSourcesOpenToEveryMember(scope, allEarlierWork);
+    const openEarlierThreads = new Set(openEarlier.threadIds);
+    const openEarlierTurns = new Set(openEarlier.turnIds);
+    const openEarlierItems = new Set(openEarlier.itemIds);
+    const openEarlierGoals = new Set(allowedOpenGoalId !== null ? [allowedOpenGoalId] : []);
+    closedEarlier = new Set(
+      earlierPaths
+        .filter((_, index) => {
+          const entry = origins[index];
+          if (!entry) return false;
+          return (
+            entry.invalidGoalScope === true ||
+            !entry.threadIds.every((id) => openEarlierThreads.has(id)) ||
+            !entry.turnIds.every((id) => openEarlierTurns.has(id)) ||
+            !entry.itemIds.every((id) => openEarlierItems.has(id)) ||
+            !(entry.goalIds ?? []).every((id) => openEarlierGoals.has(id))
+          );
+        })
+        .map((path) => path.slice(0, -3))
+    );
+  }
+  const pages = openNotebook(
+    stored,
+    open,
+    isOpenSource,
+    () => readCurrent(scope, null, null, allowedOpenGoalId),
+    closedEarlier,
+    suppressions,
+    signal
+  );
+  const withheld = pages.withheldPages(true);
+  const readable: string[] = [];
+  const admit = (page: NotebookPage) => {
+    if (suppressions.hidesPage(page.id)) return;
+    if (!page.isOpen || page.isSensitive || withheld.has(page.id)) return;
+    readable.push(page.id);
+  };
+  if (pages.overview) admit(pages.overview);
+  for (const page of pages.pages.values()) admit(page);
+  return readable.sort();
 }
 
 /**

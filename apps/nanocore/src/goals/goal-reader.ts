@@ -8,9 +8,12 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import {
+  GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE,
   GoalBoardChangeProposalSchema,
   GoalCompletionCandidateSchema,
+  type GoalProjectedUpstreamInput,
   type GoalRecord,
+  type GoalUnavailableAttachment,
   type GoalUpstreamInput,
   type GoalView,
   GoalViewSchema,
@@ -25,7 +28,6 @@ import {
   readThreadRow,
   readTurnRow,
 } from '../history/history-records.js';
-import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -63,7 +65,13 @@ import {
   goalIntentOf,
   requireApprovableGoalRequest,
 } from './goal-decisions.js';
-import { artifactHeadInfo, goalContentRoot, verifyUpstreamInputInTx } from './goal-evidence.js';
+import {
+  artifactHeadInfo,
+  goalContentRoot,
+  isThreadAvailableOnGoalInTx,
+  isThreadOpenToWholeWorkspaceInTx,
+  verifyUpstreamInputInTx,
+} from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
 
@@ -73,7 +81,7 @@ export interface GoalAddress {
   readonly goalId?: string | undefined;
 }
 
-/** Task-scoped narrowing for leaf Worker Goal reads (`A-POL-91`). */
+/** Task-scoped narrowing for leaf Worker Goal reads (`A-POL-91`, for clean context). */
 export interface WorkerTaskReadScope {
   readonly cardId: string;
   readonly threadId: string;
@@ -83,8 +91,7 @@ export interface WorkerTaskReadScope {
 export interface GoalReadContext {
   readonly caller: StorageCaller;
   /**
-   * Receiving Thread for audience-transfer checks (`mayUseThreadForDestination`).
-   * Required (non-null) whenever `toModel` is true; `null` only for direct human reads.
+   * Receiving Thread for model reads (`toModel: true`). `null` for direct human reads.
    */
   readonly outputThreadId: string | null;
   readonly toModel: boolean;
@@ -160,12 +167,22 @@ export interface GoalTaskContextView {
   readonly upstreamInputs: readonly GoalTaskContextPin[];
 }
 
-const OVERVIEW_PAGE_ID = 'index';
+export interface GoalGateProjection {
+  readonly isGoalGate: boolean;
+  readonly visible: boolean;
+  readonly hasUnavailableAttachments: boolean;
+  readonly projectedIntent: Readonly<Record<string, unknown>> | null;
+}
+
+const UNAVAILABLE_ATTACHMENT: GoalUnavailableAttachment = {
+  kind: 'unavailable',
+  message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE,
+};
 
 const normalizeKnowledgePageId = (pageRef: string): string =>
   pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
 
-/** Loads a Goal row only when the caller may read its Thread. */
+/** Loads a Goal row only when the caller may read its Thread (keeps RC8 restricted Goals closed). */
 export function visibleGoalInTx(
   tx: StorageReadTx,
   address: GoalAddress,
@@ -184,29 +201,33 @@ export function visibleGoalInTx(
   return row;
 }
 
-/** Shared reader helpers inside one Workspace read transaction. */
-function makeReaderPredicates(
+/**
+ * Uniform full-facts availability predicates for one Goal (Point 34).
+ * Every member of the Workspace (or every reader of an existing RC8 restricted Goal) gets the
+ * exact same availability decisions; narrower or missing attachments project uniformly as
+ * `"This attachment is no longer available"`.
+ */
+function makeGoalAvailability(
   tx: StorageReadTx,
   row: GoalRow,
+  goalThread: Thread,
   options: {
     readonly caller: StorageCaller;
-    readonly destination?: { output: Thread; isForEveryMember: boolean } | undefined;
     readonly contentRoot: string | null;
-    readonly readableKnowledgePages: readonly string[] | null;
+    readonly workspaceWideKnowledgePages: readonly string[] | null;
     readonly cardsById: ReadonlyMap<string, ReturnType<typeof readCards>[number]>;
   }
 ) {
-  const { caller, destination, contentRoot, readableKnowledgePages, cardsById } = options;
+  const { caller, contentRoot, workspaceWideKnowledgePages, cardsById } = options;
   const { workspaceId, goalId } = row.goal;
   const owner = { kind: 'workspace' as const, workspaceId };
 
-  const threadAccessCache = new Map<string, boolean>();
-  const canReadThread = (tid: string): boolean => {
-    const cached = threadAccessCache.get(tid);
+  const threadCache = new Map<string, boolean>();
+  const isThreadAvailable = (tid: string): boolean => {
+    const cached = threadCache.get(tid);
     if (cached !== undefined) return cached;
-    const thread = readThreadRow(tx, owner, tid)?.thread;
-    const allowed = !!thread && mayUseThreadForDestination(thread, caller, destination ?? {});
-    threadAccessCache.set(tid, allowed);
+    const allowed = isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, tid, caller);
+    threadCache.set(tid, allowed);
     return allowed;
   };
 
@@ -216,25 +237,48 @@ function makeReaderPredicates(
       .map((entry) => entry.page_id)
   );
   const allowedKnowledgeSet =
-    readableKnowledgePages !== null ? new Set(readableKnowledgePages) : null;
-  const mayReadKnowledgePage = (pageRef: string): boolean => {
+    workspaceWideKnowledgePages !== null ? new Set(workspaceWideKnowledgePages) : null;
+  const isKnowledgePageAvailable = (pageRef: string): boolean => {
     const id = normalizeKnowledgePageId(pageRef);
     if (suppressedPages.has(id)) return false;
-    // Fail-closed: if the caller did not load a pinned notebook snapshot, no Knowledge page is admitted.
     if (allowedKnowledgeSet === null) return false;
-    return allowedKnowledgeSet.has(id) || (id === OVERVIEW_PAGE_ID && allowedKnowledgeSet.has(id));
+    return allowedKnowledgeSet.has(id);
   };
 
-  const mayReadInput = (input: GoalUpstreamInput): boolean => {
+  const isInputAvailable = (input: GoalUpstreamInput): boolean => {
     const verified = verifyUpstreamInputInTx(tx, workspaceId, input, caller, {
       cardsById,
-      ...(destination ? { destination } : {}),
       contentRoot,
+      goalThread,
     });
     return verified.readable && verified.exists && verified.digestMatches;
   };
 
-  const canReadDelegationResource = (resource: unknown): boolean => {
+  const projectInput = (input: GoalUpstreamInput): GoalProjectedUpstreamInput => {
+    if (!isInputAvailable(input)) return UNAVAILABLE_ATTACHMENT;
+    if (input.kind === 'artifact') {
+      return {
+        kind: 'artifact',
+        sourceCardId: input.sourceCardId,
+        sourceDeliveryItemId: input.sourceDeliveryItemId,
+        artifactId: input.artifactId,
+        artifactVersion: input.artifactVersion,
+        digest: input.digest,
+      };
+    }
+    return {
+      kind: 'item',
+      threadId: input.threadId,
+      turnId: input.turnId,
+      itemId: input.itemId,
+      digest: input.digest,
+    };
+  };
+
+  const projectKnowledgePage = (pageRef: string): string =>
+    isKnowledgePageAvailable(pageRef) ? pageRef : GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE;
+
+  const isDelegationResourceAvailable = (resource: unknown): boolean => {
     const parsed = PolicyResourceV1Schema.safeParse(resource);
     if (!parsed.success) return false;
     const res = parsed.data;
@@ -245,112 +289,177 @@ function makeReaderPredicates(
       return false;
     if (container.kind === 'goal') return container.id === goalId;
     if (container.kind === 'workspace') return container.id === workspaceId;
-    if (container.kind === 'thread') return canReadThread(container.id);
+    if (container.kind === 'thread') return isThreadAvailable(container.id);
     if (container.kind === 'turn') {
       const tid = readTurnRow(tx, owner, container.id)?.turn.threadId;
-      return !!tid && canReadThread(tid);
+      return !!tid && isThreadAvailable(tid);
     }
     return false;
   };
 
-  const canReadCompletionCandidate = (
-    candidate: z.output<typeof GoalCompletionCandidateSchema>,
-    verdicts?: ReadonlyMap<string, { readonly threadId: string }>
+  const isEvidenceAvailable = (
+    ev: z.output<typeof GoalCompletionCandidateSchema>['evidence'][number]
   ): boolean => {
-    for (const ref of candidate.acceptedCards) {
-      const item = readItemDigest(tx, ref.deliveryItemId);
-      if (!item || !canReadThread(item.threadId)) return false;
-      const verdict = verdicts?.get(ref.deliveryItemId);
-      if (verdict && !canReadThread(verdict.threadId)) return false;
-    }
-    for (const ev of candidate.evidence) {
-      switch (ev.kind) {
-        case 'item': {
-          const item = readItemDigest(tx, ev.id);
-          if (!item || !canReadThread(item.threadId)) return false;
-          break;
-        }
-        case 'artifact': {
-          const head = artifactHeadInfo(tx, ev.id);
-          if (!head) return false;
-          if (head.threadId !== null && !canReadThread(head.threadId)) return false;
-          const origin = artifactOriginThread(tx, ev.id);
-          if (origin !== null && !(typeof origin === 'string' && canReadThread(origin)))
-            return false;
-          break;
-        }
-        case 'capability-call': {
-          const call = findCapabilityCallByIdInTx(tx, ev.id);
-          if (!call || (call.thread_id !== null && !canReadThread(call.thread_id))) return false;
-          break;
-        }
-        case 'evidence-bundle': {
-          const bundle = tx.get<{ thread_id: string | null }>(
-            `SELECT thread_id FROM evidence_bundles
-             WHERE evidence_bundle_id = ? AND import_status NOT IN ('quarantined', 'expired')`,
-            ev.id
-          );
-          if (!bundle || (bundle.thread_id !== null && !canReadThread(bundle.thread_id)))
-            return false;
-          break;
-        }
-        case 'knowledge-source':
-          return false;
+    switch (ev.kind) {
+      case 'item': {
+        const item = readItemDigest(tx, ev.id);
+        return !!item && isThreadAvailable(item.threadId);
       }
+      case 'artifact': {
+        const head = artifactHeadInfo(tx, ev.id);
+        if (!head) return false;
+        if (head.threadId !== null && !isThreadAvailable(head.threadId)) return false;
+        const origin = artifactOriginThread(tx, ev.id);
+        return origin === null || (typeof origin === 'string' && isThreadAvailable(origin));
+      }
+      case 'capability-call': {
+        const call = findCapabilityCallByIdInTx(tx, ev.id);
+        return !!call && (call.thread_id === null || isThreadAvailable(call.thread_id));
+      }
+      case 'evidence-bundle': {
+        const bundle = tx.get<{ thread_id: string | null }>(
+          `SELECT thread_id FROM evidence_bundles
+           WHERE evidence_bundle_id = ? AND import_status NOT IN ('quarantined', 'expired')`,
+          ev.id
+        );
+        return !!bundle && (bundle.thread_id === null || isThreadAvailable(bundle.thread_id));
+      }
+      case 'knowledge-source':
+        return false;
     }
-    return true;
   };
 
-  const isGoalIntentFullyVisible = (
+  const projectCompletionCandidate = (
+    candidate: z.output<typeof GoalCompletionCandidateSchema>,
+    verdicts?: ReadonlyMap<string, { readonly threadId: string }>
+  ) => {
+    let hasUnavailable = false;
+    const acceptedCards = candidate.acceptedCards.map((ref) => {
+      const item = readItemDigest(tx, ref.deliveryItemId);
+      const verdict = verdicts?.get(ref.deliveryItemId);
+      const available =
+        !!item &&
+        isThreadAvailable(item.threadId) &&
+        (!verdict || isThreadAvailable(verdict.threadId));
+      if (!available) {
+        hasUnavailable = true;
+        return UNAVAILABLE_ATTACHMENT;
+      }
+      return {
+        cardId: ref.cardId,
+        cardRevision: ref.cardRevision,
+        requirementRevision: ref.requirementRevision,
+        deliveryItemId: ref.deliveryItemId,
+      };
+    });
+    const evidence = candidate.evidence.map((ev) => {
+      if (!isEvidenceAvailable(ev)) {
+        hasUnavailable = true;
+        return UNAVAILABLE_ATTACHMENT;
+      }
+      return { kind: ev.kind, id: ev.id, digest: ev.digest };
+    });
+    return {
+      hasUnavailable,
+      projected: {
+        intentRevision: candidate.intentRevision,
+        intent: candidate.intent,
+        evidence,
+        acceptedCards,
+        unresolvedWork: [...candidate.unresolvedWork],
+        summary: candidate.summary,
+      },
+    };
+  };
+
+  /**
+   * Projects a Goal approval request intent uniformly for every member: replaces unavailable
+   * attachments with `"This attachment is no longer available"` without hiding the request.
+   */
+  const projectGoalIntent = (
     intent: Readonly<Record<string, unknown>> | null,
     verdicts?: ReadonlyMap<string, { readonly threadId: string }>
-  ): boolean => {
-    if (!intent) return false;
+  ): {
+    readonly projectedIntent: Readonly<Record<string, unknown>>;
+    readonly hasUnavailableAttachments: boolean;
+  } => {
+    if (!intent) return { projectedIntent: {}, hasUnavailableAttachments: true };
     if (intent.operation === BOARD_CHANGE_APPROVAL) {
       const parsed = GoalBoardChangeProposalSchema.safeParse(intent);
-      if (!parsed.success) return false;
-      for (const op of parsed.data.operations) {
-        if (op.op !== 'card.create' && op.op !== 'card.edit') continue;
-        if (op.upstreamInputs !== undefined) {
-          if (!op.upstreamInputs.every(mayReadInput)) return false;
-          if (
-            op.op === 'card.edit' &&
-            !cardsById.get(op.cardId)?.upstreamInputs.every(mayReadInput)
-          ) {
-            return false;
-          }
-        }
-        if (op.designatedKnowledgePages !== undefined) {
-          if (!op.designatedKnowledgePages.every(mayReadKnowledgePage)) return false;
-          if (
-            op.op === 'card.edit' &&
-            !cardsById.get(op.cardId)?.designatedKnowledgePages.every(mayReadKnowledgePage)
-          ) {
-            return false;
-          }
-        }
-      }
-      return true;
+      if (!parsed.success) return { projectedIntent: {}, hasUnavailableAttachments: true };
+      let hasUnavailable = false;
+      const operations = parsed.data.operations.map((op) => {
+        if (op.op !== 'card.create' && op.op !== 'card.edit') return op;
+        const projectedInputs =
+          op.upstreamInputs !== undefined
+            ? op.upstreamInputs.map((pin) => {
+                const projected = projectInput(pin);
+                if (projected.kind === 'unavailable') hasUnavailable = true;
+                return projected;
+              })
+            : undefined;
+        const projectedPages =
+          op.designatedKnowledgePages !== undefined
+            ? op.designatedKnowledgePages.map((pageRef) => {
+                if (!isKnowledgePageAvailable(pageRef)) {
+                  hasUnavailable = true;
+                  return GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE;
+                }
+                return pageRef;
+              })
+            : undefined;
+        return {
+          ...op,
+          ...(projectedInputs !== undefined ? { upstreamInputs: projectedInputs } : {}),
+          ...(projectedPages !== undefined ? { designatedKnowledgePages: projectedPages } : {}),
+        };
+      });
+      return {
+        hasUnavailableAttachments: hasUnavailable,
+        projectedIntent: {
+          operation: parsed.data.operation,
+          goalId: parsed.data.goalId,
+          intentRevision: parsed.data.intentRevision,
+          summary: parsed.data.summary,
+          operations,
+          affectedCardRevisions: parsed.data.affectedCardRevisions.map((entry) => ({
+            cardId: entry.cardId,
+            revision: entry.revision,
+          })),
+          proposalDigest: parsed.data.proposalDigest,
+        },
+      };
     }
     if (intent.operation === COMPLETION_ACCEPTANCE) {
       const parsed = GoalCompletionCandidateSchema.safeParse(intent.candidate);
-      if (!parsed.success) return false;
-      return canReadCompletionCandidate(parsed.data, verdicts);
+      if (!parsed.success) return { projectedIntent: {}, hasUnavailableAttachments: true };
+      const { hasUnavailable, projected } = projectCompletionCandidate(parsed.data, verdicts);
+      return {
+        hasUnavailableAttachments: hasUnavailable,
+        projectedIntent: {
+          operation: intent.operation,
+          goalId: intent.goalId,
+          candidate: projected,
+          selectionDigest: intent.selectionDigest,
+        },
+      };
     }
-    return false;
+    return { projectedIntent: {}, hasUnavailableAttachments: true };
   };
 
   return {
-    canReadThread,
-    mayReadKnowledgePage,
-    mayReadInput,
-    canReadDelegationResource,
-    canReadCompletionCandidate,
-    isGoalIntentFullyVisible,
+    isThreadAvailable,
+    isKnowledgePageAvailable,
+    isInputAvailable,
+    projectInput,
+    projectKnowledgePage,
+    isDelegationResourceAvailable,
+    projectCompletionCandidate,
+    projectGoalIntent,
   };
 }
 
-/** Join existing receipts once, only for entries the sender may still see. */
+/** Join existing receipts once, only for entries the sender may see. */
 function senderMentions(
   tx: StorageReadTx,
   goal: Pick<GoalRecord, 'workspaceId' | 'threadId'>,
@@ -358,10 +467,7 @@ function senderMentions(
   tasks: GoalView['tasks'],
   links: readonly GoalTaskLink[],
   userId: string
-): {
-  readonly deliveries: NonNullable<GoalView['mentionDeliveries']>;
-  readonly withheld: boolean;
-} {
+): NonNullable<GoalView['mentionDeliveries']> {
   type Mention = NonNullable<GoalView['mentionDeliveries']>[number];
   const sources = new Map<string, Pick<Mention, 'itemId' | 'mention'>>();
   for (const { id: itemId, goalEntry: entry } of entries) {
@@ -372,7 +478,7 @@ function senderMentions(
       sources.set(mentionOccurrenceId(itemId, mention), { itemId, mention });
     }
   }
-  if (!sources.size) return { deliveries: [], withheld: false };
+  if (!sources.size) return [];
   const receipts = readAgentDeliveriesInTx(tx, [...sources.keys()]);
   const readable = new Set([goal.threadId]);
   const visible = new Map(tasks.map((task) => [task.threadId, task]));
@@ -388,8 +494,7 @@ function senderMentions(
     )
       unprovenVacancies.add(`${link.cardId}:${link.role === 'reviewer' ? 'reviewer' : 'holder'}`);
   }
-  let withheld = false;
-  const deliveries = Array.from(sources, ([key, source]): Mention => {
+  return Array.from(sources, ([key, source]): Mention => {
     const receipt = receipts.get(key);
     const { itemId, mention } = source;
     if (!receipt) {
@@ -410,7 +515,6 @@ function senderMentions(
       if (!receipt.recipientTurnId || !receipt.consumedInputDigest)
         return { ...source, state: 'unknown' };
       const canSeeRecipient = readable.has(receipt.recipientThreadId);
-      if (!canSeeRecipient) withheld = true;
       return {
         ...source,
         state: 'received',
@@ -419,13 +523,13 @@ function senderMentions(
     }
     return { ...source, state: receipt.state === 'queued' ? 'waiting' : receipt.state };
   });
-  return { deliveries, withheld };
 }
 
 /**
- * Single canonical-then-projected Goal view builder. Computes full-board canonical truth once,
- * then projects every field explicitly (zero object spreads of stored links/attempts/cards)
- * for `(caller, outputThreadId, toModel, readableKnowledgePages, workerTaskScope)`.
+ * Single uniform canonical-then-projected Goal view builder (Point 34).
+ * Computes full-board canonical truth once and projects every field explicitly (zero spreads of
+ * stored records). Every member of the Workspace receives the identical board; leaf Workers are
+ * narrowed to `workerTaskScope` (`A-POL-91`) for clean context.
  */
 export function projectGoalInTx(
   tx: StorageReadTx,
@@ -462,22 +566,26 @@ export function projectGoalInTx(
   const { goal } = row;
   const { workspaceId, threadId, goalId } = goal;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const output = outputThreadId ? readThreadRow(tx, owner, outputThreadId)?.thread : undefined;
-  if (outputThreadId && (!output || !mayReadThreadRecord(output, caller)))
+  const goalThread = readThreadRow(tx, owner, threadId)?.thread;
+  if (!goalThread || !mayReadThreadRecord(goalThread, caller)) {
     throw new StorageOperationRefusalError('not_found');
-  const destination = output ? { output, isForEveryMember: false } : undefined;
+  }
+  if (outputThreadId) {
+    const output = readThreadRow(tx, owner, outputThreadId)?.thread;
+    if (!output || !mayReadThreadRecord(output, caller)) {
+      throw new StorageOperationRefusalError('not_found');
+    }
+  }
 
   const canonical = computeCanonicalGoalBoard(tx, row, Date.now(), contentRoot);
   const { cards: rawCards, cardsById: rawCardsById, allLinks: links, results } = canonical;
 
-  const predicates = makeReaderPredicates(tx, row, {
+  const availability = makeGoalAvailability(tx, row, goalThread, {
     caller,
-    destination,
     contentRoot,
-    readableKnowledgePages,
+    workspaceWideKnowledgePages: readableKnowledgePages,
     cardsById: rawCardsById,
   });
-  if (!predicates.canReadThread(threadId)) throw new StorageOperationRefusalError('not_found');
 
   // Narrow visible cards for leaf Workers (A-POL-91): own card, verified non-proposed ancestry,
   // direct dependencies, and direct replacement targets.
@@ -502,34 +610,24 @@ export function projectGoalInTx(
   })();
 
   const projectedBoard = projectGoalBoard(tx, canonical, {
+    goalThread,
     caller,
-    destination,
     visibleCardIds,
+    isKnowledgePageAvailable: availability.isKnowledgePageAvailable,
   });
   const visible = projectedBoard.visibleLinks;
 
-  let goalDetailsWithheld = projectedBoard.goalDetailsWithheld;
-  const cardWithheld = new Set<string>(projectedBoard.withheldCardIds);
-  const markCardWithheld = (cardId: string) => {
-    if (!visibleCardIds || visibleCardIds.has(cardId)) cardWithheld.add(cardId);
-    goalDetailsWithheld = true;
-  };
-
-  const projectDeliveryItemId = (cardId: string, deliveryItemId: string | null): string | null => {
+  const projectDeliveryItemId = (deliveryItemId: string | null): string | null => {
     if (deliveryItemId === null) return null;
     const item = readItemDigest(tx, deliveryItemId);
-    if (item && predicates.canReadThread(item.threadId)) return deliveryItemId;
-    markCardWithheld(cardId);
-    return null;
+    return item && availability.isThreadAvailable(item.threadId) ? deliveryItemId : null;
   };
 
-  // Explicit whitelisting of intentHistory; withhold delegations outside audience or under Worker scope.
   const projectedIntentHistory = goal.intentHistory.map((entry) => {
     const keepDelegation =
       entry.delegation !== null &&
       !workerTaskScope &&
-      entry.delegation.scope.resources.every(predicates.canReadDelegationResource);
-    if (entry.delegation !== null && !keepDelegation) goalDetailsWithheld = true;
+      entry.delegation.scope.resources.every(availability.isDelegationResourceAvailable);
     return {
       revision: entry.revision,
       intent: entry.intent,
@@ -541,31 +639,21 @@ export function projectGoalInTx(
     };
   });
 
-  // Withhold entire accepted completion candidate when any cited delivery/evidence is protected.
-  let projectedDisposition = goal.disposition;
-  if (goal.disposition?.kind === 'accepted') {
-    const candidateVisible =
-      predicates.canReadCompletionCandidate(goal.disposition.candidate, results.verdicts) &&
-      (!visibleCardIds ||
-        goal.disposition.candidate.acceptedCards.every((ref) => visibleCardIds.has(ref.cardId)));
-    if (!candidateVisible) {
-      goalDetailsWithheld = true;
-      projectedDisposition = {
-        kind: 'accepted',
-        at: goal.disposition.at,
-        actorId: goal.disposition.actorId,
-        pendingRequestId: goal.disposition.pendingRequestId,
-        candidate: {
-          intentRevision: goal.disposition.candidate.intentRevision,
-          intent: goal.disposition.candidate.intent,
-          evidence: [],
-          acceptedCards: [],
-          unresolvedWork: [],
-          summary: 'Details withheld.',
-        },
-      };
-    }
-  }
+  // Point 34: A finished Goal stays finished; unavailable attachments in its completion record
+  // project uniformly as "This attachment is no longer available".
+  const projectedDisposition =
+    goal.disposition?.kind === 'accepted'
+      ? {
+          kind: 'accepted' as const,
+          at: goal.disposition.at,
+          actorId: goal.disposition.actorId,
+          pendingRequestId: goal.disposition.pendingRequestId,
+          candidate: availability.projectCompletionCandidate(
+            goal.disposition.candidate,
+            results.verdicts
+          ).projected,
+        }
+      : goal.disposition;
 
   const inputsAtRevision = (() => {
     if (!inputAt) return undefined;
@@ -578,20 +666,16 @@ export function projectGoalInTx(
     const snapshot = card.inputRevisions.find(
       ({ throughRevision }) => inputAt.revision <= throughRevision
     );
-    const sourceInputs = (snapshot ?? card).upstreamInputs;
-    const visibleInputs = sourceInputs.filter(predicates.mayReadInput);
-    if (visibleInputs.length < sourceInputs.length) markCardWithheld(inputAt.cardId);
     return {
       cardId: inputAt.cardId,
       revision: inputAt.revision,
-      upstreamInputs: visibleInputs,
+      upstreamInputs: (snapshot ?? card).upstreamInputs.map(availability.projectInput),
     };
   })();
 
-  // Explicit whitelisting of visible Tasks and Turns (never spread `...link` or `...attempt`).
+  // Explicit whitelisting of visible Tasks and Turns (never spread stored links or attempts).
   const tasks = visible.flatMap((link) => {
     const thread = readThreadRow(tx, owner, link.threadId)?.thread;
-    if (!mayReadThreadRecord(thread ?? { id: link.threadId, owner }, caller)) return [];
     const turns = thread
       ? listTurnRows(tx, owner, link.threadId, -1, -1).flatMap(({ turn }) =>
           turn.agentId ? [turn] : []
@@ -607,7 +691,7 @@ export function projectGoalInTx(
         cardRevision: link.cardRevision,
         intentRevision: link.intentRevision,
         role: link.role,
-        deliveryItemId: projectDeliveryItemId(link.cardId, link.deliveryItemId),
+        deliveryItemId: projectDeliveryItemId(link.deliveryItemId),
         requirementRevision: link.requirementRevision,
         cadenceTickAt: link.cadenceTickAt,
         missing: !thread,
@@ -620,7 +704,7 @@ export function projectGoalInTx(
             ? attempt.dependencies.flatMap((dep) => {
                 if (visibleCardIds && !visibleCardIds.has(dep.cardId)) return [];
                 const source = readItemDigest(tx, dep.deliveryItemId);
-                return source && predicates.canReadThread(source.threadId)
+                return source && availability.isThreadAvailable(source.threadId)
                   ? [
                       {
                         cardId: dep.cardId,
@@ -631,13 +715,6 @@ export function projectGoalInTx(
                   : [];
               })
             : undefined;
-          if (
-            attempt &&
-            visibleDependencies &&
-            visibleDependencies.length < attempt.dependencies.length
-          ) {
-            markCardWithheld(link.cardId);
-          }
           return {
             turnId: id,
             status,
@@ -652,7 +729,7 @@ export function projectGoalInTx(
                     cardRevision: attempt.cardRevision,
                     intentRevision: attempt.intentRevision,
                     role: attempt.role,
-                    deliveryItemId: projectDeliveryItemId(link.cardId, attempt.deliveryItemId),
+                    deliveryItemId: projectDeliveryItemId(attempt.deliveryItemId),
                     requirementRevision: attempt.requirementRevision,
                     cadenceTickAt: attempt.cadenceTickAt,
                   },
@@ -678,18 +755,25 @@ export function projectGoalInTx(
     ];
   });
 
-  // Explicit whitelisting of visible cards; card-local `detailsWithheld` only (Point 33).
+  // Explicit whitelisting of visible cards (uniform across every Workspace member).
   const cards = rawCards.flatMap((card) => {
     if (visibleCardIds && !visibleCardIds.has(card.cardId)) return [];
     const result = results.acceptedResult(card.cardId);
     const verdict = result && results.verdicts.get(result.itemId);
-    const canSeeAccepted =
+    const resultArtifactsAvailable =
+      result?.resultRefs.every((ref) => {
+        const origin = artifactOriginThread(tx, ref.artifactId);
+        return (
+          origin === null || (typeof origin === 'string' && availability.isThreadAvailable(origin))
+        );
+      }) ?? false;
+    const resultAvailable =
       !!result &&
       !!verdict &&
-      predicates.canReadThread(result.threadId) &&
-      predicates.canReadThread(verdict.threadId);
-    if (result && !canSeeAccepted) markCardWithheld(card.cardId);
-    const acceptedDelivery = canSeeAccepted
+      availability.isThreadAvailable(result.threadId) &&
+      availability.isThreadAvailable(verdict.threadId) &&
+      resultArtifactsAvailable;
+    const acceptedDelivery = resultAvailable
       ? {
           itemId: result.itemId,
           threadId: result.threadId,
@@ -706,28 +790,16 @@ export function projectGoalInTx(
         }
       : null;
 
-    const upstreamInputs = card.upstreamInputs.filter(predicates.mayReadInput);
-    if (upstreamInputs.length < card.upstreamInputs.length) markCardWithheld(card.cardId);
-    const designatedKnowledgePages = card.designatedKnowledgePages.filter(
-      predicates.mayReadKnowledgePage
-    );
-    if (designatedKnowledgePages.length < card.designatedKnowledgePages.length) {
-      markCardWithheld(card.cardId);
-    }
-
     const parentCardId =
       card.parentCardId !== null && (!visibleCardIds || visibleCardIds.has(card.parentCardId))
         ? card.parentCardId
         : null;
-    if (card.parentCardId !== null && parentCardId === null) markCardWithheld(card.cardId);
     const dependsOn = visibleCardIds
       ? card.dependsOn.filter((depId) => visibleCardIds.has(depId))
       : [...card.dependsOn];
-    if (dependsOn.length < card.dependsOn.length) markCardWithheld(card.cardId);
     const replacedBy = visibleCardIds
       ? card.replacedBy.filter((repId) => visibleCardIds.has(repId))
       : [...card.replacedBy];
-    if (replacedBy.length < card.replacedBy.length) markCardWithheld(card.cardId);
 
     return [
       {
@@ -754,18 +826,20 @@ export function projectGoalInTx(
         startAt: card.startAt,
         dueAt: card.dueAt,
         dueAtRequired: card.dueAtRequired,
-        upstreamInputs,
-        designatedKnowledgePages,
+        upstreamInputs: card.upstreamInputs.map(availability.projectInput),
+        designatedKnowledgePages: card.designatedKnowledgePages.map(
+          availability.projectKnowledgePage
+        ),
         acceptedDelivery,
         ...(card.stopping !== undefined ? { stopping: card.stopping } : {}),
         createdAt: card.createdAt,
         updatedAt: card.updatedAt,
-        ...(cardWithheld.has(card.cardId) ? { detailsWithheld: true as const } : {}),
       },
     ];
   });
 
-  // Point 33: Goal requests (pending and settled) are shown whole or omitted completely.
+  // Point 34: every Goal request is shown whole to every member, with unavailable attachments
+  // projected uniformly as "This attachment is no longer available".
   const gateRows = tx.all<StoredGateRow>(
     `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
      WHERE workspace_id = ? AND thread_id = ? AND json_extract(governed_intent_json, '$.goalId') = ?
@@ -775,55 +849,38 @@ export function projectGoalInTx(
     goalId
   );
   const requests = workerTaskScope
-    ? (() => {
-        if (gateRows.length > 0) goalDetailsWithheld = true;
-        return [];
-      })()
-    : gateRows.flatMap((gate) => {
+    ? []
+    : gateRows.map((gate) => {
         const intent = gate.governed_intent_json
           ? (JSON.parse(gate.governed_intent_json) as Readonly<Record<string, unknown>>)
           : null;
-        if (!predicates.isGoalIntentFullyVisible(intent, results.verdicts)) {
-          goalDetailsWithheld = true;
-          return [];
-        }
-        const canSeeExactIntent =
-          caller.kind === 'core' ||
-          caller.isDeploymentAdministrator ||
-          caller.userId === gate.responsible_user_id;
-        return [
-          {
-            requestId: gate.request_id,
-            turnId: gate.raising_turn_id,
-            operation: String(intent?.operation ?? ''),
-            state: gate.state,
-            resolution: gate.resolution,
-            reason: gate.invalidating_event ?? gate.disposition_reason,
-            decidingActorId: gate.deciding_actor_id,
-            claim: gate.claim,
-            disposition: gate.disposition,
-            exactIntent: canSeeExactIntent ? (intent ?? {}) : {},
-          },
-        ];
+        const { projectedIntent } = availability.projectGoalIntent(intent, results.verdicts);
+        return {
+          requestId: gate.request_id,
+          turnId: gate.raising_turn_id,
+          operation: String(intent?.operation ?? ''),
+          state: gate.state,
+          resolution: gate.resolution,
+          reason: gate.invalidating_event ?? gate.disposition_reason,
+          decidingActorId: gate.deciding_actor_id,
+          claim: gate.claim,
+          disposition: gate.disposition,
+          exactIntent: projectedIntent,
+        };
       });
 
   const allConversationThreadIds = readGoalConversationThreadIds(tx, threadId);
   const conversationThreadIds = workerTaskScope
-    ? (() => {
-        if (allConversationThreadIds.length > 0) goalDetailsWithheld = true;
-        return [];
-      })()
-    : allConversationThreadIds.filter(predicates.canReadThread);
-  if (conversationThreadIds.length < allConversationThreadIds.length) goalDetailsWithheld = true;
+    ? []
+    : allConversationThreadIds.filter(availability.isThreadAvailable);
 
   const visibleEntries = results.entries.filter((entry) =>
-    predicates.canReadThread(entry.threadId)
+    availability.isThreadAvailable(entry.threadId)
   );
   const mentions =
     caller.kind === 'user' && !outputThreadId && !workerTaskScope
       ? senderMentions(tx, goal, visibleEntries, tasks, links, caller.userId)
       : undefined;
-  if (mentions?.withheld) goalDetailsWithheld = true;
 
   // Narrow public projection: omit internal stopping.completion and stored-only disposition.unresolvedIds.
   const publicStopping =
@@ -910,11 +967,10 @@ export function projectGoalInTx(
       createdAt: goal.createdAt,
       updatedAt: goal.updatedAt,
     },
-    ...(goalDetailsWithheld ? { detailsWithheld: true } : {}),
     cards,
     ...(inputsAtRevision ? { inputsAtRevision } : {}),
     conversationThreadIds,
-    ...(mentions ? { mentionDeliveries: mentions.deliveries } : {}),
+    ...(mentions ? { mentionDeliveries: mentions } : {}),
     tasks,
     requests,
     board: {
@@ -998,6 +1054,22 @@ const resolveIdInputSchema = z.strictObject({
 });
 type ResolveIdInput = z.output<typeof resolveIdInputSchema>;
 
+const resolveCardPagesInputSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  goalId: id,
+  cardId: id,
+  caller: callerField,
+});
+type ResolveCardPagesInput = z.output<typeof resolveCardPagesInputSchema>;
+
+const resolvedGoalInfoSchema = z
+  .strictObject({
+    goalId: id,
+    threadId: ThreadIdSchema,
+    isOpenToWorkspace: z.boolean(),
+  })
+  .nullable();
+
 const decisionViewSchema = z.array(GoalEntryPayloadSchema.options[1].extend({ itemId: id }));
 
 /** Storage read operations for the single Goal reader. Registered in `storage-operations/history.ts`. */
@@ -1008,11 +1080,23 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
     families: ['workspace'],
     bindSubject: (input: ResolveIdInput) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => resolveIdInputSchema.parse(payload),
-    validateOutput: (value: unknown) => id.nullable().parse(value),
+    validateOutput: (value: unknown) => resolvedGoalInfoSchema.parse(value),
     authorize: (ctx: StorageReadContext, input: ResolveIdInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: ResolveIdInput) =>
-      visibleGoalInTx(ctx.tx, input, input.caller)?.goal.goalId ?? null,
+    handler: (ctx: StorageReadContext, input: ResolveIdInput) => {
+      const row = visibleGoalInTx(ctx.tx, input, input.caller);
+      if (!row) return null;
+      return {
+        goalId: row.goal.goalId,
+        threadId: row.goal.threadId,
+        isOpenToWorkspace: isThreadOpenToWholeWorkspaceInTx(
+          ctx.tx,
+          input.workspaceId,
+          row.goal.threadId,
+          input.caller
+        ),
+      };
+    },
   },
 
   resolveTaskGoalId: {
@@ -1021,13 +1105,42 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
     families: ['workspace'],
     bindSubject: (input: ResolveIdInput) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => resolveIdInputSchema.parse(payload),
-    validateOutput: (value: unknown) => id.nullable().parse(value),
+    validateOutput: (value: unknown) => resolvedGoalInfoSchema.parse(value),
     authorize: (ctx: StorageReadContext, input: ResolveIdInput) =>
       input.caller.kind === 'core'
         ? { allowed: true as const, grant: input.caller }
         : authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: ResolveIdInput) =>
-      readTaskLink(ctx.tx, input.threadId)?.goalId ?? null,
+    handler: (ctx: StorageReadContext, input: ResolveIdInput) => {
+      const link = readTaskLink(ctx.tx, input.threadId);
+      if (!link) return null;
+      const row = readGoal(ctx.tx, { workspaceId: input.workspaceId, goalId: link.goalId });
+      if (!row) return null;
+      return {
+        goalId: row.goal.goalId,
+        threadId: row.goal.threadId,
+        isOpenToWorkspace: isThreadOpenToWholeWorkspaceInTx(
+          ctx.tx,
+          input.workspaceId,
+          row.goal.threadId,
+          input.caller
+        ),
+      };
+    },
+  },
+
+  resolveCardPages: {
+    kind: 'read',
+    op: 'history.goal.reader.resolve-card-pages',
+    families: ['workspace'],
+    bindSubject: (input: ResolveCardPagesInput) => `workspace:${input.workspaceId}`,
+    validateInput: (payload: unknown) => resolveCardPagesInputSchema.parse(payload),
+    validateOutput: (value: unknown) => z.array(z.string()).parse(value),
+    authorize: (ctx: StorageReadContext, input: ResolveCardPagesInput) =>
+      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
+    handler: (ctx: StorageReadContext, input: ResolveCardPagesInput) => {
+      const card = tryReadCard(ctx.tx, input.goalId, input.cardId)?.record;
+      return card ? [...card.designatedKnowledgePages] : [];
+    },
   },
 
   read: {
@@ -1072,9 +1185,12 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
       if (!card) return null;
       const { goal } = row;
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const goalThread = readThreadRow(tx, owner, goal.threadId)?.thread;
       const taskThread = readThreadRow(tx, owner, input.threadId)?.thread;
       if (
+        !goalThread ||
         !taskThread ||
+        !mayReadThreadRecord(goalThread, input.caller) ||
         !mayReadThreadRecord(taskThread, input.caller) ||
         link.turnId !== input.turnId
       )
@@ -1083,16 +1199,12 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
       const allCards = readCards(tx, link.goalId);
       const allCardsById = new Map(allCards.map((c) => [c.cardId, c]));
       const contentRoot = goalContentRoot(dataRoot, input.workspaceId);
-      const destination = { output: taskThread, isForEveryMember: false };
-      const predicates = makeReaderPredicates(tx, row, {
+      const availability = makeGoalAvailability(tx, row, goalThread, {
         caller: input.caller,
-        destination,
         contentRoot,
-        readableKnowledgePages: input.readableKnowledgePages,
+        workspaceWideKnowledgePages: input.readableKnowledgePages,
         cardsById: allCardsById,
       });
-      if (!predicates.canReadThread(goal.threadId))
-        throw new StorageOperationRefusalError('not_found');
 
       const parent = card.parentCardId
         ? (tryReadCard(tx, link.goalId, card.parentCardId)?.record ?? null)
@@ -1101,21 +1213,21 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
       const cardTaskThreads = readTaskLinks(tx, link.goalId)
         .filter((item) => item.cardId === card.cardId)
         .map((item) => item.threadId);
-      const readableOwnThreads = [goal.threadId, ...cardTaskThreads].filter(
-        predicates.canReadThread
+      const availableOwnThreads = [goal.threadId, ...cardTaskThreads].filter(
+        availability.isThreadAvailable
       );
       const summaryItem = latestCardSummaryInTx(
         tx,
         input.workspaceId,
         link.goalId,
         card,
-        readableOwnThreads
+        availableOwnThreads
       );
       const decisionItems = activeGoalDecisionsInTx(
         tx,
         input.workspaceId,
         link.goalId,
-        readableOwnThreads,
+        availableOwnThreads,
         { line: card.line, cardId: card.cardId }
       );
       const results = goalResults(tx, goal, allCards, undefined, undefined, contentRoot);
@@ -1123,9 +1235,9 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
         const verified = verifyUpstreamInputInTx(tx, input.workspaceId, pin, input.caller, {
           contentRoot,
           cardsById: allCardsById,
-          destination,
+          goalThread,
+          destination: { output: taskThread, isForEveryMember: false },
         });
-        // Escape E-4: never emit unreadable/missing/mismatched pin IDs, digests, or text.
         if (!verified.readable || !verified.exists || !verified.digestMatches) {
           return {
             kind: 'unavailable' as const,
@@ -1187,8 +1299,8 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
           parentCardId: parentCard?.cardId ?? null,
           parentIntent: parentCard?.description ?? null,
           dependsOn: [...card.dependsOn],
-          designatedKnowledgePages: card.designatedKnowledgePages.filter(
-            predicates.mayReadKnowledgePage
+          designatedKnowledgePages: card.designatedKnowledgePages.map(
+            availability.projectKnowledgePage
           ),
           revision: card.revision,
           requirementRevision: card.requirementRevision,
@@ -1231,23 +1343,22 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
     handler: ({ tx }: StorageReadContext, input: DecisionsInput) => {
       const { workspaceId, goalId, threadId, caller, outputThreadId } = input;
       const owner = { kind: 'workspace' as const, workspaceId };
+      const goalThread = readThreadRow(tx, owner, threadId)?.thread;
       const output = readThreadRow(tx, owner, outputThreadId)?.thread;
       if (
         !visibleGoalInTx(tx, input, caller) ||
+        !goalThread ||
         !output ||
         !mayReadThreadRecord(output, caller) ||
         (output.id !== threadId &&
           (output.threadSource !== 'conversation' || output.parentThreadId !== threadId))
       )
         throw new StorageOperationRefusalError('not_found');
-      const visible = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
-        (tid) => {
-          const source = readThreadRow(tx, owner, tid)?.thread;
-          return source && mayUseThreadForDestination(source, caller, { output });
-        }
-      );
-      if (!visible.includes(threadId)) throw new StorageOperationRefusalError('not_found');
-      return activeGoalDecisionsInTx(tx, workspaceId, goalId, visible)
+      const available = [
+        threadId,
+        ...readTaskLinks(tx, goalId).map((link) => link.threadId),
+      ].filter((tid) => isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, tid, caller));
+      return activeGoalDecisionsInTx(tx, workspaceId, goalId, available)
         .reverse()
         .sort((a, b) => Number(b.threadId === threadId) - Number(a.threadId === threadId))
         .flatMap(({ id: itemId, goalEntry }) =>
@@ -1262,52 +1373,80 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
     families: ['workspace'],
     bindSubject: (input: ProjectGateInput) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => projectGateInputSchema.parse(payload),
-    validateOutput: (value: unknown) =>
-      z.strictObject({ isGoalGate: z.boolean(), visible: z.boolean() }).parse(value),
+    validateOutput: (value: unknown): GoalGateProjection =>
+      z
+        .strictObject({
+          isGoalGate: z.boolean(),
+          visible: z.boolean(),
+          hasUnavailableAttachments: z.boolean(),
+          projectedIntent: z.record(z.string(), z.unknown()).nullable(),
+        })
+        .parse(value),
     authorize: (ctx: StorageReadContext, input: ProjectGateInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: ProjectGateInput) => {
+    handler: (ctx: StorageReadContext, input: ProjectGateInput): GoalGateProjection => {
       if (input.toModel && !input.outputThreadId) {
         throw new StorageOperationRefusalError('forbidden');
       }
       const gate = selectGateRow(ctx.tx, input.requestId);
       if (!gate || gate.workspace_id !== input.workspaceId) {
-        return { isGoalGate: false, visible: false };
+        return {
+          isGoalGate: false,
+          visible: false,
+          hasUnavailableAttachments: false,
+          projectedIntent: null,
+        };
       }
       const intent = goalIntentOf(gate);
-      if (!intent) return { isGoalGate: false, visible: true };
+      if (!intent) {
+        return {
+          isGoalGate: false,
+          visible: true,
+          hasUnavailableAttachments: false,
+          projectedIntent: null,
+        };
+      }
       const row = readGoal(ctx.tx, { workspaceId: input.workspaceId, goalId: intent.goalId });
       if (!row || row.goal.threadId !== gate.thread_id) {
-        return { isGoalGate: true, visible: false };
+        return {
+          isGoalGate: true,
+          visible: false,
+          hasUnavailableAttachments: true,
+          projectedIntent: null,
+        };
       }
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-      const output = input.outputThreadId
-        ? readThreadRow(ctx.tx, owner, input.outputThreadId)?.thread
-        : undefined;
-      if (input.outputThreadId && (!output || !mayReadThreadRecord(output, input.caller))) {
-        return { isGoalGate: true, visible: false };
+      const goalThread = readThreadRow(ctx.tx, owner, row.goal.threadId)?.thread;
+      if (!goalThread || !mayReadThreadRecord(goalThread, input.caller)) {
+        return {
+          isGoalGate: true,
+          visible: false,
+          hasUnavailableAttachments: false,
+          projectedIntent: null,
+        };
       }
-      const destination = output ? { output, isForEveryMember: false } : undefined;
       const cards = readCards(ctx.tx, row.goal.goalId);
       const cardsById = new Map(cards.map((c) => [c.cardId, c]));
       const contentRoot = goalContentRoot(ctx.dataRoot, input.workspaceId);
-      const predicates = makeReaderPredicates(ctx.tx, row, {
+      const availability = makeGoalAvailability(ctx.tx, row, goalThread, {
         caller: input.caller,
-        destination,
         contentRoot,
-        readableKnowledgePages: input.readableKnowledgePages,
+        workspaceWideKnowledgePages: input.readableKnowledgePages,
         cardsById,
       });
-      if (!predicates.canReadThread(row.goal.threadId)) {
-        return { isGoalGate: true, visible: false };
-      }
       const results = goalResults(ctx.tx, row.goal, cards, undefined, undefined, contentRoot);
       const rawIntent = gate.governed_intent_json
         ? (JSON.parse(gate.governed_intent_json) as Readonly<Record<string, unknown>>)
         : null;
+      const { projectedIntent, hasUnavailableAttachments } = availability.projectGoalIntent(
+        rawIntent,
+        results.verdicts
+      );
       return {
         isGoalGate: true,
-        visible: predicates.isGoalIntentFullyVisible(rawIntent, results.verdicts),
+        visible: true,
+        hasUnavailableAttachments,
+        projectedIntent,
       };
     },
   },
@@ -1326,23 +1465,32 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
       const intent = gate && gate.workspace_id === input.workspaceId ? goalIntentOf(gate) : null;
       if (!gate || !intent) throw new StorageOperationRefusalError('not_found');
       const row = requireApprovableGoalRequest(ctx.tx, gate, intent, input.caller, ctx.dataRoot);
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const goalThread = readThreadRow(ctx.tx, owner, row.goal.threadId)?.thread;
+      if (!goalThread || !mayReadThreadRecord(goalThread, input.caller)) {
+        throw new StorageOperationRefusalError('not_found');
+      }
       const cards = readCards(ctx.tx, row.goal.goalId);
       const cardsById = new Map(cards.map((c) => [c.cardId, c]));
       const contentRoot = goalContentRoot(ctx.dataRoot, input.workspaceId);
-      const predicates = makeReaderPredicates(ctx.tx, row, {
+      const availability = makeGoalAvailability(ctx.tx, row, goalThread, {
         caller: input.caller,
         contentRoot,
-        readableKnowledgePages: input.readableKnowledgePages,
+        workspaceWideKnowledgePages: input.readableKnowledgePages,
         cardsById,
       });
       const results = goalResults(ctx.tx, row.goal, cards, undefined, undefined, contentRoot);
       const rawIntent = gate.governed_intent_json
         ? (JSON.parse(gate.governed_intent_json) as Readonly<Record<string, unknown>>)
         : null;
-      if (!predicates.isGoalIntentFullyVisible(rawIntent, results.verdicts)) {
-        throw new StorageOperationRefusalError('approval_preview_unavailable', {
+      const { hasUnavailableAttachments } = availability.projectGoalIntent(
+        rawIntent,
+        results.verdicts
+      );
+      if (hasUnavailableAttachments) {
+        throw new StorageOperationRefusalError('goal_attachment_unavailable', {
           owner: 'History',
-          check: 'goal-approval-visibility',
+          check: 'goal-approval-attachment-available',
           stage: 'read',
         });
       }

@@ -25,6 +25,7 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
+import { artifactOriginThread } from '../history/artifact-version-records.js';
 import {
   GOAL_COORDINATOR_AGENT_ID,
   isAnsweredByCore,
@@ -33,7 +34,12 @@ import {
 import { createGateInTx, gateCreationEffects } from '../history/gate.js';
 import { selectGateRow } from '../history/gate-records.js';
 import { putItems } from '../history/history-items.js';
-import { readActiveTurnRow, readThreadRow, readTurnRow } from '../history/history-records.js';
+import {
+  readActiveTurnRow,
+  readItemDigest,
+  readThreadRow,
+  readTurnRow,
+} from '../history/history-records.js';
 import { createThread, createTurn, endTurn } from '../history/history-turns.js';
 import { mayUseThreadForDestination } from '../history/source-lineage-read.js';
 import {
@@ -108,10 +114,15 @@ import {
   resolveCurrentGoalDelegation,
 } from './goal-delegation.js';
 import {
+  artifactVersionInfo,
+  assertKnowledgePagesAdmissibleInTx,
+  assertThreadOpenToWholeWorkspaceInTx,
   assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
+  isThreadOpenToWholeWorkspaceInTx,
   sanitizeAuditOperationsForGoalThread,
+  workspaceVisibilityRefusal,
 } from './goal-evidence.js';
 import { projectGoalInTx, visibleGoalInTx } from './goal-reader.js';
 import { goalResults } from './goal-results.js';
@@ -800,7 +811,11 @@ function reviewTarget(
   const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
   const source = readThreadRow(tx, owner, delivery.threadId)?.thread;
   const output = readThreadRow(tx, owner, input.targetThreadId ?? goal.threadId)?.thread;
-  if (!source || !output || !mayUseThreadForDestination(source, input.caller, { output }))
+  if (!source || !output) throw new StorageOperationRefusalError('not_found');
+  if (!isThreadOpenToWholeWorkspaceInTx(tx, goal.workspaceId, delivery.threadId, input.caller)) {
+    throw workspaceVisibilityRefusal('goal-entry-delivery-workspace-wide');
+  }
+  if (!mayUseThreadForDestination(source, input.caller, { output }))
     throw new StorageOperationRefusalError('not_found');
   if (input.workerTurnId) {
     const reviewer = results.attempts.get(input.workerTurnId);
@@ -1123,6 +1138,13 @@ function create(ctx: StorageWriteContext, input: Creation) {
     const { originThreadId, turnId, itemId, text } = handoff;
     const origin = readThreadRow(tx, owner, originThreadId);
     if (!origin) throw new StorageOperationRefusalError('not_found');
+    assertThreadOpenToWholeWorkspaceInTx(
+      tx,
+      workspaceId,
+      originThreadId,
+      input.caller,
+      'goal-origin-workspace-wide'
+    );
     createTurn(writer, origin, {
       turn: {
         id: turnId,
@@ -1515,7 +1537,11 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
     const existingCardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
     for (const op of input.operations) {
       if ((op.op === 'card.create' || op.op === 'card.edit') && op.upstreamInputs !== undefined) {
-        const options = { cardsById: existingCardsById, contentRoot: input.contentRoot };
+        const options = {
+          cardsById: existingCardsById,
+          contentRoot: input.contentRoot,
+          goalThreadId: threadId,
+        };
         if (op.op === 'card.create') {
           assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, input.caller, options);
         } else {
@@ -1528,6 +1554,19 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
             options
           );
         }
+      }
+      if (
+        (op.op === 'card.create' || op.op === 'card.edit') &&
+        op.designatedKnowledgePages !== undefined &&
+        op.designatedKnowledgePages.length > 0
+      ) {
+        assertKnowledgePagesAdmissibleInTx(
+          tx,
+          workspaceId,
+          threadId,
+          op.designatedKnowledgePages,
+          input.caller
+        );
       }
     }
     const affectedCardRevisions = collectAffectedCardRevisions(tx, goalId, input.operations);
@@ -1661,6 +1700,13 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       if (createNewTurn) endTurn(writer, turnId, { outcome: 'completed' });
     }
   } else if (input.operation === 'goal.conversation.link') {
+    assertThreadOpenToWholeWorkspaceInTx(
+      tx,
+      workspaceId,
+      threadId,
+      input.caller,
+      'goal-conversation-link-workspace-wide'
+    );
     const owner = { kind: 'workspace' as const, workspaceId };
     const convThreadId =
       input.conversationThreadId ?? deriveEntityId('th', ['goal-conv', goalId, requestId]);
@@ -1681,12 +1727,17 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
         createdAt: now,
         updatedAt: now,
       });
-    } else if (
-      !mayReadThreadRecord(existing.thread, input.caller) ||
-      existing.thread.parentThreadId !== threadId ||
-      existing.thread.threadSource !== 'conversation'
-    ) {
-      throw new StorageOperationRefusalError('not_found');
+    } else {
+      if (!isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, convThreadId, input.caller)) {
+        throw workspaceVisibilityRefusal('goal-conversation-link-workspace-wide');
+      }
+      if (
+        !mayReadThreadRecord(existing.thread, input.caller) ||
+        existing.thread.parentThreadId !== threadId ||
+        existing.thread.threadSource !== 'conversation'
+      ) {
+        throw new StorageOperationRefusalError('not_found');
+      }
     }
   } else if (input.operation === 'goal.entry.add') {
     const owner = { kind: 'workspace' as const, workspaceId };
@@ -1719,8 +1770,52 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       throw new StorageOperationRefusalError('invalid_request');
     const targetThreadId = input.targetThreadId ?? threadId;
     const thread = readThreadRow(tx, owner, targetThreadId);
-    if (!thread || !mayReadThreadRecord(thread.thread, input.caller))
+    if (!thread) throw new StorageOperationRefusalError('not_found');
+    if (targetThreadId !== threadId) {
+      assertThreadOpenToWholeWorkspaceInTx(
+        tx,
+        workspaceId,
+        threadId,
+        input.caller,
+        'goal-entry-goal-workspace-wide'
+      );
+      assertThreadOpenToWholeWorkspaceInTx(
+        tx,
+        workspaceId,
+        targetThreadId,
+        input.caller,
+        'goal-entry-target-workspace-wide'
+      );
+    }
+    if (!mayReadThreadRecord(thread.thread, input.caller))
       throw new StorageOperationRefusalError('not_found');
+    if (entry.kind === 'review') {
+      if (entry.deliveryItemId) {
+        const cited = readItemDigest(tx, entry.deliveryItemId);
+        if (
+          cited &&
+          !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, cited.threadId, input.caller)
+        ) {
+          throw workspaceVisibilityRefusal('goal-entry-delivery-workspace-wide');
+        }
+      }
+      for (const ref of entry.artifactRefs ?? []) {
+        const version = artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion);
+        if (
+          version?.threadId &&
+          !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, version.threadId, input.caller)
+        ) {
+          throw workspaceVisibilityRefusal('goal-entry-artifact-workspace-wide');
+        }
+        const origin = artifactOriginThread(tx, ref.artifactId);
+        if (
+          typeof origin === 'string' &&
+          !isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, origin, input.caller)
+        ) {
+          throw workspaceVisibilityRefusal('goal-entry-artifact-workspace-wide');
+        }
+      }
+    }
     const targetTaskLink = readTaskLink(tx, targetThreadId);
     if (targetThreadId !== threadId && targetTaskLink?.goalId !== goalId)
       throw new StorageOperationRefusalError('forbidden');
@@ -1977,7 +2072,17 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
       assertValidUpstreamInputsInTx(tx, workspaceId, input.upstreamInputs, input.caller, {
         cardsById: existingCardsByIdBeforeCreate,
         contentRoot: input.contentRoot,
+        goalThreadId: threadId,
       });
+    }
+    if (input.designatedKnowledgePages?.length) {
+      assertKnowledgePagesAdmissibleInTx(
+        tx,
+        workspaceId,
+        threadId,
+        input.designatedKnowledgePages,
+        input.caller
+      );
     }
     const createAffected = new Map<string, number>();
     if (input.parentCardId) {
@@ -2113,7 +2218,20 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
           {
             cardsById: existingCardsByIdBeforeEdit,
             contentRoot: input.contentRoot,
+            goalThreadId: threadId,
           }
+        );
+      }
+      if (
+        input.designatedKnowledgePages !== undefined &&
+        input.designatedKnowledgePages.length > 0
+      ) {
+        assertKnowledgePagesAdmissibleInTx(
+          tx,
+          workspaceId,
+          threadId,
+          input.designatedKnowledgePages,
+          input.caller
         );
       }
       const editAffected = new Map<string, number>();

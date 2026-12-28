@@ -41,7 +41,13 @@ export async function pendingRequestAttention(
           signal: context.signal,
         });
         if (goalProjection.isGoalGate && !goalProjection.visible) return null;
-        return approvalRow(gate, await mayApprove(gate));
+        return approvalRow(
+          gate,
+          await mayApprove(gate),
+          goalProjection.hasUnavailableAttachments
+            ? 'This attachment is no longer available.'
+            : undefined
+        );
       })
   );
   return rows.filter((row): row is HumanAttentionRow => row !== null);
@@ -67,7 +73,11 @@ const withdraw = {
   href: operationHttpPath('pending-request.withdraw'),
 };
 
-function approvalRow(gate: GateRecord, mayApprove: boolean): HumanAttentionRow {
+function approvalRow(
+  gate: GateRecord,
+  mayApprove: boolean,
+  disabledReason = 'This request cannot be approved now.'
+): HumanAttentionRow {
   const row = pendingRow(gate);
   const respond = { method: 'POST' as const, href: operationHttpPath('approval.respond') };
   return {
@@ -90,7 +100,7 @@ function approvalRow(gate: GateRecord, mayApprove: boolean): HumanAttentionRow {
         ...respond,
         kind: 'grant_approval',
         label: 'Approve',
-        ...(mayApprove ? {} : { disabled: true, reason: 'This request cannot be approved now.' }),
+        ...(mayApprove ? {} : { disabled: true, reason: disabledReason }),
       },
       { ...respond, kind: 'deny_approval', label: 'Deny' },
       withdraw,

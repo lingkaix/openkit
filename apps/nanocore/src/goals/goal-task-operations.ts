@@ -71,7 +71,11 @@ import {
   writeTaskLink,
 } from './goal-cards.js';
 import { approvedDomain } from './goal-decisions.js';
-import { verifyUpstreamInputInTx } from './goal-evidence.js';
+import {
+  assertThreadOpenToWholeWorkspaceInTx,
+  verifyUpstreamInputInTx,
+  workspaceVisibilityRefusal,
+} from './goal-evidence.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { requireTaskGrant } from './goal-task-admission.js';
 import { requireTaskTakesWork, taskKey } from './goal-task-state.js';
@@ -507,6 +511,23 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       const nowMs = Date.parse(now);
       if (input.caller.kind !== 'user' || input.caller.userId !== goal.responsibleUserId)
         refuse('forbidden', 'goal-responsible-person');
+      // Point 34: starting or continuing a Task is a link onto the Goal and requires Workspace-wide visibility.
+      assertThreadOpenToWholeWorkspaceInTx(
+        tx,
+        workspaceId,
+        goal.threadId,
+        input.caller,
+        'goal-task-goal-workspace-wide'
+      );
+      if (input.taskThreadId !== null) {
+        assertThreadOpenToWholeWorkspaceInTx(
+          tx,
+          workspaceId,
+          input.taskThreadId,
+          input.caller,
+          'goal-task-thread-workspace-wide'
+        );
+      }
       requireTaskGrant(tx, row, cardId, agentId, nowMs);
       const cardRow = readCard(tx, goalId, cardId);
       const card = cardRow.record;
@@ -576,14 +597,17 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       }
       const thread = readThreadRow(tx, owner, threadId);
       if (!thread) throw historyIntegrityError('goal-task-thread');
-      // Point 25: every pinned upstream input (Artifact version or Item + message files) must exist,
-      // match its recorded digest, and be readable for this destination Task Thread before start.
+      // Point 25 + Point 34: every pinned upstream input must exist, match its recorded digest,
+      // and be open to the whole Workspace before starting work.
       for (const pin of pinnedInputs) {
         const verified = verifyUpstreamInputInTx(tx, workspaceId, pin, input.caller, {
           contentRoot,
           cardsById: allCardsById,
           destination: { output: thread.thread, isForEveryMember: false },
         });
+        if (verified.exists && !verified.workspaceWide) {
+          throw workspaceVisibilityRefusal('goal-task-upstream-input-workspace-wide');
+        }
         if (!verified.readable || !verified.exists || !verified.digestMatches) {
           refuse('goal_evidence_unavailable', 'goal-task-upstream-input');
         }

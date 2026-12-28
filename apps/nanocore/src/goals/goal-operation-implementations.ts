@@ -16,7 +16,11 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Change, goalOperations } from './goal-commands.js';
 import type { GoalCoordinator } from './goal-coordinator.js';
 import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from './goal-decisions.js';
-import { readProjectedGoal, readProjectedGoalGraph } from './index.js';
+import {
+  assertWorkspaceWideKnowledgePages,
+  readProjectedGoal,
+  readProjectedGoalGraph,
+} from './index.js';
 
 type OmitAuthority<T> = T extends Change
   ? Omit<T, 'caller' | 'actor' | 'coordinatorTurnId'>
@@ -69,6 +73,34 @@ export function createGoalOperationImplementations(
           ? input.targetThreadId
           : undefined;
     await context.recheckAdmission?.();
+    const linkedKnowledgePages: string[] = [];
+    if (input.operation === 'goal.card.create' || input.operation === 'goal.card.edit') {
+      if (input.designatedKnowledgePages?.length) {
+        linkedKnowledgePages.push(...input.designatedKnowledgePages);
+      }
+    } else if (input.operation === BOARD_CHANGE_APPROVAL) {
+      for (const op of input.operations) {
+        if (
+          (op.op === 'card.create' || op.op === 'card.edit') &&
+          op.designatedKnowledgePages?.length
+        ) {
+          linkedKnowledgePages.push(...op.designatedKnowledgePages);
+        }
+      }
+    }
+    if (linkedKnowledgePages.length > 0 && input.operation !== 'goal.create') {
+      await assertWorkspaceWideKnowledgePages(
+        dataRoot,
+        {
+          workspaceId: input.workspaceId,
+          threadId: input.threadId,
+          goalId: input.goalId,
+          pages: linkedKnowledgePages,
+        },
+        context.caller,
+        context.signal
+      );
+    }
     const write = async (caller: typeof context.caller) => {
       const target = await workspaceTarget(dataRoot, input.workspaceId, {
         access: 'write',

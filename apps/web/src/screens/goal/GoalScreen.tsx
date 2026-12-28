@@ -1,5 +1,11 @@
 import { ApiCallError } from '@openkit/core-client';
-import type { GoalCard, GoalRecord, GoalSettings, GoalView } from '@openkit/protocol/retained';
+import {
+  GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE,
+  type GoalCard,
+  type GoalRecord,
+  type GoalSettings,
+  type GoalView,
+} from '@openkit/protocol/retained';
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
@@ -140,8 +146,9 @@ function isRevisionConflictError(error: unknown): boolean {
   );
 }
 
-const DETAILS_WITHHELD_COPY = 'Some details are not shown because you do not have access to them.';
-const WAITING_RESTRICTED_COPY = 'Waiting for something that is not shown to you.';
+function formatBlockedReason(reason: string): string {
+  return reason === 'attachment_unavailable' ? GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE : reason;
+}
 
 /** One living-board card: disposition, derived execution status, entries, Tasks, and controls. */
 function CardEditor({
@@ -214,13 +221,10 @@ function CardEditor({
       : undefined;
   const closed = card.disposition === 'cut' || card.replacedBy.length > 0;
   const archived = card.archived !== null;
-  const cardDetailsWithheld =
-    (card as GoalCard & { readonly detailsWithheld?: boolean }).detailsWithheld === true ||
-    (boardStatus as (GoalBoardCardStatus & { readonly detailsWithheld?: boolean }) | undefined)
-      ?.detailsWithheld === true;
-  const waitingRestricted = boardStatus?.blockedReasons.includes('waiting_restricted') === true;
-  const otherBlockedReasons =
-    boardStatus?.blockedReasons.filter((blocked) => blocked !== 'waiting_restricted') ?? [];
+  const blockedReasons = boardStatus?.blockedReasons ?? [];
+  const hasUnavailableAttachment =
+    card.upstreamInputs.some((input) => input.kind === 'unavailable') ||
+    card.designatedKnowledgePages.includes(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE);
 
   return (
     <li
@@ -244,8 +248,8 @@ function CardEditor({
       </div>
 
       {card.dispositionReason ? <p>{card.dispositionReason}</p> : null}
-      {cardDetailsWithheld ? (
-        <p className="text-xs text-fg-muted">{DETAILS_WITHHELD_COPY}</p>
+      {hasUnavailableAttachment ? (
+        <p className="text-xs text-fg-muted">{GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE}</p>
       ) : null}
       {card.wave ? <p className="text-xs text-fg-muted">Group: {card.wave}</p> : null}
       {childProgress ? <p className="text-xs text-fg-muted">Sub-cards: {childProgress}</p> : null}
@@ -278,17 +282,14 @@ function CardEditor({
           </Button>
         </div>
       ) : null}
-      {waitingRestricted ? <p>{WAITING_RESTRICTED_COPY}</p> : null}
-      {otherBlockedReasons.length > 0 ? <p>Blocked: {otherBlockedReasons.join(', ')}</p> : null}
+      {blockedReasons.length > 0 ? (
+        <p>Blocked: {blockedReasons.map(formatBlockedReason).join(', ')}</p>
+      ) : null}
       {card.labels.length > 0 ? <p>Labels: {card.labels.join(', ')}</p> : null}
       {card.acceptedDelivery ? <p>Accepted delivery recorded.</p> : null}
 
       {linked.length === 0 ? (
-        <p>
-          {card.detailsWithheld || waitingRestricted
-            ? 'Waiting (details withheld)'
-            : 'No Task linked'}
-        </p>
+        <p>No Task linked</p>
       ) : (
         <ul className="space-y-1">
           {linked.map((task) => (
@@ -855,8 +856,6 @@ export function GoalScreen() {
     routePermissionGrantFailed && !activeCoordinatorPermission(goal) && !permissionFeedback
       ? GOAL_CREATED_WITHOUT_PERMISSION_NOTICE
       : null;
-  const detailsWithheld =
-    (data as GoalView & { readonly detailsWithheld?: boolean }).detailsWithheld === true;
   const mentionDeliveries = (
     data as GoalView & { readonly mentionDeliveries?: readonly GoalMentionDelivery[] }
   ).mentionDeliveries;
@@ -923,7 +922,6 @@ export function GoalScreen() {
           <StatusLight tone="neutral">{permissionStatusBadge(goal, data.cards)}</StatusLight>
         </div>
         {goal.paused ? <p>Paused: {goal.paused.reason}</p> : null}
-        {detailsWithheld ? <InlineAlert variant="notice" message={DETAILS_WITHHELD_COPY} /> : null}
         <p>Worker results remain evidence until a person accepts completion.</p>
         <div className="flex flex-wrap items-center gap-2">
           <ActionButton

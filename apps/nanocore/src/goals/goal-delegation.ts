@@ -14,7 +14,8 @@ import {
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
 import { type GoalRow, isOpenGoal } from '../storage/lifecycle-bindings-agents.js';
-import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
+import { isThreadOpenToWholeWorkspaceInTx, workspaceVisibilityRefusal } from './goal-evidence.js';
 
 export type GoalDelegationStatement = z.output<typeof PolicyDelegationV1Schema>;
 
@@ -58,9 +59,13 @@ export function requireOwnGoalDelegation(
     if (!exists) invalidDomain();
   }
   const owner = { kind: 'workspace' as const, workspaceId };
-  const readable = (threadId: string | undefined) => {
-    const thread = threadId && readThreadRow(tx, owner, threadId)?.thread;
-    return !!thread && mayReadThreadRecord(thread, caller);
+  const requireWorkspaceWideThread = (threadId: string | undefined) => {
+    const thread = threadId ? readThreadRow(tx, owner, threadId)?.thread : undefined;
+    if (!thread) invalidDomain();
+    if (!isThreadOpenToWholeWorkspaceInTx(tx, workspaceId, thread!.id, caller)) {
+      throw workspaceVisibilityRefusal('goal-delegation-resource-workspace-wide');
+    }
+    return true;
   };
   for (const subject of input.scope.subjects) {
     if (subject.kind !== 'agent') invalidDomain();
@@ -83,8 +88,8 @@ export function requireOwnGoalDelegation(
     const own =
       (kind === 'goal' && id === goalId) ||
       (kind === 'workspace' && id === workspaceId) ||
-      (kind === 'thread' && readable(id)) ||
-      (kind === 'turn' && readable(readTurnRow(tx, owner, id)?.turn.threadId));
+      (kind === 'thread' && requireWorkspaceWideThread(id)) ||
+      (kind === 'turn' && requireWorkspaceWideThread(readTurnRow(tx, owner, id)?.turn.threadId));
     if (!own) throw new StorageOperationRefusalError('goal_domain_invalid');
   }
 }

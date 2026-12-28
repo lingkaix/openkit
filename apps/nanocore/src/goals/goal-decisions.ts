@@ -39,6 +39,7 @@ import {
 } from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
 import {
+  assertKnowledgePagesAdmissibleInTx,
   assertValidUpstreamInputChangeInTx,
   assertValidUpstreamInputsInTx,
   goalContentRoot,
@@ -256,7 +257,17 @@ export function applyBoardChangeOperations(
         assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, caller, {
           cardsById: existingCardsById,
           contentRoot: goalContentRoot(ctx.dataRoot, workspaceId),
+          goalThreadId: goal.threadId,
         });
+      }
+      if (op.designatedKnowledgePages && op.designatedKnowledgePages.length > 0) {
+        assertKnowledgePagesAdmissibleInTx(
+          tx,
+          workspaceId,
+          goal.threadId,
+          op.designatedKnowledgePages,
+          caller
+        );
       }
       const cardId = `gc_${requestId}_${index}`;
       if (op.tempId) createdTempIds.set(op.tempId, cardId);
@@ -305,7 +316,17 @@ export function applyBoardChangeOperations(
           {
             cardsById: existingCardsById,
             contentRoot: goalContentRoot(ctx.dataRoot, workspaceId),
+            goalThreadId: goal.threadId,
           }
+        );
+      }
+      if (op.designatedKnowledgePages && op.designatedKnowledgePages.length > 0) {
+        assertKnowledgePagesAdmissibleInTx(
+          tx,
+          workspaceId,
+          goal.threadId,
+          op.designatedKnowledgePages,
+          caller
         );
       }
       if (card.record.revision !== op.expectedRevision)
