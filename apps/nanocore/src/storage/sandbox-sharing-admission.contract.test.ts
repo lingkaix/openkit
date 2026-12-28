@@ -26,9 +26,9 @@ import {
   type PolicyDocumentV1,
   type Turn,
 } from '@openkit/protocol';
-import { policyDigest, sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { type ResolvedAgentSetup, resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
@@ -42,7 +42,9 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
+import * as admitted from '../policy/admitted-document.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
+import { parsePolicyDocumentForScope } from '../policy/policy-revision-sql.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import {
   mutateExecutionSandboxLifecycleOffMain,
@@ -69,6 +71,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { readWorkerSupply } from '../runtime/worker-supply.js';
+import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createVaultGrantOffMain,
@@ -81,7 +84,9 @@ import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { admitGoalWorker } from './test-support/goal-worker.js';
-import { createStorageFixture } from './test-support/storage-fixture.js';
+import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
+import { publishFixtureWorkspacePolicy } from './test-support/workspace-restore-policy.js';
 import { recordNanoHostDatabase } from './user-database.js';
 
 const BASE_TIME = '2026-12-25T10:00:00.000Z';
@@ -409,6 +414,10 @@ async function setupSharingFixture() {
       .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, sidUserId);
   }
 
+  initializeFixturePolicy(fixture);
+  const publishWorkspace = (document: PolicyDocumentV1) => {
+    publishFixtureWorkspacePolicy(fixture.workspace, fixture.workspaceId, userId, document);
+  };
   const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
   const threadA = allocateEntityId('th');
   const threadB = allocateEntityId('th');
@@ -552,6 +561,7 @@ async function setupSharingFixture() {
 
   return {
     fixture,
+    publishWorkspace,
     history,
     userId,
     otherUserId,
@@ -837,7 +847,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
 
   it('checks stable MCP restrictions on the supplied catalog and literal Tool at join and call time (A-POL-104)', async () => {
     const f = await setupSharingFixture();
-    const { workspaceId, dataRoot, core } = f.fixture;
+    const { workspaceId, dataRoot } = f.fixture;
     const mcpServers: AgentEnvironmentPackage['supply']['mcpServers'] = [
       {
         id: 'tickets',
@@ -901,7 +911,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
           },
         ],
       };
-      admitServerPolicyInCore(core, serverPolicy, f.userId);
+      await publishServerPolicy(dataRoot, f.userId, serverPolicy);
       const owner = { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId, { serverPolicy }) };
       const join = await evaluateSandboxSharingAdmission({
         owner,
@@ -991,7 +1001,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         },
       ],
     };
-    admitServerPolicyInCore(f.fixture.core, serverProhibitPolicy, f.userId);
+    await publishServerPolicy(f.fixture.dataRoot, f.userId, serverProhibitPolicy);
     const serverPolicyOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
@@ -1078,7 +1088,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         },
       ],
     };
-    admitServerPolicyInCore(f.fixture.core, serverGatePolicy, f.userId);
+    await publishServerPolicy(f.fixture.dataRoot, f.userId, serverGatePolicy);
     const gateOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: serverGatePolicy }),
@@ -1883,8 +1893,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
 
-    // #8: Unreadable Workspace Policy (both structurally malformed and valid-author unreadable
-    // statements causing closedThreadsOf to report workspaceIds: [workspaceId]) fails closed!
+    // Exercise malformed Policy inputs at the scoped read. Stored revisions only reconstruct version 1.
     for (const brokenWorkspacePolicy of [
       { schemaVersion: 99, statements: [{ malformed: true }] },
       {
@@ -1900,25 +1909,68 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         ],
       },
     ]) {
-      const brokenPolicyOwner = {
-        dataRoot: f.fixture.dataRoot,
-        runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-          workspacePolicy: brokenWorkspacePolicy,
-        }),
+      const { workspaceId, dataRoot } = f.fixture;
+      const original = admitted.readAdmittedWorkspacePolicy;
+      const parse = vi.fn((input: unknown) =>
+        parsePolicyDocumentForScope({ kind: 'workspace', workspaceId }, input)
+      );
+      const checkRejectedInput = () => {
+        expect(parse).toHaveBeenCalledWith(brokenWorkspacePolicy);
+        expect(parse.mock.results.every((result) => result.type === 'throw')).toBe(true);
+        parse.mockClear();
       };
+      const read = vi
+        .spyOn(admitted, 'readAdmittedWorkspacePolicy')
+        .mockImplementation((source, id) =>
+          source.dataRoot === dataRoot && id === workspaceId
+            ? parse(brokenWorkspacePolicy)
+            : original(source, id)
+        );
+      try {
+        expect(
+          await evaluateSandboxSharingAdmission({
+            owner,
+            candidate: residentB,
+            candidateManifest: f.manifest,
+            sandbox: f.makeOpenSandbox(residentA),
+            sandboxManifest: f.manifest,
+            openResidents: [residentA],
+          })
+        ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
+        checkRejectedInput();
+        expect(
+          await evaluateSharedSandboxCallParity({
+            owner,
+            sandboxRuntimeId: 'sbx_broken_ws_pol',
+            storedState: {
+              fenced: false,
+              openParticipants: [storedRefOf(residentA), storedRefOf(residentB)],
+            },
+            openWorkers: [residentA, residentB],
+          })
+        ).toEqual({
+          allowed: false,
+          fastPath: false,
+          action: 'refuse-call-only',
+          reason: 'missing-required-fact',
+        });
+        checkRejectedInput();
+      } finally {
+        read.mockRestore();
+      }
       expect(
         await evaluateSandboxSharingAdmission({
-          owner: brokenPolicyOwner,
+          owner,
           candidate: residentB,
           candidateManifest: f.manifest,
           sandbox: f.makeOpenSandbox(residentA),
           sandboxManifest: f.manifest,
           openResidents: [residentA],
         })
-      ).toMatchObject({ decision: 'separate-sandbox', reason: 'missing-required-fact' });
+      ).toMatchObject({ decision: 'admit' });
       expect(
         await evaluateSharedSandboxCallParity({
-          owner: brokenPolicyOwner,
+          owner,
           sandboxRuntimeId: 'sbx_broken_ws_pol',
           storedState: {
             fenced: false,
@@ -1926,12 +1978,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
           },
           openWorkers: [residentA, residentB],
         })
-      ).toEqual({
-        allowed: false,
-        fastPath: false,
-        action: 'refuse-call-only',
-        reason: 'missing-required-fact',
-      });
+      ).toEqual({ allowed: true, fastPath: false });
     }
   });
 
@@ -2064,6 +2111,18 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         },
       ],
     };
+    expect(
+      await evaluateSharedSandboxCallParity({
+        owner: openOwner,
+        sandboxRuntimeId: 'sbx_shared_narrowed',
+        storedState: {
+          fenced: false,
+          openParticipants: [storedRefOf(workerA), storedRefOf(workerB)],
+        },
+        openWorkers: [workerA, workerB],
+      })
+    ).toEqual({ allowed: true, fastPath: false });
+    f.publishWorkspace(narrowedPolicy);
     const narrowedOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { workspacePolicy: narrowedPolicy }),
@@ -2174,6 +2233,8 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       reason: 'sharing-parity-broken',
       admittedDeadlines: {},
     });
+    // Reopen access before restart so only the durable fence can stop the remaining Worker.
+    f.publishWorkspace({ schemaVersion: 1, statements: [] });
     f.fixture.workspace.close();
     f.fixture.core.close();
     await shutdownAllCoreStorageClients();
@@ -2290,12 +2351,19 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       agentId: 'agent-b',
       runtimeKind: 'pi',
     });
+    // The person changing membership must be independent of the person losing the restriction.
+    const administrator = f.otherUserId;
+    seedRestoreActor(f.fixture.dataRoot, {
+      kind: 'user',
+      userId: administrator,
+      isDeploymentAdministrator: true,
+    });
     const groupStatement: PolicyDocumentV1['statements'][number] = {
       id: 'srv_prohibit_contractors_tool',
       kind: 'permission',
       state: 'active',
-      author: { kind: 'human', id: f.userId },
-      authority: { kind: 'human', userId: f.userId },
+      author: { kind: 'human', id: administrator },
+      authority: { kind: 'human', userId: administrator },
       authoredAt: BASE_TIME,
       lifetime: {
         anchor: {
@@ -2326,7 +2394,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       groups: [{ id: 'contractors', members: [] }],
       statements: [groupStatement],
     };
-    admitServerPolicyInCore(f.fixture.core, withoutMember, f.userId);
+    await publishServerPolicy(f.fixture.dataRoot, administrator, withoutMember);
     const ownerWithout = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: withoutMember }),
@@ -2350,7 +2418,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       groups: [{ id: 'contractors', members: [f.userId] }],
       statements: [groupStatement],
     };
-    admitServerPolicyInCore(f.fixture.core, withMember, f.userId);
+    await publishServerPolicy(f.fixture.dataRoot, administrator, withMember);
     const ownerWith = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: withMember }),
@@ -2367,6 +2435,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     if (freshAdmitWithMember.decision !== 'admit') throw new Error('Expected admit');
     expect(freshAdmitWithMember.exposureDigest).not.toBe(admitted.exposureDigest);
 
+    await publishServerPolicy(f.fixture.dataRoot, administrator, withoutMember);
     const backOut = await evaluateSandboxSharingAdmission({
       owner: ownerWithout,
       candidate: workerB,
@@ -2480,15 +2549,17 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       grant: { kind: 'ordinary' },
     };
     const wsStatements = [threadABoundary, threadAAllowAgent, threadGroupStatement];
+    const withoutWorkspaceMember: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'thread-a-blocked', members: [] }],
+      statements: wsStatements,
+    };
+    f.publishWorkspace(withoutWorkspaceMember);
     const wsOwnerWithout = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
         serverPolicy: withoutMember,
-        workspacePolicy: {
-          schemaVersion: 1,
-          groups: [{ id: 'thread-a-blocked', members: [] }],
-          statements: wsStatements,
-        },
+        workspacePolicy: withoutWorkspaceMember,
       }),
     };
     const wsAdmitBefore = await evaluateSandboxSharingAdmission({
@@ -2512,15 +2583,17 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       })
     ).toMatchObject({ allowed: true });
 
+    const withWorkspaceMember: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      groups: [{ id: 'thread-a-blocked', members: [f.userId] }],
+      statements: wsStatements,
+    };
+    f.publishWorkspace(withWorkspaceMember);
     const wsOwnerWith = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
         serverPolicy: withoutMember,
-        workspacePolicy: {
-          schemaVersion: 1,
-          groups: [{ id: 'thread-a-blocked', members: [f.userId] }],
-          statements: wsStatements,
-        },
+        workspacePolicy: withWorkspaceMember,
       }),
     };
     expect(
@@ -2554,13 +2627,19 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     // R3 control: an unchanged group-free Policy produces the exact pre-groups v2 exposureDigest
     // (bare 64-hex statement segment, no duplicate `sha256:` prefix).
     const groupFreeWsStatements = [threadABoundary, threadAAllowAgent];
+    await publishServerPolicy(f.fixture.dataRoot, administrator, {
+      schemaVersion: 1,
+      statements: [],
+    });
+    const groupFree: PolicyDocumentV1 = {
+      schemaVersion: 1,
+      statements: groupFreeWsStatements,
+    };
+    f.publishWorkspace(groupFree);
     const groupFreeOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: {
-          schemaVersion: 1,
-          statements: groupFreeWsStatements,
-        },
+        workspacePolicy: groupFree,
       }),
     };
     const groupFreeAdmit = await evaluateSandboxSharingAdmission({
@@ -3081,7 +3160,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       });
     }
     const largeServerPolicy: PolicyDocumentV1 = { schemaVersion: 1, statements };
-    admitServerPolicyInCore(f.fixture.core, largeServerPolicy, f.userId);
+    await publishServerPolicy(f.fixture.dataRoot, f.userId, largeServerPolicy);
     const largeOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: largeServerPolicy }),
