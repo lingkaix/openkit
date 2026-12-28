@@ -1,13 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   removeMember,
   startCore,
 } from '../test-support/core-process.js';
@@ -233,11 +233,22 @@ beforeAll(async () => {
       operator
     )
   );
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: SERVER }] },
+    currentAgent,
+    `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
+  );
   await core.stop();
-
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
 }, 120_000);
 
 afterAll(async () => {
@@ -532,17 +543,25 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
 
     try {
       const { workspaceId, administrator, member } = seed.team;
-      const { core, host } = await openWorkers(seed, async (dataRoot) => {
-        const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-        const text = await readFile(agent, 'utf8');
-        await writeFile(
-          agent,
-          text.replace(
-            `"mcp": [{ "id": "${SERVER}" }]`,
-            `"mcp": [{ "id": "${SERVER}" }, { "id": "${WORKSPACE_SERVER}" }]`
-          )
-        );
-      });
+      const { core, host } = await openWorkers(seed);
+      const agentKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'agent',
+        instanceId: WORKER_AGENT,
+      };
+      const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+      await applyStandingConfig(
+        core,
+        administrator.session,
+        agentKey,
+        {
+          ...currentAgent.document,
+          mcp: [{ id: SERVER }, { id: WORKSPACE_SERVER }],
+        },
+        currentAgent,
+        `Attach Workspace MCP server ${WORKSPACE_SERVER} to ${WORKER_AGENT}`
+      );
       host.worker = (turn) => turn.start();
 
       const operator = await openOperator(core, administrator);

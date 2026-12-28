@@ -74,6 +74,7 @@ afterAll(disposeCores);
 
 const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
 const CONFIG_REV = `sha256:${'c'.repeat(64)}`;
+const TARGET_GENERATION = `sha256:${'f'.repeat(64)}`;
 
 function sha256(text: string): string {
   return `sha256:${createHash('sha256').update(text).digest('hex')}`;
@@ -166,7 +167,7 @@ function makeAuthoredBody(agentId: string): WorkerEnvironmentAuthoredCandidateAr
     affectedStorage: [],
     configuration: {
       expectedRevision: CONFIG_REV,
-      fileId: `agents/${agentId}.agent.jsonc`,
+      targetGeneration: TARGET_GENERATION,
     },
     declaration: {
       kind: 'reference',
@@ -519,7 +520,6 @@ describe('artifact publication Audit event (A-EVD-1, A-EVD-4, A-EVD-6, A-EVD-7, 
     const activateResponse: ActivateWorkerEnvironmentResponse = {
       affected: [],
       configuration: {
-        fileId: authored1.configuration.fileId,
         revision: sha256('updated-agent-config'),
       },
       replaceNow: null,

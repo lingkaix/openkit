@@ -26,7 +26,7 @@ import {
   AuthoredProviderProfileSchema,
   GATEWAY_ROUTING_FEATURE,
   GatewayConfigSchema,
-  getConfigSchemaCatalog,
+  getStandingConfigSchemaCatalog,
   InternalRoleProfilesConfigWriteSchema,
   isNonPublicWorkerSandboxNetworkHost,
   ModelCatalogSchema,
@@ -856,21 +856,7 @@ export class RuntimeConfigFileService {
    */
   public schemaCatalog(): RuntimeConfigSchemaCatalogResponse {
     return RuntimeConfigSchemaCatalogResponseSchema.parse({
-      schemas: [
-        ...getConfigSchemaCatalog().filter((entry) =>
-          [
-            'server',
-            'gateway',
-            'model-catalog',
-            'internal-role',
-            'provider',
-            'agent',
-            'workspace',
-            'data-source',
-            'user',
-          ].includes(entry.kind)
-        ),
-      ],
+      schemas: getStandingConfigSchemaCatalog(),
     });
   }
 

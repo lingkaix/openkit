@@ -14,7 +14,7 @@
  */
 
 import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -29,11 +29,14 @@ import {
 } from '../runtime/sandbox-sharing-admission.js';
 import { readWorkerStorageBindingsByRefsOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   openSession,
+  type Person,
+  readStandingConfig,
   runRestoreCommand,
   snapshotDataRoot,
   startCore,
@@ -43,6 +46,7 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   accepted,
   activateImage,
+  applyOneWorkerPerSandbox,
   CANCELLED,
   COMPLETED,
   completeTurn,
@@ -97,12 +101,7 @@ beforeAll(async () => {
   const prepHost = new OutsideHost(place, baseSeed.host);
   prepHost.report = MULTI_HARNESS_REPORT;
   await prepHost.connect();
-  const piPrep = await prepareImage(
-    prepCore,
-    prepHost,
-    baseSeed.team.administrator,
-    'agents/pi.agent.jsonc'
-  );
+  const piPrep = await prepareImage(prepCore, prepHost, baseSeed.team.administrator, PI_AGENT);
   if (piPrep.state !== 'resolved') {
     throw new Error(`Pi image preparation failed: ${JSON.stringify(piPrep)}`);
   }
@@ -160,13 +159,56 @@ async function isStoredUnder(core: Core, bytes: Buffer): Promise<boolean> {
   return snapshotDataRoot(core).files.some((file) => file.bytes.includes(bytes));
 }
 
-async function editJsonFile(
-  path: string,
-  mutate: (doc: Record<string, unknown>) => void
+async function publishSandboxAgentSecrets(
+  core: Core,
+  workspaceId: string,
+  administrator: Person,
+  agentIds: readonly string[],
+  declarations: readonly object[],
+  credentialBindings: readonly object[]
 ): Promise<void> {
-  const parsed = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-  mutate(parsed);
-  await writeFile(path, JSON.stringify(parsed));
+  for (const agentId of agentIds) {
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: agentId,
+    };
+    const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      agentKey,
+      {
+        ...currentAgent.document,
+        sandbox: {
+          ...(currentAgent.document.sandbox ?? {}),
+          credentialDeclarations: declarations,
+        },
+      },
+      currentAgent,
+      `Configure ${agentId} credential declarations for shared-sandbox-runtime test`
+    );
+  }
+  const wsKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const currentWs = await readStandingConfig(core, administrator.session, wsKey);
+  const wsDoc = currentWs.document ?? { schemaVersion: 2 };
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    wsKey,
+    {
+      ...wsDoc,
+      agents: agentIds.map((agentId) => ({ agentId, credentialBindings })),
+    },
+    currentWs,
+    'Configure Workspace Agent credential bindings for shared-sandbox-runtime test'
+  );
 }
 
 function readSandboxMaxActiveTurns(dataRoot: string, sandboxId: string): number | null {
@@ -546,16 +588,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     // (c) maxActiveTurnsPerSandbox = 1 uses the exact same code path and puts same-person same-Workspace
     //     Turns into 2 separate Sandboxes.
     {
-      const { core, host } = await openMultiHarnessWorkers(
-        seed,
-        async (dataRoot) => {
-          await editJsonFile(join(dataRoot, 'config', 'server.jsonc'), (doc) => {
-            const nh = (doc.nanohost as Record<string, unknown> | undefined) ?? {};
-            doc.nanohost = { ...nh, maxActiveTurnsPerSandbox: 1 };
-          });
-        },
-        2
-      );
+      const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+      await applyOneWorkerPerSandbox(core, administrator);
       const ctrl = makeControlledWorker(host);
       const t1 = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
       const w1 = await workerTurn(host, t1);
@@ -645,29 +679,14 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         team: { ...seed.team, dataRoot: secretRoot },
       };
       const { referenceId, grantId } = await opts.seedGrant(secretSeed);
-      const { core, host } = await openMultiHarnessWorkers(
-        secretSeed,
-        async (dataRoot) => {
-          await editJsonFile(join(dataRoot, 'config', 'agents/codex.agent.jsonc'), (agent) => {
-            const sbx = (agent.sandbox as Record<string, unknown> | undefined) ?? {};
-            agent.sandbox = { ...sbx, credentialDeclarations: [opts.declaration] };
-          });
-          await editJsonFile(
-            join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-            (doc) => {
-              const ws = doc.workspace as Record<string, unknown>;
-              ws.agents = [
-                {
-                  agentId: WORKER_AGENT,
-                  credentialBindings: [
-                    { requirementId: opts.requirementId, vaultGrantId: grantId },
-                  ],
-                },
-              ];
-            }
-          );
-        },
-        2
+      const { core, host } = await openMultiHarnessWorkers(secretSeed, undefined, 2);
+      await publishSandboxAgentSecrets(
+        core,
+        workspaceId,
+        administrator,
+        [WORKER_AGENT],
+        [opts.declaration],
+        [{ requirementId: opts.requirementId, vaultGrantId: grantId }]
       );
       const ctrl = makeControlledWorker(host);
 
@@ -898,33 +917,14 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         consumer: 'ssh-agent',
         purpose: 'Shared mediated SSH agent key.',
       };
-      const { core, host } = await openMultiHarnessWorkers(
-        sshSeed,
-        async (dataRoot) => {
-          for (const file of ['agents/codex.agent.jsonc', 'agents/pi.agent.jsonc']) {
-            await editJsonFile(join(dataRoot, 'config', file), (agent) => {
-              const sbx = (agent.sandbox as Record<string, unknown> | undefined) ?? {};
-              agent.sandbox = { ...sbx, credentialDeclarations: [sshDecl] };
-            });
-          }
-          await editJsonFile(
-            join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-            (doc) => {
-              const ws = doc.workspace as Record<string, unknown>;
-              ws.agents = [
-                {
-                  agentId: WORKER_AGENT,
-                  credentialBindings: [{ requirementId: 'ssh-key', vaultGrantId: grantId }],
-                },
-                {
-                  agentId: PI_AGENT,
-                  credentialBindings: [{ requirementId: 'ssh-key', vaultGrantId: grantId }],
-                },
-              ];
-            }
-          );
-        },
-        1
+      const { core, host } = await openMultiHarnessWorkers(sshSeed, undefined, 1);
+      await publishSandboxAgentSecrets(
+        core,
+        workspaceId,
+        administrator,
+        [WORKER_AGENT, PI_AGENT],
+        [sshDecl],
+        [{ requirementId: 'ssh-key', vaultGrantId: grantId }]
       );
       const ctrl = makeControlledWorker(host);
 
@@ -2242,7 +2242,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         host.images.set(originalDigest, { ...host.image, digest: originalDigest });
         host.images.set(digest, { ...host.image, digest });
         host.acquireDigest = digest;
-        const prepared = await prepareImage(core, host, administrator, 'agents/pi.agent.jsonc', {
+        const prepared = await prepareImage(core, host, administrator, PI_AGENT, {
           kind: 'reference',
           ref: 'ghcr.io/openkit/worker-runtimes:s8-updated-v2',
           pullPolicy: 'if-not-present',
@@ -2320,7 +2320,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     host.images.set(originalDigest, { ...host.image, digest: originalDigest });
     host.images.set(updatedDigest, { ...host.image, digest: updatedDigest });
     host.acquireDigest = updatedDigest;
-    const updatedPrep = await prepareImage(core, host, administrator, 'agents/pi.agent.jsonc', {
+    const updatedPrep = await prepareImage(core, host, administrator, PI_AGENT, {
       kind: 'reference',
       ref: 'ghcr.io/openkit/worker-runtimes:s8-updated-v2',
       pullPolicy: 'if-not-present',
@@ -3228,33 +3228,14 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       consumer: 'ssh-agent',
       purpose: 'Shared mediated SSH agent key for ordinary withdrawal check.',
     };
-    const { core, host } = await openMultiHarnessWorkers(
-      sshSeed,
-      async (dataRoot) => {
-        for (const file of ['agents/codex.agent.jsonc', 'agents/pi.agent.jsonc']) {
-          await editJsonFile(join(dataRoot, 'config', file), (agent) => {
-            const sbx = (agent.sandbox as Record<string, unknown> | undefined) ?? {};
-            agent.sandbox = { ...sbx, credentialDeclarations: [sshDecl] };
-          });
-        }
-        await editJsonFile(
-          join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-          (doc) => {
-            const ws = doc.workspace as Record<string, unknown>;
-            ws.agents = [
-              {
-                agentId: WORKER_AGENT,
-                credentialBindings: [{ requirementId: 'ssh-key', vaultGrantId: grantId }],
-              },
-              {
-                agentId: PI_AGENT,
-                credentialBindings: [{ requirementId: 'ssh-key', vaultGrantId: grantId }],
-              },
-            ];
-          }
-        );
-      },
-      1
+    const { core, host } = await openMultiHarnessWorkers(sshSeed, undefined, 1);
+    await publishSandboxAgentSecrets(
+      core,
+      workspaceId,
+      seed.team.administrator,
+      [WORKER_AGENT, PI_AGENT],
+      [sshDecl],
+      [{ requirementId: 'ssh-key', vaultGrantId: grantId }]
     );
     const ctrl = makeControlledWorker(host);
 

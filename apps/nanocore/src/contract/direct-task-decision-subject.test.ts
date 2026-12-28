@@ -1,14 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
@@ -18,6 +18,7 @@ import {
   openGoal,
   toolResource,
 } from '../test-support/goal-work.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   type ModelProvider,
@@ -63,51 +64,116 @@ const received: string[] = [];
 async function wireAgents(
   dataRoot: string,
   workspaceId: string,
+  administrator: Person,
   grantId: string,
   withMcp: boolean
 ): Promise<void> {
-  const primaryPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const primary = JSON.parse(await readFile(primaryPath, 'utf8'));
-  primary.sandbox.credentialDeclarations = [
-    {
-      id: 'github-token',
-      requirementId: 'github-token',
-      visibility: 'runtime-file',
-      targetPath: SECRET_FILE,
-      required: true,
-      purpose: 'Access the Workspace fixture secret.',
-    },
-  ];
-  if (withMcp) primary.mcp = [{ id: SERVER }];
-  await writeFile(primaryPath, JSON.stringify(primary));
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    const primaryKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    };
+    const currentPrimary = await readStandingConfig(core, administrator.session, primaryKey);
+    const primary = structuredClone(currentPrimary.document);
+    primary.sandbox = {
+      ...(primary.sandbox ?? {}),
+      credentialDeclarations: [
+        {
+          id: 'github-token',
+          requirementId: 'github-token',
+          visibility: 'runtime-file',
+          targetPath: SECRET_FILE,
+          required: true,
+          purpose: 'Access the Workspace fixture secret.',
+        },
+      ],
+    };
+    if (withMcp) primary.mcp = [{ id: SERVER }];
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      primaryKey,
+      primary,
+      currentPrimary,
+      'Configure primary Agent for direct-task decision subject fixture'
+    );
 
-  const second = structuredClone(primary);
-  second.id = SECOND_AGENT;
-  second.displayName = 'Second Codex';
-  await writeFile(
-    join(dataRoot, 'config', 'agents', 'codex-second.agent.jsonc'),
-    JSON.stringify(second)
-  );
+    const secondKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: SECOND_AGENT,
+    };
+    const currentSecond = await readStandingConfig(core, administrator.session, secondKey);
+    const second = structuredClone(primary);
+    second.id = SECOND_AGENT;
+    second.displayName = 'Second Codex';
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      secondKey,
+      second,
+      currentSecond,
+      'Configure second Agent for direct-task decision subject fixture'
+    );
 
-  const wsPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const ws = JSON.parse(await readFile(wsPath, 'utf8'));
-  ws.workspace.agents = [
-    {
-      agentId: WORKER_AGENT,
-      credentialBindings: [{ requirementId: 'github-token', vaultGrantId: grantId }],
-    },
-    {
-      agentId: SECOND_AGENT,
-      credentialBindings: [{ requirementId: 'github-token', vaultGrantId: grantId }],
-    },
-  ];
-  await writeFile(wsPath, JSON.stringify(ws));
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const currentWs = await readStandingConfig(core, administrator.session, wsKey);
+    const wsDoc = currentWs.document ?? { schemaVersion: 2 };
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      wsKey,
+      {
+        ...wsDoc,
+        agents: [
+          {
+            agentId: WORKER_AGENT,
+            credentialBindings: [{ requirementId: 'github-token', vaultGrantId: grantId }],
+          },
+          {
+            agentId: SECOND_AGENT,
+            credentialBindings: [{ requirementId: 'github-token', vaultGrantId: grantId }],
+          },
+        ],
+      },
+      currentWs,
+      'Configure Workspace Agent bindings for direct-task decision subject fixture'
+    );
+  } finally {
+    await core.stop();
+  }
 }
 
 async function registerTeamMcp(dataRoot: string, administrator: Person): Promise<void> {
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  const { grantId: personGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  );
   const { entry, revision, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
   );
@@ -122,6 +188,17 @@ async function registerTeamMcp(dataRoot: string, administrator: Person): Promise
         enabled: true,
         schemaPolicy: 'tracking',
         timeoutMs: 10_000,
+        personActions: {
+          tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+          credentialBindings: [
+            {
+              slot: 'token',
+              vaultGrantId: personGrantId,
+              sink: { kind: 'header', name: 'Authorization' },
+              presentation: 'bearer',
+            },
+          ],
+        },
         credentialBindings,
       },
       operator
@@ -207,7 +284,7 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
   it('records Worker Agent principal on behalf of the human, scopes Agent vs human rules, and names subjects on unobserved MCP warnings', async () => {
     const { workspaceId, owner, administrator } = seed.team;
     const { core, host } = await openWorkers(seed, (place) =>
-      wireAgents(place, workspaceId, secret.grantId, true)
+      wireAgents(place, workspaceId, administrator, secret.grantId, true)
     );
 
     const started: WorkerTurn[] = [];
@@ -258,21 +335,25 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
         },
       },
     });
-    const toolDecision = permissionDecisions.find(
-      (row: { enforcementPoint: string }) => row.enforcementPoint === 'worker.tool-call'
+    // S3 §4.4: routine baseline allow writes no redundant permission_decisions row; it records
+    // the Agent actor + responsibleUserId on capability.admit Audit instead.
+    expect(
+      permissionDecisions.find(
+        (row: { enforcementPoint: string }) => row.enforcementPoint === 'worker.tool-call'
+      )
+    ).toBeUndefined();
+    const { auditEvents } = ok(
+      await core.call('audit.workspace-list', { workspaceId, limit: 100 }, administrator.session)
     );
-    expect(toolDecision).toMatchObject({
-      result: 'allow',
-      action: 'tool.use',
-      subjectSummary: {
-        principal: { kind: 'agent', id: WORKER_AGENT },
-        onBehalfOf: owner.userId,
+    expect(auditEvents).toContainEqual(
+      expect.objectContaining({
+        action: 'capability.admit',
         actor: { kind: 'agent', id: WORKER_AGENT, responsibleUserId: owner.userId },
-        process: { workspaceId, threadId: task1.threadId, turnId: task1.turnId },
-        credentialKind: 'worker-package',
-        responsibleHumanId: owner.userId,
-      },
-    });
+        threadId: task1.threadId,
+        turnId: task1.turnId,
+        resource: `capability:mcp.${SERVER}.echo`,
+      })
+    );
 
     // Prohibit only WORKER_AGENT on team-tool/echo, plus an unobserved Tool to verify warning text.
     const anchor = {
@@ -340,6 +421,24 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
     });
     releasePrimary();
     expect(await endOfTask(core, host, primaryTask, owner)).toMatchObject({ status: 'completed' });
+    const { permissionDecisions: afterPrimaryDeny } = ok(
+      await core.call('permission.workspace-list', { workspaceId }, owner.session)
+    );
+    const deniedToolDecision = afterPrimaryDeny.find(
+      (row: { enforcementPoint: string }) => row.enforcementPoint === 'worker.tool-call'
+    );
+    expect(deniedToolDecision).toMatchObject({
+      result: 'deny',
+      action: 'tool.use',
+      subjectSummary: {
+        principal: { kind: 'agent', id: WORKER_AGENT },
+        onBehalfOf: owner.userId,
+        actor: { kind: 'agent', id: WORKER_AGENT, responsibleUserId: owner.userId },
+        process: { workspaceId, threadId: primaryTask.threadId, turnId: primaryTask.turnId },
+        credentialKind: 'worker-package',
+        responsibleHumanId: owner.userId,
+      },
+    });
 
     let releaseSecond = () => {};
     const secondDone = new Promise<void>((resolve) => {
@@ -416,7 +515,7 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
 
     // (A) Delegation WITH vault.use and Workspace container: first start AND rotation succeed.
     const rootWithVault = await copyRoot(seed.team.dataRoot);
-    await wireAgents(rootWithVault, workspaceId, secret.grantId, false);
+    await wireAgents(rootWithVault, workspaceId, seed.team.administrator, secret.grantId, false);
     const seedWithVault: WorkerSeed = {
       ...seed,
       team: { ...seed.team, dataRoot: rootWithVault },
@@ -508,7 +607,7 @@ describe('Worker direct-Task and Goal-Task decision subjects (gh-908)', () => {
 
     // (B) Delegation WITHOUT vault.use: Coordinator dispatch is refused before any Task starts.
     const rootWithoutVault = await copyRoot(seed.team.dataRoot);
-    await wireAgents(rootWithoutVault, workspaceId, secret.grantId, false);
+    await wireAgents(rootWithoutVault, workspaceId, seed.team.administrator, secret.grantId, false);
     const seedWithoutVault: WorkerSeed = {
       ...seed,
       team: { ...seed.team, dataRoot: rootWithoutVault },

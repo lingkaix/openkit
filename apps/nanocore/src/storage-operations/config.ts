@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { ConfigProviderKeyBinding } from '@openkit/app-api-schemas';
 import {
   type AgentConfigV2,
   CONFIG_KIND_METADATA,
@@ -59,8 +60,10 @@ import {
 import { OperationError } from '../operation-error-core.js';
 import {
   authorizeConfigPublicationInTx,
+  authorizeWorkerMaintenancePublicationInTx,
   type ConfigPublicationGrant,
   type ConfigPublicationMember,
+  workerMaintenancePublicationActor,
 } from '../policy/config-publication-authority.js';
 import { StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import {
@@ -82,6 +85,10 @@ import {
   readWorkspaceIdentityInTx,
   type WorkspaceIdentityFromStorage,
 } from '../storage/workspace-identity-read.js';
+import {
+  inspectServerProviderKeyBindingInTx,
+  withdrawServerProviderKeyInTx,
+} from '../vault/vault-storage.js';
 
 const CONFIG_KIND_DESCRIPTORS = ALL_S2_CONFIG_KIND_DESCRIPTORS;
 
@@ -92,6 +99,31 @@ const ActorRefPayloadSchema = z
     responsibleUserId: z.string().nullable().optional(),
   })
   .strict();
+
+const SERVER_PROVIDER_KEY_SECRET_REF_RE = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
+
+/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigProviderKeyBindingSchema`. */
+const ServerProviderKeyBindingPayloadSchema = z.discriminatedUnion('state', [
+  z
+    .object({
+      secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF_RE),
+      state: z.literal('active'),
+      materialVersion: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF_RE),
+      state: z.literal('revoked'),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF_RE),
+      state: z.literal('absent'),
+    })
+    .strict(),
+]);
 
 function wrapReadTx(tx: StorageReadTx): ConfigSqlHandle {
   return {
@@ -267,6 +299,7 @@ const ApplyPayloadRawSchema = z
     targetGeneration: z.string().min(1),
     rollbackSourceRevisionId: z.string().min(1).nullable().optional(),
     approvedCandidateId: z.string().min(1).nullable().optional(),
+    expectedProviderKey: ServerProviderKeyBindingPayloadSchema.optional(),
   })
   .strict();
 
@@ -367,6 +400,7 @@ export interface ConfigReadHeadResult {
 
 export interface ConfigReadHeadWithGenerationResult extends ConfigReadHeadResult {
   readonly targetGeneration: string;
+  readonly providerKeyBinding?: ConfigProviderKeyBinding | undefined;
 }
 
 export interface ConfigListHeadsWithGenerationResult {
@@ -409,6 +443,7 @@ export interface ConfigApplyTextResult {
   readonly revision: ConfigStoredRevision<unknown>;
   readonly horizons: readonly ConfigFieldHorizon[];
   readonly warnings: readonly ConfigExtensionWarning[];
+  readonly withdrawnProviderKeyReferenceId?: string | null | undefined;
 }
 
 type ReadPayload = z.infer<typeof ReadPayloadSchema>;
@@ -427,11 +462,60 @@ type ApplyPayload = Omit<z.infer<typeof ApplyPayloadRawSchema>, 'caller'> & {
   readonly caller: StorageCaller;
 };
 
+type OrderedSingleApplyInput = Omit<ApplyPayload, 'actor' | 'caller' | 'serverMode'>;
+
+const WorkerMaintenanceGrantPayloadSchema = z
+  .object({
+    statementId: z.string().min(1),
+    statementDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    responsibleUserId: z.string().min(1),
+  })
+  .strict();
+
+const ApplyWorkerMaintenanceAgentPayloadSchema = z
+  .object({
+    requestId: RequestIdSchema,
+    agentId: z.string().min(1),
+    expectedRevisionId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    targetGeneration: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    targetImageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    text: z.string().min(1),
+    reason: z.string().trim().min(1),
+    grant: WorkerMaintenanceGrantPayloadSchema,
+  })
+  .strict();
+
+type ApplyWorkerMaintenanceAgentPayload = z.infer<typeof ApplyWorkerMaintenanceAgentPayloadSchema>;
+
+function workerMaintenanceToOrderedInput(
+  input: ApplyWorkerMaintenanceAgentPayload
+): OrderedSingleApplyInput {
+  return {
+    actorRef: workerMaintenancePublicationActor(input.grant.responsibleUserId),
+    requestId: input.requestId,
+    key: {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: input.agentId,
+    },
+    expectedRevisionId: input.expectedRevisionId,
+    text: input.text,
+    remove: false,
+    reason: input.reason,
+    targetGeneration: input.targetGeneration,
+    rollbackSourceRevisionId: null,
+    approvedCandidateId: null,
+  };
+}
+
 type BundleApplyPayload = Omit<z.infer<typeof BundleApplyPayloadRawSchema>, 'caller'> & {
   readonly caller: StorageCaller;
 };
 
-function canonicalSingleCandidateValue(input: ApplyPayload): Readonly<Record<string, unknown>> {
+function canonicalSingleCandidateValue(
+  input: OrderedSingleApplyInput
+): Readonly<Record<string, unknown>> {
   if (input.remove) {
     return { remove: true, document: null };
   }
@@ -455,7 +539,7 @@ function canonicalSingleCandidateValue(input: ApplyPayload): Readonly<Record<str
   }
 }
 
-function canonicalSingleSemanticInput(input: ApplyPayload) {
+function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
   return {
     operation: 'config.apply' as const,
     actor: input.actorRef,
@@ -469,14 +553,17 @@ function canonicalSingleSemanticInput(input: ApplyPayload) {
     targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
     approvedCandidateId: input.approvedCandidateId ?? null,
+    ...(input.expectedProviderKey !== undefined
+      ? { expectedProviderKey: input.expectedProviderKey }
+      : {}),
   };
 }
 
-function singleCommandRequestKey(input: ApplyPayload): string {
+function singleCommandRequestKey(input: OrderedSingleApplyInput): string {
   return `config.apply:${input.key.scopeKind}:${input.key.ownerId}:${input.requestId}`;
 }
 
-function singleCommandInputHash(input: ApplyPayload): string {
+function singleCommandInputHash(input: OrderedSingleApplyInput): string {
   return policyDigest(['openkit.config-apply.command.v1', canonicalSingleSemanticInput(input)]);
 }
 
@@ -785,45 +872,36 @@ function resolveAndValidateDependenciesInTx(args: {
       const prevProvider = previousDoc as ProviderConfigV2 | null;
       const cred = nextProvider.credentialSource;
       if (cred.kind === 'vault-key') {
-        const vaultReferenceId = cred.secretRef.startsWith('vault://')
-          ? cred.secretRef.slice('vault://'.length)
-          : cred.secretRef;
-        const hasVaultTable =
-          sql.get<{ readonly ok: number }>(
-            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'vault_references'`
-          )?.ok === 1;
-        if (hasVaultTable) {
-          const vaultRow = sql.get<{
-            readonly reference_id: string;
-            readonly status: string;
-            readonly current_version: number;
-          }>(
-            `SELECT reference_id, status, current_version FROM vault_references WHERE reference_id = ?`,
-            vaultReferenceId
-          );
-          if (vaultRow && vaultRow.status === 'active') {
-            resolved.push({
-              kind: 'provider-vault-key',
-              target: cred.secretRef,
-              status: 'resolved',
-              detail: `v${vaultRow.current_version}`,
-            });
-          } else if (
-            prevProvider?.credentialSource.kind === 'vault-key' &&
-            prevProvider.credentialSource.secretRef === cred.secretRef
-          ) {
-            resolved.push({
-              kind: 'provider-vault-key',
-              target: cred.secretRef,
-              status: 'retained-unavailable',
-            });
-          } else {
-            throw new StorageOperationRefusalError('conflict', {
-              owner: 'Entry',
-              check: 'config-dependency-unavailable',
-              stage: 'validate',
-            });
-          }
+        if (!coreTx) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Entry',
+            check: 'config-core-tx-missing',
+            stage: 'validate',
+          });
+        }
+        const binding = inspectServerProviderKeyBindingInTx(coreTx, cred.secretRef);
+        if (binding.state === 'active') {
+          resolved.push({
+            kind: 'provider-vault-key',
+            target: cred.secretRef,
+            status: 'resolved',
+            detail: `v${binding.materialVersion}`,
+          });
+        } else if (
+          prevProvider?.credentialSource.kind === 'vault-key' &&
+          prevProvider.credentialSource.secretRef === cred.secretRef
+        ) {
+          resolved.push({
+            kind: 'provider-vault-key',
+            target: cred.secretRef,
+            status: 'retained-unavailable',
+          });
+        } else {
+          throw new StorageOperationRefusalError('conflict', {
+            owner: 'Entry',
+            check: 'config-dependency-unavailable',
+            stage: 'validate',
+          });
         }
       } else if (cred.kind === 'subscription') {
         const subId = formatSubscriptionInstanceId(cred.subscriptionProviderId, cred.accountSlotId);
@@ -1301,7 +1379,7 @@ function readTrustedGenerationDigestInTx(
 
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
-  input: ApplyPayload,
+  input: OrderedSingleApplyInput,
   grant: ConfigPublicationGrant
 ): ConfigApplyTextResult {
   if (input.approvedCandidateId !== undefined && input.approvedCandidateId !== null) {
@@ -1450,13 +1528,74 @@ function executeOrderedSingleApply(
     remove: input.remove,
   });
 
+  const currentProviderDoc =
+    input.key.scopeKind === 'server' &&
+    input.key.kind === 'provider' &&
+    currentHead &&
+    !currentHead.removed
+      ? (currentHead.document as ProviderConfigV2 | null)
+      : null;
+  const removingVaultKeySecretRef =
+    input.remove && currentProviderDoc?.credentialSource.kind === 'vault-key'
+      ? currentProviderDoc.credentialSource.secretRef
+      : null;
+
+  const resolvedDependencies = [...depCheck.resolvedDependencies];
+  if (removingVaultKeySecretRef !== null) {
+    if (!input.expectedProviderKey) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-expected-provider-key-required',
+        stage: 'validate',
+      });
+    }
+    if (input.expectedProviderKey.secretRef !== removingVaultKeySecretRef) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-provider-key-mismatch',
+        stage: 'validate',
+      });
+    }
+    const actualBinding = inspectServerProviderKeyBindingInTx(
+      ctx.readTx,
+      removingVaultKeySecretRef
+    );
+    if (
+      actualBinding.state !== input.expectedProviderKey.state ||
+      (actualBinding.state === 'active' &&
+        input.expectedProviderKey.state === 'active' &&
+        actualBinding.materialVersion !== input.expectedProviderKey.materialVersion)
+    ) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-provider-key-stale',
+        stage: 'validate',
+      });
+    }
+    resolvedDependencies.push({
+      kind: 'provider-removed-vault-key',
+      target: removingVaultKeySecretRef,
+      status: 'resolved',
+      detail:
+        actualBinding.state === 'active'
+          ? `v${actualBinding.materialVersion}`
+          : actualBinding.state,
+    });
+  } else if (input.expectedProviderKey !== undefined) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Entry',
+      check: 'config-expected-provider-key-unexpected',
+      stage: 'validate',
+    });
+  }
+
   const commandRequestKey = singleCommandRequestKey(input);
   const commandInputHash = singleCommandInputHash(input);
   const dependenciesDigest = policyDigest([
     'openkit.config-apply.dependencies.v2',
     trustedGeneration,
     rollbackSourceRevisionId,
-    depCheck.resolvedDependencies,
+    resolvedDependencies,
     [...new Set([...diff.unavailableDependents, ...depCheck.unavailableDependents])].sort(),
   ]);
 
@@ -1492,10 +1631,23 @@ function executeOrderedSingleApply(
       inputHash: commandInputHash,
       rollbackSourceRevisionId,
     });
+    let withdrawnProviderKeyReferenceId: string | null = null;
+    if (removingVaultKeySecretRef !== null && input.expectedProviderKey) {
+      const withdrawal = withdrawServerProviderKeyInTx(ctx.tx, {
+        secretRef: removingVaultKeySecretRef,
+        expectedBinding: input.expectedProviderKey,
+        actor: input.actorRef as ActorRef,
+        now: ctx.now,
+      });
+      withdrawnProviderKeyReferenceId = withdrawal.withdrewActiveKey
+        ? withdrawal.referenceId
+        : null;
+    }
     return {
       revision: published.revision,
       horizons: diff.horizons,
       warnings,
+      ...(withdrawnProviderKeyReferenceId ? { withdrawnProviderKeyReferenceId } : {}),
     };
   } catch (error) {
     rethrowAsStorageRefusal(error, 'config-publish-revision');
@@ -1504,7 +1656,7 @@ function executeOrderedSingleApply(
 
 function projectSingleApplyAnswer(
   tx: StorageReadTx,
-  input: ApplyPayload,
+  input: OrderedSingleApplyInput,
   source: {
     readonly written?: ConfigApplyTextResult | undefined;
     readonly receipt?: StoredIdempotencyReceipt | null | undefined;
@@ -1578,10 +1730,25 @@ function projectSingleApplyAnswer(
       warnings = [];
     }
   }
+  const predecessorProvider =
+    revision.removed &&
+    input.key.scopeKind === 'server' &&
+    input.key.kind === 'provider' &&
+    predecessor &&
+    !predecessor.removed
+      ? (predecessor.document as ProviderConfigV2 | null)
+      : null;
+  const withdrawnProviderKeyReferenceId =
+    predecessorProvider?.credentialSource.kind === 'vault-key' &&
+    input.expectedProviderKey?.state === 'active' &&
+    predecessorProvider.credentialSource.secretRef === input.expectedProviderKey.secretRef
+      ? input.expectedProviderKey.secretRef.slice('vault://'.length)
+      : null;
   return {
     revision,
     horizons: diff.horizons,
     warnings,
+    ...(withdrawnProviderKeyReferenceId ? { withdrawnProviderKeyReferenceId } : {}),
   };
 }
 
@@ -2125,10 +2292,28 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
       const selected = input.revisionId
         ? readConfigRevisionInTx(sql, descriptor, input.key, input.revisionId)
         : head;
+      let providerKeyBinding: ConfigProviderKeyBinding | undefined;
+      if (
+        family === 'core' &&
+        !input.revisionId &&
+        selected &&
+        !selected.removed &&
+        input.key.scopeKind === 'server' &&
+        input.key.kind === 'provider'
+      ) {
+        const providerDoc = selected.document as ProviderConfigV2 | null;
+        if (providerDoc?.credentialSource.kind === 'vault-key') {
+          providerKeyBinding = inspectServerProviderKeyBindingInTx(
+            ctx.tx,
+            providerDoc.credentialSource.secretRef
+          );
+        }
+      }
       return {
         targetGeneration,
         currentRevisionId: head?.revisionId ?? null,
         selected,
+        ...(providerKeyBinding ? { providerKeyBinding } : {}),
       };
     },
   };
@@ -2505,6 +2690,177 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
   applyTextCore: makeOrderedSingleApplySpec('core', 'server'),
   applyTextWorkspace: makeOrderedSingleApplySpec('workspace', 'workspace'),
   applyTextUser: makeOrderedSingleApplySpec('user', 'user'),
+
+  applyWorkerMaintenanceAgentCore: {
+    kind: 'write' as const,
+    op: 'config.spine.apply-worker-maintenance-agent',
+    families: ['core'] as const,
+    validateInput: (payload: unknown): ApplyWorkerMaintenanceAgentPayload =>
+      ApplyWorkerMaintenanceAgentPayloadSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, input: ApplyWorkerMaintenanceAgentPayload) => ({
+      allowed: true as const,
+      grant: authorizeWorkerMaintenancePublicationInTx(ctx, {
+        agentId: input.agentId,
+        requestId: input.requestId,
+        targetGeneration: input.targetGeneration,
+        expectedRevisionId: input.expectedRevisionId,
+        grant: input.grant,
+      }),
+    }),
+    validateOutput: (value: unknown) => value as ConfigApplyTextResult,
+    receipt: {
+      mode: 'required' as const,
+      commandName: 'config.apply.core',
+      keyFromInput: (input: ApplyWorkerMaintenanceAgentPayload) => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        return {
+          requestId: input.requestId,
+          scope: {
+            kind: 'config.apply',
+            scopeKind: 'server' as const,
+            ownerId: 'server',
+          },
+          semanticInput: canonicalSingleSemanticInput(ordered),
+          responseKind: 'config-apply',
+          responseId: singleCommandRequestKey(ordered),
+        };
+      },
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: ApplyWorkerMaintenanceAgentPayload,
+        existingReceipt: StoredIdempotencyReceipt | null
+      ) => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        const grant = authorizeWorkerMaintenancePublicationInTx(
+          ctx,
+          {
+            agentId: input.agentId,
+            requestId: input.requestId,
+            targetGeneration: input.targetGeneration,
+            expectedRevisionId: input.expectedRevisionId,
+            grant: input.grant,
+          },
+          { allowStaleGeneration: existingReceipt !== null }
+        );
+        if (existingReceipt !== null) {
+          const proof = verifyConfigPublicationEvidenceInTx(ctx.tx, {
+            operation: 'config.apply',
+            scopeKind: 'server',
+            ownerId: 'server',
+            requestId: input.requestId,
+            commandRequestKey: singleCommandRequestKey(ordered),
+            commandInputHash: '',
+            mode: 'live-receipt-proof',
+            nowMs: Date.now(),
+            expiredReceipt: null,
+          });
+          if (typeof proof !== 'object') {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Entry',
+              check: 'config-live-receipt-proof-incomplete',
+              stage: 'replay',
+            });
+          }
+        }
+        return { allowed: true as const, grant };
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: ApplyWorkerMaintenanceAgentPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null,
+        nowMs: number
+      ): EarlierRequest => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        return verifyConfigPublicationEvidenceInTx(tx, {
+          operation: 'config.apply',
+          scopeKind: 'server',
+          ownerId: 'server',
+          requestId: input.requestId,
+          commandRequestKey: singleCommandRequestKey(ordered),
+          commandInputHash: singleCommandInputHash(ordered),
+          expectedSingleKey: ordered.key,
+          mode: 'miss',
+          nowMs,
+          expiredReceipt,
+        });
+      },
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, input: ApplyWorkerMaintenanceAgentPayload) =>
+        singleCommandRequestKey(workerMaintenanceToOrderedInput(input)),
+      key: (output: ConfigApplyTextResult, input: ApplyWorkerMaintenanceAgentPayload) =>
+        output.revision.key.scopeKind === 'server' &&
+        output.revision.key.ownerId === 'server' &&
+        output.revision.key.kind === 'agent' &&
+        output.revision.key.instanceId === input.agentId
+          ? singleCommandRequestKey(workerMaintenanceToOrderedInput(input))
+          : null,
+      project: (
+        tx: StorageReadTx,
+        input: ApplyWorkerMaintenanceAgentPayload,
+        source: {
+          readonly written?: ConfigApplyTextResult | undefined;
+          readonly receipt?: StoredIdempotencyReceipt | null | undefined;
+        }
+      ) => projectSingleApplyAnswer(tx, workerMaintenanceToOrderedInput(input), source),
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      input: ApplyWorkerMaintenanceAgentPayload,
+      grant: ConfigPublicationGrant
+    ): ConfigApplyTextResult => {
+      requireConfigTablesInWriteTx(ctx.readTx);
+      const ordered = workerMaintenanceToOrderedInput(input);
+      const sql = wrapReadTx(ctx.readTx);
+      const head = readConfigHeadInTx(sql, agentKindDescriptor, ordered.key);
+      if (!head || head.removed || !head.document || head.revisionId !== input.expectedRevisionId) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Entry',
+          check: 'worker-maintenance-agent-head-stale',
+          stage: 'validate',
+        });
+      }
+      let nextAgent: AgentConfigV2;
+      try {
+        const raw = parseStrictConfigJsonc(
+          input.text,
+          undefined,
+          `${ordered.key.kind}/${ordered.key.instanceId}`
+        );
+        nextAgent = agentKindDescriptor.parseDocument(raw, ordered.key).document;
+      } catch (error) {
+        rethrowAsStorageRefusal(error, 'worker-maintenance-agent-invalid');
+      }
+      const expectedImage = {
+        kind: 'reference' as const,
+        pullPolicy: 'never' as const,
+        ref: input.targetImageDigest,
+      };
+      const expectedNext: AgentConfigV2 = {
+        ...head.document,
+        runtime: {
+          ...head.document.runtime,
+          image: expectedImage,
+        },
+      };
+      if (!isDeepStrictEqual(nextAgent, expectedNext)) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'worker-maintenance-agent-image-only',
+          stage: 'validate',
+        });
+      }
+      return executeOrderedSingleApply(ctx, ordered, grant);
+    },
+    beforeCommit: (
+      _ctx: StorageReadContext,
+      _input: ApplyWorkerMaintenanceAgentPayload,
+      grant: ConfigPublicationGrant
+    ) => {
+      grant.beforeCommit();
+    },
+  },
 
   bundleExport: {
     kind: 'read',

@@ -16,10 +16,6 @@ import {
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
-import {
-  type AsyncRuntimeConfigFileService,
-  RuntimeConfigFileService,
-} from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
@@ -104,12 +100,14 @@ import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
+  publishSelectedAgentConfigurationOffMain,
   type ReplaceWorkerEnvironmentResidentWork,
 } from '../worker-environments/worker-environment-activation.js';
 import { createWorkerEnvironmentOperationImplementations } from '../worker-environments/worker-environment-operation-implementations.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
   createWorkerEnvironmentPreparation,
+  readSelectedAgentConfigurationOffMain,
   type WorkerEnvironmentPreparationContext,
 } from '../worker-environments/worker-environment-preparation.js';
 import {
@@ -314,16 +312,16 @@ export function createExecutionModule(
     return reader(userId);
   };
 
-  const configFilesForUser = (userId: string, actor?: Actor): AsyncRuntimeConfigFileService =>
-    new RuntimeConfigFileService({
-      actor: { kind: 'user', id: actor?.userId ?? userId },
-      dataRoot,
-      workspaceIds: [],
-      userId,
-      runtimeConfigManager: runtimeConfig,
-      readRuntimeConfigStatus: () => runtimeConfig.status(),
-      releaseWorkerImage: services.releaseWorkerImage,
-    }).asyncView();
+  const readSelectedAgentConfig = (agentId: string, signal?: AbortSignal) =>
+    readSelectedAgentConfigurationOffMain(dataRoot, agentId, signal ?? shutdown);
+
+  const publishAgentConfig = (
+    input: Parameters<typeof publishSelectedAgentConfigurationOffMain>[1]
+  ) =>
+    publishSelectedAgentConfigurationOffMain(
+      { dataRoot, mode, runtimeConfig },
+      { ...input, signal: input.signal ?? shutdown }
+    );
 
   let volumePurgeExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   let volumePurgeScheduledAtMs: number | null = null;
@@ -478,7 +476,7 @@ export function createExecutionModule(
     resumeActor: resumePreparationActor,
     resolvePersonalWorkspaceId,
     deriveAffectedStorage,
-    configFilesForUser: (userId) => configFilesForUser(userId),
+    readSelectedAgentConfig,
     runtimeEffects: workerEnvironmentRuntimeEffects,
   });
 
@@ -555,6 +553,21 @@ export function createExecutionModule(
       ) {
         throw new Error('Worker source audience changed.');
       }
+      const selectedConfig = await readSelectedAgentConfigurationOffMain(
+        dataRoot,
+        target.agentId,
+        shutdown
+      );
+      if (
+        !selectedConfig ||
+        selectedConfig.revisionId !== input.configuration.revision ||
+        selectedConfig.targetGeneration !== input.targetGeneration ||
+        selectedConfig.document.runtime.image.kind !== 'reference' ||
+        selectedConfig.document.runtime.image.pullPolicy !== 'never' ||
+        selectedConfig.document.runtime.image.ref !== candidate.resolved.image.digest
+      ) {
+        throw new Error('Selected Agent configuration revision or generation changed.');
+      }
       return { binding, candidate };
     };
 
@@ -627,6 +640,7 @@ export function createExecutionModule(
       throw new Error('Worker storage changed during interruption.');
     }
 
+    await requireAuthority();
     const snapshot = runtimeConfig.current();
     assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
     await withWorkerWorkspaceMembership(
@@ -676,7 +690,13 @@ export function createExecutionModule(
       ...(workspaceConfig ? { workspaceConfig } : {}),
       ...(userConfig ? { userConfig } : {}),
     });
-    if (!setup || diagnostics.length > 0) {
+    if (
+      !setup ||
+      diagnostics.length > 0 ||
+      selectedAgent.runtime.image.kind !== 'reference' ||
+      selectedAgent.runtime.image.pullPolicy !== 'never' ||
+      selectedAgent.runtime.image.ref !== candidate.resolved.image.digest
+    ) {
       throw new Error('Target Agent setup is not ready for replacement.');
     }
     const workerStorageChoice = {
@@ -768,7 +788,7 @@ export function createExecutionModule(
     runtimeConfig,
     shutdown,
     release,
-    files: configFilesForUser,
+    readSelectedAgentConfig,
     exchange: hosts.objectExchange,
     effects: workerEnvironmentRuntimeEffects,
     notice: reportWorkerImageNotice,
@@ -779,11 +799,11 @@ export function createExecutionModule(
     release,
     admission,
     runtimeEffects: workerEnvironmentRuntimeEffects,
-    configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
+    readSelectedAgentConfig,
+    publishAgentConfig,
     preparation: workerEnvironmentPreparation,
     requireCurrentAdministrator,
     replaceResidentWork,
-    reloadRuntimeConfig: () => runtimeConfig.reload({ dryRun: false, mode: 'safe' }),
   });
   const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
     findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);

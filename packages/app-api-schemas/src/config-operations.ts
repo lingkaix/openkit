@@ -54,6 +54,37 @@ export const ConfigReadRequestSchema = z
   })
   .strict();
 
+const VAULT_SECRET_REF_PATTERN = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
+
+/**
+ * Non-secret reviewed binding for a Server `provider-api-key` Vault reference returned by
+ * authorized `config.read` of a current `vault-key` Provider head and required on `config.apply`
+ * removal of that Provider (Decision 9022 / S2 §§4.7–4.8). Carries no secret value or digest.
+ */
+export const ConfigProviderKeyBindingSchema = z.discriminatedUnion('state', [
+  z
+    .object({
+      secretRef: z.string().regex(VAULT_SECRET_REF_PATTERN),
+      state: z.literal('active'),
+      materialVersion: z.number().int().positive(),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(VAULT_SECRET_REF_PATTERN),
+      state: z.literal('revoked'),
+    })
+    .strict(),
+  z
+    .object({
+      secretRef: z.string().regex(VAULT_SECRET_REF_PATTERN),
+      state: z.literal('absent'),
+    })
+    .strict(),
+]);
+
+export type ConfigProviderKeyBinding = z.infer<typeof ConfigProviderKeyBindingSchema>;
+
 export const ConfigReadResponseSchema = z
   .object({
     key: ConfigEntityKeySchema,
@@ -61,6 +92,7 @@ export const ConfigReadResponseSchema = z
     currentRevisionId: ResourceDigestSchema.nullable(),
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
+    providerKeyBinding: ConfigProviderKeyBindingSchema.optional(),
   })
   .strict();
 
@@ -151,6 +183,7 @@ export const ConfigApplyRequestSchema = z
     reason: z.string().trim().min(1),
     rollbackSourceRevisionId: ResourceDigestSchema.optional(),
     approvedCandidateId: z.string().min(1).optional(),
+    expectedProviderKey: ConfigProviderKeyBindingSchema.optional(),
   })
   .strict();
 

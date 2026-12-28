@@ -1,16 +1,21 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuthoredAgentConfigSchema } from '@openkit/config-schema';
+import {
+  type AgentConfigV2,
+  AgentConfigV2Schema,
+  AuthoredAgentConfigSchema,
+} from '@openkit/config-schema';
 import { afterEach, expect, it, vi } from 'vitest';
+import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import * as defaults from '../hosts/nanohost-desired-objects-storage-ops.js';
 import * as policy from '../policy/worker-environment-maintenance.js';
 import { activeWorkerDigest, planWorkerImageSelection } from './worker-environment-activation.js';
+import type { SelectedAgentConfigurationSnapshot } from './worker-environment-preparation.js';
 import * as storage from './worker-environment-storage-ops.js';
 import { maintainWorkerImage } from './worker-image-maintenance.js';
 import { createWorkerImageUpkeep } from './worker-image-upkeep.js';
@@ -32,6 +37,25 @@ function agentWithImage(ref: string) {
   const agent = AuthoredAgentConfigSchema.parse(JSON.parse(readFileSync(source, 'utf8')));
   agent.runtime.image = { kind: 'reference', ref, pullPolicy: 'never' };
   return agent;
+}
+
+function agentV2Snapshot(
+  ref: string,
+  revisionId = digest('a')
+): SelectedAgentConfigurationSnapshot {
+  const { extensions: _legacyExtensions, ...authored } = agentWithImage(ref);
+  const doc: AgentConfigV2 = AgentConfigV2Schema.parse({
+    ...authored,
+    schemaVersion: 2,
+  });
+  return {
+    agentId: doc.id,
+    revisionId,
+    documentDigest: agentKindDescriptor.computeDocumentDigest(doc),
+    targetGeneration: digest('b'),
+    document: doc,
+    text: agentKindDescriptor.formatExportText(doc),
+  };
 }
 
 afterEach(() => {
@@ -68,7 +92,7 @@ function configured(ref: string, app: PairedWorkerImage = release) {
     runtimeConfig,
     release: app,
     shutdown: new AbortController().signal,
-    files: vi.fn(),
+    readSelectedAgentConfig: vi.fn(async () => null),
     exchange,
     effects,
     notice,
@@ -356,7 +380,7 @@ it('keeps published notices across reload only for continuous Agent and image se
       runtimeConfig,
       release,
       shutdown: new AbortController().signal,
-      files: vi.fn(),
+      readSelectedAgentConfig: vi.fn(async () => null),
       exchange: {
         waitForSessionReady: vi.fn().mockRejectedValue(new Error('offline')),
         runImageObject: vi.fn(),
@@ -412,32 +436,16 @@ it('checks the live selection after a Host wait ends offline', async () => {
   }
 });
 
-it('keeps a manual rollback made during preparation even when the restored Agent file passes revision checks', async () => {
-  const agent = agentWithImage(old);
-  const file = {
-    id: 'agents/codex.agent.jsonc',
-    path: 'agents/codex.agent.jsonc',
-    kind: 'agent' as const,
-    exists: true,
-    revision: 'initial',
-    updatedAt: null,
-  };
-  let content = JSON.stringify(agent);
+it('keeps a manual rollback made during preparation even when the restored selected Agent matches revision checks', async () => {
+  let selectedSnapshot = agentV2Snapshot(old, digest('a'));
+  const agent = {
+    ...selectedSnapshot.document,
+    schemaVersion: 1,
+  } as unknown as ReturnType<typeof agentWithImage>;
   const selected = new Set([old]);
-  const updateFile = vi.fn<AsyncRuntimeConfigFileService['updateFile']>(async (input) => {
-    if (input.expectedRevision !== file.revision) throw new Error('revision conflict');
-    content = input.content ?? '';
-    return { file, diagnostics: [] };
-  });
-  const files: AsyncRuntimeConfigFileService = {
-    listFiles: async () => ({ files: [file] }),
-    readFile: async () => ({ file, content }),
-    updateFile,
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    validate: vi.fn(),
-    schemaCatalog: vi.fn(),
-  };
+  const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
+    agentId === agent.id ? selectedSnapshot : null
+  );
   const active = {
     digest: old,
     defaultsDigest: digest('5'),
@@ -447,6 +455,11 @@ it('keeps a manual rollback made during preparation even when the restored Agent
   };
   const audit = vi.fn();
   const admit = vi.fn();
+  const grantIdentity = {
+    statementId: 'upkeep',
+    statementDigest: digest('7'),
+    responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+  };
   const notice = await maintainWorkerImage({
     agentId: agent.id,
     reference: old,
@@ -464,25 +477,30 @@ it('keeps a manual rollback made during preparation even when the restored Agent
     authorize: async () => ({
       effect: 'allow',
       reason: 'association-grant',
-      statementId: 'upkeep',
-      statementDigest: digest('7'),
+      statementId: grantIdentity.statementId,
+      statementDigest: grantIdentity.statementDigest,
       policyRevision: digest('8'),
-      responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      responsibleUserId: grantIdentity.responsibleUserId,
     }),
     prepare: async () => {
       for (const image of [target, old]) {
-        content = JSON.stringify(agentWithImage(image), null, 2);
-        file.revision = image;
+        selectedSnapshot = agentV2Snapshot(image, image);
         selected.add(image);
       }
       return { ...active, digest: target, admit };
     },
-    plan: (_, image) => planWorkerImageSelection(files, agent, image),
+    plan: (_, image, permission) =>
+      planWorkerImageSelection({
+        dataRoot: '/tmp/unused-rollback-root',
+        readSelectedAgentConfig,
+        agent,
+        digest: image,
+        permission: permission ?? grantIdentity,
+      }),
     reload: async () => true,
   });
   expect(notice?.code).toBe('worker_image_update_already_selected_previously');
-  expect(JSON.parse(content).runtime.image.ref).toBe(old);
-  expect(updateFile).not.toHaveBeenCalled();
+  expect(selectedSnapshot.document.runtime.image).toMatchObject({ ref: old });
   expect(admit).not.toHaveBeenCalled();
   expect(audit).not.toHaveBeenCalled();
 });
@@ -542,7 +560,7 @@ it('reports an unavailable Host for older distribution images, not the current i
       runtimeConfig,
       release,
       shutdown: new AbortController().signal,
-      files: vi.fn(),
+      readSelectedAgentConfig: vi.fn(async () => null),
       exchange: {
         waitForSessionReady: async () => {
           throw new Error('offline');

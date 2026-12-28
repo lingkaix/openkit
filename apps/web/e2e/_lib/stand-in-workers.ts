@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
@@ -9,17 +9,24 @@ import type {
   Person,
   Reply,
 } from '../../../nanocore/src/test-support/core-process.js';
-import { configuredCorePorts, ok } from '../../../nanocore/src/test-support/core-process.js';
+import {
+  applyStandingConfig,
+  configuredCorePorts,
+  mergeBootConfig,
+  ok,
+  readStandingConfig,
+} from '../../../nanocore/src/test-support/core-process.js';
 import { releaseHostPorts, reserveHostPort } from '../../../nanocore/src/test-support/host-port.js';
 import { createMcpHttpStub } from '../../../nanocore/src/test-support/mcp-http-stub.js';
 import {
-  useModelProvider as applyModelProvider,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
 } from '../../../nanocore/src/test-support/model-provider-stub.js';
 import {
   accepted,
   activateImage,
+  enrollHost,
   OutsideHost,
   prepareImage,
   type WorkerScript,
@@ -54,50 +61,57 @@ export function startStandInModel(): Promise<ModelProvider> {
   return startModelProvider(() => ({ text: 'The work is done.' }));
 }
 
-/** Writes the stand-in model into a stopped Data Root. */
-export async function seedStandInModel(dataRoot: string, provider: ModelProvider): Promise<void> {
-  const gatewayPath = join(dataRoot, 'config', 'gateway.jsonc');
-  try {
-    await readFile(gatewayPath, 'utf8');
-  } catch {
-    await mkdir(join(dataRoot, 'config'), { recursive: true });
-    await writeFile(
-      gatewayPath,
-      JSON.stringify({
-        schemaVersion: 1,
-        enabled: true,
-        defaultLogicalModelId: STAND_IN_LOGICAL_MODEL.id,
-        requiredFeatures: ['gateway.routing.v1'],
-        logicalModels: [
-          {
-            id: STAND_IN_LOGICAL_MODEL.id,
-            displayName: STAND_IN_LOGICAL_MODEL.displayName,
-            routes: [],
-          },
-        ],
-      })
-    );
+/** Publishes browser origins, publicBaseUrl, and sign-up on `server.runtime/default` via public `config.apply`. */
+export async function applyServerRuntimeOriginPolicy(
+  core: Core,
+  caller: Caller,
+  origins: readonly string[],
+  publicBaseUrl: string
+): Promise<void> {
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'server.runtime',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(core, caller, key);
+  if (!current.currentRevisionId || !current.document) {
+    throw new Error('Expected selected Server runtime configuration before browser origin setup.');
   }
-  await mkdir(join(dataRoot, 'config', 'providers'), { recursive: true });
-  await applyModelProvider(dataRoot, provider);
+  const existingOrigins = Array.isArray(current.document.server?.cors?.origins)
+    ? (current.document.server.cors.origins as string[])
+    : [];
+  const mergedOrigins = [...new Set([...existingOrigins, ...origins])];
+  await applyStandingConfig(
+    core,
+    caller,
+    key,
+    {
+      ...current.document,
+      auth: { ...(current.document.auth ?? {}), signup: { enabled: true } },
+      server: {
+        ...(current.document.server ?? {}),
+        cors: { origins: mergedOrigins },
+        publicBaseUrl,
+      },
+    },
+    current,
+    'Enable sign-up and trusted Web E2E browser origins on server.runtime/default.'
+  );
 }
 
-/** Names one Host in the authored configuration of a stopped Core. */
+/** Names one Host in the read-only `config/boot.jsonc` of a stopped fresh Core. */
 export async function configureStandInHost(
   dataRoot: string
 ): Promise<{ readonly port: number; readonly slots: string }> {
   const port = await reserveHostPort(await configuredCorePorts(dataRoot));
-  const slots = join(dirname(dataRoot), `host-credentials-${randomUUID()}`);
-  await mkdir(slots, { recursive: true });
-  const { deploymentId } = JSON.parse(
-    await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
-  ) as { deploymentId: string };
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const authored = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
-  await writeFile(
-    path,
-    JSON.stringify({
-      ...authored,
+  try {
+    const slots = join(dirname(dataRoot), `host-credentials-${randomUUID()}`);
+    await mkdir(slots, { recursive: true });
+    const { deploymentId } = JSON.parse(
+      await readFile(join(dataRoot, 'server', 'layout.json'), 'utf8')
+    ) as { deploymentId: string };
+    await mergeBootConfig(dataRoot, {
       nanohost: {
         bind: { host: '127.0.0.1', port },
         credentialRef: 'nanohost-transport:stand-in',
@@ -109,9 +123,12 @@ export async function configureStandInHost(
         identityId: 'stand-in-host',
         rendezvousUrl: `http://127.0.0.1:${port}`,
       },
-    })
-  );
-  return { port, slots };
+    });
+    return { port, slots };
+  } catch (error) {
+    releaseHostPorts();
+    throw error;
+  }
 }
 
 /** Public JSON caller for one running Core. */
@@ -147,8 +164,11 @@ export function publicCore(baseUrl: string, dataRoot: string): Core {
 export async function bootstrapStandInOwner(
   coreUrl: string,
   dataRoot: string,
-  origin: string
+  origins: string | readonly string[]
 ): Promise<StandInOwner> {
+  const originList = typeof origins === 'string' ? [origins] : origins;
+  const primaryOrigin = originList[0];
+  if (!primaryOrigin) throw new Error('Expected at least one trusted browser origin.');
   const email = `owner-${randomUUID()}@example.test`;
   const password = randomUUID();
   const emission = await readFile(
@@ -178,9 +198,15 @@ export async function bootstrapStandInOwner(
   if (typeof body.token !== 'string' || typeof body.record?.tokenId !== 'string') {
     throw new Error('Public server bootstrap did not return administrator access.');
   }
+  await applyServerRuntimeOriginPolicy(
+    publicCore(coreUrl, dataRoot),
+    { authorization: `Bearer ${body.token}` },
+    originList,
+    coreUrl
+  );
   const signedIn = await fetch(`${coreUrl}/api/auth/sign-in/email`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin },
+    headers: { 'content-type': 'application/json', origin: primaryOrigin },
     body: JSON.stringify({ email, password }),
   });
   if (!signedIn.ok) {
@@ -205,61 +231,54 @@ export async function bootstrapStandInOwner(
  * @param coreUrl HTTP base URL of the running Core.
  * @param dataRoot Data Root of that Core.
  * @param place Host port and credential slots written before this Core start.
- * @param provider Model provider already written into the Data Root.
- * @param origin Trusted browser origin for the owner sign-in.
+ * @param provider Model provider published via public `config.apply`.
+ * @param origins Trusted browser origins for the owner sign-in and CORS admission.
  */
 export async function startStandInWorkers(
   coreUrl: string,
   dataRoot: string,
   place: { readonly port: number; readonly slots: string },
   provider: ModelProvider,
-  origin: string
+  origins: string | readonly string[]
 ): Promise<StandInWorkers> {
-  const owner = await bootstrapStandInOwner(coreUrl, dataRoot, origin);
-  const core = publicCore(coreUrl, dataRoot);
-  const session = { cookie: owner.session.cookie ?? '' };
-  ok(await core.call('token.set-delegation', { tokenId: owner.tokenId, enabled: true }, session));
-  const administrator: Person = {
-    userId: 'owner',
-    email: owner.email,
-    session,
-  };
-  const host = new OutsideHost(place);
-  const configuredHostId =
-    (
-      JSON.parse(await readFile(join(dataRoot, 'config', 'server.jsonc'), 'utf8')) as {
-        nanohost?: { identityId?: string };
-      }
-    ).nanohost?.identityId ?? 'stand-in-host';
-  const enrolled = await core.call(
-    'nanohost.enroll',
-    {
-      hostId: configuredHostId,
-      targetSlot: 'A',
-      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-    },
-    session
-  );
-  if (enrolled.status !== 201) {
-    throw new Error(`nanohost.enroll returned HTTP ${enrolled.status}: ${enrolled.raw}`);
+  let host: OutsideHost | null = null;
+  try {
+    const owner = await bootstrapStandInOwner(coreUrl, dataRoot, origins);
+    const core = publicCore(coreUrl, dataRoot);
+    const session = { cookie: owner.session.cookie ?? '' };
+    ok(await core.call('token.set-delegation', { tokenId: owner.tokenId, enabled: true }, session));
+    await configureModelProvider(core, session, provider);
+    const administrator: Person = {
+      userId: 'owner',
+      email: owner.email,
+      session,
+    };
+    host = new OutsideHost(place);
+    await enrollHost(core, administrator);
+    await host.connect();
+    const preparation = await prepareImage(core, host, administrator);
+    if (preparation.state !== 'resolved') {
+      throw new Error(`Worker preparation ended as ${preparation.state}.`);
+    }
+    ok(await activateImage(core, administrator, preparation.result));
+    const connectedHost = host;
+    return {
+      host: connectedHost,
+      owner,
+      place,
+      provider,
+      async stop() {
+        await connectedHost.disconnect();
+        await provider.close();
+        releaseHostPorts();
+      },
+    };
+  } catch (error) {
+    await host?.disconnect();
+    await provider.close();
+    releaseHostPorts();
+    throw error;
   }
-  await host.connect();
-  const preparation = await prepareImage(core, host, administrator);
-  if (preparation.state !== 'resolved') {
-    throw new Error(`Worker preparation ended as ${preparation.state}.`);
-  }
-  ok(await activateImage(core, administrator, preparation.result));
-  return {
-    host,
-    owner,
-    place,
-    provider,
-    async stop() {
-      await host.disconnect();
-      await provider.close();
-      releaseHostPorts();
-    },
-  };
 }
 
 /** Reconnects the same Host after Core starts again on the same Data Root. */
@@ -267,31 +286,9 @@ export async function reconnectStandInHost(workers: StandInWorkers): Promise<voi
   await workers.host.connect();
 }
 
-/** One administrator call. Some runtime schemas refuse a body requestId. */
-async function administratorCall(
-  coreUrl: string,
-  token: string,
-  operation: string,
-  input: Readonly<Record<string, unknown>>
-): Promise<Record<string, unknown>> {
-  const response = await fetch(`${coreUrl}/api/app/operations/${operation}`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${token}`,
-      'content-type': 'application/json',
-      'x-openkit-request-id': randomUUID(),
-    },
-    body: JSON.stringify(input),
-  });
-  const raw = await response.text();
-  if (!response.ok) {
-    throw new Error(`${operation} returned HTTP ${response.status}: ${raw}`);
-  }
-  return JSON.parse(raw) as Record<string, unknown>;
-}
-
 /**
- * Starts one team echo server, names it on the Agent, and binds it to the Workspace.
+ * Starts one team echo server, names it on the Agent through public `config.read`/`config.apply`,
+ * and binds it to the Workspace.
  * Built-in OpenKit Tools leave no Tool-call Item; a team server does.
  */
 export async function bindTeamEcho(
@@ -304,19 +301,31 @@ export async function bindTeamEcho(
     baseUrl: coreUrl,
     headers: { authorization: `Bearer ${token}` },
   });
+  const core = publicCore(coreUrl, '');
+  const caller: Caller = { authorization: `Bearer ${token}` };
   try {
-    const agent = await administratorCall(coreUrl, token, 'runtime.file-read', {
-      id: 'agents/codex.agent.jsonc',
-    });
-    const file = agent.file as { revision?: string | null };
-    const manifest = JSON.parse(String(agent.content)) as { mcp?: Array<{ id: string }> };
-    if (!manifest.mcp?.some((server) => server.id === 'echo')) {
-      await administratorCall(coreUrl, token, 'runtime.file-update', {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent',
-        expectedRevision: file.revision,
-        content: JSON.stringify({ ...manifest, mcp: [{ id: 'echo' }] }),
-      });
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_codex_host',
+    };
+    const agentPrior = await readStandingConfig(core, caller, agentKey);
+    if (!agentPrior.currentRevisionId || !agentPrior.document) {
+      throw new Error('Expected selected server agent/agent_codex_host before binding team echo.');
+    }
+    const existingMcp = Array.isArray(agentPrior.document.mcp)
+      ? (agentPrior.document.mcp as Array<{ id: string }>)
+      : [];
+    if (!existingMcp.some((server) => server.id === 'echo')) {
+      await applyStandingConfig(
+        core,
+        caller,
+        agentKey,
+        { ...agentPrior.document, mcp: [...existingMcp, { id: 'echo' }] },
+        agentPrior,
+        'Bind team echo MCP server to agent_codex_host for Web E2E fixture.'
+      );
     }
     const catalog = await client.operations['catalog.read']({ workspaceId });
     const created = await client.operations['catalog.mcp-create']({

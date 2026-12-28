@@ -1,14 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   ok,
   type Person,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
@@ -59,10 +59,22 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
   const { dataRoot, administrator } = seed.team;
-  const agent = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const text = await readFile(agent, 'utf8');
-  await writeFile(agent, text.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: SERVER }] },
+    currentAgent,
+    `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
+  );
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
   const { entry, revision, credentialBindings } = ok(

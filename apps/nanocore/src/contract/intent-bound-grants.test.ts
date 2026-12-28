@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -10,11 +8,13 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
 import {
+  applyStandingConfig,
   copyRoot,
   disposeCores,
   joinWorkspace,
   ok,
   type Person,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
@@ -29,6 +29,7 @@ import {
   workerDelegation,
 } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -92,58 +93,127 @@ const workspaceResource = (workspaceId: string) => ({
 async function configureAgents(
   dataRoot: string,
   workspaceId: string,
+  administrator: Person,
   options: {
     readonly withSecret?: boolean;
     readonly withNetwork?: boolean;
     readonly withMcp?: boolean;
   }
 ): Promise<void> {
-  const primaryPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const primary = JSON.parse(await readFile(primaryPath, 'utf8'));
-  primary.sandbox.credentialDeclarations = options.withSecret
-    ? [
-        {
-          id: 'github-token',
-          requirementId: 'github-token',
-          visibility: 'runtime-file',
-          targetPath: SECRET_FILE,
-          required: true,
-          purpose: 'Access the Workspace fixture secret.',
-        },
-      ]
-    : [];
-  primary.sandbox.network = options.withNetwork ? [NOTES_NETWORK] : [];
-  primary.mcp = options.withMcp ? [{ id: SERVER }] : [];
-  await writeFile(primaryPath, JSON.stringify(primary));
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    const primaryKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: WORKER_AGENT,
+    };
+    const currentPrimary = await readStandingConfig(core, administrator.session, primaryKey);
+    const primary = structuredClone(currentPrimary.document);
+    primary.sandbox = {
+      ...(primary.sandbox ?? {}),
+      credentialDeclarations: options.withSecret
+        ? [
+            {
+              id: 'github-token',
+              requirementId: 'github-token',
+              visibility: 'runtime-file',
+              targetPath: SECRET_FILE,
+              required: true,
+              purpose: 'Access the Workspace fixture secret.',
+            },
+          ]
+        : [],
+      network: options.withNetwork ? [NOTES_NETWORK] : [],
+    };
+    primary.mcp = options.withMcp ? [{ id: SERVER }] : [];
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      primaryKey,
+      primary,
+      currentPrimary,
+      'Configure primary Agent for intent-bound grants fixture'
+    );
 
-  const second = structuredClone(primary);
-  second.id = SECOND_AGENT;
-  second.displayName = 'Second Codex';
-  second.sandbox.credentialDeclarations = [];
-  second.sandbox.network = [];
-  await writeFile(
-    join(dataRoot, 'config', 'agents', 'codex-second.agent.jsonc'),
-    JSON.stringify(second)
-  );
+    const secondKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: SECOND_AGENT,
+    };
+    const currentSecond = await readStandingConfig(core, administrator.session, secondKey);
+    const second = structuredClone(primary);
+    second.id = SECOND_AGENT;
+    second.displayName = 'Second Codex';
+    second.sandbox.credentialDeclarations = [];
+    second.sandbox.network = [];
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      secondKey,
+      second,
+      currentSecond,
+      'Configure second Agent for intent-bound grants fixture'
+    );
 
-  const wsPath = join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc');
-  const ws = JSON.parse(await readFile(wsPath, 'utf8'));
-  ws.workspace.agents = [
-    {
-      agentId: WORKER_AGENT,
-      ...(options.withSecret
-        ? { credentialBindings: [{ requirementId: 'github-token', vaultGrantId: secret.grantId }] }
-        : {}),
-    },
-    { agentId: SECOND_AGENT },
-  ];
-  await writeFile(wsPath, JSON.stringify(ws));
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const currentWs = await readStandingConfig(core, administrator.session, wsKey);
+    const wsDoc = currentWs.document ?? { schemaVersion: 2 };
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      wsKey,
+      {
+        ...wsDoc,
+        agents: [
+          {
+            agentId: WORKER_AGENT,
+            ...(options.withSecret
+              ? {
+                  credentialBindings: [
+                    { requirementId: 'github-token', vaultGrantId: secret.grantId },
+                  ],
+                }
+              : {}),
+          },
+          { agentId: SECOND_AGENT },
+        ],
+      },
+      currentWs,
+      'Configure Workspace Agent bindings for intent-bound grants fixture'
+    );
+  } finally {
+    await core.stop();
+  }
 }
 
 async function registerTeamMcp(dataRoot: string, administrator: Person): Promise<void> {
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  const { grantId: personGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  );
   const { entry, revision, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
   );
@@ -158,6 +228,17 @@ async function registerTeamMcp(dataRoot: string, administrator: Person): Promise
         enabled: true,
         schemaPolicy: 'tracking',
         timeoutMs: 10_000,
+        personActions: {
+          tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+          credentialBindings: [
+            {
+              slot: 'token',
+              vaultGrantId: personGrantId,
+              sink: { kind: 'header', name: 'Authorization' },
+              presentation: 'bearer',
+            },
+          ],
+        },
         credentialBindings,
       },
       operator
@@ -238,9 +319,9 @@ afterAll(async () => {
 
 /** Give the same Agent and Tool two possible targets. Only the live Maps subtree is delegated. */
 async function scopedWork() {
-  const { workspaceId, owner } = seed.team;
+  const { workspaceId, owner, administrator } = seed.team;
   const root = await copyRoot(seed.team.dataRoot);
-  await configureAgents(root, workspaceId, { withMcp: true });
+  await configureAgents(root, workspaceId, administrator, { withMcp: true });
   const localSeed = { ...seed, team: { ...seed.team, dataRoot: root } };
   const resources = [toolResource(workspaceId, 'echo', SERVER)];
   const responses: unknown[] = [];
@@ -295,9 +376,9 @@ async function scopedWork() {
 
 describe('Goal Task intent-bound grants (gh-698)', () => {
   it('A-WRK-20: a mention from another card waits for its holder and only that Worker consumes it once', async () => {
-    const { workspaceId, owner } = seed.team;
+    const { workspaceId, owner, administrator } = seed.team;
     const root = await copyRoot(seed.team.dataRoot);
-    await configureAgents(root, workspaceId, {});
+    await configureAgents(root, workspaceId, administrator, {});
     const tool = 'work_goal_entry_add';
     const resources = [toolResource(workspaceId, tool)];
     const idle = () => ({ text: 'Awaiting the next request.' });
@@ -524,7 +605,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
   it('keeps running work across revised intent and wider delegation, and stops effects, steering, continuations, and post-restart approvals when narrowed or expired', async () => {
     const { workspaceId, owner, administrator } = seed.team;
     const root = await copyRoot(seed.team.dataRoot);
-    await configureAgents(root, workspaceId, { withSecret: true, withMcp: true });
+    await configureAgents(root, workspaceId, administrator, { withSecret: true, withMcp: true });
     await arrangeToolRestriction(root, administrator.userId, {
       workspaceId,
       userId: owner.userId,
@@ -779,7 +860,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
   it('refuses non-responsible continuations before a Turn exists and reuses 409 card_cancelled on cancelled Cards', async () => {
     const { workspaceId, owner, member, administrator } = seed.team;
     const root = await copyRoot(seed.team.dataRoot);
-    await configureAgents(root, workspaceId, { withSecret: true, withMcp: false });
+    await configureAgents(root, workspaceId, administrator, { withSecret: true, withMcp: false });
     const localSeed: WorkerSeed = { ...seed, team: { ...seed.team, dataRoot: root } };
     const wsRes = workspaceResource(workspaceId);
     const submitRes = toolResource(workspaceId, SUBMIT);
@@ -993,9 +1074,9 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
   }, 240_000);
 
   it('exposes required and optional delegation rights only to the Coordinator, enforces vault.use at dispatch and gates Sandbox network by network.egress', async () => {
-    const { workspaceId, owner } = seed.team;
+    const { workspaceId, owner, administrator } = seed.team;
     const root = await copyRoot(seed.team.dataRoot);
-    await configureAgents(root, workspaceId, {
+    await configureAgents(root, workspaceId, administrator, {
       withSecret: true,
       withNetwork: true,
       withMcp: false,

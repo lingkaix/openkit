@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import {
   POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS,
   POLICY_GROUP_MAX_MEMBERS,
@@ -20,6 +18,7 @@ import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { BirdApp } from '../test-support/app-actions.js';
 import {
+  applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
@@ -27,16 +26,17 @@ import {
   ok,
   openSession,
   type Person,
+  readStandingConfig,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   lastToolResult,
   type ModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
@@ -113,13 +113,41 @@ beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
   const { dataRoot, administrator } = seed.team;
-  await useModelProvider(dataRoot, provider);
-  const agentPath = join(dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-  const agentText = await readFile(agentPath, 'utf8');
-  await writeFile(agentPath, agentText.replace(/"mcp":\s*\[\]/, `"mcp": [{ "id": "${SERVER}" }]`));
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  };
+  const currentAgent = await readStandingConfig(core, administrator.session, agentKey);
+  await applyStandingConfig(
+    core,
+    administrator.session,
+    agentKey,
+    { ...currentAgent.document, mcp: [{ id: SERVER }] },
+    currentAgent,
+    `Attach ${SERVER} MCP server to ${WORKER_AGENT} for policy-groups test fixture.`
+  );
   const operator = await openOperator(core, administrator);
   await registerTool(core, operator, { kind: 'server' }, upstream.url);
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  const { grantId: personGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  );
   const { entry, revision, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
   );
@@ -134,6 +162,17 @@ beforeAll(async () => {
         enabled: true,
         schemaPolicy: 'tracking',
         timeoutMs: 10_000,
+        personActions: {
+          tools: [{ name: 'echo', effect: 'read', definition: mcpToolDef('echo') }],
+          credentialBindings: [
+            {
+              slot: 'token',
+              vaultGrantId: personGrantId,
+              sink: { kind: 'header', name: 'Authorization' },
+              presentation: 'bearer',
+            },
+          ],
+        },
         credentialBindings,
       },
       operator
@@ -1045,10 +1084,34 @@ describe('Policy groups in restrictions contract (sprint-access 4.2)', () => {
     // A 4,096-membership document is ~176 KB JSON; administration_configuration_propose echoes
     // `preview.{changes.proposed,after}` in the tool reply (~580 KB total on turn 3, ~206k est. tokens),
     // which fits a 400k-context model cleanly (200k models hit internal_agent_context_exceeded — noted as W-4 finding).
-    const providerPath = join(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc');
-    const providerText = await readFile(providerPath, 'utf8');
-    await writeFile(providerPath, providerText.replace('"context":200000', '"context":400000'));
     const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const providerKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_stand_in',
+    };
+    const currentProvider = await readStandingConfig(core, administrator.session, providerKey);
+    await applyStandingConfig(
+      core,
+      administrator.session,
+      providerKey,
+      {
+        ...currentProvider.document,
+        modelMetadata: {
+          ...currentProvider.document.modelMetadata,
+          'stand-in-model': {
+            ...currentProvider.document.modelMetadata?.['stand-in-model'],
+            limit: {
+              ...currentProvider.document.modelMetadata?.['stand-in-model']?.limit,
+              context: 400_000,
+            },
+          },
+        },
+      },
+      currentProvider,
+      'Raise stand-in model context limit to 400k for 4,096-membership Policy document test.'
+    );
 
     const fakeUser = (index: number) =>
       `usr_00000000-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;

@@ -42,7 +42,11 @@ export interface MaintenanceInput {
     reference: string,
     authorize: () => Promise<boolean>
   ) => Promise<ImageFacts & { admit: () => Promise<void> }>;
-  plan: (author: string, digest: string) => Promise<() => Promise<void>>;
+  plan: (
+    author: string,
+    digest: string,
+    permission: Pick<Permission, 'statementId' | 'statementDigest' | 'responsibleUserId'>
+  ) => Promise<() => Promise<void>>;
   reload: () => Promise<boolean>;
 }
 
@@ -173,7 +177,11 @@ async function selectImage(
       needsJudgment({ ...evidence, reason: 'defaults_or_layout_changed', auditEventId: null });
       return imageNotice('defaults_or_layout_changed');
     }
-    const write = await input.plan(permission.responsibleUserId, digest);
+    const write = await input.plan(permission.responsibleUserId, digest, {
+      statementId,
+      statementDigest,
+      responsibleUserId,
+    });
     try {
       // A person may have selected the target and restored the original file during preparation.
       if (await history.has(agentId, digest)) return imageNotice('already_selected_previously');

@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentResponse,
+  RetainedWorkerEnvironmentAuthoredCandidateArtifact,
+  RetainedWorkerEnvironmentResolvedCandidateArtifact,
   WorkerEnvironmentAccepted,
   WorkerEnvironmentAffectedStorage,
   WorkerEnvironmentAuthoredCandidateArtifact,
@@ -163,6 +165,88 @@ export type RawObservedWorkerEnvironmentPreparation = { readonly turn: Turn } & 
 
 const directorySchema = z.string().refine(isAbsolute);
 const sha256DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const retainedCurrentWorkerEnvConfigSchema = z
+  .object({
+    expectedRevision: sha256DigestSchema,
+    targetGeneration: sha256DigestSchema,
+  })
+  .strict();
+const retainedLegacyWorkerEnvConfigSchema = z
+  .object({
+    expectedRevision: sha256DigestSchema,
+    fileId: z
+      .string()
+      .regex(/^agents\/[A-Za-z0-9._-]+\.agent\.jsonc$/)
+      .refine((value) => !value.includes('..')),
+  })
+  .strict();
+const retainedWorkerEnvConfigSchema = z.union([
+  retainedCurrentWorkerEnvConfigSchema,
+  retainedLegacyWorkerEnvConfigSchema,
+]);
+function isLegacyWorkerEnvConfigShape(
+  value: z.infer<typeof retainedWorkerEnvConfigSchema>
+): boolean {
+  return 'fileId' in value || !('targetGeneration' in value);
+}
+
+/** Rejects legacy `fileId` or missing-`targetGeneration` candidate bodies on all new writes (9007 R2). */
+function assertCurrentCandidateBodyJson(
+  bodyJson: string,
+  expectedKind: 'worker-environment-authored-candidate' | 'worker-environment-resolved-candidate',
+  expectedTargetAgentId: string,
+  check: string
+): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyJson);
+  } catch (cause) {
+    refuseWorkerEnv('invalid_request', check, 'validate', { cause });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    refuseWorkerEnv('invalid_request', check, 'validate');
+  }
+  const candidate = parsed as Record<string, unknown>;
+  if (candidate.kind !== expectedKind || candidate.schemaVersion !== 1) {
+    refuseWorkerEnv('invalid_request', check, 'validate');
+  }
+  const target = candidate.target as Record<string, unknown> | undefined;
+  if (
+    !target ||
+    typeof target !== 'object' ||
+    target.kind !== 'agent' ||
+    target.agentId !== expectedTargetAgentId
+  ) {
+    refuseWorkerEnv('invalid_request', check, 'validate');
+  }
+  if (!retainedCurrentWorkerEnvConfigSchema.safeParse(candidate.configuration).success) {
+    refuseWorkerEnv('invalid_request', check, 'validate');
+  }
+}
+
+const currentActivationResponseConfigurationSchema = z
+  .object({
+    revision: sha256DigestSchema,
+  })
+  .strict()
+  .nullable();
+
+/** Rejects legacy `fileId` activation responses on new writes while keeping historical reads intact. */
+function assertCurrentActivationResponseBodyJson(bodyJson: string, check: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyJson);
+  } catch (cause) {
+    refuseWorkerEnv('invalid_request', check, 'validate', { cause });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    refuseWorkerEnv('invalid_request', check, 'validate');
+  }
+  const response = parsed as Record<string, unknown>;
+  if (!currentActivationResponseConfigurationSchema.safeParse(response.configuration).success) {
+    refuseWorkerEnv('invalid_request', check, 'validate');
+  }
+}
 const candidateRefSchema = z.strictObject({
   artifactId: ArtifactIdSchema,
   artifactVersion: z.literal(1),
@@ -237,11 +321,17 @@ export function canonicalWorkerEnvAffectedStorage(
     .sort((left, right) => compareCodeUnits(left.storageRef, right.storageRef));
 }
 
-/** Compares baseline facts copied from authored candidate into resolved candidate. */
+/** Compares baseline facts copied from authored candidate into resolved candidate, preserving historic vs current lineage distinction. */
 export function sameWorkerEnvCandidateBaseline(
-  authored: WorkerEnvironmentAuthoredCandidateArtifact,
-  resolved: WorkerEnvironmentResolvedCandidateArtifact
+  authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact,
+  resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact
 ): boolean {
+  if (
+    isLegacyWorkerEnvConfigShape(authored.configuration) !==
+    isLegacyWorkerEnvConfigShape(resolved.configuration)
+  ) {
+    return false;
+  }
   return (
     JSON.stringify({
       affectedStorage: resolved.affectedStorage,
@@ -577,16 +667,13 @@ function readDirectPreparationAcceptanceInTx(
   } catch {
     return null;
   }
-  if (
-    body.configuration === undefined ||
-    body.declaration === undefined ||
-    body.target === undefined
-  ) {
+  const parsedConfiguration = retainedWorkerEnvConfigSchema.safeParse(body.configuration);
+  if (!parsedConfiguration.success || body.declaration === undefined || body.target === undefined) {
     return null;
   }
   const canonicalRequest = {
     administrationThreadId: input.threadId,
-    configuration: body.configuration,
+    configuration: parsedConfiguration.data,
     declaration: body.declaration,
     mode: 'prepare',
     replaceNow: body.replaceNow ?? null,
@@ -1066,14 +1153,25 @@ function classifyEarlierPrepare(
     refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
   }
   const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
+  const storedConfig = retainedWorkerEnvConfigSchema.safeParse(stored.configuration);
+  const incomingConfig = retainedWorkerEnvConfigSchema.safeParse(input.semanticInput.configuration);
+  if (!storedConfig.success || !incomingConfig.success) {
+    refuseWorkerEnv('recovery_required', 'prepare-earlier-config-shape', 'load');
+  }
+  if (
+    isLegacyWorkerEnvConfigShape(storedConfig.data) !==
+    isLegacyWorkerEnvConfigShape(incomingConfig.data)
+  ) {
+    return 'key-used';
+  }
   const storedComparison = sha256CanonicalJson({
-    configuration: stored.configuration,
+    configuration: storedConfig.data,
     declaration: stored.declaration,
     replaceNow: stored.replaceNow,
     target: stored.target,
   });
   const incomingComparison = sha256CanonicalJson({
-    configuration: input.semanticInput.configuration,
+    configuration: incomingConfig.data,
     declaration: input.semanticInput.declaration,
     replaceNow: input.semanticInput.replaceNow,
     target: input.semanticInput.target,
@@ -1450,8 +1548,16 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     families: ['workspace'],
     readsCore: true,
     lifecycleObjects: ['Turn', 'Item'],
-    validateInput: (payload: unknown): AcceptPrepareInput =>
-      parseInput(AcceptPrepareInputSchema, payload, 'accept-prepare-input'),
+    validateInput: (payload: unknown): AcceptPrepareInput => {
+      const parsed = parseInput(AcceptPrepareInputSchema, payload, 'accept-prepare-input');
+      assertCurrentCandidateBodyJson(
+        parsed.authoredBodyJson,
+        'worker-environment-authored-candidate',
+        parsed.targetAgentId,
+        'accept-prepare-candidate-configuration'
+      );
+      return parsed;
+    },
     bindSubject: (input: AcceptPrepareInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: AcceptPrepareInput) =>
       authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
@@ -1687,8 +1793,16 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     families: ['workspace'],
     readsCore: true,
     lifecycleObjects: ['Turn', 'Item'],
-    validateInput: (payload: unknown): CompletePrepareInput =>
-      parseInput(CompletePrepareInputSchema, payload, 'complete-prepare-input'),
+    validateInput: (payload: unknown): CompletePrepareInput => {
+      const parsed = parseInput(CompletePrepareInputSchema, payload, 'complete-prepare-input');
+      assertCurrentCandidateBodyJson(
+        parsed.resolvedBodyJson,
+        'worker-environment-resolved-candidate',
+        parsed.targetAgentId,
+        'complete-prepare-candidate-configuration'
+      );
+      return parsed;
+    },
     bindSubject: (input: CompletePrepareInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: CompletePrepareInput) =>
       authorizeCorePersonalUser(ctx, input.workspaceId, input.userId, input.caller),
@@ -2324,8 +2438,16 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     families: ['workspace'],
     readsCore: true,
     lifecycleObjects: ['Turn', 'Item'],
-    validateInput: (payload: unknown): RecoverPrepareInput =>
-      parseInput(RecoverPrepareInputSchema, payload, 'recover-prepare-input'),
+    validateInput: (payload: unknown): RecoverPrepareInput => {
+      const parsed = parseInput(RecoverPrepareInputSchema, payload, 'recover-prepare-input');
+      assertCurrentCandidateBodyJson(
+        parsed.resolvedBodyJson,
+        'worker-environment-resolved-candidate',
+        parsed.targetAgentId,
+        'recover-prepare-candidate-configuration'
+      );
+      return parsed;
+    },
     bindSubject: (input: RecoverPrepareInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: RecoverPrepareInput) =>
       authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
@@ -2721,8 +2843,14 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
     families: ['workspace'],
     readsCore: true,
     lifecycleObjects: ['Turn', 'Item'],
-    validateInput: (payload: unknown): FinishActivateInput =>
-      parseInput(FinishActivateInputSchema, payload, 'finish-activate-input'),
+    validateInput: (payload: unknown): FinishActivateInput => {
+      const parsed = parseInput(FinishActivateInputSchema, payload, 'finish-activate-input');
+      assertCurrentActivationResponseBodyJson(
+        parsed.responseBodyJson,
+        'finish-activate-response-configuration'
+      );
+      return parsed;
+    },
     bindSubject: (input: FinishActivateInput) => `workspace:${input.workspaceId}`,
     authorize: (ctx, input: FinishActivateInput) =>
       authorizePersonalAdmin(ctx, input.workspaceId, input.caller),
