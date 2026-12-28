@@ -8,10 +8,14 @@ import {
   ResourceDigestSchema,
 } from '@openkit/config-schema';
 import { AccessTokenIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { publishWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
+import {
+  publishSupplyCatalogDocumentInTx,
+  readSupplyCatalogDocumentInTx,
+} from '../catalog/supply-catalog-sql.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -63,7 +67,7 @@ function read<I extends Scope, O>(
   op: string,
   schema: z.ZodType<I>,
   output: z.ZodType<O>,
-  project: (input: I & { dataRoot: string }) => O
+  project: (input: I & { dataRoot: string; catalog: ResourceCatalogDocument }) => O
 ) {
   return {
     kind: 'read',
@@ -74,7 +78,13 @@ function read<I extends Scope, O>(
     validateInput: (value: unknown) => parseRead(schema, value),
     validateOutput: (value: unknown) => output.parse(value),
     handler: (ctx: StorageReadContext, { input }: Read<I>) =>
-      catalogCall(() => project({ ...input, dataRoot: root(ctx) })),
+      catalogCall(() => {
+        const catalog = readSupplyCatalogDocumentInTx(ctx.tx, {
+          kind: 'workspace',
+          workspaceId: input.workspaceId,
+        });
+        return project({ ...input, dataRoot: root(ctx), catalog });
+      }),
   } as const;
 }
 
@@ -106,7 +116,7 @@ function mutation<I extends Command>(
   schema: z.ZodType<I>,
   id: (input: I) => string,
   prepare: (
-    input: I & { dataRoot: string },
+    input: I & { dataRoot: string; catalog: ResourceCatalogDocument },
     sender: Sender,
     now: string
   ) => { catalog: ResourceCatalogDocument; digest?: string }
@@ -175,32 +185,40 @@ function mutation<I extends Command>(
     handler: (ctx: StorageWriteContext, { input, sender }: Write<I>) => {
       const dataRoot = root(ctx);
       const { workspaceId, requestId, expectedRevision } = input;
-      const candidate = catalogCall(() => prepare({ ...input, dataRoot }, sender, ctx.now));
+      const owner = { kind: 'workspace' as const, workspaceId };
+      const current = catalogCall(() => readSupplyCatalogDocumentInTx(ctx.readTx, owner));
+      const candidate = catalogCall(() =>
+        prepare({ ...input, dataRoot, catalog: current }, sender, ctx.now)
+      );
       const resource = `light-app-definition:${id(input)}${candidate.digest ? `:${candidate.digest}` : ''}`;
-      appendAuditEvent(
-        ctx.tx,
-        prepareAuditEvent({
-          ...sender,
-          workspaceId,
-          requestId,
-          category: 'command',
-          action: op,
-          resource,
-          resourceRevision: expectedRevision + 1,
-          outcome: 'succeeded',
-          summary: 'Changed the Light App definition catalog.',
-          now: new Date(ctx.now),
-        })
-      );
-      // Last owner effect: the JSON publication and SQLite commit are separate durability boundaries.
+      const auditEvent = prepareAuditEvent({
+        ...sender,
+        workspaceId,
+        requestId,
+        category: 'command',
+        action: op,
+        resource,
+        resourceRevision: expectedRevision + 1,
+        outcome: 'succeeded',
+        summary: 'Changed the Light App definition catalog.',
+        now: new Date(ctx.now),
+      });
       catalogCall(() =>
-        publishWorkspaceResourceCatalog({
-          dataRoot,
-          workspaceId,
+        publishSupplyCatalogDocumentInTx(ctx.tx, {
+          owner,
           expectedRevision,
-          catalog: candidate.catalog,
+          document: candidate.catalog,
+          proposer: sender.actor,
+          reason: op,
+          decisionId: auditEvent.id,
+          auditEventId: auditEvent.id,
+          publishedAt: ctx.now,
+          targetGeneration: String(ctx.generation ?? 0),
+          requestKey: `${op}:${requestId}`,
+          inputHash: sha256CanonicalJson({ input, execution: executionIdentity(sender) }),
         })
       );
+      appendAuditEvent(ctx.tx, auditEvent);
     },
   } as const;
 }

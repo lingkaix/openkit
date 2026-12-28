@@ -37,7 +37,7 @@ export function updateSchema(
   const revision = input.proof.highestSchemaRevision + 1;
   const { schema: next, source } =
     'entryId' in input
-      ? selectedSchema(dataRoot, input, app.appId, revision, previous)
+      ? selectedSchema(dataRoot, input, app.appId, revision, previous, ctx.workspaceTx)
       : { schema: admitLightAppSchema(input.schema, app.appId, revision, previous), source: null };
   if (input.preserveExports && findChangedExports(previous, next).length > 0) {
     throw new StorageOperationRefusalError('action_export_protected', {

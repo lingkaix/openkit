@@ -553,6 +553,12 @@ export function assertCatalogTargetsConfirmed(
   }
 }
 
+/**
+ * Alias for stopped a1 conversion (`a1-root-converter.ts`) verifying legacy `catalog.json`
+ * publication markers against historical Audit lineage before projecting into SQLite.
+ */
+export const verifyLegacyCatalogPublicationMarkersInTx = assertCatalogTargetsConfirmed;
+
 /** Reads the command digest only from the validated publication evidence. */
 export function extractSupplyAuditInputHash(
   row: {

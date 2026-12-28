@@ -1,4 +1,8 @@
-import type { OpenKitTreeEntry, SkillVersionRecord } from '@openkit/config-schema';
+import type {
+  OpenKitTreeEntry,
+  ResourceCatalogDocument,
+  SkillVersionRecord,
+} from '@openkit/config-schema';
 import {
   CatalogInputError,
   CatalogNotFoundError,
@@ -8,15 +12,17 @@ import {
 
 /** Exact retained Skill identity within one Workspace catalog. */
 export interface WorkspaceSkillVersionInput {
+  readonly catalog?: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
+  readonly missingAsIntegrity?: boolean;
   readonly workspaceId: string;
 }
 
 /** Returns immutable metadata, including unavailable and removed historical versions. */
 export function readWorkspaceSkillVersion(input: WorkspaceSkillVersionInput): SkillVersionRecord {
-  const catalog = loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const catalog = input.catalog ?? loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
   const version = catalog.skills.versions.find(
     (item) => item.entryId === input.entryId && item.digest === input.digest
   );
@@ -82,9 +88,11 @@ export function diffWorkspaceSkillVersions(
  * that the person of the Turn names comes first, then that of the Agent, a pin, and the current one.
  */
 export function readWorkerSkill(input: {
+  readonly catalog?: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly entryId: string;
+  readonly missingAsIntegrity?: boolean;
   readonly runDigest?: string | undefined;
   readonly setupDigest?: string | undefined;
 }): {
@@ -93,7 +101,8 @@ export function readWorkerSkill(input: {
   readonly pinAuditRef: string | null;
   readonly files: readonly OpenKitTreeEntry[];
 } {
-  const { skills } = loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const { skills } =
+    input.catalog ?? loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
   const entry = skills.entries.find(({ id }) => id === input.entryId);
   const pin = skills.pins.find(({ entryId }) => entryId === input.entryId);
   const choices = [

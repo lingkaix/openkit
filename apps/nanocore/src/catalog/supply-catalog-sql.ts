@@ -1,9 +1,14 @@
 import {
   CONFIG_KIND_METADATA,
   type ConfigEntityKey,
+  EMPTY_RESOURCE_CATALOG,
+  type ResourceCatalogDocument,
+  ResourceCatalogDocumentSchema,
+  type SkillCandidateRecord,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
 } from '@openkit/config-schema';
+import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -20,6 +25,9 @@ import {
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
+
+/** Read-only SQLite handle accepted by all Supply read/inspection helpers (compatible with `StorageReadTx`). */
+export type ConfigReadSqlHandle = Pick<ConfigSqlHandle, 'get' | 'all'>;
 
 /** Supply catalog relational DDL statements (C and W, S2 §4.7 & R1 #2/#3). */
 export function supplyCatalogDdlStatements(scope: 'server' | 'workspace'): readonly string[] {
@@ -562,7 +570,7 @@ export function proposeSkillCandidateInTx(
 }
 
 export function readSkillCandidateInTx(
-  tx: ConfigSqlHandle,
+  tx: ConfigReadSqlHandle,
   candidateId: string
 ): SkillCandidateRow | null {
   const row = tx.get<Record<string, unknown>>(
@@ -849,7 +857,7 @@ export function ensureSkillPayloadRetainedInTx(
  * pins, Plugin references, active use, retained evidence, backups, and legal holds.
  */
 export function checkSkillPayloadPurgeEligibilityInTx(
-  tx: ConfigSqlHandle,
+  tx: ConfigReadSqlHandle,
   args: {
     readonly scope: 'server' | 'workspace';
     readonly catalog: SupplyCatalogConfigV2;
@@ -922,7 +930,7 @@ export function markSkillPayloadPurgedInTx(
  * Never infers `purged` from missing or damaged bytes!
  */
 export function inspectSkillPayloadStateInTx(
-  tx: ConfigSqlHandle,
+  tx: ConfigReadSqlHandle,
   args: {
     readonly entryId: string;
     readonly digest: string;
@@ -943,6 +951,39 @@ export function inspectSkillPayloadStateInTx(
 // ---------------------------------------------------------------------------
 // supply.catalog ConfigKindDescriptor (C & W, v2, authority-bearing, R1 #2/#3)
 // ---------------------------------------------------------------------------
+
+function compareCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Canonicalizes set-keyed arrays whose relational tables (`supply_pins`, `supply_mcp_bindings`,
+ * `supply_plugin_installations`) are ordered by primary key (`entry_id` / `plugin_id`) on readback,
+ * guaranteeing exact digest parity across `writeBodyInTx` -> `readBodyInTx`.
+ */
+function canonicalizeSupplyCatalogV2(doc: SupplyCatalogConfigV2): SupplyCatalogConfigV2 {
+  return {
+    ...doc,
+    skills: {
+      ...doc.skills,
+      pins: [...doc.skills.pins].sort((a, b) => compareCodeUnit(a.entryId, b.entryId)),
+    },
+    mcp: {
+      ...doc.mcp,
+      bindings: [...doc.mcp.bindings].sort((a, b) => compareCodeUnit(a.entryId, b.entryId)),
+    },
+    plugins: {
+      ...doc.plugins,
+      installations: [...doc.plugins.installations].sort((a, b) =>
+        compareCodeUnit(a.pluginId, b.pluginId)
+      ),
+    },
+    lightApps: {
+      ...doc.lightApps,
+      pins: [...doc.lightApps.pins].sort((a, b) => compareCodeUnit(a.entryId, b.entryId)),
+    },
+  };
+}
 
 export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
   'supply.catalog',
@@ -969,10 +1010,11 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    return { document: canonicalizeSupplyCatalogV2(parsed.data), warnings };
   },
-  formatExportText: formatCanonicalConfigExport,
-  computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('supply.catalog', 2, doc),
+  formatExportText: (doc) => formatCanonicalConfigExport(canonicalizeSupplyCatalogV2(doc)),
+  computeDocumentDigest: (doc) =>
+    computeCanonicalDocumentDigest('supply.catalog', 2, canonicalizeSupplyCatalogV2(doc)),
   diff({ base, next }) {
     const changedPaths: string[] = [];
     for (const section of ['skills', 'mcp', 'plugins', 'connectors', 'lightApps'] as const) {
@@ -1604,3 +1646,349 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
 };
 
 export { readConfigRevisionInTx };
+
+// ---------------------------------------------------------------------------
+// Live SQLite Supply Catalog Projection, Publication & Stopped Conversion
+// ---------------------------------------------------------------------------
+
+/** Returns the canonical `ConfigEntityKey` for `supply.catalog/default` at Server or Workspace scope. */
+export function supplyCatalogConfigKey(owner: ResourceCatalogOwner): ConfigEntityKey {
+  return owner.kind === 'server'
+    ? { scopeKind: 'server', ownerId: 'server', kind: 'supply.catalog', instanceId: 'default' }
+    : {
+        scopeKind: 'workspace',
+        ownerId: owner.workspaceId,
+        kind: 'supply.catalog',
+        instanceId: 'default',
+      };
+}
+
+/** Reads the current `supply.catalog/default` head and monotonic revision count inside a transaction. */
+export function readSupplyCatalogHeadStateInTx(
+  tx: ConfigReadSqlHandle,
+  owner: ResourceCatalogOwner
+): {
+  readonly key: ConfigEntityKey;
+  readonly revisionId: string | null;
+  readonly revisionCount: number;
+  readonly document: SupplyCatalogConfigV2 | null;
+} {
+  const key = supplyCatalogConfigKey(owner);
+  const head = readConfigHeadInTx(tx as ConfigSqlHandle, supplyCatalogKindDescriptor, key);
+  const countRow = tx.get<{ readonly count: number }>(
+    `SELECT COUNT(*) AS count
+     FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId
+  );
+  const revisionCount = Number(countRow?.count ?? 0);
+  if (head === null && revisionCount > 0) {
+    throw new OperationError(
+      'recovery_required',
+      `supply.catalog/default has ${revisionCount} revisions without a head.`,
+      409
+    );
+  }
+  return {
+    key,
+    revisionId: head?.revisionId ?? null,
+    revisionCount,
+    document: head?.document ?? null,
+  };
+}
+
+/** Lists all operational Skill candidates in deterministic creation order from Workspace SQLite. */
+export function listSkillCandidatesInTx(tx: ConfigReadSqlHandle): SkillCandidateRecord[] {
+  const rows = tx.all<Record<string, unknown>>(
+    `SELECT * FROM skill_candidates ORDER BY created_at ASC, id ASC`
+  );
+  return rows.map((row) => {
+    const id = String(row.id);
+    const evRows = tx.all<{ readonly evidence_ref: string }>(
+      `SELECT evidence_ref FROM skill_candidate_evidence WHERE candidate_id = ? ORDER BY ordinal ASC`,
+      id
+    );
+    const decision =
+      row.decider_kind && row.decider_id && row.decision_audit_ref && row.decided_at
+        ? {
+            actor: {
+              kind: row.decider_kind as SkillCandidateRecord['producer']['kind'],
+              id: String(row.decider_id),
+            },
+            auditRef: String(row.decision_audit_ref),
+            decidedAt: String(row.decided_at),
+          }
+        : null;
+    return {
+      baseDigest: row.base_digest === null ? null : String(row.base_digest),
+      candidateDigest: String(row.candidate_digest),
+      createdAt: String(row.created_at),
+      decision,
+      disposition: row.disposition as SkillCandidateRecord['disposition'],
+      entryId: String(row.entry_id),
+      evidenceRefs: evRows.map((ev) => ev.evidence_ref),
+      id,
+      producer: {
+        kind: row.producer_kind as SkillCandidateRecord['producer']['kind'],
+        id: String(row.producer_id),
+      },
+      submitter:
+        row.submitter_kind && row.submitter_id
+          ? {
+              kind: row.submitter_kind as SkillCandidateRecord['producer']['kind'],
+              id: String(row.submitter_id),
+            }
+          : null,
+      summary: String(row.summary),
+    };
+  });
+}
+
+/** Lists operational Skill payload states (`retained | purged`) keyed by `${entryId}\0${digest}`. */
+export function listSkillPayloadStatesInTx(
+  tx: ConfigReadSqlHandle
+): ReadonlyMap<string, 'retained' | 'purged'> {
+  const rows = tx.all<{
+    readonly entry_id: string;
+    readonly digest: string;
+    readonly content_state: 'retained' | 'purged';
+  }>(`SELECT entry_id, digest, content_state FROM supply_payload_state`);
+  const map = new Map<string, 'retained' | 'purged'>();
+  for (const row of rows) {
+    map.set(`${row.entry_id}\0${row.digest}`, row.content_state);
+  }
+  return map;
+}
+
+/**
+ * Converts a legacy or runtime `ResourceCatalogDocument` into a standing `SupplyCatalogConfigV2`
+ * body (strips operational `skills.candidates` and `skills.versions[].contentState`).
+ */
+export function convertLegacyCatalogDocumentToSupplyV2(
+  legacy: ResourceCatalogDocument
+): SupplyCatalogConfigV2 {
+  return canonicalizeSupplyCatalogV2(
+    SupplyCatalogConfigV2Schema.parse({
+      schemaVersion: 2,
+      scope: legacy.scope,
+      skills: {
+        entries: legacy.skills.entries.map((entry) =>
+          entry.availability === 'removed' ? { ...entry, currentDigest: null } : entry
+        ),
+        versions: legacy.skills.versions.map(
+          ({ contentState: _contentState, ...version }) => version
+        ),
+        pins: legacy.skills.pins,
+      },
+      mcp: {
+        ...legacy.mcp,
+        entries: legacy.mcp.entries.map((entry) =>
+          entry.availability === 'removed' ? { ...entry, currentVersionDigest: null } : entry
+        ),
+      },
+      plugins: legacy.plugins,
+      connectors: legacy.connectors ?? { entries: [], versions: [] },
+      lightApps: legacy.lightApps,
+    })
+  );
+}
+
+/**
+ * Reads the effective `ResourceCatalogDocument` directly from C/W SQLite (`supply.catalog/default`
+ * plus operational `supply_payload_state` and Workspace `skill_candidates`). Never reads `catalog.json`.
+ */
+export function readSupplyCatalogDocumentInTx(
+  tx: ConfigReadSqlHandle,
+  owner: ResourceCatalogOwner
+): ResourceCatalogDocument {
+  const state = readSupplyCatalogHeadStateInTx(tx, owner);
+  const candidates = owner.kind === 'workspace' ? listSkillCandidatesInTx(tx) : [];
+  if (!state.document) {
+    return ResourceCatalogDocumentSchema.parse({
+      ...EMPTY_RESOURCE_CATALOG,
+      scope: owner.kind,
+      revision: state.revisionCount,
+      skills: {
+        ...EMPTY_RESOURCE_CATALOG.skills,
+        candidates,
+      },
+    });
+  }
+  const payloadStates = listSkillPayloadStatesInTx(tx);
+  const doc = state.document;
+  const hasConnectors = doc.connectors.entries.length > 0 || doc.connectors.versions.length > 0;
+  return ResourceCatalogDocumentSchema.parse({
+    schemaVersion: 1,
+    scope: owner.kind,
+    revision: state.revisionCount,
+    skills: {
+      entries: doc.skills.entries,
+      versions: doc.skills.versions.map((v) => ({
+        ...v,
+        contentState: payloadStates.get(`${v.entryId}\0${v.digest}`) ?? 'retained',
+      })),
+      pins: doc.skills.pins,
+      candidates,
+    },
+    mcp: doc.mcp,
+    plugins: doc.plugins,
+    ...(hasConnectors ? { connectors: doc.connectors } : {}),
+    lightApps: doc.lightApps,
+  });
+}
+
+/**
+ * Publishes one standing `supply.catalog/default` revision inside the caller's SQLite transaction.
+ * Operational `supply_payload_state` defaults to `'retained'` via `INSERT OR IGNORE` so unrelated
+ * edits never overwrite an already-purged Skill payload; pass `retainedSkillDigests` on explicit
+ * Skill import/reimport after verifying materialized disk bytes.
+ */
+export function publishSupplyCatalogDocumentInTx(
+  tx: ConfigSqlHandle,
+  input: {
+    readonly owner: ResourceCatalogOwner;
+    readonly expectedRevision: number;
+    readonly document: ResourceCatalogDocument;
+    readonly proposer: ActorRef;
+    readonly reason: string;
+    readonly decisionId: string;
+    readonly auditEventId: string;
+    readonly publishedAt: string;
+    readonly targetGeneration: string;
+    readonly requestKey: string;
+    readonly inputHash: string;
+    readonly retainedSkillDigests?: readonly {
+      readonly entryId: string;
+      readonly digest: string;
+    }[];
+  }
+): {
+  readonly catalog: ResourceCatalogDocument;
+  readonly revisionId: string;
+  readonly revision: number;
+} {
+  const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
+  if (current.revisionCount !== input.expectedRevision) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
+      409
+    );
+  }
+  const standingDoc = convertLegacyCatalogDocumentToSupplyV2(input.document);
+  const published = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+    key: current.key,
+    expectedRevisionId: current.revisionId,
+    document: standingDoc,
+    proposer: input.proposer,
+    reason: input.reason,
+    decisionId: input.decisionId,
+    auditEventId: input.auditEventId,
+    publishedAt: input.publishedAt,
+    targetGeneration: input.targetGeneration,
+    requestKey: input.requestKey,
+    inputHash: input.inputHash,
+  });
+  for (const version of standingDoc.skills.versions) {
+    tx.run(
+      `INSERT OR IGNORE INTO supply_payload_state (
+         entry_id, digest, content_state, purged_at, purge_audit_ref, schema_version, extensions_json
+       ) VALUES (?, ?, 'retained', NULL, NULL, 1, NULL)`,
+      version.entryId,
+      version.digest
+    );
+  }
+  for (const retained of input.retainedSkillDigests ?? []) {
+    ensureSkillPayloadRetainedInTx(tx, retained.entryId, retained.digest);
+  }
+  const catalog = readSupplyCatalogDocumentInTx(tx, input.owner);
+  return {
+    catalog,
+    revisionId: published.revision.revisionId,
+    revision: catalog.revision,
+  };
+}
+
+/**
+ * Imports one legacy Skill candidate during stopped a1 conversion (`a1-root-converter.ts`).
+ * Preserves exact disposition (`proposed | withdrawn | rejected | promoted`), terminal decision
+ * lineage, evidence order, and nullable `submitter` without reopening terminal candidates or
+ * inferring withdrawal rights.
+ */
+export function importLegacySkillCandidateInTx(
+  tx: ConfigSqlHandle,
+  candidate: SkillCandidateRow
+): void {
+  const isTerminal = candidate.disposition !== 'proposed';
+  if (isTerminal && (!candidate.decider || !candidate.decisionAuditRef || !candidate.decidedAt)) {
+    throw new OperationError(
+      'invalid_request',
+      `Terminal legacy Skill candidate "${candidate.id}" (${candidate.disposition}) must carry decider, decisionAuditRef, and decidedAt.`,
+      400
+    );
+  }
+  tx.run(
+    `INSERT INTO skill_candidates (
+       id, entry_id, producer_kind, producer_id, submitter_kind, submitter_id,
+       summary, created_at, base_digest, candidate_digest,
+       disposition, decision_audit_ref, decider_kind, decider_id, decided_at,
+       schema_version, extensions_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)`,
+    candidate.id,
+    candidate.entryId,
+    candidate.producer.kind,
+    candidate.producer.id,
+    candidate.submitter?.kind ?? null,
+    candidate.submitter?.id ?? null,
+    candidate.summary,
+    candidate.createdAt,
+    candidate.baseDigest,
+    candidate.candidateDigest,
+    candidate.disposition,
+    candidate.decisionAuditRef,
+    candidate.decider?.kind ?? null,
+    candidate.decider?.id ?? null,
+    candidate.decidedAt
+  );
+  for (const [ordinal, ref] of candidate.evidenceRefs.entries()) {
+    tx.run(
+      `INSERT INTO skill_candidate_evidence (candidate_id, ordinal, evidence_ref) VALUES (?, ?, ?)`,
+      candidate.id,
+      ordinal,
+      ref
+    );
+  }
+}
+
+/**
+ * Imports one explicit Skill payload state (`retained | purged`) during stopped a1 conversion
+ * (`a1-root-converter.ts`). Never infers `purged` from missing files.
+ */
+export function importLegacySkillPayloadStateInTx(
+  tx: ConfigSqlHandle,
+  input: {
+    readonly entryId: string;
+    readonly digest: string;
+    readonly contentState: 'retained' | 'purged';
+    readonly purgedAt?: string | null | undefined;
+    readonly purgeAuditRef?: string | null | undefined;
+  }
+): void {
+  tx.run(
+    `INSERT INTO supply_payload_state (
+       entry_id, digest, content_state, purged_at, purge_audit_ref, schema_version, extensions_json
+     ) VALUES (?, ?, ?, ?, ?, 1, NULL)
+     ON CONFLICT (entry_id, digest) DO UPDATE SET
+       content_state = excluded.content_state,
+       purged_at = excluded.purged_at,
+       purge_audit_ref = excluded.purge_audit_ref`,
+    input.entryId,
+    input.digest,
+    input.contentState,
+    input.contentState === 'purged' ? (input.purgedAt ?? null) : null,
+    input.contentState === 'purged' ? (input.purgeAuditRef ?? null) : null
+  );
+}

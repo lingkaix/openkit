@@ -291,7 +291,8 @@ function creation<I extends { workspaceId: string; requestId: string }>(
   resolve: (
     dataRoot: string,
     input: I,
-    appId: string
+    appId: string,
+    workspaceTx?: StorageReadTx
   ) => Pick<Parameters<typeof initializeApp>[1], 'schema' | 'source'>
 ) {
   type Creation = Write<I>;
@@ -366,7 +367,7 @@ function creation<I extends { workspaceId: string; requestId: string }>(
           workspaceId,
           requestId,
           actor: request.sender.actor,
-          ...resolve(root(ctx), request.input, appId),
+          ...resolve(root(ctx), request.input, appId, ctx.workspaceTx),
         })
       );
       appendAuditEvent(
@@ -401,7 +402,8 @@ export const appInventoryOperations = defineOwnerStorageOperations('Light Apps',
   instantiate: creation(
     'kernel.apps.instantiate',
     z.strictObject({ ...workspace, ...request, ...selection }),
-    (root, input, appId) => selectedSchema(root, input, appId, 1)
+    (root, input, appId, workspaceTx) =>
+      selectedSchema(root, input, appId, 1, undefined, workspaceTx)
   ),
   list: {
     kind: 'read',
