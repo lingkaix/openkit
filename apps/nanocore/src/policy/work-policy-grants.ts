@@ -2,7 +2,12 @@ import { isDeepStrictEqual } from 'node:util';
 import type { ActorRef, PolicyDelegationV1Schema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';
-import { appendAuditEvent, auditEventFromRow, type PurgeAuditColumns } from '../audit-events.js';
+import {
+  appendAuditEvent,
+  auditEventFromRow,
+  type PurgeAuditColumns,
+  prepareAuditEvent,
+} from '../audit-events.js';
 
 type PolicyDelegationV1 = z.output<typeof PolicyDelegationV1Schema>;
 
@@ -1259,6 +1264,68 @@ function extractPurgeAuditColumns(row: Record<string, unknown>): PurgeAuditColum
 }
 
 /**
+ * Lists unclosed live work-scoped `allow` grant IDs in a captured Workspace or User database
+ * in deterministic `grant_id ASC` order without mutating state.
+ *
+ * Used by restore preview and staging so both observe the exact same live allow closure set when
+ * replaced Policy history is unreadable (S3 §4.5, SUP-DAMAGE-RESTORE-NARROW-1228 / 9000).
+ */
+export function listCapturedLiveWorkAllowGrantIdsInTx(tx: StorageReadTx): readonly string[] {
+  if (!hasWorkPolicyTablesInTx(tx)) return [];
+  const rows = tx.all<{ readonly grantId: string }>(
+    `SELECT g.grant_id AS grantId
+     FROM scoped_policy_grants g
+     JOIN work_policy_statements s ON s.grant_id = g.grant_id
+     LEFT JOIN work_policy_grant_closures c ON c.grant_id = g.grant_id
+     WHERE s.effect = 'allow' AND c.grant_id IS NULL
+     ORDER BY g.grant_id ASC`
+  );
+  return rows.map((row) => row.grantId);
+}
+
+/**
+ * Explicit narrow-on-unknown-continuity contract required when `restorePolicyHistoryInTx` runs
+ * with `mode: 'restore'` and `replacedTx === null` (replaced Policy history unreadable or absent).
+ *
+ * Omitting this argument or passing an unverified/blocked narrowing plan fails closed before swap
+ * so unknown continuity can never turn into permission to use the copy (S3 §4.5,
+ * SUP-DAMAGE-RESTORE-NARROW-1228 / 9000, SUP-RESTORE-DECISION-VIA-AUDIT-1228 / 9003).
+ */
+export interface UnknownPolicyContinuityRestoreInput {
+  /** Original closure cause recorded on every closed live work allow (`authority_lost`). */
+  readonly cause: 'authority_lost';
+  /** Verified system actor performing the restore, preserving initiator attribution when known. */
+  readonly actor: {
+    readonly kind: 'system';
+    readonly id: string;
+    readonly responsibleUserId: string | null;
+  };
+  /** Verified restore request identity bound to the same-transaction closure Audit. */
+  readonly requestId: string | null;
+  /** Authoritative ISO-8601 restore timestamp for closures and Audit. */
+  readonly now: string;
+  /** Owning Workspace ID for Workspace DBs, or `null` for Core/User DBs. */
+  readonly workspaceId: string | null;
+  /**
+   * Caller attestation that the matching standing finite-allow narrowing plan was evaluated for
+   * this unreadable owner with zero cross-scope blockers.
+   */
+  readonly standingFiniteNarrowing: {
+    readonly planned: true;
+    readonly blockedCount: 0;
+  };
+  /** Optional deterministic Audit event ID for repeatable tests. */
+  readonly auditEventId?: string | undefined;
+}
+
+/** Typed summary returned by `restorePolicyHistoryInTx` for preview/staging parity and Audit linkage. */
+export interface RestorePolicyHistoryResult {
+  readonly unknownContinuity: boolean;
+  readonly closedAllowGrantIds: readonly string[];
+  readonly closureAuditEventId: string | null;
+}
+
+/**
  * Restores Policy consumption, work grant closure, and positively linked deciding Audit/Policy
  * history across Core/Workspace/User replacement or MOVE (S3 §4.5, Verdict R1 findings 1 & 3).
  *
@@ -1275,6 +1342,11 @@ function extractPurgeAuditColumns(row: Record<string, unknown>): PurgeAuditColum
  *   audit event is missing.
  * - Removes any closed `grant_id` from `scoped_policy_grants` so a backup can never reactivate a
  *   spent, expired, or revoked permit.
+ * - When `mode === 'restore'` and `replacedTx === null`, refuses unless `unknownContinuity`
+ *   proves a complete, unblocked narrowing plan; closes every captured live work `allow` grant
+ *   via `work_policy_grant_closures` (`cause: 'authority_lost'`) with a same-transaction system
+ *   Audit and zero invented `PermissionDecision` rows, while preserving restrictions, prior
+ *   closures, and spent `policy_statement_uses`.
  * - On `mode === 'move'`, excludes ALL live permit rows (`effect = 'allow'`) from
  *   `scoped_policy_grants` while preserving restrictions, closures, and spent consumption edges.
  */
@@ -1289,8 +1361,9 @@ export function restorePolicyHistoryInTx(
     readonly copyDecisionRow?:
       | ((tx: StorageWriteTx, row: Record<string, unknown>) => void)
       | undefined;
+    readonly unknownContinuity?: UnknownPolicyContinuityRestoreInput | undefined;
   }
-): void {
+): RestorePolicyHistoryResult {
   const hasTable = (tx: StorageReadTx, name: string): boolean =>
     tx.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, name) !== undefined;
   const hasColumn = (tx: StorageReadTx, table: string, column: string): boolean =>
@@ -1301,6 +1374,13 @@ export function restorePolicyHistoryInTx(
   if (copyHasUses) {
     verifyPolicyConsumptionIntegrityInTx(copyTx);
   }
+  if (copyHasWork) {
+    verifyWorkPolicyTablesInTx(copyTx);
+  }
+
+  let closedAllowGrantIds: readonly string[] = [];
+  let closureAuditEventId: string | null = null;
+  let unknownContinuityApplied = false;
 
   if (replacedTx) {
     const replacedHasUses = hasTable(replacedTx, 'policy_statement_uses');
@@ -1828,6 +1908,88 @@ export function restorePolicyHistoryInTx(
         }
       }
     }
+  } else if (options.mode === 'restore') {
+    // Unknown replaced Policy continuity MUST fail closed unless the caller supplies an explicit,
+    // unblocked narrowing contract (SUP-DAMAGE-RESTORE-NARROW-1228 / 9000, 9003).
+    const unknown = options.unknownContinuity;
+    if (!unknown) {
+      policyIntegrityError('restore-unknown-continuity-unhandled');
+    }
+    if (unknown.cause !== 'authority_lost') {
+      policyIntegrityError('restore-unknown-continuity-invalid-cause');
+    }
+    if (
+      !unknown.standingFiniteNarrowing ||
+      unknown.standingFiniteNarrowing.planned !== true ||
+      unknown.standingFiniteNarrowing.blockedCount !== 0
+    ) {
+      policyIntegrityError('restore-unknown-continuity-narrowing-blocked');
+    }
+    if (
+      !unknown.actor ||
+      unknown.actor.kind !== 'system' ||
+      typeof unknown.actor.id !== 'string' ||
+      unknown.actor.id.trim().length === 0
+    ) {
+      policyIntegrityError('restore-unknown-continuity-invalid-actor');
+    }
+    // Fail closed on malformed responsibleUserId before mutating staged records.
+    encodePrincipalColumns(unknown.actor);
+    if (
+      typeof unknown.now !== 'string' ||
+      unknown.now.length === 0 ||
+      Number.isNaN(Date.parse(unknown.now))
+    ) {
+      policyIntegrityError('restore-unknown-continuity-invalid-timestamp');
+    }
+    if (
+      unknown.workspaceId !== null &&
+      (typeof unknown.workspaceId !== 'string' || unknown.workspaceId.length === 0)
+    ) {
+      policyIntegrityError('restore-unknown-continuity-invalid-workspace');
+    }
+
+    unknownContinuityApplied = true;
+    if (copyHasWork) {
+      closedAllowGrantIds = listCapturedLiveWorkAllowGrantIdsInTx(copyTx);
+      if (closedAllowGrantIds.length > 0) {
+        const nowDate = new Date(unknown.now);
+        const auditEvent = prepareAuditEvent({
+          ...(unknown.auditEventId ? { auditEventId: unknown.auditEventId } : {}),
+          workspaceId: unknown.workspaceId,
+          requestId: unknown.requestId,
+          actor: unknown.actor,
+          category: 'system',
+          action: 'policy.work-grant.restore-close',
+          resource: unknown.workspaceId ? `workspace:${unknown.workspaceId}` : 'policy:work-grants',
+          outcome: 'succeeded',
+          severity: 'warning',
+          summary: `Closed ${closedAllowGrantIds.length} captured live work allow grant(s) during restore because replaced Policy history was unreadable.`,
+          occurredAt: nowDate,
+          now: nowDate,
+          permissionDecisionId: null,
+        });
+        appendAuditEvent(copyTx, auditEvent);
+        for (const grantId of closedAllowGrantIds) {
+          closeSingleWorkGrantInTx(copyTx, {
+            grantId,
+            auditEventId: auditEvent.id,
+            cause: unknown.cause,
+            actor: unknown.actor,
+            effectiveAt: unknown.now,
+            recordedAt: unknown.now,
+            legalHold: false,
+          });
+        }
+        closureAuditEventId = auditEvent.id;
+      }
+      copyTx.run(
+        `DELETE FROM scoped_policy_grants
+         WHERE grant_id IN (
+           SELECT grant_id FROM work_policy_statements WHERE effect = 'allow'
+         )`
+      );
+    }
   }
 
   // 7. On MOVE: exclude ALL live permits (`effect = 'allow'`), preserving restrictions, closures,
@@ -1844,6 +2006,14 @@ export function restorePolicyHistoryInTx(
   if (copyHasUses) {
     verifyPolicyConsumptionIntegrityInTx(copyTx);
   }
+  if (copyHasWork) {
+    verifyWorkPolicyTablesInTx(copyTx);
+  }
+  return {
+    unknownContinuity: unknownContinuityApplied,
+    closedAllowGrantIds,
+    closureAuditEventId,
+  };
 }
 
 /** Result of one bounded expired-work-grant settlement pass inside a serialized owner transaction. */
