@@ -577,16 +577,36 @@ describe('Server Policy restricts named Users across credentials and contexts', 
   });
 });
 
-/** Drops the write guards of the stored Policy so that a stopped copy can be damaged as a disk fault would. */
-function dropPolicyGuards(db: Database.Database): string {
-  const triggers = db
-    .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name LIKE 'policy_%'`)
-    .all() as { name: string }[];
-  for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
-  const head = db
-    .prepare(`SELECT revision_id FROM policy_heads WHERE scope_kind = 'workspace'`)
-    .get() as { revision_id: string };
-  return head.revision_id;
+/**
+ * Changes exactly one row of one stored Policy table in a stopped copy, as a disk fault would.
+ * The append-only guards of that table are lifted for the change and put back before Core reopens.
+ */
+function damageOneRow(
+  db: Database.Database,
+  table: string,
+  change: (head: string) => number
+): void {
+  const head = (
+    db.prepare(`SELECT revision_id FROM policy_heads WHERE scope_kind = 'workspace'`).get() as {
+      revision_id: string;
+    }
+  ).revision_id;
+  const guards = db
+    .prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?`)
+    .all(table) as { name: string; sql: string }[];
+  for (const { name } of guards) db.exec(`DROP TRIGGER "${name}"`);
+  expect(change(head)).toBe(1);
+  for (const { sql } of guards) db.exec(sql);
+}
+
+/** What the Policy owner answers for the selected Workspace Policy head of a stopped root. */
+async function ownerReadsHead(dataRoot: string, workspaceId: string): Promise<string> {
+  try {
+    return (await readWorkspacePolicyHeadForResourceRequest({ dataRoot }, workspaceId))
+      .headRevisionId;
+  } finally {
+    await shutdownAllCoreStorageClients();
+  }
 }
 
 // A-EVO-88, A-FLT-62, A-POL-31: unknown content in the selected Workspace Policy fails closed inside its Workspace.
@@ -607,31 +627,41 @@ describe('a selected Workspace Policy with unknown content', () => {
   it.each([
     [
       'has an unknown authority key',
-      (db: Database.Database) => {
-        const head = dropPolicyGuards(db);
-        db.prepare(
-          `UPDATE policy_revisions SET extensions_json = ? WHERE scope_kind = 'workspace' AND revision_id = ?`
-        ).run(JSON.stringify({ onlyDuring: 'working hours' }), head);
-      },
+      (db: Database.Database) =>
+        damageOneRow(
+          db,
+          'policy_revisions',
+          (head) =>
+            db
+              .prepare(
+                `UPDATE policy_revisions SET extensions_json = ? WHERE scope_kind = 'workspace' AND revision_id = ?`
+              )
+              .run(JSON.stringify({ schemaVersion: 1, onlyDuring: 'working hours' }), head).changes
+        ),
     ],
     [
       'has a restriction of an unknown kind',
       (db: Database.Database) => {
-        const head = dropPolicyGuards(db);
         db.pragma('ignore_check_constraints = ON');
-        const changed = db
-          .prepare(
-            `UPDATE policy_revision_statements SET kind = 'working-hours-boundary'
-             WHERE scope_kind = 'workspace' AND revision_id = ? AND kind = 'managed-boundary'`
-          )
-          .run(head).changes;
-        expect(changed).toBeGreaterThan(0);
+        damageOneRow(
+          db,
+          'policy_revision_statements',
+          (head) =>
+            db
+              .prepare(
+                `UPDATE policy_revision_statements SET kind = 'working-hours-boundary'
+               WHERE rowid = (SELECT rowid FROM policy_revision_statements
+                 WHERE scope_kind = 'workspace' AND revision_id = ? AND kind = 'managed-boundary' LIMIT 1)`
+              )
+              .run(head).changes
+        );
       },
     ],
   ])('never opens a restricted Thread when it %s', async (_what, damage) => {
     const { workspaceId, owner, member } = team;
     const dataRoot = await copyRoot(team.dataRoot);
     const path = workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1);
+    const head = await ownerReadsHead(dataRoot, workspaceId);
     const original = await readFile(path);
     const db = new Database(path);
     try {
@@ -640,6 +670,10 @@ describe('a selected Workspace Policy with unknown content', () => {
     } finally {
       db.close();
     }
+    await expect(ownerReadsHead(dataRoot, workspaceId)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+
     let core = await startCore({ dataRoot, mode: 'server' });
     const read = async ({ session }: Person) =>
       (await core.call('thread.read', { workspaceId, threadId: restrictedId }, session)).status;
@@ -653,6 +687,7 @@ describe('a selected Workspace Policy with unknown content', () => {
     await rm(`${path}-wal`, { force: true });
     await rm(`${path}-shm`, { force: true });
     await writeFile(path, original);
+    expect(await ownerReadsHead(dataRoot, workspaceId)).toBe(head);
     core = await startCore({ dataRoot, mode: 'server' });
     ok(await core.call('thread.list', { workspaceId }, member.session));
     expect(await read(member)).toBeGreaterThanOrEqual(400);
