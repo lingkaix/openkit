@@ -156,7 +156,16 @@ it('shows at once that a change was not finished if the record changed after the
 it('a damaged Token stops only its Channel, and a renewal ends it', async () => {
   const { list, renew } = setup();
   await renew();
-  fixture.core.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = 'damaged'").run();
+  expect(
+    fixture.core
+      .prepare(
+        `DELETE FROM token_workspaces WHERE workspace_id = ? AND token_id IN (
+           SELECT token_id FROM openkit_access_tokens
+           WHERE owner_user_id = ? AND scope = 'workspace-readonly' AND status = 'active'
+         )`
+      )
+      .run(fixture.workspaceId, MEMBER).changes
+  ).toBe(1);
   expect(await list()).toMatchObject({ state: 'paused', expiresAt: null });
   await renew();
   expect(tokens()).toEqual(['revoked', 'active']);
