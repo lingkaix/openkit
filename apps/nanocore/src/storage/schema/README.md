@@ -14,7 +14,7 @@ This directory holds the TypeScript form of the tables in the Core, User and Wor
 
 ## Receipts of commands
 
-The table `idempotency_requests` keeps the receipt of a command, so a repeat gets the first result. A receipt lives for seven days unless its operation says otherwise. The receipt of an outside message (`channel.inbound`) has no expiry, and a unique index allows one for each message, so Core never takes the same message twice. An expired receipt cannot prove what an earlier request did, so its owner has to refuse or to prove the result from another record.
+The table `idempotency_requests` keeps the receipt of a command, so a repeat gets the first result. A receipt lives for seven days unless its operation says otherwise. An expired receipt cannot prove what an earlier request did, so its owner has to refuse or to prove the result from another record.
 
 ## Verification
 

@@ -46,6 +46,15 @@ export const DATA_ROOT_BACKUP_MANIFEST_FILE = 'openkit-data-root-backup.json';
 
 export type DataRootInventory = DataRootBackupManifest['contentInventory'];
 
+/** A-STO-123: a restored deployment must not inherit a program key or a Channel session. */
+export const CHANNEL_STATE_DIRECTORY = 'server/extensions/channels';
+
+function includesChannelState(inventory: DataRootInventory): boolean {
+  return inventory.some(
+    ({ path }) => path === CHANNEL_STATE_DIRECTORY || path.startsWith(`${CHANNEL_STATE_DIRECTORY}/`)
+  );
+}
+
 /** A backup whose files and databases were checked. */
 export interface VerifiedDataRootBackup {
   readonly manifest: DataRootBackupManifest;
@@ -156,6 +165,8 @@ export async function verifyDataRootInventory(backupRoot: string): Promise<Verif
   // The writer hashes its stored field order, which the schema parser can change.
   if (manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)))
     throw new Error('Backup manifest content digest does not match its inventory.');
+  if (includesChannelState(manifest.contentInventory))
+    throw new Error('Cannot restore a backup that contains Channel state.');
   const expected = new Set(manifest.contentInventory.map(({ path }) => path));
   for (const entry of await readdir(backupRoot, { recursive: true, withFileTypes: true })) {
     const path = relative(backupRoot, join(entry.parentPath, entry.name)).split(sep).join('/');
@@ -285,6 +296,7 @@ export async function summarizeDataRootBackups(
       if (
         manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)) ||
         manifest.sourceDeploymentId !== deploymentId ||
+        includesChannelState(manifest.contentInventory) ||
         !entries.has(CORE_DB_BACKUP_PATH)
       ) {
         items.push({ kind: 'invalid', sortAt: manifest.backupCompletedAt || fallbackSortAt });

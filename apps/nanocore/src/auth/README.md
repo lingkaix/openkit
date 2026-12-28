@@ -4,7 +4,9 @@ This directory finds out who calls, and whether that caller may do what they ask
 
 ## Who calls
 
-`request-authentication.ts` and `middleware.ts` authenticate each request. A browser uses a session cookie of Better Auth. Everything else uses an `okt_` Token: the `openkit-ops` command line, an outside agent at `/mcp`, and other clients. In local mode Core answers only requests from the machine itself. Such a request without an `Authorization` header is the local person; a request with a wrong Token is refused. `/mcp` always needs a Token.
+`request-authentication.ts` and `middleware.ts` authenticate Core callers. A browser uses a session cookie of Better Auth. The `openkit-ops` command line, an outside agent at `/mcp`, and other clients use an `okt_` Token. In local mode Core answers only requests from the machine itself. Where implicit sign-in is allowed, a request without an `Authorization` header is the local person; a request with a wrong Token is refused. `/mcp` always needs a Token.
+
+`POST /api/channels/program` uses the same transport and local peer checks. Only the [Channel extension](../../../../packages/channels/README.md) verifies its connection key. A session, an implicit local identity or a Core Token cannot replace it.
 
 - Core reads an access Token only from the `Authorization` header, never from a query, a body or a cookie. The setup Token is different: it is a field of the one request that uses it, `bootstrap.consume`.
 - A Token arrives only over an encrypted connection or from a real loopback peer. The socket decides, not the URL or the Host header.
@@ -23,6 +25,8 @@ This directory finds out who calls, and whether that caller may do what they ask
 | `user` | the current ones of the person | yes | yes |
 | `workspace` | the listed ones | yes | yes |
 | `workspace-readonly` | the listed ones | no | yes |
+
+A [Channel Token](../../../../docs/core/identity.md#inbound-credentials) belongs to one integration and one confirmed pair of ends. The Channel port uses its identity, not a bearer credential. Neither bearer authentication nor `token.rotate` accepts it. Ordinary integration Tokens have no Channel binding.
 
 A Token never does more than its person may do now, and every issuer before it must still be valid. An administrator Token counts as an agent, also when a person owns it: it cannot answer an approval, and it can manage supply only after the server owner allowed that with `token.set-delegation`. A signed-in administrator can manage people, Tokens and supply directly. In local mode the local user is the administrator.
 

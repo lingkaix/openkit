@@ -1,16 +1,34 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { DRIZZLE_ROOT, journalScopesFromPaths } from '../scripts/lib/drizzle-journal.mjs';
 import {
+  admittedTransitionFacts,
+  compatibleTransitionFacts,
   observePublishedPredecessor,
   parseOpenShellRelease,
+  readReleaseAssessment,
   validateReleasePreflight,
 } from '../scripts/release-preflight.mjs';
+import {
+  applyStablePromotion,
+  planStablePromotion,
+  promotionAssets,
+} from '../scripts/release-promotion.mjs';
+import { createReleaseManifest, validateReleaseManifest } from '../scripts/release-record.mjs';
 
 const preflightScript = join(process.cwd(), 'scripts', 'release-preflight.mjs');
 
@@ -1106,3 +1124,758 @@ for (const target of ['linux/amd64', 'linux/arm64']) {
     }
   });
 }
+
+const FORWARD_MIGRATION_RECOVERY_LIMITS = {
+  workspaceOperationalBackup: 'creating-build-only',
+  coldDataRootBackup: 'cross-release-forward-migration',
+  rollback: 'restore-pre-update-backup-on-previous-build',
+};
+
+/** Builds a valid forward-migration assessment object for contract tests. */
+function makeForwardMigrationAssessment({
+  previousAppImageId = `sha256:${'a'.repeat(64)}`,
+  previousTag = 'v0.0.1-rc.1',
+  ledgers,
+  provenance = 'synthetic-reviewed-assessment',
+}) {
+  return {
+    previousAppImageId,
+    migrationFree: false,
+    configurationCompatible: true,
+    retainedDataCompatible: true,
+    recovery: 'restore-pre-update-backup',
+    provenance,
+    forwardMigration: {
+      previousTag,
+      ledgers,
+      preUpdateBackupRequired: true,
+      recoveryLimits: { ...FORWARD_MIGRATION_RECOVERY_LIMITS },
+    },
+  };
+}
+
+/** Creates an isolated tagged Git fixture repo seeded with the given Drizzle journal scopes. */
+function makeTaggedDrizzleRepo(
+  t,
+  {
+    scopes,
+    previousTag = 'v0.0.1-rc.1',
+    tag = 'v0.0.1-rc.2',
+    copyRealDrizzle = false,
+    previousEntries,
+  }
+) {
+  const repoRoot = makeReleaseFixture();
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: repoRoot, stdio: 'pipe' });
+  const commit = (message) => {
+    git('add', '-A');
+    git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit',
+      '-qm',
+      message
+    );
+    return git('rev-parse', 'HEAD').toString().trim();
+  };
+  git('init', '-q');
+  const drizzle = join(repoRoot, DRIZZLE_ROOT);
+  const entry0 = { idx: 0, when: 1000, tag: '0000_setup' };
+  const writeJournal = (scope, entries) => {
+    mkdirSync(join(drizzle, scope, 'meta'), { recursive: true });
+    writeJson(join(drizzle, scope, 'meta/_journal.json'), { dialect: 'sqlite', entries });
+  };
+  const appendStep = (scope, suffix = 'add') => {
+    const journalPath = join(drizzle, scope, 'meta/_journal.json');
+    const parsed = JSON.parse(readFileSync(journalPath, 'utf8'));
+    const nextIdx = parsed.entries.length;
+    const lastWhen = parsed.entries.at(-1)?.when ?? 0;
+    const tagName = `${String(nextIdx).padStart(4, '0')}_${suffix}`;
+    parsed.entries.push({ idx: nextIdx, when: lastWhen + 1000, tag: tagName });
+    writeJson(journalPath, parsed);
+    writeFileSync(join(drizzle, scope, `${tagName}.sql`), `SELECT ${nextIdx + 1};\n`);
+    return { from: nextIdx, to: nextIdx + 1, tagName };
+  };
+
+  if (copyRealDrizzle) {
+    cpSync(join(process.cwd(), DRIZZLE_ROOT), drizzle, { recursive: true });
+  } else {
+    for (const scope of scopes) {
+      const entries = previousEntries ?? [entry0];
+      writeJournal(scope, entries);
+      for (const entry of entries)
+        writeFileSync(join(drizzle, scope, `${entry.tag}.sql`), 'SELECT 1;\n');
+    }
+  }
+  const previousCommit = commit('predecessor release');
+  git('tag', previousTag);
+
+  const appImageId = `sha256:${'a'.repeat(64)}`;
+  const repository = 'lingkaix/openkit';
+  const notesTemplate = readFileSync(join(process.cwd(), 'release-notes/v0.1.0-rc.11.md'));
+  const resetToPredecessor = () => {
+    git('reset', '--hard', previousTag);
+    git('clean', '-fdx');
+  };
+  const stageCandidate = (assessment, candidateTag = tag) => {
+    writeFileSync(join(repoRoot, 'release-notes', `${candidateTag}.md`), notesTemplate);
+    writeJson(join(repoRoot, 'release-notes', `${candidateTag}.manifest.json`), assessment);
+    return commit(`candidate ${candidateTag}`);
+  };
+  const run = (sha, overrides = {}) =>
+    validateReleasePreflight(
+      { repoRoot, tag, sha, repository, requireReleaseManifestAssessment: true, ...overrides },
+      {
+        predecessor: (observedRepo, observedTag) => {
+          assert.equal(observedRepo, repository);
+          assert.equal(observedTag, tag);
+          return { tag: previousTag, sourceCommit: previousCommit, appImageId };
+        },
+      }
+    );
+  const forward = (...ledgers) => makeForwardMigrationAssessment({ previousTag, ledgers });
+  const migrationFree = {
+    previousAppImageId: appImageId,
+    migrationFree: true,
+    configurationCompatible: true,
+    retainedDataCompatible: true,
+    recovery: 'previous-image-compatible',
+    provenance: 'synthetic-reviewed-assessment',
+  };
+  return {
+    drizzle,
+    previousTag,
+    tag,
+    entry0,
+    git,
+    writeJournal,
+    appendStep,
+    resetToPredecessor,
+    stageCandidate,
+    run,
+    forward,
+    migrationFree,
+  };
+}
+
+/** Adds raw Git paths to a candidate commit without creating native filenames. */
+function commitRawGitPaths(fx, parentSha, files) {
+  const repoRoot = fx.git('rev-parse', '--show-toplevel').toString().trim();
+  const indexFile = join(repoRoot, '.git', 'raw-path-index');
+  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+  execFileSync('git', ['read-tree', parentSha], { cwd: repoRoot, env, stdio: 'pipe' });
+  for (const { path, content } of files) {
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: repoRoot,
+      input: content,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+      .toString()
+      .trim();
+    const record = Buffer.concat([Buffer.from(`100644 ${blob} 0\t`), path, Buffer.from([0])]);
+    execFileSync('git', ['update-index', '-z', '--index-info'], {
+      cwd: repoRoot,
+      env,
+      input: record,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  }
+  const tree = execFileSync('git', ['write-tree'], { cwd: repoRoot, env, stdio: 'pipe' })
+    .toString()
+    .trim();
+  const sha = execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit-tree',
+      tree,
+      '-p',
+      parentSha,
+      '-m',
+      'raw path',
+    ],
+    { cwd: repoRoot, stdio: 'pipe' }
+  )
+    .toString()
+    .trim();
+  fx.git('update-ref', 'HEAD', sha);
+  const listing = execFileSync('git', ['ls-tree', '-rz', '--name-only', sha], {
+    cwd: repoRoot,
+    stdio: 'pipe',
+  });
+  for (const { path } of files) assert.equal(listing.includes(path), true);
+  rmSync(indexFile, { force: true });
+  return sha;
+}
+
+test('forward-migration preflight admits nested, mixed, future and code-unit-ordered journal advances', (t) => {
+  const scopes = [
+    'workspace',
+    'extensions/nanohost',
+    'services/server-knowledge',
+    'services/billing',
+    'services/a-b',
+    'services/a_b',
+    'Services/meta/Café',
+  ];
+  const fx = makeTaggedDrizzleRepo(t, { scopes });
+  for (const advancing of [
+    ['extensions/nanohost'],
+    ['services/server-knowledge'],
+    ['workspace', 'services/server-knowledge', 'extensions/nanohost'],
+    ['services/billing'],
+    ['services/a_b', 'services/a-b'],
+    ['Services/meta/Café'],
+  ]) {
+    fx.resetToPredecessor();
+    for (const scope of advancing) fx.appendStep(scope);
+    const ledgers = advancing.map((scope) => ({ ledger: `drizzle.${scope}`, from: 1, to: 2 }));
+    const sha = fx.stageCandidate(fx.forward(...ledgers));
+    assert.equal(fx.run(sha).version, '0.0.1-rc.2', advancing.join(', '));
+    if (advancing[0] === 'extensions/nanohost') {
+      assert.equal(
+        fx.run(sha, {
+          tag: 'v0.0.1',
+          promotionSourceTag: fx.tag,
+          authorization: `v0.0.1@${sha}`,
+        }).promotionSourceTag,
+        fx.tag
+      );
+    }
+  }
+
+  fx.resetToPredecessor();
+  assert.equal(fx.run(fx.stageCandidate(fx.migrationFree)).version, '0.0.1-rc.2');
+  const freshTag = 'v0.2.0-rc.9';
+  const freshSha = fx.stageCandidate(
+    {
+      migrationFree: false,
+      configurationCompatible: false,
+      retainedDataCompatible: false,
+      provenance: 'synthetic-reviewed-assessment',
+    },
+    freshTag
+  );
+  assert.equal(fx.run(freshSha, { tag: freshTag }).version, '0.2.0-rc.9');
+});
+
+test('forward-migration preflight admits literal nested-dot, root-like, suffix and U+FFFD folders', (t) => {
+  const scopes = [
+    'services/.internal',
+    'extensions/.hidden',
+    `${DRIZZLE_ROOT}/core`,
+    'core/meta/_journal.json',
+    '\uFFFD',
+  ];
+  const fx = makeTaggedDrizzleRepo(t, { scopes });
+  for (const scope of scopes) {
+    fx.resetToPredecessor();
+    fx.appendStep(scope);
+    const sha = fx.stageCandidate(fx.forward({ ledger: `drizzle.${scope}`, from: 1, to: 2 }));
+    assert.equal(fx.run(sha).version, '0.0.1-rc.2', scope);
+  }
+
+  const absent = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
+  absent.appendStep('core');
+  for (const scope of scopes) {
+    const sha = absent.stageCandidate(
+      absent.forward(
+        { ledger: 'drizzle.core', from: 1, to: 2 },
+        { ledger: `drizzle.${scope}`, from: 1, to: 2 }
+      )
+    );
+    assert.throws(
+      () => absent.run(sha),
+      /declared ledger .* does not match a journal folder at both tags/u,
+      scope
+    );
+  }
+});
+
+test('forward-migration preflight refuses invalid Git path encoding and a decoded SQL mismatch', (t) => {
+  const fffd = '\uFFFD';
+  const fx = makeTaggedDrizzleRepo(t, { scopes: [fffd, 'core'] });
+  fx.appendStep(fffd);
+  const matched = fx.stageCandidate(fx.forward({ ledger: `drizzle.${fffd}`, from: 1, to: 2 }));
+  assert.equal(fx.run(matched).version, '0.0.1-rc.2');
+
+  fx.resetToPredecessor();
+  const journalPath = join(fx.drizzle, fffd, 'meta/_journal.json');
+  const parsed = JSON.parse(readFileSync(journalPath, 'utf8'));
+  parsed.entries.push({ idx: 1, when: 2000, tag: '0001_add' });
+  writeJson(journalPath, parsed);
+  const mismatched = commitRawGitPaths(
+    fx,
+    fx.stageCandidate(fx.forward({ ledger: `drizzle.${fffd}`, from: 1, to: 2 })),
+    [
+      {
+        path: Buffer.concat([
+          Buffer.from(`${DRIZZLE_ROOT}/`),
+          Buffer.from([0xff]),
+          Buffer.from('/0001_add.sql'),
+        ]),
+        content: Buffer.from('SELECT 2;\n'),
+      },
+    ]
+  );
+  assert.throws(() => fx.run(mismatched), /Git path is not valid UTF-8/u);
+
+  const encoded = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
+  encoded.appendStep('core');
+  const discovered = commitRawGitPaths(
+    encoded,
+    encoded.stageCandidate(encoded.forward({ ledger: 'drizzle.core', from: 1, to: 2 })),
+    [
+      {
+        path: Buffer.concat([
+          Buffer.from(`${DRIZZLE_ROOT}/`),
+          Buffer.from([0xff]),
+          Buffer.from('/meta/_journal.json'),
+        ]),
+        content: Buffer.from(
+          `${JSON.stringify({ dialect: 'sqlite', entries: [encoded.entry0] }, null, 2)}\n`
+        ),
+      },
+      {
+        path: Buffer.concat([
+          Buffer.from(`${DRIZZLE_ROOT}/`),
+          Buffer.from([0xff]),
+          Buffer.from('/0000_setup.sql'),
+        ]),
+        content: Buffer.from('SELECT 1;\n'),
+      },
+    ]
+  );
+  assert.throws(() => encoded.run(discovered), /Git path is not valid UTF-8/u);
+});
+
+test('forward-migration preflight consumes one ledger prefix and keeps core and drizzle.core distinct', (t) => {
+  const core = { ledger: 'drizzle.core', from: 1, to: 2 };
+  const literal = { ledger: 'drizzle.drizzle.core', from: 1, to: 2 };
+  const both = makeTaggedDrizzleRepo(t, { scopes: ['core', 'drizzle.core'] });
+  both.appendStep('drizzle.core');
+  const wrong = both.stageCandidate(both.forward(core));
+  assert.throws(() => both.run(wrong), /declared from\/to counts differ/u);
+  assert.equal(both.run(both.stageCandidate(both.forward(literal))).version, '0.0.1-rc.2');
+
+  both.appendStep('core');
+  const missing = both.stageCandidate(both.forward(literal));
+  assert.throws(() => both.run(missing), /declared from\/to counts differ/u);
+  assert.equal(both.run(both.stageCandidate(both.forward(literal, core))).version, '0.0.1-rc.2');
+
+  const ordinary = makeTaggedDrizzleRepo(t, { scopes: ['core'] });
+  ordinary.appendStep('core');
+  const unknown = ordinary.stageCandidate(ordinary.forward(literal));
+  assert.throws(
+    () => ordinary.run(unknown),
+    /declared ledger drizzle\.drizzle\.core does not match/u
+  );
+});
+
+test('forward-migration preflight admits real current-candidate six-journal advances in tagged fixtures', (t) => {
+  const fx = makeTaggedDrizzleRepo(t, {
+    previousTag: 'v0.2.1-rc.1',
+    tag: 'v0.2.1-rc.2',
+    copyRealDrizzle: true,
+  });
+  const discovered = journalScopesFromPaths(
+    fx
+      .git('ls-tree', '-r', '--name-only', fx.previousTag, '--', DRIZZLE_ROOT)
+      .toString()
+      .trim()
+      .split('\n')
+  );
+  for (const required of [
+    'app',
+    'core',
+    'extensions/nanohost',
+    'services/server-knowledge',
+    'user',
+    'workspace',
+  ])
+    assert.ok(discovered.includes(required), required);
+
+  const hostStep = fx.appendStep('extensions/nanohost', 'host_candidate_step');
+  const knowledgeStep = fx.appendStep('services/server-knowledge', 'knowledge_candidate_step');
+  const workspaceStep = fx.appendStep('workspace', 'workspace_candidate_step');
+  const sha = fx.stageCandidate(
+    fx.forward(
+      { ledger: 'drizzle.workspace', from: workspaceStep.from, to: workspaceStep.to },
+      {
+        ledger: 'drizzle.services/server-knowledge',
+        from: knowledgeStep.from,
+        to: knowledgeStep.to,
+      },
+      { ledger: 'drizzle.extensions/nanohost', from: hostStep.from, to: hostStep.to }
+    )
+  );
+  assert.equal(fx.run(sha).version, '0.2.1-rc.2');
+});
+
+test('forward-migration preflight refuses one-sided, unknown, malformed, unchanged, wrong-count, out-of-order and SQL-mismatched journals', (t) => {
+  const fx = makeTaggedDrizzleRepo(t, {
+    scopes: ['core', 'extensions/nanohost', 'services/server-knowledge'],
+  });
+  const host = { ledger: 'drizzle.extensions/nanohost', from: 1, to: 2 };
+  const knowledge = { ledger: 'drizzle.services/server-knowledge', from: 1, to: 2 };
+  const refuse = (assessment, reason) => {
+    const sha = fx.stageCandidate(assessment);
+    assert.throws(() => fx.run(sha), reason);
+  };
+
+  // A one-sided folder is not an advance, even when declared.
+  fx.writeJournal('Services/meta/Café', [fx.entry0]);
+  writeFileSync(join(fx.drizzle, 'Services/meta/Café/0000_setup.sql'), 'SELECT 1;\n');
+  const added =
+    /journal folder in only one of the two tags: apps\/nanocore\/drizzle\/Services\/meta\/Café/u;
+  const candidateOnly = { ledger: 'drizzle.Services/meta/Café', from: 1, to: 2 };
+  refuse(fx.migrationFree, added);
+  refuse(fx.forward(candidateOnly), added);
+  refuse(fx.forward({ ...candidateOnly, from: 0, to: 1 }), /missing or unassessed/u);
+
+  fx.resetToPredecessor();
+  rmSync(join(fx.drizzle, 'services/server-knowledge/meta/_journal.json'));
+  refuse(
+    fx.migrationFree,
+    /journal folder in only one of the two tags: apps\/nanocore\/drizzle\/services\/server-knowledge/u
+  );
+
+  // Well-formed names have to match the two trees exactly, including case.
+  fx.resetToPredecessor();
+  fx.appendStep('extensions/nanohost');
+  for (const ledger of [
+    'drizzle.extensions/nanohos',
+    'drizzle.unknown',
+    'drizzle.Core',
+    'drizzle.extensions/NanoHost',
+    'drizzle.meta',
+    'drizzle.core/meta',
+    'drizzle.core-',
+    'drizzle.-core',
+  ]) {
+    refuse(
+      fx.forward({ ...host, ledger }),
+      new RegExp(
+        `declared ledger ${ledger.replaceAll('.', '\\.')} does not match a journal folder at both tags`
+      )
+    );
+  }
+
+  const invalid = /missing or unassessed/u;
+  refuse(fx.forward(host, host), invalid);
+  for (const [from, to] of [
+    [0, 1],
+    [1, 1],
+    [2, 1],
+  ])
+    refuse(fx.forward({ ...host, from, to }), invalid);
+  const noBackup = fx.forward(host);
+  noBackup.forwardMigration.preUpdateBackupRequired = false;
+  refuse(noBackup, invalid);
+  for (const field of Object.keys(FORWARD_MIGRATION_RECOVERY_LIMITS)) {
+    const altered = fx.forward(host);
+    altered.forwardMigration.recoveryLimits[field] = 'downgrade-in-place';
+    refuse(altered, invalid);
+  }
+
+  const counts = /declared from\/to counts differ/u;
+  refuse(fx.forward(host, knowledge), counts);
+  refuse(fx.forward({ ...host, to: 3 }), counts);
+  fx.appendStep('services/server-knowledge');
+  refuse(fx.forward(host), counts);
+
+  // Invalid candidate order and a rewritten prefix are separate failures.
+  fx.resetToPredecessor();
+  fx.writeJournal('services/server-knowledge', [
+    fx.entry0,
+    { idx: 1, when: 500, tag: '0001_bad_order' },
+  ]);
+  writeFileSync(join(fx.drizzle, 'services/server-knowledge/0001_bad_order.sql'), 'SELECT 2;\n');
+  refuse(fx.forward(knowledge), /must strictly increase/u);
+
+  fx.resetToPredecessor();
+  fx.writeJournal('extensions/nanohost', [
+    { idx: 0, when: 1001, tag: '0000_setup' },
+    { idx: 1, when: 2000, tag: '0001_add' },
+  ]);
+  writeFileSync(join(fx.drizzle, 'extensions/nanohost/0001_add.sql'), 'SELECT 2;\n');
+  refuse(fx.forward(host), /does not preserve its existing prefix/u);
+
+  for (const path of [
+    'extensions/nanohost/0000_setup.sql',
+    'extensions/nanohost/0002_unmatched.sql',
+    'stray.sql',
+  ]) {
+    fx.resetToPredecessor();
+    fx.appendStep('extensions/nanohost');
+    writeFileSync(join(fx.drizzle, path), 'SELECT 999;\n');
+    refuse(fx.forward(host), /SQL changes differ/u);
+  }
+
+  // Only the predecessor violates journal ordering. Prefix refusal would not prove this check.
+  const badPred = makeTaggedDrizzleRepo(t, {
+    scopes: ['extensions/nanohost'],
+    previousEntries: [
+      { idx: 0, when: 2000, tag: '0000_setup' },
+      { idx: 1, when: 1000, tag: '0001_earlier' },
+    ],
+  });
+  badPred.writeJournal('extensions/nanohost', [
+    badPred.entry0,
+    { idx: 1, when: 2000, tag: '0001_earlier' },
+  ]);
+  const sha = badPred.stageCandidate(badPred.migrationFree);
+  assert.throws(() => badPred.run(sha), /must strictly increase/u);
+});
+
+test('shared release callers preserve strict forward-migration syntax without reading an unrelated checkout', async (t) => {
+  const isolatedRoot = mkdtempSync(join(tmpdir(), 'openkit-q1-isolated-callers-'));
+  t.after(() => rmSync(isolatedRoot, { recursive: true, force: true }));
+  mkdirSync(join(isolatedRoot, 'release-notes'), { recursive: true });
+
+  const validLedgers = [
+    { ledger: 'drizzle.extensions/nanohost', from: 6, to: 7 },
+    { ledger: 'drizzle.services/server-knowledge', from: 3, to: 4 },
+    { ledger: 'drizzle.services/billing', from: 1, to: 2 },
+    { ledger: 'drizzle.Services/meta/Café', from: 1, to: 2 },
+    { ledger: 'drizzle.core', from: 1, to: 2 },
+    { ledger: 'drizzle.drizzle.core', from: 1, to: 2 },
+    { ledger: 'drizzle.workspace', from: 9, to: 10 },
+    { ledger: 'drizzle.services/.internal', from: 1, to: 2 },
+    { ledger: 'drizzle.extensions/.hidden', from: 1, to: 2 },
+    { ledger: 'drizzle.core/meta/_journal.json', from: 1, to: 2 },
+    { ledger: `drizzle.${DRIZZLE_ROOT}/core`, from: 1, to: 2 },
+    { ledger: `drizzle.${'\uFFFD'}`, from: 1, to: 2 },
+  ];
+  const tag = 'v0.0.16-p15.1';
+  const stableTag = 'v0.0.16';
+  const previousTag = 'v0.0.16-p14.1';
+  const sha = 'a'.repeat(40);
+  const digest = `sha256:${'b'.repeat(64)}`;
+  const validAssessment = makeForwardMigrationAssessment({
+    previousTag,
+    ledgers: validLedgers,
+  });
+
+  // Pure syntax validation works with no apps/nanocore/drizzle checkout present.
+  assert.equal(compatibleTransitionFacts(validAssessment), true);
+  assert.equal(admittedTransitionFacts(validAssessment, tag), true);
+  assert.equal(admittedTransitionFacts(validAssessment, previousTag), false);
+  writeJson(join(isolatedRoot, 'release-notes', `${tag}.manifest.json`), validAssessment);
+  assert.deepEqual(readReleaseAssessment(isolatedRoot, tag), validAssessment);
+
+  // release-record manifest creation and revalidation accept nested & future scopes.
+  const images = ['app', 'worker-common', 'worker-runtimes'].map((id) => ({
+    id,
+    image: `ghcr.io/notrucked/openkit-${id}`,
+    digest,
+    prerelease: true,
+    tags: [tag, tag.slice(1), `sha-${sha.slice(0, 12)}`],
+    platforms: ['linux/amd64', 'linux/arm64'].map((platform) => ({ platform, digest })),
+  }));
+  const checksums = `${promotionAssets(tag)
+    .filter((name) => name !== 'SHA256SUMS' && name !== `openkit-release-${tag}.json`)
+    .map((name) => `${'d'.repeat(64)}  ${name}`)
+    .join('\n')}\n`;
+  const manifest = createReleaseManifest({
+    repository: 'notrucked/openkit',
+    tag,
+    sha,
+    images,
+    checksums,
+    assertions: { ...validAssessment, sourceCommit: sha, appDigest: digest },
+  });
+  assert.deepEqual(validateReleaseManifest(manifest), manifest);
+  assert.deepEqual(manifest.assertions.forwardMigration.ledgers, validLedgers);
+
+  // release-promotion preserves the same boundary for planning and apply.
+  const reviewedNotes =
+    '## Changes since the previous candidate\n\nNested migration.\n\n## Known issues\n\nNone.';
+  const jobs = [
+    'Publish app image',
+    'Publish worker-common image',
+    'Publish worker-runtimes image',
+    'Publish GitHub Release',
+    'Verify published release',
+    'Smoke App native (linux/amd64)',
+    'Smoke App native (linux/arm64)',
+  ].map((name, index) => ({
+    id: index + 1,
+    name,
+    conclusion: 'success',
+    head_sha: sha,
+    run_id: 100,
+    run_attempt: 1,
+  }));
+  const promotionInput = {
+    repository: 'notrucked/openkit',
+    tag: stableTag,
+    sha,
+    source: {
+      tag,
+      resolvedSha: sha,
+      reviewedNotes,
+      assessment: validAssessment,
+      manifest,
+      checksums,
+      release: {
+        tag_name: tag,
+        prerelease: true,
+        draft: false,
+        assets: promotionAssets(tag).map((name) => ({ name })),
+        body: `# OpenKit ${tag}\n\n- Source commit: \`${sha}\`\n- Workflow run: https://github.com/notrucked/openkit/actions/runs/100\n\n${reviewedNotes}\n`,
+      },
+      run: {
+        repository: { full_name: 'notrucked/openkit' },
+        id: 100,
+        run_attempt: 1,
+        status: 'completed',
+        conclusion: 'success',
+        event: 'push',
+        head_sha: sha,
+        head_branch: tag,
+        path: '.github/workflows/ci.yml',
+      },
+      jobs,
+    },
+    registry: manifest.images.map((image) => ({
+      id: image.id,
+      sourceTags: [digest, digest, digest],
+      stableTags: ['', ''],
+      latest: '',
+      platforms: image.platforms,
+    })),
+  };
+  const plan = planStablePromotion(promotionInput);
+  assert.deepEqual(plan.sourceFacts.assessment.forwardMigration.ledgers, validLedgers);
+  const effects = [];
+  await applyStablePromotion(plan, {
+    promote: async () => effects.push('promote'),
+    resolve: async () => digest,
+    publish: async () => effects.push('publish'),
+  });
+  assert.deepEqual(effects, ['promote', 'promote', 'promote', 'publish']);
+
+  // observePublishedPredecessor admits a published predecessor with nested forward migration.
+  const predecessorRepo = 'lingkaix/openkit';
+  const appImageId = `sha256:${'c'.repeat(64)}`;
+  const appPlatform = JSON.stringify({ config: { digest: appImageId } });
+  const hash = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  const platformDigest = hash(appPlatform);
+  const observePredecessorManifest = (assertions) => {
+    const body = JSON.stringify({
+      schemaVersion: 1,
+      repository: predecessorRepo,
+      tag: 'v0.2.1',
+      sourceCommit: sha,
+      assertions,
+      images: [
+        {
+          id: 'app',
+          image: 'ghcr.io/lingkaix/openkit-app',
+          platforms: [{ platform: 'linux/amd64', digest: platformDigest }],
+        },
+      ],
+    });
+    const api = `https://api.github.com/repos/${predecessorRepo}`;
+    const responses = new Map([
+      [
+        `${api}/releases?per_page=100&page=1`,
+        JSON.stringify([
+          {
+            tag_name: 'v0.2.1',
+            published_at: '2026-12-27T00:00:00Z',
+            draft: false,
+            assets: [{ id: 7, name: 'openkit-release-v0.2.1.json', digest: hash(body) }],
+          },
+        ]),
+      ],
+      [`${api}/releases/assets/7`, body],
+      [`${api}/git/ref/tags/v0.2.1`, JSON.stringify({ object: { type: 'commit', sha } })],
+      [
+        'https://ghcr.io/token?service=ghcr.io&scope=repository%3Alingkaix%2Fopenkit-app%3Apull',
+        JSON.stringify({ token: 'synthetic-token' }),
+      ],
+      [`https://ghcr.io/v2/lingkaix/openkit-app/manifests/${platformDigest}`, appPlatform],
+    ]);
+    return observePublishedPredecessor(predecessorRepo, 'v0.2.2', async (url) => {
+      assert.ok(responses.has(url), `unexpected URL ${url}`);
+      return new Response(responses.get(url));
+    });
+  };
+  assert.deepEqual(await observePredecessorManifest(validAssessment), {
+    tag: 'v0.2.1',
+    sourceCommit: sha,
+    appImageId,
+  });
+
+  // Strict syntax refusal across every shared caller (no silent weakening without Git history).
+  const malformedLedgers = [
+    '',
+    'extensions/nanohost',
+    'drizzle.',
+    'drizzle./core',
+    'drizzle.core/',
+    'drizzle.extensions//nanohost',
+    'drizzle..',
+    'drizzle../core',
+    'drizzle.extensions/../core',
+    'drizzle.extensions/./nanohost',
+    'drizzle.extensions\\nanohost',
+    'drizzle.core ',
+  ];
+  for (const ledger of malformedLedgers) {
+    const badAssessment = makeForwardMigrationAssessment({
+      previousTag,
+      ledgers: [{ ledger, from: 1, to: 2 }],
+    });
+    assert.equal(compatibleTransitionFacts(badAssessment), false, ledger);
+    assert.equal(admittedTransitionFacts(badAssessment, tag), false, ledger);
+    writeJson(join(isolatedRoot, 'release-notes', `${tag}.manifest.json`), badAssessment);
+    assert.throws(() => readReleaseAssessment(isolatedRoot, tag), /missing or unassessed/u, ledger);
+    assert.throws(
+      () =>
+        createReleaseManifest({
+          repository: 'notrucked/openkit',
+          tag,
+          sha,
+          images,
+          checksums,
+          assertions: { ...badAssessment, sourceCommit: sha, appDigest: digest },
+        }),
+      /compatibility\/recovery/u,
+      ledger
+    );
+    const badPromotion = structuredClone(promotionInput);
+    badPromotion.source.assessment = badAssessment;
+    badPromotion.source.manifest.assertions = {
+      ...badAssessment,
+      sourceCommit: sha,
+      appDigest: digest,
+    };
+    assert.throws(() => planStablePromotion(badPromotion), /stable promotion refused/u, ledger);
+    const badPlan = structuredClone(plan);
+    badPlan.sourceFacts.assessment.forwardMigration.ledgers = [{ ledger, from: 1, to: 2 }];
+    badPlan.sourceFacts.assertions.forwardMigration.ledgers = [{ ledger, from: 1, to: 2 }];
+    await assert.rejects(
+      applyStablePromotion(badPlan, {
+        promote: async () => assert.fail('must not promote'),
+        resolve: async () => assert.fail('must not resolve'),
+        publish: async () => assert.fail('must not publish'),
+      }),
+      /stable promotion refused/u,
+      ledger
+    );
+    await assert.rejects(
+      observePredecessorManifest(badAssessment),
+      /predecessor recovery transition refused/u,
+      ledger
+    );
+  }
+});

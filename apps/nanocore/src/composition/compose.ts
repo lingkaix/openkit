@@ -36,7 +36,6 @@ const NOT_ONE_FILE_CHANGE: ReadonlySet<JsonOperationId> = new Set([
   'knowledge.tell',
   'memory.maintain',
   'memory.tell',
-  'notification.send',
   'workspace.repository-supply',
 ]);
 

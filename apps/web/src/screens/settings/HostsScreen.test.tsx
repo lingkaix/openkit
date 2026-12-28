@@ -34,7 +34,7 @@ const token = (n: number, change: Partial<NanoHostTransportTokenRecord> = {}) =>
   rotationOverlapExpiresAt: null,
   responsibleServerAdminActorId: id('usr', 1),
   lastUsedAt: null,
-  lastUsedChannel: null,
+  lastUsedEntry: null,
   lastUsedSource: null,
   ...change,
 });

@@ -22,7 +22,7 @@ const TOKENS = {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     },
     {
@@ -37,7 +37,7 @@ const TOKENS = {
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     },
   ],
