@@ -28,6 +28,7 @@ export * from './models/capability.js';
 export * from './models/item.js';
 export * from './models/knowledge.js';
 export * from './models/knowledge-notebook.js';
+export * from './models/policy-proposal.js';
 export * from './models/policy-v1.js';
 export * from './models/thread.js';
 export * from './models/turn.js';

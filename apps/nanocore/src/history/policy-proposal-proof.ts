@@ -1,9 +1,7 @@
 import {
-  ConfigurationCandidateArtifactSchema,
-  PolicyConfigurationProposalSchema,
-} from '@openkit/app-api-schemas';
-import {
   deriveEntityId,
+  PolicyConfigurationCandidateSchema,
+  PolicyConfigurationProposalSchema,
   RequestIdSchema,
   TurnIdSchema,
   WorkspaceIdSchema,
@@ -68,11 +66,7 @@ export function policyProposalCommand(
 
 /** Keep the exact version-one candidate representation used by Configuration. */
 export function policyCandidateContent(preview: unknown): string {
-  const candidate = ConfigurationCandidateArtifactSchema.parse(preview);
-  if (candidate.targetFamily !== 'policy') {
-    throw new TypeError('History requires a Policy candidate.');
-  }
-  return JSON.stringify(candidate);
+  return JSON.stringify(PolicyConfigurationCandidateSchema.parse(preview));
 }
 
 function refuse(check: string): never {
@@ -170,12 +164,8 @@ export const readAcceptedPolicyProposalInTx: ReadAcceptedPolicyProposalInTx = (c
   )
     refuse('proposal-audit');
 
-  const candidate = ConfigurationCandidateArtifactSchema.parse(JSON.parse(artifact.content.body));
-  if (
-    candidate.targetFamily !== 'policy' ||
-    policyCandidateContent(candidate) !== artifact.content.body
-  )
-    refuse('proposal-bytes');
+  const candidate = PolicyConfigurationCandidateSchema.parse(JSON.parse(artifact.content.body));
+  if (JSON.stringify(candidate) !== artifact.content.body) refuse('proposal-bytes');
   const common = {
     historyWorkspaceId: workspaceId,
     responsibleUserId: human.id,
