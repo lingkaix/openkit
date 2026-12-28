@@ -2,16 +2,18 @@ import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   AgentConfigV2Schema,
   type BootV1,
+  digestOpenKitTree,
   formatSubscriptionInstanceId,
   GatewayConfigV1Schema,
   InternalRolesConfigV1WriteSchema,
@@ -1348,21 +1350,70 @@ function asStorageReadTx(tx: ConfigSqlHandle): StorageReadTx {
   };
 }
 
+const PLUGIN_TREE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxEntries: 4096 } as const;
+
+function assertWithinDirectoryBoundary(
+  rootDir: string,
+  candidatePath: string,
+  label: string
+): void {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedCandidate = resolve(candidatePath);
+  const rel = relative(resolvedRoot, resolvedCandidate);
+  if (rel.length === 0 || rel === '..' || rel.startsWith(`..${'/'}`) || isAbsolute(rel)) {
+    throw new OperationError(
+      'recovery_required',
+      `Retained catalog path escaped ${label} directory boundary.`,
+      409
+    );
+  }
+}
+
+function verifyPluginSnapshotAt(
+  catalogRoot: string,
+  version: { readonly entryId: string; readonly digest: string }
+): void {
+  if (!version.digest.startsWith('sha256:')) {
+    throw new Error(`Unsupported plugin digest format: ${version.digest}`);
+  }
+  const hex = version.digest.slice('sha256:'.length);
+  if (!/^[a-f0-9]{64}$/.test(hex)) {
+    throw new Error(`Invalid plugin digest hex: ${version.digest}`);
+  }
+  const pluginsRoot = resolve(catalogRoot, 'plugin-snapshots');
+  const directory = resolve(pluginsRoot, version.entryId, hex);
+  assertWithinDirectoryBoundary(pluginsRoot, directory, 'plugin-snapshots');
+  if (digestOpenKitTree(directory, PLUGIN_TREE_LIMITS).digest !== version.digest) {
+    throw new Error('A plugin does not hold the files of its record.');
+  }
+}
+
 function copyDirectoryTreeExcluding(
   sourceDir: string,
   targetDir: string,
   excludeNames: ReadonlySet<string>
 ): void {
   if (!existsSync(sourceDir)) return;
-  for (const name of readdirSync(sourceDir).sort()) {
-    if (excludeNames.has(name) || name.startsWith('.tmp') || name.endsWith('.tmp')) continue;
-    const srcPath = join(sourceDir, name);
-    const dstPath = join(targetDir, name);
-    const stat = statSync(srcPath);
+  const resolvedSource = resolve(sourceDir);
+  const resolvedTarget = resolve(targetDir);
+  for (const name of readdirSync(resolvedSource).sort()) {
+    if (excludeNames.has(name)) continue;
+    const srcPath = resolve(resolvedSource, name);
+    const dstPath = resolve(resolvedTarget, name);
+    assertWithinDirectoryBoundary(resolvedSource, srcPath, 'source catalog');
+    assertWithinDirectoryBoundary(resolvedTarget, dstPath, 'candidate catalog');
+    const stat = lstatSync(srcPath);
+    if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
+      throw new OperationError(
+        'recovery_required',
+        `Unsupported retained catalog filesystem entry: ${name}.`,
+        409
+      );
+    }
     if (stat.isDirectory()) {
       mkdirSync(dstPath, { recursive: true });
       copyDirectoryTreeExcluding(srcPath, dstPath, new Set());
-    } else if (stat.isFile()) {
+    } else {
       mkdirSync(dirname(dstPath), { recursive: true });
       copyFileSync(srcPath, dstPath);
     }
@@ -1438,7 +1489,7 @@ function convertLegacySupplyCatalogInTx(args: {
     return { converted: false, retiredRelativePath: null };
   }
 
-  // Verify every retained Skill payload tree in source BEFORE any candidate copy or SQLite write.
+  // Verify every retained Skill and Plugin payload tree in source BEFORE any candidate copy or SQLite write.
   for (const version of legacyCatalog.skills.versions) {
     if (version.contentState === 'retained') {
       try {
@@ -1453,8 +1504,21 @@ function convertLegacySupplyCatalogInTx(args: {
       }
     }
   }
+  for (const version of legacyCatalog.plugins.versions) {
+    if (!version.digest) continue;
+    try {
+      verifyPluginSnapshotAt(args.sourceCatalogRoot, version);
+    } catch (error) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Plugin payload tree verification failed for ${scopeLabel} (${version.entryId}/${version.digest}).`,
+        409,
+        { cause: error }
+      );
+    }
+  }
 
-  // Copy retained payload directories (skill-snapshots, plugins, etc.) into candidate WITHOUT catalog.json.
+  // Copy retained payload directories (skill-snapshots, plugin-snapshots, etc.) into candidate WITHOUT catalog.json.
   copyDirectoryTreeExcluding(
     args.sourceCatalogRoot,
     args.candidateCatalogRoot,
@@ -1472,6 +1536,19 @@ function convertLegacySupplyCatalogInTx(args: {
           { cause: error }
         );
       }
+    }
+  }
+  for (const version of legacyCatalog.plugins.versions) {
+    if (!version.digest) continue;
+    try {
+      verifyPluginSnapshotAt(args.candidateCatalogRoot, version);
+    } catch (error) {
+      throw new OperationError(
+        'recovery_required',
+        `Copied candidate Plugin payload tree verification failed for ${scopeLabel} (${version.entryId}/${version.digest}).`,
+        409,
+        { cause: error }
+      );
     }
   }
 
