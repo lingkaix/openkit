@@ -760,7 +760,7 @@ describe('Workspace restore through the App API and administrator command', () =
       setup.record.tokenId
     );
     const reload = vi
-      .spyOn(runtimeConfig, 'reloadRecoveredWorkspaceFromFiles')
+      .spyOn(runtimeConfig, 'reloadRecoveredWorkspaceFromSql')
       .mockImplementationOnce(() => {
         throw new Error('Reload failed after publication');
       });

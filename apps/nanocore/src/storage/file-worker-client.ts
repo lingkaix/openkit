@@ -88,6 +88,7 @@ import type {
   FileWorkerPinnedNotebookPage,
   FileWorkerReply,
   FileWorkerRequest,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
   FileWorkerRetireRestoreSlotInput,
   FileWorkerReverseWorkspaceRestoreResult,
   FileWorkerSealClosureInput,
@@ -197,6 +198,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-unsupported-workspace-record' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'read-restored-workspace-sql-config' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'prepare-backup-download-stream' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-backup-download-chunk' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'close-backup-download-stream' }>, 'id'>
@@ -1428,6 +1430,20 @@ export function fileWorkerReadWorkspaceConfigFiles(
 ): Promise<RawWorkspaceConfigFiles> {
   return sharedFileWorker.call<RawWorkspaceConfigFiles>(
     { kind: 'read-workspace-config-files', ...input },
+    signal
+  );
+}
+
+export function fileWorkerReadRestoredWorkspaceSqlConfig(
+  input: {
+    readonly dataRoot: string;
+    readonly workspaceId: string;
+    readonly generation: number;
+  },
+  signal?: AbortSignal
+): Promise<FileWorkerRestoredWorkspaceSqlConfigResult> {
+  return sharedFileWorker.call<FileWorkerRestoredWorkspaceSqlConfigResult>(
+    { kind: 'read-restored-workspace-sql-config', ...input },
     signal
   );
 }

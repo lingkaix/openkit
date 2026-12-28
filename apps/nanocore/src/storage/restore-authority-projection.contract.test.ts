@@ -383,6 +383,7 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
         replaced: null,
         liveRoot: '/nowhere-live',
         channelsBlocked: false,
+        targetGeneration: '1', // First standalone in-memory generation.
         ownerUserId: absentOwner,
         now: NOW,
         restoredBy: { userId: ownerA, requestId: 'req-1' },

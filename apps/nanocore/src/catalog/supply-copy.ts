@@ -14,7 +14,10 @@ import type { ActorRef } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  type AutomaticRestoreSystemActor,
+  readConfigHeadInTx,
+} from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
@@ -33,13 +36,20 @@ import {
 } from './resource-catalog.js';
 import {
   convertLegacyCatalogDocumentToSupplyV2,
-  publishSupplyCatalogDocumentInTx,
+  publishAutomaticRestoreSupplyDeactivationInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
   reconcileRestoredSupplyCatalog,
   supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
+
+/** System actor owning mandatory restore-time Supply deactivation (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`). */
+export const SUPPLY_RESTORE_SYSTEM_ACTOR: AutomaticRestoreSystemActor = {
+  kind: 'system',
+  id: 'supply-restore',
+  responsibleUserId: null,
+} as const;
 
 /** The tools and connectors of a catalog that a Worker or person may use, including disabled MCP bindings with open personActions. */
 function enabledTargets(
@@ -242,9 +252,13 @@ export function projectCatalogToolResetInTx(
 /**
  * Switches off every enabled tool and connector (and clears MCP `personActions` even on an
  * already-disabled MCP binding) in ONE SQLite transaction on `supply.catalog/default` (`A-FLT-71`,
- * S2 §5.4). Binds the real owner `targetGeneration` (Server `deploymentId`, whole-restore
- * `stagedWs.active_db_generation`, or single-Workspace `nextGeneration`), verifies the resulting
- * staged revision, and never reads or writes `catalog.json`.
+ * `SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision logs 8999/9003, S2 §5.4).
+ *
+ * Always stores `config_revisions.decision_id = NULL`, records the same-transaction system Audit
+ * BEFORE publication (preserving any real initiating person via `delegatedBy` and any genuine
+ * initiating restore Policy decision ONLY via `audit_events.permission_decision_id`), binds the
+ * real owner `targetGeneration`, verifies the resulting staged revision, and never reads or writes
+ * `catalog.json`.
  */
 export function disableSupplyToolsOnRestoreInTx(input: {
   readonly tx: StorageWriteTx;
@@ -253,6 +267,7 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   readonly actor: ActorRef;
   readonly requestId: string;
   readonly targetGeneration: string;
+  readonly initiatingDecisionId?: string | null | undefined;
   readonly actionPrefix?:
     | 'workspace.restore.supply-deactivate'
     | 'backup.restore.supply-deactivate'
@@ -260,6 +275,7 @@ export function disableSupplyToolsOnRestoreInTx(input: {
 }): readonly CatalogTargetRef[] {
   const { tx, owner, now, actor, requestId } = input;
   const targetGeneration = requireRestoreTargetGeneration(owner, input.targetGeneration);
+  const initiatingDecisionId = input.initiatingDecisionId ?? null;
   const headState = readSupplyCatalogHeadStateInTx(tx, owner);
   if (headState.document === null) return [];
 
@@ -268,6 +284,10 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   if (targets.length === 0) return [];
 
   const actionPrefix = input.actionPrefix ?? 'workspace.restore.supply-deactivate';
+  const systemActor: AutomaticRestoreSystemActor =
+    actor.kind === 'system'
+      ? { kind: 'system', id: actor.id, responsibleUserId: null }
+      : SUPPLY_RESTORE_SYSTEM_ACTOR;
   const reconciledV2 = reconcileRestoredSupplyCatalog(
     convertLegacyCatalogDocumentToSupplyV2(current)
   );
@@ -280,7 +300,9 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   };
   const completion = prepareAuditEvent({
     workspaceId: owner.kind === 'workspace' ? owner.workspaceId : null,
-    actor,
+    actor: systemActor,
+    ...(actor.kind !== 'system' ? { delegatedBy: [actor] } : {}),
+    ...(initiatingDecisionId !== null ? { permissionDecisionId: initiatingDecisionId } : {}),
     requestId,
     category: 'command',
     action: actionPrefix,
@@ -290,22 +312,35 @@ export function disableSupplyToolsOnRestoreInTx(input: {
     summary: 'The restore switched off the tools and connectors of the backup.',
     now: new Date(now),
   });
-  const published = publishSupplyCatalogDocumentInTx(tx, {
+  // Record the same-transaction system Audit BEFORE automatic narrowing publication (9003).
+  appendAuditEvent(tx, completion);
+  const published = publishAutomaticRestoreSupplyDeactivationInTx(tx, {
     owner,
     expectedRevision: current.revision,
     document: nextDocument,
-    proposer: actor,
-    reason: 'Restore deactivated Supply tools, connectors, and personActions.',
-    decisionId: completion.id,
+    systemActor,
+    restoreCause:
+      actor.kind !== 'system'
+        ? `Automatic restore deactivated Supply tools, connectors, and personActions (A-FLT-71, requested by ${actor.kind}:${actor.id}, request ${requestId}).`
+        : `Automatic restore deactivated Supply tools, connectors, and personActions (A-FLT-71, request ${requestId}).`,
+    restoreRequestId: requestId,
+    initiatingDecisionId,
     auditEventId: completion.id,
     publishedAt: now,
     targetGeneration,
     requestKey: `${actionPrefix}:${requestId}`,
-    inputHash: sha256CanonicalJson({ owner, actor, requestId, targetGeneration, targets }),
+    inputHash: sha256CanonicalJson({
+      owner,
+      systemActor,
+      initiator: actor,
+      requestId,
+      targetGeneration,
+      targets,
+    }),
   });
-  appendAuditEvent(tx, completion);
 
-  // Verify the resulting staged revision, recorded owner generation, and cleared targets in SQLite.
+  // Verify the resulting staged revision, NULL decision_id, bound Audit, owner generation, and
+  // cleared targets in SQLite.
   const verifiedHead = readConfigHeadInTx(
     tx as ConfigSqlHandle,
     supplyCatalogKindDescriptor,
@@ -315,6 +350,8 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   if (
     verifiedHead === null ||
     verifiedHead.revisionId !== published.revisionId ||
+    verifiedHead.decisionId !== null ||
+    verifiedHead.auditEventId !== completion.id ||
     verifiedHead.targetGeneration !== targetGeneration ||
     verifiedState.revisionCount !== current.revision + 1 ||
     verifiedHead.document === null ||
@@ -367,43 +404,22 @@ export function disableCatalogToolsOnRestore(input: {
   return disableSupplyToolsOnRestoreInTx({ ...input, targetGeneration });
 }
 
-type WorkspaceRestoreWithGeneration = WorkspaceRestore & {
-  readonly targetGeneration?: string | number | undefined;
-  readonly generation?: number | undefined;
-};
-
 /**
  * Switches off every tool and connector that the backup had on. Somebody may have taken one away
  * since, so a person authorizes each again.
  */
-function disableTools(restore: WorkspaceRestoreWithGeneration): void {
-  const { copy, now, restoredBy } = restore;
+function disableTools(restore: WorkspaceRestore): void {
+  const { copy, now, restoredBy, targetGeneration } = restore;
   const owner = { kind: 'workspace' as const, workspaceId: copy.workspaceId };
-  const explicit =
-    restore.targetGeneration !== undefined
-      ? String(restore.targetGeneration)
-      : restore.generation !== undefined
-        ? String(restore.generation)
-        : null;
-  if (explicit !== null) {
-    disableSupplyToolsOnRestoreInTx({
-      tx: copy.tx,
-      owner,
-      now,
-      actor: { kind: 'user', id: restoredBy.userId },
-      requestId: restoredBy.requestId,
-      targetGeneration: explicit,
-      actionPrefix: 'workspace.restore.supply-deactivate',
-    });
-    return;
-  }
-  const headState = readSupplyCatalogHeadStateInTx(copy.tx, owner);
-  if (headState.document === null || enabledTargets(headState.document).length === 0) return;
-  throw new OperationError(
-    'recovery_required',
-    'Missing staged Workspace targetGeneration on WorkspaceRestore for Supply restore deactivation.',
-    409
-  );
+  disableSupplyToolsOnRestoreInTx({
+    tx: copy.tx,
+    owner,
+    now,
+    actor: { kind: 'user', id: restoredBy.userId },
+    requestId: restoredBy.requestId,
+    targetGeneration,
+    actionPrefix: 'workspace.restore.supply-deactivate',
+  });
 }
 
 /** The tools, Skills, plugins and connectors that a Workspace offers, and who switched them on. */

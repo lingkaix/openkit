@@ -35,6 +35,8 @@ After a lost connector reply, use `audit.workspace-list` without issuing the Act
 
 [Policy](src/policy/README.md) reads each active revision in its owning database. [Configuration](src/config/README.md) publishes a reviewed change and inspects the original request after a lost reply. Reloading bootstrap files does not change the active Policy.
 
+[Policy restore](src/policy/policy-revision-sql.ts) compares the proposed removals with the active Server revision. When restore loses the evidence needed to enforce a use limit or recognize a repeated external write, the restore owner can remove only the affected allowances and write exceptions. A Workspace restore stops if the change would also affect another scope. The [storage contract](src/storage/policy-restore-narrowing.contract.test.ts) checks the predecessor, generation and system Audit across restart.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.

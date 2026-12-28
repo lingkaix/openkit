@@ -69,11 +69,20 @@ export function readWorkspaceIdentityInTx(
   const validatedId = WorkspaceIdSchema.parse(workspaceId);
   const readSql = toConfigReadHandle(tx);
 
-  const wsRow = readSql.get<{ readonly schemaVersion: unknown; readonly record_json: string }>(
-    'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
-    validatedId
-  );
-  if (!wsRow) return null;
+  const wsRows = readSql.all<{
+    readonly id: string;
+    readonly schemaVersion: unknown;
+    readonly record_json: string;
+  }>('SELECT id, schema_version AS schemaVersion, record_json FROM control_workspaces');
+  if (wsRows.length === 0) return null;
+  if (wsRows.length !== 1 || wsRows[0]!.id !== validatedId) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces row does not match the expected Workspace owner.`,
+      409
+    );
+  }
+  const wsRow = wsRows[0]!;
 
   let parsedSystem: z.output<typeof StoredWorkspaceV1Schema>;
   try {
@@ -90,30 +99,70 @@ export function readWorkspaceIdentityInTx(
       { cause }
     );
   }
+  if (parsedSystem.id !== validatedId) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} control_workspaces record id ${parsedSystem.id} does not match the expected Workspace owner.`,
+      409
+    );
+  }
   const { schemaVersion: _schemaVersion, name: rowName, ...record } = parsedSystem;
 
-  const hasConfigSpine =
+  const hasConfigHeadsTable =
     readSql.get<{ readonly ok: number }>(
       `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
     )?.ok === 1;
-  const hasSettingsEvidence =
-    hasConfigSpine &&
-    (readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM config_heads
-       WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'
-       LIMIT 1`,
+  const hasConfigRevisionsTable =
+    readSql.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
+    )?.ok === 1;
+
+  if (
+    hasConfigHeadsTable &&
+    readSql.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM config_heads WHERE scope_kind <> 'workspace' OR owner_id <> ? LIMIT 1`,
       validatedId
-    )?.ok === 1 ||
+    )?.ok === 1
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} config_heads holds a row for another owner.`,
+      409
+    );
+  }
+  if (
+    hasConfigRevisionsTable &&
+    readSql.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM config_revisions WHERE scope_kind <> 'workspace' OR owner_id <> ? LIMIT 1`,
+      validatedId
+    )?.ok === 1
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      `Workspace ${validatedId} config_revisions holds a row for another owner.`,
+      409
+    );
+  }
+
+  const hasS2ConfigEvidence =
+    (hasConfigHeadsTable &&
+      readSql.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok FROM config_heads
+         WHERE scope_kind = 'workspace' AND owner_id = ?
+         LIMIT 1`,
+        validatedId
+      )?.ok === 1) ||
+    (hasConfigRevisionsTable &&
       readSql.get<{ readonly ok: number }>(
         `SELECT 1 AS ok FROM config_revisions
-         WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'
+         WHERE scope_kind = 'workspace' AND owner_id = ?
          LIMIT 1`,
         validatedId
       )?.ok === 1);
 
   if (options?.dataRoot !== undefined) {
     const authority = classifyDataRootConfigAuthority(options.dataRoot, {
-      hasActiveS2Config: hasSettingsEvidence,
+      hasActiveS2Config: hasS2ConfigEvidence,
     });
     if (authority === 'unconverted-mixed') {
       throw new OperationError(
@@ -122,7 +171,14 @@ export function readWorkspaceIdentityInTx(
         409
       );
     }
-    if (authority === 'unconverted-legacy' && !hasSettingsEvidence) {
+    if (authority === 'unconverted-legacy' && !hasS2ConfigEvidence) {
+      if (hasConfigHeadsTable !== hasConfigRevisionsTable) {
+        throw new OperationError(
+          'recovery_required',
+          `Workspace ${validatedId} has an incomplete configuration spine schema; refusing legacy file fallback.`,
+          409
+        );
+      }
       if (!options.workspaceRoot) {
         throw new OperationError(
           'recovery_required',
@@ -152,7 +208,7 @@ export function readWorkspaceIdentityInTx(
     }
   }
 
-  if (!hasConfigSpine) {
+  if (!hasConfigHeadsTable || !hasConfigRevisionsTable) {
     throw new OperationError(
       'recovery_required',
       `Workspace ${validatedId} is missing the S2 configuration spine.`,

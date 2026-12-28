@@ -35,6 +35,8 @@ import {
   getOpenKitAccessTokenRecordInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
 } from '../auth/identity-tx.js';
+import type { RevisionOrigin } from '../config/index.js';
+import { readInitialArtifactAcceptance } from '../history/artifact-version-records.js';
 import { readThreadRow } from '../history/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -47,7 +49,9 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
   type StorageWriteTx,
+  storageIdempotencyKey,
 } from '../storage/core-write-operation-table.js';
+import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
   authorizeServerCaller,
@@ -61,6 +65,7 @@ import { compiledPolicyDigest } from './compiled-policy.js';
 import { isServerUserProhibitionStatement } from './default-policy.js';
 import {
   countPublishedPolicyRevisionsInTx,
+  findPolicyRevisionByRequestKeyInTx,
   getCachedCompiledPolicyDocument,
   readPolicyHeadIdInTx,
   readPolicyRevisionInTx,
@@ -1128,13 +1133,15 @@ function formatConfigApplyFinishSummary(
   return `${summary} [outcome=${outcomeArtifactId} input=${inputHash}]`;
 }
 
-function readConfigApplyStartAudit(
-  tx: StorageReadTx,
-  requestId: string,
-  scope: z.output<typeof ConfigApplyScopeSchema>
-): { readonly auditEventId: string } | null {
-  const rows = tx.all<{ readonly auditEventId: string }>(
-    `SELECT audit_event_id AS auditEventId FROM audit_events
+type ApplyScope = z.output<typeof ConfigApplyScopeSchema>;
+
+function readConfigApplyStartAudit(tx: StorageReadTx, requestId: string, scope: ApplyScope) {
+  const rows = tx.all<{
+    readonly auditEventId: string;
+    readonly resource: string;
+    readonly outcome: string;
+  }>(
+    `SELECT audit_event_id AS auditEventId,resource,outcome FROM audit_events
      WHERE request_id = ?
        AND action = 'administration.configuration.apply.start'
        AND actor_json = ?
@@ -1154,13 +1161,14 @@ function readConfigApplyStartAudit(
   return rows[0]!;
 }
 
-function readConfigApplyFinishAudit(
-  tx: StorageReadTx,
-  requestId: string,
-  scope: z.output<typeof ConfigApplyScopeSchema>
-): { readonly outcomeArtifactId: string; readonly inputHash: string } | null {
-  const rows = tx.all<{ readonly summary: string }>(
-    `SELECT summary FROM audit_events
+function readConfigApplyFinishAudit(tx: StorageReadTx, requestId: string, scope: ApplyScope) {
+  const rows = tx.all<{
+    readonly summary: string;
+    readonly resource: string;
+    readonly outcome: string;
+    readonly action: string;
+  }>(
+    `SELECT summary,resource,outcome,action FROM audit_events
      WHERE request_id = ?
        AND actor_json = ?
        AND workspace_id = ?
@@ -1185,7 +1193,245 @@ function readConfigApplyFinishAudit(
       stage: 'load',
     });
   }
-  return { outcomeArtifactId: match[1]!, inputHash: match[2]! };
+  const { resource, outcome, action } = rows[0]!;
+  return { outcomeArtifactId: match[1]!, inputHash: match[2]!, resource, outcome, action };
+}
+
+const configApplyCommand = 'administration.configuration.apply';
+
+export function serverPolicyPublicationKey(requestId: string): string {
+  return `policy.publish:server:${requestId}`;
+}
+
+export function hasPolicyPublicationDecisionInTx(
+  tx: StorageReadTx,
+  owner: 'server' | 'workspace',
+  requestKey: string
+): boolean {
+  return !!tx.get(
+    `SELECT 1 FROM permission_decisions WHERE owner_scope = ? AND action = 'workspace.configure'
+    AND json_valid(context_summary_json) AND json_extract(context_summary_json, '$.requestKey') = ? LIMIT 1`,
+    owner,
+    requestKey
+  );
+}
+
+function uncertainApply(check: string): never {
+  throw new StorageOperationRefusalError('recovery_required', {
+    owner: 'Policy',
+    check,
+    stage: 'load',
+  });
+}
+
+/** The runner owns expiry. A surviving receipt cannot contradict the evidence of either owner. */
+function checkApplyReceipt(
+  tx: StorageReadTx,
+  command: string,
+  scope: Record<string, unknown>,
+  requestId: string,
+  kind: string,
+  id: string | undefined,
+  inputHash: string | undefined
+) {
+  const row = tx.get<{
+    response_kind: string;
+    response_id: string;
+    input_hash: string;
+    command_name: string;
+    request_id: string;
+    scope_json: string;
+  }>(
+    'SELECT response_kind,response_id,input_hash,command_name,request_id,scope_json FROM idempotency_requests WHERE request_key=?',
+    storageIdempotencyKey(command, requestId, scope)
+  );
+  if (!row) return;
+  if (
+    row.command_name !== command ||
+    row.request_id !== requestId ||
+    !isDeepStrictEqual(JSON.parse(row.scope_json), scope) ||
+    row.response_kind !== kind ||
+    row.response_id !== id ||
+    row.input_hash !== inputHash
+  )
+    uncertainApply('config-apply-receipt-link');
+}
+
+/** Only a candidate published by the same person from this personal Workspace belongs to the public apply. */
+function hasPolicyApply(
+  ctx: StorageReadContext,
+  scope: ApplyScope,
+  requestId: string,
+  home: Parameters<typeof readInitialArtifactAcceptance>[0]
+): boolean {
+  const { tx } = ctx;
+  const key = serverPolicyPublicationKey(requestId);
+  const revision = findPolicyRevisionByRequestKeyInTx(tx, { kind: 'server' }, key);
+  const publication = revision?.publication;
+  checkApplyReceipt(
+    tx,
+    'config-revision.policy.server.publish',
+    { kind: 'policy', scope: 'server' },
+    requestId,
+    'policy-revision',
+    publication?.requestKey,
+    publication?.originalInputHash.slice('sha256:'.length)
+  );
+  if (!revision) {
+    if (hasPolicyPublicationDecisionInTx(tx, 'server', key))
+      uncertainApply('config-apply-orphan-decision');
+    return false;
+  }
+  if (!publication) uncertainApply('config-apply-publication');
+  const decision = readPermissionDecisionRowV1(
+    tx.get('SELECT * FROM permission_decisions WHERE decision_id=?', publication.decisionId)
+  );
+  const audit = readAuditEventRowV1(
+    tx.get('SELECT * FROM audit_events WHERE audit_event_id=?', revision.auditEventId)
+  );
+  const { candidate, decidingActor } = publication;
+  if (
+    decision.ownerScope !== 'server' ||
+    decision.result !== 'allow' ||
+    decision.action !== 'workspace.configure' ||
+    decision.policySnapshotId !== revision.predecessorRevisionId ||
+    optionalStringField(decision.resourceSummary, 'policyRevision') !== revision.contentDigest ||
+    optionalStringField(decision.contextSummary, 'targetGenerationDigest') !==
+      publication.targetGenerationDigest ||
+    decision.auditEventId !== audit.id ||
+    audit.permissionDecisionId !== decision.decisionId ||
+    audit.action !== 'policy.write' ||
+    audit.outcome !== 'succeeded' ||
+    audit.resource !== 'policy:server' ||
+    audit.workspaceId !== null ||
+    !isDeepStrictEqual(audit.actor, decidingActor) ||
+    optionalStringField(decision.contextSummary, 'requestKey') !== key ||
+    optionalStringField(decision.resourceSummary, 'candidateArtifactId') !==
+      (candidate?.artifactId ?? null)
+  )
+    uncertainApply('config-apply-policy-evidence');
+  if (!candidate) return false;
+  if (
+    decidingActor.kind !== 'user' ||
+    !isDeepStrictEqual(decision.mediation?.subject.actor, decidingActor) ||
+    decision.mediation?.proposalDigest !== candidate.contentDigest
+  )
+    uncertainApply('config-apply-decider');
+  if (decidingActor.id !== scope.actorId) return false;
+  const accepted = readInitialArtifactAcceptance(home, candidate.artifactId);
+  if (
+    candidate.artifactVersion !== 1 ||
+    !accepted ||
+    accepted.contentDigest !== candidate.contentDigest ||
+    !accepted.threadId ||
+    !accepted.turnId ||
+    accepted.record.artifact.origin.kind !== 'turn-output' ||
+    accepted.record.artifact.origin.threadId !== accepted.threadId ||
+    accepted.record.artifact.origin.turnId !== accepted.turnId
+  )
+    uncertainApply('config-apply-original-home');
+  return true;
+}
+
+/** Check both owners at inspection and under Core writer exclusion before either first effect. */
+export function assertConfigurationApplyIdentityInTx(
+  ctx: StorageReadContext,
+  scope: ApplyScope,
+  requestId: string,
+  action: ConfigApplyFinishInput['action']
+): void {
+  const { workspaceId, actorId } = scope;
+  const tx = ctx.workspaceViews?.get(workspaceId);
+  if (
+    !ctx.dataRoot ||
+    !tx ||
+    !ctx.tx.get(
+      `SELECT 1 FROM users u JOIN workspace_registry w ON w.workspace_id=u.personal_workspace_id
+     WHERE u.id=? AND u.status='active' AND u.kind IN ('human','local') AND w.owner_user_id=u.id
+       AND w.workspace_id=? AND w.status='active' AND w.lifecycle_state='active'`,
+      actorId,
+      workspaceId
+    )
+  )
+    uncertainApply('config-apply-personal-home');
+  const home = {
+    tx,
+    workspaceId,
+    workspaceRoot: resolveDataRootPath(ctx.dataRoot, 'workspaces', workspaceId),
+  };
+  if (
+    ctx.tx.get(
+      `SELECT 1 FROM audit_events WHERE request_id=? AND actor_json=? AND workspace_id IS NOT ?
+    AND action IN ('administration.configuration.apply.start','administration.configuration.apply') LIMIT 1`,
+      requestId,
+      JSON.stringify({ kind: 'user', id: actorId }),
+      workspaceId
+    )
+  )
+    uncertainApply('config-apply-changed-home');
+  const start = readConfigApplyStartAudit(ctx.tx, requestId, scope);
+  const finish = readConfigApplyFinishAudit(ctx.tx, requestId, scope);
+  if (
+    (start || finish) &&
+    (!start ||
+      !finish ||
+      start.resource !== finish.resource ||
+      start.outcome !== 'succeeded' ||
+      !['succeeded', 'failed'].includes(finish.outcome))
+  )
+    uncertainApply('config-apply-interrupted');
+  let policy: boolean;
+  try {
+    checkApplyReceipt(
+      ctx.tx,
+      configApplyCommand,
+      scope,
+      requestId,
+      'artifact',
+      finish?.outcomeArtifactId,
+      finish?.inputHash
+    );
+    if (finish) {
+      const outcome = readInitialArtifactAcceptance(home, finish.outcomeArtifactId);
+      if (
+        !outcome ||
+        outcome.record.artifact.origin.requestId !== requestId ||
+        !isDeepStrictEqual(outcome.record.version.actor, { kind: 'user', id: actorId })
+      )
+        uncertainApply('config-apply-outcome-link');
+    }
+    policy = hasPolicyApply(ctx, scope, requestId, home);
+  } catch (error) {
+    if (error instanceof StorageOperationRefusalError) throw error;
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'Policy', check: 'config-apply-history', stage: 'load' },
+      { cause: error }
+    );
+  }
+  if (policy && finish) uncertainApply('config-apply-two-outcomes');
+  if ((policy && action !== 'policy.write') || (finish && finish.action !== action))
+    throw new StorageOperationRefusalError('idempotency_key_conflict', {
+      owner: 'Policy',
+      check: 'config-apply-family',
+      stage: 'replay',
+    });
+}
+
+function authorizeConfigApply(
+  ctx: StorageReadContext,
+  input: ConfigApplyStartInput | ConfigApplyFinishInput
+) {
+  const grant = authorizeServerCaller(input.caller);
+  if (grant.allowed && (!('action' in input) || input.startAuditEventId === null)) {
+    assertConfigurationApplyIdentityInTx(
+      ctx,
+      input.scope,
+      input.requestId,
+      'action' in input ? input.action : configApplyCommand
+    );
+  }
+  return grant;
 }
 
 function optionalStringField(value: unknown, field: string): string | null {
@@ -1948,7 +2194,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
         readonly initialized: boolean;
         readonly headRevisionId: string | null;
         readonly contentDigest: string | null;
-        readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication' | null;
+        readonly origin: RevisionOrigin | null;
         readonly document: PolicyDocumentV1 | null;
         readonly shippedDefaultsApply: boolean;
         readonly writes: number;
@@ -2075,8 +2321,10 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       return { ...parsed.data, caller };
     },
     bindSubject: () => 'core',
-    authorize: (_ctx: StorageReadContext, payload: ConfigApplyStartInput) =>
-      authorizeServerCaller(payload.caller),
+    readsWorkspacesOf: (payload: ConfigApplyStartInput) => [
+      { workspaceId: payload.scope.workspaceId },
+    ],
+    authorize: authorizeConfigApply,
     validateOutput: (value: unknown) => ConfigApplyStartResultSchema.parse(value),
     answer: {
       requested: (_ctx: StorageReadContext, payload: ConfigApplyStartInput) =>
@@ -2142,12 +2390,13 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       return { ...parsed.data, caller };
     },
     bindSubject: () => 'core',
-    authorize: (_ctx: StorageReadContext, payload: ConfigApplyFinishInput) =>
-      authorizeServerCaller(payload.caller),
+    readsWorkspacesOf: (payload: ConfigApplyFinishInput) =>
+      payload.startAuditEventId === null ? [{ workspaceId: payload.scope.workspaceId }] : [],
+    authorize: authorizeConfigApply,
     validateOutput: (value: unknown) => ConfigApplyFinishResultSchema.parse(value),
     receipt: {
       mode: 'required',
-      commandName: 'administration.configuration.apply',
+      commandName: configApplyCommand,
       keyFromInput: (payload: ConfigApplyFinishInput) => ({
         requestId: payload.requestId,
         scope: payload.scope,
@@ -2155,8 +2404,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
         responseKind: 'artifact',
         responseId: payload.outcomeArtifactId,
       }),
-      authorizeReplay: (_ctx: StorageReadContext, payload: ConfigApplyFinishInput) =>
-        authorizeServerCaller(payload.caller),
+      authorizeReplay: authorizeConfigApply,
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ConfigApplyFinishInput,
@@ -2521,7 +2769,7 @@ export async function readActiveServerPolicyOffMain(
   readonly initialized: boolean;
   readonly headRevisionId: string | null;
   readonly contentDigest: string | null;
-  readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication' | null;
+  readonly origin: RevisionOrigin | null;
   readonly document: PolicyDocumentV1 | null;
   readonly shippedDefaultsApply: boolean;
   readonly writes: number;

@@ -25,10 +25,16 @@ import {
   ServerRuntimeConfigV1Schema,
   SubscriptionProviderIdSchema,
   UserPreferencesConfigV1Schema,
+  WorkspaceConfigSchema,
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
-import { readRetainedV1, TimestampSchema, writeRetainedV1 } from '@openkit/protocol';
+import {
+  readRetainedV1,
+  TimestampSchema,
+  WorkspaceIdSchema,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -64,6 +70,7 @@ import {
   StoredLightAppSnapshotV1Schema,
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import {
   ProviderSubscriptionAccountRecordError,
   readProviderSubscriptionAccountRecordFromDisk,
@@ -78,6 +85,8 @@ import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { coreDbPath, serverStoragePath, userDbPath } from '../storage/fs-layout.js';
 import { LIGHT_APP_DB_BASENAME, snapshotSqliteToPortableCopy } from '../storage/migrate.js';
+import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
+import { setControlWorkspaceNameForConversionInTx } from '../storage-operations/workspace.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { bootConfigPath, loadBootConfig } from './boot-config.js';
 import {
@@ -94,11 +103,16 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from './config-kind-descriptors.js';
-import { type ConfigSqlHandle, parseStrictConfigJsonc } from './config-spine-contract.js';
+import {
+  type ConfigSqlHandle,
+  deriveConfigInitialRevisionId,
+  parseStrictConfigJsonc,
+} from './config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   readConfigHeadIdInTx,
+  readConfigHeadInTx,
 } from './config-spine-sql.js';
 
 /** Required baseline layout marker proving an admitted v0.2.0 a1 Data Root (not pre-baseline). */
@@ -2158,152 +2172,358 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
   });
 
   // Step 4 & 6 (Workspaces W + Light App Snapshots A):
-  const workspacesDir = join(options.sourceRoot, 'workspaces');
-  if (existsSync(workspacesDir)) {
-    for (const workspaceId of readdirSync(workspacesDir)
-      .filter((id) => id.startsWith('ws_'))
-      .sort()) {
-      const srcWsDir = join(workspacesDir, workspaceId);
-      if (!statSync(srcWsDir).isDirectory()) continue;
-      const candWsDir = join(options.candidateRoot, 'workspaces', workspaceId);
-      mkdirSync(join(candWsDir, 'db'), { recursive: true });
-
-      const srcWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.sourceRoot, workspaceId);
-      const candWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.candidateRoot, workspaceId);
-      if (existsSync(srcWsDb) && !existsSync(candWsDb)) {
-        copyFileSync(srcWsDb, candWsDb);
+  // Collect and validate all retained Workspace IDs across Core storage workspace_registry and
+  // workspaces/ directories BEFORE any path resolution or candidate writes (S2 §5.4).
+  const registeredWorkspaceIds = new Set<string>();
+  options.sqlRunner.runInTransaction(candCoreDb, (tx) => {
+    const hasRegistry =
+      tx.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'workspace_registry'`
+      )?.ok === 1;
+    if (!hasRegistry) return;
+    for (const row of tx.all<{ readonly workspace_id: string }>(
+      `SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'`
+    )) {
+      const parsedId = WorkspaceIdSchema.safeParse(row.workspace_id);
+      if (!parsedId.success) {
+        throw new OperationError(
+          'recovery_required',
+          `Core storage workspace_registry contains an invalid Workspace ID (${JSON.stringify(row.workspace_id)}).`,
+          409
+        );
       }
-
-      options.sqlRunner.runInTransaction(candWsDb, (tx) => {
-        ensureConfigSpineSchema(tx, 'workspace');
-        ensureSupplyCatalogSchema(tx, 'workspace');
-
-        // W/config/workspace.jsonc -> workspace.settings/default
-        const legacyWsConfig = join(srcWsDir, 'config', 'workspace.jsonc');
-        if (existsSync(legacyWsConfig)) {
-          const raw = readJsoncFileStrict(legacyWsConfig);
-          const wsObj = (raw.workspace ?? {}) as Record<string, unknown>;
-          const wsPolicy = (wsObj.policy ?? {}) as Record<string, unknown>;
-          const settingsDoc = WorkspaceSettingsConfigV2Schema.parse({
-            schemaVersion: 2,
-            ...(wsObj.channels === 'off' ? { channels: 'off' } : {}),
-            ...(wsObj.defaultAgentId !== undefined ? { defaultAgentId: wsObj.defaultAgentId } : {}),
-            ...(wsPolicy.workDataCapture !== undefined
-              ? { workDataCapture: wsPolicy.workDataCapture }
-              : {}),
-            ...(wsObj.knowledgeMounts !== undefined
-              ? { knowledgeMounts: wsObj.knowledgeMounts }
-              : {}),
-            ...(wsObj.knowledgeMaintenance !== undefined
-              ? { knowledgeMaintenance: wsObj.knowledgeMaintenance }
-              : {}),
-            agents: Array.isArray(wsObj.agents) ? wsObj.agents : [],
-            internalRoles: Array.isArray(wsObj.internalRoles) ? wsObj.internalRoles : [],
-            ...(wsObj.assistant !== undefined ? { assistant: wsObj.assistant } : {}),
-            roots: Array.isArray(wsObj.roots) ? wsObj.roots : [],
-          });
-          const key = {
-            scopeKind: 'workspace' as const,
-            ownerId: workspaceId,
-            kind: 'workspace.settings' as const,
-            instanceId: 'default',
-          };
-          if (!readConfigHeadIdInTx(tx, key)) {
-            initializeConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
-              key,
-              origin: 'admitted-import',
-              document: settingsDoc,
-              auditEventId: options.conversionAuditEventId,
-              publishedAt: options.convertedAt,
-              targetGeneration: deploymentId,
-              reason: 'One-time a1 conversion from workspace.jsonc',
-            });
-          }
-          retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/workspace.jsonc`);
-        }
-
-        // W/config/data-sources.jsonc -> workspace.data-sources/default (preserves displayName!)
-        const legacySources = join(srcWsDir, 'config', 'data-sources.jsonc');
-        if (existsSync(legacySources)) {
-          const raw = readJsoncFileStrict(legacySources);
-          const converted = WorkspaceDataSourcesConfigV2Schema.parse(
-            convertLegacyDataSourcesToV2(raw)
-          );
-          const key = {
-            scopeKind: 'workspace' as const,
-            ownerId: workspaceId,
-            kind: 'workspace.data-sources' as const,
-            instanceId: 'default',
-          };
-          if (!readConfigHeadIdInTx(tx, key)) {
-            initializeConfigRevisionInTx(tx, workspaceDataSourcesKindDescriptor, {
-              key,
-              origin: 'admitted-import',
-              document: converted,
-              auditEventId: options.conversionAuditEventId,
-              publishedAt: options.convertedAt,
-              targetGeneration: deploymentId,
-              reason: 'One-time a1 conversion from data-sources.jsonc',
-            });
-          }
-          retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/data-sources.jsonc`);
-        }
-
-        // W/catalog/catalog.json -> supply.catalog/default + operational supply_payload_state + skill_candidates
-        const convertedWorkspaceSupply = convertLegacySupplyCatalogInTx({
-          tx,
-          owner: { kind: 'workspace', workspaceId },
-          sourceCatalogRoot: join(srcWsDir, 'catalog'),
-          candidateCatalogRoot: join(candWsDir, 'catalog'),
-          targetGeneration: deploymentId,
-          conversionAuditEventId: options.conversionAuditEventId,
-          convertedAt: options.convertedAt,
-        });
-        if (convertedWorkspaceSupply.converted && convertedWorkspaceSupply.retiredRelativePath) {
-          retiredObsoleteFiles.push(convertedWorkspaceSupply.retiredRelativePath);
-        }
-      });
-
-      // Populated Light Apps (S2 §§5.4–5.5, R1 #4, A-GEN-20/21): automatic pre-change snapshot,
-      // live DB + historic snapshot conversion, reseal under same IDs, and real rollback verification.
-      const lightAppsDir = join(srcWsDir, 'light-apps');
-      if (existsSync(lightAppsDir)) {
-        for (const appId of readdirSync(lightAppsDir).sort()) {
-          const srcAppDir = join(lightAppsDir, appId);
-          if (!statSync(srcAppDir).isDirectory()) continue;
-          if (!appConverter) {
-            throw new OperationError(
-              'missing_app_converter',
-              `Refusing a1 conversion for Light App "${appId}": convertLightAppSqlite is required.`,
-              409
-            );
-          }
-          const { appProof, snapshotProofs } = convertAndResealLightApp({
-            workspaceId,
-            appId,
-            sourceAppDir: srcAppDir,
-            candidateAppDir: join(candWsDir, 'light-apps', appId),
-            recoveryOriginalsAppDir: join(
-              options.recoveryCopyRoot,
-              'workspaces',
-              workspaceId,
-              'light-apps',
-              appId
-            ),
-            convertedAt: options.convertedAt,
-            targetKernelFormatVersion:
-              options.targetAppKernelFormatVersion ?? LIGHT_APP_KERNEL_FORMAT_VERSION,
-            publishPreChangeAppSnapshot: options.publishPreChangeAppSnapshot,
-            convertLightAppSqlite: appConverter,
-            verifyConvertedSnapshotRollback: options.verifyConvertedSnapshotRollback,
-          });
-          convertedLightApps.push(appProof);
-          resealedAppSnapshots.push(...snapshotProofs);
-        }
-      }
-
-      convertedWorkspaceIds.push(workspaceId);
+      registeredWorkspaceIds.add(parsedId.data);
     }
+  });
+  const workspacesDir = join(options.sourceRoot, 'workspaces');
+  const workspaceIds = new Set<string>(registeredWorkspaceIds);
+  if (existsSync(workspacesDir)) {
+    for (const entry of readdirSync(workspacesDir).filter((id) => id.startsWith('ws_'))) {
+      const parsedId = WorkspaceIdSchema.safeParse(entry);
+      if (!parsedId.success) {
+        throw new OperationError(
+          'recovery_required',
+          `Source workspaces directory contains an invalid Workspace ID entry (${JSON.stringify(entry)}).`,
+          409
+        );
+      }
+      const entryPath = join(workspacesDir, parsedId.data);
+      const entryStat = lstatSync(entryPath);
+      if (entryStat.isSymbolicLink()) {
+        throw new OperationError(
+          'recovery_required',
+          `Source workspaces directory contains a symbolic link Workspace entry (${parsedId.data}).`,
+          409
+        );
+      }
+      if (entryStat.isDirectory()) {
+        workspaceIds.add(parsedId.data);
+      }
+    }
+  }
+  for (const workspaceId of [...workspaceIds].sort()) {
+    const srcWsDir = join(workspacesDir, workspaceId);
+    if (!existsSync(srcWsDir) || !lstatSync(srcWsDir).isDirectory()) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} is registered in Core storage but missing its source directory.`,
+        409
+      );
+    }
+    const legacyWsConfig = join(srcWsDir, 'config', 'workspace.jsonc');
+    if (!existsSync(legacyWsConfig)) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} is missing config/workspace.jsonc for stopped name and settings conversion.`,
+        409
+      );
+    }
+    // Single frozen read of config/workspace.jsonc for BOTH schema validation and projection (S2 §5.4 step 2).
+    let rawWsConfig: Record<string, unknown>;
+    let parsedWsConfig: ReturnType<typeof WorkspaceConfigSchema.parse>;
+    try {
+      rawWsConfig = readJsoncFileStrict(legacyWsConfig);
+      parsedWsConfig = WorkspaceConfigSchema.parse(rawWsConfig);
+    } catch (cause) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} has an invalid config/workspace.jsonc during stopped conversion.`,
+        409,
+        { cause }
+      );
+    }
+    const sourceWorkspaceName = parsedWsConfig.workspace.name.trim();
+    if (sourceWorkspaceName.length === 0) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} config/workspace.jsonc has an empty workspace name.`,
+        409
+      );
+    }
+
+    const candWsDir = join(options.candidateRoot, 'workspaces', workspaceId);
+    mkdirSync(join(candWsDir, 'db'), { recursive: true });
+
+    const srcWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.sourceRoot, workspaceId);
+    if (!existsSync(srcWsDb)) {
+      throw new OperationError(
+        'recovery_required',
+        `Retained Workspace ${workspaceId} is missing its Workspace SQLite database for stopped conversion.`,
+        409
+      );
+    }
+    const candWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.candidateRoot, workspaceId);
+    const candidateDbExisted = existsSync(candWsDb);
+    if (!candidateDbExisted) {
+      copyFileSync(srcWsDb, candWsDb);
+    }
+
+    options.sqlRunner.runInTransaction(candWsDb, (tx) => {
+      ensureConfigSpineSchema(tx, 'workspace');
+      ensureSupplyCatalogSchema(tx, 'workspace');
+
+      // W/config/workspace.jsonc -> workspace.settings/default + validated name in control_workspaces
+      // atomically inside the SAME candidate Workspace transaction using the single frozen read.
+      const wsObj = (rawWsConfig.workspace ?? {}) as Record<string, unknown>;
+      const wsPolicy = (wsObj.policy ?? {}) as Record<string, unknown>;
+      const settingsDoc = WorkspaceSettingsConfigV2Schema.parse({
+        schemaVersion: 2,
+        ...(wsObj.channels === 'off' ? { channels: 'off' } : {}),
+        ...(wsObj.defaultAgentId !== undefined ? { defaultAgentId: wsObj.defaultAgentId } : {}),
+        ...(wsPolicy.workDataCapture !== undefined
+          ? { workDataCapture: wsPolicy.workDataCapture }
+          : {}),
+        ...(wsObj.knowledgeMounts !== undefined ? { knowledgeMounts: wsObj.knowledgeMounts } : {}),
+        ...(wsObj.knowledgeMaintenance !== undefined
+          ? { knowledgeMaintenance: wsObj.knowledgeMaintenance }
+          : {}),
+        agents: Array.isArray(wsObj.agents) ? wsObj.agents : [],
+        internalRoles: Array.isArray(wsObj.internalRoles) ? wsObj.internalRoles : [],
+        ...(wsObj.assistant !== undefined ? { assistant: wsObj.assistant } : {}),
+        roots: Array.isArray(wsObj.roots) ? wsObj.roots : [],
+      });
+      const expectedSettingsDigest =
+        workspaceSettingsKindDescriptor.computeDocumentDigest(settingsDoc);
+      const key = {
+        scopeKind: 'workspace' as const,
+        ownerId: workspaceId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+
+      // Guard BEFORE writing: validate candidate control_workspaces and read any pre-existing
+      // workspace.settings/default head/history before mutating either settings or name.
+      const existingSettingsHead = readConfigHeadInTx(tx, workspaceSettingsKindDescriptor, key);
+      const existingSettingsRevCount =
+        tx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count FROM config_revisions
+           WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`,
+          workspaceId
+        )?.count ?? 0;
+
+      const controlRow = tx.get<{
+        readonly id: string;
+        readonly schemaVersion: unknown;
+        readonly record_json: string;
+      }>(
+        `SELECT id, schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?`,
+        workspaceId
+      );
+      if (!controlRow || controlRow.id !== workspaceId) {
+        throw new OperationError(
+          'recovery_required',
+          `Workspace ${workspaceId} control_workspaces row is missing or mismatched during conversion.`,
+          409
+        );
+      }
+      let parsedExistingControl: ReturnType<typeof StoredWorkspaceV1Schema.parse>;
+      try {
+        parsedExistingControl = readRetainedV1(controlRow, () =>
+          StoredWorkspaceV1Schema.parse(JSON.parse(controlRow.record_json))
+        );
+      } catch (cause) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} has corrupt control_workspaces during stopped conversion.`,
+          409,
+          { cause }
+        );
+      }
+      if (parsedExistingControl.id !== workspaceId) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} control_workspaces record id ${parsedExistingControl.id} does not match expected owner.`,
+          409
+        );
+      }
+      // On a reused candidate database (or any database that already carries workspace.settings
+      // state), a conflicting pre-existing control_workspaces name must be refused before either
+      // branch initializes settings or writes the name. On a fresh pre-S2 source copy with zero
+      // settings state, workspace.jsonc is authoritative over any stale legacy row name.
+      if (
+        (candidateDbExisted || existingSettingsHead !== null || existingSettingsRevCount > 0) &&
+        parsedExistingControl.name !== undefined &&
+        parsedExistingControl.name.trim() !== sourceWorkspaceName
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} has conflicting pre-existing control_workspaces name; refusing to overwrite.`,
+          409
+        );
+      }
+
+      // Guard BEFORE writing: refuse pre-existing conflicting settings head or revision history
+      // without overwriting; accept only the sole matching initial admitted-import revision
+      // verified against the actual initializer (preserving its revision identity on resume).
+      if (existingSettingsHead !== null || existingSettingsRevCount > 0) {
+        const expectedInitialRevisionId =
+          existingSettingsHead && existingSettingsHead.auditEventId.length > 0
+            ? deriveConfigInitialRevisionId({
+                key,
+                origin: 'admitted-import',
+                targetGeneration: deploymentId,
+                documentVersion: workspaceSettingsKindDescriptor.documentVersion,
+                documentDigest: expectedSettingsDigest,
+                auditEventId: existingSettingsHead.auditEventId,
+              })
+            : null;
+        if (
+          !existingSettingsHead ||
+          existingSettingsRevCount !== 1 ||
+          existingSettingsHead.predecessorId !== null ||
+          existingSettingsHead.removed ||
+          existingSettingsHead.key.scopeKind !== key.scopeKind ||
+          existingSettingsHead.key.ownerId !== key.ownerId ||
+          existingSettingsHead.key.kind !== key.kind ||
+          existingSettingsHead.key.instanceId !== key.instanceId ||
+          existingSettingsHead.origin !== 'admitted-import' ||
+          existingSettingsHead.documentDigest !== expectedSettingsDigest ||
+          existingSettingsHead.documentVersion !==
+            workspaceSettingsKindDescriptor.documentVersion ||
+          existingSettingsHead.targetGeneration !== deploymentId ||
+          existingSettingsHead.proposer !== null ||
+          existingSettingsHead.decisionId !== null ||
+          existingSettingsHead.requestKey !== null ||
+          expectedInitialRevisionId === null ||
+          existingSettingsHead.revisionId !== expectedInitialRevisionId
+        ) {
+          throw new OperationError(
+            'recovery_required',
+            `Retained Workspace ${workspaceId} has pre-existing conflicting workspace.settings/default state; refusing to overwrite.`,
+            409
+          );
+        }
+      } else {
+        initializeConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
+          key,
+          origin: 'admitted-import',
+          document: settingsDoc,
+          auditEventId: options.conversionAuditEventId,
+          publishedAt: options.convertedAt,
+          targetGeneration: deploymentId,
+          reason: 'One-time a1 conversion from workspace.jsonc',
+        });
+      }
+
+      // Single-owner control_workspaces write (check-storage-path single writer invariant).
+      setControlWorkspaceNameForConversionInTx(tx, workspaceId, sourceWorkspaceName);
+
+      // Verify converted identity via M1's single-owner reader BEFORE retiring workspace.jsonc.
+      const verifiedIdentity = readWorkspaceIdentityInTx(tx, workspaceId);
+      if (
+        !verifiedIdentity ||
+        verifiedIdentity.storageOwner !== 's2-sqlite' ||
+        verifiedIdentity.name !== sourceWorkspaceName
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} failed post-conversion identity verification.`,
+          409
+        );
+      }
+      retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/workspace.jsonc`);
+
+      // W/config/data-sources.jsonc -> workspace.data-sources/default (preserves displayName!)
+      const legacySources = join(srcWsDir, 'config', 'data-sources.jsonc');
+      if (existsSync(legacySources)) {
+        const srcRaw = readJsoncFileStrict(legacySources);
+        const converted = WorkspaceDataSourcesConfigV2Schema.parse(
+          convertLegacyDataSourcesToV2(srcRaw)
+        );
+        const dsKey = {
+          scopeKind: 'workspace' as const,
+          ownerId: workspaceId,
+          kind: 'workspace.data-sources' as const,
+          instanceId: 'default',
+        };
+        if (!readConfigHeadIdInTx(tx, dsKey)) {
+          initializeConfigRevisionInTx(tx, workspaceDataSourcesKindDescriptor, {
+            key: dsKey,
+            origin: 'admitted-import',
+            document: converted,
+            auditEventId: options.conversionAuditEventId,
+            publishedAt: options.convertedAt,
+            targetGeneration: deploymentId,
+            reason: 'One-time a1 conversion from data-sources.jsonc',
+          });
+        }
+        retiredObsoleteFiles.push(`workspaces/${workspaceId}/config/data-sources.jsonc`);
+      }
+
+      // W/catalog/catalog.json -> supply.catalog/default + operational supply_payload_state + skill_candidates
+      const convertedWorkspaceSupply = convertLegacySupplyCatalogInTx({
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        sourceCatalogRoot: join(srcWsDir, 'catalog'),
+        candidateCatalogRoot: join(candWsDir, 'catalog'),
+        targetGeneration: deploymentId,
+        conversionAuditEventId: options.conversionAuditEventId,
+        convertedAt: options.convertedAt,
+      });
+      if (convertedWorkspaceSupply.converted && convertedWorkspaceSupply.retiredRelativePath) {
+        retiredObsoleteFiles.push(convertedWorkspaceSupply.retiredRelativePath);
+      }
+    });
+
+    // Populated Light Apps (S2 §§5.4–5.5, R1 #4, A-GEN-20/21): automatic pre-change snapshot,
+    // live DB + historic snapshot conversion, reseal under same IDs, and real rollback verification.
+    const lightAppsDir = join(srcWsDir, 'light-apps');
+    if (existsSync(lightAppsDir)) {
+      for (const appId of readdirSync(lightAppsDir).sort()) {
+        const srcAppDir = join(lightAppsDir, appId);
+        if (!statSync(srcAppDir).isDirectory()) continue;
+        if (!appConverter) {
+          throw new OperationError(
+            'missing_app_converter',
+            `Refusing a1 conversion for Light App "${appId}": convertLightAppSqlite is required.`,
+            409
+          );
+        }
+        const { appProof, snapshotProofs } = convertAndResealLightApp({
+          workspaceId,
+          appId,
+          sourceAppDir: srcAppDir,
+          candidateAppDir: join(candWsDir, 'light-apps', appId),
+          recoveryOriginalsAppDir: join(
+            options.recoveryCopyRoot,
+            'workspaces',
+            workspaceId,
+            'light-apps',
+            appId
+          ),
+          convertedAt: options.convertedAt,
+          targetKernelFormatVersion:
+            options.targetAppKernelFormatVersion ?? LIGHT_APP_KERNEL_FORMAT_VERSION,
+          publishPreChangeAppSnapshot: options.publishPreChangeAppSnapshot,
+          convertLightAppSqlite: appConverter,
+          verifyConvertedSnapshotRollback: options.verifyConvertedSnapshotRollback,
+        });
+        convertedLightApps.push(appProof);
+        resealedAppSnapshots.push(...snapshotProofs);
+      }
+    }
+
+    convertedWorkspaceIds.push(workspaceId);
   }
 
   // Step 4 & 6 (Users U):

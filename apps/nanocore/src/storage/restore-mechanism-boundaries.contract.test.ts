@@ -12,6 +12,7 @@ import {
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
 import { gatewayCopy } from '../capability/gateway-copy.js';
+import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   activateWorkPolicyStatementInTx,
   commitPolicyConsumptionEdgesInTx,
@@ -514,6 +515,12 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
           nowIso,
           nowIso
         );
+        const beforeBackup = inspectWorkPolicyStatementHistoryInTx(tx, grantId);
+        expect(beforeBackup?.useCount).toBe(1);
+        expect(beforeBackup?.closure).toBeNull();
+        expect(
+          db.prepare('SELECT grant_id FROM scoped_policy_grants WHERE grant_id = ?').get(grantId)
+        ).toEqual({ grant_id: grantId });
       } finally {
         db.close();
       }
@@ -671,7 +678,8 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
     expect(missingTableRun.output).toContain(`workspace:${workspaceId}`);
     expect(missingTableRun.output).toContain('required table capability_calls is missing');
 
-    // 4. --replaces none restores cleanly while verifying backup consumption integrity.
+    // 4. --replaces none restores cleanly while closing captured live work allow grants with
+    //    authority_lost and a linked system Audit because replaced continuity is unknown.
     const noneTarget = join(await fixtureRoot(), 's3-none-target');
     const noneRun = await runRestoreCommand(
       '--backup-root',
@@ -687,7 +695,32 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
       try {
         const history = inspectWorkPolicyStatementHistoryInTx(wrapTx(db), grantId);
         expect(history?.useCount).toBe(1);
-        expect(history?.closure).toBeNull();
+        expect(history?.closure).toMatchObject({
+          grantId,
+          cause: 'authority_lost',
+          actorKind: 'system',
+          actorId: 'openkit-restore',
+          responsibleUserId: null,
+        });
+        const closureAuditId = history?.closure?.auditEventId;
+        expect(closureAuditId).toBeTruthy();
+        const closureAuditRow = db
+          .prepare('SELECT * FROM audit_events WHERE audit_event_id = ?')
+          .get(closureAuditId) as Record<string, unknown> | undefined;
+        expect(closureAuditRow).toBeDefined();
+        expect(readAuditEventRowV1(closureAuditRow!)).toMatchObject({
+          id: closureAuditId,
+          category: 'system',
+          action: 'policy.work-grant.restore-close',
+          actor: { kind: 'system', id: 'openkit-restore', responsibleUserId: null },
+          workspaceId,
+          resource: `workspace:${workspaceId}`,
+          outcome: 'succeeded',
+          permissionDecisionId: null,
+        });
+        expect(
+          db.prepare('SELECT 1 FROM scoped_policy_grants WHERE grant_id = ?').get(grantId)
+        ).toBeUndefined();
         expect(
           db.prepare('SELECT call_id FROM capability_calls WHERE call_id = ?').get(callBefore)
         ).toEqual({ call_id: callBefore });
@@ -759,6 +792,7 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
             channelsBlocked: false,
             ownerUserId: userId,
             now,
+            targetGeneration: '1', // First standalone in-memory generation.
             restoredBy: { userId, requestId: randomUUID() },
             interruptedTurnIds: [],
           });

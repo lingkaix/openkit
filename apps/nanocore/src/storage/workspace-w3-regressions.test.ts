@@ -22,7 +22,6 @@ import { Readable } from 'node:stream';
 import { zstdDecompressSync } from 'node:zlib';
 import {
   AgentEnvironmentPackageSchema,
-  parseWorkspaceMcpServerCatalog,
   redactAgentEnvironmentPackageSnapshot,
 } from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
@@ -32,12 +31,20 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
+import { verifySkillSnapshotAt } from '../catalog/resource-catalog.js';
+import { readSupplyCatalogDocumentInTx } from '../catalog/supply-catalog-sql.js';
 import {
-  importWorkspaceSkill,
-  readWorkspaceResourceCatalog,
-  replaceWorkspaceEffectiveMcpCatalog,
-} from '../catalog/resource-catalog.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+  createMcpOffMain,
+  importSkillOffMain,
+  readWorkspaceCatalogOffMain,
+  updateMcpBindingOffMain,
+} from '../catalog/supply-storage.js';
+import {
+  hydrateRuntimeConfigFromS2Storage,
+  refreshRestoredWorkspaceConfigFromS2Storage,
+} from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
@@ -56,6 +63,7 @@ import {
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -87,7 +95,10 @@ import {
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
-import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
+import {
+  admittedServerPolicyWithHead,
+  readRestoreServerAuthority,
+} from '../workspace/workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   downloadWorkspaceBackupOffMain,
@@ -110,12 +121,39 @@ import {
   workspaceRestoreSlotDir,
 } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
-import { applyMigrations } from './migrate.js';
+import {
+  applyMigrations,
+  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+  withReadOnlyTxInWorker,
+} from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS, type UserStorageCaller } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
+
+/** Read the sealed copy independently and check every retained Skill against its digest. */
+function backupCatalog(root: string, workspaceId: string) {
+  const catalog = withReadOnlyTxInWorker(join(root, PORTABLE_WORKSPACE_DB_RELATIVE_PATH), (tx) =>
+    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
+  );
+  for (const version of catalog.skills.versions) {
+    if (version.contentState === 'retained')
+      verifySkillSnapshotAt(join(root, 'catalog'), version, true);
+  }
+  return catalog;
+}
+
+async function loadWorkspaceRuntime(dataRoot: string) {
+  const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
+  const manager = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot: startup.initialSnapshot,
+    s2ConfigActive: startup.s2ConfigActive,
+  });
+  await hydrateRuntimeConfigFromS2Storage(dataRoot, manager);
+  return manager;
+}
 
 function createTestRoot(): {
   readonly dataRoot: string;
@@ -123,7 +161,7 @@ function createTestRoot(): {
 } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-w3-reg-'));
   tempRoots.push(dataRoot, `${dataRoot}.backups`);
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   controlStoreFor(core.sqlite).write((tx) =>
@@ -413,15 +451,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const workspaceId = created.id;
     const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
 
-    // A2: seed valid catalog/catalog.json rev 1 via real Skill import, evidence, and runtime launch files.
-    const skillV1 = importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
-      activate: true,
-      displayName: 'Alpha Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T01:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    // A2: publish the first Skill revision, then seed evidence and runtime launch files.
+    const { value: skillV1 } = await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId,
+        activate: true,
+        displayName: 'Alpha Skill',
+        expectedRevision: 0,
+      },
       tree: [
         {
           kind: 'file',
@@ -432,7 +472,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       ],
     });
-    const catalogRev1Text = readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8');
+    const catalogRev1 = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, admin);
+    expect(catalogRev1.revision).toBe(1);
+    expect(catalogRev1.skills.versions).toContainEqual(
+      expect.objectContaining({
+        entryId: skillV1.version.entryId,
+        digest: skillV1.version.digest,
+        contentState: 'retained',
+      })
+    );
     mkdirSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1'), { recursive: true });
     mkdirSync(join(workspaceRoot, 'runtime', 'launches'), { recursive: true });
     writeFileSync(
@@ -529,32 +577,21 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         createdAt: new Date().toISOString(),
       });
     });
-    expect(
-      existsSync(
-        join(
-          dataRoot,
-          'server',
-          'backups',
-          'workspaces',
-          workspaceId,
-          backupId,
-          'catalog',
-          'catalog.json'
-        )
-      )
-    ).toBe(true);
+    const backupDir = join(dataRoot, 'server', 'backups', 'workspaces', workspaceId, backupId);
+    expect(backupCatalog(backupDir, workspaceId)).toEqual(catalogRev1);
 
     // Advance catalog to rev 2 via real Skill update, revoke the invitation, and end the Turn cleanly.
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
-      id: skillV1.version.entryId,
-      baseDigest: skillV1.version.digest,
-      activate: true,
-      displayName: 'Alpha Skill',
-      expectedRevision: skillV1.catalog.revision,
-      createdAt: '2026-12-22T01:05:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId,
+        id: skillV1.version.entryId,
+        activate: true,
+        displayName: 'Alpha Skill',
+        expectedRevision: skillV1.revision,
+      },
       tree: [
         {
           kind: 'file',
@@ -608,12 +645,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
 
     // A2: catalog reverted to rev 1 (and evidence/runtime preserved).
-    expect(readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8')).toBe(
-      catalogRev1Text
-    );
-    expect(readWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(
-      skillV1.catalog.revision
-    );
+    const restoredCatalog = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, admin);
+    expect(restoredCatalog).toEqual(catalogRev1);
+    expect(restoredCatalog.revision).toBe(skillV1.revision);
+    expect(backupCatalog(backupDir, workspaceId)).toEqual(catalogRev1);
     expect(
       readFileSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1', 'events.jsonl'), 'utf8')
     ).toBe('{"ok":true}\n');
@@ -720,6 +755,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked', status: 409 });
 
+    const heldServerPolicy = await admittedServerPolicyWithHead(dataRoot);
+    expect(heldServerPolicy.headRevisionId).not.toBeNull();
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: admin,
@@ -734,6 +771,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           sourceManifestDigest: heldBackup.capture!.manifestDigest,
           preservationBackupId: allocateEntityId('wsbak'),
           preservationManifestDigest: heldBackup.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: heldServerPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
         },
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
@@ -779,14 +821,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const cleanWorkspaceId = cleanWs.id;
     const cleanRoot = join(dataRoot, 'workspaces', cleanWorkspaceId);
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: cleanWorkspaceId,
-      activate: true,
-      displayName: 'Delete Backup Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T01:10:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId: cleanWorkspaceId,
+        activate: true,
+        displayName: 'Delete Backup Skill',
+        expectedRevision: 0,
+      },
       tree: [
         {
           kind: 'file',
@@ -797,7 +841,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       ],
     });
-    const cleanCatalogText = readFileSync(join(cleanRoot, 'catalog', 'catalog.json'), 'utf8');
+    const cleanCatalog = await readWorkspaceCatalogOffMain(dataRoot, cleanWorkspaceId, admin);
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       requestId: randomUUID(),
@@ -849,7 +893,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(deleted.phase).toBe('cleaned');
     expect(existsSync(cleanRoot)).toBe(false);
 
-    // A2: final recovery backup contains catalog/catalog.json.
+    // A2: the final recovery backup contains the selected catalog and its retained Skill.
     const finalBackupDir = join(
       dataRoot,
       'server',
@@ -858,9 +902,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       cleanWorkspaceId,
       deleted.recoveryBackupId
     );
-    expect(readFileSync(join(finalBackupDir, 'catalog', 'catalog.json'), 'utf8')).toBe(
-      cleanCatalogText
-    );
+    expect(backupCatalog(finalBackupDir, cleanWorkspaceId)).toEqual(cleanCatalog);
     const seal = JSON.parse(readFileSync(join(finalBackupDir, 'seal.json'), 'utf8')) as {
       readonly manifestDigest: string;
     };
@@ -1904,20 +1946,45 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       const reqId = randomUUID();
       const presId = allocateEntityId('wsbak');
-      const w7 = await freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
-        caller: admin,
-        actor,
-        start: {
-          dataRoot,
+      const restoreCommand = {
+        workspaceId: ws.id,
+        backupId: bakId,
+        acknowledgeLostSafety: true as const,
+      };
+      const w7 = await freshClient.withWorkspaceFreeze(ws.id, async (withinFreeze) => {
+        const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+          caller: CORE_CALLER,
           workspaceId: ws.id,
-          expectedRegistryRevision: pre.record.registryRevision,
-          requestId: reqId,
-          backupId: bakId,
-          acknowledgeLostSafety: true,
-          sourceManifestDigest: cap.capture!.manifestDigest,
-          preservationBackupId: presId,
-          preservationManifestDigest: cap.capture!.manifestDigest,
-        },
+          backupId: presId,
+          purpose: 'preservation',
+          requestBinding: {
+            command: 'workspace.backup-restore',
+            requestId: reqId,
+            actorId: admin.userId,
+            inputHash: sha256CanonicalJson(restoreCommand),
+          },
+          withinFreeze,
+        });
+        const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+        expect(serverPolicy.headRevisionId).not.toBeNull();
+        return freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+          caller: admin,
+          actor,
+          start: {
+            ...restoreCommand,
+            dataRoot,
+            expectedRegistryRevision: pre.record.registryRevision,
+            requestId: reqId,
+            sourceManifestDigest: cap.capture!.manifestDigest,
+            preservationBackupId: presId,
+            preservationManifestDigest: preservation.capture!.manifestDigest,
+            expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+            serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+              { finite: [], writes: [] },
+              { removed: [], blocked: [] }
+            ),
+          },
+        });
       });
       const w7Rev = w7.value.registryRevision;
       const { record, serverUsers } = await freshClient.read(
@@ -2183,14 +2250,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'A1 Skill Closure',
     });
-    const imported = importWorkspaceSkill({
-      dataRoot,
-      workspaceId: skillWs.id,
-      activate: true,
-      displayName: 'Review Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T02:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    const { value: imported } = await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId: skillWs.id,
+        activate: true,
+        displayName: 'Review Skill',
+        expectedRevision: 0,
+      },
       tree: [
         {
           kind: 'file',
@@ -2201,6 +2270,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       ],
     });
+    const skillCatalog = await readWorkspaceCatalogOffMain(dataRoot, skillWs.id, admin);
+    expect(skillCatalog.skills.versions).toContainEqual(
+      expect.objectContaining({
+        entryId: imported.version.entryId,
+        digest: imported.version.digest,
+        contentState: 'retained',
+      })
+    );
     const digestHex = imported.version.digest.slice('sha256:'.length);
     const skillMdRel = `catalog/skill-snapshots/${imported.version.entryId}/${digestHex}/SKILL.md`;
     const skillMdAbs = join(dataRoot, 'workspaces', skillWs.id, ...skillMdRel.split('/'));
@@ -2653,41 +2730,50 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       name: 'Restore Config Off-Main',
     });
     // Write a valid Workspace MCP server catalog with two enabled HTTP servers before backup.
-    replaceWorkspaceEffectiveMcpCatalog({
-      dataRoot,
-      workspaceId: ws.id,
-      catalog: parseWorkspaceMcpServerCatalog({
-        schemaVersion: 1,
-        servers: [
-          {
-            id: 'mcp-echo',
-            enabled: true,
-            allowedTools: ['echo'],
-            credentialBindings: [],
-            componentVersionDigest: `sha256:${'1'.repeat(64)}`,
-            bindingRevision: 1,
-            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-            schemaPolicy: 'tracking',
-            timeoutMs: 30_000,
-            transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
-          },
-          {
-            id: 'mcp-beta',
-            enabled: true,
-            allowedTools: ['beta'],
-            credentialBindings: [],
-            componentVersionDigest: `sha256:${'2'.repeat(64)}`,
-            bindingRevision: 1,
-            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-            schemaPolicy: 'tracking',
-            timeoutMs: 30_000,
-            transport: { kind: 'http', endpoint: 'https://beta.example.test/mcp', headers: {} },
-          },
-        ],
-      }),
-    });
-    const catalogPath = join(workspaceLiveDir(dataRoot, ws.id), 'catalog', 'catalog.json');
-    const backedUpCatalogBytes = readFileSync(catalogPath, 'utf8');
+    const sender = { actor: { kind: 'user' as const, id: adminId } };
+    let expectedRevision = 0;
+    for (const [id, tool, endpoint] of [
+      ['mcp-echo', 'echo', 'https://echo.example.test/mcp'],
+      ['mcp-beta', 'beta', 'https://beta.example.test/mcp'],
+    ] as const) {
+      const { value: created } = await createMcpOffMain(dataRoot, {
+        caller: admin,
+        sender,
+        command: {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          id,
+          displayName: id,
+          expectedRevision,
+          allowedTools: [tool],
+          declaration: { kind: 'http', endpoint, headers: {} },
+        },
+      });
+      const { value: enabled } = await updateMcpBindingOffMain(dataRoot, {
+        caller: admin,
+        sender,
+        reviewPolicy: readSupplyPolicy,
+        command: {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          mcpId: id,
+          expectedRevision: created.revision,
+          bindingRevision: 1,
+          allowedTools: [tool],
+          enabled: true,
+          schemaPolicy: 'tracking',
+          timeoutMs: 30_000,
+        },
+      });
+      expectedRevision = enabled.revision;
+    }
+    const backedUpCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    expect(
+      backedUpCatalog.mcp.bindings
+        .filter((b) => b.enabled)
+        .map((b) => b.entryId)
+        .sort()
+    ).toEqual(['mcp-beta', 'mcp-echo']);
 
     const bakId = allocateEntityId('wsbak');
     await captureWorkspaceBackupOffMain(dataRoot, {
@@ -2697,7 +2783,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       purpose: 'backup',
       requestId: randomUUID(),
     });
-    const configManager = createRuntimeConfigManager({ dataRoot });
+    const backupRoot = join(dataRoot, 'server', 'backups', 'workspaces', ws.id, bakId);
+    const backupDb = join(backupRoot, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+    const backupDigest = sha256Hex(readFileSync(backupDb));
+    expect(backupCatalog(backupRoot, ws.id)).toEqual(backedUpCatalog);
+    const configManager = await loadWorkspaceRuntime(dataRoot);
     expect(
       configManager
         .current()
@@ -2705,7 +2795,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
     ).toBe(true);
 
-    // Part 1: Normal restore uses pre-read off-Main files and disables restored MCP execution.
+    // Part 1: restore reads the selected configuration off Main and disables both servers.
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       caller: admin,
@@ -2721,30 +2811,20 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         backupId: bakId,
       })),
       requestId: randomUUID(),
-      reloadRecoveredWorkspace: (id, configFiles) => {
-        configManager.reloadRecoveredWorkspaceFromFiles(id, configFiles, () => undefined);
+      reloadRecoveredWorkspace: (id, loaded) => {
+        configManager.reloadRecoveredWorkspaceFromSql(id, loaded, () => undefined);
       },
     });
     expect(restored.disposition).toBe('restored');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
     // The backup stays as it is. The restore keeps every declaration and switches the servers off.
-    const backupCatalogPath = join(
-      dataRoot,
-      'server',
-      'backups',
-      'workspaces',
-      ws.id,
-      bakId,
-      'catalog',
-      'catalog.json'
-    );
-    expect(readFileSync(backupCatalogPath, 'utf8')).toBe(backedUpCatalogBytes);
-    const catalogOf = (text: string) =>
-      JSON.parse(text) as { mcp: { bindings: Array<{ readonly revision: number }> } };
-    const { mcp: backedUpMcp, ...backedUp } = catalogOf(backedUpCatalogBytes);
-    expect(catalogOf(readFileSync(catalogPath, 'utf8'))).toMatchObject({
+    expect(sha256Hex(readFileSync(backupDb))).toBe(backupDigest);
+    expect(backupCatalog(backupRoot, ws.id)).toEqual(backedUpCatalog);
+    const { mcp: backedUpMcp, ...backedUp } = backedUpCatalog;
+    const restoredCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    expect(restoredCatalog).toMatchObject({
       ...backedUp,
-      revision: expect.any(Number),
+      revision: backedUp.revision + 1,
       mcp: {
         ...backedUpMcp,
         bindings: backedUpMcp.bindings.map((binding) => ({
@@ -2766,7 +2846,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
         ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
     ).toBe(false);
-    const freshManager = createRuntimeConfigManager({ dataRoot });
+    const freshManager = await loadWorkspaceRuntime(dataRoot);
     expect(
       freshManager
         .current()
@@ -2780,18 +2860,18 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
     ).toBe(false);
     expect(
-      loadRuntimeConfig(dataRoot)
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
+      (await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin)).mcp.bindings.find(
+        (b) => b.entryId === 'mcp-echo'
+      )?.enabled
     ).toBe(false);
-    configManager.reloadRecoveredWorkspace(ws.id, () => undefined);
+    await refreshRestoredWorkspaceConfigFromS2Storage(dataRoot, ws.id, configManager);
     expect(
       configManager
         .current()
         .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
         ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
     ).toBe(false);
-    await configManager.reload({ dryRun: false, mode: 'safe' });
+    await hydrateRuntimeConfigFromS2Storage(dataRoot, configManager);
     expect(
       configManager
         .current()
@@ -2811,7 +2891,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Re-authorizing ONLY mcp-echo through the Supply owner re-enables mcp-echo across BOTH
     // RuntimeConfig AND Worker package selection while leaving mcp-beta refused.
-    const currentCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
+    const currentCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
     const echoBinding = currentCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
     await withWorkerWorkspaceMembership(
       { dataRoot },
@@ -2834,8 +2914,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           makeAdmittedContext(adminId, true)
         )
     );
-    const reauthorizedCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
-    const afterReauthManager = createRuntimeConfigManager({ dataRoot });
+    const reauthorizedCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    const afterReauthManager = await loadWorkspaceRuntime(dataRoot);
     const afterReauth = afterReauthManager.current();
     expect(
       afterReauth.workspaceMcpServerCatalogs
@@ -2858,6 +2938,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const catalogDir = join(workspaceLiveDir(dataRoot, ws.id), 'catalog');
     const origCatalogDirMode = lstatSync(catalogDir).mode & 0o777;
     chmodSync(catalogDir, 0o000);
+    const reads = vi.spyOn(getCoreStorageClient(dataRoot), 'read');
+    const prepares = vi.spyOn(Database.prototype, 'prepare');
     try {
       expect(
         afterReauthManager.matchesWorkspaceMcpEntry(ws.id, 'mcp-echo', reauthorizedCatalog)
@@ -2865,7 +2947,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       expect(
         afterReauthManager.matchesWorkspaceMcpEntry(ws.id, 'mcp-beta', reauthorizedCatalog)
       ).toBe(true);
+      expect(reads).not.toHaveBeenCalled();
+      expect(prepares).not.toHaveBeenCalled();
     } finally {
+      prepares.mockRestore();
+      reads.mockRestore();
       chmodSync(catalogDir, origCatalogDirMode);
     }
 
@@ -4368,14 +4454,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       name: 'Part 5 A3 Workspace',
     });
     const wsRoot = workspaceLiveDir(dataRoot, ws.id);
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: ws.id,
-      activate: true,
-      displayName: 'Skill Rev 1',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T02:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId: ws.id,
+        activate: true,
+        displayName: 'Skill Rev 1',
+        expectedRevision: 0,
+      },
       tree: [
         {
           kind: 'file',
@@ -4447,14 +4535,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       caller: admin,
       workspaceId: ws.id,
     });
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: ws.id,
-      activate: true,
-      displayName: 'Skill Rev 2',
-      expectedRevision: 1,
-      createdAt: '2026-12-22T02:05:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId: ws.id,
+        activate: true,
+        displayName: 'Skill Rev 2',
+        expectedRevision: 1,
+      },
       tree: [
         {
           kind: 'file',
@@ -4465,6 +4555,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       ],
     });
+    const latestCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    expect(latestCatalog.revision).toBe(2);
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       requestId: randomUUID(),
@@ -4481,7 +4573,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // Mutate a file at the SAME archived revision rev2 before deletion.
     mkdirSync(join(wsRoot, 'files'), { recursive: true });
     writeFileSync(join(wsRoot, 'files', 'same-rev-edit.txt'), 'latest-bytes-at-rev2\n');
-    const latestCatalogText = readFileSync(join(wsRoot, 'catalog', 'catalog.json'), 'utf8');
 
     // Direct W8 pointing at the stale rev1 backup MUST be refused (revision mismatch).
     await expect(
@@ -4552,7 +4643,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ws.id,
       deleted.recoveryBackupId
     );
-    expect(readFileSync(join(finalDir, 'catalog', 'catalog.json'), 'utf8')).toBe(latestCatalogText);
+    expect(backupCatalog(finalDir, ws.id)).toEqual(latestCatalog);
     expect(readFileSync(join(finalDir, 'files', 'same-rev-edit.txt'), 'utf8')).toBe(
       'latest-bytes-after-preplace\n'
     );

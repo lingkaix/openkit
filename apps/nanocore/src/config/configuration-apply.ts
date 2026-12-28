@@ -345,23 +345,6 @@ async function applyCandidate(
                 return { target, input, revisions, result };
               })()
             : null;
-        if (policyPublication) {
-          // Inspect the original request before preparation: a committed publication moved the head.
-          const { target, input, revisions, result } = policyPublication;
-          const canonical = policyRevisionKind.kind.compare.canonicalPublishInput(target, input);
-          const prior = await revisions.inspectRequest(
-            dataRoot,
-            'policy',
-            target,
-            {
-              requestKey: canonical.requestKey,
-              expectedInputHash: canonical.originalInputHash,
-            },
-            caller,
-            { signal }
-          );
-          if (prior.status === 'active') return result(prior.result.revisionId);
-        }
         const scope = { actorId: actor.userId, workspaceId };
         const semanticInput: Record<string, unknown> = {
           request,
@@ -378,23 +361,39 @@ async function applyCandidate(
           requestId: request.requestId,
         });
 
-        const replay =
-          !policyPublication &&
-          (await findConfigApplyReplayOffMain(dataRoot, {
-            caller: caller,
-            sender,
-            requestId: request.requestId,
-            scope,
-            semanticInput,
-            outcomeArtifactId: expectedOutcomeArtifactId,
-            action,
-            resource,
-            signal,
-          }));
+        // Both families share this public request. Check the file fence even for a Policy edit.
+        const replay = await findConfigApplyReplayOffMain(dataRoot, {
+          caller: caller,
+          sender,
+          requestId: request.requestId,
+          scope,
+          semanticInput,
+          outcomeArtifactId: expectedOutcomeArtifactId,
+          action,
+          resource,
+          signal,
+        });
         if (replay) {
           const replayed = await readReplayOutcome(replay.outcomeArtifactId);
           await requireHome(threadId, turnId);
           return replayed;
+        }
+        if (policyPublication) {
+          // Inspect the original request before preparation: a committed publication moved the head.
+          const { target, input, revisions, result } = policyPublication;
+          const canonical = policyRevisionKind.kind.compare.canonicalPublishInput(target, input);
+          const prior = await revisions.inspectRequest(
+            dataRoot,
+            'policy',
+            target,
+            {
+              requestKey: canonical.requestKey,
+              expectedInputHash: canonical.originalInputHash,
+            },
+            caller,
+            { signal }
+          );
+          if (prior.status === 'active') return result(prior.result.revisionId);
         }
 
         const candidateOwner = {

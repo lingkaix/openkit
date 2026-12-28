@@ -87,6 +87,7 @@ function restore(
       : null,
     liveRoot: '/nowhere-live',
     channelsBlocked: false,
+    targetGeneration: '1', // First standalone in-memory generation.
     ownerUserId,
     now: '2026-12-22T00:00:00.000Z',
     restoredBy: { userId: 'administrator', requestId: 'request' },

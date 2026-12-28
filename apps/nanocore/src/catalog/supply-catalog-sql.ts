@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   CONFIG_KIND_METADATA,
   type ConfigEntityKey,
@@ -21,6 +22,8 @@ import {
   formatCanonicalConfigExport,
 } from '../config/config-spine-contract.js';
 import {
+  type AutomaticRestoreSystemActor,
+  publishAutomaticRestoreNarrowingInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
   readConfigRevisionInTx,
@@ -2098,6 +2101,96 @@ export function publishSupplyCatalogDocumentInTx(
     catalog,
     revisionId: published.revision.revisionId,
     revision: catalog.revision,
+  };
+}
+
+/**
+ * Publishes one mandatory restore-time Supply deactivation narrowing revision in SQLite
+ * (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision logs 8999/9003, S2 §5.4).
+ *
+ * Always stores `config_revisions.decision_id = NULL`, verifies the same-transaction system Audit
+ * row written beforehand (including any genuine initiating restore decision reached only via that
+ * Audit's `permission_decision_id`), and proves exact deactivation-only narrowing against
+ * `reconcileRestoredSupplyCatalog(previous)`.
+ */
+export function publishAutomaticRestoreSupplyDeactivationInTx(
+  tx: ConfigSqlHandle,
+  input: {
+    readonly owner: ResourceCatalogOwner;
+    readonly expectedRevision: number;
+    readonly document: ResourceCatalogDocument;
+    readonly systemActor: AutomaticRestoreSystemActor;
+    readonly restoreCause: string;
+    readonly restoreRequestId: string;
+    readonly initiatingDecisionId?: string | null | undefined;
+    readonly auditEventId: string;
+    readonly publishedAt: string;
+    readonly targetGeneration: string;
+    readonly requestKey: string;
+    readonly inputHash: string;
+  }
+): {
+  readonly catalog: ResourceCatalogDocument;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly revision: number;
+  readonly replayed: boolean;
+} {
+  const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
+  if (current.revisionCount !== input.expectedRevision) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
+      409
+    );
+  }
+  if (current.revisionId === null || current.document === null) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Automatic restore Supply deactivation requires an active predecessor head for ${input.owner.kind}.`,
+      409
+    );
+  }
+  const standingDoc = convertLegacyCatalogDocumentToSupplyV2(input.document);
+  const published = publishAutomaticRestoreNarrowingInTx(tx, supplyCatalogKindDescriptor, {
+    key: current.key,
+    restoreEffect: 'supply-deactivation',
+    expectedRevisionId: current.revisionId,
+    document: standingDoc,
+    systemActor: input.systemActor,
+    restoreCause: input.restoreCause,
+    restoreRequestId: input.restoreRequestId,
+    initiatingDecisionId: input.initiatingDecisionId ?? null,
+    auditEventId: input.auditEventId,
+    publishedAt: input.publishedAt,
+    targetGeneration: input.targetGeneration,
+    requestKey: input.requestKey,
+    inputHash: input.inputHash,
+    verifyNarrowing: (previous, next) => {
+      const expected = reconcileRestoredSupplyCatalog(previous);
+      if (isDeepStrictEqual(previous, expected)) {
+        throw new OperationError(
+          'invalid_request',
+          'Automatic restore Supply deactivation requires at least one enabled target or open personActions.',
+          400
+        );
+      }
+      if (!isDeepStrictEqual(expected, next)) {
+        throw new OperationError(
+          'forbidden',
+          'Automatic restore Supply deactivation may only disable enabled targets and clear MCP personActions.',
+          403
+        );
+      }
+    },
+  });
+  const catalog = readSupplyCatalogDocumentInTx(tx, input.owner);
+  return {
+    catalog,
+    revisionId: published.revision.revisionId,
+    documentDigest: published.revision.documentDigest,
+    revision: catalog.revision,
+    replayed: published.replayed,
   };
 }
 

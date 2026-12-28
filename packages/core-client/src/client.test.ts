@@ -1,5 +1,9 @@
 import type { AutomationFullRecord } from '@openkit/app-api-schemas';
-import { PROTOCOL_VERSION, ProductSseEventEnvelopeSchema } from '@openkit/protocol';
+import {
+  PROTOCOL_VERSION,
+  ProductSseEventEnvelopeSchema,
+  RequestIdSchema,
+} from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { parseWorkspaceSharingError } from './app.js';
 import { type CoreClient, createCoreClient } from './client.js';
@@ -1369,9 +1373,15 @@ describe('createCoreClient', () => {
         body: input,
         method: 'POST',
         path: '/api/app/operations/runtime.file-delete',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'x-openkit-request-id': expect.any(String),
+        },
       }),
     ]);
+    expect(RequestIdSchema.safeParse(requests[0]?.headers['x-openkit-request-id']).success).toBe(
+      true
+    );
     await expect(
       client.operations['runtime.file-delete']({ ...input, expectedRevision: '' })
     ).rejects.toThrow();

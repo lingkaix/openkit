@@ -11,8 +11,15 @@ import {
 } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import { gatewayCopy } from '../capability/gateway-copy.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
+import { decisions } from '../policy/policy-copy.js';
+import {
+  type PolicyRestoreLoss,
+  type PolicyRestorePlan,
+  planPolicyRestoreNarrowing,
+} from '../policy/policy-revision-sql.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type WorkspaceFreeze } from '../storage/core-write-entry.js';
 import {
@@ -34,6 +41,7 @@ import {
   type CoreWorkspaceRegistryRecord,
   readCoreWorkspaceRegistryOffMain,
   type WorkspaceRestoreCanonicalChoice,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -49,6 +57,7 @@ import {
 } from './workspace-backup-bundle.js';
 import { throwWorkspaceError, withWorkspaceMembershipGate } from './workspace-provisioning.js';
 import {
+  admittedServerPolicyWithHead,
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
@@ -723,6 +732,8 @@ export async function restoreWorkspaceBackupOffMain(
         }) => Promise<{
           readonly choice: WorkspaceRestoreCanonicalChoice;
           readonly liveWorkerLossDigest: string | null;
+          readonly serverPolicyHeadRevisionId: string;
+          readonly serverPolicyNarrowingDigest: string;
         }>)
       | undefined;
     /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
@@ -887,6 +898,8 @@ export async function restoreWorkspaceBackupOffMain(
             );
           }
           let expectedWorkerLossDigest: string | null | undefined;
+          let expectedServerPolicyHeadRevisionId: string | undefined;
+          let expectedServerPolicyNarrowingDigest: string | undefined;
           if (input.confirmedChoice) {
             const c = input.confirmedChoice;
             if (
@@ -922,6 +935,8 @@ export async function restoreWorkspaceBackupOffMain(
                 );
               }
               expectedWorkerLossDigest = recomputed.liveWorkerLossDigest;
+              expectedServerPolicyHeadRevisionId = recomputed.serverPolicyHeadRevisionId;
+              expectedServerPolicyNarrowingDigest = recomputed.serverPolicyNarrowingDigest;
             }
           }
 
@@ -964,6 +979,51 @@ export async function restoreWorkspaceBackupOffMain(
                 withinFreeze: freeze,
                 signal: budget.signal(),
               });
+            let startServerPolicyHeadId = expectedServerPolicyHeadRevisionId;
+            let startServerPolicyNarrowingDigest = expectedServerPolicyNarrowingDigest;
+            if (!startServerPolicyHeadId || !startServerPolicyNarrowingDigest) {
+              const policyAtStart = await admittedServerPolicyWithHead(dataRoot, budget.signal());
+              if (
+                !policyAtStart.headRevisionId ||
+                !policyAtStart.document ||
+                'unreadable' in policyAtStart.document
+              ) {
+                throw new OperationError(
+                  'conflict',
+                  'Current Server Policy revision head could not be verified before restore.',
+                  409,
+                  { details: { reason: 'restore_choice_changed' } }
+                );
+              }
+              const lostPolicyHistory =
+                failedChecks.includes(DATABASE_CHECK) || failedChecks.includes(decisions.name);
+              const lostGatewayHistory =
+                failedChecks.includes(DATABASE_CHECK) ||
+                failedChecks.includes(gatewayCopy[0]!.name);
+              const loss: PolicyRestoreLoss = {
+                finite: lostPolicyHistory
+                  ? [{ kind: 'workspace', workspaceId: input.workspaceId }]
+                  : [],
+                writes: lostGatewayHistory ? [{ workspaceId: input.workspaceId }] : [],
+              };
+              const plan: PolicyRestorePlan =
+                lostPolicyHistory || lostGatewayHistory
+                  ? planPolicyRestoreNarrowing(policyAtStart.document, loss, input.workspaceId)
+                  : { removed: [], blocked: [] };
+              if (plan.blocked.length > 0) {
+                throw new OperationError(
+                  'conflict',
+                  `Server Policy rules affecting this Workspace also cover another Workspace or the Server and cannot be narrowed by a single-Workspace restore (${plan.blocked.map((s) => s.id).join(', ')}).`,
+                  409,
+                  { details: { reason: 'policy_narrowing_blocked' } }
+                );
+              }
+              startServerPolicyHeadId = policyAtStart.headRevisionId;
+              startServerPolicyNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+                loss,
+                plan
+              );
+            }
             budget.check();
             // Transition W7: Archived -> Restoring (retaining predecessor generation n).
             // Inside try/catch so a lost W7 reply triggers ordered Core inspection + live reversal.
@@ -983,6 +1043,8 @@ export async function restoreWorkspaceBackupOffMain(
                   sourceManifestDigest: verified.manifestDigest,
                   preservationBackupId,
                   preservationManifestDigest,
+                  expectedServerPolicyHeadRevisionId: startServerPolicyHeadId,
+                  serverPolicyNarrowingDigest: startServerPolicyNarrowingDigest,
                 },
               }
             );

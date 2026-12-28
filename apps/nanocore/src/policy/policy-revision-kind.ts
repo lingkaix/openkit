@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
   type ActorRef,
   ApprovalRequestIdSchema,
@@ -84,10 +85,13 @@ import {
   writePublishedPolicyRevisionInTx,
 } from './policy-revision-sql.js';
 import {
+  assertConfigurationApplyIdentityInTx,
+  hasPolicyPublicationDecisionInTx,
   PolicyWorkspaceRequirementSchema,
   recordProductPermissionDecisionInTx,
   type StoragePolicyActor,
   StoragePolicyActorSchema,
+  serverPolicyPublicationKey,
   toRuntimeActor,
 } from './policy-storage.js';
 import { verifyResourcePolicyGrantInTx } from './resource-policy-edit.js';
@@ -272,12 +276,27 @@ function preservesRestriction(
 }
 
 function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
-  const parsedObj = parseStrictRevisionJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+  // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
+  let cause: unknown;
   try {
-    return parsePolicyDocumentForScope(scope, parsedObj);
+    const raw = parseStrictRevisionJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+    if (scope.kind === 'server') return parsePolicyDocumentForScope(scope, raw);
+    const checked = checkWorkspacePolicyDocument(scope.workspaceId, raw);
+    if (!(checked instanceof Error)) return checked;
+    cause = checked;
   } catch (error) {
-    throw new OperationError('invalid_request', 'Invalid Policy document.', 400, { cause: error });
+    if (
+      !(error instanceof z.ZodError) &&
+      !(error instanceof OperationError && error.code === 'invalid_request')
+    )
+      throw error;
+    cause = error;
   }
+  throw new StorageOperationRefusalError(
+    'invalid_request',
+    { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+    { cause }
+  );
 }
 
 function resolveProposedDocument(
@@ -1009,8 +1028,10 @@ function createPolicyRevisionKindDefinition(
 
       canonicalPublishInput: (scope, input) => {
         const proposed = resolveProposedDocument(scope, input.proposed);
-        const scopeTag = scope.kind === 'server' ? 'server' : `workspace:${scope.workspaceId}`;
-        const requestKey = `policy.publish:${scopeTag}:${input.requestId}`;
+        const requestKey =
+          scope.kind === 'server'
+            ? serverPolicyPublicationKey(input.requestId)
+            : `policy.publish:workspace:${scope.workspaceId}:${input.requestId}`;
         const canonicalInput = canonicalPolicyReviewInput(
           scope,
           input.expectedHeadRevisionId,
@@ -1206,6 +1227,14 @@ function createPolicyRevisionKindDefinition(
               check: 'policy-server-non-lockout',
               stage: 'authorize',
             });
+          }
+          if (input.candidate && input.historyWorkspaceId) {
+            assertConfigurationApplyIdentityInTx(
+              ctx,
+              { actorId: input.actor.userId, workspaceId: input.historyWorkspaceId },
+              input.requestId,
+              'policy.write'
+            );
           }
           const adminTokenId =
             runtimeActor.kind === 'local'
@@ -1522,17 +1551,7 @@ function createPolicyRevisionKindDefinition(
             : 'key-used';
         }
         // Check if an orphaned permission_decisions row names this requestKey without a committed revision -> uncertain effect!
-        const orphanDecision = tx.get<{ readonly decision_id: string }>(
-          `SELECT decision_id FROM permission_decisions
-         WHERE owner_scope = ?
-           AND action = 'workspace.configure'
-           AND json_valid(context_summary_json)
-           AND json_extract(context_summary_json, '$.requestKey') = ?
-         LIMIT 1`,
-          scope.kind === 'server' ? 'server' : 'workspace',
-          requestKey
-        );
-        if (orphanDecision) return 'unknown';
+        if (hasPolicyPublicationDecisionInTx(tx, scope.kind, requestKey)) return 'unknown';
         return 'never-happened';
       },
 

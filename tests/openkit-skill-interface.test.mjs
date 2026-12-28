@@ -1065,6 +1065,14 @@ test('one catalog covers the checked App API and public Core projection', async 
       'audit.server-list',
       'backup.create',
       'backup.verify',
+      'config.apply',
+      'config.bundle-apply',
+      'config.bundle-export',
+      'config.export',
+      'config.list',
+      'config.list-revisions',
+      'config.read',
+      'config.validate',
       'diagnostics.app',
       'diagnostics.security-posture',
       'diagnostics.setup',
@@ -1111,6 +1119,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'runtime.file-update',
       'runtime.reload',
       'runtime.schemas',
+      'runtime.tls-renew',
       'runtime.validate',
       'storage.layout-report',
       'thread.server.list',
@@ -5154,3 +5163,515 @@ test('outside systems CLI operations check proposals with zero contact and valid
   assert.equal(omittedEnvelope.requestId, omittedCallId);
   assert.match(omittedEnvelope.notice ?? '', /too large to keep/i);
 });
+
+test('every mutating CLI operation in the registry forwards request identity without an operation-name list', async () => {
+  const { operationCatalog } = await operations();
+  const mutatingEntries = operationCatalog.filter(
+    (entry) => appSchemas.OPERATION_DEFINITIONS[entry.id]?.mutating === true
+  );
+  assert.ok(mutatingEntries.length > 0);
+
+  const dir = mkdtempSync(join(tmpdir(), 'openkit-cli-registry-reqid-'));
+  const sourceFile = join(dir, 'source.bin');
+  writeFileSync(sourceFile, 'fixture');
+  const suppliedRequestId = '019a0000-0000-7000-8000-000000000555';
+  const workspaceId = protocol.allocateEntityId('ws');
+
+  try {
+    let checked = 0;
+    for (const entry of mutatingEntries) {
+      const definition = appSchemas.OPERATION_DEFINITIONS[entry.id];
+      const hasBodyRequestId = Object.hasOwn(definition.inputSchema.shape, 'requestId');
+      const hasLocalDestination = Object.hasOwn(entry.inputSchema.shape, 'destination');
+      const isFilePathDestination =
+        hasLocalDestination && entry.inputSchema.shape.destination.safeParse('/tmp/file').success;
+      const input = {
+        ...(hasBodyRequestId ? { requestId: suppliedRequestId } : {}),
+        ...(hasLocalDestination
+          ? {
+              destination: isFilePathDestination ? join(dir, `delivery-${checked}.txt`) : 'member',
+            }
+          : {}),
+        ...(Object.hasOwn(entry.inputSchema.shape, 'sourcePath') ? { sourcePath: sourceFile } : {}),
+        workspaceId,
+        materialId: 'mat_00000000-0000-7000-8000-000000000001',
+        sensitivity: 'standard',
+      };
+
+      let captured = null;
+      const opsProxy = new Proxy(
+        {},
+        {
+          get(_target, property) {
+            return async (body, options) => {
+              if (property === 'material.read') {
+                return { material: { sensitivity: 'standard' } };
+              }
+              captured = {
+                operationId: String(property),
+                body,
+                options,
+              };
+              return {
+                code: 'fixture-code',
+                token: ['okt', 'fixture', 'token'].join('_'),
+                record: {},
+                rotatedRecord: {},
+              };
+            };
+          },
+        }
+      );
+      const client = {
+        operations: opsProxy,
+        artifactFiles: {
+          import: async (args) => {
+            captured = { operationId: entry.id, body: args, options: undefined };
+            return {};
+          },
+          commitVersion: async (args) => {
+            captured = { operationId: entry.id, body: args, options: undefined };
+            return {};
+          },
+        },
+        app: {
+          importKnowledgePackage: async (ws, _stream, options) => {
+            captured = { operationId: entry.id, body: { workspaceId: ws }, options };
+            return {};
+          },
+        },
+      };
+      const credentialStore = {
+        preflightNamedWrite: () => {},
+        writeNamedToken: () => 'encrypted-file',
+        preflightWrite: () => {},
+        writeToken: () => 'encrypted-file',
+      };
+
+      await entry.handler(
+        {
+          client,
+          credentialStore,
+          endpoint: 'http://127.0.0.1:3456',
+          requestId: suppliedRequestId,
+        },
+        input
+      );
+
+      assert.ok(captured, `${entry.id} must invoke its client transport`);
+      if (definition.binding === 'json') {
+        assert.equal(
+          captured.options?.requestId,
+          suppliedRequestId,
+          `${entry.id} must forward requestId option to core-client`
+        );
+        if (!hasBodyRequestId) {
+          assert.equal(
+            Object.hasOwn(captured.body ?? {}, 'requestId'),
+            false,
+            `${entry.id} must keep header-only requestId out of JSON body`
+          );
+        }
+      } else {
+        const forwardedId = captured.options?.requestId ?? captured.body?.requestId;
+        assert.equal(
+          forwardedId,
+          suppliedRequestId,
+          `${entry.id} streaming mutation must forward requestId`
+        );
+      }
+      checked += 1;
+    }
+    assert.equal(checked, mutatingEntries.length);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const [label, executable] of [
+  ['source', sourceCliPath],
+  ['bundled', cliPath],
+]) {
+  test(`${label} CLI sends, exposes, and replays header requestId on header-only mutating Vault commands without leaking secrets`, async () => {
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const referenceId = 'vault_00000000-0000-7000-8000-000000000001';
+    const secretValue = ['tok', 'cli', 'replay', randomUUID().slice(0, 8)].join('_');
+    const env = {
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:3456',
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'admin', 'fixture'].join('_'),
+    };
+    const secretResponse = {
+      referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      secretKind: 'mcp-credential',
+      displayName: 'mcp-credential',
+      fields: [{ id: 'value', type: 'concealed' }],
+      workersMayHold: false,
+      peopleMaySee: false,
+      destinations: ['https://tools.example.test'],
+      currentVersion: 1,
+      status: 'active',
+      expiresAt: null,
+      endedAt: null,
+      endedReason: null,
+    };
+    const grantResponse = {
+      issuance: 'target',
+      grantId: 'grant_00000000-0000-7000-8000-000000000002',
+      vaultReferenceId: referenceId,
+      ownerScope: 'workspace',
+      workspaceId,
+      userId: null,
+      subjectSummary: 'Gateway-only credential',
+      targetAgentId: null,
+      targetLaunchId: null,
+      targetCapabilityId: null,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+      policyDecisionId: null,
+      approvalId: null,
+      status: 'active',
+      createdAt: '2026-12-28T00:00:00.000Z',
+      expiresAt: null,
+      shareId: null,
+      field: null,
+      destination: 'https://tools.example.test',
+      connectionId: null,
+      endedAt: null,
+      endedReason: null,
+    };
+
+    const captureFetch = (expectedPath, expectedBody, responseBody, status = 200) =>
+      commandModule(`
+      globalThis.fetch = async (url, options) => {
+        const headers = new Headers(options.headers);
+        if (url !== 'http://127.0.0.1:3456/api/app/operations/${expectedPath}') {
+          throw new Error('unexpected URL: ' + url);
+        }
+        const requestId = headers.get('x-openkit-request-id');
+        if (!requestId || !/^[0-9a-f-]{36}$/i.test(requestId)) {
+          throw new Error('missing or invalid x-openkit-request-id: ' + String(requestId));
+        }
+        const body = JSON.parse(options.body);
+        if (Object.hasOwn(body, 'requestId')) {
+          throw new Error('header-only requestId leaked into JSON body');
+        }
+        const expected = ${JSON.stringify(expectedBody)};
+        const sort = (obj) => Object.fromEntries(Object.keys(obj).sort().map((k) => [k, obj[k]]));
+        if (JSON.stringify(sort(body)) !== JSON.stringify(sort(expected))) {
+          throw new Error('unexpected body: ' + JSON.stringify(body));
+        }
+        return new Response(${JSON.stringify(JSON.stringify(responseBody))}, {
+          status: ${status},
+          headers: { 'content-type': 'application/json', 'x-request-id': 'different-transport-id' },
+        });
+      };
+    `);
+
+    const secretPayload = {
+      workspaceId,
+      secretKind: 'mcp-credential',
+      material: secretValue,
+      destinations: ['https://tools.example.test'],
+    };
+    const grantPayload = {
+      workspaceId,
+      referenceId,
+      injectionPath: 'gateway-only',
+      destination: 'https://tools.example.test',
+    };
+
+    // 1. Fresh call without requestId -> generates UUID header, prints unredacted envelope.requestId, hides material.
+    const firstSecret = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify(secretPayload),
+      [captureFetch('vault.secret-create', secretPayload, secretResponse, 201)],
+      undefined,
+      executable
+    );
+    assert.equal(firstSecret.code, 0, `${firstSecret.stdout}\n${firstSecret.stderr}`);
+    const firstSecretEnv = JSON.parse(firstSecret.stdout);
+    assert.match(firstSecretEnv.requestId, /^[0-9a-f-]{36}$/i);
+    assert.equal(firstSecretEnv.data.referenceId, referenceId);
+    assert.doesNotMatch(`${firstSecret.stdout}${firstSecret.stderr}`, new RegExp(secretValue));
+
+    // 2. Second fresh call without requestId -> new distinct UUID.
+    const secondSecret = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify(secretPayload),
+      [captureFetch('vault.secret-create', secretPayload, secretResponse, 201)],
+      undefined,
+      executable
+    );
+    assert.equal(secondSecret.code, 0, `${secondSecret.stdout}\n${secondSecret.stderr}`);
+    const secondSecretEnv = JSON.parse(secondSecret.stdout);
+    assert.match(secondSecretEnv.requestId, /^[0-9a-f-]{36}$/i);
+    assert.notEqual(secondSecretEnv.requestId, firstSecretEnv.requestId);
+
+    // 3. Explicit replay requestId on stdin -> exact same header sent, stripped from JSON body, echoed unredacted.
+    const replayId = firstSecretEnv.requestId;
+    const replayedSecret = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...secretPayload, requestId: replayId }),
+      [
+        commandModule(`
+        globalThis.fetch = async (url, options) => {
+          const headers = new Headers(options.headers);
+          if (headers.get('x-openkit-request-id') !== ${JSON.stringify(replayId)}) {
+            throw new Error('replay requestId mismatch');
+          }
+          const body = JSON.parse(options.body);
+          if (Object.hasOwn(body, 'requestId')) throw new Error('requestId in body');
+          return new Response(${JSON.stringify(JSON.stringify(secretResponse))}, {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          });
+        };
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(replayedSecret.code, 0, `${replayedSecret.stdout}\n${replayedSecret.stderr}`);
+    assert.equal(JSON.parse(replayedSecret.stdout).requestId, replayId);
+    assert.doesNotMatch(
+      `${replayedSecret.stdout}${replayedSecret.stderr}`,
+      new RegExp(secretValue)
+    );
+
+    // 4. HTTP error AND transport drop keep the exact sent requestId in envelope.requestId so caller can replay.
+    const failedSecret = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify(secretPayload),
+      [
+        captureFetch(
+          'vault.secret-create',
+          secretPayload,
+          {
+            protocolVersion: protocol.PROTOCOL_VERSION,
+            code: 'recovery_required',
+            message: 'Outcome unknown.',
+            requestId: 'server-other-id',
+          },
+          503
+        ),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(failedSecret.code, 4, `${failedSecret.stdout}\n${failedSecret.stderr}`);
+    const failedSecretEnv = JSON.parse(failedSecret.stdout);
+    assert.match(failedSecretEnv.requestId, /^[0-9a-f-]{36}$/i);
+    assert.notEqual(failedSecretEnv.requestId, 'server-other-id');
+    assert.doesNotMatch(`${failedSecret.stdout}${failedSecret.stderr}`, new RegExp(secretValue));
+
+    const droppedSecret = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...secretPayload, requestId: replayId }),
+      [
+        commandModule(`
+        globalThis.fetch = async (url, options) => {
+          if (new Headers(options.headers).get('x-openkit-request-id') !== ${JSON.stringify(replayId)}) {
+            throw new Error('wrong requestId on dropped call');
+          }
+          const err = new TypeError('fetch failed');
+          err.name = 'TypeError';
+          throw err;
+        };
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(droppedSecret.code, 3, `${droppedSecret.stdout}\n${droppedSecret.stderr}`);
+    assert.equal(JSON.parse(droppedSecret.stdout).requestId, replayId);
+    assert.doesNotMatch(`${droppedSecret.stdout}${droppedSecret.stderr}`, new RegExp(secretValue));
+
+    // 5. Grant creation works with omitted and replayed requestId.
+    const firstGrant = await runCli(
+      ['ops', 'call', 'vault.grant-create', '--input', '-'],
+      env,
+      JSON.stringify(grantPayload),
+      [captureFetch('vault.grant-create', grantPayload, grantResponse, 201)],
+      undefined,
+      executable
+    );
+    assert.equal(firstGrant.code, 0, `${firstGrant.stdout}\n${firstGrant.stderr}`);
+    const firstGrantEnv = JSON.parse(firstGrant.stdout);
+    assert.match(firstGrantEnv.requestId, /^[0-9a-f-]{36}$/i);
+
+    // 6. Malformed header requestId on mutating op and requestId on read op are both refused before transport.
+    const noNetwork = commandModule(`
+    globalThis.fetch = async () => { throw new Error('network must not be called'); };
+  `);
+    const invalidId = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...secretPayload, requestId: 'not-a-uuid' }),
+      [noNetwork],
+      undefined,
+      executable
+    );
+    assert.equal(invalidId.code, 2, `${invalidId.stdout}\n${invalidId.stderr}`);
+    assert.doesNotMatch(`${invalidId.stdout}${invalidId.stderr}`, new RegExp(secretValue));
+
+    const readWithId = await runCli(
+      ['ops', 'call', 'workspace.list', '--input', '-'],
+      env,
+      JSON.stringify({ requestId: replayId }),
+      [noNetwork],
+      undefined,
+      executable
+    );
+    assert.equal(readWithId.code, 2, `${readWithId.stdout}\n${readWithId.stderr}`);
+
+    // 7. Short non-secret field (secretKind 'a') keeps envelope.requestId intact on success,
+    //    HTTP error, and dropped POST while actual secret material remains masked.
+    const shortKindId = '019a0000-0000-7000-8000-0000000000a1';
+    const shortKindPayload = {
+      workspaceId,
+      secretKind: 'a',
+      material: secretValue,
+      destinations: ['https://tools.example.test'],
+    };
+    const shortKindResponse = { ...secretResponse, secretKind: 'a', displayName: 'a' };
+    const shortKindOk = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...shortKindPayload, requestId: shortKindId }),
+      [
+        commandModule(`
+        globalThis.fetch = async (url, options) => {
+          if (new Headers(options.headers).get('x-openkit-request-id') !== ${JSON.stringify(shortKindId)}) {
+            throw new Error('wrong requestId for short secretKind');
+          }
+          return new Response(${JSON.stringify(JSON.stringify(shortKindResponse))}, {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          });
+        };
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(shortKindOk.code, 0, `${shortKindOk.stdout}\n${shortKindOk.stderr}`);
+    const shortKindOkEnv = JSON.parse(shortKindOk.stdout);
+    assert.equal(shortKindOkEnv.requestId, shortKindId);
+    assert.doesNotMatch(`${shortKindOk.stdout}${shortKindOk.stderr}`, new RegExp(secretValue));
+
+    const shortKindHttpErr = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...shortKindPayload, requestId: shortKindId }),
+      [
+        commandModule(`
+        globalThis.fetch = async () => new Response(JSON.stringify({
+          protocolVersion: ${JSON.stringify(protocol.PROTOCOL_VERSION)},
+          code: 'vault_mutation_failed',
+          message: ${JSON.stringify(`echo:${secretValue}`)},
+        }), { status: 409, headers: { 'content-type': 'application/json' } });
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(
+      shortKindHttpErr.code,
+      4,
+      `${shortKindHttpErr.stdout}\n${shortKindHttpErr.stderr}`
+    );
+    const shortKindHttpErrEnv = JSON.parse(shortKindHttpErr.stdout);
+    assert.equal(shortKindHttpErrEnv.requestId, shortKindId);
+    assert.doesNotMatch(
+      `${shortKindHttpErr.stdout}${shortKindHttpErr.stderr}`,
+      new RegExp(secretValue)
+    );
+
+    const shortKindDrop = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...shortKindPayload, requestId: shortKindId }),
+      [
+        commandModule(`
+        globalThis.fetch = async (url, options) => {
+          if (new Headers(options.headers).get('x-openkit-request-id') !== ${JSON.stringify(shortKindId)}) {
+            throw new Error('wrong requestId on short-kind drop');
+          }
+          const err = new TypeError('fetch failed');
+          err.name = 'TypeError';
+          throw err;
+        };
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(shortKindDrop.code, 3, `${shortKindDrop.stdout}\n${shortKindDrop.stderr}`);
+    const shortKindDropEnv = JSON.parse(shortKindDrop.stdout);
+    assert.equal(shortKindDropEnv.requestId, shortKindId);
+    assert.doesNotMatch(`${shortKindDrop.stdout}${shortKindDrop.stderr}`, new RegExp(secretValue));
+
+    // 8. Channel update with single-character name "4" (matching the UUIDv4 version digit) is sent
+    //    over transport and preserves envelope.requestId while masking real credentials.
+    const channelCredDir = mkdtempSync(join(tmpdir(), 'openkit-cli-channel-cred-'));
+    try {
+      const channelEnv = {
+        ...env,
+        XDG_CONFIG_HOME: channelCredDir,
+        OPENKIT_CREDENTIAL_BACKEND: 'encrypted-file',
+      };
+      const channelUpdate = await runCli(
+        ['ops', 'call', 'channel.connection-update', '--input', '-'],
+        channelEnv,
+        JSON.stringify({
+          id: 'conn-1',
+          change: { kind: 'settings', name: '4', settings: {}, enabled: true },
+          destination: 'channel-update-slot',
+        }),
+        [
+          commandModule(`
+          globalThis.fetch = async (url, options) => {
+            const id = new Headers(options.headers).get('x-openkit-request-id');
+            const body = JSON.parse(String(options.body ?? '{}'));
+            if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)) {
+              throw new Error('expected generated UUIDv4 x-openkit-request-id header, got: ' + String(id));
+            }
+            if (body?.change?.name !== '4') {
+              throw new Error('expected channel name 4 in body, got: ' + JSON.stringify(body));
+            }
+            return new Response(JSON.stringify({
+              protocolVersion: ${JSON.stringify(protocol.PROTOCOL_VERSION)},
+              code: 'channel_conflict',
+              message: ${JSON.stringify(`echo:${env.OPENKIT_NANOCORE_TOKEN}`)},
+            }), {
+              status: 409,
+              headers: { 'content-type': 'application/json' },
+            });
+          };
+        `),
+        ],
+        undefined,
+        executable
+      );
+      assert.equal(channelUpdate.code, 4, `${channelUpdate.stdout}\n${channelUpdate.stderr}`);
+      const channelUpdateEnv = JSON.parse(channelUpdate.stdout);
+      assert.match(
+        channelUpdateEnv.requestId,
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      );
+      assert.doesNotMatch(
+        `${channelUpdate.stdout}${channelUpdate.stderr}`,
+        new RegExp(env.OPENKIT_NANOCORE_TOKEN)
+      );
+    } finally {
+      rmSync(channelCredDir, { recursive: true, force: true });
+    }
+  });
+}

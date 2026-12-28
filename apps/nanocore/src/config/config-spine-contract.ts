@@ -254,6 +254,42 @@ export function collectExtensionWarnings(
 }
 
 /**
+ * Closed list of S2 standing configuration effects a restore may force without a discretionary
+ * Policy decision (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision log 8999/9003).
+ */
+export type AutomaticRestoreConfigEffect = 'workspace-channel-refusal' | 'supply-deactivation';
+
+/**
+ * Computes the canonical automatic-restore narrowing revision ID binding effect, complete key `K`,
+ * target generation, non-null predecessor, same-transaction system Audit ID, restore request ID,
+ * and resulting document digest (`SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision log 9003).
+ */
+export function deriveConfigAutomaticRestoreRevisionId(args: {
+  readonly key: ConfigEntityKey;
+  readonly restoreEffect: AutomaticRestoreConfigEffect;
+  readonly targetGeneration: string;
+  readonly predecessorId: string;
+  readonly auditEventId: string;
+  readonly restoreRequestId: string;
+  readonly documentDigest: string;
+}): string {
+  const validatedKey = ConfigEntityKeySchema.parse(args.key);
+  return policyDigest([
+    'openkit.config-revision.automatic-restore.v1',
+    args.restoreEffect,
+    validatedKey.scopeKind,
+    validatedKey.ownerId,
+    validatedKey.kind,
+    validatedKey.instanceId,
+    args.targetGeneration,
+    args.predecessorId,
+    args.auditEventId,
+    args.restoreRequestId,
+    args.documentDigest,
+  ]);
+}
+
+/**
  * Computes the canonical publication revision ID binding complete key `K`, target generation,
  * predecessor, fresh decision identity, removed flag, and document digest (S2 §4.6).
  * Preserves Sprint C's Policy domain for `policy`.
