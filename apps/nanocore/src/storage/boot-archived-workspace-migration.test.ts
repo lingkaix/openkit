@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { InboundCredentialRecord } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
@@ -26,7 +27,10 @@ import {
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
@@ -36,7 +40,11 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
-import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
+import {
+  admittedServerPolicyWithHead,
+  readRestoreServerAuthority,
+} from '../workspace/workspace-restore-steps.js';
+import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { fileWorkerStageWorkspaceRestoreTree } from './file-worker-client.js';
@@ -755,20 +763,46 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       preflight: { dataRoot, workspaceId },
     });
     const restoreReqId = randomUUID();
-    const w7 = await client.write(coreDb, workspaceStorageOperations.ops.restoreStartCommit, {
-      caller: adminCaller,
-      actor,
-      start: {
-        dataRoot,
+    const restoreCommand = {
+      workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const w7 = await client.withWorkspaceFreeze(workspaceId, async (withinFreeze) => {
+      const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
         workspaceId,
-        expectedRegistryRevision: pre.record.registryRevision,
-        requestId: restoreReqId,
-        backupId,
-        acknowledgeLostSafety: true,
-        sourceManifestDigest: manifestDigest,
-        preservationBackupId: allocateEntityId('wsbak'),
-        preservationManifestDigest: manifestDigest,
-      },
+        backupId: preservationBackupId,
+        purpose: 'preservation',
+        requestBinding: {
+          command: 'workspace.backup-restore',
+          requestId: restoreReqId,
+          actorId: adminCaller.userId,
+          inputHash: sha256CanonicalJson(restoreCommand),
+        },
+        withinFreeze,
+      });
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
+      return client.write(coreDb, workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: adminCaller,
+        actor,
+        start: {
+          ...restoreCommand,
+          dataRoot,
+          expectedRegistryRevision: pre.record.registryRevision,
+          requestId: restoreReqId,
+          sourceManifestDigest: manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: preservation.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
+        },
+      });
     });
     const w7Rev = w7.value.registryRevision;
     const { record, serverUsers } = await client.read(

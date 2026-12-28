@@ -33,7 +33,10 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createVaultGrantOffMain,
@@ -57,6 +60,7 @@ import {
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
+import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
@@ -582,6 +586,8 @@ async function startRestore({
         inputHash: sha256CanonicalJson(command),
       },
     });
+    const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+    expect(serverPolicy.headRevisionId).not.toBeNull();
     return client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
       caller,
       actor,
@@ -593,6 +599,11 @@ async function startRestore({
         sourceManifestDigest: confirmedChoice.sourceManifestDigest,
         preservationBackupId,
         preservationManifestDigest: kept.capture!.manifestDigest,
+        expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+        serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+          { finite: [], writes: [] },
+          { removed: [], blocked: [] }
+        ),
       },
     });
   });

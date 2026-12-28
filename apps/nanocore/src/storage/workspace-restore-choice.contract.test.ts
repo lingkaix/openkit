@@ -12,7 +12,10 @@ import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { prepareOperation } from '../operation-admission.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import {
   type Core,
   copyRoot,
@@ -40,6 +43,7 @@ import {
   listWorkspaceRestoreCandidates,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
+import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
@@ -617,6 +621,8 @@ async function stoppedSelection(root: string) {
       },
       withinFreeze,
     });
+    const serverPolicy = await admittedServerPolicyWithHead(root);
+    expect(serverPolicy.headRevisionId).not.toBeNull();
     await client.write(coreTarget(root), workspaceStorageOperations.ops.restoreStartCommit, {
       caller,
       actor,
@@ -628,6 +634,11 @@ async function stoppedSelection(root: string) {
         sourceManifestDigest: comparison.backup.manifestDigest,
         preservationBackupId,
         preservationManifestDigest: predecessor.capture!.manifestDigest,
+        expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+        serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+          { finite: [], writes: [] },
+          { removed: [], blocked: [] }
+        ),
       },
     });
   });

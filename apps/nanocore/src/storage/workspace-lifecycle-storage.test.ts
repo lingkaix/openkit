@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -30,6 +31,7 @@ import {
 } from '../policy/policy-revision-kind.js';
 import {
   readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import {
@@ -46,6 +48,7 @@ import {
   removeWorkspaceMemberOffMain,
   transferWorkspaceOwnershipOffMain,
 } from '../workspace/workspace-provisioning.js';
+import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
@@ -148,6 +151,17 @@ function createTestRoot(): {
   };
 
   return { dataRoot, seedUser };
+}
+
+function seedServerPolicy(dataRoot: string): void {
+  const db = openCoreDb(dataRoot);
+  try {
+    controlStoreFor(db.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
+  } finally {
+    db.sqlite.close();
+  }
 }
 
 afterEach(async () => {
@@ -971,6 +985,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
   it('enforces W2 abort predecessor preservation (A1) and blocks create replay during W7 (A2)', async () => {
     const { dataRoot, seedUser } = createTestRoot();
+    seedServerPolicy(dataRoot);
     const ownerId = allocateEntityId('usr');
     seedUser(ownerId, 'a1a2@example.invalid');
     const ownerCaller = {
@@ -1027,20 +1042,48 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       purpose: 'backup',
       requestId: randomUUID(),
     });
-    const w7 = await client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
-      caller: adminCaller,
-      actor: seedRestoreActor(dataRoot, adminCaller),
-      start: {
-        dataRoot,
+    const w7RequestId = randomUUID();
+    const w7Command = {
+      workspaceId: created.id,
+      backupId: w7BackupId,
+      acknowledgeLostSafety: true as const,
+    };
+    const w7PreservationId = allocateEntityId('wsbak');
+    const w7Actor = seedRestoreActor(dataRoot, adminCaller);
+    const w7 = await client.withWorkspaceFreeze(created.id, async (withinFreeze) => {
+      const w7Preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
         workspaceId: created.id,
-        expectedRegistryRevision: archivedRev,
-        requestId: randomUUID(),
-        backupId: w7BackupId,
-        acknowledgeLostSafety: true,
-        sourceManifestDigest: w7Backup.capture!.manifestDigest,
-        preservationBackupId: allocateEntityId('wsbak'),
-        preservationManifestDigest: w7Backup.capture!.manifestDigest,
-      },
+        backupId: w7PreservationId,
+        purpose: 'preservation',
+        requestBinding: {
+          command: 'workspace.backup-restore',
+          requestId: w7RequestId,
+          actorId: adminCaller.userId,
+          inputHash: sha256CanonicalJson(w7Command),
+        },
+        withinFreeze,
+      });
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
+      return client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+        caller: adminCaller,
+        actor: w7Actor,
+        start: {
+          ...w7Command,
+          dataRoot,
+          expectedRegistryRevision: archivedRev,
+          requestId: w7RequestId,
+          sourceManifestDigest: w7Backup.capture!.manifestDigest,
+          preservationBackupId: w7PreservationId,
+          preservationManifestDigest: w7Preservation.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
+        },
+      });
     });
     expect(w7.value.lifecycleState).toBe('restoring');
     expect(w7.value.activeDbGeneration).toBe(1);
@@ -1489,6 +1532,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
   it('resolves review2-n1-3b9ed6e8e A1-A3 and enforces complete W1-W9 edge guards', async () => {
     const { dataRoot, seedUser } = createTestRoot();
+    seedServerPolicy(dataRoot);
     const userA = allocateEntityId('usr');
     const userB = allocateEntityId('usr');
     const userC = allocateEntityId('usr');
@@ -1963,23 +2007,51 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       purpose: 'backup',
       requestId: randomUUID(),
     });
-    await expect(
-      client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
-        caller: adminCaller,
-        actor: seedRestoreActor(dataRoot, adminCaller),
-        start: {
-          dataRoot,
-          workspaceId: delMarkedWs.id,
-          expectedRegistryRevision: delMarkedRev,
-          requestId: randomUUID(),
-          backupId: delMarkedBackupId,
-          acknowledgeLostSafety: true,
-          sourceManifestDigest: delMarkedBackup.capture!.manifestDigest,
-          preservationBackupId: allocateEntityId('wsbak'),
-          preservationManifestDigest: delMarkedBackup.capture!.manifestDigest,
+    const delMarkedW7ReqId = randomUUID();
+    const delMarkedW7Command = {
+      workspaceId: delMarkedWs.id,
+      backupId: delMarkedBackupId,
+      acknowledgeLostSafety: true as const,
+    };
+    const delMarkedPreservationId = allocateEntityId('wsbak');
+    const delMarkedActor = seedRestoreActor(dataRoot, adminCaller);
+    await client.withWorkspaceFreeze(delMarkedWs.id, async (withinFreeze) => {
+      const delMarkedPreservation = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId: delMarkedWs.id,
+        backupId: delMarkedPreservationId,
+        purpose: 'preservation',
+        requestBinding: {
+          command: 'workspace.backup-restore',
+          requestId: delMarkedW7ReqId,
+          actorId: adminCaller.userId,
+          inputHash: sha256CanonicalJson(delMarkedW7Command),
         },
-      })
-    ).rejects.toThrow(LifecycleGateError);
+        withinFreeze,
+      });
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
+      await expect(
+        client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+          caller: adminCaller,
+          actor: delMarkedActor,
+          start: {
+            ...delMarkedW7Command,
+            dataRoot,
+            expectedRegistryRevision: delMarkedRev,
+            requestId: delMarkedW7ReqId,
+            sourceManifestDigest: delMarkedBackup.capture!.manifestDigest,
+            preservationBackupId: delMarkedPreservationId,
+            preservationManifestDigest: delMarkedPreservation.capture!.manifestDigest,
+            expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+            serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+              { finite: [], writes: [] },
+              { removed: [], blocked: [] }
+            ),
+          },
+        })
+      ).rejects.toThrow(LifecycleGateError);
+    });
 
     // W5 guard: forged unfinishedWork: 0 cannot commit W5 while a real Turn is running.
     const forgedArchiveId = randomUUID();

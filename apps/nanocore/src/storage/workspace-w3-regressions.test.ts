@@ -56,6 +56,7 @@ import {
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -87,7 +88,10 @@ import {
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
-import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
+import {
+  admittedServerPolicyWithHead,
+  readRestoreServerAuthority,
+} from '../workspace/workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   downloadWorkspaceBackupOffMain,
@@ -720,6 +724,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked', status: 409 });
 
+    const heldServerPolicy = await admittedServerPolicyWithHead(dataRoot);
+    expect(heldServerPolicy.headRevisionId).not.toBeNull();
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: admin,
@@ -734,6 +740,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           sourceManifestDigest: heldBackup.capture!.manifestDigest,
           preservationBackupId: allocateEntityId('wsbak'),
           preservationManifestDigest: heldBackup.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: heldServerPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
         },
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked' });
@@ -1904,20 +1915,45 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
       const reqId = randomUUID();
       const presId = allocateEntityId('wsbak');
-      const w7 = await freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
-        caller: admin,
-        actor,
-        start: {
-          dataRoot,
+      const restoreCommand = {
+        workspaceId: ws.id,
+        backupId: bakId,
+        acknowledgeLostSafety: true as const,
+      };
+      const w7 = await freshClient.withWorkspaceFreeze(ws.id, async (withinFreeze) => {
+        const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+          caller: CORE_CALLER,
           workspaceId: ws.id,
-          expectedRegistryRevision: pre.record.registryRevision,
-          requestId: reqId,
-          backupId: bakId,
-          acknowledgeLostSafety: true,
-          sourceManifestDigest: cap.capture!.manifestDigest,
-          preservationBackupId: presId,
-          preservationManifestDigest: cap.capture!.manifestDigest,
-        },
+          backupId: presId,
+          purpose: 'preservation',
+          requestBinding: {
+            command: 'workspace.backup-restore',
+            requestId: reqId,
+            actorId: admin.userId,
+            inputHash: sha256CanonicalJson(restoreCommand),
+          },
+          withinFreeze,
+        });
+        const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+        expect(serverPolicy.headRevisionId).not.toBeNull();
+        return freshClient.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
+          caller: admin,
+          actor,
+          start: {
+            ...restoreCommand,
+            dataRoot,
+            expectedRegistryRevision: pre.record.registryRevision,
+            requestId: reqId,
+            sourceManifestDigest: cap.capture!.manifestDigest,
+            preservationBackupId: presId,
+            preservationManifestDigest: preservation.capture!.manifestDigest,
+            expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+            serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+              { finite: [], writes: [] },
+              { removed: [], blocked: [] }
+            ),
+          },
+        });
       });
       const w7Rev = w7.value.registryRevision;
       const { record, serverUsers } = await freshClient.read(

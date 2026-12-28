@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -25,7 +26,10 @@ import { createKnowledgeOperationImplementations } from '../knowledge/workspace-
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
@@ -46,6 +50,7 @@ import {
   listWorkspaceRestoreCandidates,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
+import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -222,7 +227,7 @@ async function createRestoreFixture() {
 async function stopRestore(
   fx: Awaited<ReturnType<typeof createRestoreFixture>>,
   backupId: string,
-  scenario: 'legacy' | 'reviewed' | 'different-request'
+  scenario: 'legacy' | 'reviewed'
 ) {
   const { dataRoot, workspaceId, caller1: caller } = fx;
   const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
@@ -242,7 +247,7 @@ async function stopRestore(
   const requestId = randomUUID();
   const binding = {
     command: 'workspace.backup-restore' as const,
-    requestId: scenario === 'different-request' ? randomUUID() : requestId,
+    requestId,
     actorId: caller.userId,
     inputHash: sha256CanonicalJson(command),
   };
@@ -257,6 +262,8 @@ async function stopRestore(
       requestBinding: binding,
       withinFreeze,
     });
+    const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+    expect(serverPolicy.headRevisionId).not.toBeNull();
     return client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
       caller,
       actor: fx.restore1.actor,
@@ -268,6 +275,11 @@ async function stopRestore(
         sourceManifestDigest: cmp.backup.manifestDigest,
         preservationBackupId,
         preservationManifestDigest: capture!.manifestDigest,
+        expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+        serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+          { finite: [], writes: [] },
+          { removed: [], blocked: [] }
+        ),
       },
     });
   });
@@ -299,7 +311,7 @@ async function stopRestore(
     });
   const kept = await verifyKept();
   expect(kept.manifest.capturedRevision).toBe(cmp.live.registryRevision);
-  expect(kept.manifest.request?.requestId === requestId).toBe(scenario !== 'different-request');
+  expect(kept.manifest.request?.requestId).toBe(requestId);
   return { selector, stopped, verifyKept, digest: kept.manifestDigest };
 }
 
@@ -1157,26 +1169,49 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
     // Admit W7 directly and stop before W1 to simulate a crash during switch.
     const restoreRequestId = randomUUID();
-    const admitted = await getCoreStorageClient(dataRoot).write(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreStartCommit,
-      {
+    const restoreCommand = {
+      workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      confirmedChoice: cmp.canonicalChoice!,
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const client = getCoreStorageClient(dataRoot);
+    const admitted = await client.withWorkspaceFreeze(workspaceId, async (withinFreeze) => {
+      const preservation = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId,
+        backupId: preservationBackupId,
+        purpose: 'preservation',
+        requestBinding: {
+          command: 'workspace.backup-restore',
+          requestId: restoreRequestId,
+          actorId: caller1.userId,
+          inputHash: sha256CanonicalJson(restoreCommand),
+        },
+        withinFreeze,
+      });
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
+      return client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
         caller: caller1,
         actor: fx.restore1.actor,
         start: {
-          workspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          confirmedChoice: cmp.canonicalChoice!,
+          ...restoreCommand,
           dataRoot,
           expectedRegistryRevision: cmp.live.registryRevision,
           requestId: restoreRequestId,
           sourceManifestDigest: cmp.backup.manifestDigest,
-          preservationBackupId: allocateEntityId('wsbak'),
-          preservationManifestDigest: `sha256:${'a'.repeat(64)}`,
+          preservationBackupId,
+          preservationManifestDigest: preservation.capture!.manifestDigest,
+          expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+          serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+            { finite: [], writes: [] },
+            { removed: [], blocked: [] }
+          ),
         },
-      }
-    );
+      });
+    });
     expect(admitted.value.registryRevision).toBeGreaterThan(cmp.live.registryRevision);
 
     // Simulate process restart by draining and closing all storage clients.
@@ -1485,14 +1520,187 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
 
   it('A-FLT-64: a verified preservation for another request cannot authorize publication', async () => {
     const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId } = fx;
+    const { dataRoot, workspaceId, caller1: caller } = fx;
     const backupId = await fx.backupNow();
     await fx.archiveNow();
-    const { selector, stopped, verifyKept, digest } = await stopRestore(
-      fx,
+    const cmp = await inspectWorkspaceRestoreComparison(dataRoot, {
+      ...fx.restore1,
+      workspaceId,
       backupId,
-      'different-request'
+    });
+    expect(cmp.canRestore).toBe(true);
+    expect(cmp.canonicalChoice).not.toBeNull();
+    expect(cmp.live.generation).toBe(1);
+
+    const command = {
+      workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      confirmedChoice: cmp.canonicalChoice!,
+    };
+    const requestId = randomUUID();
+    const otherRequestId = randomUUID();
+    const otherBinding = {
+      command: 'workspace.backup-restore' as const,
+      requestId: otherRequestId,
+      actorId: caller.userId,
+      inputHash: sha256CanonicalJson(command),
+    };
+    const matchingBinding = {
+      command: 'workspace.backup-restore' as const,
+      requestId,
+      actorId: caller.userId,
+      inputHash: sha256CanonicalJson(command),
+    };
+    const preservationBackupId = allocateEntityId('wsbak');
+    const backupPath = workspaceBackupDir(dataRoot, workspaceId, preservationBackupId);
+    const client = getCoreStorageClient(dataRoot);
+    const noOpNarrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+      { finite: [], writes: [] },
+      { removed: [], blocked: [] }
     );
+
+    // 1. Capture a genuine owner-sealed preservation bound to another request, verify it is valid
+    // in its own right, and prove W7 itself refuses it with 409 recovery_required and no state change.
+    const otherCapture = await client.withWorkspaceFreeze(workspaceId, (withinFreeze) =>
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId,
+        backupId: preservationBackupId,
+        purpose: 'preservation',
+        requestBinding: otherBinding,
+        withinFreeze,
+      })
+    );
+    const verifyOtherKept = () =>
+      fileWorkerVerifyWorkspaceBackup({
+        dataRoot,
+        workspaceId,
+        backupId: preservationBackupId,
+        expectedPurposes: ['preservation'],
+        expectedSourceGeneration: 1,
+        expectedRequest: otherBinding,
+      });
+    const otherKept = await verifyOtherKept();
+    expect(otherKept.manifest.capturedRevision).toBe(cmp.live.registryRevision);
+    expect(otherKept.manifest.request?.requestId).toBe(otherRequestId);
+    expect(otherKept.manifest.request?.requestId).not.toBe(requestId);
+    expect(otherKept.manifestDigest).toBe(otherCapture.capture!.manifestDigest);
+
+    const serverPolicyBeforeW7 = await admittedServerPolicyWithHead(dataRoot);
+    expect(serverPolicyBeforeW7.headRevisionId).not.toBeNull();
+    await expect(
+      client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.restoreStartCommit, {
+        caller,
+        actor: fx.restore1.actor,
+        start: {
+          ...command,
+          dataRoot,
+          expectedRegistryRevision: cmp.live.registryRevision,
+          requestId,
+          sourceManifestDigest: cmp.backup.manifestDigest,
+          preservationBackupId,
+          preservationManifestDigest: otherKept.manifestDigest,
+          expectedServerPolicyHeadRevisionId: serverPolicyBeforeW7.headRevisionId!,
+          serverPolicyNarrowingDigest: noOpNarrowingDigest,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(
+      await inspectWorkspaceCurrentHolds(dataRoot, { ...fx.restore1, workspaceId })
+    ).toMatchObject({
+      lifecycleState: 'archived',
+      currentGeneration: 1,
+      currentRegistryRevision: cmp.live.registryRevision,
+      activeRestoringRequestId: null,
+    });
+
+    // 2. Separately admit a correctly bound W7 with the same preservationBackupId, verify stopped
+    // state and original kept copy, then substitute the genuine other-request bundle via TA-6 fault
+    // injection on isolated copies (preserving the original bundle) so finish verifies and refuses it.
+    const isolatedCopiesDir = mkdtempSync(join(tmpdir(), 'openkit-restore-other-req-'));
+    roots.push(isolatedCopiesDir);
+    const otherBundleCopy = join(isolatedCopiesDir, 'other-request-bundle');
+    const originalBundleCopy = join(isolatedCopiesDir, 'original-request-bundle');
+    cpSync(backupPath, otherBundleCopy, { recursive: true });
+    rmSync(backupPath, { recursive: true, force: true });
+
+    const { value, matchingDigest } = await client.withWorkspaceFreeze(
+      workspaceId,
+      async (withinFreeze) => {
+        const { capture } = await captureWorkspaceBackupOffMain(dataRoot, {
+          caller: CORE_CALLER,
+          workspaceId,
+          backupId: preservationBackupId,
+          purpose: 'preservation',
+          requestBinding: matchingBinding,
+          withinFreeze,
+        });
+        const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+        expect(serverPolicy.headRevisionId).not.toBeNull();
+        const admittedW7 = await client.write(
+          coreTarget(dataRoot),
+          workspaceStorageOperations.ops.restoreStartCommit,
+          {
+            caller,
+            actor: fx.restore1.actor,
+            start: {
+              ...command,
+              dataRoot,
+              expectedRegistryRevision: cmp.live.registryRevision,
+              requestId,
+              sourceManifestDigest: cmp.backup.manifestDigest,
+              preservationBackupId,
+              preservationManifestDigest: capture!.manifestDigest,
+              expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+              serverPolicyNarrowingDigest: noOpNarrowingDigest,
+            },
+          }
+        );
+        return { value: admittedW7.value, matchingDigest: capture!.manifestDigest };
+      }
+    );
+    const selector = {
+      restoreOriginalKey: `workspace-w7:${workspaceId}:${caller.userId}:${requestId}`,
+      w7Revision: value.registryRevision,
+    };
+    expect(selector.w7Revision).toBe(cmp.live.registryRevision + 1);
+    const stopped = await inspectWorkspaceRestoreAttempt(dataRoot, {
+      ...fx.restore1,
+      workspaceId,
+      selector,
+    });
+    expect(stopped).toMatchObject({
+      workspaceId,
+      state: 'stopped',
+      attempt: { ...selector, requestId, requestedBy: caller.userId },
+      source: { backupId, manifestDigest: cmp.backup.manifestDigest, currentlyAvailable: true },
+      predecessor: { fromGeneration: 1, preservationBackupId },
+    });
+    const originalKept = await fileWorkerVerifyWorkspaceBackup({
+      dataRoot,
+      workspaceId,
+      backupId: preservationBackupId,
+      expectedPurposes: ['preservation'],
+      expectedSourceGeneration: 1,
+      expectedRequest: matchingBinding,
+    });
+    expect(originalKept.manifest.capturedRevision).toBe(cmp.live.registryRevision);
+    expect(originalKept.manifest.request?.requestId).toBe(requestId);
+    expect(originalKept.manifestDigest).toBe(matchingDigest);
+
+    // TA-6 post-admission fault injection: preserve the original matching bundle and substitute
+    // the whole genuine owner-sealed bundle for the other request with the same backupId.
+    renameSync(backupPath, originalBundleCopy);
+    cpSync(otherBundleCopy, backupPath, { recursive: true });
+    expect(existsSync(originalBundleCopy)).toBe(true);
+
+    const substitutedKept = await verifyOtherKept();
+    expect(substitutedKept.manifest.capturedRevision).toBe(cmp.live.registryRevision);
+    expect(substitutedKept.manifest.request?.requestId).toBe(otherRequestId);
+    expect(substitutedKept.manifest.request?.requestId).not.toBe(requestId);
+    expect(substitutedKept.manifestDigest).toBe(otherKept.manifestDigest);
+
     await expect
       .soft(
         finishWorkspaceRestoreAttempt(dataRoot, {
@@ -1510,7 +1718,8 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       currentRegistryRevision: selector.w7Revision,
       activeRestoringRequestId: stopped.attempt.requestId,
     });
-    expect((await verifyKept()).manifestDigest).toBe(digest);
+    expect((await verifyOtherKept()).manifestDigest).toBe(otherKept.manifestDigest);
+    expect(existsSync(originalBundleCopy)).toBe(true);
   });
 
   it('F1 Finding 4: distinguishes failed damage inspection from clean/damaged state and blocks replacement', async () => {
@@ -2028,26 +2237,53 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     // 4. Typed needsNewReview on legacy choice-less stopped W7 attempt.
     rmSync(dsPath, { force: true });
     const legacyReqId = randomUUID();
-    const admitted = await getCoreStorageClient(dataRoot).write(
-      coreTarget(dataRoot),
-      workspaceStorageOperations.ops.restoreStartCommit,
-      {
-        caller: caller1,
-        actor: fx.restore1.actor,
-        start: {
-          workspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          // No confirmedChoice -> legacy choice-less W7 hash!
-          dataRoot,
-          expectedRegistryRevision: baseCmp.live.registryRevision,
+    const legacyCommand = {
+      workspaceId,
+      backupId,
+      acknowledgeLostSafety: true as const,
+      // No confirmedChoice -> legacy choice-less W7 hash!
+    };
+    const legacyPreservationBackupId = allocateEntityId('wsbak');
+    const legacyClient = getCoreStorageClient(dataRoot);
+    const admitted = await legacyClient.withWorkspaceFreeze(workspaceId, async (withinFreeze) => {
+      const legacyPreservation = await captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId,
+        backupId: legacyPreservationBackupId,
+        purpose: 'preservation',
+        requestBinding: {
+          command: 'workspace.backup-restore',
           requestId: legacyReqId,
-          sourceManifestDigest: baseCmp.backup.manifestDigest,
-          preservationBackupId: allocateEntityId('wsbak'),
-          preservationManifestDigest: `sha256:${'b'.repeat(64)}`,
+          actorId: caller1.userId,
+          inputHash: sha256CanonicalJson(legacyCommand),
         },
-      }
-    );
+        withinFreeze,
+      });
+      const serverPolicy = await admittedServerPolicyWithHead(dataRoot);
+      expect(serverPolicy.headRevisionId).not.toBeNull();
+      return legacyClient.write(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.restoreStartCommit,
+        {
+          caller: caller1,
+          actor: fx.restore1.actor,
+          start: {
+            ...legacyCommand,
+            dataRoot,
+            expectedRegistryRevision: baseCmp.live.registryRevision,
+            requestId: legacyReqId,
+            sourceManifestDigest: baseCmp.backup.manifestDigest,
+            preservationBackupId: legacyPreservationBackupId,
+            preservationManifestDigest: legacyPreservation.capture!.manifestDigest,
+            expectedServerPolicyHeadRevisionId: serverPolicy.headRevisionId!,
+            serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(
+              { finite: [], writes: [] },
+              { removed: [], blocked: [] }
+            ),
+          },
+        }
+      );
+    });
     expect(admitted.value.lifecycleState).toBe('restoring');
     const stoppedLegacy = await inspectWorkspaceRestoreAttempt(dataRoot, {
       ...fx.restore1,
