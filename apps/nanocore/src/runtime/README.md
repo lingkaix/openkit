@@ -124,14 +124,14 @@ Run `src/runtime/worker-context.contract.test.ts` after a change here.
 
 ## The work of a Goal
 
-A Task of a Goal is a Worker Thread with one more fact: the card that it works for. Its order, its Host, its files, its questions and its recovery are those of every Worker Thread; the Goal adds who may ask for the work, what the approved Plan gives, and when the work is over.
+A Task of a Goal is a Worker Thread with one more fact: the card that it works for. Its order, its Host, its files, its questions and its recovery are those of every Worker Thread; the Goal adds who may ask for the work, what the active Goal delegation gives, and when the work is over.
 
-- `../goals/goal-task-operations.ts` starts a Task or sends it the next message. It is the strict point: in the write that admits the Turn it reads the Coordinator Turn, the Plan, the card, the intent and the Task again. It also tells `worker-tools.ts` what limits the Worker of a Task.
-- `../goals/goal-decisions.ts` says what the approved Plan gives now, or nothing when its time is over or the Goal stops. `../goals/goal-task-plan.ts` decides with it whether the Plan gives one piece of work. The Coordinator asks when it gives the work, and `launch-permission.ts` asks again before the Worker starts, because a Task can wait for a Host until the time of its Plan is over, or until a person approves another Plan or changes the intent. Work that was given under what is not current any more does not start; the Coordinator reads the Goal and gives it again.
+- `../goals/goal-task-operations.ts` starts a Task or sends it the next message. It is the strict point: in the write that admits the Turn it reads the Coordinator Turn, the active delegation, the card, the intent and the Task again. It also tells `worker-tools.ts` what limits the Worker of a Task.
+- `../goals/goal-delegation.ts` resolves what the active human delegation on the Goal gives now, or nothing when the Goal is not active, the delegation was withdrawn, or its `notAfter` time is over. `../goals/goal-task-plan.ts` checks with the Policy Kernel whether the responsible person's current rights, the active delegation (including live card ancestry) and the Task's declared resources allow the work. The Coordinator checks at dispatch, and `launch-permission.ts` checks again before the Worker starts, because a Task can wait for a Host while the delegation changes or expires, the card moves, or the intent changes. Work whose basis or delegation no longer allows it does not start; the Coordinator wakes, reads the Goal and decides again.
 - `../goals/goal-task-state.ts` says whether a Task takes work, and `../goals/goal-tasks.ts` creates, stops and ends one. Every Turn in a Task Thread asks it, also one that a person starts.
 - `../goals/goal-stop.ts` ends a Goal or a card in two steps: first nothing new starts and the Workers are asked to stop, and the end follows when the last one has ended. `../goals/goal-settle-operations.ts` finds that second step in the stored records, after each change and when Core starts, so a crash between the steps loses nothing.
 - `../goals/goal-wake-operations.ts` finds the Goals that their Coordinator has to read again.
-- `../goals/goal-commands.ts` and `../goals/goal-plan.ts` own what a person changes: the intent, the cards and the Plan.
+- `../goals/goal-commands.ts` and `../goals/goal-decisions.ts` own what a person or Coordinator changes: the intent, the delegation, the cards, board change proposals and completion acceptance.
 
 ## Verification
 

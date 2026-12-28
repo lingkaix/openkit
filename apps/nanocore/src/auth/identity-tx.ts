@@ -952,6 +952,45 @@ export interface ReconcileAccessTokensOnRestoreResult {
   readonly narrowedAccessTokens: number;
 }
 
+/** Returns true when a stored `principal_ref_json` identifies a Channel Token (`A-STO-123`). */
+function isChannelPrincipalRefJson(principalRefJson: string | null): boolean {
+  if (!principalRefJson) return false;
+  try {
+    const parsed = JSON.parse(principalRefJson) as unknown;
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      'channel' in parsed &&
+      parsed.channel !== null &&
+      parsed.channel !== undefined
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Records one system Audit event for a Channel Token revoked during whole-deployment restore. */
+function appendRestoredChannelTokenRevokeAuditInTx(
+  tx: StorageWriteTx,
+  tokenId: string,
+  now: Date
+): void {
+  appendAuditEvent(
+    tx,
+    prepareAuditEvent({
+      workspaceId: null,
+      action: 'auth.token.revoke',
+      category: 'system',
+      actor: { kind: 'system', id: 'openkit-restore', responsibleUserId: null },
+      outcome: 'succeeded',
+      resource: `auth-token:${tokenId}`,
+      severity: 'info',
+      now,
+      summary: `Access token ${tokenId} revoked on whole-deployment restore (Channel state excluded).`,
+    })
+  );
+}
+
 /** Reads all OpenKit access tokens and computes which ones are currently in force inside `tx`. */
 export function readAccessTokenSnapshotForRestoreInTx(
   tx: StorageReadTx,
@@ -968,8 +1007,10 @@ export function readAccessTokenSnapshotForRestoreInTx(
       row,
       source === 'replaced' ? restoreRecord('access Token', row.schemaVersion) : storedRecord
     );
+    // Channel state is excluded at whole-deployment restore (A-STO-123), so Channel Tokens never stay active.
     if (
       !record.runSubject &&
+      !record.principalRef?.channel &&
       evaluateOpenKitAccessTokenUsability(record, now).usable &&
       readTokenLineage(reader, record, now) !== null
     ) {
@@ -1003,12 +1044,24 @@ export function reconcileAccessTokensOnRestoreInTx(
 ): ReconcileAccessTokensOnRestoreResult {
   const nowIso = now.toISOString();
   if (!replaced) {
+    const channelTokenIds = stagedTx
+      .all<{ readonly token_id: string; readonly principal_ref_json: string | null }>(
+        `SELECT token_id, principal_ref_json
+         FROM openkit_access_tokens
+         WHERE status <> 'revoked'
+         ORDER BY token_id`
+      )
+      .filter((row) => isChannelPrincipalRefJson(row.principal_ref_json))
+      .map((row) => row.token_id);
     const endedAccessTokens = stagedTx.run(
       `UPDATE openkit_access_tokens
        SET status = 'revoked', revoked_at = ?
        WHERE status <> 'revoked'`,
       nowIso
     ).changes;
+    for (const tokenId of channelTokenIds) {
+      appendRestoredChannelTokenRevokeAuditInTx(stagedTx, tokenId, now);
+    }
     stagedTx.run(
       'DELETE FROM server_settings WHERE key LIKE ?',
       `${DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX}%`
@@ -1076,6 +1129,9 @@ export function reconcileAccessTokensOnRestoreInTx(
         presentRow?.revoked_at ?? nowIso,
         stagedRow.token_id
       );
+      if (isChannelPrincipalRefJson(stagedRow.principal_ref_json)) {
+        appendRestoredChannelTokenRevokeAuditInTx(stagedTx, stagedRow.token_id, now);
+      }
       endedAccessTokens += 1;
     }
   }
@@ -1092,6 +1148,7 @@ export function reconcileAccessTokensOnRestoreInTx(
       const record = readOpenKitAccessTokenRow(row);
       if (
         record.runSubject ||
+        record.principalRef?.channel ||
         !evaluateOpenKitAccessTokenUsability(record, now).usable ||
         readTokenLineage(reader, record, now) === null
       ) {
@@ -1102,6 +1159,9 @@ export function reconcileAccessTokensOnRestoreInTx(
           nowIso,
           row.token_id
         );
+        if (record.principalRef?.channel) {
+          appendRestoredChannelTokenRevokeAuditInTx(stagedTx, row.token_id, now);
+        }
         endedAccessTokens += 1;
         newlyRevoked += 1;
       }

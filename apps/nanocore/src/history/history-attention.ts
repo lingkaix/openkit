@@ -1,6 +1,7 @@
 import { type HumanAttentionRow, operationHttpPath } from '@openkit/app-api-schemas';
 import { boundedJsonText } from '../bounded-read-text.js';
 import { type AttentionRequest, openThreadAction } from '../entry/attention.js';
+import { projectGoalGateForReader } from '../goals/index.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { listOpenArtifactReviews } from './artifact-reviews.js';
 import { type GateReadCaller, type GateRecord, listGates } from './gate.js';
@@ -25,16 +26,31 @@ export async function pendingRequestAttention(
     state: 'pending',
     ...(threadIds ? { threadIds } : {}),
   });
-  return Promise.all(
+  const rows = await Promise.all(
     gates
       .filter(
         ({ responsibleUserId }) =>
           responsibleUserId === caller.actorId || caller.actorAuthority.isDeploymentAdministrator
       )
-      .map(async (gate) =>
-        gate.kind === 'approval' ? approvalRow(gate, await mayApprove(gate)) : questionRow(gate)
-      )
+      .map(async (gate): Promise<HumanAttentionRow | null> => {
+        if (gate.kind !== 'approval') return questionRow(gate);
+        const goalProjection = await projectGoalGateForReader(dataRoot, gate, {
+          caller: context.caller,
+          outputThreadId: null,
+          toModel: false,
+          signal: context.signal,
+        });
+        if (goalProjection.isGoalGate && !goalProjection.visible) return null;
+        return approvalRow(
+          gate,
+          await mayApprove(gate),
+          goalProjection.hasUnavailableAttachments
+            ? 'This attachment is no longer available.'
+            : undefined
+        );
+      })
   );
+  return rows.filter((row): row is HumanAttentionRow => row !== null);
 }
 
 /** Fields that both kinds of pending request share. */
@@ -57,7 +73,11 @@ const withdraw = {
   href: operationHttpPath('pending-request.withdraw'),
 };
 
-function approvalRow(gate: GateRecord, mayApprove: boolean): HumanAttentionRow {
+function approvalRow(
+  gate: GateRecord,
+  mayApprove: boolean,
+  disabledReason = 'This request cannot be approved now.'
+): HumanAttentionRow {
   const row = pendingRow(gate);
   const respond = { method: 'POST' as const, href: operationHttpPath('approval.respond') };
   return {
@@ -80,7 +100,7 @@ function approvalRow(gate: GateRecord, mayApprove: boolean): HumanAttentionRow {
         ...respond,
         kind: 'grant_approval',
         label: 'Approve',
-        ...(mayApprove ? {} : { disabled: true, reason: 'This request cannot be approved now.' }),
+        ...(mayApprove ? {} : { disabled: true, reason: disabledReason }),
       },
       { ...respond, kind: 'deny_approval', label: 'Deny' },
       withdraw,

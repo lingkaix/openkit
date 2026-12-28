@@ -681,7 +681,25 @@ describe('M1 Six-journal populated upgrade, additive proof, admission, and integ
     } finally {
       checkpointAndClose(db0);
     }
-    const baseBytes = statSync(dbPath).size;
+    // New receipts can reuse pages freed by migration without extending the checkpointed file.
+    const measure = (pairs: number) => {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        const fileBytes = statSync(dbPath).size;
+        const pageSize = db.pragma('page_size', { simple: true }) as number;
+        const pages = db.pragma('page_count', { simple: true }) as number;
+        const free = db.pragma('freelist_count', { simple: true }) as number;
+        expect(fileBytes).toBe(pages * pageSize);
+        expect(db.prepare('SELECT count(*) FROM idempotency_requests').pluck().get()).toBe(pairs);
+        expect(db.prepare('SELECT count(*) FROM lifecycle_original_commits').pluck().get()).toBe(
+          pairs
+        );
+        return { fileBytes, occupiedBytes: (pages - free) * pageSize };
+      } finally {
+        db.close();
+      }
+    };
+    const baseline = measure(0);
 
     const insertReceipts = (startIndex: number, count: number) => {
       const db = new Database(dbPath);
@@ -736,12 +754,14 @@ describe('M1 Six-journal populated upgrade, additive proof, admission, and integ
     };
 
     insertReceipts(0, 100);
-    const bytesAt100 = statSync(dbPath).size;
+    const at100 = measure(100);
     insertReceipts(100, 900);
-    const bytesAt1000 = statSync(dbPath).size;
+    const at1000 = measure(1000);
 
-    const delta100 = bytesAt100 - baseBytes;
-    const delta1000 = bytesAt1000 - baseBytes;
+    expect(at100.fileBytes).toBeGreaterThanOrEqual(baseline.fileBytes);
+    expect(at1000.fileBytes).toBeGreaterThan(at100.fileBytes);
+    const delta100 = at100.occupiedBytes - baseline.occupiedBytes;
+    const delta1000 = at1000.occupiedBytes - baseline.occupiedBytes;
     const bytesPerPairAt1000 = Math.round(delta1000 / 1000);
 
     // Every required receipt remains intact; growth is monotonic and bounded (~1-3 KB per pair).
@@ -749,21 +769,5 @@ describe('M1 Six-journal populated upgrade, additive proof, admission, and integ
     expect(delta1000).toBeGreaterThan(delta100);
     expect(bytesPerPairAt1000).toBeGreaterThan(200);
     expect(bytesPerPairAt1000).toBeLessThan(8192);
-
-    const verifyDb = new Database(dbPath, { readonly: true });
-    try {
-      const idempCount = (
-        verifyDb.prepare('SELECT count(*) AS c FROM idempotency_requests').get() as { c: number }
-      ).c;
-      const origCount = (
-        verifyDb.prepare('SELECT count(*) AS c FROM lifecycle_original_commits').get() as {
-          c: number;
-        }
-      ).c;
-      expect(idempCount).toBe(1000);
-      expect(origCount).toBe(1000);
-    } finally {
-      verifyDb.close();
-    }
   });
 });

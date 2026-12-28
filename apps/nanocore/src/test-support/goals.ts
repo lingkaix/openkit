@@ -35,7 +35,9 @@ export async function arrangeGoals(answer: (request: ModelRequest) => ModelReply
   const call = (name: string, input: object, requestId = randomUUID(), session = owner.session) =>
     core.call(name, { workspaceId, ...input }, session, requestId);
   const goalOf = async (intent = 'Publish one field guide') => {
-    const { goal } = ok(await call('goal.create', { intent }));
+    const { goal } = ok(
+      await call('goal.create', { intent, completionEvidence: ['The published guide'] })
+    );
     const address = { threadId: goal.threadId, goalId: goal.goalId };
     return {
       address,
@@ -55,51 +57,26 @@ export async function arrangeGoals(answer: (request: ModelRequest) => ModelReply
   };
 }
 
-/** Proposes one Plan for exactly the Goal that the record shows. */
-export function planFor(record: ReturnType<typeof recordOf>, boundaries = 'Local walks only') {
-  const { goalId, workspaceId, intent, intentRevision, changeRevision } = record.goal;
-  const container = { kind: 'goal', id: goalId, owner: { kind: 'workspace', workspaceId } };
-  return {
-    name: 'goal_plan_propose',
-    arguments: {
-      expectedRevision: changeRevision,
-      commitment: {
-        intentBasis: { revision: intentRevision, intent },
-        cards: [],
-        permittedAdjustments: 'The order of the walks',
-        completionEvidence: ['The published guide'],
-        boundaries,
-      },
-      goalDomain: {
-        id: 'field-guide',
-        scope: {
-          subjects: [{ kind: 'agent', id: 'local-worker' }],
-          actions: ['knowledge.read'],
-          resources: [{ kind: 'container', container }],
-        },
-        lifetime: { anchor: container },
-      },
-    },
-  };
-}
+/** A preview of one board change, with no authority to run a Worker. */
+export const mapChange = {
+  summary: 'Add the local map',
+  operations: [{ op: 'card.create', description: 'Draw maps', disposition: 'selected' }],
+};
 
 /** How long a check waits for the work of a Coordinator. */
 export const patient = { timeout: 20_000 };
 
-/** A Goal with an approved Plan, whose Coordinator has handed in one result without evidence. */
+/** A Coordinator discloses missing evidence after an incomplete submission is refused. */
 export async function arrangeGoalResult() {
   const refusals: unknown[] = [];
   const arranged = await arrangeGoals((request) => {
     const { goal } = recordOf(request);
     const last = lastToolResult(request) as { readonly code?: string } | undefined;
-    if (goal.activePlanVersionId === null)
-      return last ? { text: 'Proposed.' } : { toolCalls: [planFor(recordOf(request))] };
     if (last?.code) refusals.push(last.code);
     if (last && !last.code) return { text: 'Handed in.' };
     const candidate = {
       intent: goal.intent,
       intentRevision: goal.intentRevision,
-      planVersionId: goal.activePlanVersionId,
       evidence: [],
       unresolvedWork: last ? ['The published guide'] : [],
       summary: 'The guide is written.',
@@ -119,18 +96,8 @@ export async function arrangeGoalResult() {
     decision = 'granted',
     session = arranged.owner.session
   ) => call(operation, { ...address, pendingRequestId, decision }, randomUUID(), session);
-  await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Proposed.');
-  const plan = await openRequest('goal.plan.approve');
-  ok(await decide('goal.plan.approve', plan.requestId));
   await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Handed in.');
   provider.answer = () => ({ text: 'Late answer', hold: true });
-  /** A person proposes a newer Plan. */
-  const proposePlan = async () => {
-    const { goal } = await read();
-    const { arguments: proposal } = planFor({ goal }, 'Day walks only');
-    ok(await call('goal.plan.propose', { ...address, ...proposal }));
-    return openRequest('goal.plan.approve');
-  };
   const result = await openRequest('goal.completion.accept');
-  return { ...arranged, address, read, items, openRequest, decide, proposePlan, result, refusals };
+  return { ...arranged, address, read, items, openRequest, decide, result, refusals };
 }

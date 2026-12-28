@@ -19,6 +19,7 @@ import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-conf
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
+import { assertTaskKnowledgePagesAvailable } from '../goals/index.js';
 import {
   type StartCommand,
   startedTurnIdForCommand,
@@ -44,7 +45,7 @@ import {
   type TurnStart,
 } from '../runtime/turn-execution.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   admitStartedTurn,
@@ -284,19 +285,20 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
 
   /**
    * Refuses a human continuation on a Goal Task Thread when the caller is not the Goal's
-   * responsible person, the Card or Task has ended, or the current approved Plan no longer grants
+   * responsible person, the Card or Task has ended, or the current delegation no longer grants
    * the chosen Agent, its setup rights, or the Task's declared resources.
    */
   async function checkGoalTaskContinuation(
     actor: Actor,
     workspaceId: string,
     threadId: string,
-    agentId: string
+    agentId: string,
+    caller: StorageCaller
   ): Promise<void> {
     const task = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       goalTaskOperations.ops.scope,
-      { workspaceId, threadId, turnId: null, caller: CORE_CALLER }
+      { workspaceId, threadId, turnId: null, caller: CORE_CALLER, visibilityCaller: caller }
     );
     if (!task) return;
     const humanKernel = await withWorkerWorkspaceMembership(
@@ -333,6 +335,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       isGiven: false,
     });
     if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
+    await assertTaskKnowledgePagesAvailable(dataRoot, { workspaceId, threadId }, caller);
   }
 
   return {
@@ -368,7 +371,13 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         ? factsOf(workspaceId, request, { agentId: earlier.agentId })
         : checkWorkerTurn(command, actor, workspaceId, request);
       if (!earlier) {
-        await checkGoalTaskContinuation(actor, workspaceId, threadId, facts.agentId);
+        await checkGoalTaskContinuation(
+          actor,
+          workspaceId,
+          threadId,
+          facts.agentId,
+          history.caller
+        );
         resolveDelegatedBy({
           kind: 'handover',
           actor: { kind: 'agent', id: facts.agentId, responsibleUserId: actor.userId },
@@ -386,7 +395,16 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         choices,
         facts,
       });
-      // A repeat hands a Turn over that the first request could not. Execution knows any other one.
+      // Reading a prior result is harmless. Handing a pending Turn to Execution still needs authority.
+      if (replayed && turn.status === 'pending') {
+        await checkGoalTaskContinuation(
+          actor,
+          workspaceId,
+          threadId,
+          facts.agentId,
+          history.caller
+        );
+      }
       if (!replayed || turn.status === 'pending')
         await begin({ workspaceId, threadId, turnId: turn.id }, actor, {
           ...request,

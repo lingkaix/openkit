@@ -92,7 +92,6 @@ const ENDING_TEXT: Readonly<Record<string, string>> = {
   'goal-cancelled': 'Its Goal was cancelled.',
   'goal-completed': 'The result of its Goal was accepted.',
   'task-stopped': 'The Task of its Thread was stopped.',
-  'plan-superseded': 'A newer Plan was proposed.',
   'completion-superseded': 'A newer result of the Goal was handed in.',
   'responsible-user-lost': 'The person responsible for it left the Workspace.',
 };
@@ -111,7 +110,7 @@ const DISPOSITION_TEXT: Readonly<Record<Disposition, string>> = {
  */
 const FAILURE_TEXT: Readonly<Record<string, string>> = {
   not_found: 'What it names has changed or is gone since it was asked for.',
-  tool_unavailable: 'The rules or the Plan do not allow this Tool any more.',
+  tool_unavailable: 'The rules or current delegation do not allow this Tool any more.',
   'tool-left-supply': 'This Tool is not available any more.',
   approval_unavailable: 'The rules about Actions have changed since it was asked for.',
   workspace_access_denied: 'The access that it needs is gone.',

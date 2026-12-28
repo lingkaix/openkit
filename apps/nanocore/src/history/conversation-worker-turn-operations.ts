@@ -268,7 +268,8 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
           ...(input.fileInputs ? { fileInputs: input.fileInputs } : {}),
         },
         facts,
-        input.ingress
+        input.ingress,
+        input.caller
       );
       putItems(writer, turnId, selectionItems(input, artifacts, { threadId, turnId, at: now }));
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);

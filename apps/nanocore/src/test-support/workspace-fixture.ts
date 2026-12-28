@@ -11,7 +11,7 @@ import {
 import { prepareDatabases } from '../storage/boot-preparation.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { ensureLayout } from '../storage/fs-layout.js';
-import type { UserStorageCaller } from '../storage/storage-caller.js';
+import { EMPTY_CLOSED_THREADS, type UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import {
@@ -31,6 +31,7 @@ const caller = (userId: string): UserStorageCaller => ({
   kind: 'user',
   userId,
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 });
 
 async function closeAndRemove(dataRoot: string): Promise<void> {

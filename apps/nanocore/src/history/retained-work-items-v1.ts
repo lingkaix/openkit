@@ -3,6 +3,10 @@ import {
   AgentIdSchema,
   ArtifactIdSchema,
   AutomationIdSchema,
+  GoalBoardChangeAuditSchema,
+  GoalEntryPayloadSchema,
+  GoalHandoffPayloadSchema,
+  GoalWakeTickPayloadSchema,
   ItemIdSchema,
   KnowledgeEntryIdSchema,
   PresentationIdSchema,
@@ -358,6 +362,34 @@ const ToolCallItemSchema = BaseItemSchema.extend({
   durationMs: z.number().int().nonnegative().nullable(),
 });
 
+const KNOWN_GOAL_ENTRY_KINDS = new Set(['note', 'decision', 'review', 'measurement', 'summary']);
+
+/**
+ * Retained Goal entry reader fails closed on unrecognized future kinds (e.g. future sealed entries):
+ * body and extra payload are withheld and the entry decodes as `kind: 'unknown'` so readers show
+ * "cannot be read by this version" and never treat it as a decision or disclosable text.
+ */
+const StoredGoalEntryV1Schema = z.preprocess((value) => {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const rawKind = record.kind;
+    if (
+      typeof rawKind === 'string' &&
+      !KNOWN_GOAL_ENTRY_KINDS.has(rawKind) &&
+      rawKind !== 'unknown'
+    ) {
+      return {
+        goalId: record.goalId,
+        cardId: record.cardId ?? null,
+        cardRevision: record.cardRevision ?? null,
+        kind: 'unknown',
+        unknownKind: rawKind,
+      };
+    }
+  }
+  return value;
+}, GoalEntryPayloadSchema);
+
 /**
  * Handoff between agents.
  */
@@ -366,14 +398,51 @@ const AgentHandoffItemSchema = BaseItemSchema.extend({
   fromAgentId: AgentIdSchema,
   toAgentId: AgentIdSchema,
   reason: z.string().nullable(),
+  goalHandoff: GoalHandoffPayloadSchema.optional(),
 });
+
+function scrubUnknownGoalEntryStatusItem(value: unknown): unknown {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    if (record.type === 'status') {
+      const goalEntry = record.goalEntry;
+      if (goalEntry && typeof goalEntry === 'object' && !Array.isArray(goalEntry)) {
+        const rawKind = (goalEntry as Record<string, unknown>).kind;
+        if (
+          typeof rawKind === 'string' &&
+          !KNOWN_GOAL_ENTRY_KINDS.has(rawKind) &&
+          rawKind !== 'unknown'
+        ) {
+          return {
+            ...record,
+            title: 'Goal entry (unsupported version)',
+            summary: 'This entry cannot be read by this version.',
+            goalEntry: {
+              goalId: (goalEntry as Record<string, unknown>).goalId,
+              cardId: (goalEntry as Record<string, unknown>).cardId ?? null,
+              cardRevision: (goalEntry as Record<string, unknown>).cardRevision ?? null,
+              kind: 'unknown',
+              unknownKind: rawKind,
+            },
+          };
+        }
+      }
+    }
+  }
+  return value;
+}
 
 /**
  * Product-visible status item for bounded progress and state transitions.
+ * When `goalEntry.kind` is unrecognized by this version, BOTH the inner `goalEntry` AND outer
+ * `title`/`summary` are scrubbed fail-closed via `scrubUnknownGoalEntryStatusItem`.
  */
 const StatusItemSchema = BaseItemSchema.extend({
   /** Actual native result, never model-authored authority; the existing command receipt points to this Turn. */
   knowledgeMaintenanceResult: KnowledgeMaintenanceOutcomeSchema.optional(),
+  goalEntry: StoredGoalEntryV1Schema.optional(),
+  goalBoardChange: GoalBoardChangeAuditSchema.optional(),
+  goalWakeTick: GoalWakeTickPayloadSchema.optional(),
   type: z.literal('status'),
   level: z.enum(['info', 'warning', 'error']),
   title: z.string().min(1),
@@ -420,7 +489,7 @@ const GenerativeUiReferenceItemSchema = BaseItemSchema.extend({
 });
 
 /** Fixed retained Item revision format; wire-only Item changes do not alter v1 decoding. */
-export const StoredItemPayloadV1Schema = z.discriminatedUnion('type', [
+const StoredItemPayloadV1UnionSchema = z.discriminatedUnion('type', [
   UserMessageItemSchema,
   AssistantMessageItemSchema,
   ContextSummaryItemSchema,
@@ -439,3 +508,8 @@ export const StoredItemPayloadV1Schema = z.discriminatedUnion('type', [
   KnowledgeInjectionItemSchema,
   GenerativeUiReferenceItemSchema,
 ]);
+
+export const StoredItemPayloadV1Schema = z.preprocess(
+  scrubUnknownGoalEntryStatusItem,
+  StoredItemPayloadV1UnionSchema
+);

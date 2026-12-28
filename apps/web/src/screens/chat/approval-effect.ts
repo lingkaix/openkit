@@ -173,7 +173,12 @@ export function plainApprovalEffect(
   }
   const fields: ApprovalField[] = [];
   try {
-    collectFields(value, 0, fields, value.operation === 'goal.plan.approve');
+    collectFields(
+      value,
+      0,
+      fields,
+      value.operation === 'goal.plan.approve' || value.operation === 'goal.change.propose'
+    );
   } catch (error) {
     if (error instanceof EffectDepthExceeded) return null;
     throw error;

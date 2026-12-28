@@ -1,4 +1,5 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
+import { responsibleUserIdForActor } from '@openkit/protocol';
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { AssistantMessage, Button, InlineAlert, ItemCard, UserMessage } from '../../primitives';
@@ -23,11 +24,38 @@ import { contextSummaryCopy } from './timeline/source';
 import { TimelineTime } from './timeline/TimelineTime';
 import { durationDateTime, formatDuration } from './timeline/time';
 
+/** Role mention target carried by `GoalView.mentionDeliveries`. */
+export type GoalRoleMention =
+  | { readonly kind: 'goal-holder' }
+  | {
+      readonly kind: 'card-role';
+      readonly cardId: string;
+      readonly role: 'holder' | 'reviewer';
+    };
+
+/** Sender-only delivery outcome projected on `GoalView.mentionDeliveries`. */
+export type GoalMentionDelivery =
+  | {
+      readonly itemId: string;
+      readonly mention: GoalRoleMention;
+      readonly state: 'waiting' | 'refused' | 'unknown';
+    }
+  | {
+      readonly itemId: string;
+      readonly mention: GoalRoleMention;
+      readonly state: 'received';
+      readonly recipientAgentId?: string;
+    };
+
 export interface ItemViewProps {
   /** Item projected by the authoritative Thread stream. */
   item: ThreadItem;
   /** Authenticated viewer from the authorized dashboard; absent while loading. */
   viewerUserId?: string | null;
+  /** Display names already disclosed by the Thread dashboard. */
+  participantNames?: ReadonlyMap<string, string>;
+  /** Sender-only role-mention delivery outcomes from GoalView when already loaded. */
+  mentionDeliveries?: readonly GoalMentionDelivery[];
   /** Display-name projection for the recorded Item actor or assigned Turn Agent. */
   authorName?: string;
   /** Grant/deny an inline approval; omitted (or read-only) disables the actions. */
@@ -225,9 +253,42 @@ function ApprovalDecisionView({
  * are decidable inline (DESIGN.md §9.1), and human-authored items display only their
  * recorded actor identity with authorized display-name projections. Deep technical detail stays terse here.
  */
+function roleMentionKey(mention: GoalRoleMention): string {
+  return mention.kind === 'goal-holder'
+    ? 'goal-holder'
+    : `card-role:${mention.cardId}:${mention.role}`;
+}
+
+function roleMentionLabel(mention: GoalRoleMention): string {
+  if (mention.kind === 'goal-holder') return 'Coordinator';
+  return mention.role === 'holder' ? 'Card holder' : 'Reviewer';
+}
+
+function formatMentionDeliveryState(
+  delivery: GoalMentionDelivery,
+  participantNames?: ReadonlyMap<string, string>
+): string {
+  switch (delivery.state) {
+    case 'waiting':
+      return 'Waiting';
+    case 'received': {
+      if (!delivery.recipientAgentId) return 'Received';
+      const resolved =
+        participantNames?.get(`agent:${delivery.recipientAgentId}`) ?? delivery.recipientAgentId;
+      return `Received by ${resolved}`;
+    }
+    case 'refused':
+      return 'Refused';
+    case 'unknown':
+      return 'Status unknown';
+  }
+}
+
 export function ItemView({
   item,
   viewerUserId,
+  participantNames,
+  mentionDeliveries,
   authorName,
   onApprovalDecision,
   canApprove = true,
@@ -548,6 +609,56 @@ export function ItemView({
 
     case 'status': {
       if (item.title === 'Task Mode handoff') return <AssistantTaskHandoffLink item={item} />;
+      const entry = item.goalEntry;
+      if (entry && entry.kind !== 'unknown' && entry.mentions?.length) {
+        const targets = entry.mentions.map((mention) => {
+          if (mention.kind === 'goal-holder') return 'Coordinator';
+          if (mention.kind === 'card-role')
+            return mention.role === 'holder' ? 'Card holder' : 'Reviewer';
+          if (mention.userId === viewerUserId) return 'you';
+          return participantNames?.get(`user:${mention.userId}`) ?? 'a member';
+        });
+        const senderUserId = responsibleUserIdForActor(entry.author);
+        const canShowDeliveries =
+          Boolean(mentionDeliveries?.length) &&
+          typeof viewerUserId === 'string' &&
+          senderUserId !== null &&
+          senderUserId === viewerUserId;
+        const seenRoleKeys = new Set<string>();
+        const deliveryLines: { readonly key: string; readonly text: string }[] = [];
+        if (canShowDeliveries && mentionDeliveries) {
+          for (const mention of entry.mentions) {
+            if (mention.kind === 'person') continue;
+            const key = roleMentionKey(mention);
+            if (seenRoleKeys.has(key)) continue;
+            seenRoleKeys.add(key);
+            const matched = mentionDeliveries.find(
+              (delivery) => delivery.itemId === item.id && roleMentionKey(delivery.mention) === key
+            );
+            if (matched) {
+              deliveryLines.push({
+                key,
+                text: `${roleMentionLabel(mention)}: ${formatMentionDeliveryState(matched, participantNames)}`,
+              });
+            }
+          }
+        }
+        return (
+          <ItemCard
+            kind="informative"
+            title={`To ${targets.join(', ')}`}
+            meta={entry.body ?? item.summary ?? undefined}
+          >
+            {deliveryLines.length > 0 ? (
+              <div className="space-y-0.5 text-xs text-fg-muted">
+                {deliveryLines.map((line) => (
+                  <p key={line.key}>{line.text}</p>
+                ))}
+              </div>
+            ) : null}
+          </ItemCard>
+        );
+      }
       const title = visibleStatusTitle(item.title);
       const summary = visibleStatusSummary(item.summary);
       const revision = item.knowledgeMaintenanceResult?.notebookRevision;

@@ -20,7 +20,7 @@ import {
 } from '../../runtime/worker-storage-binding-storage-ops.js';
 import { serverStoragePath } from '../fs-layout.js';
 import { applyServerOwnerJournal } from '../migrate.js';
-import type { StorageCaller } from '../storage-caller.js';
+import { EMPTY_CLOSED_THREADS, type StorageCaller } from '../storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
@@ -103,6 +103,7 @@ export async function setupAdminFixture() {
     kind: 'user',
     userId: adminUserId,
     isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
   };
   const admission: OperationAdmissionOwner = {
     dataRoot: fixture.dataRoot,

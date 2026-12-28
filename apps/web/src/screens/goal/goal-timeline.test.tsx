@@ -7,6 +7,12 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import {
+  boardDefaults,
+  boardRequest,
+  firstAssignment,
+  selectedCard,
+} from '../../test/goal-fixtures';
 import { threadActivityHint } from '../chat/data';
 import { ThreadScreen } from '../chat/ThreadScreen';
 import { lintCopyText, timelineCopy } from '../chat/timeline/copy';
@@ -71,8 +77,7 @@ function view(): GoalView {
       intent: 'Ship release',
       intentRevision: 0,
       intentHistory: [],
-      activePlanVersionId: null,
-      proposedPlanVersionId: 'p1',
+      ...boardDefaults,
       disposition: null,
       changeRevision: 1,
       consideredRevision: 1,
@@ -84,10 +89,9 @@ function view(): GoalView {
         cardId: 'c1',
         goalId: 'g1',
         description: 'Verify release',
-        priority: 0,
+        ...selectedCard,
+        boardOrder: 0,
         revision: 2,
-        cancelled: false,
-        cancellationReason: null,
         createdAt: at,
         updatedAt: at,
       },
@@ -95,30 +99,11 @@ function view(): GoalView {
         cardId: 'c2',
         goalId: 'g1',
         description: 'Write the notes',
-        priority: 1,
+        ...selectedCard,
+        boardOrder: 1,
         revision: 1,
-        cancelled: false,
-        cancellationReason: null,
         createdAt: at,
         updatedAt: at,
-      },
-    ],
-    versions: [
-      {
-        planVersionId: 'p1',
-        goalId: 'g1',
-        sequence: 1,
-        bytes: 'Exact commitment',
-        digest: `sha256:${'a'.repeat(64)}`,
-        pendingRequestId: 'ap1',
-        createdAt: at,
-        commitment: {
-          intentBasis: { intent: 'Ship release', revision: 0 },
-          cards: [],
-          permittedAdjustments: 'Reorder',
-          completionEvidence: ['Report'],
-          boundaries: 'No publication',
-        },
       },
     ],
     tasks: [
@@ -126,7 +111,7 @@ function view(): GoalView {
         goalId: 'g1',
         cardId: 'c1',
         threadId: TASK_A,
-        planVersionId: 'p1',
+        ...firstAssignment,
         cardRevision: 1,
         intentRevision: 0,
         admittedAt: at,
@@ -143,7 +128,7 @@ function view(): GoalView {
         goalId: 'g1',
         cardId: 'c2',
         threadId: TASK_B,
-        planVersionId: 'p1',
+        ...firstAssignment,
         cardRevision: 1,
         intentRevision: 0,
         admittedAt: at,
@@ -157,19 +142,7 @@ function view(): GoalView {
         ],
       },
     ],
-    requests: [
-      {
-        requestId: 'ap1',
-        operation: 'goal.plan.approve',
-        state: 'pending',
-        resolution: null,
-        reason: null,
-        decidingActorId: null,
-        claim: 'unclaimed',
-        disposition: null,
-        exactIntent: { bytes: 'Exact commitment' },
-      },
-    ],
+    requests: [boardRequest()],
   };
 }
 
@@ -225,7 +198,7 @@ function mount(
     'goal.card.edit': vi.fn().mockResolvedValue(data),
     'goal.card.create': vi.fn().mockResolvedValue(data),
     'goal.intent.revise': vi.fn().mockResolvedValue(data),
-    'goal.plan.approve': vi.fn().mockResolvedValue(data),
+    'approval.respond': vi.fn().mockResolvedValue({}),
     'goal.completion.accept': vi.fn().mockResolvedValue(data),
     'goal.cancel': vi.fn().mockResolvedValue(data),
     'goal.create': vi.fn().mockResolvedValue(data),
@@ -249,7 +222,7 @@ function mount(
         attention({
           id: 'goal-row',
           threadId: GOAL_THREAD,
-          title: 'Approve the release plan',
+          title: 'Review the release change',
           createdAt: '2026-10-03T00:00:02.000Z',
         }),
         attention({
@@ -321,7 +294,7 @@ afterEach(() => {
 
 it('keeps identifiers and banned words out of the Goal screen in Work', async () => {
   mount();
-  expect(await screen.findByRole('heading', { name: 'Cards' })).toBeVisible();
+  expect(await screen.findByRole('region', { name: 'Goal board' })).toBeVisible();
   await waitFor(() => expect(document.querySelector('[data-timeline-lens="work"]')).not.toBeNull());
   expect(lintCopyText(document.body.textContent ?? '')).toEqual([]);
   expect(document.body.textContent).not.toMatch(/usr_|th_|tu_|sha256:/);
@@ -329,7 +302,7 @@ it('keeps identifiers and banned words out of the Goal screen in Work', async ()
 
 it('does not render linked Task items in the Goal timeline', async () => {
   const { threadItems } = mount();
-  expect(await screen.findByRole('heading', { name: 'Cards' })).toBeVisible();
+  expect(await screen.findByRole('region', { name: 'Goal board' })).toBeVisible();
   await waitFor(() => expect(threadItems).toHaveBeenCalled());
   expect(threadItems.mock.calls.map((call) => call[0].threadId)).toEqual([GOAL_THREAD]);
   expect(document.body.textContent).not.toContain(ALPHA);
@@ -339,14 +312,14 @@ it('does not render linked Task items in the Goal timeline', async () => {
 it('merges the Goal and Task Needs you rows and labels each Task', async () => {
   mount();
   const user = userEvent.setup();
-  const board = await screen.findByRole('heading', { name: 'Cards' });
+  const board = await screen.findByRole('region', { name: 'Goal board' });
   const summary = await screen.findByRole('button', { name: /3 need you/ });
   const lens = await screen.findByRole('group', { name: 'Timeline view' });
   expect(board.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(summary.compareDocumentPosition(lens) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   await user.click(summary);
   const needs = screen.getByRole('region', { name: timelineCopy.needsYouRegion });
-  expect(within(needs).getByRole('button', { name: /Approve the release plan/ })).toBeVisible();
+  expect(within(needs).getByRole('button', { name: /Review the release change/ })).toBeVisible();
   expect(within(needs).getByRole('button', { name: /Choose a date format/ })).toHaveTextContent(
     'Verify release'
   );
@@ -366,7 +339,7 @@ it('scrolls a Task Needs you row to that card', async () => {
 it('describes each Goal action and asks for confirmation only when cancelling', async () => {
   const { operations } = mount();
   const user = userEvent.setup();
-  await screen.findByRole('heading', { name: 'Cards' });
+  await user.click((await screen.findAllByRole('button', { name: 'Details' }))[0]!);
   function described(name: string) {
     const button = screen.getAllByRole('button', { name })[0];
     const id = button?.getAttribute('aria-describedby');
@@ -375,12 +348,22 @@ it('describes each Goal action and asks for confirmation only when cancelling', 
   }
   expect(described('Save intent')).toContain('does not change running Tasks');
   expect(described('Save card')).toContain('does not change running Tasks');
-  expect(described('Approve Plan')).toContain('start Tasks inside this plan');
+  expect(described('Approve')).toMatch(/change.*card|card.*change/i);
+  expect(described('Approve')).not.toMatch(/grant.*access|start Tasks inside/i);
   expect(described('Cancel Goal')).toContain('Stops new work');
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-  await user.click(screen.getByRole('button', { name: 'Approve Plan' }));
+  await user.click(screen.getByRole('button', { name: 'Reject' }));
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-  expect(operations['goal.plan.approve']).toHaveBeenCalled();
+  await waitFor(() =>
+    expect(operations['approval.respond']).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: GOAL_THREAD,
+        turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
+        approvalRequestId: 'ap1',
+        decision: 'denied',
+      })
+    )
+  );
   await user.click(screen.getAllByRole('button', { name: 'Save card' })[0]!);
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   await user.type(screen.getByRole('textbox', { name: 'Goal cancellation reason' }), 'Stop');
@@ -394,7 +377,7 @@ it('describes each Goal action and asks for confirmation only when cancelling', 
 it('opens a card Task and comes back to that card', async () => {
   mount();
   const user = userEvent.setup();
-  const links = await screen.findAllByRole('link', { name: 'Verify release' });
+  const links = await screen.findAllByRole('link', { name: 'Verify release (worker)' });
   await user.click(links[0]!);
   await user.click(await screen.findByRole('link', { name: 'Part of Goal' }));
   await waitFor(() => expect(document.getElementById('goal-card-c1')).toHaveFocus());
@@ -414,8 +397,8 @@ it('accepts completion without a confirmation dialog', async () => {
       candidate: {
         intentRevision: 0,
         intent: 'Review release evidence',
-        planVersionId: 'plan-one',
         evidence: [],
+        acceptedCards: [],
         unresolvedWork: ['Publication remains'],
         summary: 'Review release evidence',
       },

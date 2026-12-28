@@ -4,7 +4,7 @@ Use this reference while reading the organisation's supplied materials. Its outp
 
 ## Establish the onboarding scope
 
-Confirm that the human created the Workspace, selected the Meta-Skill and approved the onboarding Goal Plan. Agree on the business outcomes, responsible human, roles, existing systems and fixed downstream tasks that will show whether the setup works. In an existing Workspace, retain the current setup references and proposed differences rather than treating it as empty. Preparing a setup is not evidence that it is applied or that the business is ready.
+Confirm that the human created the Workspace, selected the Meta-Skill and granted delegation on the onboarding Goal. Agree on the business outcomes, responsible human, roles, existing systems and fixed downstream tasks that will show whether the setup works. In an existing Workspace, retain the current setup references and proposed differences rather than treating it as empty. Preparing a setup is not evidence that it is applied or that the business is ready.
 
 Identify each system's owner, the information it owns, available exports or catalog connection, current read tools and intended write effects. Ask the human to supply credentials only through the existing Vault reference path. Record needed references and unresolved connection choices without requesting secret values, obtaining credentials or changing network policy.
 

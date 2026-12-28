@@ -1210,7 +1210,7 @@ describe('chat starter (board 01)', () => {
       const getThread = vi.fn().mockResolvedValue(thread);
       const readGoal = vi
         .fn()
-        .mockResolvedValue({ goal: null, cards: [], versions: [], tasks: [] });
+        .mockResolvedValue({ goal: null, cards: [], tasks: [], requests: [] });
       renderApp(
         '/new',
         makeClient(

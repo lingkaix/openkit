@@ -36,7 +36,22 @@ export interface ClosedThreads {
   readonly restrictedThreadIds: readonly string[];
   /** Workspaces whose Policy cannot be read now. None of their Threads is open. */
   readonly workspaceIds: readonly string[];
+  /**
+   * Active managed-boundary root Thread IDs that govern each restricted Thread (itself and any
+   * managed ancestors). When present, `mayPassOn` compares these exact boundary root sets so
+   * siblings, parent Goals, and grandchildren inside one boundary can pass content while narrower
+   * boundaries stay contained.
+   */
+  readonly restrictedBoundaries?: Readonly<Record<string, readonly string[]>> | undefined;
 }
+
+/** Explicit empty closed-Thread set for an admitted caller in a Workspace with no managed boundaries. */
+export const EMPTY_CLOSED_THREADS: ClosedThreads = {
+  threadIds: [],
+  restrictedThreadIds: [],
+  workspaceIds: [],
+  restrictedBoundaries: {},
+};
 
 /** Core's own authority. */
 export const CORE_CALLER = { kind: 'core' } as const satisfies StorageCaller;
@@ -74,11 +89,36 @@ export function mayReadLess(now: StorageCaller, before: StorageCaller): boolean 
 }
 
 function parseClosedThreads(value: ClosedThreads): ClosedThreads {
-  const { threadIds, restrictedThreadIds, workspaceIds } = value;
+  const { threadIds, restrictedThreadIds, workspaceIds, restrictedBoundaries } = value;
   const ids = (list: unknown) =>
     Array.isArray(list) && list.every((id) => typeof id === 'string' && id.length > 0);
-  if (ids(threadIds) && ids(restrictedThreadIds) && ids(workspaceIds))
-    return { threadIds, restrictedThreadIds, workspaceIds };
+  if (ids(threadIds) && ids(restrictedThreadIds) && ids(workspaceIds)) {
+    if (restrictedBoundaries === undefined) {
+      return { threadIds, restrictedThreadIds, workspaceIds };
+    }
+    if (
+      typeof restrictedBoundaries === 'object' &&
+      restrictedBoundaries !== null &&
+      !Array.isArray(restrictedBoundaries)
+    ) {
+      const parsedBoundaries: Record<string, readonly string[]> = {};
+      for (const [threadId, roots] of Object.entries(restrictedBoundaries)) {
+        if (threadId.length === 0 || !ids(roots)) {
+          throw new StorageOperationRefusalError('invalid_request', {
+            check: 'caller',
+            stage: 'validate',
+          });
+        }
+        parsedBoundaries[threadId] = roots;
+      }
+      return {
+        threadIds,
+        restrictedThreadIds,
+        workspaceIds,
+        restrictedBoundaries: parsedBoundaries,
+      };
+    }
+  }
   throw new StorageOperationRefusalError('invalid_request', { check: 'caller', stage: 'validate' });
 }
 
@@ -146,42 +186,64 @@ interface ThreadReaders {
 const isOneOf = (ids: readonly string[], { id, parentThreadId }: ThreadReaders): boolean =>
   ids.includes(id) || (parentThreadId != null && ids.includes(parentThreadId));
 
+function boundariesOf(thread: ThreadReaders, closed: ClosedThreads): readonly string[] | null {
+  if (thread.owner.kind === 'workspace' && closed.workspaceIds.includes(thread.owner.workspaceId)) {
+    return null;
+  }
+  const byThread = closed.restrictedBoundaries;
+  if (byThread !== undefined) {
+    const direct = byThread[thread.id];
+    if (direct !== undefined) return direct;
+    if (thread.parentThreadId != null) {
+      const inherited = byThread[thread.parentThreadId];
+      if (inherited !== undefined) return inherited;
+    }
+    if (isOneOf(closed.restrictedThreadIds, thread)) {
+      return closed.restrictedThreadIds.filter((id) => isOneOf([id], thread));
+    }
+    return [];
+  }
+  return closed.restrictedThreadIds.filter((id) => isOneOf([id], thread));
+}
+
 /**
  * Whether every member of its Workspace may read a Thread. Only then may what it holds reach work
- * that every member can read; that one caller may read it is not enough.
+ * that every member can read; that one caller may read it is not enough. Core acting for nobody
+ * and callers whose closed Threads were not loaded never pass.
  */
 export function isOpenToEveryMember(thread: ThreadReaders, caller: StorageCaller): boolean {
-  return (
-    thread.visibility !== 'private' &&
-    !(caller.kind === 'user' && isOneOf(caller.closed?.restrictedThreadIds ?? [], thread))
-  );
+  if (caller.kind !== 'user' || !caller.closed || thread.visibility === 'private') return false;
+  const boundaries = boundariesOf(thread, caller.closed);
+  return boundaries !== null && boundaries.length === 0;
 }
 
 /**
  * Whether what one Thread holds may go into another that the Workspace can see: everybody who reads
- * there may read it here too. A private conversation passes nothing on.
+ * there may read it here too. A private conversation passes nothing on. Core acting for nobody and
+ * callers whose closed Threads were not loaded never pass.
  */
 export function mayPassOn(from: ThreadReaders, to: ThreadReaders, caller: StorageCaller): boolean {
-  const restricted = caller.kind === 'user' ? (caller.closed?.restrictedThreadIds ?? []) : [];
-  return (
-    from.visibility !== 'private' &&
-    restricted.every((id) => !isOneOf([id], from) || isOneOf([id], to))
-  );
+  if (caller.kind !== 'user' || !caller.closed || from.visibility === 'private') return false;
+  const fromBoundaries = boundariesOf(from, caller.closed);
+  const toBoundaries = boundariesOf(to, caller.closed);
+  if (!fromBoundaries || !toBoundaries) return false;
+  return fromBoundaries.every((rootId) => toBoundaries.includes(rootId));
 }
 
 /**
  * Whether a caller may read a Thread and everything that belongs to it.
  *
  * A private Thread is open to its owner and to an administrator, every other Thread to each admitted
- * caller. A resource Policy can close any of them, also to an administrator.
+ * caller. A resource Policy can close any of them, also to an administrator. A user caller whose
+ * closed Threads were not loaded counts as not allowed, never as open.
  */
 export function mayReadThreadRecord(thread: ThreadReaders, caller: StorageCaller): boolean {
   if (caller.kind === 'core') return true;
   const { closed } = caller;
+  if (!closed) return false;
   if (
-    closed &&
-    (isOneOf(closed.threadIds, thread) ||
-      (thread.owner.kind === 'workspace' && closed.workspaceIds.includes(thread.owner.workspaceId)))
+    isOneOf(closed.threadIds, thread) ||
+    (thread.owner.kind === 'workspace' && closed.workspaceIds.includes(thread.owner.workspaceId))
   )
     return false;
   return (

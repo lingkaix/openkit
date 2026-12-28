@@ -41,7 +41,7 @@ import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
 import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { findSchedulerAdmissionForTurnOffMain } from '../runtime/scheduler-storage-ops.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { authorizeWorkspace, requireCurrentDeploymentAdmin } from './operation-authorizer.js';
 import { EMPTY_POLICY_DOCUMENT } from './statements.js';
@@ -615,6 +615,7 @@ export async function applyResourcePolicyRequest(
     readonly workspaceId: string;
     readonly threadId: string;
     readonly actor: Actor;
+    readonly reader?: StorageCaller | undefined;
     readonly confirmation: string;
     readonly recheckAdmission?: (() => Promise<void>) | undefined;
   }
@@ -631,10 +632,12 @@ export async function applyResourcePolicyRequest(
   const prior = await getGate(dataRoot, target, input.requestId, {
     actorId: input.actor.userId,
     actorAuthority: {
-      isDeploymentAdministrator: false,
+      isDeploymentAdministrator:
+        input.reader?.kind === 'user' ? input.reader.isDeploymentAdministrator : false,
       policyPermits: true,
       policyVersionId: 'resource-policy',
     },
+    ...(input.reader ? { reader: input.reader } : {}),
   });
   if (!prior || prior.workspaceId !== input.workspaceId || prior.threadId !== input.threadId) {
     throw new PendingRequestCommandError(

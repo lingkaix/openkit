@@ -10,6 +10,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { CoreClientProvider } from '../../../../app/core-client';
+import { boardDefaults } from '../../../../test/goal-fixtures';
 
 export const WS = 'ws_00000000-0000-7000-8000-000000000001';
 export const THREAD = 'th_00000000-0000-7000-8000-000000000002';
@@ -139,9 +140,8 @@ export function goal() {
       responsibleActorContext: { kind: 'local', userId: USER },
       intent: 'Review the Goal narrative',
       intentRevision: 0,
+      ...boardDefaults,
       intentHistory: [],
-      activePlanVersionId: null,
-      proposedPlanVersionId: null,
       disposition: null,
       changeRevision: 0,
       consideredRevision: 0,
@@ -149,7 +149,6 @@ export function goal() {
       updatedAt: AT,
     },
     cards: [],
-    versions: [],
     tasks: [],
     requests: [],
   });

@@ -2680,7 +2680,7 @@ describe('version 1 explicit Codex harness Login schema', () => {
   );
 
   it.each(['100.64.0.1', 'host.openshell.internal', '64:ff9b::10.0.0.1'])(
-    'retained WorkerSandboxNetworkGrantSchema keeps previously readable host %s parseable (DA-1)',
+    'WorkerSandboxNetworkGrantSchema refuses non-public host %s at the host field (A-SBX-7)',
     (host) => {
       expect(isNonPublicWorkerSandboxNetworkHost(host)).toBe(true);
       const result = WorkerSandboxNetworkGrantSchema.safeParse({
@@ -2693,7 +2693,11 @@ describe('version 1 explicit Codex harness Login schema', () => {
         purpose: 'retained check',
         scope: 'session',
       });
-      expect(result.success).toBe(true);
+      expect(result.success).toBe(false);
+      if (!result.success)
+        expect(result.error.issues).toContainEqual(
+          expect.objectContaining({ code: 'custom', path: ['host'] })
+        );
     }
   );
 });

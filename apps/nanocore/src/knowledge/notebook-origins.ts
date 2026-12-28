@@ -11,6 +11,7 @@ import {
   parseKnowledgePageSourceReference,
   parseOkfDocument,
   parseScopeKnowledgeSchema,
+  readGoalScopeFromOkfDocument,
   resolveRegisteredKnowledgeSourceReference,
 } from './okf.js';
 import { decodeSourcePointer } from './source-pointers.js';
@@ -254,17 +255,29 @@ export async function readNotebookOrigins(
       const preloaded = Object.hasOwn(state.edit, path)
         ? undefined
         : preloadedSources?.get(`${state.revision}\0${path}`);
+      const parsedDoc = parseOkfDocument({ path, content }).document;
+      const goalScope = parsedDoc
+        ? readGoalScopeFromOkfDocument(parsedDoc)
+        : { kind: 'none' as const };
       const cached = parsedPageSources.get(`${state.key}\0${path}`);
       const named =
         preloaded ??
         cached ??
         (() => {
-          const { document } = parseOkfDocument({ path, content });
-          const extracted = (document && extractOkfSourceReferences(document)) ?? [];
+          const extracted = (parsedDoc && extractOkfSourceReferences(parsedDoc)) ?? [];
           parsedPageSources.set(`${state.key}\0${path}`, extracted);
           return extracted;
         })();
-      return follow(state, [...new Set([...named, ...(await namedBeside(place, content))])]);
+      const base = await follow(state, [
+        ...new Set([...named, ...(await namedBeside(place, content))]),
+      ]);
+      if (goalScope.kind === 'goal') {
+        return { ...base, goalIds: [goalScope.goalId] };
+      }
+      if (goalScope.kind === 'invalid') {
+        return { ...base, invalidGoalScope: true };
+      }
+      return base;
     }
     const id = path.slice('@sources/'.length, -'.md'.length);
     const owner = { ownerScope, knowledgeBaseId, scopeSchemaText, parsedSchema };
@@ -296,19 +309,25 @@ export async function readNotebookOrigins(
       threadIds: new Set<string>(),
       turnIds: new Set<string>(),
       itemIds: new Set<string>(),
+      goalIds: new Set<string>(),
     };
+    let invalidGoalScope = false;
     // A set visits what is added during the visit, and each step only once.
     const visited = new Set([first]);
     for (const step of visited) {
       signal?.throwIfAborted();
       for (const kind of ['threadIds', 'turnIds', 'itemIds'] as const)
         for (const id of step[kind]) origins[kind].add(id);
+      for (const gid of step.goalIds ?? []) origins.goalIds.add(gid);
+      if (step.invalidGoalScope) invalidGoalScope = true;
       for (const next of step.cited) visited.add(await stepOf(next));
     }
     return {
       threadIds: [...origins.threadIds],
       turnIds: [...origins.turnIds],
       itemIds: [...origins.itemIds],
+      ...(origins.goalIds.size > 0 ? { goalIds: [...origins.goalIds] } : {}),
+      ...(invalidGoalScope ? { invalidGoalScope: true } : {}),
     };
   }
 

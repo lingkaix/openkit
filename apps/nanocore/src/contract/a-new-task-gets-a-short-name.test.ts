@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import {
   type ModelProvider,
   type ModelReply,
@@ -159,16 +159,12 @@ describe('the Thread of new work', () => {
 
   it('is named also when it belongs to a Goal, and for each Task of that Goal', async () => {
     title = (words) => ({ text: words === 'Write one file' ? 'One Finished File' : 'The Guide' });
-    const goal = await openGoal(
-      seed,
-      provider,
-      (view) =>
-        planFirst(view) ??
-        (view.record.tasks.length + view.results.length === 0
-          ? dispatchFor(view.record, 'Write the guide.')
-          : { text: 'Given.' })
+    const goal = await openGoal(seed, provider, (view) =>
+      view.record.tasks.length + view.results.length === 0
+        ? dispatchFor(view.record, 'Write the guide.')
+        : { text: 'Given.' }
     );
-    await goal.decide('goal.plan.approve');
+    await goal.selectCard();
     const { lineage } = await goal.worker();
     const nameOf = async (id: string) =>
       ok(await goal.call('thread.list')).items.find((thread: { id: string }) => thread.id === id)

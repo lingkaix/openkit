@@ -14,7 +14,7 @@ import {
   type Person,
   startCore,
 } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, planFirst } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, workerDelegation } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
 import {
@@ -433,14 +433,12 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
 
   it('3b. records Goal Coordinator -> person and dispatched Worker -> Goal Coordinator -> person', async () => {
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
       return record.tasks.length + results.length === 0
         ? dispatchFor(record, 'Write the delegated guide.')
         : { text: 'Given.' };
     });
-    await goal.decide('goal.plan.approve');
+    await goal.selectCard();
     const worker = await goal.worker();
     goal.host.exported = (path, turn) =>
       path.endsWith('report.md') ? Buffer.from('Delegated guide.') : turn.transcript(path);
@@ -606,15 +604,14 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
     seed.needHost();
     const { workspaceId, owner, administrator } = seed.team;
     const goalScript = (view: Parameters<Parameters<typeof openGoal>[2]>[0]) =>
-      planFirst(view) ??
-      (view.record.tasks.length + view.results.length === 0
+      view.record.cards.length > 0 && view.record.tasks.length + view.results.length === 0
         ? dispatchFor(view.record, 'Write the administrator guide.')
-        : { text: 'Given.' });
+        : { text: 'Given.' };
 
     // 1. Administrator Web session (even when also joined as a Workspace member, matching probe-admin-goal-task).
     const adminGoal = await openGoal(seed, provider, goalScript, administrator);
     await joinWorkspace(adminGoal.core(), workspaceId, owner, administrator);
-    await adminGoal.decide('goal.plan.approve');
+    await adminGoal.selectCard();
     const sessionWorker = await adminGoal.worker();
     expect(sessionWorker.input).toContain('Write the administrator guide.');
     const taskDashboard = ok(
@@ -683,7 +680,11 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
       const { goal: tokenGoal } = ok(
         await core.call(
           'goal.create',
-          { workspaceId, intent: 'Write one file via admin token' },
+          {
+            workspaceId,
+            intent: 'Write one file via admin token',
+            delegation: workerDelegation(workspaceId, activeTokenGoalId),
+          },
           { authorization: `Bearer ${activeAdminToken}` },
           activeTokenReqId
         )
@@ -693,25 +694,10 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
         goalId: tokenGoal.goalId,
         threadId: tokenGoal.threadId,
       };
-      const pendingTokenPlan = await eventually(
-        'pending plan for admin-token Goal',
-        async () => {
-          const view = ok(await core.call('goal.read', tokenGoalAddress, administrator.session));
-          return view.requests.find(
-            (req: { state: string; operation: string }) =>
-              req.state === 'pending' && req.operation === 'goal.plan.approve'
-          );
-        },
-        adminGoal.host
-      );
       ok(
         await core.call(
-          'goal.plan.approve',
-          {
-            ...tokenGoalAddress,
-            pendingRequestId: pendingTokenPlan.requestId,
-            decision: 'granted',
-          },
+          'goal.card.create',
+          { ...tokenGoalAddress, description: 'Write the guide', disposition: 'selected' },
           administrator.session
         )
       );
@@ -746,26 +732,20 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
       const { goal: heldGoal } = ok(
         await heldCore.call(
           'goal.create',
-          { workspaceId, intent: 'Stop once admin token is revoked' },
+          {
+            workspaceId,
+            intent: 'Stop once admin token is revoked',
+            delegation: workerDelegation(workspaceId, heldGoalId),
+          },
           { authorization: `Bearer ${revocableAdminToken}` },
           heldReqId
         )
       );
       const heldAddress = { workspaceId, goalId: heldGoal.goalId, threadId: heldGoal.threadId };
-      const pendingHeldPlan = await eventually(
-        'pending plan for revocable admin-token Goal',
-        async () => {
-          const view = ok(await heldCore.call('goal.read', heldAddress, administrator.session));
-          return view.requests.find(
-            (req: { state: string; operation: string }) =>
-              req.state === 'pending' && req.operation === 'goal.plan.approve'
-          );
-        }
-      );
       ok(
         await heldCore.call(
-          'goal.plan.approve',
-          { ...heldAddress, pendingRequestId: pendingHeldPlan.requestId, decision: 'granted' },
+          'goal.card.create',
+          { ...heldAddress, description: 'Write the guide', disposition: 'selected' },
           administrator.session
         )
       );

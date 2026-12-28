@@ -22,10 +22,8 @@ import {
   expectGoalNotCancelling,
   type OpenGoal,
   openGoal,
-  planFirst,
-  proposal,
   toolResource,
-  whenIdle,
+  workerDelegation,
 } from '../test-support/goal-work.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
@@ -494,27 +492,23 @@ it.each(TOOLS.slice(1))(
   }
 );
 
-const PLAN = 'goal.plan.approve';
 const ACTION_TOOL = (workspaceId: string) =>
   toolResource(workspaceId, 'action_call', 'openkit-generative');
 
-/** A Plan that also gives the Tool with which a Worker calls the Actions of Apps. */
-function planWithAction(record: Parameters<typeof proposal>[0]) {
-  const { goalDomain, ...plan } = proposal(record);
-  const { scope } = goalDomain;
-  const resources = [...scope.resources, ACTION_TOOL(record.goal.workspaceId)];
-  return { ...plan, goalDomain: { ...goalDomain, scope: { ...scope, resources } } };
-}
-
-/** Puts another Plan in the place of the approved one, while the Coordinator does nothing else. */
-async function approveOther(goal: OpenGoal, planOf: typeof planWithAction | typeof proposal) {
-  const propose = async () => {
-    const { commitment, ...plan } = planOf(await goal.read());
-    const other = { ...plan, commitment: { ...commitment, boundaries: 'Two birds' } };
-    return goal.call('goal.plan.propose', { ...goal.address, ...other });
-  };
-  ok(await whenIdle(propose));
-  await goal.decide(PLAN);
+/** Reissue the same human command with or without the Action Tool. */
+async function replaceDelegation(goal: OpenGoal, withAction: boolean) {
+  const { workspaceId, address } = goal;
+  const { intent, intentRevision } = (await goal.read()).goal;
+  const resources = [toolResource(workspaceId)];
+  if (withAction) resources.push(ACTION_TOOL(workspaceId));
+  ok(
+    await goal.call('goal.intent.revise', {
+      ...address,
+      intent,
+      expectedRevision: intentRevision,
+      delegation: workerDelegation(workspaceId, address.goalId, { resources }),
+    })
+  );
 }
 
 describe('a call that adds an entry to an App and is approved after its Turn', () => {
@@ -549,7 +543,7 @@ describe('a call that adds an entry to an App and is approved after its Turn', (
   it.each<readonly [string, string, (core: Core) => Promise<void>]>([
     [
       'the Tool was prohibited',
-      'The rules or the Plan do not allow this Tool any more.',
+      'The rules or current delegation do not allow this Tool any more.',
       (core) => rule(core, 'prohibit'),
     ],
     [
@@ -660,9 +654,9 @@ describe('a call that adds an entry to an App and is approved after its Turn', (
     [
       'gave way to another one that gives the same Tool',
       1,
-      (goal) => approveOther(goal, planWithAction),
+      (goal) => replaceDelegation(goal, true),
     ],
-    ['gave way to another one without the Tool', 0, (goal) => approveOther(goal, proposal)],
+    ['gave way to another one without the Tool', 0, (goal) => replaceDelegation(goal, false)],
     [
       'is still the approved one after a change of the intent',
       1,
@@ -672,25 +666,23 @@ describe('a call that adds an entry to an App and is approved after its Turn', (
       },
     ],
   ])(
-    'follows the Plan of a Goal, which %s',
+    'checks the current delegation of a Goal, which %s',
     async (_what, entries, change) => {
       // A-MED-27, A-PRT-59
       const { workspaceId, owner } = seed.team;
-      const goal = await openGoal(seed, provider, (view) => {
-        const { record, results } = view;
-        if (record.goal.activePlanVersionId === null && record.cards.length === 0)
-          if (results.length === 1) {
-            const plan = planWithAction(results[0]);
-            return { toolCalls: [{ name: 'goal_plan_propose', arguments: plan }] };
-          }
-        return (
-          planFirst(view) ??
-          (record.tasks.length + results.length === 0
+      const goal = await openGoal(
+        seed,
+        provider,
+        (view) => {
+          const { record, results } = view;
+          return record.tasks.length + results.length === 0
             ? dispatchFor(record, 'Count the birds.', {}, [ACTION_TOOL(workspaceId)])
-            : { text: 'Given.' })
-        );
-      });
-      await goal.decide(PLAN);
+            : { text: 'Given.' };
+        },
+        owner,
+        { resources: [toolResource(workspaceId), ACTION_TOOL(workspaceId)] }
+      );
+      await goal.selectCard();
       const worker = await goal.worker();
       const mark = randomUUID();
       accepted(await worker.tool(tool.server, tool.name, tool.input(worker, mark), 'first'));

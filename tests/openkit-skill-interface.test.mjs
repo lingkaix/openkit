@@ -704,6 +704,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'token.create',
       'token.rotate',
       'user.registration-invite',
+      'vault.restore-declare-place',
       'vault.secret-reveal',
       'vault.user-secret-emergency-revoke',
       'vault.user-secret-reveal',
@@ -1118,6 +1119,8 @@ test('one catalog covers the checked App API and public Core projection', async 
       'user.disable',
       'vault.lock',
       'vault.provider-api-key-set',
+      'vault.restore-confirm',
+      'vault.restore-status',
       'vault.server-mcp-grant-create',
       'vault.server-mcp-grant-list',
       'vault.server-mcp-grant-narrow',
@@ -1163,7 +1166,7 @@ test('one catalog covers the checked App API and public Core projection', async 
   );
   assert.deepEqual(
     idsWithAccess('implicit local actor; bundled CLI operation is local-mode only'),
-    []
+    ['vault.restore-declare-place']
   );
   assert.deepEqual(idsWithAccess('public metadata read; no authenticated actor'), []);
   assert.ok(!operationCatalog.some(({ id }) => id === 'connection.meta'));
@@ -4678,26 +4681,30 @@ test('bundled dashboard and search reads retain authorization errors without lea
   }
 });
 
-test('Goal publishes precisely its ten derived semantic operations and retires step and steering', async () => {
+test('Goal exposes board work without Plan approval, step or steering commands', async () => {
   const { operationCatalog } = await operations();
-  const ids = operationCatalog
-    .filter((operation) => operation.id.startsWith('goal.'))
-    .map((operation) => operation.id)
-    .sort();
+  const ids = operationCatalog.map((operation) => operation.id);
+  for (const id of [
+    'goal.create',
+    'goal.intent.revise',
+    'goal.settings.update',
+    'goal.pause',
+    'goal.resume',
+    'goal.conversation.link',
+    'goal.change.propose',
+    'goal.entry.add',
+    'goal.graph',
+    'goal.card.create',
+    'goal.card.edit',
+    'goal.card.cancel',
+    'goal.cancel',
+    'goal.completion.accept',
+    'goal.read',
+  ])
+    assert.ok(ids.includes(id), id);
   assert.deepEqual(
-    ids,
-    [
-      'goal.create',
-      'goal.intent.revise',
-      'goal.card.create',
-      'goal.card.edit',
-      'goal.card.cancel',
-      'goal.plan.propose',
-      'goal.plan.approve',
-      'goal.cancel',
-      'goal.completion.accept',
-      'goal.read',
-    ].sort()
+    ids.filter((id) => /^goal\.(plan|step|steer|steering)(\.|$)/.test(id)),
+    []
   );
   const read = operationCatalog.find((operation) => operation.id === 'goal.read');
   const input = {
@@ -4711,7 +4718,7 @@ test('Goal publishes precisely its ten derived semantic operations and retires s
         operations: {
           'goal.read': async (value) => {
             observed = value;
-            return { goal: null, cards: [], versions: [], tasks: [], requests: [] };
+            return { goal: null, cards: [], tasks: [], requests: [] };
           },
         },
       },

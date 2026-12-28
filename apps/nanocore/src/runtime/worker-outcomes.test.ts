@@ -14,7 +14,7 @@ import { deliverOutcomes, onThreadSettled, waitingWorker } from '../history/gate
 import { changeThread, openThread } from '../history/thread-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
 import { endTurn, recordTurn } from '../history/work-history-writes.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceFixture,
@@ -68,19 +68,33 @@ const person = (userId = USER) =>
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
 const target = () => workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'write' });
 const waiting = () => waitingWorker(fixture.dataRoot, fixture.workspaceId, threadId);
-const inputOf = async (turnId: string) =>
-  readWorkerInput(core(), await getTurn(core(), turnId)).then((input) => input?.text);
+const readerFor = (turn: Awaited<ReturnType<typeof getTurn>>) =>
+  person(turn.triggerActor.kind === 'user' ? turn.triggerActor.id : USER);
+const inputOf = async (turnId: string) => {
+  const turn = await getTurn(core(), turnId);
+  return readWorkerInput(readerFor(turn), turn, core()).then((input) => input?.text);
+};
 /** A real Worker reports the exact input that it processes, with the mark of its lease. */
 async function processInput(turnId: string, change: { lease?: string; text?: string } = {}) {
   const turn = await getTurn(core(), turnId);
-  const text = change.text ?? submittedInput((await readWorkerInput(core(), turn))!, SUBMISSION);
-  await recordInputConsumed(core(), turn, SUBMISSION, {
-    submissionId: sha256Hex(change.lease ?? LEASE),
-    inputDigest: sha256Hex(text),
-  });
+  const reader = readerFor(turn);
+  const text =
+    change.text ?? submittedInput((await readWorkerInput(reader, turn, core()))!, SUBMISSION);
+  await recordInputConsumed(
+    core(),
+    turn,
+    SUBMISSION,
+    {
+      submissionId: sha256Hex(change.lease ?? LEASE),
+      inputDigest: sha256Hex(text),
+    },
+    reader,
+    core()
+  );
 }
 const deliveryOf = async ({ requestId }: GateRecord) => {
   const reader = { actorId: USER, actorAuthority };

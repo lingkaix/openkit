@@ -23,6 +23,7 @@ import { artifactReviewAttention } from '../history/history-attention.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -39,6 +40,7 @@ const as = (userId: string) =>
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   });
 const actor = (id: string) => ({ kind: 'user' as const, id });
 const digestOf = (text: string) => `sha256:${sha256Hex(text)}`;

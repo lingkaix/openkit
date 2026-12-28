@@ -1,12 +1,16 @@
-import { createHash } from 'node:crypto';
-import { PolicyDelegationV1Schema, readRetainedV1 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { deriveEntityId, type Item, type PolicyDelegationV1Schema } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { type GoalBoardChangeOp, GoalBoardChangeProposalSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { endPendingGate, SELECT_GATE_COLUMNS, selectGateRow } from '../history/gate-records.js';
+import { endPendingGate, SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import type { HistoryReader } from '../history/history-events.js';
+import { putItems } from '../history/history-items.js';
+import { readActiveTurnRow, readThreadRow } from '../history/history-records.js';
+import { createTurn, endTurn } from '../history/history-turns.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
+  type StorageWriteContext,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
@@ -16,136 +20,114 @@ import {
   readGoal,
 } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import { type LifecycleEffect, runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
+import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import {
-  type LifecycleEffect,
-  runLifecycleTransition,
-  runObjectFactWrite,
-} from '../storage/lifecycle-commit-p03.js';
-import { goalEvidenceDigest } from './goal-evidence.js';
+  hasCardRelationViolation,
+  hasOpenDescendants,
+  validateCardRelations,
+} from './goal-board-check.js';
 import {
+  changeCard,
+  insertCard,
+  isCardClosed,
+  nextCardBoardOrder,
+  readCard,
+  readCards,
+  readTaskLinks,
+  tryReadCard,
+} from './goal-cards.js';
+import { resolveCurrentGoalDelegation } from './goal-delegation.js';
+import {
+  assertKnowledgePagesAdmissibleInTx,
+  assertValidUpstreamInputsInTx,
+  goalContentRoot,
+  goalEvidenceDigest,
+  sanitizeAuditOperationsForGoalThread,
+} from './goal-evidence.js';
+import { completionSelection } from './goal-results.js';
+import {
+  StoredGoalCardV1Schema,
   StoredGoalCompletionCandidateV1Schema,
-  StoredGoalPlanVersionV1Schema,
 } from './goal-retained-v1.js';
-import { stopGoal, stopGoalEffects } from './goal-stop.js';
+import { cancelCard, stopCardEffects, stopGoal, stopGoalEffects } from './goal-stop.js';
+import { openTasks } from './goal-task-state.js';
 
 /*
  * What a decision about a request of a Goal changes on the Goal.
  *
- * The Goal and its requests are in one database, so the decision and its effect are one write: an
- * approved Plan version is the active one as soon as the approval is stored, and an accepted result
- * ends the Goal. The change revision moves in the same write; it tells the Coordinator that the Goal
- * must be read again.
+ * The Goal and its requests live in one Workspace database, so the decision and its effect commit
+ * in one transaction: an approved board change batch applies atomically after re-checking every
+ * affected card's revision and digest, and an accepted completion result ends a convergent Goal.
+ * Open requests on a Goal or its cards never move the Goal into Blocked.
  */
 
-export const PLAN_APPROVAL = 'goal.plan.approve';
+export const BOARD_CHANGE_APPROVAL = 'goal.change.propose';
 export const COMPLETION_ACCEPTANCE = 'goal.completion.accept';
 
-const planApproval = z.object({
-  operation: z.literal(PLAN_APPROVAL),
-  goalId: z.string().min(1),
-  planVersionId: z.string().min(1),
-  digest: z.string(),
-  bytes: z.string(),
-  /** The exact domain that the same decision approves. */
-  goalDomain: z.unknown(),
-});
-const capturedDomain = z.strictObject({ statement: PolicyDelegationV1Schema, digest: z.string() });
 export type GoalDomainStatement = z.output<typeof PolicyDelegationV1Schema>;
-type PlanApproval = z.output<typeof planApproval>;
+
+type BoardChangeProposal = z.output<typeof GoalBoardChangeProposalSchema>;
 type Candidate = z.output<typeof StoredGoalCompletionCandidateV1Schema>;
+
 const goalIntent = z.discriminatedUnion('operation', [
-  planApproval,
+  GoalBoardChangeProposalSchema,
   z.object({
     operation: z.literal(COMPLETION_ACCEPTANCE),
     goalId: z.string().min(1),
     candidate: StoredGoalCompletionCandidateV1Schema,
+    selectionDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   }),
 ]);
 type GoalIntent = z.output<typeof goalIntent>;
 
-/** What a request asks to do to a Goal, or null when it is about something else. */
+/** Canonical digest of a board change proposal covering exact operations and affected card revisions. */
+export function boardChangeProposalDigest(input: {
+  readonly goalId: string;
+  readonly intentRevision: number;
+  readonly operations: readonly GoalBoardChangeOp[];
+  readonly affectedCardRevisions: readonly { readonly cardId: string; readonly revision: number }[];
+}): string {
+  return `sha256:${sha256CanonicalJson({
+    goalId: input.goalId,
+    intentRevision: input.intentRevision,
+    operations: input.operations,
+    affectedCardRevisions: [...input.affectedCardRevisions].sort((a, b) =>
+      a.cardId < b.cardId ? -1 : a.cardId > b.cardId ? 1 : 0
+    ),
+  })}`;
+}
+
+/** What a request asks to do to a Goal, or null when it is about something else (including retired RC8 Plan rows). */
 export function goalIntentOf(
   gate: Pick<StoredGateRow, 'kind' | 'server_id' | 'governed_intent_json'>
 ): GoalIntent | null {
   if (gate.kind !== 'approval' || gate.server_id !== null || gate.governed_intent_json === null)
     return null;
   const intent = JSON.parse(gate.governed_intent_json) as { readonly operation?: unknown };
-  return intent.operation === PLAN_APPROVAL || intent.operation === COMPLETION_ACCEPTANCE
-    ? goalIntent.parse(intent)
-    : null;
-}
-
-/** Fixed-format digest over the exact immutable Plan bytes. */
-export function goalPlanDigest(bytes: string): string {
-  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-}
-
-/** Tells whether a request holds one exact, unchanged domain for the Plan version that it names. */
-function bindsDomain(gate: StoredGateRow, intent: PlanApproval): boolean {
-  const { success, data } = capturedDomain.safeParse(intent.goalDomain);
-  const source = success ? data.statement.source : undefined;
-  return (
-    !!source &&
-    policyDigest(data?.statement) === data?.digest &&
-    source.workspaceId === gate.workspace_id &&
-    source.goalId === intent.goalId &&
-    source.planVersionId === intent.planVersionId &&
-    source.planDigest === intent.digest &&
-    source.approvalRequestId === gate.request_id
-  );
+  if (intent.operation !== BOARD_CHANGE_APPROVAL && intent.operation !== COMPLETION_ACCEPTANCE)
+    return null;
+  const parsed = goalIntent.safeParse(intent);
+  if (!parsed.success) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'History',
+      check: 'goal-request-intent',
+      stage: 'load',
+    });
+  }
+  return parsed.data;
 }
 
 /**
- * What the active Plan of a Goal lets its Coordinator give to a Worker now, or null while it gives
- * nothing. It is the exact domain that a person approved with this Plan version. A Goal that stops
- * gives nothing any more, and neither does a Plan whose time is over.
+ * What the Goal's current human delegation gives to its Coordinator now, or null while none is
+ * active, or while the Goal is paused, stopping, closed, or expired.
  */
 export function approvedDomain(
-  tx: StorageReadTx,
+  _tx: StorageReadTx,
   row: GoalRow,
   now: number
 ): GoalDomainStatement | null {
-  const { goalId, activePlanVersionId } = row.goal;
-  const plan =
-    isOpenGoal(row) && activePlanVersionId
-      ? readPlanVersion(tx, goalId, activePlanVersionId)
-      : null;
-  const gate = plan && selectGateRow(tx, plan.pendingRequestId);
-  const intent = gate && goalIntentOf(gate);
-  if (
-    !gate ||
-    intent?.operation !== PLAN_APPROVAL ||
-    intent.planVersionId !== activePlanVersionId ||
-    gate.resolution !== 'granted' ||
-    !bindsDomain(gate, intent)
-  )
-    return null;
-  const { statement } = capturedDomain.parse(intent.goalDomain);
-  const { notAfter, uses } = statement.lifetime;
-  // Nothing counts how often a domain was used, so one that names a number gives nothing.
-  if (uses !== undefined || (notAfter !== undefined && Date.parse(notAfter) <= now)) return null;
-  return { ...statement, state: 'active' };
-}
-
-/** Reads one immutable Plan version of a Goal. */
-export function readPlanVersion(tx: StorageReadTx, goalId: string, planVersionId: string) {
-  const row = tx.get<{ schemaVersion: number; payload: string }>(
-    `SELECT schema_version AS schemaVersion, payload_json AS payload
-     FROM goal_plan_versions WHERE plan_version_id = ? AND goal_id = ?`,
-    planVersionId,
-    goalId
-  );
-  if (!row) return null;
-  const plan = readRetainedV1(row, () =>
-    StoredGoalPlanVersionV1Schema.parse(JSON.parse(row.payload))
-  );
-  if (plan.goalId !== goalId || plan.planVersionId !== planVersionId)
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'History',
-      check: 'goal-plan-identity',
-      stage: 'load',
-    });
-  return plan;
+  return resolveCurrentGoalDelegation(row, now)?.delegation ?? null;
 }
 
 function requireGoal(
@@ -165,55 +147,314 @@ function requireGoal(
 
 const isClosed = (row: GoalRow) => !isOpenGoal(row);
 
-/** Tells whether a result answers the intent and the Plan that the Goal has now. */
+/** Tells whether a completion candidate still answers the intent that the Goal has now. */
 export function matchesGoal(
   { goal }: GoalRow,
-  candidate: Pick<Candidate, 'intent' | 'intentRevision' | 'planVersionId'>
+  candidate: Pick<Candidate, 'intent' | 'intentRevision'>
 ): boolean {
-  return (
-    candidate.intent === goal.intent &&
-    candidate.intentRevision === goal.intentRevision &&
-    candidate.planVersionId === goal.activePlanVersionId
-  );
+  return candidate.intent === goal.intent && candidate.intentRevision === goal.intentRevision;
 }
 
 /**
- * Refuses an approval that the Goal can no longer carry out. The request then stays open, so nothing
- * is approved that does not happen. A later edit of the intent or of a card does not change what the
- * Plan version says, so it is no reason to refuse the Plan. A result must still answer the intent,
- * and its evidence must still be what the request names.
+ * Verifies that every affected card in a board change proposal is still at its proposed revision
+ * and that the proposal digest matches. Unrelated edits or comments on other cards do not stale it.
+ */
+function requireFreshBoardChangeProposal(
+  tx: StorageReadTx,
+  row: GoalRow,
+  proposal: BoardChangeProposal
+): void {
+  if (proposal.intentRevision !== row.goal.intentRevision)
+    throw new StorageOperationRefusalError('goal_request_stale');
+  const expectedDigest = boardChangeProposalDigest({
+    goalId: proposal.goalId,
+    intentRevision: proposal.intentRevision,
+    operations: proposal.operations,
+    affectedCardRevisions: proposal.affectedCardRevisions,
+  });
+  if (proposal.proposalDigest !== expectedDigest)
+    throw new StorageOperationRefusalError('goal_request_stale');
+  for (const { cardId, revision } of proposal.affectedCardRevisions) {
+    const card = tryReadCard(tx, row.goal.goalId, cardId)?.record;
+    if (!card || card.revision !== revision || card.stopping)
+      throw new StorageOperationRefusalError('goal_request_stale');
+  }
+}
+
+/**
+ * Refuses an approval that the Goal can no longer carry out. A completion candidate must still
+ * match the current intent, exact evidence digests, and exact accepted card deliveries. A board
+ * change proposal must still match the current intent revision, every affected card revision, and
+ * its exact proposal digest.
  */
 export function requireApprovableGoalRequest(
   tx: StorageReadTx,
   gate: StoredGateRow,
-  intent: GoalIntent
+  intent: GoalIntent,
+  reader: StorageCaller,
+  dataRoot?: string
 ): GoalRow {
   const row = requireGoal(tx, gate, intent);
+  const goalThread = readThreadRow(
+    tx,
+    { kind: 'workspace', workspaceId: row.goal.workspaceId },
+    row.goal.threadId
+  )?.thread;
+  if (!goalThread || !mayReadThreadRecord(goalThread, reader))
+    throw new StorageOperationRefusalError('not_found');
   if (isClosed(row)) throw new StorageOperationRefusalError('goal_closed');
-  const { goalId, activePlanVersionId } = row.goal;
   if (intent.operation === COMPLETION_ACCEPTANCE) {
     if (
       !matchesGoal(row, intent.candidate) ||
       intent.candidate.evidence.some(
-        (evidence) => goalEvidenceDigest(tx, row.goal, evidence) !== evidence.digest
+        (evidence) => goalEvidenceDigest(tx, row.goal, evidence, reader) !== evidence.digest
       )
     )
       throw new StorageOperationRefusalError('goal_request_stale');
+    const selection = completionSelection(
+      tx,
+      row.goal,
+      goalContentRoot(dataRoot, row.goal.workspaceId),
+      reader
+    );
+    if (
+      selection.selectionDigest !== intent.selectionDigest ||
+      sha256CanonicalJson(selection.acceptedCards) !==
+        sha256CanonicalJson(intent.candidate.acceptedCards) ||
+      selection.unresolvedWork.some(
+        (text, index) => text !== intent.candidate.unresolvedWork[index]
+      )
+    ) {
+      throw new StorageOperationRefusalError('goal_request_stale');
+    }
     return row;
   }
-  const plan = readPlanVersion(tx, goalId, intent.planVersionId);
-  const active = activePlanVersionId ? readPlanVersion(tx, goalId, activePlanVersionId) : null;
-  if (
-    plan?.pendingRequestId !== gate.request_id ||
-    plan.bytes !== intent.bytes ||
-    plan.digest !== intent.digest ||
-    goalPlanDigest(plan.bytes) !== plan.digest ||
-    (activePlanVersionId !== null && !active) ||
-    (active && active.sequence >= plan.sequence) ||
-    !bindsDomain(gate, intent)
-  )
-    throw new StorageOperationRefusalError('goal_request_stale');
+  requireFreshBoardChangeProposal(tx, row, intent);
   return row;
+}
+
+/** Applies a validated batch of board change operations atomically inside one Workspace write tx. */
+export function applyBoardChangeOperations(
+  ctx: Pick<StorageWriteContext, 'tx' | 'now' | 'generation' | 'dataRoot'>,
+  row: GoalRow,
+  operations: readonly GoalBoardChangeOp[],
+  actorId: string,
+  requestId: string,
+  caller: StorageCaller
+): { readonly assignedCardIds: Readonly<Record<string, string>> } {
+  const { tx, now, generation } = ctx;
+  const { goal } = row;
+  const { workspaceId, goalId } = goal;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const writer = { tx, now, owner, contentRoot: null, requestId, generation };
+  const createdTempIds = new Map<string, string>();
+  const resolveRef = (id: string) => createdTempIds.get(id) ?? id;
+  const existingCardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
+
+  for (const [index, op] of operations.entries()) {
+    if (op.op === 'card.create') {
+      if (op.upstreamInputs && op.upstreamInputs.length > 0) {
+        assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, caller, {
+          cardsById: existingCardsById,
+          contentRoot: goalContentRoot(ctx.dataRoot, workspaceId),
+          goalThreadId: goal.threadId,
+        });
+      }
+      if (op.designatedKnowledgePages && op.designatedKnowledgePages.length > 0) {
+        assertKnowledgePagesAdmissibleInTx(
+          tx,
+          workspaceId,
+          goal.threadId,
+          op.designatedKnowledgePages,
+          caller
+        );
+      }
+      const cardId = `gc_${requestId}_${index}`;
+      if (op.tempId) createdTempIds.set(op.tempId, cardId);
+      const disposition = op.disposition ?? 'selected';
+      const dispositionReason = op.dispositionReason ?? null;
+      if (disposition === 'parked' && !dispositionReason)
+        throw new StorageOperationRefusalError('invalid_request');
+      const value = StoredGoalCardV1Schema.parse({
+        cardId,
+        goalId,
+        description: op.description,
+        boardOrder: op.boardOrder ?? nextCardBoardOrder(tx, goalId),
+        revision: 0,
+        requirementRevision: 0,
+        acceptanceCriteria: op.acceptanceCriteria ?? [],
+        line: op.line ?? null,
+        wave: op.wave ?? null,
+        labels: op.labels ?? [],
+        archived: null,
+        disposition,
+        dispositionReason,
+        parentCardId: op.parentCardId ? resolveRef(op.parentCardId) : null,
+        dependsOn: (op.dependsOn ?? []).map(resolveRef),
+        replacedBy: [],
+        claimedScopes: op.claimedScopes ?? [],
+        startAt: op.startAt ?? null,
+        dueAt: op.dueAt ?? null,
+        dueAtRequired: op.dueAtRequired ?? false,
+        upstreamInputs: op.upstreamInputs ?? [],
+        designatedKnowledgePages: op.designatedKnowledgePages ?? [],
+        createdAt: now,
+        updatedAt: now,
+      });
+      insertCard(tx, value);
+      continue;
+    }
+    if (op.op === 'card.edit') {
+      const card = readCard(tx, goalId, op.cardId);
+      if (op.upstreamInputs !== undefined) {
+        assertValidUpstreamInputsInTx(tx, workspaceId, op.upstreamInputs, caller, {
+          cardsById: existingCardsById,
+          contentRoot: goalContentRoot(ctx.dataRoot, workspaceId),
+          goalThreadId: goal.threadId,
+        });
+      }
+      if (op.designatedKnowledgePages && op.designatedKnowledgePages.length > 0) {
+        assertKnowledgePagesAdmissibleInTx(
+          tx,
+          workspaceId,
+          goal.threadId,
+          op.designatedKnowledgePages,
+          caller
+        );
+      }
+      if (card.record.revision !== op.expectedRevision)
+        throw new StorageOperationRefusalError('revision_conflict');
+      if (isCardClosed(card.record) || card.record.stopping)
+        throw new StorageOperationRefusalError('card_cancelled');
+      const nextDisposition = op.disposition ?? card.record.disposition;
+      const nextReason =
+        op.dispositionReason !== undefined ? op.dispositionReason : card.record.dispositionReason;
+      if (nextDisposition === 'parked' && !nextReason)
+        throw new StorageOperationRefusalError('invalid_request');
+      changeCard(tx, card, now, {
+        ...(op.description !== undefined ? { description: op.description } : {}),
+        ...(op.boardOrder !== undefined ? { boardOrder: op.boardOrder } : {}),
+        ...(op.acceptanceCriteria !== undefined
+          ? { acceptanceCriteria: op.acceptanceCriteria }
+          : {}),
+        ...(op.line !== undefined ? { line: op.line } : {}),
+        ...(op.wave !== undefined ? { wave: op.wave } : {}),
+        ...(op.labels !== undefined ? { labels: op.labels } : {}),
+        ...(op.disposition !== undefined ? { disposition: op.disposition } : {}),
+        ...(op.dispositionReason !== undefined ? { dispositionReason: op.dispositionReason } : {}),
+        ...(op.parentCardId !== undefined
+          ? { parentCardId: op.parentCardId ? resolveRef(op.parentCardId) : null }
+          : {}),
+        ...(op.dependsOn !== undefined ? { dependsOn: op.dependsOn.map(resolveRef) } : {}),
+        ...(op.claimedScopes !== undefined ? { claimedScopes: op.claimedScopes } : {}),
+        ...(op.startAt !== undefined ? { startAt: op.startAt } : {}),
+        ...(op.dueAt !== undefined ? { dueAt: op.dueAt } : {}),
+        ...(op.dueAtRequired !== undefined ? { dueAtRequired: op.dueAtRequired } : {}),
+        ...(op.upstreamInputs !== undefined ? { upstreamInputs: op.upstreamInputs } : {}),
+        ...(op.designatedKnowledgePages !== undefined
+          ? { designatedKnowledgePages: op.designatedKnowledgePages }
+          : {}),
+      });
+      continue;
+    }
+    if (op.op === 'card.cut') {
+      const card = readCard(tx, goalId, op.cardId);
+      if (card.record.revision !== op.expectedRevision)
+        throw new StorageOperationRefusalError('revision_conflict');
+      if (isCardClosed(card.record) || card.record.stopping)
+        throw new StorageOperationRefusalError('card_cancelled');
+      cancelCard(writer, row, card, { actorId, reason: op.reason });
+      continue;
+    }
+    if (op.op === 'card.replace') {
+      const replacementIds = [...new Set(op.replacementCardIds.map(resolveRef))];
+      if (replacementIds.length === 0) throw new StorageOperationRefusalError('invalid_request');
+      for (const sourceSpec of op.sources) {
+        const source = readCard(tx, goalId, sourceSpec.cardId);
+        if (source.record.revision !== sourceSpec.expectedRevision)
+          throw new StorageOperationRefusalError('revision_conflict');
+        if (isCardClosed(source.record) || source.record.stopping)
+          throw new StorageOperationRefusalError('card_cancelled');
+        const tasks = openTasks(tx, goal, source.record.cardId);
+        changeCard(tx, source, now, {
+          ...(op.reason !== undefined ? { dispositionReason: op.reason } : {}),
+          replacedBy: replacementIds,
+        });
+        if (tasks.length > 0) {
+          cancelCard(writer, row, readCard(tx, goalId, source.record.cardId), {
+            actorId,
+            reason: op.reason ?? 'Card replaced.',
+          });
+          changeCard(tx, readCard(tx, goalId, source.record.cardId), now, {
+            ...(op.reason !== undefined ? { dispositionReason: op.reason } : {}),
+            replacedBy: replacementIds,
+          });
+        }
+      }
+      continue;
+    }
+    if (op.op === 'card.archive') {
+      const card = readCard(tx, goalId, op.cardId);
+      if (card.record.revision !== op.expectedRevision)
+        throw new StorageOperationRefusalError('revision_conflict');
+      if (card.record.stopping) throw new StorageOperationRefusalError('revision_conflict');
+      if (openTasks(tx, goal, card.record.cardId).length > 0)
+        throw new StorageOperationRefusalError('revision_conflict');
+      if (hasOpenDescendants(readCards(tx, goalId), card.record.cardId))
+        throw new StorageOperationRefusalError('revision_conflict');
+      const cardTaskThreads = readTaskLinks(tx, goalId)
+        .filter((link) => link.cardId === card.record.cardId)
+        .map((link) => link.threadId);
+      const hasOpenGate = cardTaskThreads.some(
+        (tid) =>
+          tx.get(
+            `SELECT 1 FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND state = 'pending'`,
+            workspaceId,
+            tid
+          ) !== undefined
+      );
+      if (hasOpenGate) throw new StorageOperationRefusalError('revision_conflict');
+      changeCard(tx, card, now, {
+        archived: { reason: op.reason ?? null, actorId, at: now },
+      });
+      continue;
+    }
+    if (op.op === 'card.restore') {
+      const card = readCard(tx, goalId, op.cardId);
+      if (card.record.revision !== op.expectedRevision)
+        throw new StorageOperationRefusalError('revision_conflict');
+      changeCard(tx, card, now, {
+        archived: null,
+      });
+    }
+  }
+
+  // Validate all three relation graphs (parent tree, dependsOn DAG, replacedBy DAG) and explicit rewiring.
+  const relations = validateCardRelations(readCards(tx, goalId));
+  if (hasCardRelationViolation(relations)) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'History',
+      check: 'goal-board-relations',
+      stage: 'execute',
+    });
+  }
+  return { assignedCardIds: Object.fromEntries(createdTempIds.entries()) };
+}
+
+function approvedBoardChangeIds(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  gateRequestId: string
+) {
+  const active = readActiveTurnRow(tx, { kind: 'workspace', workspaceId }, threadId);
+  return {
+    turnId: active
+      ? active.turn.id
+      : deriveEntityId('tu', ['goal_board_change_approved', gateRequestId]),
+    createNewTurn: !active,
+    itemId: deriveEntityId('it', ['goal_board_change_approved', gateRequestId]),
+  };
 }
 
 /** Lifecycle subjects of a Goal that the end of one of its requests changes. */
@@ -226,21 +467,56 @@ export function goalDecisionEffects(
   if (!intent) return [];
   const row = requireGoal(tx, gate, intent);
   if (isClosed(row)) return [];
-  const { workspaceId, goalId, activePlanVersionId, changeRevision } = row.goal;
+  const { workspaceId, goalId, threadId, changeRevision } = row.goal;
+  const reader = {
+    tx,
+    owner: { kind: 'workspace' as const, workspaceId },
+    contentRoot: null,
+  };
   if (approved && intent.operation === COMPLETION_ACCEPTANCE)
-    return endGoalEffects(
-      { tx, owner: { kind: 'workspace', workspaceId }, contentRoot: null },
-      row,
-      gate.request_id
-    );
-  const others = openRequests(tx, row).filter(({ request_id }) => request_id !== gate.request_id);
+    return endGoalEffects(reader, row, gate.request_id);
+  const cancelEffects =
+    approved && intent.operation === BOARD_CHANGE_APPROVAL
+      ? intent.operations.flatMap((op) =>
+          op.op === 'card.cut'
+            ? stopCardEffects(reader, row, op.cardId)
+            : op.op === 'card.replace'
+              ? op.sources.flatMap((src) => stopCardEffects(reader, row, src.cardId))
+              : []
+        )
+      : [];
+  const auditEffects: LifecycleEffect[] =
+    approved && intent.operation === BOARD_CHANGE_APPROVAL
+      ? (() => {
+          const { turnId, createNewTurn, itemId } = approvedBoardChangeIds(
+            tx,
+            workspaceId,
+            threadId,
+            gate.request_id
+          );
+          return [
+            ...(createNewTurn
+              ? [
+                  {
+                    object: 'Turn' as const,
+                    subjectKey: { id: turnId },
+                    endsIn: ['Completed'] as const,
+                  },
+                ]
+              : []),
+            { object: 'Item', subjectKey: { id: itemId }, endsIn: ['Complete'] },
+          ];
+        })()
+      : [];
   return [
     {
       object: 'Goal',
       subjectKey: { workspaceId, goalId },
       expectedVersion: changeRevision,
-      endsIn: [others.length === 0 && (approved || activePlanVersionId) ? 'Active' : 'Blocked'],
+      endsIn: [goalState(row)],
     },
+    ...auditEffects,
+    ...cancelEffects,
   ];
 }
 
@@ -253,15 +529,40 @@ export function applyGoalDecision(
     now,
     requestId,
     generation,
-  }: { approved: boolean; now: string; requestId: string; generation: number }
+    dataRoot,
+    reader,
+  }: {
+    reader?: StorageCaller | undefined;
+    approved: boolean;
+    now: string;
+    requestId: string;
+    generation: number;
+    dataRoot?: string | undefined;
+  }
 ): void {
   const intent = goalIntentOf(gate);
   if (!intent) return;
-  const row = approved
-    ? requireApprovableGoalRequest(tx, gate, intent)
-    : requireGoal(tx, gate, intent);
+  if (approved && !reader) throw new StorageOperationRefusalError('forbidden');
+  const row =
+    approved && reader
+      ? requireApprovableGoalRequest(tx, gate, intent, reader, dataRoot)
+      : requireGoal(tx, gate, intent);
   if (isClosed(row)) return;
   const { goal } = row;
+  if (reader) {
+    const goalThread = readThreadRow(
+      tx,
+      { kind: 'workspace', workspaceId: goal.workspaceId },
+      goal.threadId
+    )?.thread;
+    const mayDecide =
+      reader.kind === 'user' &&
+      reader.userId === gate.deciding_actor_id &&
+      !!goalThread &&
+      mayReadThreadRecord(goalThread, reader) &&
+      (gate.deciding_actor_id === goal.responsibleUserId || reader.isDeploymentAdministrator);
+    if (!mayDecide) throw new StorageOperationRefusalError('forbidden');
+  }
   const originalKey = `goal-decision:${gate.request_id}`;
   if (approved && intent.operation === COMPLETION_ACCEPTANCE) {
     if (!gate.deciding_actor_id) throw new StorageOperationRefusalError('recovery_required');
@@ -276,11 +577,10 @@ export function applyGoalDecision(
         contentRoot: null,
         generation,
       },
-      // An open request blocks the Goal, so its end can change the state that the stop starts from.
       requireGoal(tx, gate, intent),
       {
         originalKey,
-        actorId: gate.deciding_actor_id,
+        actor: { kind: 'user', id: gate.deciding_actor_id },
         reason: 'The result was accepted.',
         target: 'Completed',
         completion: { candidate: intent.candidate, pendingRequestId: gate.request_id },
@@ -288,15 +588,89 @@ export function applyGoalDecision(
     );
     return;
   }
-  const planVersionId = intent.operation === PLAN_APPROVAL ? intent.planVersionId : null;
+  const nextChangeRevision = goal.changeRevision + 1;
+  if (approved && intent.operation === BOARD_CHANGE_APPROVAL) {
+    if (!gate.deciding_actor_id) throw new StorageOperationRefusalError('recovery_required');
+    if (!reader) throw new StorageOperationRefusalError('forbidden');
+    const { assignedCardIds } = applyBoardChangeOperations(
+      { tx, now, generation, dataRoot },
+      row,
+      intent.operations,
+      gate.deciding_actor_id,
+      requestId,
+      reader
+    );
+    const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+    const thread = readThreadRow(tx, owner, goal.threadId);
+    if (thread) {
+      const { turnId, createNewTurn, itemId } = approvedBoardChangeIds(
+        tx,
+        goal.workspaceId,
+        goal.threadId,
+        gate.request_id
+      );
+      const writer = { tx, now, owner, contentRoot: null, requestId };
+      if (createNewTurn) {
+        createTurn(writer, thread, {
+          turn: {
+            id: turnId,
+            threadId: goal.threadId,
+            owner,
+            triggerActor: { kind: 'user', id: gate.deciding_actor_id },
+            error: null,
+            configVersion: null,
+            startedAt: now,
+            completedAt: null,
+            durationMs: null,
+          },
+          preview: 'Board change approved',
+          start: true,
+          captureCoverage: null,
+        });
+      }
+      const sanitizedOperations = sanitizeAuditOperationsForGoalThread(intent.operations);
+      const changeItem: Item = {
+        id: itemId,
+        owner,
+        threadId: goal.threadId,
+        turnId,
+        type: 'status',
+        ingress: 'core',
+        status: 'completed',
+        level: 'info',
+        title: 'Goal board change',
+        summary: intent.summary,
+        goalBoardChange: {
+          goalId: goal.goalId,
+          intentRevision: intent.intentRevision,
+          changeRevision: nextChangeRevision,
+          summary: intent.summary,
+          actorId: gate.deciding_actor_id,
+          operations: sanitizedOperations,
+          affectedCardRevisions: intent.affectedCardRevisions,
+          assignedCardIds,
+        },
+        createdAt: now,
+        completedAt: now,
+      };
+      if (Buffer.byteLength(JSON.stringify(changeItem), 'utf8') > 60_000) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'History',
+          check: 'goal-board-change-size',
+          stage: 'execute',
+        });
+      }
+      if (!createNewTurn) putItems(writer, turnId, [changeItem]);
+      else endTurn(writer, turnId, { outcome: 'completed', items: [changeItem] });
+    }
+  }
   const patch = {
     ...goal,
-    changeRevision: goal.changeRevision + 1,
+    changeRevision: nextChangeRevision,
     updatedAt: now,
-    ...(goal.proposedPlanVersionId === planVersionId ? { proposedPlanVersionId: null } : {}),
-    ...(approved ? { activePlanVersionId: planVersionId } : {}),
   };
-  const write = {
+  runObjectFactWrite(tx, {
+    kind: 'fact',
     object: 'Goal' as const,
     ownerModule: 'History' as const,
     subjectKey: { workspaceId: goal.workspaceId, goalId: goal.goalId },
@@ -305,29 +679,12 @@ export function applyGoalDecision(
     requestId,
     committedAt: now,
     decide: () => ({ authorized: true, patch }),
-  };
-  // The state follows from the open requests and the active Plan. Without an active Plan the Goal was
-  // blocked, so this decision starts it; otherwise the end of the last request releases it. A result
-  // that waits for a decision keeps it blocked, also when it no longer answers the active Plan.
-  if (approved && goalState(row) === 'Blocked' && row.pending === 0)
-    runLifecycleTransition(tx, {
-      ...write,
-      edgeId: 'G1_',
-      // The decision was authorized above. A Goal has no deadline of its own; its request has one.
-      evidence: { generation, policyAllows: true, deadlineAt: expiryOf(gate) },
-    });
-  else runObjectFactWrite(tx, { ...write, kind: 'fact' });
-}
-
-function expiryOf(gate: StoredGateRow): string {
-  return z
-    .object({ expiresAt: z.string() })
-    .parse(JSON.parse(gate.authorization_context_json ?? '{}')).expiresAt;
+  });
 }
 
 type GoalRequest = GoalIntent['operation'];
 
-/** The open requests that `readGoal` counts, or those of one kind. */
+/** The open approval requests of this Goal, or those of one kind. */
 function openRequests(
   tx: StorageReadTx,
   { goal }: GoalRow,
@@ -347,10 +704,6 @@ function openRequests(
   );
 }
 
-/** Tells whether a person still has to decide about a Plan of this Goal. */
-export const openPlanRequest = (tx: StorageReadTx, row: GoalRow): boolean =>
-  openRequests(tx, row, PLAN_APPROVAL).length > 0;
-
 const endedGate = (gate: StoredGateRow): LifecycleEffect => ({
   object: 'Gate',
   subjectKey: { requestId: gate.request_id },
@@ -368,11 +721,6 @@ export function endGoalRequestsEffects(
 
 /**
  * Lifecycle subjects of a Goal that ends: its open requests, and what works for it.
- *
- * The Coordinator can still work in the Turn that raised one of these requests, and a Turn that is
- * stopped ends its requests too. They end before it, by their own step, so each is named once here.
- *
- * @param decided The request whose approval ends the Goal. Its own step names it.
  */
 export function endGoalEffects(
   reader: HistoryReader,
@@ -391,13 +739,13 @@ export function endGoalEffects(
 
 /**
  * Ends the open requests of a Goal: all of them when the Goal ends, and those of one kind when a
- * newer request of that kind replaces them. A newer Plan takes no decision about a result away.
+ * newer request of that kind replaces them.
  */
 export function endGoalRequests(
   tx: StorageWriteTx,
   row: GoalRow,
   ending: {
-    reason: 'goal-cancelled' | 'goal-completed' | 'plan-superseded' | 'completion-superseded';
+    reason: 'goal-cancelled' | 'goal-completed' | 'completion-superseded';
     actorId: string;
     now: string;
   },

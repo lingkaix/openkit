@@ -42,6 +42,7 @@ import { evaluateGoalTaskEnvelopeEffect } from '../goals/goal-task-plan.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import type { GateRecord } from '../history/gate.js';
 import { type ShownCall, serverCallDecisionId } from '../history/server-call-item.js';
+import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
 import {
   redactInternalAgentBeginning,
   redactInternalAgentText,
@@ -81,7 +82,7 @@ import {
 } from '../policy/workspace-access.js';
 import { requireRouteOn } from '../route-exposure.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { type ClosedThreads, CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import {
@@ -280,25 +281,60 @@ export function createWorkerTools(
     ]);
     if (!record) throw turnIsOver();
     let decisionSubject: TurnDecisionSubject | null = null;
+    let closed: ClosedThreads | undefined;
+    const person = selectorForSchedulerAdmission(record);
+    const authors = policyAuthorFacts(admission, workspaceId);
+    const extraUserIds = [
+      ...new Set([...(person.extraUserIds ?? []), ...(authors.extraUserIds ?? [])]),
+    ];
     const worker = await callingWorker(
       environment,
       responsibleUserIdForActor(triggerActor),
       (options) =>
-        withWorkerWorkspaceMembership(admission, selectorForSchedulerAdmission(record), () => {
-          decisionSubject = turnDecisionSubject(admission, record, environment.agent.agentId, {
-            goalTask: goal !== null,
-            isAgentCurrent,
-          });
-          if (!decisionSubject) return null;
-          return currentWorkerLineageWorkspaceAuthority(
-            admission,
-            record,
-            triggerActor,
-            operation,
-            true,
-            options
-          );
-        })
+        withWorkerWorkspaceMembership(
+          admission,
+          {
+            ...person,
+            ...authors,
+            ...(extraUserIds.length > 0 ? { extraUserIds } : {}),
+          },
+          async () => {
+            decisionSubject = turnDecisionSubject(admission, record, environment.agent.agentId, {
+              goalTask: goal !== null,
+              isAgentCurrent,
+            });
+            if (!decisionSubject) return null;
+            const authority = currentWorkerLineageWorkspaceAuthority(
+              admission,
+              record,
+              triggerActor,
+              operation,
+              true,
+              options
+            );
+            if (!authority) return null;
+            closed = await closedThreadsOf(
+              admission,
+              {
+                kind: 'worker',
+                actor: triggerActor,
+                lineage: {
+                  workspaceId,
+                  threadId,
+                  turnId,
+                  launchId,
+                  packageSnapshotId: environment.snapshotId,
+                },
+                requestId: launchId,
+                bindings: {},
+              },
+              [workspaceId],
+              { agentId: environment.agent.agentId }
+            );
+            return authority;
+          }
+        ),
+      () => closed
     );
     if (!decisionSubject) {
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
@@ -324,21 +360,42 @@ export function createWorkerTools(
       throw new OperationError(code, message, status);
     }
     const goal = await readGoalScope(workspaceId, threadId, turnId);
-    const worker = await callingWorker(environment, userId, (options) =>
-      withWorkerWorkspaceMembership(
-        admission,
-        { mode: 'workspace', workspaceId, memberUserIds: [userId], extraUserIds: [userId] },
-        () =>
-          currentWorkspaceAuthority(
-            admission,
+    let closed: ClosedThreads | undefined;
+    const authors = policyAuthorFacts(admission, workspaceId);
+    const worker = await callingWorker(
+      environment,
+      userId,
+      (options) =>
+        withWorkerWorkspaceMembership(
+          admission,
+          {
+            mode: 'workspace',
             workspaceId,
-            { kind: 'user', id: userId },
-            operation,
-            true,
-            undefined,
-            options
-          )
-      )
+            ...authors,
+            memberUserIds: [userId],
+            extraUserIds: [...new Set([userId, ...(authors.extraUserIds ?? [])])],
+          },
+          async () => {
+            const authority = currentWorkspaceAuthority(
+              admission,
+              workspaceId,
+              { kind: 'user', id: userId },
+              operation,
+              true,
+              undefined,
+              options
+            );
+            if (!authority) return null;
+            closed = await closedThreadsOf(
+              admission,
+              { kind: 'public', actor: { kind: 'local', userId } },
+              [workspaceId],
+              { agentId }
+            );
+            return authority;
+          }
+        ),
+      () => closed
     );
     const subject = PolicySubjectV1Schema.parse({
       principal: { kind: 'agent', id: agentId },
@@ -1580,7 +1637,8 @@ const decisionEvidenceOf = (error: unknown): DecisionEvidence | undefined =>
 async function callingWorker(
   environment: AgentEnvironmentPackage,
   userId: string | null,
-  read: (options: WorkspaceAuthorityOptions) => Promise<WorkspaceAuthority | null>
+  read: (options: WorkspaceAuthorityOptions) => Promise<WorkspaceAuthority | null>,
+  readClosed: () => ClosedThreads | undefined
 ): Promise<CallingWorker & { readonly kernel: PolicyDecision }> {
   let kernel: PolicyDecision | undefined;
   let policyRevision: string | undefined;
@@ -1602,10 +1660,16 @@ async function callingWorker(
     throw error;
   }
   const isDeploymentAdministrator = authority === 'administrator';
+  const closed = readClosed();
   return {
     environment,
     userId,
-    caller: { kind: 'user', userId, isDeploymentAdministrator },
+    caller: {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator,
+      ...(closed ? { closed } : {}),
+    },
     kernel,
   };
 }

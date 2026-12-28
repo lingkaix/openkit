@@ -1,5 +1,9 @@
 # App API Schemas
 
+`goal.read` accepts `inputAt` with a card ID and revision. A missing revision returns `not_found`. An existing revision returns only inputs the caller may read now.
+
+`goal.entry.add` takes the exact delivery Item and digest for a formal review. `goal.completion.accept` takes a proposal without an accepted-card list, or the person's decision on one pending request. Core computes the list. `goal.settings.update` can name `continueCardId` to authorize another round for one stopped card without changing the Goal limit.
+
 `@openkit/app-api-schemas` defines the App API of NanoCore: the request and response schemas and the one table of operations. NanoCore, the [Core Client](../core-client/README.md), the Web app, the administrator CLI, the remote MCP endpoint and the OpenAPI document all derive from it.
 
 Connector operations accept a signed-in session. NanoCore checks current administrator authority.

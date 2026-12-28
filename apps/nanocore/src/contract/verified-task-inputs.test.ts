@@ -5,7 +5,7 @@ import { THREAD_DASHBOARD_MAX_BYTES, threadDashboardBytes } from '@openkit/app-a
 import { afterAll, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { endOfTask, openWorkers, seedWorkers, startTask } from '../test-support/outside-host.js';
@@ -23,15 +23,12 @@ it('A-WRK-20, A-POL-52: shows only the objective whose exact instructions the Wo
   const { workspaceId, owner, member, outsider, administrator } = seed.team;
   await arrangeConversationPolicy(seed.team.dataRoot, administrator.userId);
   const objective = 'Finish the north wing.';
-  const goal = await openGoal(seed, provider, (view) => {
-    const planning = planFirst(view);
-    if (planning) return planning;
-    const { record, results } = view;
-    return record.tasks.length === 0 && results.length === 0
+  const goal = await openGoal(seed, provider, ({ record, results }) =>
+    record.tasks.length === 0 && results.length === 0
       ? dispatchFor(record, objective)
-      : { text: 'Waiting for the Worker.' };
-  });
-  await goal.decide('goal.plan.approve');
+      : { text: 'Waiting for the Worker.' }
+  );
+  await goal.selectCard();
   const { lineage } = await goal.worker();
   const { threadId, turnId } = lineage;
   const dashboard = async () => ok(await goal.call('thread.dashboard', { threadId }));
@@ -107,15 +104,10 @@ it('A-WRK-20: keeps a verified objective whole including the final exception', a
     const seed = await seedWorkers(model);
     const objective = `${'Review the "façade" plans.\n'.repeat(25)}Except the east wing. Leave it untouched.`;
     expect(Buffer.byteLength(JSON.stringify(objective))).toBeGreaterThan(512);
-    const goal = await openGoal(seed, model, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
-      const { record, results } = view;
-      return record.tasks.length || results.length
-        ? { text: 'Waiting.' }
-        : dispatchFor(record, objective);
-    });
-    await goal.decide('goal.plan.approve');
+    const goal = await openGoal(seed, model, ({ record, results }) =>
+      record.tasks.length || results.length ? { text: 'Waiting.' } : dispatchFor(record, objective)
+    );
+    await goal.selectCard();
     const worker = await goal.worker();
     const { threadId, turnId } = worker.lineage;
     await expect

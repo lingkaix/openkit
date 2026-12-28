@@ -38,6 +38,11 @@ export interface NowStartWait {
   since?: string | null;
 }
 
+export interface NowSandboxDrain {
+  state: string;
+  cutoffAt?: string | null;
+}
+
 export interface NowFacts {
   now: number;
   readFailed: boolean;
@@ -55,6 +60,8 @@ export interface NowFacts {
   stepsReportedWhenFinished?: boolean;
   /** Live start-wait fact from `dashboard.now.startWait` while pending. */
   startWait?: NowStartWait | null;
+  /** Live drain fact from `dashboard.now.sandboxDrain` for the current run. */
+  sandboxDrain?: NowSandboxDrain | null;
   /** True when the current run already has a started answer item. */
   hasStartedAnswer?: boolean;
 }
@@ -67,6 +74,7 @@ export type NowModel =
   | { kind: 'quiet'; text: string; live: false }
   | { kind: 'waiting-for-you'; text: string; accent: true }
   | { kind: 'stopping'; text: string }
+  | { kind: 'sandbox-drain'; text: string }
   | { kind: 'ended'; text: string }
   | { kind: 'unavailable'; text: string; unknown: true };
 
@@ -170,6 +178,17 @@ const START_WAIT_LABELS: Readonly<Record<string, string>> = {
   host_places_in_use: timelineCopy.waitingHostPlaces,
   earlier_worker_ending: timelineCopy.waitingEarlierWorker,
 };
+
+/**
+ * The live draining fact of the current run. The sentence is the same with or without a cutoff.
+ * Absent when Core omitted `sandboxDrain`.
+ */
+export function sandboxDrainNotice(
+  sandboxDrain: NowSandboxDrain | null | undefined
+): string | null {
+  if (sandboxDrain?.state !== 'draining') return null;
+  return timelineCopy.sandboxDrainNotice;
+}
 
 /**
  * Plain-language line for a pending run waiting to start on an execution host.
@@ -279,6 +298,17 @@ export function deriveNow(facts: NowFacts): NowModel {
     return { kind: 'stopping', text: timelineCopy.stopping };
   }
 
+  if (facts.blockingCount > 0) {
+    return {
+      kind: 'waiting-for-you',
+      text: fillCopy(timelineCopy.waitingForYou, { decisions: decisionLabel(facts.blockingCount) }),
+      accent: true,
+    };
+  }
+
+  const drainText = running || pending ? sandboxDrainNotice(facts.sandboxDrain) : null;
+  if (drainText) return { kind: 'sandbox-drain', text: drainText };
+
   if ((running || pending) && open) {
     return { kind: 'step', text: stepText(open, facts.now), live: livePulse(facts) };
   }
@@ -326,14 +356,6 @@ export function deriveNow(facts: NowFacts): NowModel {
     return {
       kind: 'waiting-to-start',
       text: formatStartWaitText(facts.startWait, facts.now),
-    };
-  }
-
-  if (facts.blockingCount > 0) {
-    return {
-      kind: 'waiting-for-you',
-      text: fillCopy(timelineCopy.waitingForYou, { decisions: decisionLabel(facts.blockingCount) }),
-      accent: true,
     };
   }
 
@@ -400,6 +422,8 @@ export function nowFromThread(input: {
   liveStep?: NowStep | null;
   /** dashboard.now.startWait while the current run waits to start on an execution host. */
   startWait?: NowStartWait | null;
+  /** dashboard.now.sandboxDrain while the current run's shared Sandbox is closing. */
+  sandboxDrain?: NowSandboxDrain | null;
 }): NowModel {
   const turn =
     input.turns.findLast((candidate) => candidate.status === 'running') ??
@@ -433,6 +457,7 @@ export function nowFromThread(input: {
     lastKnown: input.lastKnown,
     stepsReportedWhenFinished: input.stepsReportedWhenFinished,
     startWait: input.startWait,
+    sandboxDrain: input.sandboxDrain,
     hasStartedAnswer,
   });
 }

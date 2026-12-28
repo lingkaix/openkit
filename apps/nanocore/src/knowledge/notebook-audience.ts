@@ -1,6 +1,7 @@
 import {
   readOpenSources,
   readSourcesOpenToEveryMember,
+  readSourcesOpenToGoalReaders,
   type WorkSources,
 } from '../history/source-lineage-read.js';
 import { getThreadAudience, type WorkspaceHistoryScope } from '../history/work-history.js';
@@ -29,21 +30,38 @@ async function areOpen(
   texts: readonly (WorkSources | null)[],
   readOpen: ReadOpen
 ): Promise<readonly boolean[]> {
-  const all = (kind: keyof WorkSources) => [
+  const all = (kind: 'threadIds' | 'turnIds' | 'itemIds' | 'goalIds') => [
     ...new Set(texts.flatMap((text) => text?.[kind] ?? [])),
   ];
-  const asked = { threadIds: all('threadIds'), turnIds: all('turnIds'), itemIds: all('itemIds') };
-  if (Object.values(asked).every((ids) => ids.length === 0)) return texts.map(() => true);
+  const asked: WorkSources = {
+    threadIds: all('threadIds'),
+    turnIds: all('turnIds'),
+    itemIds: all('itemIds'),
+    goalIds: all('goalIds'),
+  };
+  const anyInvalid = texts.some((text) => text?.invalidGoalScope === true);
+  if (
+    !anyInvalid &&
+    asked.threadIds.length === 0 &&
+    asked.turnIds.length === 0 &&
+    asked.itemIds.length === 0 &&
+    (asked.goalIds?.length ?? 0) === 0
+  ) {
+    return texts.map(() => true);
+  }
   const open = await readOpen(asked);
   const threadIds = new Set(open.threadIds);
   const turnIds = new Set(open.turnIds);
   const itemIds = new Set(open.itemIds);
+  const goalIds = new Set(open.goalIds ?? []);
   return texts.map(
     (text) =>
       text === null ||
-      (text.threadIds.every((id) => threadIds.has(id)) &&
+      (text.invalidGoalScope !== true &&
+        text.threadIds.every((id) => threadIds.has(id)) &&
         text.turnIds.every((id) => turnIds.has(id)) &&
-        text.itemIds.every((id) => itemIds.has(id)))
+        text.itemIds.every((id) => itemIds.has(id)) &&
+        (text.goalIds ?? []).every((id) => goalIds.has(id)))
   );
 }
 
@@ -65,15 +83,18 @@ export async function mayReadServerKnowledgeForThread(
 
 /**
  * Tells for each text whether this person may read everything that it came from.
+ * Goal-scoped pages are visible only when `allowedGoalId` matches their exact Goal scope and the
+ * caller (and output Thread readers) may read that Goal.
  *
  * @param outputThreadId The Thread that receives the text. Its readers count too.
  */
 export function mayRead(
   scope: WorkspaceHistoryScope,
   texts: readonly (WorkSources | null)[],
-  outputThreadId: string | null = null
+  outputThreadId: string | null = null,
+  allowedGoalId: string | null = null
 ): Promise<readonly boolean[]> {
-  return areOpen(texts, (work) => readOpenSources(scope, outputThreadId, work));
+  return areOpen(texts, (work) => readOpenSources(scope, outputThreadId, work, allowedGoalId));
 }
 
 /** The work that the pages and Sources of one revision came from, or only these. It never changes. */
@@ -164,18 +185,41 @@ export async function assertPublishable(
   );
   // A Source keeps the Thread that it came from, and only the readers of that Thread see it.
   const pages = (compared?.texts ?? []).filter(({ path }) => !path.startsWith('@sources/'));
-  const replaced = await mayRead(
-    scope,
-    pages.map(({ before }) => before)
-  );
-  if (!replaced.every(Boolean))
-    throw denied('You cannot change this page, because it came from work that you may not read.');
-  const added = await areOpen(
-    [compared?.named ?? null, ...pages.map(({ after }) => after)],
-    (work) => readSourcesOpenToEveryMember(scope, work)
-  );
-  if (!added.every(Boolean))
-    throw denied(
-      'This cannot enter the notebook, because it came from work that not every member of the Workspace may read, or that does not exist. Leave out what came from that work. When only an earlier Proposal of the page named it, remove the page and write it anew.'
-    );
+  for (const { before } of pages) {
+    if (!before) continue;
+    const beforeGoals = before.goalIds ?? [];
+    const allowedBeforeGoal = beforeGoals.length === 1 ? beforeGoals[0]! : null;
+    const [canReadBefore] = await mayRead(scope, [before], null, allowedBeforeGoal);
+    if (!canReadBefore)
+      throw denied('You cannot change this page, because it came from work that you may not read.');
+  }
+  const addedEntries = [compared?.named ?? null, ...pages.map(({ after }) => after)];
+  for (const entry of addedEntries) {
+    if (!entry) continue;
+    if (entry.invalidGoalScope) {
+      throw denied('This page declares an invalid Goal scope and cannot enter the notebook.');
+    }
+    const goalIds = entry.goalIds ?? [];
+    if (goalIds.length > 1) {
+      throw denied('A Goal-scoped page cannot combine sources from multiple Goals.');
+    }
+    if (goalIds.length === 1) {
+      const [goalId] = goalIds;
+      const [open] = await areOpen([entry], (work) =>
+        readSourcesOpenToGoalReaders(scope, goalId!, work)
+      );
+      if (!open) {
+        throw denied(
+          'This Goal-scoped page cannot enter the notebook, because not every reader of that Goal may read its sources.'
+        );
+      }
+      continue;
+    }
+    const [open] = await areOpen([entry], (work) => readSourcesOpenToEveryMember(scope, work));
+    if (!open) {
+      throw denied(
+        'This cannot enter the notebook, because it came from work that not every member of the Workspace may read, or that does not exist. Leave out what came from that work. When only an earlier Proposal of the page named it, remove the page and write it anew.'
+      );
+    }
+  }
 }

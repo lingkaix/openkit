@@ -1,16 +1,14 @@
 import { relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   assertEvidenceBundleDirectoryId,
   type EvidenceBundleRow,
   evidenceBundleFromRow,
 } from '../files/evidence-bundle-records.js';
 import { artifactFilePayloadPath, verifyArtifactFileDigest } from '../files/file-records.js';
-import {
-  StoredGoalCardTaskV1Schema,
-  StoredGoalCardV1Schema,
-  StoredGoalPlanVersionV1Schema,
-} from '../goals/goal-retained-v1.js';
+import { StoredGoalCardTaskV1Schema, StoredGoalCardV1Schema } from '../goals/goal-retained-v1.js';
+import { readGoalBackupItemFileInTx } from '../goals/goal-stop.js';
 import { expectWorkerFile } from '../runtime/kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from '../runtime/runtime-evidence-v1.js';
 import { readGoal } from '../storage/lifecycle-bindings-agents.js';
@@ -22,6 +20,7 @@ import {
   type WorkspaceExportWriter,
   type WorkspaceRecords,
 } from '../storage/workspace-copy.js';
+import { AgentDeliveryReceiptSchema, agentDeliveryRequestDigest } from '../turns/agent-delivery.js';
 import { settleRestoredWork } from '../workspace/workspace-drain.js';
 import { listArtifactReviewRecords } from './artifact-review-storage-operations.js';
 import {
@@ -43,6 +42,7 @@ import {
   decodeThreadRow,
   decodeTurnRow,
   historyIntegrityError,
+  readItemEntry,
   readTurnRow,
   type TurnRow,
 } from './history-records.js';
@@ -262,20 +262,147 @@ type StoredPayload = Parameters<typeof readPayload>[0];
 
 const goals: WorkspaceRecords = {
   name: 'Goals',
-  tables: ['goals', 'goal_cards', 'goal_card_tasks', 'goal_plan_versions'],
+  tables: ['goals', 'goal_cards', 'goal_card_tasks'],
   paths: [],
   verify: (copy) => {
     const { workspaceId } = copy;
-    for (const { goal_id: goalId } of copy.rows<{ readonly goal_id: string }>('goals'))
-      readGoal(copy.tx, { workspaceId, goalId });
-    for (const row of copy.rows<StoredPayload>('goal_cards'))
-      readPayload(row, StoredGoalCardV1Schema);
-    for (const row of copy.rows<StoredPayload>('goal_card_tasks'))
-      readPayload(row, StoredGoalCardTaskV1Schema);
-    for (const row of copy.rows<StoredPayload>('goal_plan_versions'))
-      readPayload(row, StoredGoalPlanVersionV1Schema);
+    const goalIds = new Set<string>();
+    for (const { goal_id: goalId, thread_id: threadId } of copy.rows<{
+      readonly goal_id: string;
+      readonly thread_id: string;
+    }>('goals')) {
+      const row = readGoal(copy.tx, { workspaceId, goalId });
+      if (!row || row.goal.threadId !== threadId) throw historyIntegrityError('goal-row');
+      if (!copy.tx.get('SELECT 1 FROM control_threads WHERE id = ?', threadId))
+        throw historyIntegrityError('goal-thread');
+      goalIds.add(goalId);
+    }
+    const cardsByGoal = new Map<string, Set<string>>();
+    for (const row of copy.rows<
+      StoredPayload & { readonly card_id: string; readonly goal_id: string }
+    >('goal_cards')) {
+      const card = readPayload(row, StoredGoalCardV1Schema);
+      if (card.cardId !== row.card_id || card.goalId !== row.goal_id || !goalIds.has(card.goalId))
+        throw historyIntegrityError('goal-card-row');
+      for (const pin of [
+        ...card.upstreamInputs,
+        ...card.inputRevisions.flatMap((snapshot) => snapshot.upstreamInputs),
+      ]) {
+        if (pin.kind === 'item') {
+          const turnOk = copy.tx.get(
+            'SELECT 1 FROM control_turns WHERE id = ? AND thread_id = ?',
+            pin.turnId,
+            pin.threadId
+          );
+          const itemOk = copy.tx.get(
+            `SELECT 1 FROM control_product_entries WHERE kind = 'item' AND id = ? AND turn_id = ? AND is_current = 1`,
+            pin.itemId,
+            pin.turnId
+          );
+          if (!turnOk || !itemOk) throw historyIntegrityError('goal-card-row');
+        }
+      }
+      const set = cardsByGoal.get(card.goalId) ?? new Set<string>();
+      set.add(card.cardId);
+      cardsByGoal.set(card.goalId, set);
+    }
+    const starts = new Set<string>();
+    const sequences = new Set<string>();
+    for (const row of copy.rows<
+      StoredPayload & {
+        readonly thread_id: string;
+        readonly goal_id: string;
+        readonly card_id: string;
+      }
+    >('goal_card_tasks')) {
+      const link = readPayload(row, StoredGoalCardTaskV1Schema);
+      if (
+        link.threadId !== row.thread_id ||
+        link.goalId !== row.goal_id ||
+        link.cardId !== row.card_id ||
+        !cardsByGoal.get(link.goalId)?.has(link.cardId) ||
+        !copy.tx.get('SELECT 1 FROM control_threads WHERE id = ?', link.threadId)
+      )
+        throw historyIntegrityError('goal-task-link-row');
+      const owner = { kind: 'workspace' as const, workspaceId };
+      for (const attempt of link.attempts) {
+        const sequence = JSON.stringify([link.goalId, link.cardId, attempt.taskSequence]);
+        if (
+          starts.has(attempt.turnId) ||
+          sequences.has(sequence) ||
+          readTurnRow(copy.tx, owner, attempt.turnId)?.turn.threadId !== link.threadId
+        )
+          throw historyIntegrityError('goal-task-attempt');
+        starts.add(attempt.turnId);
+        sequences.add(sequence);
+        for (const pin of attempt.dependencies) {
+          const item = readItemEntry(copy.tx, owner, pin.deliveryItemId);
+          const value =
+            item &&
+            ('value' in item.entry
+              ? item.entry.value
+              : readGoalBackupItemFileInTx(
+                  copy.tx,
+                  workspaceId,
+                  pin.deliveryItemId,
+                  historyOf(copy).contentRoot
+                ));
+          if (
+            !item ||
+            !value ||
+            `sha256:${sha256CanonicalJson(value)}` !== pin.digest ||
+            !copy.tx.get(
+              `SELECT 1 FROM goal_card_tasks AS task, json_each(task.payload_json, '$.attempts') AS attempt
+              WHERE task.goal_id=? AND task.card_id=? AND task.thread_id=? AND json_extract(attempt.value,'$.turnId')=? AND json_extract(attempt.value,'$.role')='worker'`,
+              link.goalId,
+              pin.cardId,
+              item.threadId,
+              item.turnId
+            )
+          )
+            throw historyIntegrityError('goal-task-dependency');
+        }
+      }
+    }
   },
-  exports: { rows: ['goals', 'goal_cards', 'goal_card_tasks', 'goal_plan_versions'] },
+  exports: { rows: ['goals', 'goal_cards', 'goal_card_tasks'] },
+};
+
+const agentDeliveriesCopy: WorkspaceRecords = {
+  name: 'AgentDeliveries',
+  tables: ['agent_deliveries'],
+  paths: [],
+  verify: (copy) => {
+    for (const row of copy.rows<
+      StoredPayload & {
+        readonly occurrence_id: string;
+        readonly recipient_thread_id: string;
+        readonly state: string;
+        readonly request_digest: string;
+      }
+    >('agent_deliveries')) {
+      const receipt = readPayload(row, AgentDeliveryReceiptSchema);
+      const receiver =
+        receipt.recipientTurnId && readTurnRow(copy.tx, copy.owner, receipt.recipientTurnId)?.turn;
+      if (
+        (receipt.state === 'delivered' || receipt.recipientTurnId) &&
+        (!receiver ||
+          receiver.threadId !== receipt.recipientThreadId ||
+          receiver.agentId !== receipt.recipientAgentId)
+      )
+        throw historyIntegrityError('agent-delivery-receiver');
+      if (
+        receipt.occurrenceId !== row.occurrence_id ||
+        receipt.recipientThreadId !== row.recipient_thread_id ||
+        receipt.state !== row.state ||
+        receipt.workspaceId !== copy.workspaceId ||
+        agentDeliveryRequestDigest(receipt) !== row.request_digest ||
+        !copy.tx.get('SELECT 1 FROM control_threads WHERE id = ?', receipt.recipientThreadId)
+      )
+        throw historyIntegrityError('agent-delivery-row');
+    }
+  },
+  exports: { rows: ['agent_deliveries'] },
 };
 
 const artifacts: WorkspaceRecords = {
@@ -377,4 +504,10 @@ const evidence: WorkspaceRecords = {
   },
 };
 
-export const historyCopy: readonly WorkspaceRecords[] = [conversations, goals, artifacts, evidence];
+export const historyCopy: readonly WorkspaceRecords[] = [
+  conversations,
+  goals,
+  agentDeliveriesCopy,
+  artifacts,
+  evidence,
+];

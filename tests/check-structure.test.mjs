@@ -1025,3 +1025,74 @@ for (const [kind, statement] of [
     );
   });
 }
+
+test('Goal record boundary rejects private goals/* imports and raw Goal reads outside goals/', () => {
+  const goalMap = {
+    version: 4,
+    bridgeFiles: [],
+    directories: [
+      {
+        path: `${core}/goals`,
+        owner: 'goals',
+        entries: [{ path: `${core}/goals/index.ts`, reason: 'Single Goal reader door.' }],
+      },
+    ],
+  };
+  const baseTree = {
+    'docs/core/module-map.json': JSON.stringify(goalMap),
+    [`${core}/composition/modules.ts`]: [
+      "import { createGoalsModule } from './goals.js';",
+      'export const modules = [createGoalsModule()];',
+    ].join('\n'),
+    [`${core}/composition/goals.ts`]: 'export function createGoalsModule() {}',
+    [`${core}/goals/index.ts`]:
+      "import { projectGoalInTx } from './goal-reader.js'; export function readProjectedGoal() { return projectGoalInTx(); }",
+    [`${core}/goals/goal-reader.ts`]: 'export function projectGoalInTx() { return null; }',
+    [`${core}/goals/goal-cards.ts`]: 'export function readCards() { return []; }',
+    [`${core}/storage/lifecycle-bindings-agents.ts`]:
+      'export function readGoal() { return null; } export function readGoalOfThread() { return null; }',
+    [`${core}/runtime/ok-caller.ts`]:
+      "import { readProjectedGoal } from '../goals/index.js'; export const ok = readProjectedGoal;",
+  };
+
+  withTree(baseTree, (root) => {
+    assert.doesNotThrow(() => analyzeStructure(root));
+  });
+
+  for (const [label, code, pattern] of [
+    [
+      'private goals/goal-reader import',
+      "import { projectGoalInTx } from '../goals/goal-reader.js'; export const bad = projectGoalInTx;",
+      /runtime\/bad\.ts.*goals\/goal-reader\.ts.*goals\/index\.ts/,
+    ],
+    [
+      'private goals/goal-cards import',
+      "import { readCards } from '../goals/goal-cards.js'; export const bad = readCards;",
+      /runtime\/bad\.ts.*goals\/goal-cards\.ts.*goals\/index\.ts/,
+    ],
+    [
+      'raw readGoal import outside goals/',
+      "import { readGoal } from '../storage/lifecycle-bindings-agents.js'; export const bad = readGoal;",
+      /Goal record boundary: .*runtime\/bad\.ts.*imports raw readGoal outside goals\//,
+    ],
+    [
+      'raw readGoalOfThread import outside goals/',
+      "import { readGoalOfThread } from '../storage/lifecycle-bindings-agents.js'; export const bad = readGoalOfThread;",
+      /Goal record boundary: .*runtime\/bad\.ts.*imports raw readGoalOfThread outside goals\//,
+    ],
+    [
+      'raw SQL against goals table outside goals/',
+      "export const bad = 'SELECT goal_id FROM goals WHERE thread_id = ?';",
+      /Goal record boundary: .*runtime\/bad\.ts.*queries raw Goal tables outside goals\//,
+    ],
+    [
+      'raw SQL against goal_cards table outside goals/',
+      'export const bad = `SELECT * FROM goal_cards WHERE goal_id = ?`;',
+      /Goal record boundary: .*runtime\/bad\.ts.*queries raw Goal tables outside goals\//,
+    ],
+  ]) {
+    withTree({ ...baseTree, [`${core}/runtime/bad.ts`]: code }, (root) => {
+      assert.throws(() => analyzeStructure(root), pattern, label);
+    });
+  }
+});

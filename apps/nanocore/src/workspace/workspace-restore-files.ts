@@ -220,7 +220,7 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         const projection = enforceWorkspaceRestoreAuthorityInTx(tx, {
           ...input.server,
           workspaceId: input.workspaceId,
-          currentMembers: replaced
+          currentMembers: replaced?.isReadable('members and invitations')
             ? readWorkspaceMembershipForRestoreInTx(replaced.tx, input.workspaceId).members
             : null,
           capturedWorkspacePolicy: capturedWorkspacePolicy(

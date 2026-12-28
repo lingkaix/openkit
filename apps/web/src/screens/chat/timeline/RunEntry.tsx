@@ -370,6 +370,7 @@ function RunEntryBody({
         item={item}
         readOnly
         viewerUserId={viewerUserId ?? undefined}
+        participantNames={names}
         authorName={deciderName(actorOf(item), viewerUserId, names)}
       />
     );

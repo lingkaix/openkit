@@ -91,6 +91,44 @@
       "path": "apps/nanocore/src/evaluation",
       "owner": "evaluation",
       "entries": []
+    },
+    {
+      "path": "apps/nanocore/src/goals",
+      "owner": "goals",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/goals/index.ts",
+          "reason": "Single public Goal reader, projection, and Worker tool door for callers outside goals/."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-decisions.ts",
+          "reason": "History Gate applies settled Goal decisions and cascade previews collect Goal end effects."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-retained-v1.ts",
+          "reason": "Storage lifecycle bindings and backup copy validate retained Goal schemas."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-stop.ts",
+          "reason": "Workspace drain and cascade preview stop and settle Goals."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-task-admission.ts",
+          "reason": "History turn commands continue admitted Goal Task Threads."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-task-operations.ts",
+          "reason": "Execution and Turns read Core-internal Goal Task scope bindings."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-task-plan.ts",
+          "reason": "Execution and Turns evaluate Goal Task policy envelopes."
+        },
+        {
+          "path": "apps/nanocore/src/goals/goal-task-state.ts",
+          "reason": "History and Workspace drain check Goal Task liveness and waiting responsibility."
+        }
+      ]
     }
   ]
 }
