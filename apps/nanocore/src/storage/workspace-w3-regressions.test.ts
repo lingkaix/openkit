@@ -47,6 +47,7 @@ import { createThread, createTurn, endTurn, recordTurn } from '../history/work-h
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readTeamToolSupply } from '../runtime/team-tools.js';
 import {
   prepareWorkerStorageContributor,
@@ -125,6 +126,9 @@ function createTestRoot(): {
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
+  controlStoreFor(core.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
   core.sqlite.close();
 
   const seedUser = (userId: string, email: string) => {
