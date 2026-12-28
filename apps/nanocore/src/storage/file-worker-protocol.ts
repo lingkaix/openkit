@@ -51,7 +51,6 @@ import type {
   RestoreServerAuthority,
 } from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
-import type { LostWorkerFile } from './workspace-copy.js';
 
 /** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */
 export interface FileWorkerKeptWorkspace {
@@ -428,6 +427,7 @@ export type FileWorkerRequest =
       readonly knowledgeBaseIds?: readonly string[] | undefined;
       readonly omittedVolumes?: readonly string[] | undefined;
       readonly createdAt: string;
+      readonly expectedWorkerLossDigest?: string | null | undefined;
       readonly maxAllowedBytes?: number | undefined;
     }
   | {
@@ -737,7 +737,6 @@ export interface FileWorkerWorkspaceDamage {
 
 /** A sound Workspace can still have losses that its preservation backup must name. */
 export interface FileWorkerWorkspaceLoss {
-  readonly lostWorkerFiles: readonly LostWorkerFile[];
   readonly observationDigest: string;
 }
 
@@ -1008,6 +1007,7 @@ export type FileWorkerDerivedTextOutcome =
   | { readonly ok: false; readonly code: 'storage_capacity_unavailable' };
 
 export type FileWorkerErrorCode =
+  | 'restore_choice_changed'
   | 'invalid_request'
   | 'not_found'
   | 'conflict'

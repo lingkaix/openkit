@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
-import { allocateEntityId, compareCodeUnits, RequestIdSchema } from '@openkit/protocol';
+import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type WorkspaceRestoreKnowledgeSchemaChange,
@@ -28,7 +28,7 @@ import {
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { collectRestoreWarnings, type LostWorkerFile } from '../storage/workspace-copy.js';
+import { collectRestoreWarnings } from '../storage/workspace-copy.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
@@ -105,6 +105,12 @@ export function mapBackupWorkerError(error: unknown): never {
     }
     if (error.code === 'invalid_request') {
       throw new OperationError('invalid_request', error.message, 400, { cause: error });
+    }
+    if (error.code === 'restore_choice_changed') {
+      throw new OperationError('conflict', error.message, 409, {
+        cause: error,
+        details: { reason: error.code },
+      });
     }
     if (error.code === 'conflict') {
       throw new OperationError('conflict', error.message, 409, { cause: error });
@@ -246,6 +252,7 @@ export async function captureWorkspaceBackupOffMain(
     readonly backupId: string;
     readonly purpose: ServerWorkspaceBackupPurpose;
     readonly requestId?: string | undefined;
+    readonly expectedWorkerLossDigest?: string | null | undefined;
     readonly requestBinding?: ServerWorkspaceBackupRequestBinding | null | undefined;
     /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
     readonly replayWithoutSourceBackup?: boolean | undefined;
@@ -384,6 +391,7 @@ export async function captureWorkspaceBackupOffMain(
                 capturedRevision,
                 purpose: input.purpose,
                 request: requestBinding,
+                expectedWorkerLossDigest: input.expectedWorkerLossDigest,
                 knowledgeBaseIds: preflight.knowledgeBaseIds,
                 omittedVolumes: preflight.omittedVolumes,
                 createdAt: new Date().toISOString(),
@@ -602,7 +610,7 @@ async function keepReplacedWorkspace(
     readonly request: ServerWorkspaceBackupRequestBinding;
     readonly acceptDamagedState: string | undefined;
     readonly legalHoldsReadable: boolean;
-    readonly expectedLosses: readonly LostWorkerFile[] | undefined;
+    readonly expectedWorkerLossDigest: string | null | undefined;
     readonly fileAdmission: FileStorageAdmission | undefined;
     readonly withinFreeze: WorkspaceFreeze;
     readonly signal: AbortSignal;
@@ -611,34 +619,28 @@ async function keepReplacedWorkspace(
   const { replaced, backupId, request, signal } = input;
   const { workspaceId } = replaced;
   let captureError: unknown;
-  let capture: WorkspaceSnapshotReport['capture'];
   try {
-    ({ capture } = await captureWorkspaceBackupOffMain(dataRoot, {
+    const { capture } = await captureWorkspaceBackupOffMain(dataRoot, {
       caller: input.caller,
       workspaceId,
       backupId,
       purpose: 'preservation',
+      expectedWorkerLossDigest: input.expectedWorkerLossDigest,
       requestBinding: request,
       fileAdmission: input.fileAdmission,
       withinFreeze: input.withinFreeze,
       signal,
-    }));
+    });
+    if (capture) return { manifestDigest: capture.manifestDigest, failedChecks: [] };
   } catch (error) {
+    // A stale review cannot authorize keeping a damaged original instead.
+    if (
+      error instanceof OperationError &&
+      error.cause instanceof FileWorkerError &&
+      error.cause.code === 'restore_choice_changed'
+    )
+      throw error;
     captureError = error;
-  }
-  if (capture) {
-    if (input.expectedLosses) {
-      const digest = (files: readonly LostWorkerFile[]) =>
-        sha256CanonicalJson([...files].sort((a, b) => compareCodeUnits(a.path, b.path)));
-      if (digest(input.expectedLosses) !== digest(capture.coverage.lostWorkerFiles))
-        throw new OperationError(
-          'conflict',
-          'The files lost from finished Workers changed after review. Review the updated comparison.',
-          409,
-          { details: { reason: 'restore_choice_changed' } }
-        );
-    }
-    return { manifestDigest: capture.manifestDigest, failedChecks: [] };
   }
 
   const place = { dataRoot, workspaceId, sourceGeneration: replaced.activeDbGeneration! };
@@ -720,7 +722,7 @@ export async function restoreWorkspaceBackupOffMain(
           readonly holdRecordIds: readonly string[] | null;
         }) => Promise<{
           readonly choice: WorkspaceRestoreCanonicalChoice;
-          readonly liveLostWorkerFiles: readonly LostWorkerFile[];
+          readonly liveWorkerLossDigest: string | null;
         }>)
       | undefined;
     /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
@@ -883,7 +885,7 @@ export async function restoreWorkspaceBackupOffMain(
               { details: { holdRecordIds: preflight.holdRecordIds } }
             );
           }
-          let expectedLosses: readonly LostWorkerFile[] | undefined;
+          let expectedWorkerLossDigest: string | null | undefined;
           if (input.confirmedChoice) {
             const c = input.confirmedChoice;
             if (
@@ -918,7 +920,7 @@ export async function restoreWorkspaceBackupOffMain(
                   { details: { reason: 'restore_choice_changed' } }
                 );
               }
-              expectedLosses = recomputed.liveLostWorkerFiles;
+              expectedWorkerLossDigest = recomputed.liveWorkerLossDigest;
             }
           }
 
@@ -956,7 +958,7 @@ export async function restoreWorkspaceBackupOffMain(
                 },
                 acceptDamagedState: input.acceptDamagedState,
                 legalHoldsReadable: preflight.holdRecordIds !== null,
-                expectedLosses,
+                expectedWorkerLossDigest,
                 fileAdmission: input.fileAdmission,
                 withinFreeze: freeze,
                 signal: budget.signal(),

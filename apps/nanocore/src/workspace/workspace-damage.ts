@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream, lstatSync, readdirSync, readlinkSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { measureCanonicalFile } from '@openkit/storage';
 import { type Header, type Pack, pack } from 'tar-stream';
@@ -23,7 +22,7 @@ import {
   readWorkspaceCopyDatabase,
   verifyPortableSqliteIntegrity,
 } from '../storage/migrate.js';
-import { fileState, measureTree, syncInstalledFile } from '../storage/stored-trees.js';
+import { measureTree, syncInstalledFile } from '../storage/stored-trees.js';
 import { findUnreadableRecords, WorkspaceCopy } from '../storage/workspace-copy.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import {
@@ -41,7 +40,9 @@ import {
   LEFT_OUT_OF_COPIES,
   publishWorkspaceBackup,
   requireNamedWorkerLosses,
+  type UnreadableSourceFile,
   verifyReadableBackup,
+  workerLossDigest,
 } from './workspace-backup-files.js';
 
 /**
@@ -80,7 +81,7 @@ type Place = Pick<BackupIdentity, 'dataRoot' | 'workspaceId' | 'sourceGeneration
 /** Everything at the place of a Workspace, also what no Workspace has. */
 function treeAsFound(
   { dataRoot, workspaceId, sourceGeneration }: Place,
-  unreadable?: Map<string, { state: string; cause: unknown }>
+  unreadable?: Map<string, UnreadableSourceFile>
 ) {
   const root = workspaceLiveDir(dataRoot, workspaceId);
   /** Links and special files. */
@@ -126,7 +127,7 @@ export async function findWorkspaceDamage(
   input: Place & { readonly includeWorkerLoss?: boolean }
 ): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null> {
   const { workspaceId } = input;
-  const unreadable = new Map<string, { state: string; cause: unknown }>();
+  const unreadable = new Map<string, UnreadableSourceFile>();
   const found = treeAsFound(input, unreadable);
   const { root, tree, others, database, databases } = found;
   const failedChecks: string[] = [];
@@ -173,24 +174,9 @@ export async function findWorkspaceDamage(
       return copy.lostWorkerFiles;
     });
     if (failedChecks.length === 0) {
-      if (!input.includeWorkerLoss || !lostWorkerFiles.length) return null;
-      // Use only paths found in the tree. Unreadable files have identity but no measured bytes.
-      const losses = [...lostWorkerFiles].sort((a, b) => compareCodeUnits(a.path, b.path));
-      const paths = new Set(losses.map(({ path }) => path));
-      const measured = tree.files
-        .filter(({ path }) => paths.has(path))
-        .map((file) => ({
-          ...file,
-          state: fileState(lstatSync(join(root, file.path), { bigint: true })),
-        }));
-      const observations = losses.map((loss) => ({
-        ...loss,
-        unreadable: unreadable.get(loss.path)?.state ?? null,
-      }));
-      return {
-        lostWorkerFiles: losses,
-        observationDigest: sha256CanonicalJson({ observations, measured }),
-      };
+      if (!input.includeWorkerLoss) return null;
+      const observationDigest = workerLossDigest(root, tree, unreadable, lostWorkerFiles);
+      return observationDigest === null ? null : { observationDigest };
     }
   }
   // A damaged original must be archived byte for byte, including every file still present.

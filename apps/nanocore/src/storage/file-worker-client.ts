@@ -1177,6 +1177,7 @@ export function fileWorkerCaptureWorkspaceBackup(
     readonly knowledgeBaseIds?: readonly string[] | undefined;
     readonly omittedVolumes?: readonly string[] | undefined;
     readonly createdAt: string;
+    readonly expectedWorkerLossDigest?: string | null | undefined;
     readonly maxAllowedBytes?: number | undefined;
   },
   signal?: AbortSignal

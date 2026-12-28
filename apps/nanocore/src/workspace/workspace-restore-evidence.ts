@@ -709,7 +709,7 @@ async function compareClosedWorkspace(
   }
 ): Promise<{
   readonly comparison: WorkspaceRestoreComparisonEvidence;
-  readonly liveLostWorkerFiles: FileWorkerWorkspaceLoss['lostWorkerFiles'];
+  readonly liveWorkerLossDigest: string | null;
 }> {
   requireAdministratorCaller(input.caller);
   try {
@@ -768,7 +768,7 @@ async function compareClosedWorkspace(
               { ...target, includeWorkerLoss: true },
               input.signal
             );
-        if (damage && 'lostWorkerFiles' in damage) {
+        if (damage && 'observationDigest' in damage) {
           liveWorkerLoss = damage;
         } else if (damage) {
           liveDamage = {
@@ -983,7 +983,7 @@ async function compareClosedWorkspace(
       canRestore: blockers.length === 0 && canonicalChoice !== null,
       blockers,
     };
-    return { comparison, liveLostWorkerFiles: liveWorkerLoss?.lostWorkerFiles ?? [] };
+    return { comparison, liveWorkerLossDigest: liveWorkerLoss?.observationDigest ?? null };
   } catch (error) {
     mapBackupWorkerError(error);
   }
@@ -1581,7 +1581,7 @@ export async function restoreWorkspaceWithChoice(
     confirmedChoice: input.confirmedChoice,
     replayWithoutSourceBackup: true,
     recomputeChoiceUnderExclusion: async () => {
-      const { comparison: fresh, liveLostWorkerFiles } = await compareClosedWorkspace(dataRoot, {
+      const { comparison: fresh, liveWorkerLossDigest } = await compareClosedWorkspace(dataRoot, {
         ...restorePrincipal(input),
         recheck: input.recheck,
         workspaceId: input.workspaceId,
@@ -1626,7 +1626,7 @@ export async function restoreWorkspaceWithChoice(
           409
         );
       }
-      return { choice: fresh.canonicalChoice, liveLostWorkerFiles };
+      return { choice: fresh.canonicalChoice, liveWorkerLossDigest };
     },
     fileAdmission: input.fileAdmission,
     reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
