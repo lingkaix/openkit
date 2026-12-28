@@ -377,7 +377,7 @@ async function setupSeededRunner(
     close: async () => {
       shutdown.abort();
       await runner.stop();
-      await shutdownAllCoreStorageClients();
+      await shutdownAllCoreStorageClients({ drain: true });
     },
   };
 }
