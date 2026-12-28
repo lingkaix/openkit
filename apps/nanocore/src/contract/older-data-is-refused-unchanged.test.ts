@@ -1,13 +1,13 @@
 // openkit-test-platform: posix
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, startCore } from '../test-support/core-process.js';
+import { disposeCores, ok, runRestoreCommand, startCore } from '../test-support/core-process.js';
 
 /**
  * Data Roots that the named releases wrote themselves, in local mode on an empty directory.
@@ -66,4 +66,79 @@ describe('a Data Root that an older release wrote', () => {
       expect(await digests(dataRoot)).toEqual(before);
     }
   );
+
+  it('refuses an RC8 earlier-release Data Root plainly at startup with every byte unchanged', async () => {
+    const source = join(parent, 'rc8-root-source');
+    const dataRoot = join(parent, 'rc8-root');
+    await mkdir(source);
+    await promisify(execFile)('tar', ['-xzf', join(ARCHIVES, 'restore-rc8.tar.gz'), '-C', source]);
+    await cp(source, dataRoot, {
+      recursive: true,
+      filter: (path) => path !== join(source, 'openkit-data-root-backup.json'),
+    });
+    const before = await digests(dataRoot);
+    expect(Object.keys(before)).toContain('/config/server.jsonc');
+    expect(Object.keys(before)).toContain('/server/db/core.sqlite');
+
+    const bootErr = await startCore({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: '' },
+    }).catch((error: unknown) => error);
+    expect(bootErr).toBeInstanceOf(Error);
+    const message = (bootErr as Error).message;
+    expect(message).toMatch(/earlier release/i);
+    expect(message).toMatch(/fresh install/i);
+    expect(message).toMatch(/nothing.*changed|was not changed|unchanged/i);
+    expect(await digests(dataRoot)).toEqual(before);
+  });
+
+  it('refuses an earlier-release whole-Server backup plainly before any replacement, keeping both destination and backup bytes unchanged', async () => {
+    const backupRoot = join(parent, 'rc8-backup');
+    const destinationRoot = join(parent, 'current-destination');
+    await mkdir(backupRoot);
+    await promisify(execFile)('tar', [
+      '-xzf',
+      join(ARCHIVES, 'restore-rc8.tar.gz'),
+      '-C',
+      backupRoot,
+    ]);
+    const backupBefore = await digests(backupRoot);
+    expect(Object.keys(backupBefore)).toContain('/openkit-data-root-backup.json');
+    expect(Object.keys(backupBefore)).toContain('/config/server.jsonc');
+
+    // Seed a live current-shape destination root with real state before stopping and attempting restore.
+    const live = await startCore({ dataRoot: destinationRoot });
+    let workspaceId: string;
+    try {
+      workspaceId = ok(await live.call('workspace.create', { name: 'Current Destination WS' }))
+        .id as string;
+    } finally {
+      expect(await live.stop()).toBe(0);
+    }
+    const destinationBefore = await digests(destinationRoot);
+
+    const refused = await runRestoreCommand(
+      '--backup-root',
+      backupRoot,
+      '--data-root',
+      destinationRoot
+    );
+    expect(refused.code).not.toBe(0);
+    expect(refused.output).toMatch(/earlier release/i);
+    expect(refused.output).toMatch(/fresh install|backup made by this release/i);
+    expect(refused.output).toMatch(/nothing.*changed|was not changed|unchanged/i);
+    expect(await digests(destinationRoot)).toEqual(destinationBefore);
+    expect(await digests(backupRoot)).toEqual(backupBefore);
+
+    // Destination root still boots intact with its original Workspace untouched.
+    const reopened = await startCore({ dataRoot: destinationRoot });
+    try {
+      const listed = ok(await reopened.call('workspace.list', {})).items as Array<{
+        readonly workspace: { readonly id: string; readonly name: string };
+      }>;
+      expect(listed.some((item) => item.workspace.id === workspaceId)).toBe(true);
+    } finally {
+      expect(await reopened.stop()).toBe(0);
+    }
+  });
 });
