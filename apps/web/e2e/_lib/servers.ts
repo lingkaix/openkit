@@ -1,16 +1,7 @@
 import { type ChildProcessByStdio, execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, statSync } from 'node:fs';
-import {
-  access,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -278,8 +269,12 @@ export async function startIsolatedWebStack(
   /** Recognizes this Core child's bound App listener and safe boot failure phases. Raw Core output stays unpublished. */
   const spawnCore = (): HarnessChildProcess => {
     coreFailureCode = undefined;
+    const explicitRetrievalKernel = resolveExplicitRetrievalKernel(process.env);
     const coreEnv: NodeJS.ProcessEnv = {
       ...process.env,
+      ...(explicitRetrievalKernel
+        ? { [RETRIEVAL_KERNEL_EXECUTABLE_ENV]: explicitRetrievalKernel }
+        : {}),
       ...(mode === 'server'
         ? { BETTER_AUTH_SECRET: 'openkit-web-e2e-server-secret-at-least-32-characters' }
         : {}),
@@ -661,34 +656,17 @@ async function retrievalKernelReady(root = repoRoot): Promise<boolean> {
   return false;
 }
 
-/**
- * Places an explicit retrieval executable where NanoCore already looks.
- * NanoCore does not read OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE.
- */
-async function adoptExplicitRetrievalKernel(explicit: string, root: string): Promise<void> {
+/** Validates an explicit retrieval kernel executable and returns its resolved absolute path. */
+function resolveExplicitRetrievalKernel(env: NodeJS.ProcessEnv): string | undefined {
+  const explicit = env[RETRIEVAL_KERNEL_EXECUTABLE_ENV]?.trim();
+  if (!explicit) return undefined;
   const resolved = resolve(explicit);
   if (!isExecutableFile(resolved)) {
     throw new Error(
       `${RETRIEVAL_KERNEL_EXECUTABLE_ENV} is set to ${resolved}, which is not an executable retrieval kernel. Isolated e2e cannot start.`
     );
   }
-  if (isExecutableFile(PACKAGED_RETRIEVAL_KERNEL)) return;
-  const workspaceBinary = join(root, 'target', 'debug', 'retrieval-kernel');
-  if (resolved === workspaceBinary || isExecutableFile(workspaceBinary)) return;
-  await mkdir(join(root, 'target', 'debug'), { recursive: true });
-  try {
-    await symlink(resolved, workspaceBinary);
-  } catch (error) {
-    if (
-      error !== null &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'EEXIST' &&
-      isExecutableFile(workspaceBinary)
-    )
-      return;
-    throw error;
-  }
+  return resolved;
 }
 
 function retrievalKernelNoBuild(env: NodeJS.ProcessEnv): boolean {
@@ -709,11 +687,7 @@ export async function assertRetrievalKernel({
   root?: string;
   env?: NodeJS.ProcessEnv;
 } = {}): Promise<void> {
-  const explicit = env[RETRIEVAL_KERNEL_EXECUTABLE_ENV]?.trim();
-  if (explicit) {
-    await adoptExplicitRetrievalKernel(explicit, root);
-    return;
-  }
+  if (resolveExplicitRetrievalKernel(env)) return;
   if (await retrievalKernelReady(root)) return;
   if (retrievalKernelNoBuild(env)) {
     throw new Error(

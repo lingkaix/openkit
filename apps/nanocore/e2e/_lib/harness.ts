@@ -202,6 +202,11 @@ export async function startNanoCoreHarness(
     delete env.OPENKIT_INTERNAL_SELF_CHECK_EXECUTOR;
   }
 
+  const configuredRetrievalKernel = env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE?.trim();
+  if (configuredRetrievalKernel) {
+    env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE = resolve(configuredRetrievalKernel);
+  }
+
   const child = spawn(process.execPath, [join(nanoCoreRoot, 'dist', 'index.js')], {
     cwd: nanoCoreRoot,
     env,

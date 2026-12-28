@@ -29,6 +29,8 @@ Each directory of `src/` uses only the ones above it in this table. `main.rs` jo
 | `session/` | The connection to NanoCore. |
 | `workers/` | One attempt each: start and stop a Sandbox, get or build an image, move files, collect the changes of a Worker. |
 
+[Worker file collection](src/workers/workspace_collect.rs) compares files with the previous head. One collection admits 256 MiB of changed content across both scans. Each scan can read 2 GiB, including rereads. An unchanged file uses read capacity only. The 120-second collection deadline and the 2 GiB physical store limit apply independently.
+
 The code calls some parts "dormant": the renewal of provider credentials by OpenShell (`contract/openshell_provider*.rs`). Production does not use them to renew a credential.
 
 NanoHost and NanoCore must have the same transport revision, which each takes from `apps/nanocore/src/hosts/nanohost-transport-revision.json` when it is built. They can come from different releases. Another revision ends the connection before any work (`nanohost_protocol_mismatch`).
