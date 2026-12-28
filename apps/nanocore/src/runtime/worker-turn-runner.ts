@@ -2444,19 +2444,18 @@ export function createWorkerTurnRunner(deps: {
 
   async function settleProvedStopLaunches(
     proved: ReadonlySet<string>,
-    stillOpen: ReadonlySet<string>
-  ): Promise<{
-    readonly provedEnds: ReadonlyMap<string, ProvedWorkerHolderEnd>;
-    readonly observationComplete: boolean;
-  }> {
-    if (proved.size === 0) return { provedEnds: new Map(), observationComplete: true };
+    stillOpen: ReadonlySet<string>,
+    observationComplete: boolean,
+    openSandboxesReadable: boolean
+  ): Promise<ReadonlyMap<string, ProvedWorkerHolderEnd>> {
+    if (proved.size === 0) return new Map();
     const { uses, unread } = await listOpenStopRequestedUsesOffMain(dataRoot).catch((error) => ({
       uses: [] as const,
       unread: [{ storeKey: 'workspaces', workspaceId: null, error }] as const,
     }));
     for (const entry of unread) unreadStopWishStores.add(entry.storeKey);
     rememberStopPlaces(uses);
-    if (unread.length > 0) return { provedEnds: new Map(), observationComplete: false };
+    if (unread.length > 0) stopWishRetryPending = true;
     const relevantUses = uses.filter((use) => use.launchId !== null && proved.has(use.launchId));
     // Another withdrawal or the watcher may have learned a place during the read.
     const queries = new Map<string, WorkerHolderEndProofQuery>();
@@ -2464,17 +2463,27 @@ export function createWorkerTurnRunner(deps: {
     for (const id of proved) {
       for (const [key, place] of activeStopWaits.get(id)!.places) queries.set(key, place);
     }
-    if (queries.size === 0) return { provedEnds: new Map(), observationComplete: true };
+    if (queries.size === 0) return new Map();
     const placeProvedEnds = await readWorkerHolderEndProofsOffMain(
       dataRoot,
       [...queries.values()],
       shutdown
     ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
-    if (relevantUses.length === 0) {
-      return { provedEnds: placeProvedEnds, observationComplete: true };
-    }
+    // An unread store can hide other holders. Keep their stop requests pending even
+    // when Execution has proved the end of every place known to this withdrawal.
+    const releasable = relevantUses.filter(
+      (use) =>
+        use.launchId !== null &&
+        canReleaseCredentialHolder(
+          observationComplete && unread.length === 0,
+          openSandboxesReadable,
+          stillOpen,
+          use.launchId
+        )
+    );
+    if (releasable.length === 0) return placeProvedEnds;
     const settled = await settleProvedStopWishesOffMain(dataRoot, {
-      openUses: relevantUses,
+      openUses: releasable,
       openSandboxLaunches: stillOpen,
       activeStopWaits: new Set(),
       provedEnds: placeProvedEnds,
@@ -2483,7 +2492,7 @@ export function createWorkerTurnRunner(deps: {
       clearProblem: (key) => loggedProblems.delete(key),
     });
     if (settled.retryPendingLaunchIds.length > 0) stopWishRetryPending = true;
-    return { provedEnds: placeProvedEnds, observationComplete: true };
+    return placeProvedEnds;
   }
 
   async function stopWorkersOf(
@@ -2545,54 +2554,45 @@ export function createWorkerTurnRunner(deps: {
           }
           for (const entry of unread) unreadStopWishStores.add(entry.storeKey);
           rememberStopPlaces(uses);
-          // Even without a readable use, Execution can prove the physical end of a launch, but an
-          // incomplete stop-wish observation can never release a credential holder (fail closed).
-          if (stopWishObservationComplete) {
-            const queries = unopenAffected.flatMap((launchId) => {
-              const places = activeStopWaits.get(launchId)!.places;
-              return places.size ? [...places.values()] : [{ key: launchId, launchId }];
-            });
-            const provedEnds = await readWorkerHolderEndProofsOffMain(
-              dataRoot,
-              queries,
-              shutdown
-            ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
-            for (const launchId of unopenAffected) {
-              const places = activeStopWaits.get(launchId)!.places;
-              if (
-                places.size
-                  ? [...places.keys()].every((id) => provedEnds.has(id))
-                  : provedEnds.has(launchId)
-              ) {
-                provedLaunches.add(launchId);
-              }
+          // Execution can prove each known physical stop independently of the Vault census.
+          const queries = unopenAffected.flatMap((launchId) => [
+            { key: launchId, launchId },
+            ...activeStopWaits.get(launchId)!.places.values(),
+          ]);
+          const provedEnds = await readWorkerHolderEndProofsOffMain(
+            dataRoot,
+            queries,
+            shutdown
+          ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
+          for (const launchId of unopenAffected) {
+            const places = activeStopWaits.get(launchId)!.places;
+            if (provedEnds.has(launchId) && [...places.keys()].every((id) => provedEnds.has(id))) {
+              provedLaunches.add(launchId);
             }
           }
         }
         if (open.size > 0) driveOpenStopLaunches(open);
         if (
-          (stopWishObservationComplete && provedLaunches.size === affected.size) ||
+          provedLaunches.size === affected.size ||
           !hasAnyReadyHost() ||
           remainingTimeMs(deadline) <= 0 ||
           shutdown.aborted
         ) {
-          const settled = await settleProvedStopLaunches(provedLaunches, open).catch((error) => {
+          const settledEnds = await settleProvedStopLaunches(
+            provedLaunches,
+            open,
+            stopWishObservationComplete,
+            openSandboxesReadable
+          ).catch((error) => {
             stopWishRetryPending = true;
             logProblemOnce('worker.stop_wish_settle_failed', 'stop_wish_settle', error, {});
-            return {
-              provedEnds: new Map<string, ProvedWorkerHolderEnd>(),
-              observationComplete: false,
-            };
+            return new Map<string, ProvedWorkerHolderEnd>();
           });
-          const complete = stopWishObservationComplete && settled.observationComplete;
-          // Read the shared places after the last await. A newly observed use still needs its own proof,
-          // and any incomplete observation fails closed without releasing the credential holder.
+          // A concurrent withdrawal may have added another place during settlement.
           for (const launchId of affected) {
             const places = activeStopWaits.get(launchId)!.places;
             const proved =
-              canReleaseCredentialHolder(complete, openSandboxesReadable, open, launchId) &&
-              provedLaunches.has(launchId) &&
-              [...places.keys()].every((id) => settled.provedEnds.has(id));
+              provedLaunches.has(launchId) && [...places.keys()].every((id) => settledEnds.has(id));
             outcomes.set(launchId, proved ? 'proved' : 'unproved');
           }
           return outcomes;

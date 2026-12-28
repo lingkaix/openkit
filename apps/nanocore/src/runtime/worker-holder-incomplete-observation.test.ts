@@ -25,7 +25,12 @@ describe('credential holder release fails closed on incomplete observation', () 
     );
   });
 
-  it('never marks a credential holder proved when stop-wish observation has unread stores', async () => {
+  it.each([
+    ['exact launch', true],
+    ['no proof', false],
+    ['both places', true],
+    ['one place missing', false],
+  ] as const)('checks physical stop proof despite unread stores (%s)', async (scenario, proved) => {
     vi.useFakeTimers();
     const launchId = allocateEntityId('launch');
     const shutdown = new AbortController();
@@ -47,38 +52,63 @@ describe('credential holder release fails closed on incomplete observation', () 
       turns: [],
       damaged: [],
     });
-    vi.spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain').mockResolvedValue(
-      new Map([
-        [
-          launchId,
-          {
-            proof: 'release' as const,
-            endedAt: new Date().toISOString(),
-          },
-        ],
-      ])
-    );
+    const knownPlaces =
+      scenario === 'both places' || scenario === 'one place missing'
+        ? ['first', 'second'].map((key) => ({
+            key,
+            launchId,
+            hostId: 'host',
+            receiptStoreId: 'store',
+            physicalEpoch: 'epoch',
+            sandboxIncarnationId: key,
+          }))
+        : [];
+    const readEnds = vi
+      .spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain')
+      .mockImplementation(
+        async (_root, queries) =>
+          new Map(
+            queries
+              .filter(
+                (q) =>
+                  q.launchId === launchId &&
+                  scenario !== 'no proof' &&
+                  (scenario !== 'one place missing' || q.key !== 'second')
+              )
+              .map(({ key }) => [
+                key,
+                { proof: 'release' as const, endedAt: new Date().toISOString() },
+              ])
+          )
+      );
+    const clear = vi
+      .spyOn(vaultStorage, 'clearStopRequestedUsesOffMain')
+      .mockResolvedValue({ clearedCount: 0 });
 
     let hostOnline = true;
     const runner = holderRunner(shutdown, () => hostOnline);
 
-    let settled = false;
-    const outcomePromise = runner.stopWorkersOf([launchId]).then((result) => {
-      settled = true;
-      return result;
-    });
-    // While unread stores persist and Host stays online, stopWorkersOf MUST NOT resolve as proved.
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(settled).toBe(false);
-
-    // Once the Host disconnects, stopWorkersOf exits and returns 'unproved' (never 'proved').
-    hostOnline = false;
-    await vi.advanceTimersByTimeAsync(500);
-    const outcomes = await outcomePromise;
-    expect(outcomes.get(launchId)).toBe('unproved');
-
-    shutdown.abort();
-    await vi.advanceTimersByTimeAsync(100);
+    try {
+      let settled = false;
+      const outcomePromise = runner.stopWorkersOf([launchId], { knownPlaces }).then((result) => {
+        settled = true;
+        return result;
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const expected = knownPlaces.length ? knownPlaces : [{ key: launchId, launchId }];
+      expect(readEnds.mock.calls.map(([, queries]) => queries)).toContainEqual(
+        expect.arrayContaining(expected)
+      );
+      expect(settled).toBe(proved);
+      hostOnline = false;
+      await vi.advanceTimersByTimeAsync(500);
+      const outcomes = await outcomePromise;
+      expect(outcomes.get(launchId)).toBe(proved ? 'proved' : 'unproved');
+      expect(clear).not.toHaveBeenCalled();
+    } finally {
+      shutdown.abort();
+      await vi.advanceTimersByTimeAsync(100);
+    }
   });
 });
 
@@ -178,7 +208,7 @@ it.each([true, false])(
     try {
       const outcomes = await runner.stopWorkersOf([launchId]);
       expect(observedAfterProof).toBe(true);
-      expect(outcomes.get(launchId)).toBe(unread ? 'unproved' : 'proved');
+      expect(outcomes.get(launchId)).toBe('proved');
       expect(clear).toHaveBeenCalledTimes(unread ? 0 : 1);
       if (unread) {
         // The delayed watcher sees the known use while another store is still unread.
