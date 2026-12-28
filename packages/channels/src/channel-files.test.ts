@@ -1,20 +1,29 @@
 // openkit-test-platform: posix
-import { appendFileSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { ChannelFiles } from './files.js';
+import type { ProgramChannel } from './records.js';
 
 const now = Date.parse('2026-12-25T01:00:00Z');
 const at = new Date(now).toISOString();
 const digest = `sha256:${'0'.repeat(64)}`;
-const channel = {
+const channel: ProgramChannel = {
   id: 'channel',
   binding: 'binding',
   owner: 'person',
-  connection: 'c',
-  outside: { place: 'chat', sender: 'person' },
-  inside: { kind: 'agent', workspace: 'work', thread: 'thread', target: 'agent' },
+  ends: [
+    { kind: 'program', connection: 'c', outside: { place: 'chat', sender: 'person' } },
+    { kind: 'agent', workspace: 'work', thread: 'thread', target: 'agent' },
+  ],
   state: 'open',
   since: at,
 } as const;
@@ -51,30 +60,46 @@ it('opens no Channel without both files, nor grants cleanup authority on an unre
   const original = readFileSync(history);
   renameSync(configuration, join(dir, 'old'));
   expect(() => new ChannelFiles(dir, now)).toThrow('configuration unavailable');
-  writeFileSync(configuration, '{"version":2}');
+  writeFileSync(
+    configuration,
+    JSON.stringify({ ...JSON.parse(readFileSync(join(dir, 'old'), 'utf8')), version: 3 })
+  );
   expect(() => new ChannelFiles(dir, now)).toThrow('configuration unavailable');
   expect(readFileSync(history)).toEqual(original);
 });
 
-it.each(['mismatch', 'middle', 'missing'])(
-  'pauses on %s history and preserves the recovery cut across further restarts',
+function snapshot(path: string) {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  return file && { inode: file.ino, bytes: readFileSync(path) };
+}
+
+it.each(['mismatch', 'middle', 'missing', 'legacy', 'torn header'])(
+  'refuses %s history on every startup without changing either file',
   (failure) => {
-    const { dir, history } = setup();
-    if (failure === 'mismatch')
-      writeFileSync(history, '{"version":1,"set":"another","workAfter":null}\n');
-    if (failure === 'middle') appendFileSync(history, 'broken\n{}\n');
+    const { dir, files, configuration, history } = setup();
+    files.append({ in: `c/${digest}`, digest, do: 'fixed', state: 'arrived', at });
+    files.append({ in: `c/${digest}`, state: 'refused', at });
+    const lines = readFileSync(history, 'utf8').split('\n');
+    if (failure === 'mismatch' || failure === 'legacy') {
+      const header = JSON.parse(lines[0]!);
+      if (failure === 'mismatch') header.set = 'another';
+      else header.version = 1;
+      lines[0] = JSON.stringify(header);
+    }
+    if (failure === 'middle') lines.splice(2, 0, 'broken');
     if (failure === 'missing') renameSync(history, join(dir, 'old'));
+    else writeFileSync(history, failure === 'torn header' ? '{' : lines.join('\n'));
+    const before = [configuration, history].map(snapshot);
     for (const clock of [now, now + 86400000]) {
-      const reloaded = new ChannelFiles(dir, clock);
-      expect(reloaded.configuration.channels[0]?.state).toBe('paused');
-      expect(reloaded.workAfter).toBe(new Date(now + 300000).toISOString());
+      expect(() => new ChannelFiles(dir, clock)).toThrow(/history/i);
+      expect([configuration, history].map(snapshot)).toEqual(before);
     }
   }
 );
 
 it('does not rewrite history from a version it cannot interpret', () => {
   const { dir, history } = setup();
-  const later = '{"version":2,"set":"another"}\n';
+  const later = `${JSON.stringify({ ...JSON.parse(readFileSync(history, 'utf8')), version: 3 })}\n`;
   writeFileSync(history, later);
   expect(() => new ChannelFiles(dir, now)).toThrow('Unsupported Channel history version');
   expect(readFileSync(history, 'utf8')).toBe(later);
@@ -127,8 +152,8 @@ it('rejects ambiguous places, cross-owner routes and an unconfirmed active end b
   for (const channels of [
     [channel, { ...channel, id: 'other' }],
     [{ ...channel, owner: 'other' }],
-    [{ ...channel, outside: null }],
-  ]) {
+    [{ ...channel, ends: [{ ...channel.ends[0], outside: null }, channel.ends[1]] }],
+  ] satisfies ProgramChannel[][]) {
     expect(() => files.configure({ ...files.configuration, channels })).toThrow();
   }
   expect(new ChannelFiles(dir, now).configuration.channels).toEqual([channel]);

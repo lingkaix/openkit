@@ -1,4 +1,4 @@
-import type { Channel, Connection, InboxItem, Manage } from '@openkit/channels';
+import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@openkit/channels';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { grantChannelToken } from '../auth/channel-token-storage.js';
@@ -56,9 +56,14 @@ async function setup(selected = false, shared = false) {
     id: 'inbox',
     owner,
     binding: 'first',
-    connection: connection.id,
-    inside: { kind: 'inbox', workspaces: selected ? [workspaceId] : null },
-    outside: { place: 'destination', sender: 'recipient' },
+    ends: [
+      {
+        kind: 'program',
+        connection: connection.id,
+        outside: { place: 'destination', sender: 'recipient' },
+      },
+      { kind: 'inbox', workspaces: selected ? [workspaceId] : null },
+    ],
     state: 'open',
     since: new Date().toISOString(),
   };

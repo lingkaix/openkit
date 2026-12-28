@@ -9,7 +9,7 @@ import { channelList } from './channel-list.js';
 import { Confirmations } from './confirmation.js';
 import { ChannelFiles } from './files.js';
 import { Incoming } from './incoming.js';
-import type { Channel } from './records.js';
+import type { ProgramChannel as Channel } from './records.js';
 import { Sessions } from './sessions.js';
 
 const now = Date.parse('2026-12-26T08:00:00Z');
@@ -25,10 +25,11 @@ const message = {
 const channel: Channel = {
   id: 'chat',
   binding: 'one',
-  connection: 'bot',
   owner: 'owner',
-  outside: { place: 'room', sender: 'sender' },
-  inside: { kind: 'agent', workspace: 'space', thread: 'thread', target: 'agent' },
+  ends: [
+    { kind: 'program', connection: 'bot', outside: { place: 'room', sender: 'sender' } },
+    { kind: 'agent', workspace: 'space', thread: 'thread', target: 'agent' },
+  ],
   since: iso(now - 24 * 3600000),
   state: 'open',
 };
@@ -141,20 +142,20 @@ it('cannot redirect work while checking the Workspace generation', async () => {
   expect(submit).not.toHaveBeenCalled();
 });
 
-it('keeps the recovery cutoff after two restarts for an input four minutes ahead', async () => {
+it('refuses missing history twice and deduplicates an input four minutes ahead after exact repair', async () => {
   const { dir, incoming, start, submit } = setup();
   const future = { ...message, time: iso(now + 240000) };
   await incoming.receive('bot', future, now);
   renameSync(join(dir, 'messages.jsonl'), join(dir, 'lost'));
-  const restored = new ChannelFiles(dir, now + 1);
-  restored.configure({
-    ...restored.configuration,
-    channels: [{ ...channel, since: iso(now + 2) }],
-  });
+  for (const time of [now + 1, now + 2]) {
+    expect(() => start(new ChannelFiles(dir, time))).toThrow(/history/i);
+    expect(submit).toHaveBeenCalledTimes(1);
+  }
+  renameSync(join(dir, 'lost'), join(dir, 'messages.jsonl'));
   const reopened = start(new ChannelFiles(dir, now + 3));
   await reopened.receive('bot', future, now + 4);
   expect(submit).toHaveBeenCalledTimes(1);
-  expect([...reopened.replies.values()][0]?.text).toContain(iso(now + 300001));
+  expect(reopened.replies.size).toBe(0);
 });
 
 it('answers a picture without words once per message, without starting work or losing a caption', async () => {
@@ -241,7 +242,11 @@ it.each(['place', 'sender'])(
   'keeps a challenge usable after an empty %s and lists only the valid reply',
   async (field) => {
     const { files, incoming, confirmations, submit } = setup();
-    const waiting: Channel = { ...channel, state: 'waiting', outside: null };
+    const waiting: Channel = {
+      ...channel,
+      state: 'waiting',
+      ends: [{ ...channel.ends[0], outside: null }, channel.ends[1]],
+    };
     files.configure({ ...files.configuration, channels: [waiting] });
     const list = () =>
       channelList(
@@ -260,20 +265,27 @@ it.each(['place', 'sender'])(
     expect(list().channels.map((row) => row.outside)).toEqual([null]);
     await incoming.receive('bot', { ...message, id: 'valid-reply', text: code }, now);
     const outside = list().channels[0]?.outside;
-    expect(outside).toEqual(channel.outside);
+    expect(outside).toEqual(channel.ends[0].outside);
     if (!outside) throw new Error('Missing valid candidate');
-    expect(confirmations.confirm(waiting, waiting.owner, outside, now)).toEqual(channel.outside);
+    expect(confirmations.confirm(waiting, waiting.owner, outside, now)).toEqual(
+      channel.ends[0].outside
+    );
     expect(submit).not.toHaveBeenCalled();
   }
 );
 
 it('does not submit a link code to an agent, even if a repeat comes after confirmation', async () => {
   const { incoming, confirmations, submit } = setup();
-  const waiting: Channel = { ...channel, id: 'new', outside: null, state: 'waiting' };
+  const waiting: Channel = {
+    ...channel,
+    id: 'new',
+    ends: [{ ...channel.ends[0], outside: null }, channel.ends[1]],
+    state: 'waiting',
+  };
   const code = confirmations.issue(waiting, now);
   if (!code) throw new Error('Expected incoming confirmation');
   await incoming.receive('bot', { ...message, text: code }, now);
-  expect(confirmations.candidate(waiting, now)).toEqual(channel.outside);
+  expect(confirmations.candidate(waiting, now)).toEqual(channel.ends[0].outside);
   confirmations.cancel(waiting.id);
   await incoming.receive('bot', { ...message, text: code }, now + 1);
   expect(submit).not.toHaveBeenCalled();

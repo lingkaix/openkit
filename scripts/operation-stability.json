@@ -468,6 +468,38 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "channel.pair-accept": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-close": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-confirm": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-propose": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.pair-update": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.receive": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "channel.send": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "channel.update": {
       "stability": "release-coupled",
       "state": "active"
