@@ -35,7 +35,6 @@ import {
   connection,
   callback as redirect,
   registerClient,
-  setStoppedPublicAddress,
   clientState as state,
 } from '../test-support/mcp-sign-in.js';
 import {
@@ -44,6 +43,7 @@ import {
   useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
 // A-IDN-5, A-IDN-7, A-IDN-8, A-IDN-28 and the public MCP authorization code flow.
 const issuer = WEB_ORIGIN;
@@ -56,7 +56,11 @@ beforeAll(async () => {
   team = await seedTeam();
   // Sign in at the public origin so the session cookies have the HTTPS prefix.
   const configured = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-  await configureSignIn(configured, await openSession(configured, 'administrator'), issuer);
+  await configureSignIn(
+    configured,
+    await openOperator(configured, await openSession(configured, 'administrator')),
+    issuer
+  );
   team = {
     ...team,
     member: await openSession(configured, 'member'),
@@ -463,7 +467,7 @@ it.each([undefined, 'http://core.example.invalid'])(
   'keeps manual Tokens usable with browser sign-in unavailable at %s',
   async (publicBaseUrl) => {
     const at = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
-    await configureSignIn(at, team.administrator, publicBaseUrl);
+    await configureSignIn(at, await openOperator(at, team.administrator), publicBaseUrl);
     const discovery = await at.request('/.well-known/oauth-authorization-server', {
       method: 'GET',
     });
@@ -487,8 +491,9 @@ it.each([undefined, 'http://core.example.invalid'])(
 it('connects the local person on loopback, requires fresh registration on restart and refuses a public local address', async () => {
   const dataRoot = join(await fixtureRoot(), 'local');
   const origin = 'http://127.0.0.1:8080';
-  await setStoppedPublicAddress(dataRoot, origin);
   let at = await startCore({ dataRoot });
+  // The local person on loopback is the administrator of a local Core.
+  await configureSignIn(at, { origin }, origin);
   const { offer, query, exchange } = await connection(at, { origin });
   const choice = {
     decision: 'approve',
@@ -504,8 +509,8 @@ it('connects the local person on loopback, requires fresh registration on restar
   const old = await at.call('mcp.oauth-preview', { query: query.toString() }, { origin });
   expect(old.body.code).toBe('invalid_client');
   await connection(at, { origin });
+  await configureSignIn(at, { origin }, issuer);
   await at.stop();
-  await setStoppedPublicAddress(dataRoot, issuer);
   at = await startCore({ dataRoot });
   expect(
     (await at.request('/.well-known/oauth-protected-resource', { method: 'GET' })).body.message

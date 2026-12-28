@@ -31,6 +31,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
 /*
  * An administrator can turn a group of entries off for the whole server. Then nobody gets anything
@@ -71,7 +72,11 @@ beforeAll(async () => {
   // What a person cannot make any more when the entries are off.
   const { dataRoot, owner: seeded, workspaceId } = seed.team;
   const before = await startCore({ dataRoot, mode: 'server' });
-  await configureSignIn(before, await openSession(before, 'administrator'), WEB_ORIGIN);
+  await configureSignIn(
+    before,
+    await openOperator(before, await openSession(before, 'administrator')),
+    WEB_ORIGIN
+  );
   const owner = await openSession(before, 'owner');
   administrator = await openSession(before, 'administrator');
   const { token } = await issueToken(before, administrator, seeded, {

@@ -1,30 +1,31 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   applyStandingConfig,
+  type Caller,
   type Core,
   ok,
-  type Person,
   readStandingConfig,
   SERVER_RUNTIME_KEY,
   WEB_ORIGIN,
 } from './core-process.js';
-import { openOperator } from './stored-credentials.js';
 
 export const callback = 'http://127.0.0.1:49152/callback';
 export const clientState = 'pending + /?&=';
 
-/** An administrator sets or clears the public address of a running Core; later requests use it. */
+/**
+ * An administrator sets or clears the public address of a running Core; later requests use it.
+ * In server mode the caller is an operator Token; in local mode it is the local person on loopback.
+ */
 export async function configureSignIn(
   core: Core,
-  administrator: Person,
+  administrator: Caller,
   publicBaseUrl?: string
 ): Promise<void> {
-  const operator = await openOperator(core, administrator);
-  const current = await readStandingConfig(core, operator, SERVER_RUNTIME_KEY);
+  const current = await readStandingConfig(core, administrator, SERVER_RUNTIME_KEY);
   const { publicBaseUrl: _previous, ...server } = current.document?.server ?? {};
   await applyStandingConfig(
     core,
-    operator,
+    administrator,
     SERVER_RUNTIME_KEY,
     {
       ...current.document,
@@ -34,16 +35,6 @@ export async function configureSignIn(
     publicBaseUrl === undefined
       ? 'Clear the public address.'
       : 'Set the public address for browser sign-in.'
-  );
-}
-
-/**
- * The host operator sets the public address of a stopped Data Root that has no administrator yet.
- * Decision 9032 owns this path and it has not landed, so the setup refuses instead of writing the retired `config/server.jsonc`.
- */
-export async function setStoppedPublicAddress(_dataRoot: string, _publicBaseUrl: string) {
-  throw new Error(
-    'Missing owner path (9032): the host operator cannot yet set the public address of a stopped Data Root.'
   );
 }
 
