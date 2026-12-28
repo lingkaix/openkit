@@ -13,12 +13,13 @@ import { goalOperations } from '../goals/goal-commands.js';
 import { StoredGoalCardV1Schema, StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
 import { readProjectedGoal } from '../goals/index.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { countUnfinishedWorkInTx, settleRestoredWork } from '../workspace/workspace-drain.js';
 import { prepareDatabases } from './boot-preparation.js';
-import { bindStorageTxOwner } from './control-store.js';
+import { bindStorageTxOwner, controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
@@ -1190,6 +1191,9 @@ it('isolates terminal cleanup_unresolved as the sole remaining work, refuses wit
       `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
     )
     .run(wsId);
+  controlStoreFor(wsDb).write((tx) => {
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: wsId });
+  });
   wsDb
     .prepare(
       `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
