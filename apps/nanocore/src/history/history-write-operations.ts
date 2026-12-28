@@ -31,6 +31,12 @@ import {
 } from '../runtime/recurring-records.js';
 import { readSchedulerAdmissionForOccurrenceInTx } from '../runtime/scheduler-storage-ops.js';
 import { readToolGrants, type ToolGrants } from '../runtime/tool-definition-review.js';
+import {
+  outcomesDigest,
+  outcomesInTurn,
+  recordDelivery,
+  unconfirmed,
+} from '../runtime/worker-outcomes.js';
 import { WorkerTranscriptCheckSchema } from '../runtime/worker-transcript-evidence.js';
 import {
   defineOwnerStorageOperations,
@@ -51,6 +57,8 @@ import {
   reopenArchiveStoppedChatAgentEffects,
   reopenArchiveStoppedChatAgentInThread,
 } from './agent-turns.js';
+import { workerInputId } from './core-run-turns.js';
+import { decidedGateEffect } from './gate-outcomes.js';
 import { type HistoryWriter, refuseHistoryConflict } from './history-events.js';
 import { isRecordedItem, putItems } from './history-items.js';
 import {
@@ -60,6 +68,9 @@ import {
   parseHistoryRequest,
 } from './history-operations.js';
 import {
+  historyIntegrityError,
+  readItemDigest,
+  readItemEntry,
   readThreadRow,
   readTurnRow,
   type ThreadRow,
@@ -213,9 +224,68 @@ const SUPPLIED_SERVERS = z.array(
   z.strictObject({ id: z.string().min(1), allowedTools: z.array(z.string().min(1)) })
 );
 
+// Ephemeral evidence from the message-only projection, never a delivery acknowledgement.
+const WITHHELD_OUTCOMES = z.strictObject({
+  threadId: z.string().min(1),
+  agentId: z.string().min(1),
+  actor: ActorRefSchema,
+  messageId: z.string().min(1),
+  messageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  outcomesDigest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type WithheldWorkerOutcomes = z.output<typeof WITHHELD_OUTCOMES>;
+
 interface StartWorkerTurnInput extends HistoryWriteRequest {
+  readonly withheld?: WithheldWorkerOutcomes | undefined;
   readonly turnId: string;
   readonly servers: z.output<typeof SUPPLIED_SERVERS>;
+}
+
+/** Before submission only. A started or uncertain delivery stays bound to its attempt. */
+function releaseWithheldOutcomes(
+  ctx: StorageWriteContext,
+  input: StartWorkerTurnInput,
+  turn: TurnMetadata
+) {
+  const proof = input.withheld;
+  if (!proof) return;
+  const { tx } = ctx;
+  const message = readItemEntry(tx, input.owner, proof.messageId);
+  const held = outcomesInTurn({ tx, owner: input.owner }, turn.id);
+  const gates = unconfirmed(tx, turn.id);
+  if (
+    input.owner.kind !== 'workspace' ||
+    turn.startedAt !== null ||
+    turn.threadId !== proof.threadId ||
+    turn.agentId !== proof.agentId ||
+    !isDeepStrictEqual(turn.triggerActor, proof.actor) ||
+    proof.messageId !== workerInputId(turn.id) ||
+    message?.turnId !== turn.id ||
+    message.threadId !== turn.threadId ||
+    readItemDigest(tx, proof.messageId)?.digest !== proof.messageDigest ||
+    !held ||
+    gates.length === 0 ||
+    gates.length !== held.outcomes.length ||
+    outcomesDigest(held.outcomes) !== proof.outcomesDigest ||
+    gates.some(
+      (gate, i) =>
+        gate.request_id !== held.outcomes[i]?.requestId ||
+        gate.requester_kind !== 'worker' ||
+        gate.agent_id !== turn.agentId ||
+        gate.thread_id !== turn.threadId ||
+        gate.delivery !== 'frozen' ||
+        gate.delivery_turn_id !== turn.id ||
+        gate.delivery_cause !== 'carried' ||
+        gate.publication_turn_id === null
+    )
+  )
+    throw historyIntegrityError('withheld-worker-outcomes');
+  for (const gate of gates)
+    recordDelivery(ctx, gate, {
+      delivery: 'undelivered',
+      deliveryTurnId: null,
+      deliveryCause: null,
+    });
 }
 
 /** A Worker Turn that runs now, with the most that it may use of its tool servers. */
@@ -764,17 +834,21 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
   turnStartWorker: {
     ...shared,
     op: 'history.turn.start-worker',
-    lifecycleObjects: ['Turn', 'Agent'],
+    lifecycleObjects: ['Turn', 'Agent', 'Gate'],
     effects: (ctx: StorageReadContext, input: StartWorkerTurnInput): LifecycleEffect[] => {
       const turn = readTurnRow(ctx.tx, input.owner, input.turnId);
       if (!turn) return [];
       return [
         { object: 'Turn', subjectKey: { id: input.turnId }, endsIn: ['Running'] },
+        ...(input.withheld ? unconfirmed(ctx.tx, input.turnId).map(decidedGateEffect) : []),
         ...(turn.stored.agentScope ? [] : claimEffects(ctx.tx, turn.turn, ctx.generation)),
       ];
     },
     validateInput: (payload: unknown): StartWorkerTurnInput => ({
-      ...parseWriteRequest(payload, ['turnId', 'servers']),
+      ...parseWriteRequest(payload, ['turnId', 'servers', 'withheld']),
+      withheld: parsed('withheld', () =>
+        WITHHELD_OUTCOMES.optional().parse((payload as { withheld?: unknown }).withheld)
+      ),
       turnId: text(payload, 'turnId'),
       servers: parsed('servers', () =>
         SUPPLIED_SERVERS.parse((payload as { servers?: unknown }).servers)
@@ -797,6 +871,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       const { turn, state } = requireVisibleTurn(ctx, input, input.turnId);
       // A second start would read what was accepted since the first one.
       if (state !== 'Queued') refuseHistoryConflict('turn-not-queued');
+      releaseWithheldOutcomes(ctx, input, turn);
       startTurn(writerOf(ctx, input), turn.id);
     },
   },

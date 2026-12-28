@@ -39,6 +39,7 @@ import {
   type FilesSettlement,
 } from '../files/workspace-collection.js';
 import type { TurnEnding } from '../history/history-turns.js';
+import type { WithheldWorkerOutcomes } from '../history/history-write-operations.js';
 import { workspaceUserCaller } from '../history/thread-access.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { endTurn, startWorkerTurn } from '../history/work-history-writes.js';
@@ -74,7 +75,6 @@ import {
   selectPlacementTarget,
 } from '../hosts/target-placement.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { isPolicyAdmissionUnavailable } from '../policy/admitted-document.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -86,6 +86,7 @@ import {
   scheduleMonotonicTimer,
 } from '../storage/core-write-time.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { refusalOf, type StorageRefusal, untilStored } from '../storage/until-stored.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
@@ -98,9 +99,9 @@ import {
 import {
   readWorkerInput,
   readWorkerInputIdentity,
+  readWorkerMessageForLaunch,
   submittedInput,
   type WorkerInput,
-  workerMessage,
 } from '../turns/turn-commands.js';
 import type { SteerResult } from '../turns/turn-steer-operations.js';
 import type { WorkerHolderPlace } from '../vault/program-place.js';
@@ -439,6 +440,7 @@ function stopProofOf(
 }
 
 interface ReadyWorkerInput {
+  readonly withheld?: WithheldWorkerOutcomes;
   readonly workerInput: WorkerInput;
   readonly storedTurn: Turn;
 }
@@ -3718,7 +3720,8 @@ export function createWorkerTurnRunner(deps: {
         }
       );
       if (permission.kind !== 'allowed' || !('inputRef' in job)) return permission;
-      if (ready && !ready.workerInput.outcomesDigest) return permission;
+      if (ready && !ready.workerInput.outcomesDigest && !ready.workerInput.queuedDeliveriesBlock)
+        return permission;
       try {
         const reader = await readerOf(
           { dataRoot, runtimeConfig },
@@ -3765,7 +3768,9 @@ export function createWorkerTurnRunner(deps: {
               reader.caller.userId
             );
         const scope = workspaceHistory(dataRoot, workspaceId, caller);
-        const storedTurn = await getTurn(scope, turnId);
+        const storedTurn: Turn | Omit<Turn, 'items'> = reader.isOwnOpen
+          ? await getTurn(scope, turnId)
+          : await getTurnMetadata(scope, turnId);
         if (
           storedTurn.threadId !== threadId ||
           storedTurn.agentId !== job.storedTurn.agentId ||
@@ -3776,9 +3781,11 @@ export function createWorkerTurnRunner(deps: {
             'Worker Turn changed after admission.',
             409
           );
-        const workerInput = reader.isOwnOpen
-          ? await readWorkerInput(scope, storedTurn)
-          : workerMessage(storedTurn);
+        if (!('items' in storedTurn)) {
+          ready = await readWorkerMessageForLaunch(history, scope, storedTurn, job.inputRef);
+          return permission;
+        }
+        const workerInput = await readWorkerInput(scope, storedTurn);
         if (
           !workerInput ||
           workerInput.itemId !== job.inputRef.inputId ||
@@ -3793,8 +3800,12 @@ export function createWorkerTurnRunner(deps: {
         ready = { storedTurn, workerInput };
         return permission;
       } catch (cause) {
-        if (isPolicyAdmissionUnavailable(cause)) return { kind: 'unavailable', cause };
-        throw cause;
+        if (
+          (cause instanceof StorageOperationRefusalError || cause instanceof OperationError) &&
+          cause.status < 500
+        )
+          throw cause;
+        return { kind: 'unavailable', cause };
       }
     };
 
@@ -3948,7 +3959,7 @@ export function createWorkerTurnRunner(deps: {
     if (await closeIfRefused()) return;
     if (!ready)
       throw new OperationError('recovery_required', 'Worker input was not verified.', 409);
-    const { storedTurn, workerInput } = ready;
+    const { storedTurn, workerInput, withheld } = ready;
     const inputText = workerInput.text;
     let deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
 
@@ -6477,11 +6488,27 @@ export function createWorkerTurnRunner(deps: {
           },
           shutdown
         );
+        // Releasing a frozen batch is safe only while its bytes could not have been sent.
+        if (
+          withheld &&
+          (turnStartDispatched ||
+            workerInput.itemId !== withheld.messageId ||
+            workerInput.outcomesDigest !== null ||
+            workerInput.queuedDeliveriesBlock ||
+            workerInput.queuedDeliveryOccurrenceIds?.length ||
+            deliveredInputText !== submittedInput(workerInput, { launchId, leaseId: attemptId }))
+        )
+          throw new OperationError(
+            'recovery_required',
+            'Unproved Worker input before submission.',
+            409
+          );
         const started = await startWorkerTurn(
           history,
           turnId,
           environmentPackage.supply.mcpServers,
-          start.requestId
+          start.requestId,
+          withheld
         );
         activeRunRecord.toolGrants = started.toolGrants;
         // What was placed for the Worker is on record before it gets the message.

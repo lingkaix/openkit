@@ -1,8 +1,10 @@
-import type { Turn } from '@openkit/protocol';
+import { isDeepStrictEqual } from 'node:util';
+import { type Turn, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { deliverOutcomes } from '../history/gate-delivery.js';
 import { type StartCommand, type TurnMetadata, workerInputItemId } from '../history/history-tx.js';
+import type { WithheldWorkerOutcomes } from '../history/history-write-operations.js';
 import {
   type InterruptTurnInput,
   type StartForOutcomesInput,
@@ -93,10 +95,70 @@ function workerRequest(
     : null;
 }
 
-/** Only the current submission when the Agent cannot read the rest of the Thread. */
-export function workerMessage(turn: Turn): WorkerInput | null {
-  const request = workerRequest(turn, null);
-  return request && { ...request, outcomesDigest: null };
+/** Check the entire admitted request inside the owner. Only the current message and
+ * evidence of what was withheld may leave it when the Agent cannot read the Thread. */
+export async function readWorkerMessageForLaunch(
+  history: WorkspaceHistoryScope,
+  person: WorkspaceHistoryScope,
+  metadata: TurnMetadata,
+  admitted: { readonly inputId: string; readonly digest: string }
+): Promise<{ storedTurn: Turn; workerInput: WorkerInput; withheld?: WithheldWorkerOutcomes }> {
+  const id = workerInputItemId(metadata.id);
+  if (id !== admitted.inputId)
+    throw new OperationError(
+      'recovery_required',
+      'This Worker cannot read the outcome-only request.',
+      409
+    );
+  const items = (await listTurnItems(person, metadata.id)).filter(
+    (item) => item.id === id || item.type === 'artifact-reference'
+  );
+  const turn = { ...metadata, items };
+  const message = turn.items.find((item) => item.id === workerInputItemId(turn.id));
+  if (
+    message?.type !== 'user-message' ||
+    message.turnId !== turn.id ||
+    message.threadId !== turn.threadId ||
+    message.id !== admitted.inputId ||
+    !isDeepStrictEqual(message.actor, turn.triggerActor) ||
+    message.status !== 'completed'
+  )
+    throw new OperationError(
+      'recovery_required',
+      'No admitted current message for this Worker.',
+      409
+    );
+  const target = (await historyTarget(history, 'read')) as StorageDbTarget<'workspace'>;
+  const held = await readOutcomes(history, target, turn.threadId, turn.id);
+  const full = workerRequest(turn, held);
+  const current = workerRequest(turn, null);
+  if (
+    !full ||
+    !current ||
+    full.itemId !== admitted.inputId ||
+    sha256Hex(full.text) !== admitted.digest
+  )
+    throw new OperationError(
+      'recovery_required',
+      'Worker input no longer matches its admission.',
+      409
+    );
+  const workerInput = { ...current, outcomesDigest: null };
+  if (!held) return { storedTurn: turn, workerInput };
+  if (!turn.agentId)
+    throw new OperationError('recovery_required', 'Missing Agent for withheld outcomes.', 409);
+  return {
+    storedTurn: turn,
+    workerInput,
+    withheld: {
+      threadId: turn.threadId,
+      actor: turn.triggerActor,
+      agentId: turn.agentId,
+      messageId: message.id,
+      messageDigest: `sha256:${sha256Hex(JSON.stringify(writeRetainedV1(message)))}`,
+      outcomesDigest: outcomesDigest(held.outcomes),
+    },
+  };
 }
 
 async function readOutcomes(
