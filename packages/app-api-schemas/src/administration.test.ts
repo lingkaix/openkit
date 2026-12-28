@@ -29,6 +29,8 @@ describe('administration App API schemas', () => {
       restartRequired: false,
       command: 'administration.configuration.apply',
       operation: 'update',
+      reviewContextDigest: `sha256:${'b'.repeat(64)}`,
+      originalEdit: request.changes,
       policyProposal: {
         schemaVersion: 1,
         proposer: { kind: 'human', id: 'usr_00000000-0000-7000-8000-000000000001' },
