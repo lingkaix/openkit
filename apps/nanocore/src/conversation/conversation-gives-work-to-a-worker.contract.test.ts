@@ -174,6 +174,64 @@ describe('a new Task', () => {
     });
   });
 
+  it('does not list a failed first Task as finished work on the Workspace dashboard', async () => {
+    const { core, host } = await openWorkers(seed);
+    host.worker = async (turn) => {
+      if (turn.input.includes('Draft a checklist')) {
+        await turn.start();
+        accepted(await turn.finish({ status: 'failed', stopReason: 'model_error' }));
+        return;
+      }
+      await completeTurn(turn);
+    };
+    const { threadId, call, submit } = await writer(core, 'workspace');
+    const failed = await submit({ input: 'Draft a checklist of three items.' });
+    expect(failed.status).toBe(202);
+    const failedEnd = await endOfTask(
+      core,
+      host,
+      {
+        workspaceId: seed.team.workspaceId,
+        threadId: failed.body.receivingThreadId,
+        turnId: failed.body.turn.id,
+      },
+      seed.team.owner
+    );
+    expect(failedEnd.status).toBe('failed');
+
+    const originItems = ok(await call('thread.items', { threadId })).items as {
+      type: string;
+      title?: string;
+      turnId: string;
+    }[];
+    const handoff = originItems.find(
+      (item) => item.type === 'status' && item.title === 'Task Mode handoff'
+    );
+    expect(handoff).toBeDefined();
+    if (!handoff) throw new Error('The origin conversation did not record the Task handoff.');
+
+    const finished = await submit({ input: 'Write the finished note.' });
+    expect(finished.status).toBe(202);
+    const finishedEnd = await endOfTask(
+      core,
+      host,
+      {
+        workspaceId: seed.team.workspaceId,
+        threadId: finished.body.receivingThreadId,
+        turnId: finished.body.turn.id,
+      },
+      seed.team.owner
+    );
+    expect(finishedEnd.status).toBe('completed');
+
+    const dashboard = ok(await call('workspace.dashboard'));
+    const completions = dashboard.recentCompletions as { threadId: string; turnId: string }[];
+    expect(completions.map((row) => row.turnId)).not.toContain(handoff.turnId);
+    expect(completions.map((row) => row.threadId)).not.toContain(threadId);
+    expect(completions.map((row) => row.threadId)).not.toContain(failed.body.receivingThreadId);
+    expect(completions.map((row) => row.turnId)).toContain(finished.body.turn.id);
+  });
+
   it('starts one Worker for one request, also when the request comes again', async () => {
     const { core, host } = await openWorkers(seed);
     const { submit, threads } = await writer(core, 'workspace');
