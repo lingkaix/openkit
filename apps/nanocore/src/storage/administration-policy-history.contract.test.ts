@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { gatewayCopy } from '../capability/gateway-copy.js';
 import { applyNativeScopeMigrations, assertSupportedNativeLedger } from './migrate.js';
+import { exportWorkspaceRecords, WorkspaceCopy } from './workspace-copy.js';
 
 const workspace = fileURLToPath(new URL('../../drizzle/workspace/', import.meta.url));
 
@@ -144,6 +146,59 @@ describe('Administration Tool invocation history (A-EVO-15–17, A-EVD-4)', () =
           change
         ).toThrow(/CHECK constraint failed: capability_calls_invocation_check/);
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('exports the original call identity without the private invocation position or input hash', async () => {
+    const db = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(db, 'workspace');
+      const workspaceId = allocateEntityId('ws');
+      const callId = allocateEntityId('cap');
+      const hash = `sha256:${'6f'.repeat(32)}`;
+      db.prepare(
+        `INSERT INTO capability_calls (workspace_id, thread_id, turn_id, item_id, request_id,
+          call_id, family, capability_id, operation, status, redaction_class, started_at,
+          step_ordinal, invocation_input_hash)
+         VALUES (?, ?, ?, ?, ?, ?, 'workspace', 'administration.configuration.propose',
+          'administration.configuration.propose', 'running', 'metadata', '2026-12-28T00:00:00.000Z', 7, ?)`
+      ).run(
+        workspaceId,
+        allocateEntityId('th'),
+        allocateEntityId('tu'),
+        allocateEntityId('it'),
+        randomUUID(),
+        callId,
+        hash
+      );
+      const copy = new WorkspaceCopy(workspaceId, workspace, new Set(), {
+        get: <Row>(sql: string, ...params: unknown[]) =>
+          db.prepare(sql).get(...params) as Row | undefined,
+        all: <Row>(sql: string, ...params: unknown[]) => db.prepare(sql).all(...params) as Row[],
+      });
+      const files = new Map<string, unknown[]>();
+      await exportWorkspaceRecords(gatewayCopy, copy, {
+        workspace: { lifecycleState: 'active', ownerUserId: allocateEntityId('usr') },
+        lines: async (path, rows) => {
+          files.set(path, [...rows]);
+        },
+        json: async () => {},
+        text: async () => {},
+        file: async () => {},
+        requires: () => {},
+      });
+      const calls = files.get('records/tables/capability_calls.jsonl');
+      expect(calls).toEqual([expect.objectContaining({ call_id: callId })]);
+      expect(calls?.[0]).not.toHaveProperty('step_ordinal');
+      expect(calls?.[0]).not.toHaveProperty('invocation_input_hash');
+      expect(JSON.stringify(calls)).not.toContain(hash);
+      expect(
+        db
+          .prepare('SELECT call_id, step_ordinal, invocation_input_hash FROM capability_calls')
+          .all()
+      ).toEqual([{ call_id: callId, step_ordinal: 7, invocation_input_hash: hash }]);
     } finally {
       db.close();
     }
