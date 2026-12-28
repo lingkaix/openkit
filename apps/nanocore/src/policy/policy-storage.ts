@@ -10,19 +10,31 @@ import {
   PermissionDecisionIdSchema,
   type PolicyDecisionV1,
   PolicyDecisionV1Schema,
+  PolicyDigestV1Schema,
+  type PolicyDocumentV1,
+  PolicyDocumentV1Schema,
   PolicyEvaluatedRulesV1Schema,
   PolicyInvocationV1Schema,
   PolicyStatementReferenceV1Schema,
   PolicyWriteOutcomeV1Schema,
   RequestIdSchema,
+  ThreadIdSchema,
   TimestampSchema,
+  TurnIdSchema,
   UserIdSchema,
   WorkspaceIdSchema,
   writeRetainedV1,
 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
+import type { Actor } from '../auth/identity.js';
+import {
+  evaluateCoreAuthorizationInTx,
+  getOpenKitAccessTokenRecordInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
+} from '../auth/identity-tx.js';
 import { readThreadRow } from '../history/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -49,12 +61,19 @@ import {
   RestoreSourceUnreadableError,
   restoreRecord,
 } from '../workspace/data-root-restore-record.js';
+import { compiledPolicyDigest } from './compiled-policy.js';
+import { isServerUserProhibitionStatement } from './default-policy.js';
 import {
   decodePermissionDecisionRowV1,
   PermissionDecisionRetainedV1Schema,
   readAuditEventRowV1,
   readPermissionDecisionRowV1,
 } from './retained-records-v1.js';
+import {
+  buildEvaluatedRulesOrUndefined,
+  canPersonChangePolicy,
+  evaluatedRulesOfKernelDecision,
+} from './workspace-access.js';
 
 /** Prepared permission decision envelope crossing the off-Main storage boundary. */
 export const PreparedControlPermissionDecisionSchema = z
@@ -332,6 +351,668 @@ type ConfigApplyFinishInput = Omit<z.output<typeof ConfigApplyFinishInputSchema>
 const ConfigApplyFinishResultSchema = z.strictObject({
   outcomeArtifactId: ArtifactIdSchema,
 });
+
+/** Closed actor identity carried to the Storage worker without functions or DB handles. */
+export const StoragePolicyActorSchema = z.strictObject({
+  kind: z.enum(['local', 'session', 'token']),
+  userId: UserIdSchema,
+  sessionId: z.string().min(1).optional(),
+  adminTokenId: z.string().min(1).optional(),
+  tokenId: z.string().min(1).optional(),
+  tokenScope: z.enum(['server-admin', 'user', 'workspace']).optional(),
+  tokenWorkspaceIds: z.array(WorkspaceIdSchema).optional(),
+});
+
+export type StoragePolicyActor = z.output<typeof StoragePolicyActorSchema>;
+
+/** Closed requirement verified against one participating Workspace read view inside exclusion. */
+export const PolicyWorkspaceRequirementSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
+  expectedGeneration: z.number().int().positive().optional(),
+  expectedRegistryRevision: z.number().int().positive().optional(),
+  requireActiveMembers: z
+    .array(
+      z.strictObject({
+        userId: UserIdSchema,
+        membershipId: z.string().min(1).optional(),
+        revision: z.number().int().positive().optional(),
+      })
+    )
+    .optional(),
+  requireMcpBindings: z
+    .array(
+      z.strictObject({
+        catalogEntryId: z.string().min(1),
+        expectedContentDigest: z.string().min(1),
+      })
+    )
+    .optional(),
+});
+
+export type PolicyWorkspaceRequirement = z.output<typeof PolicyWorkspaceRequirementSchema>;
+
+/** Exact full binding of an inserted Server Policy write permission decision `d`. */
+export const PolicyDecisionBindingSchema = z.strictObject({
+  decisionId: PermissionDecisionIdSchema,
+  action: z.literal('workspace.configure'),
+  operation: z.literal('policy.write'),
+  humanUserId: UserIdSchema,
+  enforcementPoint: z.literal('policy.write@decide'),
+  authorizationRevision: PolicyDigestV1Schema,
+  requestId: z.string().min(1),
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  candidateArtifactId: ArtifactIdSchema,
+  proposalDigest: PolicyDigestV1Schema,
+  baseRevision: PolicyDigestV1Schema,
+  proposedRevision: PolicyDigestV1Schema,
+  reviewedGeneration: PolicyDigestV1Schema,
+});
+
+export type PolicyDecisionBinding = z.output<typeof PolicyDecisionBindingSchema>;
+
+/** Closed History publication guard verified at admission and again before COMMIT. */
+export const PolicyHistoryGuardSchema = z.strictObject({
+  actor: StoragePolicyActorSchema,
+  serverMode: z.boolean(),
+  loadedPolicyDocument: PolicyDocumentV1Schema,
+  expectedReviewedGeneration: PolicyDigestV1Schema,
+  affectedWorkspaces: z.array(PolicyWorkspaceRequirementSchema).optional(),
+});
+
+export type PolicyHistoryGuard = z.output<typeof PolicyHistoryGuardSchema>;
+
+const PolicyWriteAdmitInputSchema = z.strictObject({
+  actor: StoragePolicyActorSchema,
+  serverMode: z.boolean(),
+  loadedPolicyDocument: PolicyDocumentV1Schema,
+  proposedDocument: PolicyDocumentV1Schema,
+  baseRevision: PolicyDigestV1Schema,
+  proposedRevision: PolicyDigestV1Schema,
+  decisionId: PermissionDecisionIdSchema,
+  candidateArtifactId: ArtifactIdSchema,
+  proposalDigest: PolicyDigestV1Schema,
+  requestId: z.string().min(1),
+  threadId: ThreadIdSchema,
+  turnId: TurnIdSchema,
+  expectedReviewedGeneration: PolicyDigestV1Schema,
+  affectedWorkspaces: z.array(PolicyWorkspaceRequirementSchema).optional(),
+});
+
+export type PolicyWriteAdmitInput = z.output<typeof PolicyWriteAdmitInputSchema>;
+
+const PolicyWriteAdmitResultSchema = z.strictObject({
+  decisionId: PermissionDecisionIdSchema,
+  approval: z.strictObject({
+    proposalDigest: PolicyDigestV1Schema,
+    policyRevision: PolicyDigestV1Schema,
+    authorizationRevision: PolicyDigestV1Schema,
+  }),
+  binding: PolicyDecisionBindingSchema,
+  reviewedGeneration: PolicyDigestV1Schema,
+  expiresAtMs: z.number().int().nonnegative().nullable(),
+});
+
+export type PolicyWriteAdmitResult = z.output<typeof PolicyWriteAdmitResultSchema>;
+
+const ReviewedGenerationResultSchema = z.strictObject({
+  reviewedGeneration: PolicyDigestV1Schema,
+  count: z.number().int().nonnegative(),
+});
+
+/** Error thrown when a synchronous in-worker Policy publication check refuses at the atomic boundary. */
+export class PolicyPublicationRefusalError extends Error {
+  constructor(
+    public readonly code: 'policy_generation_conflict',
+    message: string,
+    public readonly status = 409,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
+    this.name = 'PolicyPublicationRefusalError';
+  }
+}
+/** Projects a runtime `Actor` into the closed serializable shape carried across workers. */
+export function toStoragePolicyActor(actor: Actor): StoragePolicyActor {
+  return StoragePolicyActorSchema.parse({
+    kind: actor.kind,
+    userId: actor.userId,
+    ...(actor.sessionId !== undefined ? { sessionId: actor.sessionId } : {}),
+    ...(actor.adminTokenId !== undefined ? { adminTokenId: actor.adminTokenId } : {}),
+    ...(actor.tokenId !== undefined ? { tokenId: actor.tokenId } : {}),
+    ...(actor.tokenScope !== undefined ? { tokenScope: actor.tokenScope } : {}),
+    ...(actor.tokenWorkspaceIds !== undefined
+      ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] }
+      : {}),
+  });
+}
+
+function toRuntimeActor(actor: StoragePolicyActor): Actor {
+  return {
+    kind: actor.kind,
+    userId: actor.userId,
+    ...(actor.sessionId !== undefined ? { sessionId: actor.sessionId } : {}),
+    ...(actor.adminTokenId !== undefined ? { adminTokenId: actor.adminTokenId } : {}),
+    ...(actor.tokenId !== undefined ? { tokenId: actor.tokenId } : {}),
+    ...(actor.tokenScope !== undefined ? { tokenScope: actor.tokenScope } : {}),
+    ...(actor.tokenWorkspaceIds !== undefined
+      ? { tokenWorkspaceIds: [...actor.tokenWorkspaceIds] }
+      : {}),
+  };
+}
+
+/**
+ * Computes the reviewed generation `G = policyDigest(['server-policy-admissions.v1', sortedIds])`
+ * over validated allowed Server `workspace.configure` decisions with `contextSummary.operation === 'policy.write'`.
+ * Rejects duplicates and malformed rows; when `excludeDecisionId` is supplied, requires that exact
+ * decision in `Q` and computes `G(Q \ {excludeDecisionId})`.
+ */
+export function computePolicyReviewedGenerationInTx(
+  tx: StorageReadTx,
+  options?: { readonly excludeDecisionId?: string | undefined }
+): {
+  readonly reviewedGeneration: string;
+  readonly decisionIds: readonly string[];
+  readonly decisions: readonly StoredPermissionDecisionRecord[];
+  readonly excludedDecision: StoredPermissionDecisionRecord | null;
+} {
+  let decisions: StoredPermissionDecisionRecord[];
+  try {
+    decisions = listServerPermissionDecisionsInTx(tx, { kind: 'policy-write' });
+  } catch (cause) {
+    throw new StorageOperationRefusalError(
+      'recovery_required',
+      { owner: 'Policy', check: 'policy-reviewed-generation', stage: 'load' },
+      { cause }
+    );
+  }
+  const seen = new Set<string>();
+  let excludedDecision: StoredPermissionDecisionRecord | null = null;
+  const remainingIds: string[] = [];
+  for (const decision of decisions) {
+    if (seen.has(decision.decisionId)) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Policy',
+        check: 'policy-reviewed-generation-duplicate',
+        stage: 'load',
+      });
+    }
+    seen.add(decision.decisionId);
+    if (
+      options?.excludeDecisionId !== undefined &&
+      decision.decisionId === options.excludeDecisionId
+    ) {
+      excludedDecision = decision;
+      continue;
+    }
+    remainingIds.push(decision.decisionId);
+  }
+  if (options?.excludeDecisionId !== undefined && excludedDecision === null) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'policy-decision-missing',
+      stage: 'load',
+    });
+  }
+  remainingIds.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return {
+    reviewedGeneration: policyDigest(['server-policy-admissions.v1', remainingIds]),
+    decisionIds: remainingIds,
+    decisions: excludedDecision ? decisions.filter((row) => row !== excludedDecision) : decisions,
+    excludedDecision,
+  };
+}
+
+/** Computes the exact earliest finite expiry timestamp across live Core credentials and active Policy. */
+function computeAuthorityExpiresAtMsInTx(
+  coreTx: StorageReadTx,
+  actor: Actor,
+  serverPolicy: PolicyDocumentV1,
+  now: Date
+): number | null {
+  let minExpiry: number | null = null;
+  const noteExpiry = (ms: number | null | undefined) => {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return;
+    minExpiry = minExpiry === null ? ms : Math.min(minExpiry, ms);
+  };
+  const collectTokenLineageExpiry = (startTokenId: string) => {
+    const visited = new Set<string>();
+    let currentId: string | null = startTokenId;
+    for (let depth = 0; depth < 64 && currentId !== null; depth += 1) {
+      if (visited.has(currentId)) break;
+      visited.add(currentId);
+      const token = getOpenKitAccessTokenRecordInTx(coreTx, currentId);
+      if (!token) break;
+      noteExpiry(Date.parse(token.expiresAt));
+      if (token.status === 'rotated' && token.rotatedGraceExpiresAt) {
+        noteExpiry(Date.parse(token.rotatedGraceExpiresAt));
+      }
+      currentId = token.issuerRef?.kind === 'token' ? token.issuerRef.id : null;
+    }
+  };
+  if (actor.kind === 'session') {
+    if (actor.sessionId) {
+      const session = coreTx.get<{ expiresAt: number }>(
+        'SELECT expires_at AS expiresAt FROM session WHERE id = ?',
+        actor.sessionId
+      );
+      if (session) noteExpiry(session.expiresAt);
+    }
+    const adminTokenId = resolveSessionDeploymentAdminTokenIdInTx(coreTx, actor.userId, now);
+    if (adminTokenId) collectTokenLineageExpiry(adminTokenId);
+  } else if (actor.kind === 'token' && actor.tokenId) {
+    collectTokenLineageExpiry(actor.tokenId);
+  }
+  for (const statement of serverPolicy.statements) {
+    if (
+      statement.state === 'active' &&
+      statement.kind === 'permission' &&
+      statement.effect === 'allow' &&
+      statement.lifetime.notAfter !== undefined
+    ) {
+      noteExpiry(Date.parse(statement.lifetime.notAfter));
+    }
+  }
+  return minExpiry;
+}
+
+function listUsableDeploymentAdminsInCoreTx(
+  coreTx: StorageReadTx,
+  serverMode: boolean,
+  now: Date
+): readonly { readonly userId: string; readonly personalWorkspaceId: string }[] {
+  const rows = coreTx.all<{
+    readonly userId: string;
+    readonly kind: string;
+    readonly personalWorkspaceId: string;
+  }>(
+    `SELECT u.id AS userId, u.kind, u.personal_workspace_id AS personalWorkspaceId
+     FROM users u
+     JOIN workspace_registry w ON w.workspace_id = u.personal_workspace_id
+     WHERE u.status = 'active'
+       AND u.kind IN ('local', 'human')
+       AND w.status = 'active'
+       AND w.lifecycle_state = 'active'
+       AND w.owner_user_id = u.id`
+  );
+  return rows
+    .filter(
+      (row) =>
+        (!serverMode && row.kind === 'local') ||
+        resolveSessionDeploymentAdminTokenIdInTx(coreTx, row.userId, now) !== null
+    )
+    .map(({ userId, personalWorkspaceId }) => ({ userId, personalWorkspaceId }));
+}
+
+function verifyAffectedWorkspaceViewsInTx(
+  coreTx: StorageReadTx,
+  workspaceViews: ReadonlyMap<string, StorageReadTx> | undefined,
+  requirements: readonly PolicyWorkspaceRequirement[] | undefined
+): void {
+  if (!requirements || requirements.length === 0) return;
+  for (const req of requirements) {
+    const registry = coreTx.get<{
+      readonly status: string;
+      readonly lifecycleState: string;
+      readonly generation: number | null;
+      readonly revision: number;
+    }>(
+      `SELECT status, lifecycle_state AS lifecycleState, active_db_generation AS generation, revision
+       FROM workspace_registry
+       WHERE workspace_id = ?`,
+      req.workspaceId
+    );
+    if (
+      !registry ||
+      registry.status !== 'active' ||
+      registry.lifecycleState !== 'active' ||
+      registry.generation === null
+    ) {
+      throw new StorageOperationRefusalError('stale', {
+        owner: 'Policy',
+        check: 'affected-workspace-state',
+        stage: 'load',
+      });
+    }
+    if (req.expectedGeneration !== undefined && registry.generation !== req.expectedGeneration) {
+      throw new StorageOperationRefusalError('stale', {
+        owner: 'Policy',
+        check: 'affected-workspace-generation',
+        stage: 'load',
+      });
+    }
+    if (
+      req.expectedRegistryRevision !== undefined &&
+      registry.revision !== req.expectedRegistryRevision
+    ) {
+      throw new StorageOperationRefusalError('stale', {
+        owner: 'Policy',
+        check: 'affected-workspace-revision',
+        stage: 'load',
+      });
+    }
+    const wsTx = workspaceViews?.get(req.workspaceId);
+    if (!wsTx) {
+      throw new StorageOperationRefusalError('unavailable', {
+        owner: 'Policy',
+        check: 'affected-workspace-view',
+        stage: 'load',
+      });
+    }
+    if (req.requireActiveMembers) {
+      for (const member of req.requireActiveMembers) {
+        const row = wsTx.get<{
+          readonly status: string;
+          readonly membershipId: string;
+          readonly revision: number;
+        }>(
+          `SELECT status, membership_id AS membershipId, revision
+           FROM workspace_members
+           WHERE workspace_id = ? AND user_id = ?`,
+          req.workspaceId,
+          member.userId
+        );
+        if (
+          !row ||
+          row.status !== 'active' ||
+          (member.membershipId !== undefined && row.membershipId !== member.membershipId) ||
+          (member.revision !== undefined && row.revision !== member.revision)
+        ) {
+          throw new StorageOperationRefusalError('conflict', {
+            owner: 'Policy',
+            check: 'affected-workspace-membership',
+            stage: 'load',
+          });
+        }
+      }
+    }
+    if (req.requireMcpBindings) {
+      for (const binding of req.requireMcpBindings) {
+        const row = wsTx.get<{ readonly contentDigest: string }>(
+          `SELECT content_digest AS contentDigest
+           FROM mcp_tool_schema_snapshots
+           WHERE workspace_id = ? AND catalog_entry_id = ?
+           ORDER BY captured_at DESC, snapshot_id DESC
+           LIMIT 1`,
+          req.workspaceId,
+          binding.catalogEntryId
+        );
+        if (!row || row.contentDigest !== binding.expectedContentDigest) {
+          throw new StorageOperationRefusalError('conflict', {
+            owner: 'Policy',
+            check: 'affected-workspace-binding',
+            stage: 'load',
+          });
+        }
+      }
+    }
+  }
+}
+
+function policyDecisionBinding(
+  payload: PolicyWriteAdmitInput,
+  authorizationRevision: string
+): PolicyDecisionBinding {
+  return {
+    decisionId: payload.decisionId,
+    action: 'workspace.configure',
+    operation: 'policy.write',
+    humanUserId: payload.actor.userId,
+    enforcementPoint: 'policy.write@decide',
+    authorizationRevision,
+    requestId: payload.requestId,
+    threadId: payload.threadId,
+    turnId: payload.turnId,
+    candidateArtifactId: payload.candidateArtifactId,
+    proposalDigest: payload.proposalDigest,
+    baseRevision: payload.baseRevision,
+    proposedRevision: payload.proposedRevision,
+    reviewedGeneration: payload.expectedReviewedGeneration,
+  };
+}
+
+// Authority reads and answer projection can take us across the boundary.
+// Only the synchronous commit may follow a successful final check.
+function requireCurrentAuthority(expiresAtMs: number | null): void {
+  if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+    throw new StorageOperationRefusalError('session_invalid', {
+      owner: 'Policy',
+      check: 'policy-authority-expired',
+      stage: 'authorize',
+    });
+  }
+}
+
+export function verifyStoredDecisionBinding(
+  decision: StoredPermissionDecisionRecord,
+  expected: PolicyDecisionBinding
+): void {
+  const subject =
+    decision.subjectSummary && typeof decision.subjectSummary === 'object'
+      ? (decision.subjectSummary as {
+          readonly principal?: { readonly kind?: unknown; readonly id?: unknown };
+          readonly responsibleHumanId?: unknown;
+        })
+      : null;
+  const resource =
+    decision.resourceSummary && typeof decision.resourceSummary === 'object'
+      ? (decision.resourceSummary as {
+          readonly kind?: unknown;
+          readonly policyRevision?: unknown;
+          readonly candidateArtifactId?: unknown;
+        })
+      : null;
+  const context =
+    decision.contextSummary && typeof decision.contextSummary === 'object'
+      ? (decision.contextSummary as {
+          readonly operation?: unknown;
+          readonly requestId?: unknown;
+          readonly threadId?: unknown;
+          readonly turnId?: unknown;
+        })
+      : null;
+  const mediation = decision.mediation;
+  const matches =
+    decision.decisionId === expected.decisionId &&
+    decision.ownerScope === 'server' &&
+    decision.action === expected.action &&
+    decision.result === 'allow' &&
+    decision.policySnapshotId === expected.baseRevision &&
+    decision.enforcementPoint === expected.enforcementPoint &&
+    subject?.principal?.kind === 'human' &&
+    subject?.principal?.id === expected.humanUserId &&
+    subject?.responsibleHumanId === expected.humanUserId &&
+    resource?.kind === 'policy' &&
+    resource?.policyRevision === expected.proposedRevision &&
+    resource?.candidateArtifactId === expected.candidateArtifactId &&
+    context?.operation === expected.operation &&
+    context?.requestId === expected.requestId &&
+    context?.threadId === expected.threadId &&
+    context?.turnId === expected.turnId &&
+    mediation?.operation === expected.operation &&
+    mediation?.proposalDigest === expected.proposalDigest &&
+    mediation?.authorizationRevision === expected.authorizationRevision &&
+    mediation?.subject.principal.kind === 'human' &&
+    mediation?.subject.principal.id === expected.humanUserId;
+  if (!matches) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'policy-decision-binding',
+      stage: 'load',
+    });
+  }
+}
+
+function verifyPolicyActorAndKernelInTx(
+  coreTx: StorageReadTx,
+  input: {
+    readonly actor: StoragePolicyActor;
+    readonly serverMode: boolean;
+    readonly loadedPolicyDocument: PolicyDocumentV1;
+    readonly proposedDocument?: PolicyDocumentV1 | undefined;
+    readonly admittedDecisions: readonly StoredPermissionDecisionRecord[];
+    readonly nowMs: number;
+  }
+) {
+  const runtimeActor = toRuntimeActor(input.actor);
+  const now = new Date(input.nowMs);
+  const loadedDocument = PolicyDocumentV1Schema.parse(input.loadedPolicyDocument);
+  const hasActiveLoaded = loadedDocument.statements.some((s) => s.state !== 'inactive');
+  if (hasActiveLoaded) {
+    const loadedRevision = compiledPolicyDigest(loadedDocument);
+    const admitted = input.admittedDecisions.some((decision) => {
+      const summary = decision.resourceSummary;
+      return (
+        summary !== null &&
+        typeof summary === 'object' &&
+        'policyRevision' in summary &&
+        (summary as { policyRevision?: unknown }).policyRevision === loadedRevision
+      );
+    });
+    if (!admitted) {
+      throw new StorageOperationRefusalError('unavailable', {
+        owner: 'Policy',
+        check: 'policy-loaded-unadmitted',
+        stage: 'load',
+      });
+    }
+  }
+
+  let kernel: ReturnType<typeof evaluateCoreAuthorizationInTx>;
+  try {
+    kernel = evaluateCoreAuthorizationInTx(
+      coreTx,
+      runtimeActor,
+      { kind: 'server' },
+      'workspace.configure',
+      true,
+      now,
+      loadedDocument
+    );
+  } catch (error) {
+    if (error instanceof DeploymentAdminRequiredError) {
+      throw new StorageOperationRefusalError(
+        'deployment_admin_required',
+        {
+          owner: 'Policy',
+          check: 'policy-admin-authority',
+          stage: 'authorize',
+        },
+        { cause: error }
+      );
+    }
+    throw error;
+  }
+
+  const expiresAtMs = computeAuthorityExpiresAtMsInTx(coreTx, runtimeActor, loadedDocument, now);
+  if (kernel.effect !== 'allow') {
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Policy',
+      check: 'policy-kernel-decision',
+      stage: 'authorize',
+    });
+  }
+
+  if (input.proposedDocument?.statements.some(isServerUserProhibitionStatement)) {
+    const usableAdmins = listUsableDeploymentAdminsInCoreTx(coreTx, input.serverMode, now);
+    const serverPolicy = { document: input.proposedDocument, now: input.nowMs };
+    if (!usableAdmins.some((admin) => canPersonChangePolicy({ ...admin, serverPolicy }))) {
+      throw new StorageOperationRefusalError('policy_no_administrator_left', {
+        owner: 'Policy',
+        check: 'policy-usable-admins',
+        stage: 'authorize',
+      });
+    }
+  }
+
+  const adminTokenId =
+    runtimeActor.kind === 'local'
+      ? null
+      : runtimeActor.kind === 'session'
+        ? resolveSessionDeploymentAdminTokenIdInTx(coreTx, runtimeActor.userId, now)
+        : (runtimeActor.tokenId ?? null);
+  const administrator = { tokenId: adminTokenId, userId: runtimeActor.userId };
+  const authorizationRevision = policyDigest({
+    administrator,
+    credentialKind: runtimeActor.kind,
+    operation: 'workspace.configure',
+    kernel,
+  });
+
+  return { kernel, administrator, authorizationRevision, expiresAtMs };
+}
+
+/**
+ * Synchronous Policy decision invoked by History operations at admission and before SQLite accepts the version.
+ */
+export function evaluatePolicyHistoryGuardInTx(
+  ctx: StorageReadContext,
+  historyWorkspaceId: string,
+  guard: PolicyHistoryGuard
+): { readonly expiresAtMs: number | null; readonly reviewedGeneration: string } {
+  const coreTx = ctx.coreTx;
+  if (!coreTx) {
+    throw new StorageOperationRefusalError('unavailable', {
+      owner: 'Policy',
+      check: 'history-core-view',
+      stage: 'authorize',
+    });
+  }
+  const home = coreTx.get<{
+    readonly personalWorkspaceId: string | null;
+    readonly status: string;
+    readonly lifecycleState: string;
+    readonly ownerUserId: string;
+  }>(
+    `SELECT u.personal_workspace_id AS personalWorkspaceId,
+            w.status AS status,
+            w.lifecycle_state AS lifecycleState,
+            w.owner_user_id AS ownerUserId
+     FROM users u
+     JOIN workspace_registry w ON w.workspace_id = ?
+     WHERE u.id = ? AND u.status = 'active'`,
+    historyWorkspaceId,
+    guard.actor.userId
+  );
+  if (
+    !home ||
+    home.personalWorkspaceId !== historyWorkspaceId ||
+    home.ownerUserId !== guard.actor.userId ||
+    home.status !== 'active' ||
+    home.lifecycleState !== 'active'
+  ) {
+    throw new StorageOperationRefusalError('deployment_admin_required', {
+      owner: 'Policy',
+      check: 'history-personal-home',
+      stage: 'authorize',
+    });
+  }
+  if (!PolicyDigestV1Schema.safeParse(guard.expectedReviewedGeneration).success) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'history-reviewed-generation-missing',
+      stage: 'authorize',
+    });
+  }
+  const gen = computePolicyReviewedGenerationInTx(coreTx);
+  if (gen.reviewedGeneration !== guard.expectedReviewedGeneration) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'history-reviewed-generation',
+      stage: 'authorize',
+    });
+  }
+  verifyAffectedWorkspaceViewsInTx(coreTx, ctx.workspaceViews, guard.affectedWorkspaces);
+  const { expiresAtMs } = verifyPolicyActorAndKernelInTx(coreTx, {
+    actor: guard.actor,
+    serverMode: guard.serverMode,
+    loadedPolicyDocument: guard.loadedPolicyDocument,
+    admittedDecisions: gen.decisions,
+    nowMs: Date.now(),
+  });
+  requireCurrentAuthority(expiresAtMs);
+  return { expiresAtMs, reviewedGeneration: gen.reviewedGeneration };
+}
 
 function threadIdOfSubject(subject: unknown): string | null {
   if (!subject || typeof subject !== 'object') return null;
@@ -1466,9 +2147,197 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
       );
     },
   },
+
+  reviewedGenerationRead: {
+    kind: 'read',
+    op: 'policy.reviewed-generation.read',
+    families: ['core'],
+    validateInput: (payload: unknown) => z.strictObject({}).parse(payload),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: undefined }),
+    validateOutput: (value: unknown) => ReviewedGenerationResultSchema.parse(value),
+    handler: (ctx: StorageReadContext) => {
+      const { reviewedGeneration, decisionIds } = computePolicyReviewedGenerationInTx(ctx.tx);
+      return { reviewedGeneration, count: decisionIds.length };
+    },
+  },
+
+  policyWriteAdmit: {
+    kind: 'write',
+    op: 'policy.policy-write.admit',
+    families: ['core'],
+    readsWorkspacesOf: (payload: PolicyWriteAdmitInput) => payload.affectedWorkspaces ?? [],
+    validateInput: (payload: unknown): PolicyWriteAdmitInput => {
+      const parsed = PolicyWriteAdmitInputSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new StorageOperationRefusalError(
+          'invalid_request',
+          { owner: 'Policy', check: 'policy-write-admit-input', stage: 'validate' },
+          { cause: parsed.error }
+        );
+      }
+      return parsed.data;
+    },
+    bindSubject: () => 'core',
+    authorize: (_ctx: StorageReadContext, _payload: PolicyWriteAdmitInput) => ({
+      allowed: true as const,
+      grant: undefined,
+    }),
+    validateOutput: (value: unknown) => PolicyWriteAdmitResultSchema.parse(value),
+    answer: {
+      requested: (_ctx: StorageReadContext, payload: PolicyWriteAdmitInput) => payload.decisionId,
+      key: (result: PolicyWriteAdmitResult) => result.decisionId,
+    },
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, payload: PolicyWriteAdmitInput): PolicyWriteAdmitResult => {
+      const gen = computePolicyReviewedGenerationInTx(ctx.readTx);
+      if (gen.reviewedGeneration !== payload.expectedReviewedGeneration) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Policy',
+          check: 'policy-reviewed-generation',
+          stage: 'apply',
+        });
+      }
+      verifyAffectedWorkspaceViewsInTx(ctx.readTx, ctx.workspaceViews, payload.affectedWorkspaces);
+      const nowMs = Date.now();
+      const { kernel, authorizationRevision, expiresAtMs } = verifyPolicyActorAndKernelInTx(
+        ctx.readTx,
+        {
+          actor: payload.actor,
+          serverMode: payload.serverMode,
+          loadedPolicyDocument: payload.loadedPolicyDocument,
+          proposedDocument: payload.proposedDocument,
+          admittedDecisions: gen.decisions,
+          nowMs,
+        }
+      );
+      requireCurrentAuthority(expiresAtMs);
+      const subject = {
+        principal: { kind: 'human' as const, id: payload.actor.userId },
+        onBehalfOf: null,
+        actor: { kind: 'user' as const, id: payload.actor.userId },
+        process: null,
+        credentialKind: payload.actor.kind,
+        responsibleHumanId: payload.actor.userId,
+      };
+      const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel));
+      recordProductPermissionDecisionInTx(ctx.tx, {
+        ownerScope: 'server',
+        workspaceId: null,
+        decision: {
+          decisionId: payload.decisionId,
+          action: 'workspace.configure',
+          result: kernel.effect,
+          reasonCode: kernel.effect === 'allow' ? 'granted' : 'not_granted',
+          policyEngineVersion: 'nanocore-policy:v1',
+          policySnapshotId: payload.baseRevision,
+          subjectSummary: {
+            principal: subject.principal,
+            responsibleHumanId: subject.responsibleHumanId,
+          },
+          resourceSummary: {
+            kind: 'policy',
+            policyRevision: payload.proposedRevision,
+            candidateArtifactId: payload.candidateArtifactId,
+          },
+          contextSummary: {
+            operation: 'policy.write',
+            requestId: payload.requestId,
+            threadId: payload.threadId,
+            turnId: payload.turnId,
+          },
+          enforcementPoint: 'policy.write@decide',
+          ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
+          mediation: {
+            operation: 'policy.write',
+            stage: 'decide',
+            proposalDigest: payload.proposalDigest,
+            authorizationRevision,
+            subject,
+            role: 'final',
+            kernel: { effect: kernel.effect, reason: kernel.reasons[0]?.code ?? 'not_granted' },
+            invocations: [],
+            consumedStatements: [],
+          },
+          auditActor: subject.actor,
+          now: new Date(nowMs).toISOString(),
+        },
+      });
+      const approval = {
+        proposalDigest: payload.proposalDigest,
+        policyRevision: payload.baseRevision,
+        authorizationRevision,
+      };
+      return {
+        decisionId: payload.decisionId,
+        approval,
+        binding: policyDecisionBinding(payload, authorizationRevision),
+        reviewedGeneration: gen.reviewedGeneration,
+        expiresAtMs,
+      };
+    },
+    beforeCommit: (ctx: StorageReadContext, payload: PolicyWriteAdmitInput) => {
+      const gen = computePolicyReviewedGenerationInTx(ctx.tx, {
+        excludeDecisionId: payload.decisionId,
+      });
+      if (!gen.excludedDecision || gen.reviewedGeneration !== payload.expectedReviewedGeneration) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Policy',
+          check: 'policy-reviewed-generation-commit',
+          stage: 'commit',
+        });
+      }
+      verifyAffectedWorkspaceViewsInTx(ctx.tx, ctx.workspaceViews, payload.affectedWorkspaces);
+      const { authorizationRevision, expiresAtMs } = verifyPolicyActorAndKernelInTx(ctx.tx, {
+        actor: payload.actor,
+        serverMode: payload.serverMode,
+        loadedPolicyDocument: payload.loadedPolicyDocument,
+        proposedDocument: payload.proposedDocument,
+        admittedDecisions: gen.decisions,
+        nowMs: Date.now(),
+      });
+      verifyStoredDecisionBinding(
+        gen.excludedDecision,
+        policyDecisionBinding(payload, authorizationRevision)
+      );
+      requireCurrentAuthority(expiresAtMs);
+    },
+  },
 });
 
 const ops = policyStorageOperations.ops;
+
+/** Reads the current Policy reviewed generation `G(Q)` from Core off-Main. */
+export async function readPolicyReviewedGenerationOffMain(
+  dataRoot: string,
+  options?: { readonly signal?: AbortSignal | undefined }
+): Promise<{ readonly reviewedGeneration: string; readonly count: number }> {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    ops.reviewedGenerationRead,
+    {},
+    { signal: options?.signal }
+  );
+}
+
+/**
+ * Records a decision and its Audit in Core. This does not activate a Policy revision.
+ */
+export async function admitPolicyWriteOffMain(
+  dataRoot: string,
+  input: PolicyWriteAdmitInput,
+  options?: {
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<PolicyWriteAdmitResult> {
+  const client = getCoreStorageClient(dataRoot);
+  return (
+    await client.write(coreTarget(dataRoot), ops.policyWriteAdmit, input, {
+      signal: options?.signal,
+      failOnFrozen: true,
+    })
+  ).value;
+}
 
 /** Records one permission decision + linked audit atomically off-Main. */
 export async function recordPermissionDecisionOffMain(

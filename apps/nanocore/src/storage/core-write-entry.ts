@@ -71,6 +71,7 @@ export type StorageDbTarget<TScope extends StorageScope = StorageScope> = TScope
 
 /** Per-call options for `CoreStorageClient.write`. */
 export interface CoreStorageWriteOptions {
+  readonly failOnFrozen?: boolean | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -259,15 +260,11 @@ export class CoreStorageClient {
     if (!(operation.families as readonly StorageScope[]).includes(target.scope)) {
       throw new ControlStoreWorkerError('invalid-request', 'not-committed');
     }
-    const reply = await this.dispatch(
-      target,
-      {
-        kind: 'write',
-        op: operation.op,
-        payload,
-      },
-      options
-    );
+    const submit = () =>
+      this.dispatch(target, { kind: 'write', op: operation.op, payload }, options);
+    const reply = operation.joinsBackupPause
+      ? await this.asFileWriter(submit, options.signal)
+      : await submit();
     return {
       replayed: reply.replayed === true,
       value: reply.value as SyncValue<TResult>,
@@ -443,12 +440,7 @@ export class CoreStorageClient {
     const mayEnter = () => this.isWorkspaceOpen(workspaceId) || !hasRemainingTime(deadline);
     // The last look and the entry are one step, so no freeze can begin between them.
     while (!mayEnter()) await this.waitUntil(mayEnter, deadline, options.signal);
-    const leave = this.enterWorkspace(workspaceId);
-    try {
-      return await change();
-    } finally {
-      leave();
-    }
+    return this.runCounted(this.enterWorkspace(workspaceId), change);
   }
 
   private isWorkspaceOpen(workspaceId: string): boolean {
@@ -461,12 +453,15 @@ export class CoreStorageClient {
    * copy of the whole deployment holds all of it or nothing. The work waits to begin while such a copy
    * is made. Work that is part of counted work does not wait, because the copy waits for it.
    */
-  async asFileWriter<T>(fn: () => Promise<T>): Promise<T> {
+  async asFileWriter<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const deadline = this.resolveSubmissionDeadline(undefined);
     // The last look at the pauses and the entry are one step, so no copy can begin between them.
     while (this.pauses > 0 && !this.isInFileWriter())
-      await this.waitUntil(() => this.pauses === 0, deadline, undefined);
-    const leave = this.enter(FILE_WRITERS);
+      await this.waitUntil(() => this.pauses === 0, deadline, signal);
+    return this.runCounted(this.enter(FILE_WRITERS), fn);
+  }
+
+  private async runCounted<T>(leave: () => void, fn: () => Promise<T>): Promise<T> {
     const work = { client: this, isOver: false };
     try {
       return await fileWriter.run(work, fn);
@@ -562,12 +557,12 @@ export class CoreStorageClient {
     if (this.activeWorker === slot) {
       this.activeWorker = undefined;
     }
-    this.settleWorkerPending(slot.pending);
     try {
       await slot.worker.terminate();
     } catch {
       // Ignore already-terminated worker.
     }
+    this.settleWorkerPending(slot.pending);
     if (shutdownError !== undefined) {
       throw shutdownError;
     }
@@ -618,7 +613,7 @@ export class CoreStorageClient {
           readonly payload: unknown;
           readonly replayOnly?: true | undefined;
         },
-    options: CoreStorageReadOptions
+    options: CoreStorageReadOptions & Pick<CoreStorageWriteOptions, 'failOnFrozen'>
   ): Promise<Extract<StorageWorkerReply, { ok: true }>> {
     assertValidTarget(target);
     const deadline = this.resolveSubmissionDeadline(options.timeoutMs);
@@ -648,7 +643,12 @@ export class CoreStorageClient {
           }
         );
       } catch (error) {
-        if (!(error instanceof ControlStoreWorkerError) || error.code !== 'frozen') throw error;
+        if (
+          options.failOnFrozen ||
+          !(error instanceof ControlStoreWorkerError) ||
+          error.code !== 'frozen'
+        )
+          throw error;
         if (this.holds.size > 0)
           await this.waitFor(Promise.race(this.holds.values()), deadline, options.signal);
       }
@@ -857,21 +857,27 @@ export class CoreStorageClient {
 
     return new Promise((resolvePromise, rejectPromise) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const onPostDispatchAbort = () => {
-        const entry = slot.pending.get(request.id);
-        if (!entry) return;
-        slot.pending.delete(request.id);
-        entry.cleanup();
-        entry.reject(
-          new ControlStoreWorkerError('unavailable', options.mutating ? 'unknown' : 'not-committed')
-        );
-      };
-      const cleanup = () => {
+      // A cancelled caller stops waiting. A posted mutation still belongs to the backup
+      // drain until its actual reply or the end of this worker.
+      const leave =
+        options.mutating && this.isInFileWriter() ? this.enter(FILE_WRITERS) : undefined;
+      const stopWaiting = () => {
         cancelMonotonicTimer(timer);
         timer = undefined;
         options.signal?.removeEventListener('abort', onPostDispatchAbort);
       };
-
+      const onPostDispatchAbort = () => {
+        if (!slot.pending.has(request.id)) return;
+        if (!leave) slot.pending.delete(request.id);
+        stopWaiting();
+        rejectPromise(
+          new ControlStoreWorkerError('unavailable', options.mutating ? 'unknown' : 'not-committed')
+        );
+      };
+      const cleanup = () => {
+        stopWaiting();
+        leave?.();
+      };
       slot.pending.set(request.id, {
         kind: request.kind,
         mutating: options.mutating,
@@ -911,8 +917,8 @@ export class CoreStorageClient {
         }
         const entry = slot.pending.get(request.id);
         if (!entry) return;
-        slot.pending.delete(request.id);
-        entry.cleanup();
+        if (!leave) slot.pending.delete(request.id);
+        stopWaiting();
         entry.reject(
           new ControlStoreWorkerError(
             options.mutating ? 'unavailable' : 'busy',
