@@ -91,9 +91,10 @@ export async function readWorkerSupply(
   const person = selectorForSchedulerAdmission(run.authority);
   const authors = policyAuthorFacts(owner, workspaceId);
   const goal = await getCoreStorageClient(dataRoot).read(
-    await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
     goalTaskOperations.ops.scope,
-    { workspaceId, threadId: turn.threadId, turnId: turn.id, caller: CORE_CALLER }
+    { workspaceId, threadId: turn.threadId, turnId: turn.id, caller: CORE_CALLER },
+    { signal }
   );
   const may = await withWorkerWorkspaceMembership(
     { dataRoot },

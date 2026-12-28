@@ -13,8 +13,10 @@ import {
 import { afterEach, expect, it } from 'vitest';
 import { z } from 'zod';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
@@ -22,6 +24,7 @@ import {
   readNanoHostDesiredObjectOffMain,
   readNanoHostDesiredSetOffMain,
 } from './nanohost-desired-objects-storage-ops.js';
+import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
 import { mutateNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
 import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
 
@@ -348,3 +351,72 @@ it.each(['lost before delivery', 'lost after delivery', 'caller stopped'] as con
     else expect(outcome).toMatchObject({ code: 'image_presence_cancelled_before_contact' });
   }
 );
+
+// A-FLT-95/96. A stop withdraws only this preparation's Run. A sent request still needs proof.
+for (const operation of ['image.acquire', 'image.inspect', 'storage.inspect'] as const) {
+  it.each(['unsent', 'queued'] as const)(
+    `withdraws %s Worker preparation for ${operation}`,
+    async (stage) => {
+      const { exchange, sync, read } = await setup();
+      const effects = createWorkerEnvironmentRuntimeEffects({
+        objectExchange: {
+          ...exchange,
+          runImageObject: async (request) => {
+            if (request.operation === 'image.presence') return { digest, presence: 'present' };
+            if (operation === 'image.inspect' && request.operation === 'image.acquire')
+              return { digest };
+            return exchange.runImageObject(request);
+          },
+        },
+      });
+      const requestId = 'preparation';
+      const id = workerEnvironmentEffectRequestId(requestId, operation);
+      const stop = new AbortController();
+      const common = { signal: stop.signal, authorize: () => true };
+      const running =
+        operation === 'storage.inspect'
+          ? effects.inspectStorage({
+              ...common,
+              commandRequestId: requestId,
+              preparationDeadline: deadlineFromTimeoutMs(60_000),
+              binding: {
+                storageRef: allocateEntityId('wst'),
+                attachmentGeneration: 1,
+                layoutDigest: digest,
+                scopeDigest: digest,
+                runtimeTargetId: targetId,
+              },
+            })
+          : effects.inspectImage({
+              ...common,
+              requestId,
+              targetId,
+              imageDigest: digest,
+              placement: { isCurrent: () => true },
+            });
+      void running.catch(() => {});
+      const kind = operation === 'storage.inspect' ? 'storage' : 'image';
+      const identity = { targetId, objectId: id, kind, forgottenAt: null };
+      await expect
+        .poll(() => read(id))
+        .toMatchObject({ ...identity, want: 'run', contactLevel: 0 });
+      const queued = stage === 'queued';
+      if (queued) {
+        expect(await sync()).toContainEqual(expect.objectContaining({ id, kind, want: 'run' }));
+        await sync({ id, kind, phase: 'queued', waitsFor: ['exec:aggregate'] });
+        expect(await read(id)).toMatchObject({ ...identity, want: 'run', contactLevel: 2 });
+      }
+      const reason = new Error('Preparation stopped');
+      stop.abort(reason);
+      await running.catch(() => {});
+      expect.soft((await read(id))?.want).toBe(queued ? 'absent' : 'forget');
+      await expect(running).rejects.toBe(reason);
+      expect(await read(id)).toMatchObject({
+        ...identity,
+        want: queued ? 'absent' : 'forget',
+        contactLevel: queued ? 2 : 0,
+        lastStatus: queued ? { phase: 'queued' } : null,
+      });
+    }
+  );
+}

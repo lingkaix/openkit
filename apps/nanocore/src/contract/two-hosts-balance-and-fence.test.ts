@@ -671,3 +671,55 @@ it.each(['unreadable', 'deadline', 'unknown', 'mismatch', 'unsupported'] as cons
   },
   120_000
 );
+
+// A-PRT-110/111. Only a Host that can take the pinned Turn can start its preparation.
+it.each(['full', 'offline'] as const)(
+  'lets younger work in the same Workspace use B while a pin waits on %s A',
+  async (state) => {
+    const { owner, workspaceId } = seed.team;
+    const { a, b, core, capacity } = await openPair();
+    await synchronized(a);
+    const first = await startTask(core, workspaceId, owner);
+    expect((await endOfTask(core, a, first, owner)).status).toBe('completed');
+    const release = Promise.withResolvers<void>();
+    try {
+      if (state === 'full') {
+        a.worker = async (turn) => {
+          await turn.start();
+          await release.promise;
+          await turn.finish(COMPLETED);
+        };
+        await workerTurn(a, await startTask(core, workspaceId, owner));
+        a.worker = completeTurn;
+      } else {
+        await a.disconnect();
+      }
+      await synchronized(b);
+      const expected = [
+        slot(additional, state === 'full', state === 'full' ? 1 : 0),
+        slot(primary, true, 0),
+      ];
+      await expect.poll(capacity, observation).toEqual(expected);
+      const before = a.imageRequests.length;
+      const prior = a.turns.length;
+      const pinned = await startTask(core, workspaceId, owner, first.threadId);
+      await expect
+        .poll(async () => (await readTask(core, pinned, owner)).startWait?.reason, observation)
+        .toBe(state === 'full' ? 'host_places_in_use' : 'no_host_connected');
+      const younger = await startTask(core, workspaceId, owner);
+      expect((await endOfTask(core, b, younger, owner)).status).toBe('completed');
+      expect(b.turns.map(({ lineage }) => lineage.turnId)).toEqual([younger.turnId]);
+      expect(a.imageRequests).toHaveLength(before);
+      expect(a.turns).toHaveLength(prior);
+      expect((await readTask(core, pinned, owner)).completedAt).toBeNull();
+      if (state === 'offline') await a.connect();
+      release.resolve();
+      expect((await endOfTask(core, a, pinned, owner)).status).toBe('completed');
+      expect(a.turns.slice(prior).map(({ lineage }) => lineage.turnId)).toEqual([pinned.turnId]);
+      expect(b.turns).toHaveLength(1);
+    } finally {
+      release.resolve();
+    }
+  },
+  120_000
+);

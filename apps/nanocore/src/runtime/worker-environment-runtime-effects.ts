@@ -24,6 +24,10 @@ import type {
   NanoHostObjectExchange,
 } from '../hosts/nanohost-object-exchange.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+} from '../storage/core-write-time.js';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
@@ -104,6 +108,7 @@ export interface WorkerEnvironmentStorageInspection {
 
 /** Admitted read-only inspection of one exact Core storage association. */
 export type WorkerStorageInspector = (input: {
+  readonly preparationDeadline?: AbsoluteMonotonicDeadline;
   readonly authorize: () => boolean | Promise<boolean>;
   readonly binding: Pick<
     WorkerStorageBinding,
@@ -129,12 +134,16 @@ export interface WorkerEnvironmentRuntimeEffects {
   }): Promise<PreparedWorkerEnvironmentImage>;
   /**
    * Makes a confirmed image usable on the current process of the Host and inspects it. It uses no
-   * registry, builds nothing and resolves no mutable reference. A Host that does not answer in time
-   * ends the wait and nothing else.
+   * registry, builds nothing and resolves no mutable reference. Expiry withdraws the outstanding
+   * preparation request without treating the Host as stopped.
    */
   inspectImage(input: {
     /** Only fresh Worker placement reads the local archive before acquisition. */
-    readonly placement?: { readonly isCurrent: () => boolean; readonly deadline?: AbortSignal };
+    readonly placement?: {
+      readonly isCurrent: () => boolean;
+      readonly deadline?: AbortSignal;
+      readonly allowance?: AbsoluteMonotonicDeadline;
+    };
     readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
@@ -305,6 +314,9 @@ export function createWorkerEnvironmentRuntimeEffects(
       }
       // Each process of the Host starts with an empty private Docker store. A reference that is only a
       // digest takes the image from what the Host keeps, and never from a registry.
+      const preparationDeadline = input.placement
+        ? (input.placement.allowance ?? deadlineFromTimeoutMs(imageAnswerMs))
+        : undefined;
       const late = input.placement?.deadline ?? AbortSignal.timeout(imageAnswerMs);
       const signal = input.signal ? AbortSignal.any([input.signal, late]) : late;
       const requireCurrent = () => {
@@ -318,6 +330,7 @@ export function createWorkerEnvironmentRuntimeEffects(
         const response = await dispatch
           .objectExchange!.runImageObject({
             ...request,
+            preparationDeadline,
             ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
             signal,
           })
@@ -406,6 +419,7 @@ export function createWorkerEnvironmentRuntimeEffects(
       const result = requireStorageInspection(
         await dispatch.objectExchange.runStorageObject({
           operation: 'storage.inspect',
+          preparationDeadline: input.preparationDeadline,
           objectId: requestId,
           ...(storageTargetId ? { targetId: storageTargetId } : {}),
           beforeDelivery: () => assertInspection,

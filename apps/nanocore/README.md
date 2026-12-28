@@ -55,7 +55,7 @@ Every App response carries the policy `script-src 'self'; object-src 'none'; bas
 
 For schedules in shared Threads, `src/runtime/automation-operations.ts` checks the starter's ordinary Turn rights and `src/runtime/automation-storage-ops.ts` checks who may change the definition. Run `pnpm --filter @openkit/nanocore exec vitest run src/contract/shared-schedules.test.ts` for the public operations, including Workspace restore.
 
-For setup without a connected Host, the order of shared Sandbox joins and the server-wide limit on waiting Turns, see [Worker placement](src/runtime/README.md#where-a-worker-works). The [placement tests](src/contract/workspace-fairness-and-nonblocking-placement.test.ts) cover Turns that yield during preparation, scheduled work and progress in another Workspace.
+For setup without a connected Host, the preparation deadline, the order of shared Sandbox joins and the server-wide limit on waiting Turns, see [Worker placement](src/runtime/README.md#where-a-worker-works). The [placement tests](src/contract/workspace-fairness-and-nonblocking-placement.test.ts) cover Turns that yield during preparation, scheduled work and progress in another Workspace.
 
 `attention.list` asks for Worker recovery when a start or close exceeds its current limit, loses its runner, or leaves an unconfirmed outcome. The [runtime guide](src/runtime/README.md) describes how Core handles an interrupted Turn.
 

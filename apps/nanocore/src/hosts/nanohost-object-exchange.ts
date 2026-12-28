@@ -276,6 +276,8 @@ export interface HostImageExecutionContext {
 
 /** Non-blocking request to durably admit one image object with a caller-chosen deterministic objectId. */
 export interface HostImageAdmitRequest {
+  /** Only unplaced Worker operations carry this local deadline and withdraw on interruption. */
+  readonly preparationDeadline?: AbsoluteMonotonicDeadline | undefined;
   readonly objectId: string;
   readonly targetId?: string | undefined;
   readonly operation: 'image.acquire' | 'image.build' | 'image.inspect' | 'image.presence';
@@ -412,6 +414,8 @@ export interface HostStorageVolumeTarget {
 
 /** Non-blocking request to durably admit one storage object (`storage.inspect` or `storage.purge`). */
 export interface HostStorageAdmitRequest {
+  /** Only unplaced Worker operations carry this local deadline and withdraw on interruption. */
+  readonly preparationDeadline?: AbsoluteMonotonicDeadline | undefined;
   readonly objectId: string;
   readonly targetId?: string | undefined;
   readonly operation: 'storage.inspect' | 'storage.purge';
@@ -423,7 +427,7 @@ export interface HostStorageAdmitRequest {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
+/** Synchronous admission and wait. Only interrupted Worker preparation requests withdrawal. */
 export type HostStorageRunRequest = HostStorageAdmitRequest;
 
 /** Streaming source for large non-secret file imports carried under a `transfer.import` object. */
@@ -824,7 +828,7 @@ export interface NanoHostObjectExchange {
   ): Promise<ObservedStoragePurgeProof | null>;
   /** Explicitly withdraws one storage object (`want = absent`). */
   withdrawStorageObject(objectId: string, targetId?: string): Promise<number>;
-  /** Synchronous helper composing `admitStorageObject` + status wait (never withdraws on wait failure). */
+  /** Synchronous admission and wait. Only interrupted Worker preparation requests withdrawal. */
   runStorageObject(request: HostStorageRunRequest): Promise<Record<string, unknown>>;
   /** Durably admits one transfer object (`reference.import`, `file.export`, `workspace.collect`; idempotent; never waits). */
   admitTransferObject(request: HostTransferAdmitRequest): Promise<HostObjectAdmitResult>;
@@ -1043,6 +1047,7 @@ export function createNanoHostObjectExchange(
    * replacement connection, never cross target boundaries, and stop on cancellation/expiry.
    */
   function freezeExchangeEntry(input?: {
+    readonly preparationDeadline?: AbsoluteMonotonicDeadline | undefined;
     readonly explicitTargetId?: string | undefined;
     readonly deliveryDeadlineUnixMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -1080,7 +1085,11 @@ export function createNanoHostObjectExchange(
       input?.deliveryDeadlineUnixMs !== undefined
         ? Math.max(0, input.deliveryDeadlineUnixMs - Date.now())
         : EXCHANGE_WRITE_TIMEOUT_MS;
-    const deadline = deadlineFromTimeoutMs(timeoutMs);
+    const local = deadlineFromTimeoutMs(timeoutMs);
+    const deadline =
+      input?.preparationDeadline && input.preparationDeadline.deadlineMs < local.deadlineMs
+        ? input.preparationDeadline
+        : local;
     return Object.freeze({
       readiness,
       targetId,
@@ -2635,7 +2644,11 @@ export function createNanoHostObjectExchange(
       ...(frozenExecution !== undefined ? { imageExecution: frozenExecution } : {}),
       ...(signal !== undefined ? { signal } : {}),
     };
-    const entry = freezeExchangeEntry({ explicitTargetId: request.targetId, signal });
+    const entry = freezeExchangeEntry({
+      explicitTargetId: request.targetId,
+      signal,
+      preparationDeadline: rawRequest.preparationDeadline,
+    });
 
     if (request.spec.operation === 'presence' || request.operation === 'image.presence') {
       if (
@@ -3089,9 +3102,37 @@ export function createNanoHostObjectExchange(
     }
   }
 
+  // Waiters are passive. Only the owner of this exact preparation may withdraw a live
+  // Run, including when cancellation raced its admission. Exposure still needs proof.
+  async function withdrawInterruptedPreparation(
+    request: HostImageObjectRequest | HostStorageRunRequest,
+    error: unknown
+  ): Promise<never> {
+    const { targetId, objectId, signal, spec } = request;
+    if (!request.preparationDeadline || !targetId || !signal?.aborted) throw error;
+    if (!(error instanceof NanoHostEffectNotEnqueuedError)) {
+      const record = await readDesiredObject(targetId, objectId);
+      const kind = request.operation === 'storage.inspect' ? 'storage' : 'image';
+      if (record?.want === 'run' && record.kind === kind && isDeepStrictEqual(record.spec, spec)) {
+        await advanceDesiredWant(targetId, objectId, 'absent');
+      }
+    }
+    throw signal.reason;
+  }
+
   async function runImageObject(request: HostImageObjectRequest): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
     if (request.operation === 'image.presence') return runArchivePresence(request);
+    if (request.operation === 'image.build' || request.settlementMeta || request.imageExecution)
+      return admitAndWaitForImage(request);
+    return admitAndWaitForImage(request).catch((error: unknown) =>
+      withdrawInterruptedPreparation(request, error)
+    );
+  }
+
+  async function admitAndWaitForImage(
+    request: HostImageObjectRequest
+  ): Promise<Record<string, unknown>> {
     const admitted = await admitImageObject(request);
     if (admitted.alreadySettled) {
       return { digest: admitted.alreadySettled.digest };
@@ -3901,6 +3942,7 @@ export function createNanoHostObjectExchange(
     const beforeDelivery = rawRequest.beforeDelivery;
     const entry = freezeExchangeEntry({
       explicitTargetId: frozen.targetId,
+      preparationDeadline: rawRequest.preparationDeadline,
       deliveryDeadlineUnixMs: frozen.deliveryDeadlineUnixMs,
       signal,
     });
@@ -4100,6 +4142,20 @@ export function createNanoHostObjectExchange(
     request: HostStorageRunRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
+    if (
+      request.operation !== 'storage.inspect' ||
+      request.retirementInspection ||
+      request.volumeTarget
+    )
+      return admitAndWaitForStorage(request);
+    return admitAndWaitForStorage(request).catch((error: unknown) =>
+      withdrawInterruptedPreparation(request, error)
+    );
+  }
+
+  async function admitAndWaitForStorage(
+    request: HostStorageRunRequest
+  ): Promise<Record<string, unknown>> {
     const admitted = await admitStorageObject(request);
     if (admitted.status) {
       if (admitted.status.phase === 'succeeded') {
