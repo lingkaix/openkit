@@ -2250,14 +2250,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'A1 Skill Closure',
     });
-    const imported = importWorkspaceSkill({
-      dataRoot,
-      workspaceId: skillWs.id,
-      activate: true,
-      displayName: 'Review Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T02:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    const { value: imported } = await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId: skillWs.id,
+        activate: true,
+        displayName: 'Review Skill',
+        expectedRevision: 0,
+      },
       tree: [
         {
           kind: 'file',
@@ -2268,6 +2270,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       ],
     });
+    const skillCatalog = await readWorkspaceCatalogOffMain(dataRoot, skillWs.id, admin);
+    expect(skillCatalog.skills.versions).toContainEqual(
+      expect.objectContaining({
+        entryId: imported.version.entryId,
+        digest: imported.version.digest,
+        contentState: 'retained',
+      })
+    );
     const digestHex = imported.version.digest.slice('sha256:'.length);
     const skillMdRel = `catalog/skill-snapshots/${imported.version.entryId}/${digestHex}/SKILL.md`;
     const skillMdAbs = join(dataRoot, 'workspaces', skillWs.id, ...skillMdRel.split('/'));
