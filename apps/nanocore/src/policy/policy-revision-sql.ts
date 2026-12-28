@@ -1579,7 +1579,11 @@ export function verifyPolicyRestoreProofInTx(
     try {
       event = readAuditEventRowV1(row);
     } catch (error) {
-      throw corruptPolicyError('policy-restore-audit-unreadable', error);
+      throw new StorageOperationRefusalError(
+        'recovery_required',
+        { owner: 'Policy', check: 'policy-restore-audit-unreadable', stage: 'validate' },
+        { cause: error }
+      );
     }
     if (event.subject?.kind !== 'user') throw corruptPolicyError('policy-restore-audit-subject');
     if (event.subject.id !== requestedBy) continue;
