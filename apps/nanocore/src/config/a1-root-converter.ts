@@ -103,7 +103,11 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from './config-kind-descriptors.js';
-import { type ConfigSqlHandle, parseStrictConfigJsonc } from './config-spine-contract.js';
+import {
+  type ConfigSqlHandle,
+  deriveConfigInitialRevisionId,
+  parseStrictConfigJsonc,
+} from './config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
@@ -2269,7 +2273,8 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
       );
     }
     const candWsDb = options.sqlRunner.resolveWorkspaceDbPath(options.candidateRoot, workspaceId);
-    if (!existsSync(candWsDb)) {
+    const candidateDbExisted = existsSync(candWsDb);
+    if (!candidateDbExisted) {
       copyFileSync(srcWsDb, candWsDb);
     }
 
@@ -2306,8 +2311,8 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         instanceId: 'default',
       };
 
-      // Guard BEFORE writing: refuse pre-existing conflicting settings head, revision history, or
-      // name without overwriting; retain only an exact matching interrupted admitted-import candidate.
+      // Guard BEFORE writing: validate candidate control_workspaces and read any pre-existing
+      // workspace.settings/default head/history before mutating either settings or name.
       const existingSettingsHead = readConfigHeadInTx(tx, workspaceSettingsKindDescriptor, key);
       const existingSettingsRevCount =
         tx.get<{ readonly count: number }>(
@@ -2316,50 +2321,95 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
           workspaceId
         )?.count ?? 0;
 
+      const controlRow = tx.get<{
+        readonly id: string;
+        readonly schemaVersion: unknown;
+        readonly record_json: string;
+      }>(
+        `SELECT id, schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?`,
+        workspaceId
+      );
+      if (!controlRow || controlRow.id !== workspaceId) {
+        throw new OperationError(
+          'recovery_required',
+          `Workspace ${workspaceId} control_workspaces row is missing or mismatched during conversion.`,
+          409
+        );
+      }
+      let parsedExistingControl: ReturnType<typeof StoredWorkspaceV1Schema.parse>;
+      try {
+        parsedExistingControl = readRetainedV1(controlRow, () =>
+          StoredWorkspaceV1Schema.parse(JSON.parse(controlRow.record_json))
+        );
+      } catch (cause) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} has corrupt control_workspaces during stopped conversion.`,
+          409,
+          { cause }
+        );
+      }
+      if (parsedExistingControl.id !== workspaceId) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} control_workspaces record id ${parsedExistingControl.id} does not match expected owner.`,
+          409
+        );
+      }
+      // On a reused candidate database (or any database that already carries workspace.settings
+      // state), a conflicting pre-existing control_workspaces name must be refused before either
+      // branch initializes settings or writes the name. On a fresh pre-S2 source copy with zero
+      // settings state, workspace.jsonc is authoritative over any stale legacy row name.
+      if (
+        (candidateDbExisted || existingSettingsHead !== null || existingSettingsRevCount > 0) &&
+        parsedExistingControl.name !== undefined &&
+        parsedExistingControl.name.trim() !== sourceWorkspaceName
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Retained Workspace ${workspaceId} has conflicting pre-existing control_workspaces name; refusing to overwrite.`,
+          409
+        );
+      }
+
+      // Guard BEFORE writing: refuse pre-existing conflicting settings head or revision history
+      // without overwriting; accept only the sole matching initial admitted-import revision
+      // verified against the actual initializer (preserving its revision identity on resume).
       if (existingSettingsHead !== null || existingSettingsRevCount > 0) {
+        const expectedInitialRevisionId =
+          existingSettingsHead && existingSettingsHead.auditEventId.length > 0
+            ? deriveConfigInitialRevisionId({
+                key,
+                origin: 'admitted-import',
+                targetGeneration: deploymentId,
+                documentVersion: workspaceSettingsKindDescriptor.documentVersion,
+                documentDigest: expectedSettingsDigest,
+                auditEventId: existingSettingsHead.auditEventId,
+              })
+            : null;
         if (
           !existingSettingsHead ||
+          existingSettingsRevCount !== 1 ||
+          existingSettingsHead.predecessorId !== null ||
           existingSettingsHead.removed ||
+          existingSettingsHead.key.scopeKind !== key.scopeKind ||
+          existingSettingsHead.key.ownerId !== key.ownerId ||
+          existingSettingsHead.key.kind !== key.kind ||
+          existingSettingsHead.key.instanceId !== key.instanceId ||
           existingSettingsHead.origin !== 'admitted-import' ||
-          existingSettingsHead.documentDigest !== expectedSettingsDigest
+          existingSettingsHead.documentDigest !== expectedSettingsDigest ||
+          existingSettingsHead.documentVersion !==
+            workspaceSettingsKindDescriptor.documentVersion ||
+          existingSettingsHead.targetGeneration !== deploymentId ||
+          existingSettingsHead.proposer !== null ||
+          existingSettingsHead.decisionId !== null ||
+          existingSettingsHead.requestKey !== null ||
+          expectedInitialRevisionId === null ||
+          existingSettingsHead.revisionId !== expectedInitialRevisionId
         ) {
           throw new OperationError(
             'recovery_required',
             `Retained Workspace ${workspaceId} has pre-existing conflicting workspace.settings/default state; refusing to overwrite.`,
-            409
-          );
-        }
-        const controlRow = tx.get<{ readonly record_json: string }>(
-          `SELECT record_json FROM control_workspaces WHERE id = ?`,
-          workspaceId
-        );
-        if (!controlRow) {
-          throw new OperationError(
-            'recovery_required',
-            `Retained Workspace ${workspaceId} is missing control_workspaces alongside existing workspace.settings/default.`,
-            409
-          );
-        }
-        let parsedExistingControl: ReturnType<typeof StoredWorkspaceV1Schema.parse>;
-        try {
-          parsedExistingControl = readRetainedV1(JSON.parse(controlRow.record_json), (raw) =>
-            StoredWorkspaceV1Schema.parse(raw)
-          );
-        } catch (cause) {
-          throw new OperationError(
-            'recovery_required',
-            `Retained Workspace ${workspaceId} has corrupt control_workspaces alongside existing workspace.settings/default.`,
-            409,
-            { cause }
-          );
-        }
-        if (
-          parsedExistingControl.name !== undefined &&
-          parsedExistingControl.name.trim() !== sourceWorkspaceName
-        ) {
-          throw new OperationError(
-            'recovery_required',
-            `Retained Workspace ${workspaceId} has conflicting pre-existing control_workspaces name alongside workspace.settings/default; refusing to overwrite.`,
             409
           );
         }

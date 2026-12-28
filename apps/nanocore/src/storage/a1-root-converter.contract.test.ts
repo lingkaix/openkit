@@ -45,10 +45,14 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import {
+  type ConfigSqlHandle,
+  deriveConfigInitialRevisionId,
+} from '../config/config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
+  publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
 import { convertLightAppSqliteForA1 } from '../generative-kernel/app-database.js';
@@ -2880,5 +2884,333 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     expect(controlNameAfter).toBe('Conflicting Existing Name');
     expect(srcAfter).toEqual(srcBefore);
     expect(recAfter).toEqual(recBefore);
+  });
+
+  it('refuses surviving conflicting workspace.settings history and mismatched initializer generation while keeping matched sole initial import resumable (e44f618c)', () => {
+    const deploymentId = 'dep_0195f000-0000-7000-8000-000000000025';
+    const otherDeploymentId = 'dep_0195f000-0000-7000-8000-000000000026';
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: WS_TEAM_ID,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+    const matchingSettingsDoc = workspaceSettingsKindDescriptor.parseDocument(
+      { schemaVersion: 2, channels: 'off', agents: [], internalRoles: [], roots: [] },
+      wsKey
+    ).document;
+    const conflictingSettingsDoc = workspaceSettingsKindDescriptor.parseDocument(
+      {
+        schemaVersion: 2,
+        defaultAgentId: 'other-agent',
+        agents: [],
+        internalRoles: [],
+        roots: [],
+      },
+      wsKey
+    ).document;
+    const matchingDigest =
+      workspaceSettingsKindDescriptor.computeDocumentDigest(matchingSettingsDoc);
+    const conflictingDigest =
+      workspaceSettingsKindDescriptor.computeDocumentDigest(conflictingSettingsDoc);
+
+    const prepareCandidate = (label: string) => {
+      const src = makeDir(`s1-e44f-${label}-src-`);
+      const rec = makeDir(`s1-e44f-${label}-rec-`);
+      const cand = makeDir(`s1-e44f-${label}-cand-`);
+      seedBaselineRoots(src, rec, deploymentId);
+      const candWsDb = testSqlRunner.resolveWorkspaceDbPath(cand, WS_TEAM_ID);
+      mkdirSync(join(cand, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+      copyFileSync(testSqlRunner.resolveWorkspaceDbPath(src, WS_TEAM_ID), candWsDb);
+      return { src, rec, cand, candWsDb };
+    };
+
+    const countSettingsRevisions = (db: Database.Database): number =>
+      (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM config_revisions
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+          )
+          .get(WS_TEAM_ID) as { readonly count: number }
+      ).count;
+
+    // 1. Owner multi-revision publication history (initialize -> conflicting publish -> publish back to matching digest)
+    //    must be refused because history has >1 revision and non-initial head.
+    const pubCase = prepareCandidate('pub-history');
+    let pubHeadId = '';
+    const pubPrep = new Database(pubCase.candWsDb);
+    try {
+      ensureConfigSpineSchema(wrapDb(pubPrep), 'workspace');
+      const rev1 = initializeConfigRevisionInTx(wrapDb(pubPrep), workspaceSettingsKindDescriptor, {
+        key: wsKey,
+        origin: 'admitted-import',
+        document: matchingSettingsDoc,
+        auditEventId: 'aud_e44f_pub_init',
+        publishedAt: '2026-12-27T00:00:00.000Z',
+        targetGeneration: deploymentId,
+        reason: 'Initial import',
+      });
+      const rev2 = publishConfigRevisionInTx(wrapDb(pubPrep), workspaceSettingsKindDescriptor, {
+        key: wsKey,
+        expectedRevisionId: rev1.revisionId,
+        document: conflictingSettingsDoc,
+        proposer: { kind: 'user', id: USR_ALICE_ID },
+        reason: 'Conflicting live publication',
+        decisionId: 'pd_e44f_1',
+        auditEventId: 'aud_e44f_pub_2',
+        publishedAt: '2026-12-27T01:00:00.000Z',
+        targetGeneration: deploymentId,
+        requestKey: 'req-e44f-1',
+        inputHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+      }).revision;
+      pubHeadId = publishConfigRevisionInTx(wrapDb(pubPrep), workspaceSettingsKindDescriptor, {
+        key: wsKey,
+        expectedRevisionId: rev2.revisionId,
+        document: matchingSettingsDoc,
+        proposer: { kind: 'user', id: USR_ALICE_ID },
+        reason: 'Revert back to matching body',
+        decisionId: 'pd_e44f_2',
+        auditEventId: 'aud_e44f_pub_3',
+        publishedAt: '2026-12-27T02:00:00.000Z',
+        targetGeneration: deploymentId,
+        requestKey: 'req-e44f-2',
+        inputHash: 'sha256:2222222222222222222222222222222222222222222222222222222222222222',
+      }).revision.revisionId;
+    } finally {
+      pubPrep.close();
+    }
+    const pubSrcBefore = snapshotTreeDigests(pubCase.src);
+    const pubRecBefore = snapshotTreeDigests(pubCase.rec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: pubCase.src,
+        recoveryCopyRoot: pubCase.rec,
+        candidateRoot: pubCase.cand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_e44f_pub_conv',
+        convertedAt: '2026-12-28T14:27:00.000Z',
+      })
+    ).toThrow(/pre-existing conflicting workspace\.settings\/default/i);
+    expect(snapshotTreeDigests(pubCase.src)).toEqual(pubSrcBefore);
+    expect(snapshotTreeDigests(pubCase.rec)).toEqual(pubRecBefore);
+    const pubVerify = new Database(pubCase.candWsDb, { readonly: true });
+    try {
+      expect(
+        readConfigHeadInTx(wrapDb(pubVerify), workspaceSettingsKindDescriptor, wsKey)?.revisionId
+      ).toBe(pubHeadId);
+      expect(countSettingsRevisions(pubVerify)).toBe(3);
+      const rawControl = pubVerify
+        .prepare(`SELECT record_json FROM control_workspaces WHERE id = ?`)
+        .get(WS_TEAM_ID) as { readonly record_json: string };
+      expect(JSON.parse(rawControl.record_json).name).toBeUndefined();
+    } finally {
+      pubVerify.close();
+    }
+
+    // 2. Matching selected initial admitted-import head PLUS an extra unselected conflicting child
+    //    revision (valid under Workspace 0014 DDL) must be refused because revCount !== 1.
+    const orphanChildCase = prepareCandidate('unselected-child');
+    let orphanHeadId = '';
+    const orphanPrep = new Database(orphanChildCase.candWsDb);
+    try {
+      ensureConfigSpineSchema(wrapDb(orphanPrep), 'workspace');
+      const rev1 = initializeConfigRevisionInTx(
+        wrapDb(orphanPrep),
+        workspaceSettingsKindDescriptor,
+        {
+          key: wsKey,
+          origin: 'admitted-import',
+          document: matchingSettingsDoc,
+          auditEventId: 'aud_e44f_orphan_1',
+          publishedAt: '2026-12-27T00:00:00.000Z',
+          targetGeneration: deploymentId,
+          reason: 'Initial import',
+        }
+      );
+      orphanHeadId = rev1.revisionId;
+      const childRevId = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      orphanPrep
+        .prepare(
+          `INSERT INTO config_revisions (
+             scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+             document_digest, document_version, schema_version, origin,
+             proposer_kind, proposer_id, proposer_responsible_user_id, reason,
+             decision_id, audit_event_id, published_at, target_generation,
+             request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
+             removed, extensions_json
+           ) VALUES ('workspace', ?, 'workspace.settings', 'default', ?, ?, ?, ?, 1, 'publication',
+             NULL, NULL, NULL, 'Unselected conflicting child', NULL, 'aud_e44f_orphan_2',
+             '2026-12-27T01:00:00.000Z', ?, NULL, NULL, NULL, NULL, 0, NULL)`
+        )
+        .run(
+          WS_TEAM_ID,
+          childRevId,
+          rev1.revisionId,
+          conflictingDigest,
+          workspaceSettingsKindDescriptor.documentVersion,
+          deploymentId
+        );
+    } finally {
+      orphanPrep.close();
+    }
+    const orphanSrcBefore = snapshotTreeDigests(orphanChildCase.src);
+    const orphanRecBefore = snapshotTreeDigests(orphanChildCase.rec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: orphanChildCase.src,
+        recoveryCopyRoot: orphanChildCase.rec,
+        candidateRoot: orphanChildCase.cand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_e44f_orphan_conv',
+        convertedAt: '2026-12-28T14:28:00.000Z',
+      })
+    ).toThrow(/pre-existing conflicting workspace\.settings\/default/i);
+    expect(snapshotTreeDigests(orphanChildCase.src)).toEqual(orphanSrcBefore);
+    expect(snapshotTreeDigests(orphanChildCase.rec)).toEqual(orphanRecBefore);
+    const orphanVerify = new Database(orphanChildCase.candWsDb, { readonly: true });
+    try {
+      expect(
+        readConfigHeadInTx(wrapDb(orphanVerify), workspaceSettingsKindDescriptor, wsKey)?.revisionId
+      ).toBe(orphanHeadId);
+      expect(countSettingsRevisions(orphanVerify)).toBe(2);
+    } finally {
+      orphanVerify.close();
+    }
+
+    // 3. Multi-revision chain ending in origin='admitted-import' with matching digest and non-null
+    //    predecessor (valid under Workspace 0014 DDL) must be refused.
+    const chainCase = prepareCandidate('non-null-pred');
+    let chainHeadId = '';
+    const chainPrep = new Database(chainCase.candWsDb);
+    try {
+      ensureConfigSpineSchema(wrapDb(chainPrep), 'workspace');
+      const rev1 = initializeConfigRevisionInTx(
+        wrapDb(chainPrep),
+        workspaceSettingsKindDescriptor,
+        {
+          key: wsKey,
+          origin: 'admitted-import',
+          document: conflictingSettingsDoc,
+          auditEventId: 'aud_e44f_chain_1',
+          publishedAt: '2026-12-27T00:00:00.000Z',
+          targetGeneration: deploymentId,
+          reason: 'Conflicting initial import',
+        }
+      );
+      chainHeadId = deriveConfigInitialRevisionId({
+        key: wsKey,
+        origin: 'admitted-import',
+        targetGeneration: deploymentId,
+        documentVersion: workspaceSettingsKindDescriptor.documentVersion,
+        documentDigest: matchingDigest,
+        auditEventId: 'aud_e44f_chain_2',
+      });
+      chainPrep
+        .prepare(
+          `INSERT INTO config_revisions (
+             scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+             document_digest, document_version, schema_version, origin,
+             proposer_kind, proposer_id, proposer_responsible_user_id, reason,
+             decision_id, audit_event_id, published_at, target_generation,
+             request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
+             removed, extensions_json
+           ) VALUES ('workspace', ?, 'workspace.settings', 'default', ?, ?, ?, ?, 1, 'admitted-import',
+             NULL, NULL, NULL, 'Non-initial admitted-import', NULL, 'aud_e44f_chain_2',
+             '2026-12-27T01:00:00.000Z', ?, NULL, NULL, NULL, NULL, 0, NULL)`
+        )
+        .run(
+          WS_TEAM_ID,
+          chainHeadId,
+          rev1.revisionId,
+          matchingDigest,
+          workspaceSettingsKindDescriptor.documentVersion,
+          deploymentId
+        );
+      workspaceSettingsKindDescriptor.writeBodyInTx(
+        wrapDb(chainPrep),
+        wsKey,
+        chainHeadId,
+        matchingSettingsDoc
+      );
+      chainPrep
+        .prepare(
+          `UPDATE config_heads SET revision_id = ?
+           WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`
+        )
+        .run(chainHeadId, WS_TEAM_ID);
+    } finally {
+      chainPrep.close();
+    }
+    const chainSrcBefore = snapshotTreeDigests(chainCase.src);
+    const chainRecBefore = snapshotTreeDigests(chainCase.rec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: chainCase.src,
+        recoveryCopyRoot: chainCase.rec,
+        candidateRoot: chainCase.cand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_e44f_chain_conv',
+        convertedAt: '2026-12-28T14:29:00.000Z',
+      })
+    ).toThrow(/pre-existing conflicting workspace\.settings\/default/i);
+    expect(snapshotTreeDigests(chainCase.src)).toEqual(chainSrcBefore);
+    expect(snapshotTreeDigests(chainCase.rec)).toEqual(chainRecBefore);
+    const chainVerify = new Database(chainCase.candWsDb, { readonly: true });
+    try {
+      expect(
+        readConfigHeadInTx(wrapDb(chainVerify), workspaceSettingsKindDescriptor, wsKey)?.revisionId
+      ).toBe(chainHeadId);
+      expect(countSettingsRevisions(chainVerify)).toBe(2);
+    } finally {
+      chainVerify.close();
+    }
+
+    // 4. Sole initial admitted-import head initialized with a different targetGeneration must be refused.
+    const wrongGenCase = prepareCandidate('wrong-gen');
+    let wrongGenHeadId = '';
+    const wrongGenPrep = new Database(wrongGenCase.candWsDb);
+    try {
+      ensureConfigSpineSchema(wrapDb(wrongGenPrep), 'workspace');
+      wrongGenHeadId = initializeConfigRevisionInTx(
+        wrapDb(wrongGenPrep),
+        workspaceSettingsKindDescriptor,
+        {
+          key: wsKey,
+          origin: 'admitted-import',
+          document: matchingSettingsDoc,
+          auditEventId: 'aud_e44f_wronggen',
+          publishedAt: '2026-12-27T00:00:00.000Z',
+          targetGeneration: otherDeploymentId,
+          reason: 'Wrong generation import',
+        }
+      ).revisionId;
+    } finally {
+      wrongGenPrep.close();
+    }
+    const wrongGenSrcBefore = snapshotTreeDigests(wrongGenCase.src);
+    const wrongGenRecBefore = snapshotTreeDigests(wrongGenCase.rec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: wrongGenCase.src,
+        recoveryCopyRoot: wrongGenCase.rec,
+        candidateRoot: wrongGenCase.cand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_e44f_wronggen_conv',
+        convertedAt: '2026-12-28T14:30:00.000Z',
+      })
+    ).toThrow(/pre-existing conflicting workspace\.settings\/default/i);
+    expect(snapshotTreeDigests(wrongGenCase.src)).toEqual(wrongGenSrcBefore);
+    expect(snapshotTreeDigests(wrongGenCase.rec)).toEqual(wrongGenRecBefore);
+    const wrongGenVerify = new Database(wrongGenCase.candWsDb, { readonly: true });
+    try {
+      expect(
+        readConfigHeadInTx(wrapDb(wrongGenVerify), workspaceSettingsKindDescriptor, wsKey)
+          ?.revisionId
+      ).toBe(wrongGenHeadId);
+      expect(countSettingsRevisions(wrongGenVerify)).toBe(1);
+    } finally {
+      wrongGenVerify.close();
+    }
   });
 });
