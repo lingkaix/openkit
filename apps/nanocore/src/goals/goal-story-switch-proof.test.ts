@@ -581,9 +581,16 @@ describe('Goal living-board end-to-end Story switch proof', () => {
     );
 
     // --- STEP 4 + STEP 5 VERIFICATION: Send Card 1 back (request-changes) and continue SAME Thread ---
-    const card1Items = ok(await call('thread.items', { threadId: worker1.lineage.threadId }))
-      .items as Array<{ id: string; type: string }>;
-    const deliveryItem = card1Items.find((i) => i.type === 'assistant-message')!;
+    const deliveryItem = await eventually(
+      'Worker 1 delivery in card 1 Task Thread',
+      async () => {
+        if (toolErrors.length > 0) throw new Error(`Tool error: ${JSON.stringify(toolErrors)}`);
+        const card1Items = ok(await call('thread.items', { threadId: worker1.lineage.threadId }))
+          .items as Array<{ id: string; type: string }>;
+        return card1Items.find((i) => i.type === 'assistant-message');
+      },
+      host
+    );
     const card1Latest = ok(await call('goal.read', { threadId: goalThreadId, goalId })).cards.find(
       (c: { cardId: string }) => c.cardId === card1.cardId
     );
