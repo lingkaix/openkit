@@ -42,6 +42,7 @@ interface InProcessStack {
 
 let stack: InProcessStack | null = null;
 const recordedCalls: RecordedExternalCall[] = [];
+const recordedWriteBodies: string[] = [];
 
 function distUrl(relPath: string): string {
   return pathToFileURL(resolve(nanoCoreDist, relPath)).href;
@@ -403,6 +404,10 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
             apiVersion: request.headers.get('x-api-version'),
             tenant: request.headers.get('x-tenant'),
           });
+          if (request.method === 'POST') {
+            recordedWriteBodies.push(await request.text());
+            return Response.json({ id: 'tk_created_1' }, { status: 201 });
+          }
           return Response.json({ items: ['tk_101', 'tk_202'] }, { status: 200 });
         },
       },
@@ -696,7 +701,8 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await expect(
     actionsRegion.getByText('Author text claiming no side effects.', { exact: true })
   ).toBeVisible();
-  await expect(page.getByRole('switch', { name: /worker/i })).toHaveCount(0);
+  await expect(page.getByRole('switch', { name: 'People and their agents' })).toBeChecked();
+  await expect(page.getByRole('switch', { name: 'Workers' })).not.toBeChecked();
 
   // Digests, revisions, and exact schemas stay closed in Technical details until opened.
   await expect(page.getByText('Input schema (create_ticket)')).toHaveCount(0);
@@ -1658,4 +1664,337 @@ test.describe('Review and current state', () => {
       });
     }
   }
+});
+
+// A-SUP-4, A-PRT-58/60/103, A-POL-102/105. Steps 2-4 browser + CLI deciding journey.
+test('proves explicit Worker supply grants, Base Agent confirmation, phone write approval with exact values, single POST replay/conflict, and lost read reply unknown', async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  recordedCalls.length = 0;
+  recordedWriteBodies.length = 0;
+  stack = await startInProcessCoreAndWeb();
+  const page = await openOutsideSystems(browser, false);
+
+  // 1. Activate a secret-bearing connector for BOTH people and Workers explicitly:
+  //    proves two separate Server Vault grants with two distinct request IDs.
+  const entryId = 'ops-tracker-e2e';
+  const proposal = makeSecretProposal(entryId);
+  const grantRequestIds: string[] = [];
+  await page.route('**/api/app/operations/vault.server-mcp-grant-create', async (route) => {
+    const id = route.request().headers()['x-openkit-request-id'];
+    if (id) grantRequestIds.push(id);
+    await route.continue();
+  });
+
+  await page.getByLabel('Proposal JSON', { exact: true }).fill(JSON.stringify(proposal));
+  await page.getByRole('button', { name: 'Check proposal' }).click();
+  await expect(page.getByText(`What ${entryId} can read and change`)).toBeVisible();
+  await expect(page.getByRole('switch', { name: 'People and their agents' })).toBeChecked();
+  await expect(page.getByRole('switch', { name: 'Workers' })).not.toBeChecked();
+
+  await page.getByText('Workers', { exact: true }).click();
+  await expect(page.getByRole('switch', { name: 'Workers' })).toBeChecked();
+
+  const canarySecret = ['tok', 'workers', 'e2e', randomUUID().slice(0, 8)].join('_');
+  await page.getByText(/compared https:\/\/api\.example\.test/i).click();
+  await page.getByText(/confirmed each Action marked read/i).click();
+  await page.getByText(/I confirm each declared version header/i).click();
+  await page.getByLabel('Account label', { exact: true }).fill('team-workers');
+  await page.getByLabel('Connection field: tenant (required)', { exact: true }).fill('west');
+  await page.getByLabel('Secret value', { exact: true }).fill(canarySecret);
+  await page.getByRole('button', { name: 'Turn on outside system' }).click();
+
+  await expect(page.getByText('Outside system turned on')).toBeVisible();
+  expect(grantRequestIds).toHaveLength(2);
+  expect(new Set(grantRequestIds).size).toBe(2);
+  expect(recordedCalls).toHaveLength(0);
+
+  const inspected = await stack.client.operations['administration.connector-inspect']({
+    catalogScope: { kind: 'server' },
+    entryId,
+  });
+  expect(inspected.entry.binding?.connection).toMatchObject({
+    audiences: { people: true, workers: true },
+  });
+  const peopleGrantId = (
+    inspected.entry.binding?.connection.grants as
+      | Record<string, { secret?: string } | undefined>
+      | undefined
+  )?.people?.secret;
+  const workersGrantId = (
+    inspected.entry.binding?.connection.grants as
+      | Record<string, { secret?: string } | undefined>
+      | undefined
+  )?.workers?.secret;
+  expect(peopleGrantId).toBeTruthy();
+  expect(workersGrantId).toBeTruthy();
+  expect(workersGrantId).not.toBe(peopleGrantId);
+
+  // 2. Base Agent explicit confirmation in Configuration preserves JSONC comments and adds feature flag.
+  const agentFiles = (await stack.client.operations['runtime.file-list']({})).files.filter(
+    (file) => file.kind === 'agent'
+  );
+  expect(agentFiles.length).toBeGreaterThan(0);
+  const targetAgentFile = agentFiles[0]!;
+  await openLoadedView(page, `${stack.webUrl}/settings/configuration`);
+  await expect(page.getByRole('heading', { level: 1, name: 'Configuration' })).toBeVisible();
+  const agentFileName = targetAgentFile.path.split('/').pop()!;
+  await page.getByRole('row', { name: agentFileName }).click();
+  await expect(page.getByText(/Outside systems for /i)).toBeVisible();
+  await expect(page.getByText('Available to Workers').first()).toBeVisible();
+  await page.getByText(entryId, { exact: true }).click();
+  await expect(page.getByRole('switch', { name: entryId })).toBeChecked();
+  await page.getByRole('button', { name: 'Confirm these systems' }).click();
+  await page.getByRole('button', { name: 'Save file' }).click();
+  await expect
+    .poll(async () => {
+      const read = await stack!.client.operations['runtime.file-read']({
+        id: targetAgentFile.id,
+      });
+      return read.content;
+    })
+    .toContain('"openkit.agent-connectors.v1"');
+  const savedAgentContent = (
+    await stack.client.operations['runtime.file-read']({
+      id: targetAgentFile.id,
+    })
+  ).content;
+  expect(savedAgentContent).toContain(`"${entryId}"`);
+
+  // 3. Two identical outside writes via CLI with distinct request IDs:
+  //    both wait for approval with 0 contacts and preserve their exact Action requestId.
+  const search = await runCliJson<{
+    data: {
+      items: {
+        key: { origin: string; scope?: { kind: string }; entryId?: string; actionId?: string };
+        version: string;
+        bindingRevision: number;
+      }[];
+    };
+  }>(['ops', 'call', 'action.search', '--input', '-'], {
+    workspaceId: stack.primaryWorkspaceId,
+    query: entryId,
+    limit: 20,
+  });
+  const writePin = search.data.items.find(
+    (item) =>
+      item.key.origin === 'connector' &&
+      item.key.entryId === entryId &&
+      item.key.actionId === 'create_ticket'
+  );
+  expect(writePin).toBeTruthy();
+
+  const described = await runCliJson<{
+    data: { authority?: { decision: string }; requiresApproval?: boolean };
+  }>(['ops', 'call', 'action.describe', '--input', '-'], {
+    workspaceId: stack.primaryWorkspaceId,
+    key: writePin!.key,
+    version: writePin!.version,
+    bindingRevision: writePin!.bindingRevision,
+  });
+  expect(described.data.authority?.decision).toBe('ask');
+  expect(recordedCalls).toHaveLength(0);
+
+  const writeId1 = randomUUID();
+  const writeId2 = randomUUID();
+  const writeArgs = { projectId: 'proj-1', title: 'Quarterly notice' };
+  const firstAsk = await runCliJson<{
+    ok: false;
+    requestId: string;
+    error: {
+      code: string;
+      details: {
+        workspaceId: string;
+        threadId: string;
+        turnId: string;
+        approvalRequestId: string;
+      };
+    };
+  }>(
+    ['ops', 'call', 'action.call', '--input', '-'],
+    {
+      workspaceId: stack.primaryWorkspaceId,
+      key: writePin!.key,
+      version: writePin!.version,
+      bindingRevision: writePin!.bindingRevision,
+      arguments: writeArgs,
+      requestId: writeId1,
+    },
+    { material: [canarySecret], exit: 4 }
+  );
+  expect(firstAsk.ok).toBe(false);
+  expect(firstAsk.requestId).toBe(writeId1);
+  expect(firstAsk.error.code).toBe('approval_required');
+
+  const secondAsk = await runCliJson<{
+    ok: false;
+    requestId: string;
+    error: {
+      code: string;
+      details: {
+        workspaceId: string;
+        threadId: string;
+        turnId: string;
+        approvalRequestId: string;
+      };
+    };
+  }>(
+    ['ops', 'call', 'action.call', '--input', '-'],
+    {
+      workspaceId: stack.primaryWorkspaceId,
+      key: writePin!.key,
+      version: writePin!.version,
+      bindingRevision: writePin!.bindingRevision,
+      arguments: writeArgs,
+      requestId: writeId2,
+    },
+    { material: [canarySecret], exit: 4 }
+  );
+  expect(secondAsk.ok).toBe(false);
+  expect(secondAsk.requestId).toBe(writeId2);
+  expect(secondAsk.error.code).toBe('approval_required');
+  expect(secondAsk.error.details.approvalRequestId).not.toBe(
+    firstAsk.error.details.approvalRequestId
+  );
+  expect(recordedCalls).toHaveLength(0);
+
+  // 4. Inspect and approve the first write on a 390px phone viewport; deny the second.
+  const phoneContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  const phonePage = await phoneContext.newPage();
+  const { workspaceId: ws1, threadId: th1 } = firstAsk.error.details;
+  await openLoadedView(phonePage, `${stack.webUrl}/w/${ws1}/t/${th1}`);
+  const phoneBar = phonePage.locator('[data-phone-bar]');
+  const reviewButton = phonePage.getByRole('button', { name: /^Review:/ });
+  await expect(
+    phonePage
+      .getByRole('button', { name: 'Approve', exact: true })
+      .or(phoneBar)
+      .or(reviewButton)
+      .first()
+  ).toBeVisible({ timeout: 20_000 });
+  if (!(await phonePage.getByRole('button', { name: 'Approve', exact: true }).isVisible())) {
+    if (await reviewButton.isVisible()) {
+      await reviewButton.click();
+    } else if (await phoneBar.isVisible()) {
+      await phoneBar.click();
+    }
+  }
+  await expect(phonePage.getByText('OpenKit can’t undo this change.')).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(phonePage.getByText('team-workers')).toBeVisible();
+  await expect(
+    phonePage.getByText('POST https://api.example.test/projects/proj-1/tickets')
+  ).toBeVisible();
+  await expect(phonePage.getByText('Quarterly notice').first()).toBeVisible();
+  const phoneOverflow = await phonePage.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth
+  );
+  expect(phoneOverflow).toBeLessThanOrEqual(1);
+
+  await phonePage.getByRole('button', { name: 'Approve', exact: true }).click();
+  await phonePage.getByRole('button', { name: 'Confirm approval' }).click();
+  await expect.poll(() => recordedCalls.length).toBe(1);
+  expect(recordedCalls[0]).toEqual({
+    method: 'POST',
+    url: 'https://api.example.test/projects/proj-1/tickets',
+    authorization: `Bearer ${canarySecret}`,
+    apiVersion: '2026-01',
+    tenant: 'west',
+  });
+  expect(JSON.parse(recordedWriteBodies[0]!)).toEqual({
+    mode: 'send',
+    title: 'Quarterly notice',
+  });
+  await phoneContext.close();
+
+  // Deny the second identical write: zero contacts.
+  await stack.client.operations['approval.respond']({
+    workspaceId: secondAsk.error.details.workspaceId,
+    threadId: secondAsk.error.details.threadId,
+    turnId: secondAsk.error.details.turnId,
+    approvalRequestId: secondAsk.error.details.approvalRequestId,
+    decision: 'denied',
+    requestId: randomUUID(),
+  });
+  expect(recordedCalls).toHaveLength(1);
+
+  // Replay approved writeId1 with identical input -> stored result, still 1 POST.
+  const replay = await runCliJson<{
+    ok: true;
+    requestId: string;
+    data: { result: { id: string } };
+  }>(
+    ['ops', 'call', 'action.call', '--input', '-'],
+    {
+      workspaceId: stack.primaryWorkspaceId,
+      key: writePin!.key,
+      version: writePin!.version,
+      bindingRevision: writePin!.bindingRevision,
+      arguments: writeArgs,
+      requestId: writeId1,
+    },
+    { material: [canarySecret], exit: 0 }
+  );
+  expect(replay.ok).toBe(true);
+  expect(replay.requestId).toBe(writeId1);
+  expect(replay.data.result).toEqual({ id: 'tk_created_1' });
+  expect(recordedCalls).toHaveLength(1);
+
+  // Changed input on proved completed writeId1 -> idempotency_key_conflict, still 1 POST.
+  const conflict = await runCliJson<{ ok: false; requestId: string; error: { code: string } }>(
+    ['ops', 'call', 'action.call', '--input', '-'],
+    {
+      workspaceId: stack.primaryWorkspaceId,
+      key: writePin!.key,
+      version: writePin!.version,
+      bindingRevision: writePin!.bindingRevision,
+      arguments: { projectId: 'proj-1', title: 'Changed notice' },
+      requestId: writeId1,
+    },
+    { material: [canarySecret], exit: 4 }
+  );
+  expect(conflict.ok).toBe(false);
+  expect(conflict.requestId).toBe(writeId1);
+  expect(conflict.error.code).toBe('idempotency_key_conflict');
+  expect(recordedCalls).toHaveLength(1);
+
+  // 5. Distinct read request IDs and lost read reply in Web stay Outcome unknown with no retry.
+  await openLoadedView(page, `${stack.webUrl}/settings/outside-systems`);
+  const seenReadIds: string[] = [];
+  let dropNextRead = false;
+  await page.route('**/api/app/operations/action.read', async (route) => {
+    const id = route.request().headers()['x-openkit-request-id'];
+    if (id) seenReadIds.push(id);
+    if (!dropNextRead) return route.continue();
+    dropNextRead = false;
+    const response = await route.fetch();
+    expect(response.status()).toBe(200);
+    await route.abort('failed');
+  });
+  await page.getByRole('button', { name: 'Find read Actions' }).click();
+  await page
+    .getByLabel('Read arguments (JSON)', { exact: true })
+    .fill(JSON.stringify({ projectId: 'proj-1' }));
+  await page.getByRole('button', { name: 'Run read' }).click();
+  await expect(page.getByText(/tk_101/)).toBeVisible();
+  await page.getByRole('button', { name: 'Run read' }).click();
+  await expect.poll(() => seenReadIds.length).toBe(2);
+  await expect.poll(() => recordedCalls.length).toBe(3);
+  await expect(page.getByRole('button', { name: 'Run read' })).toBeEnabled();
+  expect(seenReadIds[0]).not.toBe(seenReadIds[1]);
+
+  dropNextRead = true;
+  await page.getByRole('button', { name: 'Run read' }).click();
+  await expect(page.getByText('Outcome unknown')).toBeVisible();
+  expect(seenReadIds).toHaveLength(3);
+  await expect(page.locator('body')).toContainText(seenReadIds[2]!);
+  expect(recordedCalls).toHaveLength(4);
+
+  await page.context().close();
 });
