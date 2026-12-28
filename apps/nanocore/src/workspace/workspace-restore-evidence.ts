@@ -513,7 +513,7 @@ function comparisonFacts(
   }
   if (!hasChannelEvidence) {
     unknowns.push(
-      'Channel refusal state was not supplied to this read-only comparison; Channels stay blocked until the Channels owner confirms.'
+      'This preview could not check Channel refusals. Channels can remain allowed if both the backup and the current Workspace allow them. A refusal, an unfinished request to refuse Channels, or missing or unreadable current settings or history makes the restored Workspace refuse Channels.'
     );
   }
 
