@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -30,8 +31,13 @@ import {
 } from '../test-support/worker-secret.js';
 import { vaultCopy } from '../vault/vault-copy.js';
 import { controlStoreFor } from './control-store.js';
-import { coreDbPath } from './fs-layout.js';
-import { applyNativeScopeMigrations, SPLIT_STORAGE_DB_PATHS } from './migrate.js';
+import { coreDbPath, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import {
+  applyNativeScopeMigrations,
+  createStagingReadTx,
+  listAppliedNativeMigrationIds,
+  SPLIT_STORAGE_DB_PATHS,
+} from './migrate.js';
 import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
 import { restoreWorkspaceRecords } from './workspace-copy.js';
 
@@ -57,23 +63,25 @@ afterAll(async () => {
   await provider?.close();
 });
 
-function activeWorkspaceDbPath(dataRoot: string, workspaceId: string): string {
+function activeWorkspaceGeneration(dataRoot: string, workspaceId: string): number {
   const coreDb = new Database(coreDbPath(dataRoot), { readonly: true });
   try {
     const row = coreDb
       .prepare('SELECT active_db_generation AS gen FROM workspace_registry WHERE workspace_id = ?')
       .get(workspaceId) as { readonly gen: number } | undefined;
     if (!row) throw new Error(`Workspace ${workspaceId} not found in registry.`);
-    return join(
-      dataRoot,
-      'workspaces',
-      workspaceId,
-      'db',
-      `ws_${workspaceId}.gen_${row.gen}.sqlite`
-    );
+    return row.gen;
   } finally {
     coreDb.close();
   }
+}
+
+function activeWorkspaceDbPath(dataRoot: string, workspaceId: string): string {
+  return workspaceGenerationPath(
+    workspaceLiveDir(dataRoot, workspaceId),
+    workspaceId,
+    activeWorkspaceGeneration(dataRoot, workspaceId)
+  );
 }
 
 function openStopWishRows(
@@ -353,9 +361,15 @@ describe('durable emergency withdrawal stop wishes', () => {
       applyNativeScopeMigrations(olderDb, 'workspace');
       applyNativeScopeMigrations(liveDb, 'workspace');
       const liveRow = openBeforeArchive[0]!;
-      const fullLiveDb = new Database(activeWorkspaceDbPath(core.dataRoot, workspaceId), {
-        readonly: true,
-      });
+      const generation = activeWorkspaceGeneration(core.dataRoot, workspaceId);
+      const fullLiveDb = new Database(
+        workspaceGenerationPath(
+          workspaceLiveDir(core.dataRoot, workspaceId),
+          workspaceId,
+          generation
+        ),
+        { readonly: true }
+      );
       let fullRow: Record<string, unknown>;
       let workspaceRow: Record<string, unknown>;
       try {
@@ -389,6 +403,7 @@ describe('durable emergency withdrawal stop wishes', () => {
           replaced: { tx: replaced, root: core.dataRoot, isReadable: () => true },
           liveRoot: core.dataRoot,
           channelsBlocked: false,
+          targetGeneration: String(generation + 1),
           ownerUserId: owner.userId,
           now: new Date().toISOString(),
           restoredBy: { userId: administrator.userId, requestId: randomUUID() },
@@ -1499,7 +1514,7 @@ describe('durable emergency withdrawal stop wishes', () => {
   // Archived-Workspace upgrade proof (A-VLT-13): a Workspace archived before migration 0002 is
   // migrated at Core startup so vault.homes.list, the stop-wish watcher, and emergency withdrawal
   // never hit an unread store and return a complete answer.
-  it('migrates a Workspace archived before migration 0002 at startup and returns a complete withdrawal answer', async () => {
+  it('migrates a stopped pre-0002 copy and returns a complete withdrawal answer after archived Workspace startup migration', async () => {
     const secret = await storeSecret(seed, `archived-ws-upgrade-${randomUUID()}`, 'runtime-file');
     const { core, host } = await openWorkersWithSecret(seed, secret);
     const { workspaceId, owner, administrator } = seed.team;
@@ -1526,41 +1541,92 @@ describe('durable emergency withdrawal stop wishes', () => {
     await core.stop();
     await host.disconnect();
 
-    // Rewind the archived Workspace database strictly before `vault_use_stop_requested_at`
-    // using the shared SQL-comparing helper so later migrations never require manual updates here.
-    const archivedDbPath = activeWorkspaceDbPath(core.dataRoot, archivedWs.id);
-    rewindSqliteDatabaseToMigration(archivedDbPath, {
+    // Preserve the actual 0002 column transition on an isolated stopped copy.
+    const oldPath = activeWorkspaceDbPath(await copyRoot(core.dataRoot), archivedWs.id);
+    rewindSqliteDatabaseToMigration(oldPath, {
       scope: 'workspace',
       beforeTagSuffix: 'vault_use_stop_requested_at',
       droppedColumnDefaults: { backend_kind: 'encrypted-file' },
     });
-
-    const beforeCheck = new Database(archivedDbPath, { readonly: true });
+    const older = new Database(oldPath, { fileMustExist: true });
     try {
-      const cols = beforeCheck.prepare('PRAGMA table_info(`vault_use_records`)').all() as {
-        readonly name: string;
-      }[];
-      expect(cols.some((c) => c.name === 'stop_requested_at')).toBe(false);
+      const stopColumn = () =>
+        older
+          .prepare(
+            "SELECT name FROM pragma_table_info('vault_use_records') WHERE name = 'stop_requested_at'"
+          )
+          .pluck()
+          .get();
+      expect(stopColumn()).toBeUndefined();
+      applyNativeScopeMigrations(older, 'workspace');
+      expect(stopColumn()).toBe('stop_requested_at');
     } finally {
-      beforeCheck.close();
+      older.close();
     }
 
-    // Restart Core: boot preparation migrates the archived Workspace through 0002 before serving.
+    // Keep the original owner, Policy and Vault while startup applies Workspace 0015.
+    const archivedDbPath = activeWorkspaceDbPath(core.dataRoot, archivedWs.id);
+    const archivedState = () => {
+      const db = new Database(archivedDbPath, { fileMustExist: true, readonly: true });
+      try {
+        const tx = createStagingReadTx(db);
+        expect(
+          tx.get(
+            'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
+            archivedWs.id,
+            administrator.userId
+          )
+        ).toEqual({ status: 'active' });
+        const policy = readActiveCompiledPolicyInTx(tx, {
+          kind: 'workspace',
+          workspaceId: archivedWs.id,
+        });
+        const columns = db
+          .prepare("SELECT name FROM pragma_table_info('capability_calls')")
+          .pluck()
+          .all();
+        expect(
+          db.prepare("SELECT name FROM pragma_table_info('vault_use_records')").pluck().all()
+        ).toContain('stop_requested_at');
+        return {
+          migrations: listAppliedNativeMigrationIds(db, 'workspace'),
+          head: policy.headRevisionId,
+          digest: policy.revision.contentDigest,
+          step: columns.includes('step_ordinal'),
+          input: columns.includes('invocation_input_hash'),
+          indexed: db
+            .prepare("SELECT name FROM pragma_index_list('capability_calls')")
+            .pluck()
+            .all()
+            .includes('capability_calls_turn_step_idx'),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const original = archivedState();
+    expect(original.migrations[14]).toBe('workspace_0014_s2_runtime_config_spine');
+    expect(original.migrations[15]).toBe('workspace_0015_administration_tool_invocation');
+    expect(original).toMatchObject({ step: true, input: true, indexed: true });
+    rewindSqliteDatabaseToMigration(archivedDbPath, {
+      scope: 'workspace',
+      throughTag: '0014_s2_runtime_config_spine',
+    });
+    expect(archivedState()).toEqual({
+      ...original,
+      migrations: original.migrations.slice(0, 15),
+      step: false,
+      input: false,
+      indexed: false,
+    });
+
     const restarted = await startCore({
       dataRoot: core.dataRoot,
       mode: 'server',
       identified: true,
     });
 
-    const afterCheck = new Database(archivedDbPath, { readonly: true });
-    try {
-      const cols = afterCheck.prepare('PRAGMA table_info(`vault_use_records`)').all() as {
-        readonly name: string;
-      }[];
-      expect(cols.some((c) => c.name === 'stop_requested_at')).toBe(true);
-    } finally {
-      afterCheck.close();
-    }
+    expect(archivedState()).toEqual(original);
 
     // Reading uses on the archived Workspace succeeds while still archived.
     const archivedUses = ok(
@@ -1568,7 +1634,7 @@ describe('durable emergency withdrawal stop wishes', () => {
     );
     expect(archivedUses.vaultUseRecords).toEqual([]);
 
-    // Run a Worker in the active Workspace while the pre-0002 Workspace stays archived; emergency
+    // Run a Worker in the active Workspace while the migrated Workspace stays archived; emergency
     // withdrawal and the stop-wish watcher scan all Vault homes and complete cleanly.
     let running = () => {};
     const workerStarted = new Promise<void>((resolve) => {
