@@ -607,11 +607,20 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
     handler: (
       ctx: StorageReadContext,
       payload: z.infer<typeof ProviderPayloadSchema>
-    ): readonly string[] =>
-      listSubscriptionAccountObservationsInTx(
-        wrapReadTx(ctx.tx),
+    ): readonly string[] => {
+      // Startup and reset validate each observation separately so one damaged row cannot hide its siblings.
+      const tx = wrapReadTx(ctx.tx);
+      if (!hasTable(tx, 'provider_subscription_accounts')) return [];
+      const slots = tx.all<{ slot_id: unknown }>(
+        'SELECT slot_id FROM provider_subscription_accounts WHERE provider_id = ? ORDER BY slot_id ASC',
         payload.subscriptionProviderId
-      ).map((row) => row.accountSlotId),
+      );
+      return slots.map(({ slot_id }) => {
+        const slot = ProviderSubscriptionAccountSlotIdSchema.safeParse(slot_id);
+        if (!slot.success) throw new ProviderSubscriptionAccountRecordError();
+        return slot.data;
+      });
+    },
   },
 
   read: {
