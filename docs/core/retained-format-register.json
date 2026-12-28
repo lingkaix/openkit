@@ -598,9 +598,9 @@
       "predecessorLocation": "`W/light-apps/<appId>/data.sqlite`",
       "predecessorOwner": "pre-reset generative kernel data owner",
       "class": "canonical schema/data and Audit",
-      "versionMarkerOrIdentity": "J(app) through 0003_drop_unused_fields (0001 adds nullable delegated_by_json; 0002 SQL triggers enforce single app_metadata identity and owning-Workspace audit_events without notebook_admission_json); ordinary Audit requires schema_version 1; kernel_format_version 2; schema_digest is definitionVersion; app/schema/record revisions and write_schema_revision",
-      "readerBoundary": "API/light-apps.ts and C/generative-kernel/native.ts and C/generative-kernel/commands.ts require the admitted definition and exact native columns. definition_source_json records optional selected-template provenance",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "versionMarkerOrIdentity": "J(app) through 0004_s3_light_app_metadata. The App and its Audit records use schema_version 1. The kernel_format_version is 1. The schema_digest identifies definitionVersion. App, schema and record revisions and write_schema_revision identify the retained changes.",
+      "readerBoundary": "C/generative-kernel/app-database.ts verifies the App, Workspace and immutable definition against the database. The metadata and collection rows store typed creator and last mutator principals. The paired definition_source_entry_id and definition_source_digest identify the selected template when present. The Audit triggers enforce ownership by the App and Workspace.",
+      "fixtureSources": "C/storage/light-app-s3-upgrade.contract.test.ts",
       "gapOrLimit": "Direct schema edits clear template provenance. The implementation has no schema_revisions table or down migration. Pre-stable Kernel receipt lookup is actor-free. Earlier actor-scoped rows remain stored and do not serve replay or reuse detection; there is no migration or dual lookup. The candidate release notes disclose that discontinuity and add no upgrade step. App request identities remain until App retention ends. Ordinary native pruning preserves them. Command replay follows docs/core/protocol.md#command-idempotency."
     },
     {
@@ -610,7 +610,7 @@
       "class": "authored admitted configuration",
       "versionMarkerOrIdentity": "format openkit.light-app; schemaVersion 1; schemaRevision and digest",
       "readerBoundary": "API/light-apps.ts and C/generative-kernel/app-db.ts verify exact admitted bytes and the current database digest",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "fixtureSources": "C/storage/light-app-s3-upgrade.contract.test.ts",
       "gapOrLimit": "Instance files contain admitted definitions, without template parent, actor or time. Resource Catalog inline versions own those template facts. Generative Kernel owns each instance’s admitted definition history. Verify original definition bytes by digest and establish activation and attribution from that App’s committed evidence. Report missing lineage explicitly. Resource Catalog owns the complete reusable template history, including its parent links."
     },
     {
