@@ -158,7 +158,6 @@ export interface ConfigSaveInput {
   readonly change:
     | { readonly kind: 'create' }
     | { readonly kind: 'update'; readonly expectedRevision: string | null | undefined };
-  readonly allowPolicyWrite?: boolean | undefined;
   readonly requireUnchangedWorkspacePolicy?: boolean | undefined;
 }
 
@@ -782,7 +781,7 @@ export function saveConfigFileSync(input: ConfigSaveInput): ConfigSaveResult {
       }
     }
 
-    if (spec.kind === 'server' && !input.allowPolicyWrite) {
+    if (spec.kind === 'server') {
       const previous = previousContent
         ? (parse(previousContent) as { policy?: { mediation?: unknown } })
         : null;
@@ -793,13 +792,13 @@ export function saveConfigFileSync(input: ConfigSaveInput): ConfigSaveResult {
       ) {
         throw new ConfigFileOpRefusalError(
           'policy_write_required',
-          'Policy statements require the governed Policy candidate and human application path.',
+          'Policy statements are managed through scoped Policy revision publication, not config/server.jsonc.',
           403
         );
       }
     }
 
-    if (spec.kind === 'workspace' && input.requireUnchangedWorkspacePolicy) {
+    if (spec.kind === 'workspace') {
       if (
         !isDeepStrictEqual(
           authoredResourcePolicy(previousContent),
@@ -808,7 +807,7 @@ export function saveConfigFileSync(input: ConfigSaveInput): ConfigSaveResult {
       ) {
         throw new ConfigFileOpRefusalError(
           'resource_policy_confirmation_required',
-          'Change Workspace resource Policy through its approved request and confirmation.',
+          'Workspace Policy is managed through scoped Policy revision publication, not config/workspace.jsonc.',
           409
         );
       }

@@ -47,6 +47,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
 import {
   loadNotebookForHead,
@@ -66,6 +67,7 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import { requireScopedPolicy } from '../policy/admitted-document.js';
 import {
   currentWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
@@ -86,6 +88,7 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { removeWorkspaceBackup } from './backup-removal.js';
+import { getChannelRefusalShutdownFence } from './channel-refusal.js';
 import { exportWorkspaceOffMain, streamWorkspaceExportArchiveOffMain } from './export-service.js';
 import { createWorkspaceRepositoryOperations } from './repository-supply.js';
 import {
@@ -413,11 +416,13 @@ export function createWorkspaceOperations(
   const { dataRoot, runtimeConfig, fileAdmission, releaseWorkerImage } = services;
   const owner = { dataRoot };
 
+  const shutdownFence = getChannelRefusalShutdownFence(dataRoot);
   const workspaceUpdateGates = new Map<string, Promise<void>>();
   const withWorkspaceUpdateGate = async <T>(
     workspaceId: string,
     fn: () => Promise<T>
   ): Promise<T> => {
+    const leaveShutdownFence = shutdownFence.enterAdmittedUpdate(workspaceId);
     const previous = workspaceUpdateGates.get(workspaceId) ?? Promise.resolve();
     let release!: () => void;
     const next = new Promise<void>((resolve) => {
@@ -430,6 +435,7 @@ export function createWorkspaceOperations(
       return await fn();
     } finally {
       release();
+      leaveShutdownFence();
       if (workspaceUpdateGates.get(workspaceId) === tail) {
         workspaceUpdateGates.delete(workspaceId);
       }
@@ -524,24 +530,16 @@ export function createWorkspaceOperations(
     const personalWorkspaceId =
       authority?.users[actor.userId]?.personalWorkspaceId ??
       deriveEntityId('ws', ['quick_chat', actor.userId]);
-    const policy =
-      findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.policy
-        ?.mediation ?? null;
-    if (mode === 'read') {
-      return {
-        userId: actor.userId,
-        administratorEligible,
-        personalWorkspaceId,
-        policy,
-        hasPolicyProjection: true,
-      };
-    }
-    return {
+    const viewer = {
       userId: actor.userId,
       administratorEligible,
       personalWorkspaceId,
-      policy,
-      hasPolicyProjection: true,
+      policyHeadRevisionId: requireScopedPolicy(dataRoot, workspaceId).workspaceHead,
+      policy: workspaceResourcePolicy(owner, workspaceId),
+    };
+    if (mode === 'read') return viewer;
+    return {
+      ...viewer,
       approvalDecisionAuthorized: isWorkspaceOperationAuthorized(owner, actor, workspaceId, {
         mutating: true,
         policyOperation: 'approval.respond',
@@ -830,6 +828,12 @@ export function createWorkspaceOperations(
             const block = () => {
               if (channels === 'off') runtimeConfig.blockChannels(workspaceId);
             };
+            // S2 R1 #1: immediately block pending releases and hold live-only refusal through
+            // shutdown BEFORE the fallible publication begins.
+            if (channels === 'off') {
+              block();
+              shutdownFence.recordLiveOnlyRefusal(workspaceId);
+            }
             const write = client.write(
               target,
               workspaceStorageOperations.ops.recordUpdate,
@@ -848,8 +852,14 @@ export function createWorkspaceOperations(
               { signal: context.signal }
             );
             const committed = await write.catch((error: unknown) => {
-              if (channels !== 'off' || error instanceof StorageOperationRefusalError) throw error;
-              // Without a record of the request, the refusal ends with this process.
+              if (channels !== 'off') throw error;
+              if (error instanceof StorageOperationRefusalError) {
+                // Definitive pre-commit refusal (e.g., unauthorized) leaves no live-only hold.
+                shutdownFence.markDurableRefusalRecorded(workspaceId);
+                throw error;
+              }
+              // Without a durable record of the request, keep both the live block and the
+              // live-only shutdown hold observable so cutover cannot drop this refusal.
               block();
               const { code, status } = projectOperationError(error) ?? {
                 code: 'recovery_required',
@@ -862,6 +872,11 @@ export function createWorkspaceOperations(
                 { cause: error }
               );
             });
+            if (channels === 'off') {
+              // Durable W Audit request evidence is now committed; clear live-only hold while
+              // retaining the runtime block until final settings settlement.
+              shutdownFence.markDurableRefusalRecorded(workspaceId);
+            }
             // workspace.jsonc is the single owner of editable names (review2-n1-4f0842d45 A1/B2, S-5):
             // - Completed replay: zero file writes, project current authored name.
             // - Unconfirmed replay: refuse 409 recovery_required with zero file writes.
@@ -948,8 +963,11 @@ export function createWorkspaceOperations(
                     { cause: confirmError }
                   );
                 }
-                // The whole choice is stored now, so nothing else decides any more.
-                if (channels !== undefined) runtimeConfig.unblockChannels(workspaceId);
+                // The whole choice is stored now; clear transient block only when no newer
+                // live-only refusal arrived in the meantime.
+                if (channels !== undefined && !shutdownFence.hasLiveOnlyRefusal(workspaceId)) {
+                  runtimeConfig.unblockChannels(workspaceId);
+                }
                 if (name !== undefined)
                   await publishConfig(workspaceId, name).catch(() => undefined);
               }

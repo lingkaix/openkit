@@ -5,7 +5,6 @@ import {
   SHIPPED_CONTEXT_PRESETS,
   type ShippedContextPreset,
 } from '@openkit/app-api-schemas';
-import { OpenKitConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
   PolicyDigestV1Schema,
@@ -25,14 +24,8 @@ import {
   readCoreAuthorityOffMain,
 } from '../auth/identity-storage.js';
 import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
-import { parseJsoncObject } from '../config/jsonc.js';
 import type { CoreMode } from '../config/mode.js';
-import {
-  type AsyncRuntimeConfigFileService,
-  type RuntimeConfigFileService,
-  RuntimeConfigFileServiceError,
-  runtimeConfigCandidateRequiresRestart,
-} from '../config/runtime-config-files.js';
+import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import {
   OPENKIT_GENERATIVE_MCP_ID,
   OPENKIT_WORK_MCP_ID,
@@ -40,7 +33,6 @@ import {
 import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.js';
 import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { compiledPolicyDigest } from './compiled-policy.js';
 import {
   isPolicyRestriction,
   isServerUserProhibitionStatement,
@@ -65,9 +57,9 @@ import {
   type StoredPermissionDecisionRecord,
   toStoragePolicyActor,
 } from './permission-decisions.js';
-import { readPolicyWriteEffectOffMain } from './policy-storage.js';
+import { isStandingPolicyDocument } from './policy-revision-sql.js';
+import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import {
-  EMPTY_POLICY_DOCUMENT,
   groupWithoutSwitch,
   policyResourceUser,
   policyResourceWorkspace,
@@ -225,15 +217,11 @@ export async function describeShippedDefaults(
   userId: string
 ) {
   if (document.statements.length > 0) return null;
-  const effect = await readPolicyWriteEffectOffMain(dataRoot, CORE_CALLER);
-  if (effect === 'took-effect') return null;
+  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+  if (active.initialized && !active.shippedDefaultsApply) return null;
   return {
-    state: effect === 'none' ? ('active' as const) : ('unknown' as const),
-    note: `${
-      effect === 'none'
-        ? 'Nobody has written a Policy, so OpenKit answers in private conversations and in conversations that all members of a Workspace see. The first applied Policy ends these defaults.'
-        : 'It is not known whether the last Policy change took effect, so OpenKit answers in no conversation until a Policy is applied.'
-    } The applied Policy keeps a default only when it includes the statement for it. Such a statement then belongs to the person who applies it, and ends when that person is no longer an administrator.`,
+    state: 'active' as const,
+    note: 'Nobody has written a Policy, so OpenKit answers in private conversations and in conversations that all members of a Workspace see. The first applied Policy ends these defaults. The applied Policy keeps a default only when it includes the statement for it. Such a statement then belongs to the person who applies it, and ends when that person is no longer an administrator.',
     statements: SHIPPED_CONTEXT_PRESETS.map((id) =>
       contextPresetStatement(id, userId, new Date().toISOString())
     ),
@@ -246,20 +234,8 @@ export async function preparePolicyConfiguration(input: {
   readonly actor: Actor;
   readonly mode: CoreMode;
   readonly coreDb: AuthorityDataRoot;
-  readonly files: {
-    readonly readFile: (
-      id: string
-    ) =>
-      | ReturnType<RuntimeConfigFileService['readFile']>
-      | ReturnType<AsyncRuntimeConfigFileService['readFile']>;
-    readonly validate: (
-      input: Parameters<RuntimeConfigFileService['validate']>[0]
-    ) =>
-      | ReturnType<RuntimeConfigFileService['validate']>
-      | ReturnType<AsyncRuntimeConfigFileService['validate']>;
-  };
   readonly candidate?: z.infer<typeof PolicyWriteProposalV1Schema>;
-  readonly loadedPolicy: unknown;
+  readonly proposer?: z.infer<typeof PolicyWriteProposalV1Schema>['proposer'];
   readonly store?: unknown;
   readonly readMcpToolNames?: (
     workspaceId: string,
@@ -268,32 +244,34 @@ export async function preparePolicyConfiguration(input: {
   readonly shadowEvidenceByWorkspace?: Readonly<Record<string, PolicyShadowEvidence>> | undefined;
 }) {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
-  const read = await input.files.readFile('server.jsonc');
-  if (read.file.revision !== input.request.expectedRevision)
+  const active = await readActiveServerPolicyOffMain(input.coreDb.dataRoot, CORE_CALLER);
+  if (!active.initialized || !active.headRevisionId || !active.document) {
+    throw new RuntimeConfigFileServiceError(
+      'policy_admission_unavailable',
+      'Server Policy is unavailable.',
+      503
+    );
+  }
+  if (active.headRevisionId !== input.request.expectedRevision) {
     throw new RuntimeConfigFileServiceError(
       'config_revision_conflict',
       'Policy configuration base revision changed.',
       409
     );
-  const raw = parseJsoncObject(read.content, 'server.jsonc');
-  const config = OpenKitConfigSchema.parse(raw);
-  const currentDocument = validatePolicyDocument(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT);
-  if (
-    compiledPolicyDigest(currentDocument) !==
-    compiledPolicyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
-  )
+  }
+  const currentDocument = validatePolicyDocument(active.document);
+  const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
+  if (!isStandingPolicyDocument(proposed))
     throw new RuntimeConfigFileServiceError(
-      'policy_reload_required',
-      'Policy file and loaded revision differ.',
+      'policy_goal_owner_required',
+      'Goal-domain changes require their Goal owner.',
       409
     );
-  const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
   // The investigation agent needs a responsible person, so it starts with the first Policy that a
   // person writes. After a write took effect it is not added again, also when somebody removed it.
-  const effect = await readPolicyWriteEffectOffMain(input.coreDb.dataRoot, CORE_CALLER);
   const isEmpty = currentDocument.statements.length === 0;
-  const reviewed = effect === 'took-effect' || (effect === 'unknown' && !isEmpty);
-  const shipped = effect !== 'took-effect' && isEmpty;
+  const shipped = active.shippedDefaultsApply && isEmpty;
+  const reviewed = !shipped;
   if (
     !reviewed &&
     !proposed.statements.some(
@@ -561,29 +539,6 @@ export async function preparePolicyConfiguration(input: {
     }
   }
 
-  // Only the authenticated Goal command can issue or withdraw a delegation.
-  const currentGoals = currentDocument.statements.filter(
-    (statement) => statement.kind === 'delegation'
-  );
-  const proposedGoals = prepared.document.statements.filter(
-    (statement) => statement.kind === 'delegation'
-  );
-  if (
-    currentGoals.length !== proposedGoals.length ||
-    currentGoals.some(
-      (previous) =>
-        !proposedGoals.some(
-          (statement) =>
-            statement.id === previous.id && policyDigest(statement) === policyDigest(previous)
-        )
-    )
-  )
-    throw new RuntimeConfigFileServiceError(
-      'policy_goal_owner_required',
-      'Goal-domain changes require their Goal owner.',
-      409
-    );
-
   // Activation is a distinct human decision over previously observed exact shadow bytes.
   for (const binding of prepared.document.statements) {
     if (
@@ -745,7 +700,8 @@ export async function preparePolicyConfiguration(input: {
 
   const proposal = PolicyWriteProposalV1Schema.parse({
     schemaVersion: 1,
-    proposer: { kind: 'human', id: input.actor.userId },
+    proposer: input.candidate?.proposer ??
+      input.proposer ?? { kind: 'human', id: input.actor.userId },
     rationale: input.request.changes.rationale,
     baseRevision: policyDigest(currentDocument),
     proposed: prepared.document,
@@ -757,37 +713,19 @@ export async function preparePolicyConfiguration(input: {
       'Policy candidate changed during revalidation.',
       409
     );
-  const nextPolicy = {
-    ...(raw.policy as Record<string, unknown> | undefined),
-    mediation: prepared.document,
-  };
-  const content = `${JSON.stringify({ ...raw, policy: nextPolicy }, null, 2)}\n`;
-  const validation = await input.files.validate({
-    files: [{ id: 'server.jsonc', content }],
-    mode: 'safe',
-  });
-  if (!validation.valid)
-    throw new RuntimeConfigFileServiceError(
-      'configuration_validation_failed',
-      'Policy configuration validation failed.',
-      409
-    );
-  // Reuse the native validation plan's warning channel without making it part of Policy authority.
-  validation.plan.warnings.push(
-    ...warnings.map(({ code, message }) => ({ code, message })),
-    ...planWarnings
-  );
   return {
     warnings,
     ...(shippedDefaults ? { shippedDefaults } : {}),
-    plan: validation.plan,
-    current: { read, value: currentDocument },
-    changes: { proposed: prepared.document, rationale: input.request.changes.rationale },
+    plan: {
+      status: 'valid' as const,
+      changes: [],
+      warnings: [...warnings.map(({ code, message }) => ({ code, message })), ...planWarnings],
+    },
+    changes: { ...input.request.changes, proposed: prepared.document },
     before: currentDocument,
     after: prepared.document,
-    content,
     policyProposal: proposal,
-    restartRequired: runtimeConfigCandidateRequiresRestart(validation.plan),
+    restartRequired: false,
   };
 }
 

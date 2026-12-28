@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { type ThreadTimelineInput, ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { startCapabilityCallOffMain } from '../capability/gateway-storage.js';
 import {
   finishCapabilityCall,
   recordUsage,
@@ -436,6 +437,91 @@ it('says what Policy decided about a Tool call only when the record and the end 
   );
   auditOpen = false;
   expect(await shown()).toEqual(known.map(() => null));
+});
+
+it('shows a routine allow only for the completed team call with matching admission evidence and current Audit access', async () => {
+  const { dataRoot, workspaceId } = fixture;
+  const workspaceDb = { scope: 'workspace' as const, dataRoot, workspaceId };
+  const turnId = await startTurn();
+  const agentId = 'assistant';
+  const authorityActor = { kind: 'agent' as const, id: agentId, responsibleUserId: OWNER };
+  const snapshot = `sha256:${'a'.repeat(64)}`;
+  const run = async (
+    status: 'succeeded' | 'denied' | 'failed',
+    point: string | null,
+    actorId = agentId,
+    decisionId?: string
+  ) => {
+    const callId = allocateEntityId('cap');
+    const context = {
+      workspaceId,
+      threadId,
+      turnId,
+      agentId,
+      authorityActor: { ...authorityActor, id: actorId },
+      family: 'mcp' as const,
+      operation: 'tools/call',
+      capabilityId: 'mcp.team-tool.echo',
+      serviceRef: 'team-tool',
+      redactionClass: 'metadata-only' as const,
+      requestId: randomUUID(),
+    };
+    await startCapabilityCallOffMain(workspaceDb, {
+      callId,
+      context,
+      ...(decisionId
+        ? {
+            decision: {
+              decisionId,
+              action: 'tool.use',
+              result: 'deny' as const,
+              reasonCode: 'test',
+              subjectSummary: {},
+              resourceSummary: {},
+              contextSummary: { capabilityCallId: callId },
+              enforcementPoint: 'worker.tool-call',
+              policyEngineVersion: 'test',
+              policySnapshotId: snapshot,
+              now: TIME,
+            },
+          }
+        : {}),
+      ...(point
+        ? {
+            admissionProof: {
+              kind: 'baseline' as const,
+              policySnapshotId: snapshot,
+              enforcementPoint: point,
+            },
+          }
+        : {}),
+    });
+    await finishCapabilityCall({ workspaceDb, callId, status });
+    return callId;
+  };
+  const admitted = await run('succeeded', 'worker.tool-call');
+  await run('succeeded', null);
+  await run('succeeded', 'approval.respond');
+  await run('succeeded', 'worker.tool-call', 'other');
+  await run('failed', 'worker.tool-call');
+  await run('denied', 'worker.tool-call');
+  // The actual link wins even when it differs from the historical first-decision key.
+  const decisionId = allocateEntityId('pd');
+  const refused = await run('denied', null, agentId, decisionId);
+  await endTurn(core(), turnId, { outcome: 'completed' });
+  const shown = async () =>
+    (await timeline({ view: 'items', turnId })).items.map(({ policy }) => policy ?? null);
+  expect(await shown()).toEqual([
+    { outcome: 'allowed', permissionDecisionId: null, capabilityCallId: admitted },
+    null,
+    null,
+    null,
+    null,
+    null,
+    { outcome: 'denied', permissionDecisionId: decisionId, capabilityCallId: refused },
+  ]);
+  auditOpen = false;
+  expect(await shown()).toEqual(Array(7).fill(null));
 });
 
 it('stays inside its size limit when every run holds long texts', async () => {

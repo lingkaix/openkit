@@ -21,7 +21,7 @@ export interface McpHttpStub {
   /** Exact HTTP headers observed at the local server boundary for sink assertions. */
   readonly observedHeaders: Headers[];
   /** Changes the live schema description and optionally sends real SDK invalidation notifications. */
-  setCatalogDescription(description: string, notify?: boolean): Promise<void>;
+  setCatalogDescription(description: string | undefined, notify?: boolean): Promise<void>;
   /** Makes later `server/discover` requests fail without answering. */
   stopAnswering(): void;
   /** Loopback endpoint exposed by the fixture. */

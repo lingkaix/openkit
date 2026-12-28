@@ -1,0 +1,1549 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import type { OperationInput } from '@openkit/app-api-schemas';
+import {
+  type ConfigEntityKey,
+  digestMcpConfig,
+  type ResourceCatalogDocument,
+} from '@openkit/config-schema';
+import type {
+  ConnectorConnection,
+  ConnectorDeclaration,
+  ResourceCatalogOwner,
+} from '@openkit/config-schema/action-declaration';
+import { allocateEntityId } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
+import {
+  CatalogIntegrityError,
+  importWorkspaceSkill,
+  readResourceCatalogAt,
+  resourceCatalogDocumentPath,
+  skillSnapshotPath,
+} from '../catalog/resource-catalog.js';
+import {
+  buildSupplyCatalogRollbackDocument,
+  convertLegacyCatalogDocumentToSupplyV2,
+  importLegacySkillCandidateInTx,
+  importLegacySkillPayloadStateInTx,
+  inspectSkillPayloadStateInTx,
+  readSupplyCatalogDocumentInTx,
+  readSupplyCatalogHeadStateInTx,
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
+} from '../catalog/supply-catalog-sql.js';
+import {
+  disableSupplyToolsOnRestoreInTx,
+  projectSupplyToolResetInTx,
+  supplyCopy,
+} from '../catalog/supply-copy.js';
+import { verifyLegacyCatalogPublicationMarkersInTx } from '../catalog/supply-publication-proof.js';
+import {
+  createMcpOffMain,
+  createServerMcpOffMain,
+  decideSkillCandidateOffMain,
+  diffWorkspaceSkillVersionsOffMain,
+  disableOrRemoveConnectorOffMain,
+  importSkillOffMain,
+  pinSkillOffMain,
+  projectServerCatalogToolResetOffMain,
+  purgeSkillOffMain,
+  readServerCatalogOffMain,
+  readToolServersOffMain,
+  readWorkerSkillOffMain,
+  readWorkspaceCatalogOffMain,
+  readWorkspaceSkillContentOffMain,
+  readWorkspaceSkillVersionOffMain,
+  removeMcpOffMain,
+  removeServerMcpOffMain,
+  removeSkillOffMain,
+  type SupplyCommandSender,
+  selectConnectorOffMain,
+  selectMcpOffMain,
+  selectSkillOffMain,
+  setSharedMcpDisabledOffMain,
+  stageConnectorOffMain,
+  stageServerMcpVersionOffMain,
+  submitSkillCandidateOffMain,
+  updateMcpBindingOffMain,
+  updateServerMcpBindingOffMain,
+  withdrawSkillCandidateOffMain,
+} from '../catalog/supply-storage.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import {
+  initializeConfigRevisionInTx,
+  publishConfigRevisionInTx,
+  readConfigRevisionInTx,
+} from '../config/config-spine-sql.js';
+import { createKernelOperations } from '../generative-kernel/commands.js';
+import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { IdempotencyKeyConflictError } from '../operation-error.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { StorageOperationRefusalError } from './core-write-operation-table.js';
+import type { StorageCaller } from './storage-caller.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+
+function sqlHandle(db: Database.Database): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: db.prepare(sql).run(...params).changes,
+    }),
+  };
+}
+
+function countSupplyRevisions(db: Database.Database, key: ConfigEntityKey): number {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS count FROM config_revisions
+       WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`
+    )
+    .get(key.scopeKind, key.ownerId, key.kind, key.instanceId) as { count: number };
+  return row.count;
+}
+
+function skillTree(name: string, body: string) {
+  return [
+    {
+      kind: 'file' as const,
+      path: 'SKILL.md',
+      contentBase64: Buffer.from(
+        `---\nname: ${name}\ndescription: Test skill\n---\n${body}\n`
+      ).toString('base64'),
+    },
+  ];
+}
+
+function sampleConnectorDecl(purpose: string): ConnectorDeclaration {
+  return {
+    kind: 'http',
+    authentication: 'restosuite-signature',
+    actions: [
+      {
+        id: 'list_shops',
+        purpose,
+        effect: 'read',
+        objectType: 'Shop',
+        targets: ['corporationId'],
+        input: { type: 'object', properties: {}, required: [] },
+        output: {
+          type: 'object',
+          properties: {
+            list: {
+              type: 'array',
+              maxItems: 10,
+              items: {
+                type: 'object',
+                properties: {
+                  shopId: { type: 'string', dataClass: 'workspace', maxLength: 64 },
+                },
+                required: ['shopId'],
+              },
+            },
+          },
+          required: ['list'],
+        },
+        http: {
+          method: 'POST',
+          path: '/api/v1/bo/shop/queryShopList',
+          response: 'biz-data',
+          body: {
+            corporationId: { from: 'connection', field: 'corporationId' },
+          },
+        },
+      },
+    ],
+  };
+}
+
+function assertNoCatalogJson(dataRoot: string, workspaceId: string): void {
+  expect(existsSync(resourceCatalogDocumentPath(dataRoot, { kind: 'server' }))).toBe(false);
+  expect(
+    existsSync(resourceCatalogDocumentPath(dataRoot, { kind: 'workspace', workspaceId }))
+  ).toBe(false);
+}
+
+describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zero catalog.json)', () => {
+  const fixtures: StorageFixture[] = [];
+
+  afterEach(async () => {
+    while (fixtures.length > 0) {
+      await fixtures.pop()!.close();
+    }
+  });
+
+  function setupFixture() {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const outsiderId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    fixtures.push(fixture);
+    const adminCaller: StorageCaller = {
+      kind: 'user',
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+    };
+    const memberCaller: StorageCaller = {
+      kind: 'user',
+      userId: memberId,
+      isDeploymentAdministrator: false,
+    };
+    const adminSender: SupplyCommandSender = {
+      actor: { kind: 'user', id: ownerId },
+      authentication: { credentialKind: 'session', credentialId: null },
+    };
+    const memberSender: SupplyCommandSender = {
+      actor: { kind: 'user', id: memberId },
+      authentication: { credentialKind: 'session', credentialId: null },
+    };
+    return {
+      fixture,
+      ownerId,
+      memberId,
+      outsiderId,
+      adminCaller,
+      memberCaller,
+      adminSender,
+      memberSender,
+    };
+  }
+
+  it('runs real Workspace Skill, MCP, Connector, Light App, export, and restore operations with ZERO catalog.json', async () => {
+    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
+    const wsKey = supplyCatalogConfigKey(wsOwner);
+
+    // 1. Skill import, Worker skill inspection, content/diff read, pin, select, remove (no ID reuse).
+    const imp1 = await importSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      publicInput: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        activate: true,
+        displayName: 'Alpha Skill',
+        id: 'alpha-skill',
+      },
+      tree: skillTree('alpha-skill', 'v1 body'),
+    });
+    expect(imp1.value.revision).toBe(1);
+    assertNoCatalogJson(dataRoot, workspaceId);
+
+    const imp2 = await importSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      publicInput: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        activate: false,
+        displayName: 'Alpha Skill',
+        id: 'alpha-skill',
+      },
+      tree: skillTree('alpha-skill', 'v2 body'),
+    });
+    expect(imp2.value.revision).toBe(2);
+
+    // Worker skill inspection reads SQLite directly (no catalog.json).
+    const workerSkill = await readWorkerSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'alpha-skill',
+    });
+    expect(workerSkill.version.digest).toBe(imp1.value.version.digest);
+    expect(workerSkill.selectionSource).toBe('current');
+
+    const contentV2 = await readWorkspaceSkillContentOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'alpha-skill',
+      digest: imp2.value.version.digest,
+      path: 'SKILL.md',
+    });
+    expect(Buffer.from(contentV2.contentBase64, 'base64').toString('utf8')).toContain('v2 body');
+
+    const diff = await diffWorkspaceSkillVersionsOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'alpha-skill',
+      baseDigest: imp1.value.version.digest,
+      candidateDigest: imp2.value.version.digest,
+    });
+    expect(diff.changes).toHaveLength(1);
+
+    const pinned = await pinSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        skillId: 'alpha-skill',
+        digest: imp2.value.version.digest,
+        expectedPinDigest: null,
+      },
+    });
+    expect(pinned.value.revision).toBe(3);
+
+    const workerPinned = await readWorkerSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'alpha-skill',
+    });
+    expect(workerPinned.version.digest).toBe(imp2.value.version.digest);
+    expect(workerPinned.selectionSource).toBe('pin');
+
+    // 2. Light App definition import + instantiate + export on SQLite with zero catalog.json.
+    const tokenId = allocateEntityId('tok');
+    const lightAppCaller: AdmittedOperationContext = {
+      kind: 'public',
+      modelRole: null,
+      authentication: { credentialKind: 'token', credentialId: tokenId },
+      actor: { kind: 'token', userId: ownerId, tokenScope: 'server-admin', tokenId },
+      actorRef: { kind: 'user', id: ownerId },
+      caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
+      scope: { kind: 'workspace', workspaceId },
+    };
+    const defOps = createDefinitionOperations(dataRoot);
+    const kernelOps = createKernelOperations(dataRoot, () => false);
+    const proposal: OperationInput<'catalog.light-app-import'> = {
+      workspaceId,
+      requestId: randomUUID(),
+      entryId: 'notes',
+      expectedRevision: 3,
+      selectDefault: true,
+      displayName: 'Notes',
+      definition: {
+        format: 'openkit.light-app',
+        schemaVersion: 1,
+        title: 'Notes',
+        purpose: 'Track notes.',
+        references: [],
+        collections: [
+          {
+            name: 'entries',
+            type: 'base',
+            description: 'Entries.',
+            fields: [{ name: 'note', type: 'text', required: true, description: 'Note.' }],
+            indexes: [],
+          },
+        ],
+      },
+    };
+    const importedDef = await defOps['catalog.light-app-import'](proposal, lightAppCaller);
+    expect(importedDef.revision).toBe(4);
+    const exportedDef = await defOps['catalog.light-app-export'](
+      { workspaceId, entryId: 'notes' },
+      lightAppCaller
+    );
+    expect(exportedDef.entry.id).toBe('notes');
+    const instantiated = await kernelOps['kernel.apps.instantiate'](
+      { workspaceId, entryId: 'notes', requestId: randomUUID() },
+      lightAppCaller
+    );
+    expect(instantiated.definitionSource).toEqual({
+      entryId: 'notes',
+      digest: importedDef.version.digest,
+    });
+    assertNoCatalogJson(dataRoot, workspaceId);
+
+    // 3. Server MCP + Workspace MCP + shared MCP masking + HTTP headers in digest + restore clearing
+    //    personActions EVEN ON AN ALREADY-DISABLED MCP binding.
+    const dHeaderA = digestMcpConfig(
+      { kind: 'http', endpoint: 'https://mcp.example.com/v1', headers: { 'X-Route': 'a' } },
+      null
+    );
+    const dHeaderB = digestMcpConfig(
+      { kind: 'http', endpoint: 'https://mcp.example.com/v1', headers: { 'X-Route': 'b' } },
+      null
+    );
+    expect(dHeaderA).not.toBe(dHeaderB);
+
+    const serverMcp = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'shared-mcp',
+        displayName: 'Shared MCP',
+        allowedTools: ['read_item'],
+        declaration: {
+          kind: 'http',
+          endpoint: 'https://shared.example.com/mcp',
+          headers: { 'X-Tenant': 'shared' },
+        },
+      },
+    });
+    expect(serverMcp.value.revision).toBe(1);
+
+    const serverBindingOn = await updateServerMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        mcpId: 'shared-mcp',
+        bindingRevision: 1,
+        allowedTools: ['read_item'],
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 15_000,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    expect(serverBindingOn.value.revision).toBe(2);
+
+    // Workspace tool servers join Server + Workspace SQLite catalogs cleanly (zero catalog.json).
+    const joinedBeforeMask = await readToolServersOffMain(dataRoot, workspaceId, adminCaller);
+    expect(joinedBeforeMask.servers.map((s) => s.id)).toEqual(['shared-mcp']);
+
+    // Mask shared MCP in Workspace.
+    const masked = await setSharedMcpDisabledOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 4,
+        mcpId: 'shared-mcp',
+        disabled: true,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    expect(masked.value.revision).toBe(5);
+    const joinedAfterMask = await readToolServersOffMain(dataRoot, workspaceId, adminCaller);
+    expect(joinedAfterMask.servers).toEqual([]);
+
+    // Workspace MCP with enabled: false STILL carrying personActions -> restore MUST clear personActions!
+    const wsMcp = await createMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 5,
+        id: 'local-mcp',
+        displayName: 'Local MCP',
+        allowedTools: ['read_note'],
+        declaration: {
+          kind: 'http',
+          endpoint: 'https://local.example.com/mcp',
+          headers: { 'X-Route': 'v1' },
+        },
+      },
+    });
+    expect(wsMcp.value.revision).toBe(6);
+
+    const wsMcpDisabledWithPerson = await updateMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 6,
+        mcpId: 'local-mcp',
+        bindingRevision: 1,
+        allowedTools: ['read_note'],
+        enabled: false,
+        schemaPolicy: 'tracking',
+        timeoutMs: 15_000,
+        personActions: {
+          tools: [
+            {
+              name: 'read_note',
+              effect: 'read',
+              definition: {
+                name: 'read_note',
+                description: 'Read note',
+                inputSchema: { type: 'object', properties: {} },
+              },
+            },
+          ],
+          credentialBindings: [],
+        },
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    expect(wsMcpDisabledWithPerson.value.revision).toBe(7);
+
+    // Export from SQLite directly (zero catalog.json).
+    const wsSql = sqlHandle(fixture.workspace);
+    const exported = projectCatalogExportInTx(
+      wsSql,
+      join(dataRoot, 'workspaces', workspaceId, 'catalog'),
+      wsOwner
+    );
+    expect(exported.catalog.skills.entries.map((e) => e.id)).toEqual(['alpha-skill']);
+    expect(exported.catalog.lightApps.entries.map((e) => e.id)).toEqual(['notes']);
+    expect(exported.payloads).toHaveLength(2);
+
+    // Restore projection reports disabled MCP carrying personActions & fails closed on bad tx.
+    expect(projectSupplyToolResetInTx({} as never, wsOwner)).toMatchObject({
+      available: false,
+      reason: 'proof-unverified',
+    });
+    const resetProjection = projectSupplyToolResetInTx(wsSql as never, wsOwner);
+    expect(resetProjection.available).toBe(true);
+    expect(resetProjection.disabledTargets).toEqual([
+      expect.objectContaining({
+        targetKind: 'mcp',
+        targetId: 'local-mcp',
+        audiences: { workers: false, people: true },
+        action: 'disable',
+      }),
+    ]);
+
+    const serverResetProj = await projectServerCatalogToolResetOffMain(dataRoot, adminCaller);
+    expect(serverResetProj.available).toBe(true);
+    expect(serverResetProj.disabledTargets).toEqual([
+      expect.objectContaining({
+        targetKind: 'mcp',
+        targetId: 'shared-mcp',
+        audiences: { workers: true, people: false },
+        action: 'disable',
+      }),
+    ]);
+
+    // Execute restore deactivation on SQLite -> clears personActions even on already-disabled MCP!
+    const deactivated = disableSupplyToolsOnRestoreInTx({
+      tx: wsSql as never,
+      owner: wsOwner,
+      now: '2026-12-28T10:00:00.000Z',
+      actor: { kind: 'user', id: ownerId },
+      requestId: randomUUID(),
+    });
+    expect(deactivated).toEqual([{ targetKind: 'mcp', targetId: 'local-mcp' }]);
+    const afterRestore = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
+    const localBindingAfterRestore = afterRestore.mcp.bindings.find(
+      (b) => b.entryId === 'local-mcp'
+    );
+    expect(localBindingAfterRestore?.enabled).toBe(false);
+    expect(localBindingAfterRestore?.personActions).toBeUndefined();
+    expect(localBindingAfterRestore?.revision).toBe(3);
+
+    // Verify supplyCopy.verify succeeds on SQLite-only restored copy with zero catalog.json.
+    supplyCopy[0]!.verify!({
+      workspaceId,
+      root: join(dataRoot, 'workspaces', workspaceId),
+      tx: wsSql as never,
+      files: new Set<string>(),
+      restored: true,
+    } as never);
+
+    // Removing a Skill refuses ID reuse; removing a Server MCP clears binding & tombstones.
+    const removedSkill = await removeSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: afterRestore.revision,
+        skillId: 'alpha-skill',
+      },
+    });
+    expect(removedSkill.value.revision).toBe(afterRestore.revision + 1);
+    await expect(
+      importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: removedSkill.value.revision,
+          activate: false,
+          displayName: 'Alpha Skill',
+          id: 'alpha-skill',
+        },
+        tree: skillTree('alpha-skill', 'v3 after remove'),
+      })
+    ).rejects.toThrow();
+
+    const removedServerMcp = await removeServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        mcpId: 'shared-mcp',
+      },
+    });
+    expect(removedServerMcp.value.revision).toBe(3);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(removedSkill.value.revision);
+    assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('preserves V1 export after inactive V2 addition, keeps masks/history on rollback, and preserves connector source-only vs disable->re-enable binding_revision', async () => {
+    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const srvOwner: ResourceCatalogOwner = { kind: 'server' };
+    const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
+    const srvKey = supplyCatalogConfigKey(srvOwner);
+    const wsKey = supplyCatalogConfigKey(wsOwner);
+
+    // 1. Server Connector: stage V1 -> select (binding_revision 1) -> stage inactive V2 (source-only: binding_revision stays 1!)
+    //    -> disable (2) -> re-enable (3).
+    const conn: ConnectorConnection = {
+      connectionId: 'merchant-1',
+      region: 'SEA',
+      corporationId: 'corp-1',
+      workspaceIds: [workspaceId],
+      grants: {
+        appKey: allocateEntityId('grant'),
+        secretKey: allocateEntityId('grant'),
+      },
+    };
+    const staged1 = await stageConnectorOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        catalogScope: srvOwner,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        entryId: 'pos',
+        declaration: sampleConnectorDecl('Shops v1'),
+      },
+    });
+    const selected1 = await selectConnectorOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        catalogScope: srvOwner,
+        requestId: randomUUID(),
+        expectedRevision: staged1.value.revision,
+        entryId: 'pos',
+        versionDigest: staged1.value.versionDigest,
+        connection: conn,
+      },
+      authorized: true,
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    const srvSql = sqlHandle(fixture.core);
+    const rev1Head = readSupplyCatalogHeadStateInTx(srvSql, srvOwner);
+    const v1ExportBefore = supplyCatalogKindDescriptor.formatExportText(rev1Head.document!);
+    expect(rev1Head.document!.connectors.entries[0]!.binding?.revision).toBe(1);
+
+    // Stage inactive V2 -> V1 historical revision export remains byte-exact, and binding_revision stays 1!
+    const staged2 = await stageConnectorOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        catalogScope: srvOwner,
+        requestId: randomUUID(),
+        expectedRevision: selected1.value.revision,
+        entryId: 'pos',
+        declaration: sampleConnectorDecl('Shops v2 inactive'),
+      },
+    });
+    const rev1ReadBack = readConfigRevisionInTx(
+      srvSql,
+      supplyCatalogKindDescriptor,
+      srvKey,
+      rev1Head.revisionId!
+    );
+    expect(supplyCatalogKindDescriptor.formatExportText(rev1ReadBack!.document!)).toBe(
+      v1ExportBefore
+    );
+    const afterStage2 = await readServerCatalogOffMain(dataRoot, adminCaller);
+    expect(afterStage2.connectors?.entries[0]?.binding?.revision).toBe(1);
+
+    // Disable -> re-enable advances binding_revision 1 -> 2 -> 3.
+    const disabled = await disableOrRemoveConnectorOffMain(dataRoot, {
+      kind: 'disable',
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        catalogScope: srvOwner,
+        requestId: randomUUID(),
+        expectedRevision: staged2.value.revision,
+        entryId: 'pos',
+      },
+    });
+    const reenabled = await selectConnectorOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        catalogScope: srvOwner,
+        requestId: randomUUID(),
+        expectedRevision: disabled.value.revision,
+        entryId: 'pos',
+        versionDigest: staged1.value.versionDigest,
+        connection: conn,
+      },
+      authorized: true,
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    expect(reenabled.value.revision).toBe(5);
+    const afterReenable = await readServerCatalogOffMain(dataRoot, adminCaller);
+    expect(afterReenable.connectors?.entries[0]?.binding?.revision).toBe(3);
+
+    // 2. Rollback after removal + mask + newer entry preserves tombstones, local masks, later versions,
+    //    and advances MCP binding_revision from CURRENT predecessor.
+    const wsSql = sqlHandle(fixture.workspace);
+    const m1 = await createMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'mcp-keep',
+        displayName: 'Keep MCP',
+        allowedTools: ['read_a'],
+        declaration: { kind: 'http', endpoint: 'https://keep.example.com/mcp', headers: {} },
+      },
+    });
+    const m2 = await createMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: m1.value.revision,
+        id: 'mcp-gone',
+        displayName: 'Gone MCP',
+        allowedTools: ['read_b'],
+        declaration: { kind: 'http', endpoint: 'https://gone.example.com/mcp', headers: {} },
+      },
+    });
+    const historicalHead = readSupplyCatalogHeadStateInTx(wsSql, wsOwner);
+
+    const removedM2 = await removeMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: m2.value.revision,
+        mcpId: 'mcp-gone',
+      },
+    });
+    const maskedShared = await setSharedMcpDisabledOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: removedM2.value.revision,
+        mcpId: 'shared-masked',
+        disabled: true,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    await createMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: maskedShared.value.revision,
+        id: 'mcp-newer',
+        displayName: 'Newer MCP',
+        allowedTools: ['read_c'],
+        declaration: { kind: 'http', endpoint: 'https://newer.example.com/mcp', headers: {} },
+      },
+    });
+    const currentHead = readSupplyCatalogHeadStateInTx(wsSql, wsOwner);
+    const rolledDoc = buildSupplyCatalogRollbackDocument({
+      current: currentHead.document!,
+      historicalTarget: historicalHead.document!,
+    });
+    // Removed ID stays removed, local mask stays, newer entry stays, binding_revision advances from current!
+    expect(rolledDoc.mcp.entries.find((e) => e.id === 'mcp-gone')?.availability).toBe('removed');
+    expect(rolledDoc.mcp.disabledServerIds).toContain('shared-masked');
+    expect(rolledDoc.mcp.entries.find((e) => e.id === 'mcp-newer')?.availability).toBe('available');
+    expect(rolledDoc.mcp.bindings.find((b) => b.entryId === 'mcp-keep')?.revision).toBe(2);
+
+    // Publishing rollback succeeds cleanly on config_revisions spine.
+    const rbAudit = allocateEntityId('aud');
+    publishConfigRevisionInTx(wsSql, supplyCatalogKindDescriptor, {
+      key: wsKey,
+      expectedRevisionId: currentHead.revisionId,
+      document: rolledDoc,
+      proposer: { kind: 'user', id: ownerId },
+      reason: 'Rollback test',
+      decisionId: rbAudit,
+      auditEventId: rbAudit,
+      publishedAt: '2026-12-28T10:05:00.000Z',
+      targetGeneration: '1',
+      requestKey: `rollback:${randomUUID()}`,
+      inputHash: sha256CanonicalJson({ rollback: true }),
+    });
+    assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('enforces candidate submitter/owner withdrawal, atomic promotion, zero-revision rejection/withdrawal, purge protection of both digests, damaged retained refusal, and exact reimport with first origin', async () => {
+    const { fixture, memberId, adminCaller, memberCaller, adminSender, memberSender } =
+      setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
+    const wsKey = supplyCatalogConfigKey(wsOwner);
+    const wsSql = sqlHandle(fixture.workspace);
+
+    // Import Skill v1 (active default).
+    const imp1 = await importSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      publicInput: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        activate: true,
+        displayName: 'Skill One',
+        id: 'skill-one',
+      },
+      tree: skillTree('skill-one', 'original v1'),
+    });
+    const v1Digest = imp1.value.version.digest;
+    const v1CreatedAt = imp1.value.version.createdAt;
+    const v1Producer = imp1.value.version.producer;
+
+    // Member submits candidate v2 (producer = agent, submitter = member).
+    const sub1 = await submitSkillCandidateOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        skillId: 'skill-one',
+        baseDigest: v1Digest,
+        summary: 'Propose v2',
+      },
+      tree: skillTree('skill-one', 'candidate v2'),
+      producer: { kind: 'agent', id: 'worker-agent-1' },
+      uploadedSourceId: null,
+      evidenceRefs: ['ev:1', 'ev:2'],
+    });
+    const cand1Id = sub1.value.candidate.id;
+    const v2Digest = sub1.value.candidate.candidateDigest;
+    expect(sub1.value.revision).toBe(2);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(2);
+
+    // BOTH baseDigest (v1) AND candidateDigest (v2) resist purge while candidate is proposed!
+    await expect(
+      purgeSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 2,
+          skillId: 'skill-one',
+          digest: v1Digest,
+        },
+      })
+    ).rejects.toThrow();
+    await expect(
+      purgeSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 2,
+          skillId: 'skill-one',
+          digest: v2Digest,
+        },
+      })
+    ).rejects.toThrow();
+
+    // Non-submitter non-owner CANNOT withdraw; submitter CAN withdraw with ZERO new config_revisions!
+    const thirdUserId = allocateEntityId('usr');
+    fixture.workspace
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+         VALUES (?, ?, 'active', '2026-12-22T00:00:00.000Z', 1, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z')`
+      )
+      .run(workspaceId, thirdUserId);
+    await expect(
+      withdrawSkillCandidateOffMain(dataRoot, {
+        caller: { kind: 'user', userId: thirdUserId, isDeploymentAdministrator: false },
+        sender: {
+          actor: { kind: 'user', id: thirdUserId },
+          authentication: { credentialKind: 'session', credentialId: null },
+        },
+        command: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 2,
+          candidateId: cand1Id,
+        },
+        configurationOwner: false,
+      })
+    ).rejects.toThrow();
+
+    const withdrawn = await withdrawSkillCandidateOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        candidateId: cand1Id,
+      },
+      configurationOwner: false,
+    });
+    expect(withdrawn.value.revision).toBe(2);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(2); // ZERO new standing revisions!
+
+    // Submit candidate v3 and REJECT -> ZERO new config_revisions!
+    const sub2 = await submitSkillCandidateOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        skillId: 'skill-one',
+        baseDigest: v1Digest,
+        summary: 'Propose v3 to reject',
+      },
+      tree: skillTree('skill-one', 'candidate v3'),
+      producer: { kind: 'user', id: memberId },
+      uploadedSourceId: null,
+      evidenceRefs: ['ev:3'],
+    });
+    expect(sub2.value.revision).toBe(3);
+    const rejected = await decideSkillCandidateOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 3,
+        candidateId: sub2.value.candidate.id,
+        decision: 'rejected',
+        expectedCurrentDigest: v1Digest,
+      },
+    });
+    expect(rejected.value.revision).toBe(3);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(3); // ZERO new standing revisions!
+
+    // Submit candidate v4 and PROMOTE -> atomically advances supply.catalog/default AND marks promoted!
+    const sub3 = await submitSkillCandidateOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 3,
+        skillId: 'skill-one',
+        baseDigest: v1Digest,
+        summary: 'Propose v4 to promote',
+      },
+      tree: skillTree('skill-one', 'candidate v4 promoted'),
+      producer: { kind: 'user', id: memberId },
+      uploadedSourceId: null,
+      evidenceRefs: ['ev:4'],
+    });
+    expect(sub3.value.revision).toBe(4);
+    const v4Digest = sub3.value.candidate.candidateDigest;
+    const promoted = await decideSkillCandidateOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 4,
+        candidateId: sub3.value.candidate.id,
+        decision: 'promoted',
+        expectedCurrentDigest: v1Digest,
+      },
+    });
+    expect(promoted.value.revision).toBe(5);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(5);
+
+    const catAfterPromote = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(catAfterPromote.skills.entries.find((e) => e.id === 'skill-one')?.currentDigest).toBe(
+      v4Digest
+    );
+    expect(
+      catAfterPromote.skills.candidates.find((c) => c.id === sub3.value.candidate.id)?.disposition
+    ).toBe('promoted');
+
+    // Payload-only purge of old v1 -> ZERO new config_revisions!
+    const purgeReqId = randomUUID();
+    const purged = await purgeSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: purgeReqId,
+        expectedRevision: 5,
+        skillId: 'skill-one',
+        digest: v1Digest,
+      },
+    });
+    expect(purged.value.revision).toBe(5);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(5); // ZERO new standing revisions!
+    expect(
+      inspectSkillPayloadStateInTx(wsSql, {
+        entryId: 'skill-one',
+        digest: v1Digest,
+        bytesPresentAndVerified: false,
+      })
+    ).toBe('purged');
+
+    // Purged version metadata stays readable, content fails as resource_unavailable (distinct from recovery_required).
+    const v1Meta = await readWorkspaceSkillVersionOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'skill-one',
+      digest: v1Digest,
+    });
+    expect(v1Meta.contentState).toBe('purged');
+    await expect(
+      readWorkspaceSkillContentOffMain(dataRoot, {
+        caller: adminCaller,
+        workspaceId,
+        entryId: 'skill-one',
+        digest: v1Digest,
+        path: 'SKILL.md',
+      })
+    ).rejects.toMatchObject({ code: 'resource_unavailable' });
+
+    // Exact reimport of purged v1 restores retained bytes AND preserves FIRST origin!
+    const reimported = await importSkillOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      publicInput: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 5,
+        activate: false,
+        displayName: 'Skill One',
+        id: 'skill-one',
+      },
+      tree: skillTree('skill-one', 'original v1'),
+    });
+    expect(reimported.value.version.digest).toBe(v1Digest);
+    expect(reimported.value.version.createdAt).toBe(v1CreatedAt);
+    expect(reimported.value.version.producer).toEqual(v1Producer);
+    expect(reimported.value.version.contentState).toBe('retained');
+
+    // Damaged/missing retained bytes on v2 NEVER infer purged: refuses as recovery_required / CatalogIntegrityError!
+    rmSync(skillSnapshotPath(dataRoot, workspaceId, 'skill-one', v2Digest), {
+      recursive: true,
+      force: true,
+    });
+    expect(
+      inspectSkillPayloadStateInTx(wsSql, {
+        entryId: 'skill-one',
+        digest: v2Digest,
+        bytesPresentAndVerified: false,
+      })
+    ).toBe('integrity-failure');
+    await expect(
+      readWorkspaceSkillContentOffMain(dataRoot, {
+        caller: adminCaller,
+        workspaceId,
+        entryId: 'skill-one',
+        digest: v2Digest,
+        path: 'SKILL.md',
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(() =>
+      projectCatalogExportInTx(wsSql, join(dataRoot, 'workspaces', workspaceId, 'catalog'), wsOwner)
+    ).toThrow(CatalogIntegrityError);
+
+    // Expired receipt (> 7 days) replays exact prior result from SQLite audit_events + supply.catalog,
+    // and conflicting input on same requestId refuses with IdempotencyKeyConflictError!
+    const replayReqId = randomUUID();
+    const sel = await selectSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: replayReqId,
+        expectedRevision: reimported.value.revision,
+        skillId: 'skill-one',
+        digest: v1Digest,
+        expectedCurrentDigest: v4Digest,
+      },
+    });
+    const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    fixture.workspace
+      .prepare(`UPDATE idempotency_requests SET expires_at = ? WHERE request_id = ?`)
+      .run(oldTime, replayReqId);
+    fixture.workspace
+      .prepare(`UPDATE audit_events SET created_at = ? WHERE request_id = ?`)
+      .run(oldTime, replayReqId);
+    const replayedAfterExpiry = await selectSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: replayReqId,
+        expectedRevision: reimported.value.revision,
+        skillId: 'skill-one',
+        digest: v1Digest,
+        expectedCurrentDigest: v4Digest,
+      },
+    });
+    expect(replayedAfterExpiry.replayed).toBe(true);
+    expect(replayedAfterExpiry.value.revision).toBe(sel.value.revision);
+
+    await expect(
+      selectSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: replayReqId,
+          expectedRevision: reimported.value.revision,
+          skillId: 'skill-one',
+          digest: v4Digest,
+          expectedCurrentDigest: v4Digest,
+        },
+      })
+    ).rejects.toThrow(IdempotencyKeyConflictError);
+
+    assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('supports stopped conversion: refuses uncertain legacy markers, preserves terminal candidates & null submitter without reopening, and serves converted roots with zero catalog.json', async () => {
+    const { fixture, ownerId, memberId, adminCaller, memberCaller, adminSender, memberSender } =
+      setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
+    const srvOwner: ResourceCatalogOwner = { kind: 'server' };
+    const wsSql = sqlHandle(fixture.workspace);
+    const srvSql = sqlHandle(fixture.core);
+
+    // 1. Arrange a legacy catalog.json with an UNCONFIRMED publication marker (interrupted commit).
+    //    verifyLegacyCatalogPublicationMarkersInTx MUST refuse with recovery_required without mutating source!
+    const legacyDir = join(dataRoot, 'legacy-predecessor');
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyImported = importWorkspaceSkill({
+      activate: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      dataRoot: legacyDir,
+      displayName: 'Legacy Skill',
+      expectedRevision: 0,
+      id: 'legacy-skill',
+      producer: { kind: 'user', id: ownerId },
+      publicationAuditAdmissionId: allocateEntityId('aud'),
+      tree: skillTree('legacy-skill', 'legacy body'),
+      workspaceId,
+    });
+    const legacyPath = resourceCatalogDocumentPath(legacyDir, wsOwner);
+    const strictRead = readResourceCatalogAt(legacyPath, wsOwner);
+    expect(strictRead.skills.entries[0]!.id).toBe('legacy-skill');
+    expect(() =>
+      verifyLegacyCatalogPublicationMarkersInTx(wsSql as never, {
+        owner: wsOwner,
+        catalog: strictRead,
+        catalogExists: true,
+        check: 'stopped-conversion-check',
+      })
+    ).toThrow(StorageOperationRefusalError);
+
+    // 2. Convert legacy Workspace + Server documents into SQLite via stopped-conversion interfaces,
+    //    including a terminal rejected candidate AND a proposed legacy candidate with submitter: null.
+    const convertedDoc: ResourceCatalogDocument = {
+      ...strictRead,
+      publicationAuditRefs: undefined,
+    };
+    const wsV2 = convertLegacyCatalogDocumentToSupplyV2(convertedDoc);
+    initializeConfigRevisionInTx(wsSql, supplyCatalogKindDescriptor, {
+      key: supplyCatalogConfigKey(wsOwner),
+      origin: 'admitted-import',
+      document: wsV2,
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T09:00:00.000Z',
+      targetGeneration: '1',
+      reason: 'Stopped A1 conversion import',
+    });
+    importLegacySkillPayloadStateInTx(wsSql, {
+      entryId: 'legacy-skill',
+      digest: legacyImported.version.digest,
+      contentState: 'retained',
+    });
+    // Copy the immutable Skill snapshot tree into the converted root (zero catalog.json!).
+    const convertedTree = importWorkspaceSkill({
+      activate: true,
+      baseCatalog: {
+        ...convertedDoc,
+        revision: 0,
+        skills: { entries: [], versions: [], pins: [], candidates: [] },
+      },
+      createdAt: '2026-12-01T00:00:00.000Z',
+      dataRoot,
+      displayName: 'Legacy Skill',
+      expectedRevision: 0,
+      id: 'legacy-skill',
+      persist: false,
+      producer: { kind: 'user', id: ownerId },
+      tree: skillTree('legacy-skill', 'legacy body'),
+      workspaceId,
+    });
+    expect(convertedTree.version.digest).toBe(legacyImported.version.digest);
+
+    const terminalCandId = allocateEntityId('cand');
+    const terminalAuditId = allocateEntityId('aud');
+    importLegacySkillCandidateInTx(wsSql, {
+      id: terminalCandId,
+      entryId: 'legacy-skill',
+      producer: { kind: 'user', id: memberId },
+      submitter: { kind: 'user', id: memberId },
+      summary: 'Already rejected before conversion',
+      createdAt: '2026-12-01T00:01:00.000Z',
+      baseDigest: legacyImported.version.digest,
+      candidateDigest: legacyImported.version.digest,
+      disposition: 'rejected',
+      decisionAuditRef: terminalAuditId,
+      decider: { kind: 'user', id: ownerId },
+      decidedAt: '2026-12-01T00:02:00.000Z',
+      evidenceRefs: ['ev:legacy-1', 'ev:legacy-2'],
+    });
+
+    const nullSubmitterCandId = allocateEntityId('cand');
+    importLegacySkillCandidateInTx(wsSql, {
+      id: nullSubmitterCandId,
+      entryId: 'legacy-skill',
+      producer: { kind: 'user', id: memberId },
+      submitter: null,
+      summary: 'Historical candidate with unknown submitter',
+      createdAt: '2026-12-01T00:03:00.000Z',
+      baseDigest: legacyImported.version.digest,
+      candidateDigest: legacyImported.version.digest,
+      disposition: 'proposed',
+      decisionAuditRef: null,
+      decider: null,
+      decidedAt: null,
+      evidenceRefs: ['ev:null-sub'],
+    });
+
+    // Also initialize Server catalog in core.sqlite via stopped-conversion interface.
+    initializeConfigRevisionInTx(srvSql, supplyCatalogKindDescriptor, {
+      key: supplyCatalogConfigKey(srvOwner),
+      origin: 'admitted-import',
+      document: convertLegacyCatalogDocumentToSupplyV2({
+        schemaVersion: 1,
+        scope: 'server',
+        revision: 1,
+        skills: { entries: [], versions: [], pins: [], candidates: [] },
+        mcp: {
+          entries: [
+            {
+              id: 'converted-srv-mcp',
+              displayName: 'Converted Server MCP',
+              availability: 'available',
+              currentVersionDigest: digestMcpConfig(
+                { kind: 'http', endpoint: 'https://conv.example.com/mcp', headers: {} },
+                null
+              ),
+            },
+          ],
+          versions: [
+            {
+              entryId: 'converted-srv-mcp',
+              digest: digestMcpConfig(
+                { kind: 'http', endpoint: 'https://conv.example.com/mcp', headers: {} },
+                null
+              ),
+              digestFormat: 'openkit-mcp-config-v1',
+              createdAt: '2026-12-01T00:00:00.000Z',
+              declaration: { kind: 'http', endpoint: 'https://conv.example.com/mcp', headers: {} },
+              packageRootDigest: null,
+              pluginVersionDigest: null,
+              provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
+              publisherLabel: null,
+            },
+          ],
+          bindings: [],
+          disabledServerIds: [],
+        },
+        plugins: { entries: [], versions: [], installations: [] },
+        lightApps: { entries: [], versions: [], pins: [] },
+      }),
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T09:00:00.000Z',
+      targetGeneration: '1',
+      reason: 'Stopped A1 server conversion import',
+    });
+
+    assertNoCatalogJson(dataRoot, workspaceId);
+
+    // 3. Exercise LIVE Storage Worker callers directly on the converted Server & Workspace root!
+    const liveServer = await readServerCatalogOffMain(dataRoot, adminCaller);
+    expect(liveServer.revision).toBe(1);
+    expect(liveServer.mcp.entries.map((e) => e.id)).toEqual(['converted-srv-mcp']);
+
+    const stagedSrvV2 = await stageServerMcpVersionOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        mcpId: 'converted-srv-mcp',
+        displayName: 'Converted Server MCP',
+        allowedTools: ['read_item'],
+        declaration: { kind: 'http', endpoint: 'https://conv-v2.example.com/mcp', headers: {} },
+      },
+    });
+    expect(stagedSrvV2.value.revision).toBe(2);
+
+    const liveWsSkill = await readWorkerSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'legacy-skill',
+    });
+    expect(liveWsSkill.version.digest).toBe(legacyImported.version.digest);
+
+    // Terminal candidate is NOT reopened: attempting to promote or withdraw it refuses!
+    await expect(
+      decideSkillCandidateOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+          candidateId: terminalCandId,
+          decision: 'promoted',
+          expectedCurrentDigest: legacyImported.version.digest,
+        },
+      })
+    ).rejects.toThrow();
+
+    // Legacy null-submitter candidate grants NO withdrawal right to member (even though member is producer!),
+    // while configuration owner CAN withdraw it with ZERO new config_revisions!
+    await expect(
+      withdrawSkillCandidateOffMain(dataRoot, {
+        caller: memberCaller,
+        sender: memberSender,
+        command: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 1,
+          candidateId: nullSubmitterCandId,
+        },
+        configurationOwner: false,
+      })
+    ).rejects.toThrow();
+
+    const ownerWithdrewNullSubmitter = await withdrawSkillCandidateOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        candidateId: nullSubmitterCandId,
+      },
+      configurationOwner: true,
+    });
+    expect(ownerWithdrewNullSubmitter.value.revision).toBe(1);
+    expect(ownerWithdrewNullSubmitter.value.evidenceRefs).toEqual(['ev:null-sub']);
+
+    // Also verify selectMcpOffMain works on SQLite root (exercises workspace MCP select).
+    const wsMcp = await createMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        id: 'ws-mcp',
+        displayName: 'WS MCP',
+        allowedTools: ['read_a'],
+        declaration: { kind: 'http', endpoint: 'https://ws.example.com/mcp', headers: {} },
+      },
+    });
+    const selWsMcp = await selectMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: wsMcp.value.revision,
+        mcpId: 'ws-mcp',
+        digest: wsMcp.value.versionDigest,
+        expectedCurrentDigest: wsMcp.value.versionDigest,
+      },
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+    });
+    expect(selWsMcp.value.revision).toBe(wsMcp.value.revision + 1);
+    assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('keeps Supply writes atomic inside one SQLite transaction: rolled-back tx leaves no head or selection even if snapshot bytes exist on disk', async () => {
+    const { fixture, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const wsKey = supplyCatalogConfigKey({ kind: 'workspace', workspaceId });
+
+    // Arm an INSERT-only expression index in `onAfterAdmit` (AFTER Commit 1 durable admission
+    // commits, BEFORE Commit 2 runs). Unlike a trigger on protected `idempotency_requests` (which
+    // fails connection admission in `control-store.ts`), SQLite evaluates this index ONLY at the
+    // `INSERT INTO idempotency_requests` inside Commit 2 after disk staging and SQLite publication.
+    let admitHookCalls = 0;
+    const failedReqId = randomUUID();
+    let caughtError: unknown;
+    try {
+      await importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: failedReqId,
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'Atomic Skill',
+          id: 'atomic-skill',
+        },
+        tree: skillTree('atomic-skill', 'atomic body'),
+        onAfterAdmit: () => {
+          admitHookCalls += 1;
+          fixture.workspace.exec(
+            `CREATE INDEX refuse_receipt
+             ON idempotency_requests(json_extract(command_name, '$.name'))
+             WHERE command_name = 'catalog.skill-import'`
+          );
+        },
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    // Prove Commit 1 ran and Commit 2 reached receipt INSERT and failed with commit-unknown.
+    expect(admitHookCalls).toBe(1);
+    expect(caughtError).toBeInstanceOf(ControlStoreWorkerError);
+    expect(caughtError).toMatchObject({
+      code: 'commit-unknown',
+      commit: 'unknown',
+    });
+
+    // Separate earlier durable admission (Commit 1) persisted, while Commit 2 rolled back cleanly
+    // with the failed receipt INSERT: zero completion audit, zero receipt, zero supply.catalog rows.
+    const admissionRows = fixture.workspace
+      .prepare(
+        `SELECT action, outcome FROM audit_events
+         WHERE request_id = ? AND action = 'catalog.skill-import.admit'`
+      )
+      .all(failedReqId) as Array<{ readonly action: string; readonly outcome: string }>;
+    expect(admissionRows).toEqual([{ action: 'catalog.skill-import.admit', outcome: 'succeeded' }]);
+
+    const completionCount = (
+      fixture.workspace
+        .prepare(
+          `SELECT COUNT(*) AS count FROM audit_events
+           WHERE request_id = ? AND action = 'catalog.skill-import'`
+        )
+        .get(failedReqId) as { readonly count: number }
+    ).count;
+    expect(completionCount).toBe(0);
+
+    const receiptCount = (
+      fixture.workspace
+        .prepare(`SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?`)
+        .get(failedReqId) as { readonly count: number }
+    ).count;
+    expect(receiptCount).toBe(0);
+
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(0);
+    for (const table of [
+      'config_heads',
+      'supply_versions',
+      'supply_entries',
+      'supply_revision_versions',
+      'supply_skill_inventory',
+      'supply_payload_state',
+    ] as const) {
+      const count = (
+        fixture.workspace.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+      expect(count, `expected 0 rows in ${table} after Commit 2 rollback`).toBe(0);
+    }
+
+    // Staged Skill snapshot bytes WERE written on disk inside Commit 2 handler before the receipt
+    // INSERT aborted — proving Commit 2 handler executed AND that unreferenced disk bytes alone
+    // confer zero catalog selection or Worker visibility.
+    const stagedSkillDir = join(
+      dataRoot,
+      'workspaces',
+      workspaceId,
+      'catalog',
+      'skill-snapshots',
+      'atomic-skill'
+    );
+    expect(existsSync(stagedSkillDir)).toBe(true);
+    const stagedDigests = readdirSync(stagedSkillDir);
+    expect(stagedDigests).toHaveLength(1);
+    expect(existsSync(join(stagedSkillDir, stagedDigests[0]!, 'SKILL.md'))).toBe(true);
+
+    const afterRollback = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(afterRollback.revision).toBe(0);
+    expect(afterRollback.skills.entries).toEqual([]);
+    expect(afterRollback.skills.versions).toEqual([]);
+    await expect(
+      readWorkerSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        workspaceId,
+        entryId: 'atomic-skill',
+      })
+    ).rejects.toThrow();
+    assertNoCatalogJson(dataRoot, workspaceId);
+
+    // Drop the fault index and verify replay consequences through the real owner:
+    // 1) Replaying the SAME failed requestId fails closed (`recovery_required`) on the prior
+    //    Commit 1 admission without selecting the Skill or mutating the catalog.
+    fixture.workspace.exec(`DROP INDEX refuse_receipt`);
+    await expect(
+      importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: failedReqId,
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'Atomic Skill',
+          id: 'atomic-skill',
+        },
+        tree: skillTree('atomic-skill', 'atomic body'),
+      })
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    const afterSameIdReplay = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(afterSameIdReplay.revision).toBe(0);
+    expect(afterSameIdReplay.skills.entries).toEqual([]);
+
+    // 2) Retrying with a FRESH requestId succeeds cleanly and serves the exact digest.
+    const succeeded = await importSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      publicInput: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        activate: true,
+        displayName: 'Atomic Skill',
+        id: 'atomic-skill',
+      },
+      tree: skillTree('atomic-skill', 'atomic body'),
+    });
+    expect(succeeded.value.revision).toBe(1);
+    const workerSkill = await readWorkerSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      workspaceId,
+      entryId: 'atomic-skill',
+    });
+    expect(workerSkill.version.digest).toBe(succeeded.value.version.digest);
+    expect(`sha256:${stagedDigests[0]}`).toBe(succeeded.value.version.digest);
+    assertNoCatalogJson(dataRoot, workspaceId);
+  });
+});

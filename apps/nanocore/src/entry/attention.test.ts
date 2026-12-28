@@ -17,7 +17,7 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceFixture,
@@ -132,7 +132,12 @@ async function list(
     ...(other ? [other] : []),
   ]);
   const context = {
-    caller: { kind: 'user', userId, isDeploymentAdministrator: userId === ADMINISTRATOR },
+    caller: {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator: userId === ADMINISTRATOR,
+      closed: EMPTY_CLOSED_THREADS,
+    },
   } as unknown as AdmittedOperationContext;
   const response = await operations['attention.list'](
     { workspaceId: fixture.workspaceId },

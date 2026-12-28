@@ -37,6 +37,7 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import { requireScopedPolicy } from '../policy/admitted-document.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -85,14 +86,11 @@ async function readCatalogAsync(files: AsyncRuntimeConfigFileService, id: string
   }
 }
 
-function assertWorkspaceAttachmentSourcePolicy(
-  snapshot: RuntimeConfigSnapshot,
-  workspaceId: string
-): void {
-  const workspace = snapshot.workspaceConfigs.find((entry) => entry.workspaceId === workspaceId);
+function assertWorkspaceAttachmentSourcePolicy(dataRoot: string, workspaceId: string): void {
+  const { server, workspace } = requireScopedPolicy(dataRoot, workspaceId);
   if (
-    hasUnprovedWorkspaceSourcePolicy(snapshot.openKitConfig.policy?.mediation, workspaceId) ||
-    hasUnprovedWorkspaceSourcePolicy(workspace?.config.workspace.policy?.mediation, workspaceId)
+    hasUnprovedWorkspaceSourcePolicy(server, workspaceId) ||
+    hasUnprovedWorkspaceSourcePolicy(workspace, workspaceId)
   ) {
     throw new TurnStartValidationError(
       'workspace_source_policy_blocked',
@@ -227,7 +225,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           if (existingSource) return;
           const snapshot = runtimeConfig.current();
           try {
-            assertWorkspaceAttachmentSourcePolicy(snapshot, workspaceId);
+            assertWorkspaceAttachmentSourcePolicy(dataRoot, workspaceId);
           } catch (error) {
             if (!(error instanceof TurnStartValidationError)) throw error;
             throw repositoryPolicyRefusal(error);

@@ -85,6 +85,7 @@ function mount(complete: boolean) {
   const cache = queryOwner();
   owners.push(cache);
   const api = client({
+    'caller.read': async () => ({ userId: USER }),
     'goal.read': async () => view,
     'thread.timeline': async () => page('Coordinator note'),
   });

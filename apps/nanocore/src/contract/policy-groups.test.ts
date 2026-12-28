@@ -8,9 +8,13 @@ import {
   type PolicyDocumentV1,
 } from '@openkit/protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import { listWorkspacePermissionDecisionsOffMain } from '../policy/permission-decisions.js';
-import { validateWorkspaceResourcePolicyGroups } from '../policy/resource-policy-requests.js';
+import {
+  readWorkspacePolicyHeadForResourceRequest,
+  validateWorkspaceResourcePolicyGroups,
+} from '../policy/resource-policy-requests.js';
 import { validatePolicyDocument } from '../policy/statements.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -262,11 +266,7 @@ describe('Policy groups in restrictions contract (sprint-access 4.2)', () => {
     await core.stop();
     // Capture the exact stored Server Policy document (with server-stamped authoredAt) while `member`
     // is in `contractors`, before the member-only edit removes them.
-    const savedServerWhileInGroup = (
-      JSON.parse(await readFile(join(persistedRoot, 'config', 'server.jsonc'), 'utf8')) as {
-        policy: { mediation: PolicyDocumentV1 };
-      }
-    ).policy.mediation;
+    const savedServerWhileInGroup = await readAdmittedPolicyDocumentOffMain(persistedRoot);
     const restarted = await startCore({
       dataRoot: persistedRoot,
       mode: 'server',
@@ -867,17 +867,18 @@ describe('Policy groups in restrictions contract (sprint-access 4.2)', () => {
       groups: [{ id: 'contractors', members: [secondMember.userId, member.userId] }],
       statements: makeThreadStatements(threadA, 'contractors'),
     });
-    const wsConfigAfterReorder = JSON.parse(
-      await readFile(join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'), 'utf8')
-    ) as { workspace: { policy: { mediation: PolicyDocumentV1 } } };
-    expect(wsConfigAfterReorder.workspace.policy.mediation.groups).toEqual([sharedGroup]);
+    const { document: workspaceAfterReorder } = await readWorkspacePolicyHeadForResourceRequest(
+      { dataRoot },
+      workspaceId
+    );
+    expect(workspaceAfterReorder.groups).toEqual([sharedGroup]);
     expect(
       (await core.call('thread.read', { workspaceId, threadId: threadB }, member.session)).status
     ).toBe(404);
 
     // 5. Apply-time check refuses against live Workspace Policy groups if the existing group changed.
     expect(() =>
-      validateWorkspaceResourcePolicyGroups(wsConfigAfterReorder.workspace.policy.mediation, {
+      validateWorkspaceResourcePolicyGroups(workspaceAfterReorder, {
         schemaVersion: 1,
         groups: [{ id: 'contractors', members: [secondMember.userId] }],
         statements: makeThreadStatements(threadA, 'contractors'),

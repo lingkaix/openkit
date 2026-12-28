@@ -11,7 +11,8 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   gateway,
   leaf,
@@ -23,6 +24,7 @@ import {
   supply,
 } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import * as vaultStorage from '../vault/vault-storage.js';
 import {
   GATEWAY_ROUTE_COOLDOWN_MAX_MS,
   GatewayAttemptFailure,
@@ -44,7 +46,12 @@ async function conversations(routes: ReturnType<typeof supply>) {
   const workspaceId = fixture.workspaceId;
   const workspaceDb = { scope: 'workspace' as const, dataRoot: fixture.dataRoot, workspaceId };
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const historyScope = () => workspaceHistory(fixture.dataRoot, workspaceId, caller);
   const contact: string[] = [];
@@ -484,7 +491,12 @@ async function streamedPublicHarness(
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const historyScope = () => workspaceHistory(fixture.dataRoot, workspaceId, caller);
   const routes = supply(config, [...profiles]);
@@ -1135,18 +1147,32 @@ it('ordinary OAuth token refresh keeps an active route cooldown while a new sign
   await sub.a.reloginInPlace();
   expect(await call(false)).toBe('first');
 
-  // Cool first again, then a sign-in whose credential is stored still clears cooldown even if a later projection step fails.
+  // Drop the answer after the sign-in and its observation commit together.
   expect(await call(true, false)).toBe('second');
   expect(await call(false)).toBe('second');
-  const writeProjectionSpy = vi
-    .spyOn(
-      sub.routes.accounts as unknown as { writeLoggedInProjection: () => Promise<void> },
-      'writeLoggedInProjection'
-    )
-    .mockRejectedValueOnce(new Error('projection_write_failed'));
-  await sub.a.reloginInPlace();
-  writeProjectionSpy.mockRestore();
-  expect(await call(false)).toBe('first');
+  const before = await sub.a.handle.getCredentialVersion();
+  expect(before).toBeDefined();
+  const advance = vaultStorage.advanceVaultReferenceOffMain;
+  const commits: string[] = [];
+  const reply = vi
+    .spyOn(vaultStorage, 'advanceVaultReferenceOffMain')
+    .mockImplementationOnce(async (root, input) => {
+      const saved = await advance(root, input);
+      commits.push(`${saved.referenceId}:${saved.currentVersion}`);
+      throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+    });
+  try {
+    await sub.a.reloginInPlace();
+    const [referenceId, version] = before!.split(':');
+    const next = `${referenceId}:${Number(version) + 1}`;
+    expect(commits).toEqual([next]);
+    expect(await sub.a.handle.getCredentialVersion()).toBe(next);
+    expect(await call(false)).toBe('first');
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(await sub.a.handle.getCredentialVersion()).toBe(next);
+  } finally {
+    reply.mockRestore();
+  }
 
   // Standard (a): handle invalidation and recreation on the same referenceId never returns to an earlier identity.
   const idBeforeInvalidate = await sub.a.handle.getBindingIdentity();

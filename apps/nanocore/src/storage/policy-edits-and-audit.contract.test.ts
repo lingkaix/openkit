@@ -1,11 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import {
   allocateEntityId,
   type PolicyDocumentV1,
   type PolicyExternalActionResourceV1,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
+import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -14,15 +15,28 @@ import {
   type WorkspaceMembershipSnapshot,
 } from '../auth/workspace-membership-context.js';
 import {
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from '../config/index.js';
+import {
   type ActionAuthorityCaller,
   type ActionAuthorityTarget,
   type ActionConditionOwner,
   evaluateActionAuthority,
 } from '../policy/action-conditions.js';
-import { compileServerPolicy, runWithAdmittedPolicySnapshot } from '../policy/admitted-document.js';
-import { preparePolicyConfiguration, recordPolicyWriteDecision } from '../policy/configuration.js';
-import { policyWritesInTx } from '../policy/permission-decisions.js';
-import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from '../policy/statements.js';
+import { compileServerPolicy, withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
+import { preparePolicyConfiguration } from '../policy/configuration.js';
+import {
+  listServerPermissionDecisionsOffMain,
+  policyWritesInTx,
+} from '../policy/permission-decisions.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  policyRevisionKind,
+} from '../policy/policy-revision-kind.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
+import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
@@ -101,28 +115,77 @@ function makeToken(
   };
 }
 
-function makeFakeFiles(currentServerJson: { value: string }) {
-  return {
-    readFile: () => ({
-      file: {
-        id: 'server.jsonc',
-        kind: 'server' as const,
-        path: 'server.jsonc',
-        revision: 'rev-1',
-      },
-      content: currentServerJson.value,
-    }),
-    validate: () => ({
-      valid: true,
-      plan: {
-        warnings: [],
-        requiresRestart: [],
-        restartRequired: false,
-        changes: [],
-        effectiveConfig: {},
-      },
-    }),
-  };
+const revisions = createConfigurationRevisionService(
+  createConfigurationRevisionRegistry([policyRevisionKind])
+);
+const server = { kind: 'server' } as const;
+const readHead = (dataRoot: string) =>
+  revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', server, CORE_CALLER);
+
+function initializePolicy(target: StorageFixture, adminId: string, adminTokenId: string) {
+  const sessionId = allocateEntityId('auth');
+  const credentialExpiry = new Date(Date.now() + 86_400_000).toISOString();
+  target.core
+    .prepare(
+      `INSERT INTO users (id, display_name, email, status, kind, personal_workspace_id) VALUES (?, 'Admin', 'admin@example.test', 'active', 'human', ?)`
+    )
+    .run(adminId, target.workspaceId);
+  target.core
+    .prepare(
+      `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      sessionId,
+      Date.parse(credentialExpiry),
+      randomUUID(),
+      Date.parse(PAST),
+      Date.parse(PAST),
+      adminId
+    );
+  target.core
+    .prepare(
+      `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, status, issued_at, expires_at) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?)`
+    )
+    .run(
+      adminTokenId,
+      hashOpenKitAccessTokenSecret(`okt_${randomUUID()}`),
+      adminId,
+      PAST,
+      credentialExpiry
+    );
+  controlStoreFor(target.core).write((tx) => ensureInitialPolicyRevisionInTx(tx, server));
+  controlStoreFor(target.workspace).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: target.workspaceId })
+  );
+  return sessionId;
+}
+
+async function publishEdit(
+  dataRoot: string,
+  actor: Actor,
+  expectedHeadRevisionId: string,
+  prepared: Awaited<ReturnType<typeof preparePolicyConfiguration>>
+) {
+  const { proposed, rationale, proposer } = prepared.policyProposal;
+  const edit = { expectedHeadRevisionId, proposed, rationale, proposer, serverMode: true };
+  const preview = await revisions.preview(dataRoot, 'policy', server, edit, CORE_CALLER);
+  const recorded = await revisions.publish(
+    dataRoot,
+    'policy',
+    server,
+    {
+      ...edit,
+      requestId: randomUUID(),
+      actor: toStoragePolicyActor(actor),
+      reviewContextDigest: preview.reviewContextDigest,
+      affectedWorkspaces: preview.generation.workspaces.map(({ workspaceId }) => ({ workspaceId })),
+    },
+    CORE_CALLER
+  );
+  const active = await readHead(dataRoot);
+  expect(active.headRevisionId).toBe(recorded.revisionId);
+  expect(active.revision.document).toEqual(proposed);
+  return recorded;
 }
 
 describe('Policy edits, bidirectional Audit, non-caching pending answers, and isolated credential revocation (A-POL-23/102-104/118, ENG-SPC-RULES-1227)', () => {
@@ -134,19 +197,15 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     fixture = createStorageFixture([adminId, aliceId]);
     const { dataRoot, workspaceId } = fixture;
 
-    for (const [id, name] of [
-      [adminId, 'Admin'],
-      [aliceId, 'Alice'],
-    ] as const) {
-      fixture.core
-        .prepare('INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, ?)')
-        .run(id, name, `${id}@example.test`, 'active');
-    }
+    const sessionId = initializePolicy(fixture, adminId, adminTokenId);
+    fixture.core
+      .prepare('INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, ?)')
+      .run(aliceId, 'Alice', `${aliceId}@example.test`, 'active');
 
     const adminActor: Actor = {
       kind: 'session',
       userId: adminId,
-      sessionId: 'sess-admin',
+      sessionId,
       adminTokenId,
     };
     const aliceActor: Actor = {
@@ -244,13 +303,6 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       },
     ];
 
-    let currentPolicy: PolicyDocumentV1 = EMPTY_POLICY_DOCUMENT;
-    let policyWrites = 1;
-    const serverJson = {
-      value: JSON.stringify({ schemaVersion: 1, policy: { mediation: currentPolicy } }, null, 2),
-    };
-    const files = makeFakeFiles(serverJson);
-
     const makeOwner = (doc: PolicyDocumentV1): ActionConditionOwner => {
       const compiled = compileServerPolicy(doc);
       return {
@@ -265,24 +317,16 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       };
     };
 
-    const runInPolicy = <T>(actor: Actor, fn: (owner: ActionConditionOwner) => Promise<T> | T) => {
-      const compiled = compileServerPolicy(currentPolicy);
-      const owner = makeOwner(currentPolicy);
+    const runInPolicy = async <T>(
+      actor: Actor,
+      fn: (owner: ActionConditionOwner) => Promise<T> | T
+    ) => {
+      const owner = makeOwner((await readHead(dataRoot)).revision.document);
       return runWithWorkspaceMembershipContext(
         dataRoot,
         workspaceId,
         async () => ({ authority: buildAuthority(actor), snapshots }),
-        () =>
-          runWithAdmittedPolicySnapshot(
-            {
-              dataRoot,
-              admittedRevisions: new Set([policyDigest(currentPolicy)]),
-              writes: policyWrites,
-              serverPolicy: compiled,
-              policyWriteEffect: currentPolicy.statements.length > 0 ? 'took-effect' : 'none',
-            },
-            () => fn(owner)
-          )
+        () => withAdmittedPolicySnapshot(dataRoot, () => fn(owner))
       );
     };
 
@@ -374,11 +418,12 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     };
 
     const addDecision = await runInPolicy(adminActor, async (owner) => {
+      const { headRevisionId } = await readHead(dataRoot);
       const prepared = await preparePolicyConfiguration({
         request: {
           targetFamily: 'policy',
           targetId: 'server',
-          expectedRevision: 'rev-1',
+          expectedRevision: headRevisionId,
           changes: {
             proposed: addedPolicy,
             rationale: 'Allow Alice exact CRM update and gate CRM reads',
@@ -387,29 +432,12 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
         actor: adminActor,
         mode: 'server',
         coreDb: owner,
-        files: files as never,
-        loadedPolicy: currentPolicy,
       });
       expect(prepared.policyProposal.validation).toBe('valid');
       expect(prepared.after.statements.map((s) => s.id)).toEqual(
         expect.arrayContaining(['allow-crm-update', 'ask-crm-read'])
       );
-      const recorded = await recordPolicyWriteDecision({
-        coreDb: owner,
-        actor: adminActor,
-        candidate: {
-          artifactId: allocateEntityId('ar'),
-          contentDigest: policyDigest(prepared.after),
-        },
-        proposal: prepared.policyProposal,
-        requestId: 'req-add-policy',
-        threadId: allocateEntityId('th'),
-        turnId: allocateEntityId('tu'),
-      });
-      currentPolicy = prepared.after;
-      serverJson.value = prepared.content;
-      policyWrites += 1;
-      return recorded;
+      return publishEdit(dataRoot, adminActor, headRevisionId, prepared);
     });
     expect(addDecision.decisionId).toMatch(/^pd_/);
 
@@ -443,7 +471,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
         request: {
           targetFamily: 'policy',
           targetId: 'server',
-          expectedRevision: 'rev-1',
+          expectedRevision: addDecision.revisionId,
           changes: {
             proposed: EMPTY_POLICY_DOCUMENT,
             rationale: 'Remove CRM write exception and read gate',
@@ -452,28 +480,11 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
         actor: adminActor,
         mode: 'server',
         coreDb: owner,
-        files: files as never,
-        loadedPolicy: currentPolicy,
       });
       expect(prepared.policyProposal.validation).toBe('valid');
       expect(prepared.after.statements.map((s) => s.id)).not.toContain('allow-crm-update');
       expect(prepared.after.statements.map((s) => s.id)).not.toContain('ask-crm-read');
-      const recorded = await recordPolicyWriteDecision({
-        coreDb: owner,
-        actor: adminActor,
-        candidate: {
-          artifactId: allocateEntityId('ar'),
-          contentDigest: policyDigest(prepared.after),
-        },
-        proposal: prepared.policyProposal,
-        requestId: 'req-remove-policy',
-        threadId: allocateEntityId('th'),
-        turnId: allocateEntityId('tu'),
-      });
-      currentPolicy = prepared.after;
-      serverJson.value = prepared.content;
-      policyWrites += 1;
-      return recorded;
+      return publishEdit(dataRoot, adminActor, addDecision.revisionId, prepared);
     });
     expect(removeDecision.decisionId).not.toBe(addDecision.decisionId);
     expect(store.read(policyWritesInTx)).toBe(originalWrites + 2);
@@ -504,14 +515,26 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       ).decision
     ).toBe('allow');
 
-    // Both forward and reverse Policy write decisions produced distinct Server Audit events.
+    // A-POL-34. Each publication links its deciding permission to its own Server Audit event.
     const audit = await listServerAuditEvents(dataRoot, CORE_CALLER);
-    const policyAudits = audit.filter(
-      (event) =>
-        event.action === 'permission.decision' &&
-        event.resource === 'permission:workspace.configure'
-    );
-    expect(policyAudits.length).toBeGreaterThanOrEqual(2);
+    const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER);
+    expect(removeDecision.auditEventId).not.toBe(addDecision.auditEventId);
+    for (const { auditEventId, decisionId } of [addDecision, removeDecision]) {
+      expect(decisions.find((row) => row.decisionId === decisionId)).toMatchObject({
+        action: 'workspace.configure',
+        result: 'allow',
+        auditEventId,
+      });
+      expect(audit.filter((event) => event.permissionDecisionId === decisionId)).toEqual([
+        expect.objectContaining({
+          id: auditEventId,
+          action: 'policy.write',
+          resource: 'policy:server',
+          actor: { kind: 'user', id: adminId },
+          outcome: 'succeeded',
+        }),
+      ]);
+    }
   });
 
   it('never caches a pending answer across queued revocation or restart, and isolates revocation of one damaged/revoked Token', async () => {
@@ -524,14 +547,22 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
 
     let tokenDamagedStatus: 'active' | 'revoked' = 'active';
     let aliceMemberStatus: 'active' | 'removed' = 'active';
-    let policyWrites = 10;
+    initializePolicy(fixture, adminId, allocateEntityId('tok'));
+    // Empty and absent groups are distinct documents with the same outside-write behavior.
+    const emptyGroups = { ...EMPTY_POLICY_DOCUMENT, groups: [] };
+    for (let i = 0; i < 10; i++) {
+      await publishServerPolicy(
+        dataRoot,
+        adminId,
+        i % 2 === 0 ? emptyGroups : EMPTY_POLICY_DOCUMENT
+      );
+    }
     const target = makeTarget(workspaceId, { effect: 'write' });
 
-    const runFreshRestartEval = (
-      caller: Extract<ActionAuthorityCaller, { readonly actor: Actor }>,
-      doc: PolicyDocumentV1 = EMPTY_POLICY_DOCUMENT
+    const runFreshRestartEval = async (
+      caller: Extract<ActionAuthorityCaller, { readonly actor: Actor }>
     ) => {
-      const validated = validatePolicyDocument(doc);
+      const validated = (await readHead(dataRoot)).revision.document;
       const compiled = compileServerPolicy(validated);
       const owner: ActionConditionOwner = {
         dataRoot,
@@ -623,21 +654,13 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
         workspaceId,
         async () => ({ authority, snapshots }),
         () =>
-          runWithAdmittedPolicySnapshot(
-            {
-              dataRoot,
-              admittedRevisions: new Set([policyDigest(validated)]),
-              writes: policyWrites,
-              serverPolicy: compiled,
-              policyWriteEffect: validated.statements.length > 0 ? 'took-effect' : 'none',
-            },
-            () =>
-              evaluateActionAuthority(owner, {
-                caller,
-                target,
-                operation: 'action.execute',
-                now: NOW,
-              })
+          withAdmittedPolicySnapshot(dataRoot, () =>
+            evaluateActionAuthority(owner, {
+              caller,
+              target,
+              operation: 'action.execute',
+              now: NOW,
+            })
           )
       );
     };
@@ -682,7 +705,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     expect(siblingTokenDecision.reasons[0]?.code).toBe('approval_required_default_outside_write');
 
     // Policy revision bump invalidates earlier pending answer's policyWrites binding (never cached).
-    policyWrites = 11;
+    await publishServerPolicy(dataRoot, adminId, emptyGroups);
     const afterPolicyBump = await runFreshRestartEval(healthyCaller);
     expect(afterPolicyBump.invalidatingFacts.policyWrites).toBe(11);
     expect(afterPolicyBump.invalidatingFacts.policyWrites).not.toBe(

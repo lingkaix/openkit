@@ -15,8 +15,8 @@ export function seedRestoreActor(dataRoot: string, caller: UserStorageCaller) {
   try {
     const issued = core
       .prepare(`INSERT INTO openkit_access_tokens
-        (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-        SELECT ?, ?, id, 'server-admin', '[]', 'active', '2000-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z'
+        (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+        SELECT ?, ?, id, 'server-admin', 'active', '2000-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z'
         FROM users WHERE id = ? AND kind = 'human' AND status = 'active'`)
       .run(tokenId, sha256Hex(tokenId), caller.userId);
     if (issued.changes !== 1) throw new Error('Restore fixture requires an active human User.');

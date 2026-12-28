@@ -27,11 +27,13 @@ import { closeWithDeadline, forceShutdownAtDeadline } from './bootstrap/shutdown
 import { checkBootVaultBackend } from './bootstrap/vault.js';
 import { type CoreComposition, composeCore } from './composition/compose.js';
 import type { LiveFacts } from './composition/core-module.js';
+import type { DataRootConfigAuthority } from './config/boot-config.js';
 import { resolveDataRoot } from './config/data-root.js';
-import { type CoreMode, resolveMode } from './config/mode.js';
+import type { CoreMode } from './config/mode.js';
 import {
   createRuntimeConfigManager,
   loadRuntimeConfig,
+  loadStartupBootAndConfig,
   type RuntimeConfigManager,
 } from './config/runtime-config.js';
 import {
@@ -58,6 +60,7 @@ import {
 } from './storage/fs-layout.js';
 import { shutdownTelemetry, startTelemetry } from './telemetry.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
+import { getChannelRefusalShutdownFence } from './workspace/channel-refusal.js';
 
 /** Below the 10 s after which a container runtime kills a process that does not stop. */
 const SHUTDOWN_DEADLINE_MS = 9_000;
@@ -78,6 +81,7 @@ let readiness = computeBootReadinessSnapshot({ bootId });
 let shutdownCompletion: Promise<void> | undefined;
 let freshInitialization = false;
 let mode: CoreMode | undefined;
+let configAuthority: DataRootConfigAuthority | undefined;
 let localUserId: string | undefined;
 let bootReleaseIdentity: BootReleaseIdentity | undefined;
 let runtimeConfig: RuntimeConfigManager | undefined;
@@ -121,17 +125,29 @@ const boot = await runBootPhases({
       run: async () => {
         bootReleaseIdentity = readBootReleaseIdentity();
         const options = { quarantineMalformedWorkspaceConfig: true, version: 1 };
-        // The mode decides whether this process may start, so it is read before a template is written.
-        mode = resolveMode(process.env, loadRuntimeConfig(dataRoot, options).openKitConfig);
-        resolveBetterAuthSecret(process.env, mode);
-        ensureConfigTemplateSurface(dataRoot, {
-          releaseWorkerImage: bootReleaseIdentity.workerImage,
+        // S2 §§4.6/5.4: S2 & mixed roots route through loadBootConfig (refusing mixed roots and
+        // never recreating legacy config/server.jsonc); unconverted legacy roots preserve stopped
+        // conversion while config.apply / config.bundle-apply fail closed at runtime.
+        const startup = loadStartupBootAndConfig({
+          dataRoot,
+          env: process.env,
+          runtimeConfigOptions: options,
         });
-        const initialSnapshot = loadRuntimeConfig(dataRoot, options);
+        configAuthority = startup.authority;
+        mode = startup.mode;
+        resolveBetterAuthSecret(process.env, mode);
+        let initialSnapshot = startup.initialSnapshot;
+        if (startup.authority === 'unconverted-legacy') {
+          ensureConfigTemplateSurface(dataRoot, {
+            releaseWorkerImage: bootReleaseIdentity.workerImage,
+          });
+          initialSnapshot = loadRuntimeConfig(dataRoot, options);
+        }
         listeners = await prepareListeners(process.env, mode, initialSnapshot.openKitConfig);
         runtimeConfig = createRuntimeConfigManager({
           dataRoot,
           initialSnapshot,
+          s2ConfigActive: startup.s2ConfigActive,
           checkListenerTlsChange: listeners.checkTlsChange,
           verifyVaultKeyFile: (path) => vault.verifyKeyFile(path),
           // The modules that hold these facts do not exist yet; each check reads them when it runs.
@@ -160,6 +176,7 @@ const boot = await runBootPhases({
         if (freshInitialization)
           ensureLayout(dataRoot, {
             releaseWorkerImage: required(bootReleaseIdentity, 'release identity').workerImage,
+            seedLegacyConfigTemplates: configAuthority === 'unconverted-legacy',
           });
         // A restored data root can lack the empty directory that holds the lock.
         else ensureCanonicalDirectory(dirname(dataRootLockPath(dataRoot)), 0o777, 'retry-creation');
@@ -297,6 +314,7 @@ function compose(): CoreComposition {
           nanoHostListenerCertificateNotAfter: listeners?.nanoHostCertificateNotAfter() ?? null,
         }),
       listenerPosture: () => required(listeners, 'listeners').snapshot(),
+      renewListenerTls: () => required(listeners, 'listeners').renewTls(),
       shutdown: stopping.signal,
     },
     facts
@@ -403,6 +421,16 @@ function shutdown(signal: NodeJS.Signals): void {
           listener?.catch(() => undefined);
         };
         close(listeners?.closeApp());
+        // S2 R1 verdict: fence new workspace updates, drain admitted ones, and keep any unrecorded
+        // live-only Channel refusal observable across shutdown.
+        await step('channel-refusal.fence', async () => {
+          const drained = await getChannelRefusalShutdownFence(dataRoot).fenceAndDrainForShutdown();
+          if (drained.liveOnlyRefusals.length > 0) {
+            console.warn(
+              `Unrecorded live-only Channel refusals held on shutdown: ${drained.liveOnlyRefusals.join(', ')}`
+            );
+          }
+        });
         for (const module of [...(composition?.modules ?? [])].reverse()) {
           // Execution stopped before this. Until then a Host delivers what a finished Worker said.
           if (module.owner === 'Hosts') close(listeners?.closeNanoHost());

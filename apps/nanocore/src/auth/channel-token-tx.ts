@@ -15,7 +15,7 @@ import {
   type OpenKitAccessTokenRow,
   permitsNativeEntryInTx,
   presentControlFacts,
-  readOpenKitAccessTokenRow,
+  readOpenKitAccessTokenRowsInTx,
   recordTokenLifecycleAuditInTx,
 } from './identity-tx.js';
 
@@ -72,9 +72,10 @@ export function listChannelTokensInTx(
     channel
   );
   try {
-    return rows
-      .filter(({ status }, index) => index === 0 || status === 'active')
-      .map(readOpenKitAccessTokenRow);
+    return readOpenKitAccessTokenRowsInTx(
+      tx,
+      rows.filter(({ status }, index) => index === 0 || status === 'active')
+    );
   } catch {
     return [];
   }

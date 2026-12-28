@@ -43,7 +43,10 @@ it('A-WRK-9: the same cards survive a change of intent and cancellation without 
     expect(reply.status, id).toBe(200);
     return (await reply.json()) as T;
   }
-  const origin = await operation<{ id: string }>('thread.create', { name: 'Source conversation' });
+  const origin = await operation<{ id: string }>('thread.create', {
+    name: 'Source conversation',
+    visibility: 'workspace',
+  });
   const created = await operation('goal.create', {
     originThreadId: origin.id,
     intent: 'Review a release design',

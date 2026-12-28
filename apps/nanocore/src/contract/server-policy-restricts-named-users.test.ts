@@ -6,8 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { applyEdits, modify } from 'jsonc-parser';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
@@ -1136,133 +1136,6 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     ok(await core.call('user.disable', { targetUserId: administrator.userId }, ownerAdmin.session));
   });
 
-  it('keeps own credential management and own Turn interruption available when Server Policy is unadmitted while refusing operations on others with 503', async () => {
-    // A-POL-39, A-POL-75
-    const { workspaceId, administrator, owner, member } = seed.team;
-    const before = await openBeforeTheHost(seed);
-    const memberOwnToken = await issueToken(before.core, administrator, member, {
-      scope: 'workspace',
-      workspaceIds: [workspaceId],
-    });
-    const otherToken = await issueToken(before.core, administrator, owner, {
-      scope: 'workspace',
-      workspaceIds: [workspaceId],
-    });
-    const memberExtraSession = await openSession(before.core, 'member', 'sign-in');
-    const memberTurn = await startTask(
-      before.core,
-      workspaceId,
-      member,
-      undefined,
-      'Own waiting task under unadmitted policy.'
-    );
-    const ownerTurn = await startTask(
-      before.core,
-      workspaceId,
-      owner,
-      undefined,
-      'Another person waiting task under unadmitted policy.'
-    );
-    const beforeMemberCreds = ok(
-      await before.core.call('credential.list', {}, memberExtraSession.session)
-    ) as { items: { kind: string; id: string; current?: boolean }[] };
-    const extraSessionId = beforeMemberCreds.items.find(
-      (item) => item.kind === 'auth-session' && item.current
-    )?.id;
-    expect(extraSessionId).toBeTruthy();
-
-    const dataRoot = before.core.dataRoot;
-    await before.core.stop();
-
-    // Hand-edit server.jsonc with an active statement that has no admitted policy-write record.
-    const serverConfigPath = join(dataRoot, 'config', 'server.jsonc');
-    const rawConfig = await readFile(serverConfigPath, 'utf8');
-    const unadmittedPolicy = {
-      schemaVersion: 1,
-      statements: [
-        serverUserProhibition('unadmitted-hand-edit', administrator.userId, member.userId, [
-          'turn.run',
-        ]),
-      ],
-    };
-    const withPolicy = applyEdits(
-      rawConfig,
-      modify(rawConfig, ['policy', 'mediation'], unadmittedPolicy, {
-        formattingOptions: { insertSpaces: true, tabSize: 2 },
-      })
-    );
-    const edited = applyEdits(
-      withPolicy,
-      modify(withPolicy, ['security', 'pauseAgentWork'], true, {
-        formattingOptions: { insertSpaces: true, tabSize: 2 },
-      })
-    );
-    await writeFile(serverConfigPath, edited, 'utf8');
-
-    const core = await startCore({ dataRoot, mode: 'server' });
-
-    // Listing own credentials stays available (200) and hides server-wide credentials.
-    const memberList = ok(await core.call('credential.list', {}, member.session)) as {
-      canManageServerCredentials: boolean;
-      items: { kind: string; id: string }[];
-    };
-    expect(memberList.canManageServerCredentials).toBe(false);
-    expect(memberList.items.some((item) => item.id === memberOwnToken.tokenId)).toBe(true);
-    expect(memberList.items.some((item) => item.id === otherToken.tokenId)).toBe(false);
-
-    const adminList = ok(await core.call('credential.list', {}, administrator.session)) as {
-      canManageServerCredentials: boolean;
-      canManageOperationsDelegation: boolean;
-      items: { kind: string; id: string }[];
-    };
-    expect(adminList.canManageServerCredentials).toBe(false);
-    expect(adminList.canManageOperationsDelegation).toBe(false);
-    expect(adminList.items.some((item) => item.id === otherToken.tokenId)).toBe(false);
-    expect(adminList.items.some((item) => item.kind === 'nanohost-transport')).toBe(false);
-
-    // Revoking an own Token and an own session stay available (200).
-    ok(
-      await core.call(
-        'credential.revoke',
-        { kind: 'access-token', id: memberOwnToken.tokenId },
-        member.session
-      )
-    );
-    ok(
-      await core.call(
-        'credential.revoke',
-        { kind: 'auth-session', id: extraSessionId },
-        member.session
-      )
-    );
-
-    // Stopping an own Turn stays available (200).
-    ok(
-      await core.call(
-        'turn.interrupt',
-        { workspaceId, threadId: memberTurn.threadId, turnId: memberTurn.turnId },
-        member.session
-      )
-    );
-
-    // Operations on other people's credentials or Turns fail closed with typed 503.
-    const revokeOther = await core.call(
-      'credential.revoke',
-      { kind: 'access-token', id: otherToken.tokenId },
-      administrator.session
-    );
-    expect(revokeOther.status, revokeOther.raw).toBe(503);
-    expect(revokeOther.body.code).toBe('policy_admission_unavailable');
-
-    const interruptOther = await core.call(
-      'turn.interrupt',
-      { workspaceId, threadId: ownerTurn.threadId, turnId: ownerTurn.turnId },
-      administrator.session
-    );
-    expect(interruptOther.status, interruptOther.raw).toBe(503);
-    expect(interruptOther.body.code).toBe('policy_admission_unavailable');
-  });
-
   it('applies a Server Policy restriction naming vault.admin to withdrawal while keeping a vault.withdraw restriction narrower than vault.admin', async () => {
     // A-POL-36, A-POL-39, A-IDN-21
     const core = await openDeployment();
@@ -1342,18 +1215,8 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     ).toBe(403);
 
     // The stored Server Policy rule stays unchanged on disk (names only vault.admin, no rewrite).
-    const storedServerConfig = JSON.parse(
-      await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8')
-    ) as {
-      policy?: {
-        mediation?: {
-          statements?: { id: string; scope?: { actions?: string[] } }[];
-        };
-      };
-    };
-    const storedRule = storedServerConfig.policy?.mediation?.statements?.find(
-      (entry) => entry.id === denyOwnerVaultAdmin.id
-    );
+    const storedServer = await readAdmittedPolicyDocumentOffMain(core.dataRoot);
+    const storedRule = storedServer.statements.find((entry) => entry.id === denyOwnerVaultAdmin.id);
     expect(storedRule?.scope?.actions).toEqual(['vault.admin']);
 
     // Removing the vault.admin restriction restores owner withdrawal.

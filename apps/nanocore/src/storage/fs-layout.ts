@@ -210,10 +210,16 @@ export interface WorkspaceLayoutPaths {
  * @param root Data root directory to initialize.
  * @returns Absolute or relative paths for the created layout.
  */
-export function ensureLayout(
-  root: string,
-  options?: { readonly releaseWorkerImage: ReleaseWorkerImageResolution }
-): FsLayoutPaths {
+export interface EnsureLayoutOptions {
+  readonly releaseWorkerImage?: ReleaseWorkerImageResolution | undefined;
+  /**
+   * When `false`, initializes the directory tree and `server/layout.json` without creating legacy
+   * `config/server.jsonc` templates (used for fresh S2 SQLite roots). Defaults to `true`.
+   */
+  readonly seedLegacyConfigTemplates?: boolean | undefined;
+}
+
+export function ensureLayout(root: string, options?: EnsureLayoutOptions): FsLayoutPaths {
   const paths = ensureLayoutDirectories(root, options);
   // A visible marker may remain after a failed publication acknowledgement.
   syncCanonicalDirectory(paths.server);
@@ -233,7 +239,7 @@ export function ensureLayout(
  */
 export function ensureLayoutDirectories(
   root: string,
-  options: { readonly releaseWorkerImage: ReleaseWorkerImageResolution } | undefined
+  options: EnsureLayoutOptions | undefined
 ): FsLayoutPaths {
   const serverRoot = resolveDataRootPath(root, 'server');
   const paths: FsLayoutPaths = {
@@ -560,10 +566,7 @@ function dataRootLayoutMarkerPath(root: string): string {
  *
  * @param root Data root directory.
  */
-function ensureDataRootLayoutMarker(
-  root: string,
-  options?: { readonly releaseWorkerImage: ReleaseWorkerImageResolution }
-): void {
+function ensureDataRootLayoutMarker(root: string, options?: EnsureLayoutOptions): void {
   const markerPath = dataRootLayoutMarkerPath(root);
 
   const markerExists = existsSync(markerPath);
@@ -580,14 +583,22 @@ function ensureDataRootLayoutMarker(
 
   ensureCanonicalDirectory(dirname(markerPath), 0o777, 'retry-creation');
   if (markerExists) readDataRootLayoutMarker(root);
-  // Direct layout initialization also supplies every file before committing the marker.
-  ensureConfigTemplateSurface(root, options);
+  // Direct layout initialization also supplies legacy templates unless opted out for fresh S2 roots.
+  const seedLegacyTemplates = options?.seedLegacyConfigTemplates ?? true;
+  if (seedLegacyTemplates) {
+    ensureConfigTemplateSurface(
+      root,
+      options?.releaseWorkerImage ? { releaseWorkerImage: options.releaseWorkerImage } : undefined
+    );
+  }
   if (!markerExists) {
     // A retry can see files whose directory entries were not acknowledged.
-    const config = resolveDataRootPath(root, 'config');
-    syncCanonicalDirectory(join(config, 'providers'));
-    syncCanonicalDirectory(join(config, 'agents'));
-    syncCanonicalDirectory(config);
+    if (seedLegacyTemplates) {
+      const config = resolveDataRootPath(root, 'config');
+      syncCanonicalDirectory(join(config, 'providers'));
+      syncCanonicalDirectory(join(config, 'agents'));
+      syncCanonicalDirectory(config);
+    }
     writeBootLayoutMarker(markerPath);
   }
 }

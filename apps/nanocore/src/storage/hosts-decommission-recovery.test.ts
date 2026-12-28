@@ -74,9 +74,9 @@ function createSignoutFixture(): Fixture {
     coreSqlite
       .prepare(
         `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, workspace_ids_json, status,
+           token_id, token_hash, owner_user_id, scope, status,
            issued_at, expires_at
-         ) VALUES (?, ?, ?, 'server-admin', '[]', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
+         ) VALUES (?, ?, ?, 'server-admin', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
       )
       .run(adminTokenId, 'b'.repeat(64), adminUserId);
     coreSqlite.pragma('wal_checkpoint(TRUNCATE)');

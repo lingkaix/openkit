@@ -1,0 +1,429 @@
+import {
+  type ConfigEntityKey,
+  digestMcpConfig,
+  type SupplyCatalogConfigV2,
+} from '@openkit/config-schema';
+import type { ActorRef } from '@openkit/protocol';
+import Database from 'better-sqlite3';
+import { describe, expect, it } from 'vitest';
+import {
+  buildSupplyCatalogRollbackDocument,
+  checkSkillPayloadPurgeEligibilityInTx,
+  computeNextConnectorBindingRevision,
+  computeNextMcpBindingState,
+  ensureSkillPayloadRetainedInTx,
+  ensureSupplyCatalogSchema,
+  inspectSkillPayloadStateInTx,
+  markSkillPayloadPurgedInTx,
+  promoteSkillCandidateInTx,
+  proposeSkillCandidateInTx,
+  reconcileRestoredSupplyCatalog,
+  rejectSkillCandidateInTx,
+  supplyCatalogKindDescriptor,
+  verifyAdmittedSupplyActionBinding,
+  withdrawSkillCandidateInTx,
+} from '../catalog/supply-catalog-sql.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import {
+  ensureConfigSpineSchema,
+  initializeConfigRevisionInTx,
+  publishConfigRevisionInTx,
+  readConfigRevisionInTx,
+} from '../config/config-spine-sql.js';
+
+function makeWsDb(): ConfigSqlHandle {
+  const db = new Database(':memory:');
+  const tx: ConfigSqlHandle = {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: db.prepare(sql).run(...params).changes,
+    }),
+  };
+  ensureConfigSpineSchema(tx, 'workspace');
+  ensureSupplyCatalogSchema(tx, 'workspace');
+  return tx;
+}
+
+const ADMIN: ActorRef = { kind: 'user', id: 'usr_admin' };
+const SKILL_V1_DIGEST = `sha256:${'1'.repeat(64)}`;
+const SKILL_V2_DIGEST = `sha256:${'2'.repeat(64)}`;
+const WS_KEY: ConfigEntityKey = {
+  scopeKind: 'workspace',
+  ownerId: 'ws_0195f000-0000-7000-8000-000000000001',
+  kind: 'supply.catalog',
+  instanceId: 'default',
+};
+
+describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/candidates/purge (R1 #3)', () => {
+  it('includes HTTP routing headers in MCP version digest, enforces native binding_revision rules, and clears personActions on disabled MCP restore', () => {
+    const d1 = digestMcpConfig(
+      { kind: 'http', endpoint: 'https://mcp.example.com/v1', headers: { 'X-Tenant': 'alpha' } },
+      null
+    );
+    const d2 = digestMcpConfig(
+      { kind: 'http', endpoint: 'https://mcp.example.com/v1', headers: { 'X-Tenant': 'beta' } },
+      null
+    );
+    expect(d1).not.toBe(d2);
+
+    // MCP binding increments on every write, clears personActions on endpoint switch.
+    const b1 = computeNextMcpBindingState({
+      current: {
+        bindingRevision: 2,
+        endpoint: 'https://a.example.com',
+        enabled: true,
+        personActions: { enabled: true },
+      },
+      expectedBindingRevision: 2,
+      nextEndpoint: 'https://b.example.com',
+      nextEnabled: true,
+      nextPersonActions: { enabled: true },
+    });
+    expect(b1.bindingRevision).toBe(3);
+    expect(b1.personActions).toBeUndefined();
+
+    // Connector binding: source-only change keeps binding_revision; disable->re-enable advances it!
+    const sameConn = { region: 'us', corporation: 'acme' };
+    const revUnchanged = computeNextConnectorBindingRevision({
+      current: { enabled: true, bindingRevision: 4, connection: sameConn },
+      expectedBindingRevision: 4,
+      nextEnabled: true,
+      nextConnection: sameConn,
+    });
+    expect(revUnchanged).toBe(4);
+
+    const revDisabled = computeNextConnectorBindingRevision({
+      current: { enabled: true, bindingRevision: 4, connection: sameConn },
+      expectedBindingRevision: 4,
+      nextEnabled: false,
+      nextConnection: sameConn,
+    });
+    expect(revDisabled).toBe(5);
+
+    const revReenabled = computeNextConnectorBindingRevision({
+      current: { enabled: false, bindingRevision: 5, connection: sameConn },
+      expectedBindingRevision: 5,
+      nextEnabled: true,
+      nextConnection: sameConn,
+    });
+    expect(revReenabled).toBe(6);
+
+    // Restore clears personActions EVEN ON AN ALREADY DISABLED MCP binding and advances revision once.
+    const catalogBeforeRestore: SupplyCatalogConfigV2 = {
+      schemaVersion: 2,
+      scope: 'workspace',
+      skills: { entries: [], versions: [], pins: [] },
+      mcp: {
+        entries: [
+          {
+            id: 'crm-mcp',
+            displayName: 'CRM',
+            availability: 'available',
+            currentVersionDigest: d1,
+          },
+        ],
+        versions: [
+          {
+            entryId: 'crm-mcp',
+            digest: d1,
+            digestFormat: 'openkit-mcp-config-v1',
+            createdAt: '2026-12-28T00:00:00.000Z',
+            declaration: {
+              kind: 'http',
+              endpoint: 'https://mcp.example.com/v1',
+              headers: { 'X-Tenant': 'alpha' },
+            },
+            packageRootDigest: null,
+            pluginVersionDigest: null,
+            provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
+            publisherLabel: null,
+          },
+        ],
+        bindings: [
+          {
+            entryId: 'crm-mcp',
+            enabled: false,
+            timeoutMs: 60000,
+            schemaPolicy: 'pinned',
+            pinnedSchemaSnapshotId: null,
+            packageDataKey: 'crm-mcp',
+            revision: 3,
+            allowedTools: ['search'],
+            credentialBindings: [],
+            personActions: {
+              tools: [
+                {
+                  name: 'search',
+                  effect: 'read',
+                  definition: {
+                    name: 'search',
+                    description: 'Search CRM',
+                    inputSchema: { type: 'object' },
+                  },
+                },
+              ],
+              credentialBindings: [],
+            },
+          },
+        ],
+        disabledServerIds: [],
+      },
+      plugins: { entries: [], versions: [], installations: [] },
+      connectors: { entries: [], versions: [] },
+      lightApps: { entries: [], versions: [], pins: [] },
+    };
+
+    const reconciled = reconcileRestoredSupplyCatalog(catalogBeforeRestore);
+    expect(reconciled.mcp.bindings[0]?.enabled).toBe(false);
+    expect(reconciled.mcp.bindings[0]?.personActions).toBeUndefined();
+    expect(reconciled.mcp.bindings[0]?.revision).toBe(4);
+
+    // Admitted action dispatch rejects old binding_revision even if re-enabled with identical values!
+    const reenabledCatalog: SupplyCatalogConfigV2 = {
+      ...reconciled,
+      mcp: {
+        ...reconciled.mcp,
+        bindings: [{ ...reconciled.mcp.bindings[0]!, enabled: true, revision: 5 }],
+      },
+    };
+    expect(
+      verifyAdmittedSupplyActionBinding({
+        currentCatalog: reenabledCatalog,
+        kind: 'mcp',
+        entryId: 'crm-mcp',
+        admittedVersionDigest: d1,
+        admittedBindingRevision: 3,
+      })
+    ).toEqual({ valid: false, reason: 'mcp_binding_revision_mismatch' });
+  });
+
+  it('keeps V1 old exports exact when V2 is added inactive, preserves masks and history on rollback, and isolates operational candidates and payload purge', () => {
+    const tx = makeWsDb();
+    const skillV1 = {
+      createdAt: '2026-12-28T00:00:00.000Z',
+      digest: SKILL_V1_DIGEST,
+      digestFormat: 'openkit-tree-v1' as const,
+      entryId: 'coding-skill',
+      inventory: [
+        {
+          executable: false,
+          kind: 'file' as const,
+          path: 'SKILL.md',
+          sha256: SKILL_V1_DIGEST,
+          size: 12,
+        },
+      ],
+      producer: { kind: 'user' as const, id: 'usr_origin' },
+      provenance: {
+        baseDigest: null,
+        pluginMemberKey: null,
+        pluginVersionDigest: null,
+        sourceCommit: 'a'.repeat(40),
+        sourceLocator: 'https://github.com/openkit/skills.git',
+        sourceSubpath: 'coding',
+        uploadedSourceId: null,
+      },
+      publisherVersion: '1.0.0',
+    };
+    const skillV2 = {
+      ...skillV1,
+      createdAt: '2026-12-28T01:00:00.000Z',
+      digest: SKILL_V2_DIGEST,
+      provenance: { ...skillV1.provenance, baseDigest: SKILL_V1_DIGEST },
+      publisherVersion: '2.0.0',
+    };
+
+    const catRev1Doc: SupplyCatalogConfigV2 = {
+      schemaVersion: 2,
+      scope: 'workspace',
+      skills: {
+        entries: [
+          {
+            id: 'coding-skill',
+            displayName: 'Coding',
+            description: null,
+            availability: 'available',
+            currentDigest: SKILL_V1_DIGEST,
+          },
+        ],
+        versions: [skillV1],
+        pins: [],
+      },
+      mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+      plugins: { entries: [], versions: [], installations: [] },
+      connectors: { entries: [], versions: [] },
+      lightApps: { entries: [], versions: [], pins: [] },
+    };
+    const rev1 = initializeConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+      key: WS_KEY,
+      origin: 'shipped-defaults',
+      document: catRev1Doc,
+      auditEventId: 'aud_1',
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: 'gen_1',
+    });
+    ensureSkillPayloadRetainedInTx(tx, 'coding-skill', SKILL_V1_DIGEST);
+
+    // Add V2 inactive (V1 stays selected) + add local disabledServerIds mask.
+    const catRev2Doc: SupplyCatalogConfigV2 = {
+      ...catRev1Doc,
+      skills: {
+        ...catRev1Doc.skills,
+        versions: [skillV1, skillV2],
+      },
+      mcp: { ...catRev1Doc.mcp, disabledServerIds: ['shared-server-tool'] },
+    };
+    const rev2 = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+      key: WS_KEY,
+      expectedRevisionId: rev1.revisionId,
+      document: catRev2Doc,
+      proposer: ADMIN,
+      reason: 'Add V2 inactive and mask shared tool',
+      decisionId: 'dec_2',
+      auditEventId: 'aud_2',
+      publishedAt: '2026-12-28T01:00:00.000Z',
+      targetGeneration: 'gen_1',
+      requestKey: 'req_2',
+      inputHash: 'hash_2',
+    });
+    ensureSkillPayloadRetainedInTx(tx, 'coding-skill', SKILL_V2_DIGEST);
+
+    // Old Rev 1 export MUST still contain ONLY V1 (never mutated by V2 addition)!
+    const oldRev1Read = readConfigRevisionInTx(
+      tx,
+      supplyCatalogKindDescriptor,
+      WS_KEY,
+      rev1.revisionId
+    );
+    expect(oldRev1Read?.document?.skills.versions).toHaveLength(1);
+    expect(oldRev1Read?.document?.skills.versions[0]?.digest).toBe(SKILL_V1_DIGEST);
+
+    // Propose candidate where Coordinator submits on behalf of Worker producer (R1 #3).
+    proposeSkillCandidateInTx(tx, {
+      id: 'cand_1',
+      entryId: 'coding-skill',
+      producer: { kind: 'agent', id: 'worker-1' },
+      submitter: { kind: 'agent', id: 'coordinator-1' },
+      summary: 'Upgrade coding skill to V2',
+      createdAt: '2026-12-28T01:05:00.000Z',
+      baseDigest: SKILL_V1_DIGEST,
+      candidateDigest: SKILL_V2_DIGEST,
+      evidenceRefs: ['ev_1'],
+    });
+
+    // Both baseDigest AND candidateDigest resist purge while candidate is proposed!
+    expect(
+      checkSkillPayloadPurgeEligibilityInTx(tx, {
+        scope: 'workspace',
+        catalog: {
+          ...catRev2Doc,
+          skills: {
+            ...catRev2Doc.skills,
+            entries: [{ ...catRev2Doc.skills.entries[0]!, currentDigest: null }],
+          },
+        },
+        entryId: 'coding-skill',
+        digest: SKILL_V1_DIGEST,
+      }).eligible
+    ).toBe(false);
+    expect(
+      checkSkillPayloadPurgeEligibilityInTx(tx, {
+        scope: 'workspace',
+        catalog: catRev2Doc,
+        entryId: 'coding-skill',
+        digest: SKILL_V2_DIGEST,
+      }).eligible
+    ).toBe(false);
+
+    // Worker producer CANNOT withdraw Coordinator-submitted candidate!
+    expect(() =>
+      withdrawSkillCandidateInTx(tx, {
+        candidateId: 'cand_1',
+        actor: { kind: 'agent', id: 'worker-1' },
+        hasWriteAuthority: true,
+        isConfigurationOwner: false,
+        decisionAuditRef: 'aud_w_bad',
+        decidedAt: '2026-12-28T01:06:00.000Z',
+      })
+    ).toThrow(/actual submitter/i);
+
+    // Atomic promotion advances catalog selection and marks candidate promoted together.
+    const promoted = promoteSkillCandidateInTx(tx, {
+      workspaceId: 'ws_0195f000-0000-7000-8000-000000000001',
+      candidateId: 'cand_1',
+      expectedCatalogRevisionId: rev2.revision.revisionId,
+      expectedBaseDigest: SKILL_V1_DIGEST,
+      candidatePayloadVerified: true,
+      actor: ADMIN,
+      hasConfigurationAuthority: true,
+      decisionId: 'dec_prom',
+      decisionAuditRef: 'aud_prom',
+      publishedAt: '2026-12-28T01:10:00.000Z',
+      targetGeneration: 'gen_1',
+      requestKey: 'req_prom',
+    });
+    expect(promoted.candidate.disposition).toBe('promoted');
+
+    // Catalog rollback to Rev 1 restores V1 selection while keeping V2 version AND local mask!
+    const currentAfterPromote = readConfigRevisionInTx(
+      tx,
+      supplyCatalogKindDescriptor,
+      WS_KEY,
+      promoted.catalogRevisionId
+    )!;
+    const rollbackDoc = buildSupplyCatalogRollbackDocument({
+      current: currentAfterPromote.document!,
+      historicalTarget: catRev1Doc,
+    });
+    expect(rollbackDoc.skills.entries[0]?.currentDigest).toBe(SKILL_V1_DIGEST);
+    expect(rollbackDoc.skills.versions).toHaveLength(2);
+    expect(rollbackDoc.mcp.disabledServerIds).toContain('shared-server-tool');
+
+    // Distinguish missing retained bytes (integrity-failure) from proved authorized purge (purged).
+    expect(
+      inspectSkillPayloadStateInTx(tx, {
+        entryId: 'coding-skill',
+        digest: SKILL_V2_DIGEST,
+        bytesPresentAndVerified: false,
+      })
+    ).toBe('integrity-failure');
+
+    markSkillPayloadPurgedInTx(tx, {
+      entryId: 'coding-skill',
+      digest: SKILL_V2_DIGEST,
+      purgedAt: '2026-12-28T02:00:00.000Z',
+      purgeAuditRef: 'aud_purge',
+    });
+    expect(
+      inspectSkillPayloadStateInTx(tx, {
+        entryId: 'coding-skill',
+        digest: SKILL_V2_DIGEST,
+        bytesPresentAndVerified: false,
+      })
+    ).toBe('purged');
+
+    // Rejecting a second candidate works and cannot re-decide a terminal candidate.
+    proposeSkillCandidateInTx(tx, {
+      id: 'cand_2',
+      entryId: 'coding-skill',
+      producer: { kind: 'agent', id: 'worker-1' },
+      submitter: null,
+      summary: 'Legacy null submitter candidate',
+      createdAt: '2026-12-28T02:05:00.000Z',
+      baseDigest: SKILL_V2_DIGEST,
+      candidateDigest: SKILL_V1_DIGEST,
+      evidenceRefs: [],
+    });
+    const rejected = rejectSkillCandidateInTx(tx, {
+      candidateId: 'cand_2',
+      actor: { kind: 'user', id: 'usr_admin' },
+      hasConfigurationAuthority: true,
+      decisionAuditRef: 'aud_rej',
+      decidedAt: '2026-12-28T02:06:00.000Z',
+    });
+    expect(rejected.disposition).toBe('rejected');
+  });
+});

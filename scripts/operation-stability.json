@@ -520,6 +520,38 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "config.apply": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.bundle-apply": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.bundle-export": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.export": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.list-revisions": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.validate": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "conversation.navigation": {
       "stability": "settled",
       "state": "active",
@@ -1250,6 +1282,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "runtime.tls-renew": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "runtime.validate": {
       "stability": "settled",
       "state": "active",
@@ -1360,7 +1396,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d369585337d1ae6f825ebb513690175b2aed5c344137ce2285f16eef3ce29eea"
+      "digest": "sha256:5f04208bb361c72a8e11db5e4bd51185b58961391497a2feb2a082bfdad58765"
     },
     "thread.item-body": {
       "stability": "release-coupled",

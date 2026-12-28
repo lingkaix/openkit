@@ -1,4 +1,5 @@
 import type { ActorRef, Item, ReasoningEffort, Thread, Turn } from '@openkit/protocol';
+import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { deliverOutcomes } from './gate-delivery.js';
@@ -100,6 +101,8 @@ export interface NewAutomationTurn {
   readonly reasoningEffort?: ReasoningEffort | undefined;
   /** The capture setting that applies to the Workspace at admission. */
   readonly captureCoverage: NonNullable<TurnRow['stored']['captureCoverage']>;
+  /** Exact selective S2 standing configuration revisions admitted for this Automation Turn. */
+  readonly configRefs?: readonly CommittedConfigRevisionRef[] | undefined;
   readonly requestId?: string | null | undefined;
 }
 
@@ -127,6 +130,7 @@ export async function createAutomationTurn(
       agentProfileId: input.agentProfileId,
       captureCoverage: input.captureCoverage,
       ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(input.configRefs !== undefined ? { configRefs: input.configRefs } : {}),
     },
     options
   );

@@ -1255,6 +1255,39 @@ describe('Vault settings (board 15)', () => {
     ).toBeInTheDocument();
     expect(await screen.findByText('Status may be stale', { exact: true })).toBeInTheDocument();
   });
+
+  it('shows loaded match counts and points to Records instead of an all-clear claim on Vault lists', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({
+      operations: {
+        'vault.use-list': vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE.id,
+          vaultUseRecords: [VAULT_USE_RECORDS.vaultUseRecords[0]],
+        }),
+      },
+    });
+    renderApp('/workspace/vault', client);
+
+    const references = await screen.findByRole('region', { name: 'References' });
+    const grants = screen.getByRole('region', { name: 'Grants' });
+    const uses = screen.getByRole('region', { name: 'Recent use' });
+
+    expect(
+      within(references).getByText('3 loaded records match. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(
+      within(grants).getByText('3 loaded records match. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(
+      within(uses).getByText('1 loaded record matches. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(screen.queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+
+    const search = within(uses).getByRole('textbox', { name: /search/i });
+    await user.type(search, 'no-such-vault-use');
+    expect(await within(uses).findByText('No matching records found.')).toBeVisible();
+    expect(within(uses).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+  });
 });
 
 describe('Diagnostics settings (board 11)', () => {

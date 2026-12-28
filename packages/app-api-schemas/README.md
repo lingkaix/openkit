@@ -14,6 +14,7 @@ The provider API-key request requires `expectedSecretRef` alongside `providerId`
 
 ## Boundaries
 
+- [Timeline Policy badges](src/thread-timeline.ts) identify the call. A null decision ID marks a routine allow proved by the call and its admission Audit.
 [Vault operations](src/vault-operations.ts) expose `vault.restore-status`, `vault.restore-confirm` and `vault.restore-declare-place` for [whole-deployment restore review](../../apps/nanocore/src/vault/README.md). The review identifies destinations and earlier places without returning credential values.
 
 - Stable Core records, commands, events, errors and retained formats belong to [`@openkit/protocol`](../protocol/README.md). This package composes them into requests and read models and never defines a second copy.
@@ -43,6 +44,8 @@ In `workspace.backup-restore-preview`, a failed inspection returns `selected.kep
 When Core can identify a restore slot but cannot read its contents, `workspace.recovery-inspect` reports `Restore slot contents` in `currentState.unreadableState`. A null flag in `outcome` or `currentState.leftoverRestoreSlots` means **Not known**. Only a successful check can report absence as `false`.
 
 In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and providers. Core returns `null` when the default is usable.
+
+`src/administration.ts` uses the [retained Policy candidate](../protocol/src/models/policy-proposal.ts) to separate the submitted `ValidatedPolicyEdit` from the prepared edit and its review digest. Only [Policy](../../apps/nanocore/src/policy/README.md) verifies that History accepted this exact proposal. A candidate schema is not authorization.
 
 ## Add or change an operation
 

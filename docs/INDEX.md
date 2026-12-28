@@ -68,6 +68,7 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## User Manuals
 
+- `docs/manual/team-member-guide.en.md` — Accepted — This guide helps you sign in to your team's OpenKit server, join a Workspace, run your first chat, Task, or Goal, find results, and know whom to ask when…
 - `skills/openkit-ops/references/channel-program.en.md` — Accepted — OpenKit exchanges messages with people through channels.
 - `skills/openkit-ops/references/getting-started.en.md` — Accepted — This procedure requires an authorized, supported host, persistent storage and a selected release or source revision.
 - `skills/openkit-ops/references/nanocore-data-root-config.en.md` — Accepted — This manual describes the authored JSONC configuration loaded by NanoCore from `OPENKITDATAROOT`.

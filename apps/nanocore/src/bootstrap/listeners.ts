@@ -8,6 +8,7 @@ import { Server as TlsServer } from 'node:tls';
 import { type ServerType, serve } from '@hono/node-server';
 import { isLoopbackHost } from '../auth/loopback-host.js';
 import type { CoreApp } from '../composition/core-module.js';
+import type { ListenerTlsRenewalOutcome } from '../config/config-spine-contract.js';
 import type { CoreMode } from '../config/mode.js';
 import { type OpenKitConfig, resolveBindHost, resolveBindPort } from '../config/openkit-config.js';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from '../http-server-options.js';
@@ -38,6 +39,8 @@ export interface CoreListenerSnapshot {
 export interface CoreListeners {
   /** Finds and installs a renewed certificate. A listener without TLS has no such check. */
   readonly checkTlsChange?: NativeTlsReloadCheck | undefined;
+  /** Performs listener-only same-path TLS renewal without touching SQLite configuration revisions. */
+  readonly renewTls: () => Promise<ListenerTlsRenewalOutcome>;
   /** Expiry of the certificate that a secure NanoHost listener presents. */
   readonly nanoHostCertificateNotAfter: () => string | null;
   /** Current live binding and TLS certificate expiry of Core's listeners. */
@@ -118,6 +121,32 @@ export async function prepareListeners(
 
   return {
     checkTlsChange,
+    renewTls: async () => {
+      if (!checkTlsChange) {
+        return {
+          status: 'unchanged',
+          certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+        };
+      }
+      const change = await checkTlsChange();
+      if (change === false) {
+        return {
+          status: 'unchanged',
+          certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+        };
+      }
+      if (change === true) {
+        return {
+          status: 'restart_required',
+          certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+        };
+      }
+      change();
+      return {
+        status: 'renewed',
+        certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+      };
+    },
     nanoHostCertificateNotAfter: () => nanoHostNotAfter,
     snapshot: () => ({
       app: {

@@ -6,6 +6,7 @@ import {
   type ReasoningEffort,
 } from '@openkit/protocol';
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
+import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
 import type { TurnMetadata } from '../history/history-records.js';
 import type { StoredCaptureCoverageV1Schema } from '../history/retained-work-metadata-v1.js';
 import { evaluateTurnStartAuthority, type ThreadAccessOwner } from '../history/thread-access.js';
@@ -53,6 +54,7 @@ export type AutomationSelectionOutcome =
       readonly modelId: string | null;
       readonly reasoningEffort?: ReasoningEffort | undefined;
       readonly captureCoverage: NewAutomationTurn['captureCoverage'];
+      readonly configRefs?: readonly CommittedConfigRevisionRef[] | undefined;
       readonly backendId?: string | undefined;
       /** Reads the source of the work at the moment when the occurrence is reserved. */
       readonly readSource?: (() => Promise<MaterializedWorkspaceRoot[]>) | undefined;
@@ -305,6 +307,9 @@ async function publishOccurrenceSerialized(
         ...(reservation.reasoningEffort !== null
           ? { reasoningEffort: reservation.reasoningEffort }
           : {}),
+        ...(selection.kind === 'ready' && selection.configRefs !== undefined
+          ? { configRefs: selection.configRefs }
+          : {}),
       });
       const updated = (await schedules.occurrence(occurrence.workspaceId, {
         queueEntryId: occurrence.queueEntryId,
@@ -553,6 +558,7 @@ async function publishOccurrenceSerialized(
       ...(reservation.reasoningEffort !== null
         ? { reasoningEffort: reservation.reasoningEffort }
         : {}),
+      ...(selection.configRefs !== undefined ? { configRefs: selection.configRefs } : {}),
     });
     const updated = (await schedules.occurrence(occurrence.workspaceId, {
       queueEntryId: occurrence.queueEntryId,

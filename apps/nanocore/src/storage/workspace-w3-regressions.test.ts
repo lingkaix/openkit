@@ -47,6 +47,7 @@ import { createThread, createTurn, endTurn, recordTurn } from '../history/work-h
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readTeamToolSupply } from '../runtime/team-tools.js';
 import {
   prepareWorkerStorageContributor,
@@ -110,7 +111,7 @@ import {
 } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
-import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS, type UserStorageCaller } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
@@ -125,6 +126,9 @@ function createTestRoot(): {
   ensureLayout(dataRoot);
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
+  controlStoreFor(core.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
   core.sqlite.close();
 
   const seedUser = (userId: string, email: string) => {
@@ -641,7 +645,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A-STO-32: captured Running work fails. The completed attempt records the interruptions.
     expect(restored.capture?.interruptedTurnIds).toContain(turnId);
-    const restoredTurn = await getTurn(workspaceHistory(dataRoot, workspaceId, admin), turnId);
+    const restoredTurn = await getTurn(
+      workspaceHistory(dataRoot, workspaceId, { ...admin, closed: EMPTY_CLOSED_THREADS }),
+      turnId
+    );
     expect(restoredTurn.status).toBe('failed');
     expect(restoredTurn.error?.code).toBe('restored_from_snapshot');
     expect(restoredTurn.completedAt).not.toBeNull();
@@ -3650,8 +3657,20 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     await shutdownAllCoreStorageClients();
     const coreDb = openCoreDb(dataRoot);
     try {
-      coreDb.sqlite.prepare('DELETE FROM idempotency_requests').run();
-      coreDb.sqlite.prepare('DELETE FROM audit_events').run();
+      expect(
+        coreDb.sqlite
+          .prepare(
+            "DELETE FROM idempotency_requests WHERE command_name = 'workspace.backup-capture' AND request_id = ?"
+          )
+          .run(reqId).changes
+      ).toBe(1);
+      expect(
+        coreDb.sqlite
+          .prepare(
+            "DELETE FROM audit_events WHERE action = 'workspace.backup-capture' AND request_id = ?"
+          )
+          .run(reqId).changes
+      ).toBe(1);
     } finally {
       coreDb.sqlite.close();
     }

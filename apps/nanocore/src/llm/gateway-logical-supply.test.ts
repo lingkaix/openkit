@@ -15,21 +15,21 @@ import { createDiagnosticsOperationImplementations } from '../diagnostics/diagno
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
-import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
-import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import { compileServerPolicy } from '../policy/admitted-document.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
   WorkerControlGateway,
   WorkerControlGatewayError,
 } from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   gateway,
   leaf,
   link,
   model,
   profile,
+  publishGatewayPolicy,
   subscription,
   supply,
 } from '../test-support/gateway-routing-fixture.js';
@@ -150,9 +150,15 @@ it('excludes a missing-key leaf and an unknown-context leaf from the shared cont
   expect(keyed?.contract?.context).toBe(64000);
 });
 
-async function publicRoutes(config: ReturnType<typeof gateway>, registry = available) {
+async function publicRoutes(
+  config: ReturnType<typeof gateway>,
+  registry = available,
+  administratorId?: string
+) {
   const userId = allocateEntityId('usr');
-  const fixture = await createWorkspaceFixture([userId]);
+  const fixture = await createWorkspaceFixture(
+    administratorId ? [userId, administratorId] : [userId]
+  );
   onTestFinished(fixture.close);
   const app = new Hono<{ Variables: AuthVariables }>();
   app.use('*', createAuthMiddleware('local', undefined, { localUserId: userId }));
@@ -355,10 +361,12 @@ it('enforces Agent allowedLogicalModelIds on nested names so a wrapper cannot re
 
 it('enforces Server Policy llm.gateway.use prohibition on nested logical model wrappers and discovery', async () => {
   const nested = model('outer', [link('writing')]);
-  const { app, fixture, userId, resolveGatewayProvider } = await publicRoutes(
-    gateway(nested, writing)
-  );
   const adminId = allocateEntityId('usr');
+  const { app, fixture, userId, resolveGatewayProvider } = await publicRoutes(
+    gateway(nested, writing),
+    available,
+    adminId
+  );
   const compiled = compileServerPolicy({
     schemaVersion: 1,
     statements: [
@@ -386,21 +394,7 @@ it('enforces Server Policy llm.gateway.use prohibition on nested logical model w
     ],
   });
   expect(compiled.invalidError).toBeUndefined();
-  await recordProductPermissionDecision({
-    coreDb: { dataRoot: fixture.dataRoot },
-    decisionId: allocateEntityId('pd'),
-    ownerScope: 'server',
-    policyEngineVersion: 'openkit-policy-kernel:v1',
-    policySnapshotId: compiled.revision,
-    subjectSummary: { kind: 'human', id: adminId },
-    action: 'workspace.configure',
-    resourceSummary: { kind: 'policy-document', policyRevision: compiled.revision },
-    contextSummary: { operation: 'policy.write' },
-    result: 'allow',
-    reasonCode: 'policy_write_admitted',
-    enforcementPoint: 'administration.configuration.apply',
-  });
-  onTestFinished(registerLoadedServerPolicy(fixture.dataRoot, () => compiled));
+  await publishGatewayPolicy(fixture.dataRoot, adminId, compiled.document);
   const directRes = await app.request('/v1/responses', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -424,7 +418,12 @@ it('Worker Turn uses a recovered nested model allowed by the Agent and never rea
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {
@@ -626,7 +625,12 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
   onTestFinished(fixture.close);
   const workspaceId = fixture.workspaceId;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const nowIso = new Date().toISOString();
   const thread = await createThread(workspaceHistory(fixture.dataRoot, workspaceId, caller), {

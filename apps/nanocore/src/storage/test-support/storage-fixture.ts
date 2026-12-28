@@ -7,7 +7,7 @@ import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../../policy/admitted-document.js';
-import { shutdownAllCoreStorageClients } from '../core-write-entry.js';
+import { shutdownCoreStorageClient } from '../core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
 import { applyNativeScopeMigrations } from '../migrate.js';
 
@@ -79,7 +79,7 @@ export function createStorageFixture(memberIds: readonly string[]): StorageFixtu
       // Another open connection would keep the WAL file and make the worker's clean close fail.
       workspace.close();
       core.close();
-      await shutdownAllCoreStorageClients();
+      await shutdownCoreStorageClient(dataRoot, { drain: true });
       rmSync(dataRoot, { recursive: true, force: true });
     },
   };

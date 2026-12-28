@@ -8,6 +8,7 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 
 ## Boundaries
 
+- [History](src/history/thread-timeline-items.ts) checks current Audit access and matches the Tool Item to its admission evidence before showing a Policy result.
 - NanoCore decides; a client only displays and asks. A NanoHost and a Worker report facts, and NanoCore decides what they mean.
 - A signed-in administrator can manage supply. [Identity](src/auth/README.md) explains when a Token needs the operations delegation.
 - The public schemas belong to [`@openkit/protocol`](../../packages/protocol/README.md) and [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md), and the messages between Core and Workers to [`@openkit/worker-protocol`](../../packages/worker-protocol/README.md). NanoCore implements them and defines no shape of its own.
@@ -31,6 +32,8 @@ Light App discovery and calls check the App and exported Action against current 
 `src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. The [catalog](src/catalog/README.md) checks current restrictions when a binding or version changes. For a Server connector that needs a credential, the approval preview checks current Vault metadata without opening the value. The Gateway checks the selected version again at use. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.
 
 After a lost connector reply, use `audit.workspace-list` without issuing the Action again. History joins visible Gate and Gateway records to the returned events. A Core success does not prove completion at the destination. `administration.connector-worker-check` uses the same selection and grant checks as Worker launch. It describes current setup, not the cause of an earlier failure.
+
+[Policy](src/policy/README.md) reads each active revision in its owning database. [Configuration](src/config/README.md) publishes a reviewed change and inspects the original request after a lost reply. Reloading bootstrap files does not change the active Policy.
 
 ## How The Process Is Built
 

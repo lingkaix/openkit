@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -20,18 +21,25 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { workerDelegation } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
   type ModelProvider,
+  standInProviderFields,
   startModelProvider,
   useModelProvider,
+  withStandInRoutes,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { seedWorkers } from '../test-support/outside-host.js';
 import { runWorker, useTool } from '../test-support/worker-tools.js';
 import { page } from '../test-support/workspace-content.js';
-import { serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
+import {
+  readDataRootLayoutMarker,
+  serverStoragePath,
+  workspaceGenerationPath,
+} from './fs-layout.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let seed: string;
@@ -576,7 +584,19 @@ it('refuses a busy tell by a Worker and a Goal Coordinator without storing it (A
       coordinatorCode = JSON.stringify(result).includes('thread_busy') ? 'thread_busy' : 'other';
       return { text: 'Finished.' };
     };
-    ok(await core.call('goal.create', { workspaceId, intent: 'Write one file.' }, owner.session));
+    const requestId = randomUUID();
+    ok(
+      await core.call(
+        'goal.create',
+        {
+          workspaceId,
+          intent: 'Write one file.',
+          delegation: workerDelegation(workspaceId, `g_${requestId}`),
+        },
+        owner.session,
+        requestId
+      )
+    );
     await expect.poll(() => coordinatorCode, { timeout: 15000 }).toBeDefined();
     expect([
       workerResult.code,
@@ -595,9 +615,65 @@ it('checks the current mode on restart for a tell kept in local mode (A-POL-80)'
   await core.stop();
   const dataRoot = join(await fixtureRoot(), 'data');
   const local = () => startCore({ dataRoot, mode: 'local', identified: true });
-  await (await local()).stop();
-  await useModelProvider(dataRoot, provider);
   core = await local();
+  const targetGeneration = readDataRootLayoutMarker(dataRoot).deploymentId;
+  const server = { scopeKind: 'server', ownerId: 'server' };
+  const profile = {
+    schemaVersion: 2,
+    ...standInProviderFields(provider),
+    credentialSource: { kind: 'none' },
+  };
+  const providerKey = { ...server, kind: 'provider', instanceId: profile.id };
+  const gatewayKey = { ...server, kind: 'gateway', instanceId: 'default' };
+  const read = async (key: typeof gatewayKey) => ok(await core.call('config.read', { key }, {}));
+  const apply = async (
+    key: typeof gatewayKey,
+    expectedRevisionId: string | null,
+    document: object
+  ) => {
+    const requestId = randomUUID();
+    const result = ok(
+      await core.call(
+        'config.apply',
+        {
+          requestId,
+          key,
+          targetGeneration,
+          expectedRevisionId,
+          text: JSON.stringify(document),
+          remove: false,
+          reason: 'Route local notebook maintenance to the test provider.',
+        },
+        {},
+        requestId
+      )
+    );
+    expect(result.outcome).toBe('active');
+    return result.revisionId;
+  };
+  const gateway = await read(gatewayKey);
+  let current = gateway.document;
+  if (gateway.currentRevisionId === null) {
+    // A fresh root has no authored gateway. Keep the shipped models and omit its empty legacy envelope.
+    const { extensions, ...shipped } = JSON.parse(
+      await readFile(new URL('../../data-templates/config/gateway.jsonc', import.meta.url), 'utf8')
+    );
+    expect(extensions).toEqual({});
+    current = shipped;
+  }
+  const routed = withStandInRoutes(current);
+  const providerRevision = await apply(providerKey, null, profile);
+  const gatewayRevision = await apply(gatewayKey, gateway.currentRevisionId, routed);
+  await core.stop();
+  core = await local();
+  expect(await read(providerKey)).toMatchObject({
+    currentRevisionId: providerRevision,
+    document: profile,
+  });
+  expect(await read(gatewayKey)).toMatchObject({
+    currentRevisionId: gatewayRevision,
+    document: routed,
+  });
   const end = await busy('knowledge.server.maintain', {}, {});
   let kept: { sourceId: string; keptReason: string };
   try {

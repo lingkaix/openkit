@@ -11,6 +11,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
+  type ConfigEntityKey,
   GATEWAY_PRESET_TIER_IDS,
   GATEWAY_ROUTING_FEATURE,
   type GatewayConfig,
@@ -21,17 +22,21 @@ import {
   type ModelCatalog,
   type ModelPresetsConfig,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
+  type ProviderConfigV2,
   parseWorkspaceDataSourceCatalog,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
   resolveProviderSubscriptionFamily,
+  type ServerRuntimeConfigV1,
   SubscriptionProviderIdSchema,
   type UserConfig,
   UserConfigSchema,
   type WorkspaceConfig,
   WorkspaceConfigSchema,
   type WorkspaceDataSourceCatalog,
+  type WorkspaceDataSourcesConfigV2,
   type WorkspaceMcpServerCatalog,
+  type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import {
   canonicalJsonText,
@@ -62,19 +67,23 @@ import {
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
-import {
-  type CompiledServerPolicy,
-  compileServerPolicy,
-  registerLoadedServerPolicy,
-} from '../policy/admitted-document.js';
+import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
 import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { type ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
+import {
+  type BootProcessEnv,
+  classifyDataRootConfigAuthority,
+  type DataRootConfigAuthority,
+  loadBootConfig,
+  type ResolvedBootConfig,
+} from './boot-config.js';
+import { type CommittedConfigRevisionRef, configEntityRefKey } from './config-spine-contract.js';
 import { parseJsoncObject } from './jsonc.js';
-import { BootConfigError } from './mode.js';
+import { BootConfigError, type CoreMode, resolveMode } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
   formatFirstZodIssueJsonPath,
@@ -127,6 +136,96 @@ interface RuntimeConfigSnapshotConstructionInput {
   workspaceDataSourceCatalogs: LoadedWorkspaceDataSourceCatalog[];
   workspaceMcpServerCatalogs: LoadedWorkspaceMcpServerCatalog[];
   diagnostics: RuntimeConfigDiagnostic[];
+  /** Active S2 SQLite standing configuration revision refs carried by this immutable snapshot. */
+  committedConfigRefs?: ReadonlyMap<string, CommittedConfigRevisionRef> | undefined;
+}
+
+export { type CommittedConfigRevisionRef, configEntityRefKey };
+
+/**
+ * Selects ONLY the exact committed S2 standing configuration references actually used to admit
+ * one Worker Turn (S2 §4.8). Never blanket-pins all heads, omits unused providers/agents/scopes,
+ * and preserves empty applicable sets when no committed S2 revisions apply.
+ */
+export function selectAdmittedTurnConfigRefs(
+  snapshot: RuntimeConfigSnapshot,
+  selected: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly agentId: string;
+    readonly providerIds: readonly string[];
+    readonly usesModelPresets: boolean;
+    readonly usesModelCatalog: boolean;
+    readonly usesSupplyCatalog: boolean;
+    readonly usesWorkspaceDataSources: boolean;
+  }
+): readonly CommittedConfigRevisionRef[] {
+  if (snapshot.committedConfigRefs.size === 0) return [];
+  const candidateKeys: ConfigEntityKey[] = [
+    { scopeKind: 'server', ownerId: 'server', kind: 'server.runtime', instanceId: 'default' },
+    { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+    { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: selected.agentId },
+    {
+      scopeKind: 'workspace',
+      ownerId: selected.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    },
+    {
+      scopeKind: 'user',
+      ownerId: selected.userId,
+      kind: 'user.preferences',
+      instanceId: 'default',
+    },
+  ];
+  if (selected.usesModelPresets) {
+    candidateKeys.push({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'model-presets',
+      instanceId: 'default',
+    });
+  }
+  if (selected.usesModelCatalog) {
+    candidateKeys.push({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'model-catalog',
+      instanceId: 'default',
+    });
+  }
+  for (const providerId of new Set(selected.providerIds)) {
+    candidateKeys.push({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: providerId,
+    });
+  }
+  if (selected.usesWorkspaceDataSources) {
+    candidateKeys.push({
+      scopeKind: 'workspace',
+      ownerId: selected.workspaceId,
+      kind: 'workspace.data-sources',
+      instanceId: 'default',
+    });
+  }
+  if (selected.usesSupplyCatalog) {
+    candidateKeys.push({
+      scopeKind: 'workspace',
+      ownerId: selected.workspaceId,
+      kind: 'supply.catalog',
+      instanceId: 'default',
+    });
+  }
+  const refs: CommittedConfigRevisionRef[] = [];
+  for (const key of candidateKeys) {
+    const ref = snapshot.committedConfigRefs.get(configEntityRefKey(key));
+    if (ref) refs.push(ref);
+  }
+  return refs.sort((left, right) =>
+    compareCodeUnits(configEntityRefKey(left.key), configEntityRefKey(right.key))
+  );
 }
 
 /**
@@ -185,10 +284,30 @@ interface LoadedWorkspaceMcpServerCatalog {
 }
 
 /** Entry identity retained only in memory, including entries without a Gateway projection. */
-type WorkspaceMcpEntryIdentity = Pick<
+export type WorkspaceMcpEntryIdentity = Pick<
   ResourceCatalogDocument['mcp']['entries'][number],
   'availability' | 'currentVersionDigest'
 > & { bindingRevision: number | null };
+
+/** S2 SQLite Workspace standing-configuration snapshot loaded off-Main after a Workspace swap. */
+export interface RecoveredWorkspaceSqlConfig {
+  readonly workspaceSettings: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly document: WorkspaceSettingsConfigV2;
+  };
+  readonly workspaceDataSources?: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly document: WorkspaceDataSourcesConfigV2;
+  } | null;
+  readonly workspaceMcpCatalog?: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly catalog: WorkspaceMcpServerCatalog;
+    readonly entryIdentities?: ReadonlyMap<string, WorkspaceMcpEntryIdentity>;
+  } | null;
+}
 
 /**
  * Runtime config diagnostic collected while loading a snapshot.
@@ -244,6 +363,8 @@ export interface RuntimeConfigSnapshot {
   workspaceMcpServerCatalogs: LoadedWorkspaceMcpServerCatalog[];
   /** Runtime config diagnostics. */
   diagnostics: RuntimeConfigDiagnostic[];
+  /** Active S2 SQLite standing configuration revision refs carried by this immutable snapshot. */
+  readonly committedConfigRefs: ReadonlyMap<string, CommittedConfigRevisionRef>;
 }
 
 /**
@@ -288,6 +409,8 @@ interface RuntimeConfigManagerOptions {
   subscriptionAccounts?:
     | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
     | undefined;
+  /** Marks the manager as S2-SQLite-active from startup (converted or fresh S2 root). */
+  s2ConfigActive?: boolean | undefined;
 }
 
 /**
@@ -296,6 +419,10 @@ interface RuntimeConfigManagerOptions {
 export interface RuntimeConfigManager {
   /** Returns the captured storage root for exact-target lifecycle dependency binding. */
   getDataRoot(): string | null;
+  /** True once S2 SQLite standing configuration is active on this Data Root. */
+  hasActiveS2Config(): boolean;
+  /** Latches positive S2 SQLite standing-configuration evidence discovered on this Data Root. */
+  markS2ConfigActive(): void;
   /** Returns the active runtime config snapshot. */
   current(): RuntimeConfigSnapshot;
   /** Binds the App's transport fence and returns a reader for the lifetime admission latch. */
@@ -333,6 +460,16 @@ export interface RuntimeConfigManager {
   isBlockingChannels(workspaceId: string): boolean;
   /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
   publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
+  /**
+   * Projects one committed SQLite S2 standing configuration revision directly into the live
+   * runtime snapshot at its declared activation boundary without writing files or calling reload.
+   */
+  publishCommittedConfigRevision(
+    key: ConfigEntityKey,
+    document: unknown | null,
+    removed: boolean,
+    meta?: { readonly revisionId: string; readonly documentDigest: string } | undefined
+  ): void;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
     workspaceId: string,
@@ -345,6 +482,15 @@ export interface RuntimeConfigManager {
    * Workspace; it runs immediately before the swap.
    */
   reloadRecoveredWorkspace(workspaceId: string, assertCurrent: () => void): RuntimeConfigSnapshot;
+  /**
+   * Installs the configuration of one restored Workspace from pre-read off-Main S2 SQLite heads
+   * without touching any legacy file on disk. `assertCurrent` runs immediately before the swap.
+   */
+  reloadRecoveredWorkspaceFromSql(
+    workspaceId: string,
+    loaded: RecoveredWorkspaceSqlConfig,
+    assertCurrent?: () => void
+  ): RuntimeConfigSnapshot;
   /**
    * Installs the configuration of one restored Workspace from pre-read off-Main files without any
    * Main-thread filesystem I/O.
@@ -651,6 +797,124 @@ export function loadRuntimeConfigFromTree(
 }
 
 /**
+ * Builds the pre-database initial runtime snapshot for an S2 Data Root strictly from
+ * `ResolvedBootConfig`, without requiring or reading legacy `config/server.jsonc`.
+ * Standing configuration revisions are hydrated from SQLite `config_heads` during module recovery.
+ */
+export function createBootRuntimeConfigSnapshot(
+  dataRoot: string,
+  boot: ResolvedBootConfig,
+  options: LoadRuntimeConfigOptions = {}
+): RuntimeConfigSnapshot {
+  const openKitConfig: OpenKitConfig = {
+    schemaVersion: 1,
+    mode: boot.launchView.mode,
+    server: {
+      bind: {
+        host: boot.launchView.bindHost,
+        port: boot.launchView.bindPort,
+      },
+    },
+    ...(boot.launchView.vaultKeyFilePath
+      ? { vault: { encryptedFile: { keyFilePath: boot.launchView.vaultKeyFilePath } } }
+      : {}),
+    ...(boot.document?.nanohost ? { nanohost: boot.document.nanohost } : {}),
+  };
+  const providerRegistry = new ProviderRegistry([]);
+  const gatewayConfig: GatewayConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    logicalModels: [],
+  };
+  return Object.freeze(
+    createRuntimeConfigSnapshot({
+      dataRoot,
+      openKitConfig,
+      providerRegistry,
+      modelCatalog: { schemaVersion: 1, providers: {} },
+      modelPresets: null,
+      providerDiagnostics: createProviderDiagnostics({ profiles: [], diagnostics: [] }),
+      agentManifests: [],
+      gatewayConfig,
+      internalRoleProfiles: { schemaVersion: 1, profiles: [] },
+      userConfigs: [],
+      workspaceConfigs: [],
+      workspaceDataSourceCatalogs: [],
+      workspaceMcpServerCatalogs: [],
+      version: options.version ?? 1,
+      diagnostics: [],
+      sources: [
+        {
+          kind: 'server-config',
+          path: boot.launchView.bootFilePresent
+            ? 'DATA_ROOT/config/boot.jsonc'
+            : 'sqlite://core/config_heads',
+        },
+      ],
+      ...(options.loadedAt ? { loadedAt: options.loadedAt } : {}),
+    })
+  );
+}
+
+/** Startup boot + initial runtime-config resolution produced by `loadStartupBootAndConfig`. */
+export interface StartupConfigResolution {
+  readonly authority: DataRootConfigAuthority;
+  readonly mode: CoreMode;
+  readonly boot: ResolvedBootConfig | null;
+  readonly initialSnapshot: RuntimeConfigSnapshot;
+  readonly s2ConfigActive: boolean;
+}
+
+/**
+ * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
+ *
+ * - On an S2 or unconverted-mixed root (`config/server.jsonc` absent, or `config/boot.jsonc`
+ *   present alongside `config/server.jsonc`): delegates strictly to `loadBootConfig`, refusing
+ *   unconverted mixed roots and established roots missing explicit mode, and building the initial
+ *   snapshot without reading or creating `config/server.jsonc`.
+ * - On an unconverted legacy root (`config/server.jsonc` present, `config/boot.jsonc` absent):
+ *   preserves §5.4 stopped-only conversion (never auto-converts live) while runtime `config.apply`
+ *   and `config.bundle-apply` fail closed so no competing SQLite values can be acquired.
+ */
+export function loadStartupBootAndConfig(options: {
+  readonly dataRoot: string;
+  readonly env?: BootProcessEnv | undefined;
+  readonly runtimeConfigOptions?: LoadRuntimeConfigOptions | undefined;
+}): StartupConfigResolution {
+  const { dataRoot, env = process.env as BootProcessEnv } = options;
+  const authority = classifyDataRootConfigAuthority(dataRoot);
+  if (authority === 'unconverted-mixed' || authority === 's2-sqlite') {
+    const boot = loadBootConfig({ dataRoot, env });
+    const initialSnapshot = createBootRuntimeConfigSnapshot(
+      dataRoot,
+      boot,
+      options.runtimeConfigOptions
+    );
+    return {
+      authority,
+      mode: boot.launchView.mode,
+      boot,
+      initialSnapshot,
+      s2ConfigActive: true,
+    };
+  }
+  const runtimeOpts = options.runtimeConfigOptions ?? {
+    quarantineMalformedWorkspaceConfig: true,
+    version: 1,
+  };
+  const initialSnapshot = loadRuntimeConfig(dataRoot, runtimeOpts);
+  const mode = resolveMode(env as NodeJS.ProcessEnv, initialSnapshot.openKitConfig);
+  return {
+    authority,
+    mode,
+    boot: null,
+    initialSnapshot,
+    s2ConfigActive: false,
+  };
+}
+
+/**
  * Loads one runtime config snapshot from a data root.
  *
  * @param dataRoot Data root that owns DATA_ROOT/config.
@@ -811,10 +1075,10 @@ export function createRuntimeConfigManager(
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
-  registerLoadedServerPolicy(requireDataRoot(options.dataRoot), () => current.compiledServerPolicy);
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
+  let s2ConfigActive = Boolean(options.s2ConfigActive);
   const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
   const bindOverrides = [
     process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
@@ -1036,6 +1300,258 @@ export function createRuntimeConfigManager(
         channels,
       });
     },
+    publishCommittedConfigRevision: (key, document, removed, meta) => {
+      s2ConfigActive = true;
+      const dataRoot = options.dataRoot;
+      const now = new Date().toISOString();
+      const nextRefs = new Map(current.committedConfigRefs);
+      if (removed) {
+        nextRefs.delete(configEntityRefKey(key));
+      } else if (meta) {
+        nextRefs.set(configEntityRefKey(key), {
+          key,
+          revisionId: meta.revisionId,
+          documentDigest: meta.documentDigest,
+        });
+      }
+      if (key.kind === 'server.runtime' && !removed && document) {
+        const sr = document as ServerRuntimeConfigV1;
+        const nextOpenKitConfig: OpenKitConfig = {
+          ...current.openKitConfig,
+          ...(sr.security !== undefined ? { security: sr.security } : {}),
+          ...(sr.defaults !== undefined ? { defaults: sr.defaults } : {}),
+          ...(sr.workDataCapture !== undefined ? { workDataCapture: sr.workDataCapture } : {}),
+          ...(sr.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
+          ...(sr.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
+          ...(sr.knowledgeMaintenance !== undefined
+            ? { knowledgeMaintenance: sr.knowledgeMaintenance }
+            : {}),
+          ...(sr.nanohost !== undefined && current.openKitConfig.nanohost
+            ? {
+                nanohost: {
+                  ...current.openKitConfig.nanohost,
+                  ...(sr.nanohost.maxSandboxes !== undefined
+                    ? { maxSandboxes: sr.nanohost.maxSandboxes }
+                    : {}),
+                  ...(sr.nanohost.maxActiveTurnsPerSandbox !== undefined
+                    ? { maxActiveTurnsPerSandbox: sr.nanohost.maxActiveTurnsPerSandbox }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            openKitConfig: nextOpenKitConfig,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'gateway' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            gatewayConfig: document as GatewayConfig,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'model-presets' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            modelPresets: document as ModelPresetsConfig,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'model-catalog' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            modelCatalog: document as ModelCatalog,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'internal-roles' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            internalRoleProfiles: document as InternalRoleProfilesConfig,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'agent') {
+        const nextAgents = current.agentManifests.filter((entry) => entry.id !== key.instanceId);
+        if (!removed && document) {
+          const agentDoc = document as Record<string, unknown>;
+          nextAgents.push({
+            ...agentDoc,
+            schemaVersion: 1,
+          } as unknown as AgentManifest);
+        }
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            agentManifests: nextAgents,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'provider') {
+        const existingProfiles = current.providerRegistry
+          .list()
+          .filter((p) => p.id !== key.instanceId);
+        if (!removed && document) {
+          const p = document as ProviderConfigV2;
+          const legacyShape = {
+            schemaVersion: 1 as const,
+            id: p.id,
+            kind: p.kind,
+            vendor: p.vendor,
+            displayName: p.displayName,
+            ...(p.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
+            models: p.models,
+            ...(p.modelMetadata !== undefined ? { modelMetadata: p.modelMetadata } : {}),
+            ...(p.credentialSource.kind === 'vault-key'
+              ? { secretRef: p.credentialSource.secretRef }
+              : {}),
+            ...(p.credentialSource.kind === 'subscription'
+              ? {
+                  subscriptionAccount: {
+                    subscriptionProviderId: p.credentialSource.subscriptionProviderId,
+                    accountSlotId: p.credentialSource.accountSlotId,
+                  },
+                }
+              : {}),
+          };
+          existingProfiles.push(legacyShape as unknown as (typeof existingProfiles)[number]);
+        }
+        const nextRegistry = new ProviderRegistry(existingProfiles);
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            providerRegistry: nextRegistry,
+            providerDiagnostics: createProviderDiagnostics({
+              profiles: existingProfiles,
+              diagnostics: [],
+            }),
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'workspace.settings' && !removed && document) {
+        const ws = document as WorkspaceSettingsConfigV2;
+        const previous = findWorkspaceConfig(current, key.ownerId);
+        const mergedConfig = WorkspaceConfigSchema.parse({
+          schemaVersion: 1,
+          workspace: {
+            ...(previous?.config.workspace ?? { name: key.ownerId }),
+            ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+            ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
+            ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
+            ...(ws.knowledgeMaintenance !== undefined
+              ? { knowledgeMaintenance: ws.knowledgeMaintenance }
+              : {}),
+            agents: ws.agents,
+            internalRoles: ws.internalRoles,
+            assistant: ws.assistant,
+            roots: ws.roots,
+          },
+        });
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            workspaceConfigs: replaceWorkspaceConfigEntries(
+              current.workspaceConfigs,
+              [
+                {
+                  workspaceId: key.ownerId,
+                  path:
+                    previous?.path ??
+                    `sqlite://workspaces/${key.ownerId}/workspace.settings/default`,
+                  config: mergedConfig,
+                },
+              ],
+              key.ownerId
+            ),
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'user.preferences' && !removed && document) {
+        const nextUsers = current.userConfigs.filter((u) => u.userId !== key.ownerId);
+        nextUsers.push({
+          userId: key.ownerId,
+          path: `sqlite://users/${key.ownerId}/user.preferences/default`,
+          config: document as UserConfig,
+        });
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            userConfigs: nextUsers,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      installSnapshot(
+        createRuntimeConfigSnapshot({
+          ...current,
+          dataRoot,
+          version: current.version + 1,
+          loadedAt: now,
+          committedConfigRefs: nextRefs,
+        })
+      );
+    },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);
@@ -1061,6 +1577,10 @@ export function createRuntimeConfigManager(
       );
     },
     getDataRoot: () => options.dataRoot,
+    hasActiveS2Config: () => s2ConfigActive,
+    markS2ConfigActive: () => {
+      s2ConfigActive = true;
+    },
     reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);
@@ -1143,6 +1663,134 @@ export function createRuntimeConfigManager(
           ...current.diagnostics.filter((entry) => !sources.has(entry.source)),
           ...diagnostics,
         ],
+      });
+      installSnapshot(next, assertCurrent);
+      return current;
+    },
+    reloadRecoveredWorkspaceFromSql: (workspaceId, loaded, assertCurrent) => {
+      WorkspaceIdSchema.parse(workspaceId);
+      const dataRoot = requireDataRoot(options.dataRoot);
+      s2ConfigActive = true;
+      const now = new Date().toISOString();
+      const ws = loaded.workspaceSettings.document;
+      const previous = findWorkspaceConfig(current, workspaceId);
+      const mergedConfig = WorkspaceConfigSchema.parse({
+        schemaVersion: 1,
+        workspace: {
+          ...(previous?.config.workspace ?? { name: workspaceId }),
+          ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+          ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
+          ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
+          ...(ws.knowledgeMaintenance !== undefined
+            ? { knowledgeMaintenance: ws.knowledgeMaintenance }
+            : {}),
+          agents: ws.agents,
+          internalRoles: ws.internalRoles,
+          assistant: ws.assistant,
+          roots: ws.roots,
+        },
+      });
+      const nextDataSources: LoadedWorkspaceDataSourceCatalog[] = loaded.workspaceDataSources
+        ? [
+            {
+              workspaceId,
+              path: `sqlite://workspaces/${workspaceId}/workspace.data-sources/default`,
+              catalog: parseWorkspaceDataSourceCatalog({
+                schemaVersion: 1,
+                sources: loaded.workspaceDataSources.document.sources,
+              }),
+            },
+          ]
+        : [];
+      const nextMcpCatalogs: LoadedWorkspaceMcpServerCatalog[] = loaded.workspaceMcpCatalog
+        ? [
+            {
+              workspaceId,
+              path: `sqlite://workspaces/${workspaceId}/supply.catalog/default`,
+              catalog: loaded.workspaceMcpCatalog.catalog,
+              ...(loaded.workspaceMcpCatalog.entryIdentities
+                ? { entryIdentities: loaded.workspaceMcpCatalog.entryIdentities }
+                : {}),
+            },
+          ]
+        : [];
+
+      const nextRefs = new Map(current.committedConfigRefs);
+      const workspacePrefix = `workspace:${workspaceId}:`;
+      for (const refKey of [...nextRefs.keys()]) {
+        if (refKey.startsWith(workspacePrefix)) nextRefs.delete(refKey);
+      }
+      const settingsKey: ConfigEntityKey = {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      };
+      nextRefs.set(configEntityRefKey(settingsKey), {
+        key: settingsKey,
+        revisionId: loaded.workspaceSettings.revisionId,
+        documentDigest: loaded.workspaceSettings.documentDigest,
+      });
+      if (loaded.workspaceDataSources) {
+        const dsKey: ConfigEntityKey = {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.data-sources',
+          instanceId: 'default',
+        };
+        nextRefs.set(configEntityRefKey(dsKey), {
+          key: dsKey,
+          revisionId: loaded.workspaceDataSources.revisionId,
+          documentDigest: loaded.workspaceDataSources.documentDigest,
+        });
+      }
+      if (loaded.workspaceMcpCatalog) {
+        const supplyKey: ConfigEntityKey = {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'supply.catalog',
+          instanceId: 'default',
+        };
+        nextRefs.set(configEntityRefKey(supplyKey), {
+          key: supplyKey,
+          revisionId: loaded.workspaceMcpCatalog.revisionId,
+          documentDigest: loaded.workspaceMcpCatalog.documentDigest,
+        });
+      }
+
+      const sources = new Set([
+        `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
+        `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,
+        `DATA_ROOT/workspaces/${workspaceId}/catalog/catalog.json`,
+      ]);
+      const next = createRuntimeConfigSnapshot({
+        ...current,
+        dataRoot,
+        version: current.version + 1,
+        loadedAt: now,
+        workspaceConfigs: replaceWorkspaceConfigEntries(
+          current.workspaceConfigs,
+          [
+            {
+              workspaceId,
+              path: `sqlite://workspaces/${workspaceId}/workspace.settings/default`,
+              config: mergedConfig,
+            },
+          ],
+          workspaceId
+        ),
+        workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
+          current.workspaceDataSourceCatalogs,
+          nextDataSources,
+          workspaceId
+        ),
+        workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+          current.workspaceMcpServerCatalogs,
+          nextMcpCatalogs,
+          workspaceId
+        ),
+        diagnostics: current.diagnostics.filter((entry) => !sources.has(entry.source)),
+        committedConfigRefs: nextRefs,
       });
       installSnapshot(next, assertCurrent);
       return current;
@@ -1849,18 +2497,6 @@ export function diffRuntimeConfig(
       )
     );
   }
-  if (
-    !equalSemantic(previous.openKitConfig.policy?.mediation, next.openKitConfig.policy?.mediation)
-  ) {
-    applied.push(
-      change(
-        'policy.mediation',
-        'hot-swappable',
-        'applied',
-        'Authored Policy statements changed; native admission rechecks their exact revision before effects.'
-      )
-    );
-  }
   if (!equalSemantic(previous.gatewayConfig, next.gatewayConfig)) {
     planSupplyChange(
       'gateway',
@@ -2086,6 +2722,7 @@ function createRuntimeConfigSnapshot(
     openKitConfig,
     workspaceConfigs,
     compiledServerPolicy,
+    committedConfigRefs: input.committedConfigRefs ?? new Map(),
     loadedAt,
     contentHash: '',
   };

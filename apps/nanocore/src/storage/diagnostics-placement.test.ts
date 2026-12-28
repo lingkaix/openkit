@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { isMainThread } from 'node:worker_threads';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { computeCurrentReadiness } from '../bootstrap/readiness.js';
 import { createAppUpdateModule } from '../composition/app-update.js';
@@ -17,10 +18,13 @@ import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { createSubscriptionAccountOffMain } from '../llm/provider-subscription-sql.js';
 import { createOperationEngine } from '../operation-invocation.js';
-
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -205,12 +209,17 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const subVaultRefId = allocateEntityId('vault');
     const vault = createVaultUnlockState(fixture);
     const backend = await vault.unlock({ masterKey });
+    const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
+    await createSubscriptionAccountOffMain(fixture.dataRoot, {
+      ...pair,
+      nowIso: TIME,
+      actor: { kind: 'user', id: adminId },
+    });
     for (const [referenceId, secretKind] of [
       [vaultRefId, 'provider-api-key'],
       [subVaultRefId, 'provider-subscription-oauth'],
     ] as const) {
       const subscription = referenceId === subVaultRefId;
-      const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
       const material = subscription
         ? JSON.stringify({
             access: 'fixture-access',
@@ -235,38 +244,22 @@ describe('Diagnostics internal placement and live-count checks', () => {
               displayName: 'Server credential',
               ownerScope: 'server',
               sealed,
+              ...(subscription
+                ? {
+                    subscriptionObservation: {
+                      pair,
+                      status: 'logged_in' as const,
+                      nowIso: TIME,
+                      accountLabel: null,
+                      planLabel: null,
+                    },
+                  }
+                : {}),
               actor: { kind: 'user', id: adminId },
             })
           ).reference
       );
     }
-    const subAccountDir = join(
-      fixture.dataRoot,
-      'server',
-      'files',
-      'provider-subscriptions',
-      'openai-codex',
-      'accounts',
-      'primary'
-    );
-    mkdirSync(subAccountDir, { recursive: true });
-    const subAccountPath = join(subAccountDir, 'account.json');
-    writeFileSync(
-      subAccountPath,
-      `${JSON.stringify(
-        {
-          schemaVersion: 1,
-          subscriptionProviderId: 'openai-codex',
-          accountSlotId: 'primary',
-          status: 'logged_in',
-          vaultReferenceId: subVaultRefId,
-          createdAt: TIME,
-          updatedAt: TIME,
-        },
-        null,
-        2
-      )}\n`
-    );
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const counter = createInFlightMutatingCommandCounter();
     const baseServices = {
@@ -317,15 +310,8 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const syncSpies = syncNames.map((name) => vi.spyOn(cjsFs, name));
     const asyncSpies = asyncNames.map((name) => vi.spyOn(cjsFsPromises, name));
 
-    let mainThreadStorageJsonParses = 0;
-    const originalJsonParse = JSON.parse;
-    const jsonParseSpy = vi.spyOn(JSON, 'parse').mockImplementation((...args) => {
-      const stack = new Error().stack ?? '';
-      if (isMainThread && stack.includes('provider-subscription-account')) {
-        mainThreadStorageJsonParses += 1;
-      }
-      return originalJsonParse(...args);
-    });
+    const reads = vi.spyOn(getCoreStorageClient(fixture.dataRoot), 'read');
+    const prepares = vi.spyOn(Database.prototype, 'prepare');
     syncBuiltinESMExports();
 
     const ctx = {
@@ -356,7 +342,10 @@ describe('Diagnostics internal placement and live-count checks', () => {
       });
       expect(setupDiag.agents.find((a) => a.id === 'default')?.readiness.status).toBe('ready');
 
-      expect(mainThreadStorageJsonParses).toBe(0);
+      expect(reads.mock.calls.some(([, op]) => op.op === 'gateway.subscription-account.read')).toBe(
+        true
+      );
+      expect(prepares).not.toHaveBeenCalled();
       for (const [index, name] of syncNames.entries()) {
         expect(syncSpies[index]?.mock.calls, `unexpected sync fs call on Main: ${name}`).toEqual(
           []
@@ -368,15 +357,22 @@ describe('Diagnostics internal placement and live-count checks', () => {
         );
       }
     } finally {
-      jsonParseSpy.mockRestore();
+      prepares.mockRestore();
+      reads.mockRestore();
       for (const spy of syncSpies) spy.mockRestore();
       for (const spy of asyncSpies) spy.mockRestore();
       syncBuiltinESMExports();
     }
 
     try {
-      // Live integrity check: a hand-edited subscription account file must report integrity failure.
-      writeFileSync(subAccountPath, '{"broken":true}\n');
+      // Change only the observation, leaving the other profile and the Vault intact.
+      expect(
+        fixture.core
+          .prepare(
+            "UPDATE provider_subscription_accounts SET updated_at = 'not-a-timestamp' WHERE provider_id = ? AND slot_id = ?"
+          )
+          .run(pair.subscriptionProviderId, pair.accountSlotId).changes
+      ).toBe(1);
       const damagedDiag = await diagnostics.operations!['diagnostics.app']!({}, ctx as never);
       expect(
         damagedDiag.gateway?.models.find((m) => m.id === 'codex-smart')?.routes?.[0]
@@ -424,6 +420,13 @@ describe('Diagnostics internal placement and live-count checks', () => {
         `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
       )
       .run(adminId, `${adminId}@example.test`);
+
+    controlStoreFor(fixture.core).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
+    controlStoreFor(fixture.workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
+    );
 
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const vault = createVaultUnlockState({

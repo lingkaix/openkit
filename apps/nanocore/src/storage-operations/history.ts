@@ -7,6 +7,7 @@ import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { actionApprovalOperations } from '../history/action-approval-operations.js';
+import { administrationInvocationOperations } from '../history/administration-invocation.js';
 import { agentOperations } from '../history/agent-storage.js';
 import { approvedCommandOperations } from '../history/approved-commands.js';
 import { artifactReviewStorageOperations } from '../history/artifact-review-storage-operations.js';
@@ -16,6 +17,7 @@ import { conversationActivityOperations } from '../history/conversation-activity
 import { conversationTurnOperations } from '../history/conversation-turn-operations.js';
 import { conversationWorkerTurnOperations } from '../history/conversation-worker-turn-operations.js';
 import { evidenceBundleReadOperations } from '../history/evidence-bundle-reads.js';
+import { turnFeedbackOperations } from '../history/feedback.js';
 import { gateStorageOperations } from '../history/gate.js';
 import { gateDeliveryOperations } from '../history/gate-delivery-operations.js';
 import { historySearchOperations } from '../history/history-message-search.js';
@@ -48,6 +50,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   agentOperations,
   artifactReviewStorageOperations,
   artifactStorageOperations,
+  administrationInvocationOperations,
   assistantHandoffOperations,
   conversationActivityOperations,
   conversationTurnOperations,
@@ -76,6 +79,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   threadReceiptOperations,
   threadTimelineOperations,
   turnCommandOperations,
+  turnFeedbackOperations,
   turnObservationOperations,
   turnSteerOperations,
   workerEnvironmentHistoryStorageOperations,

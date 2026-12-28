@@ -44,7 +44,18 @@ const nanoCoreRoot = join(repoRoot, 'apps', 'nanocore');
 const nanoCoreEntry = join(nanoCoreRoot, 'dist', 'index.js');
 const PORT_START_ATTEMPTS = 3;
 const CORE_DIAGNOSTIC_LOG_CAP = 24_000;
+const useWebProcessGroup = process.platform !== 'win32';
 type HarnessChildProcess = ChildProcessByStdio<null, Readable, Readable>;
+
+/** Running isolated Vite dev server owned by a test stack. */
+export interface IsolatedWebDevServer {
+  /** Web HTTP base URL. */
+  webUrl: string;
+  /** Positive process id recorded when this helper spawned the Web server launcher. */
+  webPid: number;
+  /** Stops the spawned Web server launcher and its detached POSIX process group. */
+  stop(): Promise<void>;
+}
 
 /** True for NanoCore HTTP request lines that already carry the response status. */
 function isCoreHttpStatusLine(line: string): boolean {
@@ -323,8 +334,7 @@ export async function startIsolatedWebStack(
     return child;
   };
   let core = spawnCore();
-  let web: HarnessChildProcess | null = null;
-  const useWebProcessGroup = process.platform !== 'win32';
+  const web: { child: HarnessChildProcess | null } = { child: null };
 
   /** Stops and replaces only NanoCore while preserving the stack's port and data-root owners. */
   const restartCore = async (whileStopped?: () => Promise<void>): Promise<void> => {
@@ -343,7 +353,9 @@ export async function startIsolatedWebStack(
   const stop = async (): Promise<void> => {
     await Promise.all([
       stopProcess(core),
-      ...(web ? [stopProcess(web, useWebProcessGroup ? web.pid : undefined)] : []),
+      ...(web.child
+        ? [stopProcess(web.child, useWebProcessGroup ? web.child.pid : undefined)]
+        : []),
     ]);
     await Promise.all([
       ...(workers ? [workers.stop()] : []),
@@ -400,70 +412,25 @@ export async function startIsolatedWebStack(
       }
       administrationProvider.answer = () => ({ text: FIXTURE_ASSISTANT_ANSWER });
     }
-    for (let attempt = 0; attempt < webPorts.length; attempt += 1) {
-      const webPort = webPorts[attempt]!;
-      webUrl = webUrls[attempt]!;
-      const webChild = spawn(
-        'pnpm',
-        [
-          '--filter',
-          '@openkit/web',
-          'dev',
-          '--host',
-          '127.0.0.1',
-          '--port',
-          String(webPort),
-          '--strictPort',
-        ],
-        {
-          cwd: repoRoot,
-          detached: useWebProcessGroup,
-          env: {
-            ...process.env,
-            OPENKIT_WEB_E2E: '1',
-            VITE_CACHE_DIR: join(fixtureRoot, 'vite-cache'),
-            VITE_CORE_BASE_URL: coreUrl,
-            VITE_CORE_URL: coreUrl,
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }
-      );
-      web = webChild;
-      let webStdout = '';
-      let webFailureCode = 'web.reason-unavailable';
-      let webInstanceOwnsPort = false;
-      webChild.stdout.on('data', (bytes: Buffer) => {
-        webStdout = `${webStdout}${bytes.toString('utf8')}`.slice(-4_000);
-        if (stripVTControlCharacters(webStdout).includes(`http://127.0.0.1:${webPort}/`)) {
-          webInstanceOwnsPort = true;
-        }
-      });
-      webChild.stderr.on('data', (bytes: Buffer) => {
-        if (bytes.toString('utf8').includes(`Port ${webPort} is already in use`))
-          webFailureCode = 'web.listener-in-use';
-      });
-      const webOwnsPort = () => webInstanceOwnsPort;
-      const webFailureDetail = () => webFailureCode;
-      try {
-        await waitForHttp(webUrl, webChild, webOwnsPort, webFailureDetail);
-        await waitForHttp(`${webUrl}/src/main.tsx`, webChild, webOwnsPort, webFailureDetail);
-        break;
-      } catch (error) {
-        if (
-          (webChild.exitCode === null && webChild.signalCode === null) ||
-          attempt + 1 >= webPorts.length
-        )
-          throw error;
-        await stopProcess(webChild, useWebProcessGroup ? webChild.pid : undefined);
-        web = null;
-      }
-    }
+    ({ webUrl } = await launchWebDevServer({
+      coreUrl,
+      fixtureRoot,
+      webPorts,
+      onChild: (child) => {
+        web.child = child;
+      },
+    }));
   } catch (error) {
     await stop();
     throw error;
   }
 
-  if (core.pid === undefined || core.pid <= 0 || web?.pid === undefined || web.pid <= 0) {
+  if (
+    core.pid === undefined ||
+    core.pid <= 0 ||
+    web.child?.pid === undefined ||
+    web.child.pid <= 0
+  ) {
     await stop();
     throw new Error('Isolated Web stack could not record positive Core and Web child process ids.');
   }
@@ -475,12 +442,120 @@ export async function startIsolatedWebStack(
     host: workers?.host ?? null,
     owner: workers?.owner ?? null,
     provider: workers?.provider ?? null,
-    webPid: web.pid,
+    webPid: web.child.pid,
     webUrl,
     restartCore,
     stop,
     coreLog: readCoreLog,
   };
+}
+
+/**
+ * Starts the isolated Vite dev server against an existing Core URL in its own POSIX process group
+ * so teardown terminates wrapper-spawned Vite descendants cleanly.
+ */
+export async function startIsolatedWebDevServer(options: {
+  coreUrl: string;
+  fixtureRoot: string;
+  webPorts: readonly number[];
+}): Promise<IsolatedWebDevServer> {
+  const spawned: { child: HarnessChildProcess | null } = { child: null };
+  try {
+    const started = await launchWebDevServer({
+      ...options,
+      onChild: (next) => {
+        spawned.child = next;
+      },
+    });
+    if (started.child.pid === undefined || started.child.pid <= 0) {
+      throw new Error('Isolated Web server could not record a positive child process id.');
+    }
+    const webPid = started.child.pid;
+    return {
+      webUrl: started.webUrl,
+      webPid,
+      stop: () => stopProcess(started.child, useWebProcessGroup ? webPid : undefined),
+    };
+  } catch (error) {
+    if (spawned.child) {
+      await stopProcess(spawned.child, useWebProcessGroup ? spawned.child.pid : undefined);
+    }
+    throw error;
+  }
+}
+
+async function launchWebDevServer(options: {
+  coreUrl: string;
+  fixtureRoot: string;
+  webPorts: readonly number[];
+  onChild?: (child: HarnessChildProcess | null) => void;
+}): Promise<{ child: HarnessChildProcess; webUrl: string }> {
+  const { coreUrl, fixtureRoot, webPorts, onChild } = options;
+  if (webPorts.length === 0) {
+    throw new Error('Isolated Web server requires at least one candidate port.');
+  }
+  for (let attempt = 0; attempt < webPorts.length; attempt += 1) {
+    const webPort = webPorts[attempt]!;
+    const webUrl = `http://127.0.0.1:${webPort}`;
+    const webChild = spawn(
+      'pnpm',
+      [
+        '--filter',
+        '@openkit/web',
+        'dev',
+        '--host',
+        '127.0.0.1',
+        '--port',
+        String(webPort),
+        '--strictPort',
+      ],
+      {
+        cwd: repoRoot,
+        detached: useWebProcessGroup,
+        env: {
+          ...process.env,
+          OPENKIT_WEB_E2E: '1',
+          VITE_CACHE_DIR: join(fixtureRoot, 'vite-cache'),
+          VITE_CORE_BASE_URL: coreUrl,
+          VITE_CORE_URL: coreUrl,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    onChild?.(webChild);
+    let webStdout = '';
+    let webStderr = '';
+    let webFailureCode = 'web.reason-unavailable';
+    let webInstanceOwnsPort = false;
+    webChild.stdout.on('data', (bytes: Buffer) => {
+      webStdout = `${webStdout}${bytes.toString('utf8')}`.slice(-4_000);
+      if (stripVTControlCharacters(webStdout).includes(`http://127.0.0.1:${webPort}/`)) {
+        webInstanceOwnsPort = true;
+      }
+    });
+    webChild.stderr.on('data', (bytes: Buffer) => {
+      webStderr = `${webStderr}${bytes.toString('utf8')}`.slice(-4_000);
+      if (webStderr.includes(`Port ${webPort} is already in use`))
+        webFailureCode = 'web.listener-in-use';
+      else if (webStderr.includes('vite:command-lock')) webFailureCode = 'web.command-lock';
+    });
+    const webOwnsPort = () => webInstanceOwnsPort;
+    const webFailureDetail = () => webFailureCode;
+    try {
+      await waitForHttp(webUrl, webChild, webOwnsPort, webFailureDetail);
+      await waitForHttp(`${webUrl}/src/main.tsx`, webChild, webOwnsPort, webFailureDetail);
+      return { child: webChild, webUrl };
+    } catch (error) {
+      if (
+        (webChild.exitCode === null && webChild.signalCode === null) ||
+        attempt + 1 >= webPorts.length
+      )
+        throw error;
+      await stopProcess(webChild, useWebProcessGroup ? webChild.pid : undefined);
+      onChild?.(null);
+    }
+  }
+  throw new Error('Isolated Web server failed to start.');
 }
 
 /**

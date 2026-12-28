@@ -1,7 +1,11 @@
-import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
-import { WorkspaceConfigSchema } from '@openkit/config-schema';
+import {
+  WorkspaceConfigSchema,
+  WorkspaceDataSourcesConfigV2Schema,
+  WorkspaceSettingsConfigV2Schema,
+} from '@openkit/config-schema';
 import {
   type ActorRef,
   allocateEntityId,
@@ -64,8 +68,15 @@ import {
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
+import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import {
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { BootConfigError } from '../config/mode.js';
+import { listCurrentArtifacts, readArtifactVersion } from '../history/artifact-version-records.js';
 import { endRequestsOfMember, memberRequestEffects } from '../history/gate-membership.js';
 import { isUnfinished } from '../history/gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
@@ -78,17 +89,17 @@ import {
   readThreadRow,
 } from '../history/history-records.js';
 import { isEndedTurn } from '../history/history-turns.js';
-import {
-  StoredArtifactV1Schema,
-  StoredWorkspaceV1Schema,
-  TurnStateSchema,
-} from '../history/retained-work-metadata-v1.js';
+import { StoredWorkspaceV1Schema, TurnStateSchema } from '../history/retained-work-metadata-v1.js';
 import {
   LocalCascadeAffectedSummarySchema,
   planAndProjectCascadeInTx,
 } from '../history/work-lineage.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
@@ -99,7 +110,6 @@ import {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
   type EarlierRequest,
-  onlyReceiptTells,
   type SealedStorageOperationBundle,
   StorageOperationRefusalError,
   type StorageReadContext,
@@ -213,7 +223,7 @@ export interface WorkspaceProductProjectionInput {
     readonly administratorEligible: boolean;
     readonly personalWorkspaceId?: string | undefined;
     readonly policy: PolicyDocumentV1 | null;
-    readonly hasPolicyProjection: boolean;
+    readonly policyHeadRevisionId: string;
     readonly policyUnavailable?: boolean | undefined;
     readonly approvalDecisionAuthorized?: boolean | undefined;
     readonly turnDecisionAuthorized?: boolean | undefined;
@@ -321,11 +331,6 @@ export type CoreWorkspaceRegistryReadResult =
       readonly kind: 'nanohost-status';
       readonly status: 'never-created' | 'present' | 'unavailable';
     };
-
-const EMPTY_PROJECTION_POLICY_DOCUMENT: PolicyDocumentV1 = {
-  schemaVersion: 1,
-  statements: [],
-};
 
 const LIFECYCLE_STATE_FROM_COLUMN: Readonly<
   Record<CoreWorkspaceRegistryRecord['lifecycleState'], WorkspaceLifecycleState>
@@ -672,35 +677,70 @@ function countUnfinishedHostingInTx(
   return row.count;
 }
 
-/** Scans canonical `artifacts/<id>/artifact.json` metadata off-Main when no caller list is passed. */
-function scanWorkspaceArtifactOrigins(
+/**
+ * Reads accepted Artifact origins strictly through the SQLite `artifact_version_heads` owner
+ * instead of scanning `artifacts/<id>/artifact.json` summary files (S3 §5.1).
+ */
+function readWorkspaceArtifactOriginsInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
   workspaceRoot: string
 ): WorkspaceProjectionArtifactOriginInput[] {
-  const artifactsRoot = join(workspaceRoot, 'artifacts');
-  if (!existsSync(artifactsRoot)) return [];
-  const entries = readdirSync(artifactsRoot, { withFileTypes: true });
+  const store = { tx, workspaceId, workspaceRoot };
   const origins: WorkspaceProjectionArtifactOriginInput[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const headPath = join(artifactsRoot, entry.name, 'artifact.json');
-    if (!existsSync(headPath)) continue;
-    try {
-      const parsed = StoredArtifactV1Schema.parse(JSON.parse(readCanonicalTextFile(headPath)));
-      origins.push({
-        id: parsed.id,
-        originKind: parsed.origin.kind,
-        threadId: parsed.threadId,
-        turnId: parsed.turnId,
-        originThreadId: parsed.origin.kind === 'turn-output' ? parsed.origin.threadId : null,
-        originTurnId: parsed.origin.kind === 'turn-output' ? parsed.origin.turnId : null,
-        updatedAt: parsed.updatedAt,
-        summary: parsed.summary,
-      });
-    } catch {
-      // Malformed/uncommitted artifact metadata is excluded from summary counts; direct reads fail closed.
-    }
+  for (const { artifactId } of listCurrentArtifacts(tx)) {
+    const versionRecord = readArtifactVersion(store, artifactId);
+    if (!versionRecord) continue;
+    const { artifact } = versionRecord;
+    origins.push({
+      id: artifact.id,
+      originKind: artifact.origin.kind,
+      threadId: artifact.threadId,
+      turnId: artifact.turnId,
+      originThreadId: artifact.origin.kind === 'turn-output' ? artifact.origin.threadId : null,
+      originTurnId: artifact.origin.kind === 'turn-output' ? artifact.origin.turnId : null,
+      updatedAt: artifact.updatedAt,
+      summary: artifact.summary,
+    });
   }
   return origins;
+}
+
+/**
+ * Checks durable command Audit evidence so receipt pruning cannot turn a prior completed
+ * command into a fresh execution (S3 §4.5).
+ */
+function hasPriorUserCommandAuditInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  actions: readonly string[],
+  requestId: string,
+  actorUserId: string,
+  resource?: string
+): boolean {
+  const placeholders = actions.map(() => '?').join(', ');
+  const sqlText =
+    resource !== undefined
+      ? `SELECT 1 AS present FROM audit_events
+         WHERE workspace_id = ?
+           AND action IN (${placeholders})
+           AND request_id = ?
+           AND resource = ?
+           AND json_extract(actor_json, '$.kind') = 'user'
+           AND json_extract(actor_json, '$.id') = ?
+         LIMIT 1`
+      : `SELECT 1 AS present FROM audit_events
+         WHERE workspace_id = ?
+           AND action IN (${placeholders})
+           AND request_id = ?
+           AND json_extract(actor_json, '$.kind') = 'user'
+           AND json_extract(actor_json, '$.id') = ?
+         LIMIT 1`;
+  const params =
+    resource !== undefined
+      ? [workspaceId, ...actions, requestId, resource, actorUserId]
+      : [workspaceId, ...actions, requestId, actorUserId];
+  return tx.get<{ readonly present: number }>(sqlText, ...params) !== undefined;
 }
 
 function writeWorkspaceConfigFile(configPath: string, config: unknown): void {
@@ -776,8 +816,8 @@ function projectWorkspaceInTx(
       'SELECT COUNT(*) AS count FROM control_threads WHERE workspace_id = ?',
       workspaceId
     );
-    const totalArtifactCount = scanWorkspaceArtifactOrigins(workspaceRoot).filter(
-      (artifact) => !reviewArtifactIds.has(artifact.id)
+    const totalArtifactCount = listCurrentArtifacts(tx).filter(
+      ({ artifactId }) => !reviewArtifactIds.has(artifactId)
     ).length;
     return {
       kind: 'ready',
@@ -792,12 +832,13 @@ function projectWorkspaceInTx(
   }
   const owner = { kind: 'workspace' as const, workspaceId };
   const mount = contentMount(dataRoot, owner);
-  const authoredPolicy = config.workspace.policy?.mediation ?? EMPTY_PROJECTION_POLICY_DOCUMENT;
-  const failClosedAllThreads =
-    viewer.policyUnavailable === true ||
-    (viewer.policy === null && viewer.hasPolicyProjection && authoredPolicy.statements.length > 0);
-  const effectivePolicy: PolicyDocumentV1 =
-    viewer.policy !== null ? viewer.policy : EMPTY_PROJECTION_POLICY_DOCUMENT;
+  // The admitted view removes grants from former authors but retains their restrictions.
+  const active = readActiveCompiledPolicyInTx(tx, owner).revision;
+  if (active.revisionId !== viewer.policyHeadRevisionId) {
+    throw refusal('conflict', 'projection-policy-head', 'read');
+  }
+  const failClosedAllThreads = viewer.policyUnavailable === true || !viewer.policy;
+  const effectivePolicy = viewer.policy;
   const personalWorkspaceId = metadata.kind === 'personal' ? viewer.personalWorkspaceId : undefined;
   const threadCache = new Map<string, Thread>();
   const getThreadInSnapshot = (targetWorkspaceId: string, threadId: string): Thread => {
@@ -812,7 +853,8 @@ function projectWorkspaceInTx(
     return found.thread;
   };
 
-  const artifactOrigins = viewer.artifactOrigins ?? scanWorkspaceArtifactOrigins(workspaceRoot);
+  const artifactOrigins =
+    viewer.artifactOrigins ?? readWorkspaceArtifactOriginsInTx(tx, workspaceId, workspaceRoot);
   const referencedArtifactThreadIds = new Set<string>();
   for (const artifact of artifactOrigins) {
     if (
@@ -2247,7 +2289,14 @@ function createRecoveryRequestSpec<TOp extends string>(
           finish ? '$.finishedBy.id' : '$.actor.id',
           caller.userId
         );
-        if (!done.length) return onlyReceiptTells(expired);
+        if (!done.length) {
+          if (
+            hasPriorUserCommandAuditInTx(tx, workspaceId, [commandName], requestId, caller.userId)
+          ) {
+            return 'key-used' as const;
+          }
+          return expired ? ('unknown' as const) : ('never-happened' as const);
+        }
         const result = done[0];
         if (done.length !== 1 || !result?.restoreKey) uncertainRestore('recovery-outcome');
         const proof = readRestoreProof(tx, workspaceId, result.restoreKey, undefined);
@@ -2256,8 +2305,28 @@ function createRecoveryRequestSpec<TOp extends string>(
         return 'key-used' as const;
       },
     },
-    /** The receipt is the whole write. The restore itself changes through its lifecycle steps. */
-    handler: (): void => undefined,
+    handler: (
+      ctx: StorageWriteContext,
+      { caller, workspaceId, requestId, restoreOriginalKey }: Input
+    ): void => {
+      appendAuditEvent(
+        ctx.tx,
+        prepareAuditEvent({
+          workspaceId,
+          action: commandName,
+          category: 'command',
+          actor: { kind: 'user', id: caller.userId },
+          requestId,
+          outcome: 'succeeded',
+          resource: `workspace_restore:${restoreOriginalKey}`,
+          severity: 'info',
+          summary:
+            commandName === 'workspace.recovery-finish'
+              ? 'Workspace recovery finish requested.'
+              : 'Workspace recovery abandon requested.',
+        })
+      );
+    },
   };
 }
 
@@ -2417,10 +2486,37 @@ function createOwnershipTransferSpec<TOp extends string>(
         return { allowed: true as const, grant: { caller: input.caller } };
       },
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly transfer: z.infer<typeof WorkspaceOwnershipTransferPayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) => {
+        const auditAction =
+          commandName === 'workspace.access.recover'
+            ? 'workspace.access.recover.transfer-ownership-to-self'
+            : commandName;
+        const originalCommit = tx.get(
+          `SELECT 1 FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND original_key = ? LIMIT 1`,
+          `${commandName}:${input.transfer.workspaceId}:${input.transfer.requestId}`
+        );
+        if (
+          originalCommit ||
+          hasPriorUserCommandAuditInTx(
+            tx,
+            input.transfer.workspaceId,
+            [auditAction],
+            input.transfer.requestId,
+            input.caller.userId,
+            `workspace:${input.transfer.workspaceId}`
+          )
+        ) {
+          return 'key-used' as const;
+        }
+        return expired ? ('unknown' as const) : ('never-happened' as const);
+      },
     },
     handler: (
       ctx: StorageWriteContext,
@@ -2509,6 +2605,30 @@ function createOwnershipTransferSpec<TOp extends string>(
             );
           },
         });
+      } else {
+        // S3 §4.5: even a no-op transfer records permanent command Audit so receipt pruning cannot
+        // allow a stale replay to undo a later ownership change.
+        appendAuditEvent(
+          ctx.tx,
+          prepareAuditEvent({
+            workspaceId: transfer.workspaceId,
+            action:
+              commandName === 'workspace.access.recover'
+                ? 'workspace.access.recover.transfer-ownership-to-self'
+                : commandName,
+            category: 'command',
+            actor: { kind: 'user', id: actorUserId },
+            requestId: transfer.requestId,
+            outcome: 'succeeded',
+            resource: `workspace:${transfer.workspaceId}`,
+            resourceRevision: row.revision,
+            severity: 'info',
+            summary:
+              commandName === 'workspace.access.recover'
+                ? 'Workspace access already held by target owner.'
+                : 'Workspace ownership already held by target owner.',
+          })
+        );
       }
     },
   };
@@ -3375,7 +3495,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       ) => {
         if (chain) {
           assertArchiveMiss(tx, chainedAttempt(input));
-          return onlyReceiptTells(expired);
+          return expired ? ('unknown' as const) : ('never-happened' as const);
         }
         const priorW8 = tx.get<{ readonly ok: number }>(
           `SELECT 1 AS ok
@@ -3393,7 +3513,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
         if (priorW8) {
           throw refusal('recovery_required', 'workspace-delete-prior', 'receipt');
         }
-        return onlyReceiptTells(expired);
+        return expired ? ('unknown' as const) : ('never-happened' as const);
       },
     },
     handler: (ctx, input: DeleteInput): void => {
@@ -4211,10 +4331,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
       ) => ({ allowed: true as const, grant: { userId: input.caller.userId } }),
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly redeem: z.infer<typeof InvitationRedeemPayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) =>
+        hasPriorUserCommandAuditInTx(
+          tx,
+          input.redeem.workspaceId,
+          ['workspace.invitation.redeem'],
+          input.redeem.requestId,
+          input.caller.userId,
+          `workspace_invitation:${input.redeem.invitationId}`
+        )
+          ? ('key-used' as const)
+          : expired
+            ? ('unknown' as const)
+            : ('never-happened' as const),
     },
     handler: (
       ctx,
@@ -4364,10 +4499,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       },
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) =>
+        hasPriorUserCommandAuditInTx(
+          tx,
+          input.transition.workspaceId,
+          ['workspace.invitation.accept'],
+          input.transition.requestId,
+          input.caller.userId,
+          `workspace_invitation:${input.transition.invitationId}`
+        )
+          ? ('key-used' as const)
+          : expired
+            ? ('unknown' as const)
+            : ('never-happened' as const),
     },
     handler: (
       ctx,
@@ -4515,10 +4665,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           : { allowed: false as const, refusal: WORKSPACE_ACCESS_DENIED.code };
       },
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) =>
+        hasPriorUserCommandAuditInTx(
+          tx,
+          input.transition.workspaceId,
+          ['workspace.invitation.decline'],
+          input.transition.requestId,
+          input.caller.userId,
+          `workspace_invitation:${input.transition.invitationId}`
+        )
+          ? ('key-used' as const)
+          : expired
+            ? ('unknown' as const)
+            : ('never-happened' as const),
     },
     handler: (
       ctx,
@@ -4641,10 +4806,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         }
       ) => authorizeWorkspaceCaller(ctx, input.transition.workspaceId, input.caller),
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly transition: z.infer<typeof InvitationTransitionPayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) =>
+        hasPriorUserCommandAuditInTx(
+          tx,
+          input.transition.workspaceId,
+          ['workspace.invitation.revoke'],
+          input.transition.requestId,
+          input.caller.userId,
+          `workspace_invitation:${input.transition.invitationId}`
+        )
+          ? ('key-used' as const)
+          : expired
+            ? ('unknown' as const)
+            : ('never-happened' as const),
     },
     handler: (
       ctx,
@@ -4815,10 +4995,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         return authorizeWorkspaceCaller(ctx, input.remove.workspaceId, input.caller);
       },
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly remove: z.infer<typeof MemberRemovePayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) =>
+        hasPriorUserCommandAuditInTx(
+          tx,
+          input.remove.workspaceId,
+          [input.remove.mode === 'leave' ? 'workspace.leave' : 'workspace.member.remove'],
+          input.remove.requestId,
+          input.caller.userId,
+          `workspace_member:${input.remove.memberUserId}`
+        )
+          ? ('key-used' as const)
+          : expired
+            ? ('unknown' as const)
+            : ('never-happened' as const),
     },
     handler: (
       ctx,
@@ -4965,10 +5160,25 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? { allowed: true as const, grant: { userId: input.caller.userId } }
           : { allowed: false as const, refusal: 'deployment_admin_required' as const },
       checkPriorEffectOnMiss: (
-        _tx: unknown,
-        _input: unknown,
+        tx: StorageReadTx,
+        input: {
+          readonly caller: UserStorageCaller;
+          readonly admit: z.infer<typeof MemberAdmitRecoveryPayloadSchema>;
+        },
         expired: StoredIdempotencyReceipt | null
-      ) => onlyReceiptTells(expired),
+      ) =>
+        hasPriorUserCommandAuditInTx(
+          tx,
+          input.admit.workspaceId,
+          ['workspace.access.recover'],
+          input.admit.requestId,
+          input.caller.userId,
+          `workspace_member:${input.caller.userId}`
+        )
+          ? ('key-used' as const)
+          : expired
+            ? ('unknown' as const)
+            : ('never-happened' as const),
     },
     handler: (
       ctx,
@@ -5138,7 +5348,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       ): EarlierRequest => {
         switch (earlierWorkspaceUpdate(tx, input.update.workspaceId, input.update.requestId)) {
           case 'none':
-            return onlyReceiptTells(expired);
+            return expired ? 'unknown' : 'never-happened';
           case 'unconfirmed':
             return 'unknown';
           case 'completed':
@@ -5740,6 +5950,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
 
       const verifySeededRows = (wsReadTx: StorageReadTx): z.infer<typeof WorkspaceKindSchema> => {
+        readActiveCompiledPolicyInTx(wsReadTx, {
+          kind: 'workspace',
+          workspaceId: stage.workspaceId,
+        });
         const wsRow = wsReadTx.get<{
           readonly schemaVersion: unknown;
           readonly record_json: string;
@@ -5998,6 +6212,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             stage.workspaceId,
             JSON.stringify(retained)
           );
+          ensureInitialPolicyRevisionInTx(wsTx, {
+            kind: 'workspace',
+            workspaceId: stage.workspaceId,
+          });
           wsTx.run(
             `INSERT INTO workspace_members (
                workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
@@ -6008,6 +6226,59 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ctx.now,
             ctx.now
           );
+          const hasConfigSpine =
+            wsTx.get<{ readonly ok: number }>(
+              `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
+            )?.ok === 1;
+          if (
+            hasConfigSpine &&
+            (!ctx.dataRoot || classifyDataRootConfigAuthority(ctx.dataRoot) === 's2-sqlite')
+          ) {
+            const wsSql = {
+              get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+                wsTx.get<T>(sql, ...params),
+              all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+                wsTx.all<T>(sql, ...params),
+              run: (sql: string, ...params: unknown[]) => ({
+                changes: wsTx.run(sql, ...params).changes,
+              }),
+            };
+            const seedAuditId = allocateEntityId('aud');
+            initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+              key: {
+                scopeKind: 'workspace',
+                ownerId: stage.workspaceId,
+                kind: 'workspace.settings',
+                instanceId: 'default',
+              },
+              origin: 'shipped-defaults',
+              document: WorkspaceSettingsConfigV2Schema.parse({
+                schemaVersion: 2,
+                agents: [],
+                internalRoles: [],
+                roots: [],
+              }),
+              auditEventId: seedAuditId,
+              publishedAt: ctx.now,
+              targetGeneration: `gen_${stage.generation}`,
+            });
+            initializeConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+              key: {
+                scopeKind: 'workspace',
+                ownerId: stage.workspaceId,
+                kind: 'workspace.data-sources',
+                instanceId: 'default',
+              },
+              origin: 'shipped-defaults',
+              document: WorkspaceDataSourcesConfigV2Schema.parse({
+                schemaVersion: 2,
+                sources: [],
+              }),
+              auditEventId: seedAuditId,
+              publishedAt: ctx.now,
+              targetGeneration: `gen_${stage.generation}`,
+            });
+          }
         },
         (wsReadTx) => {
           verifySeededRows(wsReadTx);
@@ -6588,8 +6859,31 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }),
       authorizeReplay: (ctx, input: { readonly caller: UserStorageCaller }) =>
         authorizeAdministrator(ctx, input.caller),
-      checkPriorEffectOnMiss: (_tx, _input, expired: StoredIdempotencyReceipt | null) =>
-        onlyReceiptTells(expired),
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        { caller, request }: WorkspaceRetireInput,
+        expired: StoredIdempotencyReceipt | null
+      ) => {
+        const originalCommit = tx.get(
+          `SELECT 1 FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND original_key = ? LIMIT 1`,
+          `workspace.retire-quarantined:${request.workspaceId}:${caller.userId}:${request.requestId}`
+        );
+        if (
+          originalCommit ||
+          hasPriorUserCommandAuditInTx(
+            tx,
+            request.workspaceId,
+            ['workspace.retire-quarantined'],
+            request.requestId,
+            caller.userId,
+            `workspace:${request.workspaceId}`
+          )
+        ) {
+          return 'key-used' as const;
+        }
+        return expired ? ('unknown' as const) : ('never-happened' as const);
+      },
     },
     handler: (ctx, { caller, request, failedCheck }: WorkspaceRetireInput): void => {
       const { workspaceId, expectedRegistryRevision, requestId } = request;
@@ -9124,7 +9418,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         expired: StoredIdempotencyReceipt | null
       ) => {
         const [earlier] = readBackupRemovalsOfRequest(tx, input);
-        if (!earlier) return onlyReceiptTells(expired);
+        if (!earlier) return expired ? 'unknown' : 'never-happened';
         return earlier.resource === `workspace-backup:${input.backupId}`
           ? { repeats: input.backupId }
           : 'key-used';

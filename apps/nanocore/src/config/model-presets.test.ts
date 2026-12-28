@@ -52,6 +52,7 @@ import { createProviderCredentialConfigured } from '../providers/vault-credentia
 import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { ensureConfigTemplateSurface, ensureLayout } from '../storage/fs-layout.js';
+import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { subscriptions } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { sealDataRootBackup, verifyDataRootBackup } from '../workspace/data-root-backup.js';
@@ -881,7 +882,12 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
     const fixture = await createWorkspaceFixture([userId]);
     onTestFinished(fixture.close);
     const owner = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
-    const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+    const caller = {
+      kind: 'user' as const,
+      userId,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    };
     const actor = { kind: 'user' as const, id: userId };
     const nowIso = new Date().toISOString();
     const thread = await createThread(

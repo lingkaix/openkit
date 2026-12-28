@@ -1,6 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,23 +7,24 @@ import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
+import { upsertSubscriptionObservationOffMain } from '../llm/provider-subscription-sql.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
-import { ProviderSubscriptionAccountManager } from './provider-subscription-accounts.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
+import { openCoreDb } from './db.js';
+import { shutdownFileWorker } from './file-worker-client.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 vi.mock('../vault/vault-storage.js', { spy: true });
 
 const CHECK_MS = 5 * 60_000;
 const PROVIDER = 'openai-codex';
-const DAMAGED = `server/files/provider-subscriptions/${PROVIDER}/accounts/a-damaged`;
 const PROVIDER_URL = 'https://chatgpt.com/backend-api/wham/';
 
 /** One call that the stand-in provider got. The provider answers it when the case says so. */
@@ -47,7 +46,6 @@ describe('the use of limit resets that expire soon', () => {
   let vault: VaultUnlockState;
   let stopping: AbortController;
   let calls: ProviderCall[];
-  let intact: Buffer;
 
   /** What the Audit says of one reset request. */
   const auditOf = async (account: string, redeemRequestId: string) => {
@@ -132,8 +130,6 @@ describe('the use of limit resets that expire soon', () => {
         accountId: accountSlotId,
       }));
     }
-    intact = readFileSync(join(dataRoot, DAMAGED, 'account.json'));
-    writeFileSync(join(dataRoot, DAMAGED, 'account.json'), '{"broken":true}\n');
   });
   afterEach(async () => {
     vi.useRealTimers();
@@ -143,6 +139,20 @@ describe('the use of limit resets that expire soon', () => {
   });
 
   it('gives each account its turn, off the main thread, and ends with Core', async () => {
+    // Only the first account has an unreadable observation. Its Vault binding is intact.
+    await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });
+    const core = openCoreDb(fixture.dataRoot);
+    try {
+      expect(
+        core.sqlite
+          .prepare(
+            "UPDATE provider_subscription_accounts SET updated_at = 'not-a-timestamp' WHERE provider_id = ? AND slot_id = ?"
+          )
+          .run(PROVIDER, 'a-damaged').changes
+      ).toBe(1);
+    } finally {
+      core.sqlite.close();
+    }
     await gateway.recover?.();
     await gateway.start?.();
     const { spies, restore } = watchFilesOfThisThread();
@@ -236,22 +246,12 @@ describe('the use of limit resets that expire soon', () => {
     expect(await credentials.read(PROVIDER)).toMatchObject({ access: 'FAKE-refreshed' });
   });
 
-  // A-VLT-2. A stop after the credential commit can leave the earlier unbound account file.
+  // A-VLT-2. An incomplete observation cannot change which Vault pair is active.
   it('finds an unfinished sign-in by provider and slot without choosing it for another account', async () => {
     const { dataRoot } = fixture;
-    writeFileSync(join(dataRoot, DAMAGED, 'account.json'), intact);
     const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'unfinished' } as const;
     const accounts = gateway.providerSubscriptionAccountManager;
     await accounts.createAccount(pair);
-    const path = join(
-      dataRoot,
-      'server/files/provider-subscriptions',
-      PROVIDER,
-      'accounts',
-      pair.accountSlotId,
-      'account.json'
-    );
-    const unbound = readFileSync(path);
     const { credentials } = await accounts.getPairHandle(pair);
     await credentials.modify(PROVIDER, async () => ({
       type: 'oauth',
@@ -260,7 +260,12 @@ describe('the use of limit resets that expire soon', () => {
       expires: Date.now() + 60 * 60_000,
       accountId: pair.accountSlotId,
     }));
-    writeFileSync(path, unbound);
+    const observed = await upsertSubscriptionObservationOffMain(dataRoot, {
+      ...pair,
+      status: 'logged_out',
+      nowIso: new Date().toISOString(),
+    });
+    expect(observed.status).toBe('logged_out');
     vault.lock();
     await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
     const reopened = new ProviderSubscriptionAccountManager({

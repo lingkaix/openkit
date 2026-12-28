@@ -1,8 +1,9 @@
 import {
   ArtifactIdSchema,
+  ConfigurationCandidateFields as CandidateFields,
   LaunchIdSchema,
-  PolicyDocumentV1Schema,
-  PolicyWriteProposalV1Schema,
+  PolicyConfigurationCandidateSchema,
+  PolicyConfigurationProposalSchema,
   RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
@@ -11,6 +12,15 @@ import {
 import { z } from 'zod';
 
 import { SubmitConversationResponseSchema } from './chat-mode.js';
+
+export {
+  PolicyConfigurationProposalSchema,
+  type PolicyConfigurationWarning,
+  SHIPPED_CONTEXT_PRESETS,
+  type ShippedContextPreset,
+  type ValidatedPolicyEdit,
+  ValidatedPolicyEditSchema,
+} from '@openkit/protocol';
 
 /** Request body for one turn in the current user's private administration entry. */
 export const SubmitAdministrationConversationRequestSchema = z
@@ -87,16 +97,6 @@ export const WorkerGitReadConfigurationProposalSchema = z
   })
   .strict();
 
-/** Only the registered Policy section is proposed; paths and unrelated server fields are absent. */
-const PolicyConfigurationProposalSchema = z
-  .object({
-    targetFamily: z.literal('policy'),
-    targetId: z.literal('server'),
-    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    changes: z.object({ proposed: PolicyDocumentV1Schema, rationale: z.string().min(1) }).strict(),
-  })
-  .strict();
-
 /** Closed registered target families admitted by the configuration proposal owner. */
 export const ProposeAdministrationConfigurationRequestSchema = z.discriminatedUnion(
   'targetFamily',
@@ -106,59 +106,6 @@ export const ProposeAdministrationConfigurationRequestSchema = z.discriminatedUn
     PolicyConfigurationProposalSchema,
   ]
 );
-
-const CandidateFields = {
-  kind: z.literal('administration-configuration-candidate'),
-  before: z.record(z.string(), z.unknown()),
-  after: z.record(z.string(), z.unknown()),
-  restartRequired: z.boolean(),
-  command: z.literal('administration.configuration.apply'),
-  operation: z.literal('update'),
-};
-
-/** Server-computed warning retained inside the exact human-confirmed Policy candidate. */
-const PolicyConfigurationWarningSchema = z
-  .object({
-    code: z.literal('mcp_tool_unobserved'),
-    workspaceId: WorkspaceIdSchema,
-    serverId: z.string().min(1),
-    toolName: z.string().min(1),
-    message: z.string().min(1),
-  })
-  .strict();
-
-/** Typed output warning; Policy proposal inputs do not accept this metadata. */
-export type PolicyConfigurationWarning = z.infer<typeof PolicyConfigurationWarningSchema>;
-
-/**
- * The context presets that are active while nobody has written a Policy, in their one order. Stored
- * candidates name them, so a name is never used again with another meaning.
- */
-export const SHIPPED_CONTEXT_PRESETS = [
-  'owner-direct',
-  'workspace-members',
-  'agent-initiated',
-] as const;
-const ShippedContextPresetSchema = z.enum(SHIPPED_CONTEXT_PRESETS);
-export type ShippedContextPreset = z.infer<typeof ShippedContextPresetSchema>;
-
-/**
- * Which shipped presets the first Policy keeps, and which end with it. Core names every preset of its
- * day, and the application checks that. This schema also reads older candidates, which may name fewer.
- */
-const ShippedDefaultsSchema = z
-  .strictObject({
-    kept: z.array(ShippedContextPresetSchema),
-    ended: z.array(ShippedContextPresetSchema),
-  })
-  .refine(
-    ({ kept, ended }) =>
-      !kept.some((id) => ended.includes(id)) &&
-      [kept, ended].every(
-        (part) => part.join() === SHIPPED_CONTEXT_PRESETS.filter((id) => part.includes(id)).join()
-      ),
-    'A shipped preset has one place, in the shipped order.'
-  );
 
 const ProviderConfigurationCandidateArtifactSchema = z
   .object({
@@ -198,13 +145,7 @@ const GatewayRoutingCandidateArtifactSchema = z
 
 /** Immutable private candidate with server-derived retained failure evidence for Worker repairs. */
 export const ConfigurationCandidateArtifactSchema = z.union([
-  PolicyConfigurationProposalSchema.extend({
-    ...CandidateFields,
-    policyProposal: PolicyWriteProposalV1Schema,
-    warnings: z.array(PolicyConfigurationWarningSchema).optional(),
-    /** Present exactly while the shipped defaults apply. Core writes it, and no proposal can. */
-    shippedDefaults: ShippedDefaultsSchema.optional(),
-  }).strict(),
+  PolicyConfigurationCandidateSchema,
   ProviderConfigurationCandidateArtifactSchema,
   GatewayModelPresetsCandidateArtifactSchema,
   GatewayRoutingCandidateArtifactSchema,

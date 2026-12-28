@@ -1,13 +1,22 @@
 // Test inputs for Gateway route layers §§1–3. Exercise each consumer independently of the
 // authored reader. These are snapshots with the signed member union and chat strategy.
+import { randomUUID } from 'node:crypto';
 import type { GatewayConfig, ProviderProfile } from '@openkit/config-schema';
+import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { allocateEntityId } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
+import {
+  applyAdminRecoveryOffMain,
+  listUsableDeploymentAdminsOffMain,
+} from '../auth/identity-storage.js';
 import { resolveLogicalModel } from '../llm/logical-models.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
+import { publishServerPolicy } from './conversation-policy.js';
 import { createWorkspaceFixture } from './workspace-fixture.js';
 
 export const feature = 'gateway.routing.v1';
@@ -201,4 +210,32 @@ export async function subscriptions(now = () => new Date().toISOString()) {
       await fixture.close();
     },
   };
+}
+
+/** Use a second fixture User to publish the policy, leaving the caller's authority unchanged. */
+export async function publishGatewayPolicy(
+  dataRoot: string,
+  administratorId: string,
+  document: PolicyDocumentV1
+) {
+  const personalWorkspaceId = await ensurePersonalWorkspace(dataRoot, administratorId);
+  const now = Date.now();
+  await applyAdminRecoveryOffMain(dataRoot, {
+    requestId: randomUUID(),
+    tokenId: allocateEntityId('tok'),
+    ownerUserId: administratorId,
+    tokenHash: policyDigest(randomUUID()),
+    issuedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3_600_000).toISOString(),
+  });
+  const administrators = await listUsableDeploymentAdminsOffMain(dataRoot, { serverMode: true });
+  if (
+    !administrators.some(
+      (admin) =>
+        admin.userId === administratorId && admin.personalWorkspaceId === personalWorkspaceId
+    )
+  ) {
+    throw new Error('The publishing administrator needs an active personal Workspace.');
+  }
+  await publishServerPolicy(dataRoot, administratorId, document);
 }

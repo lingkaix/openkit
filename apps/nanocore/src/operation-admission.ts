@@ -49,7 +49,7 @@ import {
   actionConditionsWithDigests,
   evaluateActionAuthority,
 } from './policy/action-conditions.js';
-import { admittedPolicyWrites } from './policy/admitted-document.js';
+import { admittedPolicyWrites, readAdmittedWorkspacePolicy } from './policy/admitted-document.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
 import {
@@ -66,7 +66,12 @@ import {
 } from './policy/operation-authorizer.js';
 import { isActionConditionRight } from './policy/statements.js';
 import { assertAgentWorkNotPaused } from './runtime/agent-work-pause.js';
-import { CORE_CALLER, mayReadLess, type StorageCaller } from './storage/storage-caller.js';
+import {
+  type ClosedThreads,
+  CORE_CALLER,
+  mayReadLess,
+  type StorageCaller,
+} from './storage/storage-caller.js';
 import { workspaceTarget } from './storage/workspace-target.js';
 import { formatToolInputError } from './tool-input.js';
 
@@ -499,6 +504,12 @@ function selectAuthority(
   const authors = policyAuthorFacts(owner, workspaceId);
   const selection = {
     memberUserIds,
+    ...(entry.kind === 'public' &&
+    (id === 'credential.list' || id === 'credential.revoke' || id === 'turn.interrupt')
+      ? { policyRead: 'self-protection' as const }
+      : entry.kind === 'public' && id === 'permission.decision-read'
+        ? { policyRead: 'decision-comparison' as const }
+        : {}),
     ...(entry.kind === 'worker' ? {} : { actor: authorityActorFromActor(entry.actor) }),
     ...(typeof invitationId === 'string' && invitationId.length > 0 && invitationId.length <= 128
       ? { invitationId }
@@ -560,6 +571,18 @@ export async function prepareOperation(
       try {
         await entry.recheckEntry?.();
         const context = await admit(owner, { id, definition, input, entry, target });
+        if (
+          selection.policyRead === 'decision-comparison' &&
+          target.workspaceId &&
+          !readAdmittedWorkspacePolicy(owner, target.workspaceId) &&
+          (context.caller.kind !== 'user' || !context.caller.isDeploymentAdministrator)
+        ) {
+          throw new OperationError(
+            'policy_admission_unavailable',
+            'Workspace Policy is unavailable.',
+            503
+          );
+        }
         await entry.recheckEntry?.();
         return await use({ input, context });
       } catch (error) {
@@ -970,6 +993,48 @@ function personCaller(owner: OperationAdmissionOwner, actor: Actor) {
   };
 }
 
+const USER_CALLING_WORKSPACE_THREAD_OPERATIONS: ReadonlySet<OperationId | null> = new Set([
+  'memory.ask',
+  'memory.search',
+  'memory.tell',
+  'memory.maintain',
+]);
+
+const USER_PERSONAL_WORKSPACE_THREAD_OPERATIONS: ReadonlySet<OperationId | null> = new Set([
+  'memory.tell',
+  'memory.maintain',
+  'memory.create',
+  'memory.update',
+  'memory.proposal.decide',
+  'memory.notebook.restore',
+]);
+
+function mergeClosedThreads(left: ClosedThreads, right: ClosedThreads): ClosedThreads {
+  return {
+    threadIds: [...new Set([...left.threadIds, ...right.threadIds])],
+    restrictedThreadIds: [...new Set([...left.restrictedThreadIds, ...right.restrictedThreadIds])],
+    workspaceIds: [...new Set([...left.workspaceIds, ...right.workspaceIds])],
+    restrictedBoundaries: {
+      ...(left.restrictedBoundaries ?? {}),
+      ...(right.restrictedBoundaries ?? {}),
+    },
+  };
+}
+
+function mergeThreadReaderCallers(left: StorageCaller, right: StorageCaller): StorageCaller {
+  if (left.kind !== 'user' || right.kind !== 'user') return left;
+  const closed =
+    left.closed && right.closed
+      ? mergeClosedThreads(left.closed, right.closed)
+      : (left.closed ?? right.closed);
+  return {
+    kind: 'user',
+    userId: left.userId,
+    isDeploymentAdministrator: left.isDeploymentAdministrator && right.isDeploymentAdministrator,
+    ...(closed ? { closed } : {}),
+  };
+}
+
 /** The caller of a call that may read Threads: whose authority, less what a resource Policy closes. */
 async function threadReader(
   owner: OperationAdmissionOwner,
@@ -1033,9 +1098,39 @@ async function admitScope(
       const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
         actor.userId
       ]?.personalWorkspaceId;
+      const callingWorkspaceId = USER_CALLING_WORKSPACE_THREAD_OPERATIONS.has(call.id)
+        ? call.target.workspaceId
+        : undefined;
+      const needsPersonalThread =
+        Boolean(personalWorkspaceId) && USER_PERSONAL_WORKSPACE_THREAD_OPERATIONS.has(call.id);
+      const personalMatchesCalling =
+        Boolean(personalWorkspaceId) && personalWorkspaceId === callingWorkspaceId;
+      // Load only the exact calling and/or personal Workspace Policy needed for Memory Thread
+      // checks so user operations that need no Thread stay working if a Workspace cannot open.
+      const outerWorkspaceIds = [
+        ...(callingWorkspaceId ? [callingWorkspaceId] : []),
+        ...(personalWorkspaceId && !needsPersonalThread && !personalMatchesCalling
+          ? [personalWorkspaceId]
+          : []),
+      ];
+      let caller = await threadReader(owner, entry, outerWorkspaceIds);
+      const callingClosed =
+        callingWorkspaceId !== undefined &&
+        caller.kind === 'user' &&
+        (caller.closed?.workspaceIds.includes(callingWorkspaceId) ?? false);
+      if (personalWorkspaceId && needsPersonalThread && !personalMatchesCalling) {
+        const personalCaller = callingClosed
+          ? await threadReader(owner, entry, [personalWorkspaceId])
+          : await withWorkerWorkspaceMembership(
+              owner,
+              workspaceAuthority(owner, actor, personalWorkspaceId),
+              () => threadReader(owner, entry, [personalWorkspaceId])
+            );
+        caller = mergeThreadReaderCallers(caller, personalCaller);
+      }
       return {
         scope: { kind: 'user' },
-        caller: await threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []),
+        caller,
         isCurrentUserAuthorized,
       };
     }
@@ -1051,10 +1146,23 @@ async function admitScope(
       const personalWorkspaceId = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.users[
         entry.actor.userId
       ]?.personalWorkspaceId;
-      return {
-        scope: { kind: 'server' },
-        caller: await threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []),
-      };
+      // Preparation and recovery read the administrator's Thread. Activation reads its candidate.
+      // Other deployment operations must still work when a Workspace cannot be opened.
+      const readCaller = () =>
+        threadReader(owner, entry, personalWorkspaceId ? [personalWorkspaceId] : []);
+      const needsAdministrationThread =
+        call.id === 'worker-environment.prepare' ||
+        call.id === 'worker-environment.recover' ||
+        call.id === 'worker-environment.activate';
+      const caller =
+        personalWorkspaceId && needsAdministrationThread
+          ? await withWorkerWorkspaceMembership(
+              owner,
+              workspaceAuthority(owner, entry.actor, personalWorkspaceId),
+              readCaller
+            )
+          : await readCaller();
+      return { scope: { kind: 'server' }, caller };
     }
     case 'authorized-workspace-set': {
       if (entry.kind === 'worker') throw denied();

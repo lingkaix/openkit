@@ -118,9 +118,9 @@
       "predecessorLocation": "`server/db/core.sqlite`; `W/db/ws_<workspaceId>.gen_<generation>.sqlite`: `workspace_members`, `workspace_invitations`",
       "predecessorOwner": "I; pre-reset multi-user Workspace owner; pre-reset remote auth credential bootstrap owner",
       "class": "canonical authority, including externally encoded authentication values",
-      "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml. J(workspace) assigns a random workspace_members.membership_id to each existing member and each admission, including a return after removal.",
-      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth/index.ts. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data. C/auth/identity-tx.ts checks the optional `channel` on an integration principal in `principal_ref_json`. Its `id` identifies the Channel. Its `ends` is `sha256:` followed by the lowercase hexadecimal SHA-256 digest of the canonical UTF-8 JSON object {id, owner, binding, ends, sendLimit?}. Use the two complete ends in stored order. For a program end replace the connection ID with {id, owner, account} from its connection. Include sendLimit only for two desktop agents. Do not include usage, program state or desktop `pausedBy`. A change to these inputs invalidates the binding. An absent binding gives no Channel authority; an unknown or invalid binding fails closed. C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed. C/auth/membership-copy.ts carries current IDs. If membership is unreadable, only the owner returns, with a new ID.",
-      "fixtureSources": "C/auth/identity.test.ts; C/storage/user-lifecycle.test.ts; C/composition/channel-principal.test.ts; C/storage/membership-copy.test.ts",
+      "versionMarkerOrIdentity": "J(core) and J(workspace) baseline for scalar/library encodings (`workspace_invitations` adds nullable unique `code_digest` and nullable `invitee_user_id` for unredeemed or revoked link rows); OpenKit access-token JSON rows require schema_version 1; current default Better Auth and Drizzle adapter dependency pins are 1.7.21 in pnpm-lock.yaml. J(workspace) assigns a random workspace_members.membership_id to each existing member and each admission, including a return after removal. Core 0014 moves each OpenKit access token’s Workspace IDs from `openkit_access_tokens.workspace_ids_json` to distinct `token_workspaces` pairs keyed by `token_id` and `workspace_id`, then removes the column. Workspace scopes require at least one binding. Server administrator and user scopes have none.",
+      "readerBoundary": "C/auth/better-auth.ts delegates library interpretation through C/storage/schema/better-auth/index.ts. C/auth/access-token-store.ts checks the retained marker before decoding OpenKit token data. C/auth/identity-tx.ts checks the optional `channel` on an integration principal in `principal_ref_json`. Its `id` identifies the Channel. Its `ends` is `sha256:` followed by the lowercase hexadecimal SHA-256 digest of the canonical UTF-8 JSON object {id, owner, binding, ends, sendLimit?}. Use the two complete ends in stored order. For a program end replace the connection ID with {id, owner, account} from its connection. Include sendLimit only for two desktop agents. Do not include usage, program state or desktop `pausedBy`. A change to these inputs invalidates the binding. An absent binding gives no Channel authority; an unknown or invalid binding fails closed. C/storage-operations/workspace.ts validates `workspace_invitations` target, code digest, and lifecycle invariants; SQL identity/scope/lifecycle validators remain closed. C/auth/membership-copy.ts carries current IDs. If membership is unreadable, only the owner returns, with a new ID. C/auth/identity-tx.ts checks scope and bindings together for issuance, use and restore. C/auth/channel-token-tx.ts applies the Channel restrictions and C/auth/admin-recovery.ts checks that administrator recovery has no Workspace bindings. C/workspace/data-root-restore-endings.ts requires the binding table in the replaced Core.",
+      "fixtureSources": "C/auth/identity.test.ts; C/storage/user-lifecycle.test.ts; C/composition/channel-principal.test.ts; C/storage/membership-copy.test.ts; C/storage/token-workspaces-s3.contract.test.ts",
       "gapOrLimit": "An earlier Core's strict principal reader throws on the Channel member. Listing Tokens or revoking that Token fails there and no authority is granted. No per-row original library writer version. Library replacement requires qualified decoding or an accepted one-way migration when continuity applies; current revocation/journal checks do not prove carry-forward."
     },
     {
@@ -135,12 +135,12 @@
     },
     {
       "family": "Core permission decisions",
-      "predecessorLocation": "Core/Workspace/User SQLite: `permission_decisions`, `permission_decisions.evaluated_rules_json`",
+      "predecessorLocation": "Core/Workspace/User SQLite: `permission_decisions`, `permission_decisions.evaluated_rules_json`, `permission_decisions.consumption_count`, `policy_statement_uses`",
       "predecessorOwner": "docs/core/policy.md; pre-reset audit usage and evidence owner",
       "class": "canonical decision evidence",
-      "versionMarkerOrIdentity": "J(core) through 0003_permission_decision_evaluated_rules (0001_scope_owner_guards SQL triggers enforce owner_scope = 'server'; workspace_id stays nullable as a Server reference), J(workspace) through 0003_permission_decision_evaluated_rules, J(user) through 0002_permission_decision_evaluated_rules; required row schema_version 1; nullable evaluated_rules_json payload schemaVersion 1",
-      "readerBoundary": "C/policy/retained-records-v1.ts checks the row marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Nullable `evaluated_rules_json` holds `{ schemaVersion: 1, entries: [{ document: 'server' | 'workspace', statementId, digest, role: 'decided' | 'matched' }], truncated }` (at most 64 entries, unique per `(document, statementId)`, `truncated: true` valid only with 64 entries, SQL CHECK enforces NULL or JSON object, no statement text stored). NULL means no rules were recorded. C/policy/decision-rules.ts reports an unknown list in that case. An empty list records that no authored Policy rule contributed. Damaged JSON, unknown schemaVersion, invalid enum/digest, duplicate `(document, statementId)`, >64 entries, or invalid truncation fails closed. C/policy/policy-storage.ts validates strict PolicyEvaluatedRulesV1Schema on write; C/policy/policy-copy.ts validates every copied row through readPermissionDecisionRowV1. Containment decisions record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template. Worker image decisions record the system Actor `{kind:'system',id:'worker-environment-maintenance',responsibleUserId}` in the subject summary, action `worker-environment.maintenance-apply`, the deciding Server Policy revision and the linked Audit event. `evaluated_rules_json` names the maintenance permission and any refusing rules that took part, with their effective digests. If the requested permission is not listed, `contextSummary` retains `requestedStatementId` and `requestedStatementDigest`. An unreadable Policy gives snapshot `unknown` and NULL rules.",
-      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/scope-owner-guards.test.ts; C/policy/decision-rules.test.ts; C/contract/decision-names-its-rules.test.ts; C/storage/worker-image-selection.test.ts",
+      "versionMarkerOrIdentity": "J(core) through 0003_permission_decision_evaluated_rules (0001_scope_owner_guards SQL triggers enforce owner_scope = 'server'; workspace_id stays nullable as a Server reference), J(workspace) through 0003_permission_decision_evaluated_rules, J(user) through 0002_permission_decision_evaluated_rules; required row schema_version 1; nullable evaluated_rules_json payload schemaVersion 1 J(core) 0014, J(workspace) 0013 and J(user) 0009 pair each decision with consumption_count and its uses in ordinal order.",
+      "readerBoundary": "C/policy/retained-records-v1.ts checks the row marker before JSON decoding and validates the frozen decision core; summaries tolerate descriptive additions. Nullable `evaluated_rules_json` holds `{ schemaVersion: 1, entries: [{ document: 'server' | 'workspace', statementId, digest, role: 'decided' | 'matched' }], truncated }` (at most 64 entries, unique per `(document, statementId)`, `truncated: true` valid only with 64 entries, SQL CHECK enforces NULL or JSON object, no statement text stored). NULL means no rules were recorded. C/policy/decision-rules.ts reports an unknown list in that case. An empty list records that no authored Policy rule contributed. Damaged JSON, unknown schemaVersion, invalid enum/digest, duplicate `(document, statementId)`, >64 entries, or invalid truncation fails closed. C/policy/policy-storage.ts validates strict PolicyEvaluatedRulesV1Schema on write; C/policy/policy-copy.ts validates every copied row through readPermissionDecisionRowV1. Containment decisions record system Actor `{kind:'system',id:'security.containment',responsibleUserId:grant.author.id}`, action `security.containment` and enforcement point `security.containment@admit`, with retained context linking execution, Workspace, process, sensor Audit and template. Worker image decisions record the system Actor `{kind:'system',id:'worker-environment-maintenance',responsibleUserId}` in the subject summary, action `worker-environment.maintenance-apply`, the deciding Server Policy revision and the linked Audit event. `evaluated_rules_json` names the maintenance permission and any refusing rules that took part, with their effective digests. If the requested permission is not listed, `contextSummary` retains `requestedStatementId` and `requestedStatementDigest`. An unreadable Policy gives snapshot `unknown` and NULL rules. C/policy/work-policy-grants.ts checks the decision count and use sequence before reading a finite limit. Standing uses follow statement ID and digest. Work uses follow a grant ID in Workspace or User storage. C/policy/policy-storage.ts reads the verified count. Restore checks overlapping uses and rejects a fork.",
+      "fixtureSources": "C/policy/retained-records-v1.test.ts; C/storage/scope-owner-guards.test.ts; C/policy/decision-rules.test.ts; C/contract/decision-names-its-rules.test.ts; C/storage/worker-image-selection.test.ts; C/storage/work-policy-grants.test.ts; C/storage/restore-mechanism-boundaries.contract.test.ts",
       "gapOrLimit": "Policy revision and row format remain separate; no predecessor conversion or release-pair qualification."
     },
     {
@@ -425,12 +425,12 @@
     },
     {
       "family": "Capability calls and Usage",
-      "predecessorLocation": "Core/Workspace SQLite",
+      "predecessorLocation": "Core/Workspace SQLite: `capability_calls`, `capability_calls.policy_snapshot_id`, `capability_calls.admission_decision_id`, `call_route_entries`, `usage_records`",
       "predecessorOwner": "pre-reset audit usage and evidence owner; docs/core/evidence.md",
       "class": "retained effect/metering evidence",
-      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; call/provider/model/request identities",
-      "readerBoundary": "Shared marker check before JSON decode; C/capability/usage-ledger.ts derives explicit call owner from the selected database scope, validates owner before import writes and preserves descriptive namespace additions; attribution and accountability remain closed",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "versionMarkerOrIdentity": "Independent SQL schema_version 1 for owned JSON; J(scope): J(core) or J(workspace), according to the owning database; call/provider/model/request identities. J(workspace) 0015_administration_tool_invocation adds the paired step_ordinal and invocation_input_hash on capability_calls for the Administration proposal Tool. J(core) 0014 and J(workspace) 0013 add admission evidence and route entries keyed by call ID and ordinal.",
+      "readerBoundary": "Shared marker check before JSON decode; C/capability/usage-ledger.ts derives explicit call owner from the selected database scope, validates owner before import writes and preserves descriptive namespace additions; attribution and accountability remain closed. The Workspace journal excludes older readers and writers. Only the original Turn position and input digest together bind a proposal call. Historical rows with neither field supply no invocation proof. C/capability/gateway-storage.ts distinguishes a baseline snapshot with admission Audit from a governed decision reference. Missing or conflicting proof does not establish admission. Restore checks the order and agreement of route entries for each call and keeps the Server and Workspace owners distinct.",
+      "fixtureSources": "C/storage/administration-policy-history.contract.test.ts; C/storage/s3-lifetime-and-restore.contract.test.ts; C/storage/restore-mechanism-boundaries.contract.test.ts",
       "gapOrLimit": "Measurements remain producer-dependent; identities do not version payloads."
     },
     {
@@ -598,9 +598,9 @@
       "predecessorLocation": "`W/light-apps/<appId>/data.sqlite`",
       "predecessorOwner": "pre-reset generative kernel data owner",
       "class": "canonical schema/data and Audit",
-      "versionMarkerOrIdentity": "J(app) through 0003_drop_unused_fields (0001 adds nullable delegated_by_json; 0002 SQL triggers enforce single app_metadata identity and owning-Workspace audit_events without notebook_admission_json); ordinary Audit requires schema_version 1; kernel_format_version 2; schema_digest is definitionVersion; app/schema/record revisions and write_schema_revision",
-      "readerBoundary": "API/light-apps.ts and C/generative-kernel/native.ts and C/generative-kernel/commands.ts require the admitted definition and exact native columns. definition_source_json records optional selected-template provenance",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "versionMarkerOrIdentity": "J(app) through 0004_s3_light_app_metadata. The App and its Audit records use schema_version 1. The kernel_format_version is 1. The schema_digest identifies definitionVersion. App, schema and record revisions and write_schema_revision identify the retained changes.",
+      "readerBoundary": "C/generative-kernel/app-database.ts verifies the App, Workspace and immutable definition against the database. The metadata and collection rows store typed creator and last mutator principals. The paired definition_source_entry_id and definition_source_digest identify the selected template when present. The Audit triggers enforce ownership by the App and Workspace.",
+      "fixtureSources": "C/storage/light-app-s3-upgrade.contract.test.ts",
       "gapOrLimit": "Direct schema edits clear template provenance. The implementation has no schema_revisions table or down migration. Pre-stable Kernel receipt lookup is actor-free. Earlier actor-scoped rows remain stored and do not serve replay or reuse detection; there is no migration or dual lookup. The candidate release notes disclose that discontinuity and add no upgrade step. App request identities remain until App retention ends. Ordinary native pruning preserves them. Command replay follows docs/core/protocol.md#command-idempotency."
     },
     {
@@ -610,7 +610,7 @@
       "class": "authored admitted configuration",
       "versionMarkerOrIdentity": "format openkit.light-app; schemaVersion 1; schemaRevision and digest",
       "readerBoundary": "API/light-apps.ts and C/generative-kernel/app-db.ts verify exact admitted bytes and the current database digest",
-      "fixtureSources": "no current fixture file; the cited tests were removed in the pre-clean deletion",
+      "fixtureSources": "C/storage/light-app-s3-upgrade.contract.test.ts",
       "gapOrLimit": "Instance files contain admitted definitions, without template parent, actor or time. Resource Catalog inline versions own those template facts. Generative Kernel owns each instance’s admitted definition history. Verify original definition bytes by digest and establish activation and attribution from that App’s committed evidence. Report missing lineage explicitly. Resource Catalog owns the complete reusable template history, including its parent links."
     },
     {
@@ -708,7 +708,7 @@
       "predecessorLocation": "`__drizzle_migrations` in each Core/User/Workspace/App/Server Knowledge/NanoHost database",
       "predecessorOwner": "L",
       "class": "canonical setup metadata",
-      "versionMarkerOrIdentity": "J(core): 0000_baseline..0012_vault_server_rotations; J(workspace): 0000_baseline..0011_goal_board_drop_plan_versions; J(user): 0000_baseline..0008_vault_creation_request; J(services/server-knowledge): 0000_baseline..0002_drop_unused_fields; J(app): 0000_baseline..0003_drop_unused_fields; J(extensions/nanohost): 0000_baseline..0006_rename_last_used_entry",
+      "versionMarkerOrIdentity": "J(core): 0000_baseline..0015_s2_runtime_config_spine; J(workspace): 0000_baseline..0015_administration_tool_invocation; J(user): 0000_baseline..0010_s2_runtime_config_spine; J(services/server-knowledge): 0000_baseline..0003_s3_storage_formats_and_lifetime; J(app): 0000_baseline..0004_s3_light_app_metadata; J(extensions/nanohost): 0000_baseline..0007_s3_storage_formats_and_lifetime",
       "readerBoundary": "C/storage/migrate.ts delegates current DDL and ledger publication to Drizzle; missing SQL, malformed metadata and unsupported identities refuse before product admission",
       "fixtureSources": "C/storage/layout-report.test.ts",
       "gapOrLimit": "Last baseline reset before v0.2.0 across `core`, `user`, and `workspace` alongside the new `services/server-knowledge` journal; NanoHost and Light App journals stay unchanged. Core refuses older prerelease Data Roots at `core.sqlite` before any write. SQL hashes remain informational; journal identity does not version every JSON payload."
@@ -765,7 +765,7 @@
       "predecessorOwner": "docs/core/agent-supply.md; docs/core/protocol.md",
       "class": "additive retained catalog marker and completion Audit lineage evidence",
       "versionMarkerOrIdentity": "ResourceCatalogDocument schemaVersion 1 optional `publicationAuditRefs` map (`<targetKind>:<targetId>` -> admission Audit ID); `audit_events.supply_publication_json` version 1 (`scope`, `admissionAuditEventId`, `commandInputDigest`, `baseRevision`, `publishedRevision`, per-target `previousCompletionAuditEventId` and canonical `postPublicationDigest`)",
-      "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates closed target keys and Audit IDs; C/catalog/resource-catalog.ts computes canonical per-target digests excluding document revision, unrelated targets, and descriptive extensions; C/catalog/supply-storage.ts verifies unbroken linear per-target completion chains on every write pre-guard, first answer, live receipt hit, and expired lookup, failing closed with recovery_required without back-filling history.",
+      "readerBoundary": "packages/config-schema/src/resource-catalog.ts validates legacy target keys and Audit IDs. C/catalog/supply-publication-proof.ts checks file publication markers against retained completion Audit evidence. C/storage/supply-live-cutover.contract.test.ts invokes this verifier directly. C/config/a1-root-converter.ts does not yet invoke it. Current catalog operations use SQLite revisions.",
       "fixtureSources": "C/storage/supply-storage.contract.test.ts",
       "gapOrLimit": "Pre-CR completion Audit rows without supply_publication_json v1 cannot prove file continuity and refuse replay with recovery_required; old catalog files without publicationAuditRefs remain readable."
     }
@@ -840,6 +840,88 @@
       "readerBoundary": "packages/config-schema/src/mcp-credentials.ts, packages/config-schema/src/resource-catalog.ts and packages/config-schema/src/action-declaration.ts enforce strict limits and duplicate checks on `personActions` writes while the stored catalog reader preserves unknown additive members (DA-2) with no write-time count/byte/duplicate limits and keeps unknown `effect` values readable without opening those tools to people (neither `allowedTools` subset nor slot parity is enforced in the catalog reader; write-time validation and runtime intersection enforce them, `personActions` stays excluded from Worker server digests, and Workspace restore removes `personActions`). Omitting `shopIds` denies all connector reads (zero calls). Vault grant checks use exact equality on `action-mcp:<sha256>` with null agent/launch targets and refuse `action-mcp:*` grants in Worker bindings. C/generative-kernel/action-calls.ts and C/history/action-approval-operations.ts check both write addresses and the shared Workspace request. A read needing consent requires an explicit ID. Old pending evidence cannot authorize contact. Re-evaluate current authority before execution and result release. A pinless MCP completion requires the original agreeing Gate, canonical input, actor, digest and outcome. A pinless connector, partial pair, outer pin, contradiction or missing outcome requires recovery. Unknown beats changed input. A proved completion without provable equality conflicts. The closed target prevents an older reader from silently dropping either pin. C/capability/gateway-storage.ts keeps `openkit.action/receipt` out of `CanonicalCapabilityCallExtensionsSchema` (its catchall preserves it) and validates it through `validateActionReceiptExtension` (16 KiB limit on write; additive fields ignored and no byte cap on read) so one damaged receipt never breaks usage queries or exports; C/capability/gateway-copy.ts strips `openkit.action/receipt.result` from Workspace exports while keeping full backups intact.",
       "fixtureSources": "packages/config-schema/src/external-actions-format.test.ts; packages/app-api-schemas/src/action-operations.test.ts; C/storage/action-receipt-fault-isolation.test.ts; C/contract/external-actions.test.ts; C/contract/external-actions-worker-isolation.test.ts",
       "gapOrLimit": "The previous strict reader refuses http-openapi and the new receipt target. Upgrade readers before opening new writes. Retain the complete root and protected bindings with the matching image and reconcile later external effects before rollback. Private outer-pin records are not an installed format. An earlier Core reads a catalog with `personActions` via `.passthrough()`, keeps the unknown member on rewrite and drops it from projections (zero widening), whereas `shopIds` causes an earlier Core to refuse the whole catalog (`ConnectorConnectionSchema` is strict). An earlier Core reads `action-mcp:<sha256>` grants cleanly and refuses them for Workers, and ignores unknown `extensions_json` keys. For an `origin:mcp` approval stored with `requirement.conditions: []`, an earlier Core stops at `IntentSchema.parse` (`ZodError`), sends nothing, and still records `disposition: 'outcome-unknown'` with `reason: 'effect-unproven'` although nothing was sent (and when `conditions` is non-empty, rejects `origin:mcp` as `not_found` with zero external contact). Restoring an older backup drops receipts written after that backup, so repeating such a `requestId` against an external Server tool acts as a new call. Remote tool-list caching has a 10-second bound, matching Workers."
+    }
+  ],
+  "scopedPolicyRevisions": [
+    {
+      "family": "Scoped immutable Policy revisions and installation Audit freshness",
+      "predecessorLocation": "Core/Workspace SQLite: `policy_heads`, `policy_revisions`, `policy_revision_groups`, `policy_revision_group_members`, `policy_revision_statements`, `policy_revision_statement_subjects`, `policy_revision_statement_actions`, `policy_revision_statement_resources`, `policy_revision_bindings`, `policy_revision_permissions`, `policy_revision_permission_values`, `policy_revision_agent_principals`; Core SQLite: `server_settings`",
+      "predecessorOwner": "docs/core/policy.md; docs/core/storage.md",
+      "class": "canonical scope-owned Policy authority, immutable revision history, and restore freshness key",
+      "versionMarkerOrIdentity": "J(core) 0013_policy_revisions and J(workspace) 0012_policy_revisions; `policy_heads` holds only `(scope_kind, scope_id, revision_id)`; `policy_revisions` holds `document_schema_version = 1`, `required_format_version = 1`, `origin IN ('shipped-defaults', 'admitted-import', 'publication')`, typed import provenance columns (`source_identity`, `source_format`, `source_digest`, `source_reason`, `source_actor_kind`, `source_actor_id`, `source_decision_id`), `extensions_json` (`NULL` or `{\"schemaVersion\":1}`), and unique scoped `request_key` / `decision_id`; Core `server_settings` key `storage.installation-audit-id` (`schema_version = 1`, `aud_*` value)",
+      "readerBoundary": "C/config/configuration-revisions.ts owns the common scoped revision operations behind an internal typed kind registration with zero Policy imports. C/policy/policy-revision-sql.ts and C/policy/policy-revision-kind.ts reconstruct and verify the complete normalized document, ordinals, exact variant branch, content digest, `extensions_json` v1 envelope, and owning scope (`control_workspaces.id` for Workspace) on every load, export, comparison, and restore, refusing damaged, unknown, or cross-scope rows fail-closed. C/storage/installation-audit.ts owns `storage.installation-audit-id`, which C/workspace/data-root-restore-endings.ts advances on every whole-deployment restore so earlier reviews stay invalid across repeated restores. C/policy/policy-copy.ts verifies all 13 Workspace tables on backup/restore and exports revisions with `WORKSPACE_RESOURCE_POLICY_FEATURE` when statements exist. C/policy/policy-upgrade.ts performs one-time offline a1 conversion distinguishing `'shipped-defaults'` from `'admitted-import'`.",
+      "fixtureSources": "C/config/configuration-revisions.test.ts; C/storage/policy-revisions.contract.test.ts; C/storage/workspace-record-families.test.ts",
+      "gapOrLimit": "Public `policy.revision-*` operation IDs remain held off the operation registry until the coordinated registry turn. Earlier writers unaware of `policy_*` tables must not open converted roots."
+    }
+  ],
+  "workPolicyGrants": [
+    {
+      "family": "Work Policy statements, grants and closures",
+      "predecessorLocation": "Workspace/User SQLite: `work_policy_statements`, `work_policy_statement_subjects`, `work_policy_statement_actions`, `work_policy_statement_resources`, `scoped_policy_grants`, `work_policy_grant_closures`",
+      "predecessorOwner": "docs/core/policy.md",
+      "class": "retained work authority and closure evidence",
+      "versionMarkerOrIdentity": "J(workspace) 0013 and J(user) 0009. Statement schema_version 1. A grant ID identifies one occurrence. Selector rows use the grant ID and ordinal.",
+      "readerBoundary": "C/policy/work-policy-grants.ts reads the statement and selectors for a live grant and checks closure, expiry and use limits. C/goals/goal-decisions.ts verifies Goal delegation against the committed human command and founding Audit. C/policy/policy-copy.ts checks the Workspace tables.",
+      "fixtureSources": "C/storage/work-policy-grants.test.ts; C/storage/restore-mechanism-boundaries.contract.test.ts",
+      "gapOrLimit": "The Core journal stores standing uses only. A restored statement alone supplies no live grant."
+    }
+  ],
+  "turnFeedback": [
+    {
+      "family": "Turn feedback submissions and clears",
+      "predecessorLocation": "Workspace SQLite: `turn_feedback`",
+      "predecessorOwner": "docs/core/storage.md",
+      "class": "retained feedback history",
+      "versionMarkerOrIdentity": "J(workspace) 0013. Row schema_version 1. Turn ID and ordinal order submissions. A non-null request ID is unique within its Turn.",
+      "readerBoundary": "C/history/feedback.ts checks the row version, reads feedback in ordinal order, matches retries by request and checks overlapping ordinals during restore.",
+      "fixtureSources": "C/storage/turn-feedback.contract.test.ts",
+      "gapOrLimit": "An entry without a request ID preserves history but cannot prove a retry."
+    }
+  ],
+  "configurationRevisions": [
+    {
+      "family": "Standing configuration heads and revisions",
+      "predecessorLocation": "Core/Workspace/User SQLite: `config_heads`, `config_revisions`, `config_knowledge_mounts`. Core SQLite: `config_server_runtime_bodies`, `config_gateway_bodies`, `config_provider_bodies`, `config_subscription_bodies`, `config_local_ai_bodies`, `config_agent_bodies`, `config_internal_roles_bodies`. Workspace SQLite: `config_workspace_settings_bodies`. User SQLite: `config_user_preferences_bodies`",
+      "predecessorOwner": "docs/core/storage.md",
+      "class": "authored configuration and revision history",
+      "versionMarkerOrIdentity": "J(core) 0015, J(workspace) 0014 and J(user) 0010. Each scope, owner, kind and instance selects a revision ID. Revisions carry schema_version 1, document_version, document digest and an optional predecessor.",
+      "readerBoundary": "C/config/config-spine-sql.ts parses the entity key and checks the digest of each present body through its registered kind. C/config/config-service.ts registers the readers including those from C/config/config-kind-descriptors.ts. A removed revision has no body. C/config/config-copy.ts checks the Workspace owner and head references.",
+      "fixtureSources": "C/storage/config-spine-sql.contract.test.ts; C/storage/config-kind-descriptors.contract.test.ts; C/storage/config-copy.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
+      "gapOrLimit": "A journal entry does not prove conversion of an existing root or activation of the selected revision."
+    },
+    {
+      "family": "Turn configuration references",
+      "predecessorLocation": "Core/Workspace SQLite: `turn_config_refs`",
+      "predecessorOwner": "docs/core/storage.md",
+      "class": "retained configuration references",
+      "versionMarkerOrIdentity": "J(core) 0015 and J(workspace) 0014. Turn ID, scope, owner, kind and instance identify one revision ID and document digest.",
+      "readerBoundary": "C/storage-operations/config.ts registers the Workspace read. C/config/config-spine-sql.ts reads references in entity key order. C/config/config-copy.ts checks the shape of the key and nonempty Turn and revision IDs.",
+      "fixtureSources": "C/storage/config-spine-sql.contract.test.ts; C/storage/s2-config-real-client.contract.test.ts",
+      "gapOrLimit": "The fixture calls the pinning helper directly. It does not prove that every admitted Turn records its references."
+    }
+  ],
+  "supplyVersions": [
+    {
+      "family": "Supply versions, selections and candidate evidence",
+      "predecessorLocation": "Core/Workspace SQLite: `supply_versions`, `supply_skill_inventory`, `supply_mcp_headers`, `supply_mcp_stdio_items`, `supply_plugin_members`, `supply_entries`, `supply_revision_versions`, `supply_pins`, `supply_disabled_shared_mcp`, `supply_mcp_bindings`, `supply_connector_bindings`, `supply_plugin_installations`, `supply_payload_state`. Workspace SQLite: `skill_candidates`, `skill_candidate_evidence`",
+      "predecessorOwner": "docs/core/agent-supply.md",
+      "class": "retained Supply versions, bindings and selections",
+      "versionMarkerOrIdentity": "J(core) 0015 and J(workspace) 0014. Family, entry ID and digest identify a version. Revisions identify selections. Version, payload state and candidate rows carry schema_version 1.",
+      "readerBoundary": "C/config/config-service.ts registers the Supply descriptor from C/catalog/supply-catalog-sql.ts. C/catalog/supply-storage.ts reads and publishes Server and Workspace catalogs in SQLite and uses the same SQL owner for Skill candidate transitions and payload purges. C/generative-kernel/light-app-catalog.ts reads the catalog in the owning transaction. C/config/config-copy.ts owns the Workspace tables and checks embedded JSON. C/catalog/supply-copy.ts verifies payloads and calls C/catalog/catalog-portability.ts for export.",
+      "fixtureSources": "C/storage/supply-live-cutover.contract.test.ts; C/storage/supply-catalog-sql.contract.test.ts; C/storage/config-copy.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
+      "gapOrLimit": "The live catalog tests do not establish stopped conversion or complete restore coverage. C/workspace/workspace-restore-inventory.ts still checks for catalog.json before projecting tool resets. C/storage/file-worker-entry.ts and C/config/runtime-config.ts still inspect catalog files."
+    }
+  ],
+  "providerSubscriptionAccounts": [
+    {
+      "family": "Provider subscription account observations",
+      "predecessorLocation": "Core SQLite: `provider_subscription_accounts`",
+      "predecessorOwner": "docs/core/storage.md",
+      "class": "retained operational observations",
+      "versionMarkerOrIdentity": "J(core) 0015. Row schema_version 1. Provider ID and slot ID identify an observation.",
+      "readerBoundary": "C/llm/provider-subscription-accounts.ts uses C/llm/provider-subscription-account-store.ts and C/llm/provider-subscription-sql.ts to read observations and standing settings by provider and slot. C/vault/vault-storage.ts commits binding changes and their observations together. C/workspace/data-root-restore-vault.ts reconciles restored observations against active Vault pairs. C/vault/restore-operations.ts reads the bindings for restore status.",
+      "fixtureSources": "C/storage/provider-subscription-runtime.contract.test.ts; C/storage/provider-subscription-sql.contract.test.ts; C/storage/s2-sql-migrations.contract.test.ts",
+      "gapOrLimit": "The Vault owns access. C/config/a1-root-converter.ts reads account.json only during stopped conversion. The runtime fixtures use SQLite and establish neither conversion fidelity nor contact with an external provider."
     }
   ]
 }

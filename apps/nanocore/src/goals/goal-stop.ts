@@ -1,4 +1,5 @@
 import type { ActorRef } from '@openkit/protocol';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
 import {
   type HistoryReader,
@@ -6,6 +7,10 @@ import {
   refuseHistoryConflict,
 } from '../history/history-events.js';
 import { readThreadRow } from '../history/history-records.js';
+import {
+  endWorkGrantsForOwnerInTx,
+  hasWorkPolicyTablesInTx,
+} from '../policy/work-policy-grants.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -156,6 +161,39 @@ export function stopGoalEffects(reader: HistoryReader, row: GoalRow): LifecycleE
   ];
 }
 
+function closeGoalWorkGrants(
+  writer: HistoryWriter,
+  goal: Pick<GoalFact, 'workspaceId' | 'threadId' | 'goalId'>,
+  actor: ActorRef,
+  target: 'Completed' | 'Failed' | 'Cancelled'
+): void {
+  if (!hasWorkPolicyTablesInTx(writer.tx)) return;
+  const closeAudit = prepareAuditEvent({
+    workspaceId: goal.workspaceId,
+    threadId: goal.threadId,
+    requestId: writer.requestId,
+    actor,
+    category: 'system',
+    action: 'work_policy.grant.end',
+    resource: `goal:${goal.goalId}`,
+    outcome: 'succeeded',
+    summary: `Closed work grants for Goal ${goal.goalId} (${target}).`,
+    now: new Date(writer.now),
+  });
+  const closed = endWorkGrantsForOwnerInTx(writer.tx, {
+    anchorKind: 'goal',
+    anchorId: goal.goalId,
+    cause: target === 'Cancelled' ? 'cancelled' : 'container_closed',
+    effectiveAt: writer.now,
+    auditEventId: closeAudit.id,
+    actor,
+    preserveRestrictions: true,
+  });
+  if (closed.length > 0) {
+    appendAuditEvent(writer.tx, closeAudit);
+  }
+}
+
 /**
  * Stops a Goal and everything that works for it. The Goal has ended when this returns, unless
  * something still works for it. Then `settleGoal` ends it. A drain of the whole Workspace takes the
@@ -190,6 +228,7 @@ export function stopGoal(writer: HistoryWriter, row: GoalRow, input: GoalEnding)
     moveGoal(writer, row, goalState(row) === 'Active' ? 'G3_' : 'G4_', input.originalKey, {
       stopping,
     });
+    closeGoalWorkGrants(writer, goal, input.actor, input.target);
   }
   stopAgent(writer, coordinator, deadlineOf(now));
   for (const task of openTasks(tx, goal)) stopTask(writer, task, input);
@@ -376,6 +415,7 @@ function endStoppedGoal(
     stopping: null,
     disposition,
   });
+  closeGoalWorkGrants(writer, row.goal, actorOfStopping(stop), target);
   return true;
 }
 

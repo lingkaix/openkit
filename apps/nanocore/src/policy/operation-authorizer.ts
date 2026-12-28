@@ -76,6 +76,8 @@ export interface WorkspaceAuthorityEvaluation {
   readonly decision: PolicyDecision;
   /** Exact admitted Server Policy revision evaluated with `decision`, when loaded. */
   readonly policyRevision?: string | undefined;
+  /** Whether Token issuer lineage participated in this authorization evaluation. */
+  readonly hasIssuerLineage?: boolean | undefined;
   /** Current canonical facts supplied only when evaluation capture is requested. */
   readonly facts: {
     readonly workspaceId: string;
@@ -581,6 +583,9 @@ export function currentWorkspaceAuthority(
         ...(evaluatedPolicyRevision !== undefined
           ? { policyRevision: evaluatedPolicyRevision }
           : {}),
+        ...(clientAuthority?.issuerChain && clientAuthority.issuerChain.length > 0
+          ? { hasIssuerLineage: true }
+          : {}),
         facts: {
           workspaceId,
           operation,
@@ -734,18 +739,73 @@ export function isCanonicalUserOperationAuthorized(
   }
 }
 
+/** Actual Kernel evaluation captured for one Server-scoped public Gateway authorization check. */
+export interface PublicGatewayUserEvaluation {
+  readonly effect: 'allow' | 'deny';
+  /** Exact admitted Server Policy revision evaluated from the active snapshot, when valid. */
+  readonly policyRevision?: string | undefined;
+  /** Authoritative Kernel decisions evaluated for the caller and every Token issuer in lineage. */
+  readonly decisions: readonly { readonly userId: string; readonly decision: PolicyDecision }[];
+  /** Whether Token issuer lineage participated in this authorization evaluation. */
+  readonly hasIssuerLineage: boolean;
+  /** Deciding person when denied by the Policy Kernel. */
+  readonly decidingUserId?: string | undefined;
+}
+
 /**
  * Evaluates public LLM Gateway calls without Workspace metadata against current caller/credential
  * usability and Server Policy restrictions on `llm.gateway.use` across the caller and every Token
  * issuer in lineage, without narrowing baseline access of unrestricted credentials.
  */
-export function isPublicGatewayUserAuthorized(owner: AuthorityDataRoot, actor: Actor): boolean {
+export function isPublicGatewayUserAuthorized(
+  owner: AuthorityDataRoot,
+  actor: Actor,
+  options?: { readonly onEvaluation?: (event: PublicGatewayUserEvaluation) => void }
+): boolean {
   const reader = snapshotAuthorityReader(owner);
   const now = new Date();
   if (!reader.isUserActive(actor.userId) || !isCredentialUsable(reader, actor, now)) return false;
   const serverPolicy = currentServerPolicy(owner, now);
-  if (!serverPolicy) return true;
-  for (const userId of peopleBehind(owner, actor)) {
+  const snapshotServerPolicy = resolveAdmittedPolicySnapshot(owner.dataRoot)?.serverPolicy;
+  const policyRevision =
+    snapshotServerPolicy && !snapshotServerPolicy.invalidError
+      ? snapshotServerPolicy.revision
+      : undefined;
+  const people = peopleBehind(owner, actor);
+  const hasIssuerLineage = people.length > 1;
+  if (!serverPolicy) {
+    if (options?.onEvaluation) {
+      const decisions: { readonly userId: string; readonly decision: PolicyDecision }[] = [];
+      for (const userId of people) {
+        const decision = evaluatePolicyKernel({
+          facts: {
+            userId,
+            activeUser: true,
+            administrator: false,
+            credential: {
+              kind: 'retained-author',
+              current: true,
+              workspaceBound: true,
+              readOnly: false,
+            },
+          },
+          target: { kind: 'user' },
+          operation: 'llm.gateway.use',
+          mutating: false,
+        });
+        decisions.push({ userId, decision });
+      }
+      options.onEvaluation({
+        effect: 'allow',
+        ...(policyRevision !== undefined ? { policyRevision } : {}),
+        decisions,
+        hasIssuerLineage,
+      });
+    }
+    return true;
+  }
+  const decisions: { readonly userId: string; readonly decision: PolicyDecision }[] = [];
+  for (const userId of people) {
     if (!reader.isUserActive(userId)) return false;
     const decision = evaluatePolicyKernel({
       facts: {
@@ -764,8 +824,24 @@ export function isPublicGatewayUserAuthorized(owner: AuthorityDataRoot, actor: A
       mutating: false,
       serverPolicy,
     });
-    if (decision.effect !== 'allow') return false;
+    decisions.push({ userId, decision });
+    if (decision.effect !== 'allow') {
+      options?.onEvaluation?.({
+        effect: 'deny',
+        ...(policyRevision !== undefined ? { policyRevision } : {}),
+        decisions,
+        hasIssuerLineage,
+        decidingUserId: userId,
+      });
+      return false;
+    }
   }
+  options?.onEvaluation?.({
+    effect: 'allow',
+    ...(policyRevision !== undefined ? { policyRevision } : {}),
+    decisions,
+    hasIssuerLineage,
+  });
   return true;
 }
 

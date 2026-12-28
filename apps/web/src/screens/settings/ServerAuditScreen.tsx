@@ -15,9 +15,30 @@ import {
   attentionClause,
   attentionSentence,
   isAttention,
+  type ListFilter,
   LongList,
   matchesLoadedRow,
+  summaryFallbackText,
 } from './LongList';
+
+function matchingServerAudit(data: ReturnType<typeof useServerAudit>['data'], filter: ListFilter) {
+  return {
+    auditEvents: (data?.auditEvents ?? []).filter((event) =>
+      matchesLoadedRow(filter, {
+        outcome: event.outcome,
+        title: event.summary || event.action,
+        at: event.recordedAt,
+      })
+    ),
+    permissionDecisions: (data?.permissionDecisions ?? []).filter((decision) =>
+      matchesLoadedRow(filter, {
+        outcome: decision.result,
+        title: decision.action,
+        at: decision.createdAt,
+      })
+    ),
+  };
+}
 
 /** Read-only server governance records, authorized by NanoCore from the current browser session. */
 export function ServerAuditScreen() {
@@ -85,17 +106,10 @@ export function ServerAuditScreen() {
           <>
             <LongList
               summary={(filter) => {
+                const matched = matchingServerAudit(records.data, filter);
                 const lines = [
-                  ...(records.data?.auditEvents ?? [])
-                    .filter(
-                      (event) =>
-                        isAttention(event.outcome) &&
-                        matchesLoadedRow(filter, {
-                          outcome: event.outcome,
-                          title: event.summary || event.action,
-                          at: event.recordedAt,
-                        })
-                    )
+                  ...matched.auditEvents
+                    .filter((event) => isAttention(event.outcome))
                     .map((event) => (
                       <div key={event.id} className="flex flex-col gap-1">
                         <p>
@@ -112,16 +126,8 @@ export function ServerAuditScreen() {
                         />
                       </div>
                     )),
-                  ...(records.data?.permissionDecisions ?? [])
-                    .filter(
-                      (decision) =>
-                        isAttention(decision.result) &&
-                        matchesLoadedRow(filter, {
-                          outcome: decision.result,
-                          title: decision.action,
-                          at: decision.createdAt,
-                        })
-                    )
+                  ...matched.permissionDecisions
+                    .filter((decision) => isAttention(decision.result))
                     .map((decision) => (
                       <p key={decision.decisionId}>
                         {attentionSentence(
@@ -135,35 +141,33 @@ export function ServerAuditScreen() {
                 return lines.length > 0 ? (
                   lines
                 ) : (
-                  <p>Nothing failed, was denied, or needs a decision.</p>
+                  <p>
+                    {summaryFallbackText(
+                      matched.auditEvents.length + matched.permissionDecisions.length
+                    )}
+                  </p>
                 );
               }}
-              records={(filter) => (
-                <>
-                  <section className="flex flex-col gap-3" aria-labelledby="server-audit-events">
-                    <h2
-                      id="server-audit-events"
-                      className="text-eyebrow font-bold tracking-eyebrow text-fg-muted"
-                    >
-                      Audit events
-                    </h2>
-                    {records.data?.auditEvents.length === 0 ? (
-                      <EmptyState
-                        icon="usage"
-                        title="No server audit events"
-                        hint="Server audit events will appear here as Core records them."
-                      />
-                    ) : (
-                      <Card className="py-0">
-                        {records.data?.auditEvents
-                          .filter((event) =>
-                            matchesLoadedRow(filter, {
-                              outcome: event.outcome,
-                              title: event.summary || event.action,
-                              at: event.recordedAt,
-                            })
-                          )
-                          .map((event) => (
+              records={(filter) => {
+                const matched = matchingServerAudit(records.data, filter);
+                return (
+                  <>
+                    <section className="flex flex-col gap-3" aria-labelledby="server-audit-events">
+                      <h2
+                        id="server-audit-events"
+                        className="text-eyebrow font-bold tracking-eyebrow text-fg-muted"
+                      >
+                        Audit events
+                      </h2>
+                      {records.data?.auditEvents.length === 0 ? (
+                        <EmptyState
+                          icon="usage"
+                          title="No server audit events"
+                          hint="Server audit events will appear here as Core records them."
+                        />
+                      ) : (
+                        <Card className="py-0">
+                          {matched.auditEvents.map((event) => (
                             <AuditEventRow
                               key={event.id}
                               event={event}
@@ -171,43 +175,36 @@ export function ServerAuditScreen() {
                               audience={activity.sourceFor(event.threadId)}
                             />
                           ))}
-                      </Card>
-                    )}
-                  </section>
-                  <section
-                    className="flex flex-col gap-3"
-                    aria-labelledby="server-permission-decisions"
-                  >
-                    <h2
-                      id="server-permission-decisions"
-                      className="text-eyebrow font-bold tracking-eyebrow text-fg-muted"
+                        </Card>
+                      )}
+                    </section>
+                    <section
+                      className="flex flex-col gap-3"
+                      aria-labelledby="server-permission-decisions"
                     >
-                      Permission decisions
-                    </h2>
-                    {records.data?.permissionDecisions.length === 0 ? (
-                      <EmptyState
-                        icon="usage"
-                        title="No server permission decisions"
-                        hint="Server permission decisions will appear here as policy is evaluated."
-                      />
-                    ) : (
-                      <Card className="py-0">
-                        {records.data?.permissionDecisions
-                          .filter((decision) =>
-                            matchesLoadedRow(filter, {
-                              outcome: decision.result,
-                              title: decision.action,
-                              at: decision.createdAt,
-                            })
-                          )
-                          .map((decision) => (
+                      <h2
+                        id="server-permission-decisions"
+                        className="text-eyebrow font-bold tracking-eyebrow text-fg-muted"
+                      >
+                        Permission decisions
+                      </h2>
+                      {records.data?.permissionDecisions.length === 0 ? (
+                        <EmptyState
+                          icon="usage"
+                          title="No server permission decisions"
+                          hint="Server permission decisions will appear here as policy is evaluated."
+                        />
+                      ) : (
+                        <Card className="py-0">
+                          {matched.permissionDecisions.map((decision) => (
                             <PermissionDecisionRow key={decision.decisionId} decision={decision} />
                           ))}
-                      </Card>
-                    )}
-                  </section>
-                </>
-              )}
+                        </Card>
+                      )}
+                    </section>
+                  </>
+                );
+              }}
             />
             {records.hasNextPage ? (
               <ActionButton

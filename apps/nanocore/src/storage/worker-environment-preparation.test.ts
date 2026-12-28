@@ -21,6 +21,7 @@ import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
 import { NanoHostObjectExchangeError } from '../hosts/nanohost-object-exchange.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { mutateExecutionSandboxLifecycleOffMain } from '../runtime/execution-turn-storage-ops.js';
 import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environment-runtime-effects.js';
@@ -40,6 +41,7 @@ import {
   readWorkerEnvironmentPreparationOffMain,
   verifyPendingWorkerEnvironmentPrepareOffMain,
 } from '../worker-environments/worker-environment-storage-ops.js';
+import { controlStoreFor } from './control-store.js';
 import { commandInputHash } from './control-store-input.js';
 import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -668,6 +670,13 @@ describe('The preparation of a Worker environment', () => {
       harnessHandleId: `hhandle_${randomUUID()}`,
       participantId: `sp_${randomUUID()}`,
     });
+
+    controlStoreFor(fixture.core).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
+    controlStoreFor(fixture.workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
+    );
 
     // Write real authored agent config file so RuntimeConfigFileService.asyncView() runs off Main.
     const agentConfigPath = join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc');

@@ -17,7 +17,6 @@ import { DEFAULT_THREAD_SEGMENTATION } from '../history/thread-segmentation.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   defineOwnerStorageOperations,
-  onlyReceiptTells,
   type ReceiptDescriptor,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
@@ -331,9 +330,9 @@ export const operationsWorkOperations = defineOwnerStorageOperations('History', 
         expired
       ) => {
         const turnId = operationsWorkerImageTurnId(input);
-        // After receipt expiry, an existing Turn proves this case already had its Turn (even if failed/stopped).
+        // The Turn commits atomically and outlives receipt pruning.
         if (readTurnRow(tx, SERVER_OWNER, turnId)) return { repeats: turnId };
-        return onlyReceiptTells(expired);
+        return expired ? 'unknown' : 'never-happened';
       },
     },
     handler: (ctx: StorageWriteContext, input: StartOperationsWorkerImageTurnInput) => {

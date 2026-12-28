@@ -62,7 +62,11 @@ function withdraw({ desk, approvalRequestId }: Raised, caller: Caller, requestId
   );
 }
 
-function apply({ desk, approvalRequestId }: Raised, caller: Caller = team.owner.session) {
+function apply(
+  { desk, approvalRequestId }: Raised,
+  caller: Caller = team.owner.session,
+  requestId?: string
+) {
   return core.call(
     'workspace.resource-access-apply',
     {
@@ -71,7 +75,8 @@ function apply({ desk, approvalRequestId }: Raised, caller: Caller = team.owner.
       approvalRequestId,
       confirmation: 'APPLY WORKSPACE RESOURCE POLICY',
     },
-    caller
+    caller,
+    requestId
   );
 }
 
@@ -152,6 +157,17 @@ describe('a change that needs a human decision', () => {
     await crash();
     expect(await inEffect(raised)).toBe(true);
     expect((await apply(raised)).status).toBe(409);
+  });
+
+  it('A-PRT-105: answers the original apply after a lost reply without using the grant again', async () => {
+    const raised = await raise();
+    ok(await decide(raised, 'granted', team.owner.session));
+    const requestId = randomUUID();
+    const first = ok(await apply(raised, team.owner.session, requestId));
+    await crash();
+    expect(ok(await apply(raised, team.owner.session, requestId))).toEqual(first);
+    expect((await apply(raised)).status).toBe(409);
+    expect(await inEffect(raised)).toBe(true);
   });
 
   it('has no effect after a refusal', async () => {

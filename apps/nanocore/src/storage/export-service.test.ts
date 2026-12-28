@@ -46,7 +46,7 @@ import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const NOW = '2026-12-22T00:00:00.000Z';
@@ -122,6 +122,7 @@ async function openWorkspace() {
     kind: 'user' as const,
     userId,
     isDeploymentAdministrator,
+    closed: EMPTY_CLOSED_THREADS,
   });
   const owner = person(ownerId, false);
   const admin = person(adminId, true);
@@ -487,27 +488,28 @@ describe('the record of an export', () => {
   });
 
   it('gives the same export under the same request, also after its receipt has ended', async () => {
-    const { inDatabase, exportAs, placed } = await openWorkspace();
-    const requestId = randomUUID();
-    const exported = await exportAs(requestId);
     const receipts = "idempotency_requests WHERE command_name = 'workspace.export'";
-    const days = inDatabase((database) =>
-      database
-        .prepare(`SELECT julianday(expires_at) - julianday(created_at) FROM ${receipts}`)
-        .pluck()
-        .all()
-    ) as number[];
-    expect(days.map(Math.round)).toEqual([7]);
+    // Replaying an expired receipt can remove it. Each ending starts with a fresh export.
     for (const end of [
       `UPDATE idempotency_requests
        SET created_at = '2020-01-01T00:00:00.000Z', expires_at = '2020-01-08T00:00:00.000Z'
        WHERE command_name = 'workspace.export'`,
       `DELETE FROM ${receipts}`,
     ]) {
+      const { inDatabase, exportAs, placed } = await openWorkspace();
+      const requestId = randomUUID();
+      const exported = await exportAs(requestId);
+      const days = inDatabase((database) =>
+        database
+          .prepare(`SELECT julianday(expires_at) - julianday(created_at) FROM ${receipts}`)
+          .pluck()
+          .all()
+      ) as number[];
+      expect(days.map(Math.round)).toEqual([7]);
       expect(inDatabase((database) => database.prepare(end).run().changes)).toBe(1);
       expect(await exportAs(requestId)).toEqual(exported);
+      expect(await placed()).toEqual([exported.exportId]);
     }
-    expect(await placed()).toEqual([exported.exportId]);
   });
 
   it('decides about a finished export when Core does not learn whether it was written', async () => {

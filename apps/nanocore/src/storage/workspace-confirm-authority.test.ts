@@ -87,8 +87,8 @@ it('reads ownership and the delegation again inside the confirmation write', asy
     expect(confirmedBy(db)).toBeNull();
     const tokenId = allocateEntityId('tok');
     const token = { kind: 'token' as const, userId, tokenId, tokenScope: 'server-admin' as const };
-    db.prepare(`INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-      VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z')`).run(
+    db.prepare(`INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+      VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`).run(
       tokenId,
       userId,
       time

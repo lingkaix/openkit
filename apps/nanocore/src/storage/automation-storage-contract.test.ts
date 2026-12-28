@@ -2,13 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AutomationHistoryResponseSchema } from '@openkit/app-api-schemas';
-import {
-  allocateEntityId,
-  deriveEntityId,
-  type PolicyDocumentV1,
-  writeRetainedV1,
-} from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
@@ -29,6 +24,17 @@ import {
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
+import {
+  computePolicyRevisionDiffInTx,
+  derivePolicyPublicationRevisionId,
+  ensureInitialPolicyRevisionInTx,
+  policyRevisionKind,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
+import {
+  parsePolicyDocumentForScope,
+  writePublishedPolicyRevisionInTx,
+} from '../policy/policy-revision-sql.js';
 import {
   mayPersonRunOccurrence,
   publishAutomationOccurrence,
@@ -65,12 +71,14 @@ import {
   listQueuedSchedulerAdmissionsOffMain,
   listWorkspaceSchedulerAdmissionsOffMain,
 } from '../runtime/scheduler-storage-ops.js';
+import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { CoreDb } from './db.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { readRevisionGenerationContextInTx } from './installation-audit.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
@@ -115,8 +123,8 @@ function administratorAuth(
   try {
     core
       .prepare(`INSERT INTO openkit_access_tokens
-      (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-      VALUES (?, ?, ?, 'server-admin', '[]', 'active', '2000-01-01T00:00:00.000Z', ?)`)
+      (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+      VALUES (?, ?, ?, 'server-admin', 'active', '2000-01-01T00:00:00.000Z', ?)`)
       .run(tokenId, sha256Hex(tokenId), caller.userId, expiresAt);
   } finally {
     core.close();
@@ -183,21 +191,25 @@ function createAutomationFixture(): AutomationFixture {
     kind: 'user',
     userId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   };
   const secondMemberCaller: UserStorageCaller = {
     kind: 'user',
     userId: secondMemberUserId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   };
   const nonMemberCaller: UserStorageCaller = {
     kind: 'user',
     userId: nonMemberUserId,
     isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
   };
   const adminNonMemberCaller: UserStorageCaller = {
     kind: 'user',
     userId: adminNonMemberUserId,
     isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
   };
   return {
     dataRoot,
@@ -218,6 +230,24 @@ function createAutomationFixture(): AutomationFixture {
     adminNonMemberAuth: administratorAuth(dataRoot, adminNonMemberCaller),
     wsPath,
   };
+}
+
+function initializeAutomationPolicy({ dataRoot, wsPath, workspaceId }: AutomationFixture) {
+  const core = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  const ws = new Database(wsPath, { fileMustExist: true });
+  try {
+    const generation = controlStoreFor(core).write((tx) => {
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+      return readRevisionGenerationContextInTx(tx, [workspaceId]);
+    });
+    controlStoreFor(ws).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+    );
+    return generation.generationDigest;
+  } finally {
+    ws.close();
+    core.close();
+  }
 }
 
 async function seedWorkspaceThread(fixture: AutomationFixture, threadId = fixture.threadId) {
@@ -1297,6 +1327,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
 
   it('enforces canonical active User (A1), Core queue reservation (A2), absent profile binding (A3), zero Main SQLite (Comp A1), and cancel actor Audit (Comp A2)', async () => {
     const fixture = createAutomationFixture();
+    initializeAutomationPolicy(fixture);
     const {
       dataRoot,
       workspaceId,
@@ -2982,11 +3013,9 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
   async function policyFixture() {
     const fixture = createAutomationFixture();
     const { dataRoot, workspaceId, userId, secondMemberUserId, threadId, coreDb } = fixture;
+    const targetGenerationDigest = initializeAutomationPolicy(fixture);
     await seedWorkspaceThread(fixture);
-    const statements: PolicyDocumentV1['statements'][number][] = [];
-    const config = {
-      workspace: { id: workspaceId, policy: { mediation: { schemaVersion: 1, statements } } },
-    };
+    const config = { workspace: { id: workspaceId } };
     const runtimeConfig = {
       current: () => ({
         compiledServerPolicy: compileServerPolicy(undefined),
@@ -3026,7 +3055,99 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         effect: 'allow',
         grant: { kind: 'ordinary' },
       }));
-      statements.splice(0, statements.length, ...([boundary, ...allowed] as typeof statements));
+      const document = parsePolicyDocumentForScope(workspace, {
+        schemaVersion: 1,
+        statements: [boundary, ...allowed],
+      });
+      const contentDigest = policyDigest(document);
+      // Arrange committed Workspace revisions. The scheduler must read the new head for each run.
+      const db = new Database(fixture.wsPath, { fileMustExist: true });
+      try {
+        const store = controlStoreFor(db);
+        store.write((tx) => {
+          const { headRevisionId: predecessorRevisionId, revision: base } =
+            readActiveCompiledPolicyInTx(tx, workspace);
+          const nowMs = Date.now();
+          const ctx = {
+            tx,
+            readTx: tx,
+            dbKey: `workspace:${workspaceId}`,
+            scope: 'workspace' as const,
+            generation: 1,
+            now: new Date(nowMs).toISOString(),
+          };
+          const originalInputHash = policyDigest([predecessorRevisionId, document]);
+          const requestKey = `policy.write:${originalInputHash}`;
+          const { decisionId, auditEventId, proposer, decidingActor, rationale } =
+            policyRevisionKind.kind.authority.recordPublicationEvidenceInTx(
+              ctx,
+              workspace,
+              {
+                actor: { kind: 'session', userId },
+                proposer: { kind: 'human', id: userId },
+                decidingActor: { kind: 'user', id: userId },
+                rationale: 'Change the readers of the scheduled Thread.',
+                authorizationRevision: predecessorRevisionId,
+                expiresAtMs: null,
+                kernelEffect: 'allow',
+                kernelReason: 'granted',
+                evaluatedRules: undefined,
+                approvalId: null,
+                diff: computePolicyRevisionDiffInTx(ctx, workspace, base, document),
+              },
+              {
+                predecessorRevisionId,
+                contentDigest,
+                targetGenerationDigest,
+                originalInputHash,
+                requestKey,
+                proposed: document,
+                rollbackSourceRevisionId: null,
+                candidate: null,
+                approvalRequestId: null,
+              },
+              nowMs
+            );
+          const revisionId = derivePolicyPublicationRevisionId({
+            scope: workspace,
+            targetGenerationDigest,
+            predecessorRevisionId,
+            decisionId,
+            contentDigest,
+          });
+          writePublishedPolicyRevisionInTx(tx, workspace, predecessorRevisionId, {
+            scope: workspace,
+            revisionId,
+            predecessorRevisionId,
+            origin: 'publication',
+            contentDigest,
+            documentSchemaVersion: 1,
+            requiredFormatVersion: 1,
+            document,
+            initial: null,
+            publication: {
+              proposer,
+              decidingActor,
+              decisionId,
+              rationale,
+              requestKey,
+              originalInputHash,
+              targetGenerationDigest,
+              candidate: null,
+              approvalRequestId: null,
+              rollbackSourceRevisionId: null,
+            },
+            auditEventId,
+            publishedAt: ctx.now,
+            extensions: null,
+          });
+        });
+        expect(
+          store.read((tx) => readActiveCompiledPolicyInTx(tx, workspace).revision.document)
+        ).toEqual(document);
+      } finally {
+        db.close();
+      }
     };
     const store = new AutomationStore(coreDb, () => '2026-12-22T09:00:00.000Z');
     const due = async (minute: string) => {
@@ -3102,8 +3223,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     core
       .prepare(
         `INSERT INTO openkit_access_tokens
-           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-         VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z')`
+           (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+         VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`
       )
       .run(allocateEntityId('tok'), author, '2026-12-22T00:00:00.000Z');
     core.close();
@@ -3191,8 +3312,8 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     core
       .prepare(
         `INSERT INTO openkit_access_tokens
-           (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-         VALUES (?, 'hash-admin', ?, 'server-admin', '[]', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
+           (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+         VALUES (?, 'hash-admin', ?, 'server-admin', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
       )
       .run(tokenId, secondMemberUserId);
     core.close();
@@ -3208,6 +3329,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         kind: 'user' as const,
         userId: secondMemberUserId,
         isDeploymentAdministrator: true,
+        closed: EMPTY_CLOSED_THREADS,
       },
       actor: adminActor,
       revalidate: async () => {

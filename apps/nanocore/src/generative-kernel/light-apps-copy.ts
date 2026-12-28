@@ -10,6 +10,7 @@ import {
   parseSchema,
   projectApp,
   projectRecord,
+  type RawAppMetadataRow,
   verifyMetadata,
 } from './app-model.js';
 import { collectionTableName, quoteIdent } from './native.js';
@@ -25,7 +26,7 @@ function verifyApp(copy: WorkspaceCopy, appId: string): void {
   try {
     assertSnapshotRelations(app);
     verifyMetadata(
-      app.prepare<[], AppMetadataRow>(METADATA_SQL).all(),
+      app.prepare<[], RawAppMetadataRow>(METADATA_SQL).all(),
       appRoot,
       copy.workspaceId,
       appId
@@ -40,9 +41,8 @@ function verifyApp(copy: WorkspaceCopy, appId: string): void {
 }
 
 /** The records of an App, each with the name of its collection. */
-function* recordsOf(app: AppDatabase, appId: string): Generator<unknown> {
-  const metadata = metadataOf(app);
-  if (metadata.schemaRevision === null || metadata.schemaJson === null) return;
+function* recordsOf(copy: WorkspaceCopy, app: AppDatabase, appId: string): Generator<unknown> {
+  const metadata = metadataOf(copy, app, appId);
   for (const collection of [...parseSchema(metadata).collections].sort((left, right) =>
     compareCodeUnits(left.name, right.name)
   ))
@@ -58,7 +58,13 @@ function* recordsOf(app: AppDatabase, appId: string): Generator<unknown> {
       };
 }
 
-const metadataOf = (app: AppDatabase) => app.prepare<[], AppMetadataRow>(METADATA_SQL).get()!;
+const metadataOf = (copy: WorkspaceCopy, app: AppDatabase, appId: string): AppMetadataRow =>
+  verifyMetadata(
+    app.prepare<[], RawAppMetadataRow>(METADATA_SQL).all(),
+    join(copy.root, APPS, appId),
+    copy.workspaceId,
+    appId
+  );
 
 /** Reads the databases of the Apps one after the other. */
 function* eachApp(
@@ -102,7 +108,7 @@ const lightApps: WorkspaceRecords = {
         eachApp(copy, appIds, read);
       await out.lines(
         'records/light-apps.jsonl',
-        each((app) => [projectApp(metadataOf(app))])
+        each((app, appId) => [projectApp(metadataOf(copy, app, appId))])
       );
       await out.lines(
         'records/light-app-snapshots.jsonl',
@@ -113,7 +119,10 @@ const lightApps: WorkspaceRecords = {
           }))
         )
       );
-      await out.lines('records/light-app-records.jsonl', each(recordsOf));
+      await out.lines(
+        'records/light-app-records.jsonl',
+        each((app, appId) => recordsOf(copy, app, appId))
+      );
       await out.lines(
         'records/light-app-audit-events.jsonl',
         each((app, appId) =>

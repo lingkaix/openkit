@@ -25,6 +25,10 @@ import {
   readWorkspaceResourceCatalog,
   validateLightAppDefinitionCatalog,
 } from '../catalog/resource-catalog.js';
+import {
+  type ConfigReadSqlHandle,
+  readSupplyCatalogDocumentInTx,
+} from '../catalog/supply-catalog-sql.js';
 import { admitLightAppDefinition } from './schema.js';
 
 /** One exact definition and its immutable lineage, without business data or execution authority. */
@@ -41,7 +45,9 @@ export interface LightAppDefinitionExport {
 
 /** Workspace owner location for native template operations. */
 interface CatalogScope {
+  readonly catalog?: ResourceCatalogDocument;
   readonly dataRoot: string;
+  readonly tx?: ConfigReadSqlHandle;
   readonly workspaceId: string;
 }
 
@@ -181,7 +187,7 @@ export function listWorkspaceLightAppDefinitions(input: CatalogScope): {
   revision: number;
   entries: LightAppDefinitionEntryRecord[];
 } {
-  const catalog = loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const catalog = readCatalog(input);
   return { revision: catalog.revision, entries: catalog.lightApps.entries };
 }
 
@@ -189,7 +195,7 @@ export function listWorkspaceLightAppDefinitions(input: CatalogScope): {
 export function readWorkspaceLightAppDefinition(
   input: DefinitionScope
 ): Omit<LightAppDefinitionExport, 'schemaVersion'> & { revision: number } {
-  const catalog = loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const catalog = readCatalog(input);
   const entry = catalog.lightApps.entries.find((item) => item.id === input.entryId);
   if (!entry) throw new CatalogNotFoundError(`Light App definition not found: ${input.entryId}`);
   return {
@@ -324,7 +330,7 @@ export function resolveWorkspaceLightAppDefinition(
   definition: LightAppSchemaInput;
   selectionSource: 'explicit' | 'pin' | 'default';
 } {
-  const catalog = loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const catalog = readCatalog(input);
   const pin = catalog.lightApps.pins.find((item) => item.entryId === input.entryId);
   const digest =
     input.digest ??
@@ -342,9 +348,27 @@ export function resolveWorkspaceLightAppDefinition(
   };
 }
 
+function readCatalog(input: CatalogScope): ResourceCatalogDocument {
+  if (input.catalog) return input.catalog;
+  if (input.tx) {
+    return readSupplyCatalogDocumentInTx(input.tx, {
+      kind: 'workspace',
+      workspaceId: input.workspaceId,
+    });
+  }
+  return loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+}
+
 /** Reads the same-owner view and checks the caller's inspected revision before mutation. */
 function currentCatalog(input: CatalogScope, expectedRevision: number): ResourceCatalogDocument {
-  const catalog = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const catalog =
+    input.catalog ??
+    (input.tx
+      ? readSupplyCatalogDocumentInTx(input.tx, {
+          kind: 'workspace',
+          workspaceId: input.workspaceId,
+        })
+      : readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId));
   if (catalog.revision !== expectedRevision) throw new CatalogConflictError();
   return catalog;
 }

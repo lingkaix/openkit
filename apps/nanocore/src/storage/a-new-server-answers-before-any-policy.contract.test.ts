@@ -177,28 +177,51 @@ it('stays silent after an administrator has emptied the Policy, also after a res
   expect(await greet()).toEqual(silent);
 });
 
-/** Applies a first Policy and leaves the records and the file as an attempt that ended earlier does. */
-async function attemptThatEnded(records: string) {
-  const path = join(core.dataRoot, 'config', 'server.jsonc');
-  const before = await readFile(path);
-  await applyPolicy([], unrelated());
-  await withRecords(records, 1, () => writeFile(path, before));
-}
-
-const REFUSED_WRITE = `UPDATE audit_events SET outcome = 'failed', policy_write_outcome_json =
-     json_set(policy_write_outcome_json, '$.persistedRevision', NULL, '$.outcome', 'failed')
-   WHERE action = 'policy.write' AND policy_write_outcome_json IS NOT NULL`;
-
-/** Restarts Core with changed records of its Policy writes. */
-async function withRecords(records: string, changes: number, before?: () => Promise<void>) {
-  await restart(async (dataRoot) => {
-    await before?.();
-    change(coreTarget(dataRoot).dbPath, changes, records);
-  });
-}
-
+// A-POL-15/33/34. Refuse the actual head advance after the decision, before commit.
 it('goes on after a first Policy that was refused after its decision, and accepts the next one', async () => {
-  await attemptThatEnded(REFUSED_WRITE);
+  const { administrator } = team;
+  const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+    ...document,
+    statements: [unrelated()],
+  }));
+  const db = new Database(coreTarget(core.dataRoot).dbPath, { fileMustExist: true });
+  try {
+    const head = db
+      .prepare(
+        "SELECT revision_id FROM policy_heads WHERE scope_kind='server' AND scope_id='server'"
+      )
+      .pluck();
+    const revisions = db
+      .prepare("SELECT count(*) FROM policy_revisions WHERE scope_kind='server'")
+      .pluck();
+    const before = head.get();
+    expect(before).toEqual(expect.any(String));
+    expect(revisions.get()).toBe(1);
+    // Keep the fault inside the already running fixture. A failed compare-and-set changes zero rows.
+    db.exec(`CREATE TRIGGER refuse_first_policy BEFORE UPDATE ON policy_heads
+       WHEN OLD.scope_kind='server' AND EXISTS (
+         SELECT 1 FROM policy_revisions r JOIN permission_decisions d ON r.decision_id=d.decision_id
+         WHERE r.revision_id=NEW.revision_id AND r.predecessor_revision_id=OLD.revision_id
+       ) BEGIN SELECT RAISE(IGNORE); END`);
+    try {
+      const reply = await core.call(
+        'administration.configuration-apply',
+        proposal,
+        administrator.session
+      );
+      expect({ status: reply.status, code: reply.body.code }).toEqual({
+        status: 409,
+        code: 'conflict',
+      });
+    } finally {
+      db.exec('DROP TRIGGER refuse_first_policy');
+    }
+    expect(head.get()).toBe(before);
+    expect(revisions.get()).toBe(1);
+  } finally {
+    db.close();
+  }
+  await restart();
   expect(await greet()).toEqual({ private: ANSWERED, shared: ANSWERED });
   await applyPolicy(ALL, unrelated());
   expect(await greet()).toEqual({ private: ANSWERED, shared: ANSWERED });
@@ -267,13 +290,33 @@ it.each([
   expect(await greet()).toEqual({ private: ANSWERED, shared: ANSWERED });
 });
 
-it('answers nobody while it is unknown whether a Policy took effect, until the next one is applied', async () => {
-  await attemptThatEnded(
-    `DELETE FROM audit_events WHERE action = 'policy.write' AND policy_write_outcome_json IS NOT NULL`
+it('answers nobody with an unproved active Policy and accepts a new publication after recovery', async () => {
+  // A-POL-15/33/34. The head and its normalized content disagree. An Audit cannot supply a default.
+  await core.stop();
+  const intact = await copyRoot(core.dataRoot);
+  change(
+    coreTarget(core.dataRoot).dbPath,
+    1,
+    `INSERT INTO policy_revision_groups (scope_kind,scope_id,revision_id,group_ordinal,group_id)
+      SELECT scope_kind,scope_id,revision_id,1,'unproved'
+      FROM policy_heads WHERE scope_kind='server' AND scope_id='server'`
   );
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
   expect(await greet()).toEqual({ private: UNKNOWN, shared: UNKNOWN });
+  const unavailable = await core.call(
+    'administration.conversation-submit',
+    { input: 'Show the Policy.' },
+    team.administrator.session
+  );
+  expect(unavailable).toMatchObject({
+    status: 503,
+    body: { code: 'policy_admission_unavailable' },
+  });
+  // Only a proven head can be the basis of the next publication.
+  await core.stop();
+  core = await startCore({ dataRoot: intact, mode: 'server' });
   expect((await readPolicy()).shippedDefaults).toMatchObject({
-    state: 'unknown',
+    state: 'active',
     statements: ALL.map((id) => ({ id })),
   });
   await applyPolicy(ALL);

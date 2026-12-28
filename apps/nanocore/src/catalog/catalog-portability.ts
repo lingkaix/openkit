@@ -5,9 +5,11 @@ import {
   type PortableCatalogTreeFile,
   type PortableSkillPayload,
   parsePortableAgentResourceCatalog,
+  type ResourceCatalogDocument,
 } from '@openkit/config-schema';
-
+import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import { readResourceCatalogAt, verifySkillSnapshotAt } from './resource-catalog.js';
+import { type ConfigReadSqlHandle, readSupplyCatalogDocumentInTx } from './supply-catalog-sql.js';
 
 /** Inventory path for the portable catalog projection. */
 export const AGENT_RESOURCE_CATALOG_EXPORT_PATH = 'records/agent-resource-catalog.json';
@@ -32,16 +34,14 @@ export interface WorkspaceCatalogExportProjection {
 }
 
 /**
- * Projects a catalog into the form that an export holds, with every Skill that it still keeps.
- *
- * @param catalogRoot Directory with the catalog and its snapshots.
- * @param owner Whose catalog it is.
+ * Projects an already-loaded `ResourceCatalogDocument` into the portable export form, verifying
+ * every retained Skill tree under `catalogRoot`.
  */
-export function projectCatalogExport(
+export function projectCatalogExportFromDocument(
+  catalog: ResourceCatalogDocument,
   catalogRoot: string,
-  owner: Parameters<typeof readResourceCatalogAt>[1]
+  options?: { readonly missingAsIntegrity?: boolean }
 ): WorkspaceCatalogExportProjection {
-  const catalog = readResourceCatalogAt(join(catalogRoot, 'catalog.json'), owner);
   const portable = parsePortableAgentResourceCatalog({
     lightApps: {
       entries: catalog.lightApps.entries.map(({ currentDigest, ...entry }) => ({
@@ -87,7 +87,7 @@ export function projectCatalogExport(
     payloads: catalog.skills.versions
       .filter((version) => version.contentState === 'retained')
       .map((version) => {
-        const entries = verifySkillSnapshotAt(catalogRoot, version);
+        const entries = verifySkillSnapshotAt(catalogRoot, version, options?.missingAsIntegrity);
         return {
           path: skillPayloadExportPath(version.entryId, version.digest),
           payload: {
@@ -98,6 +98,31 @@ export function projectCatalogExport(
         };
       }),
   };
+}
+
+/**
+ * Projects a live SQLite Supply catalog (`supply.catalog/default`, `skill_candidates`,
+ * `supply_payload_state`) into the portable Workspace export shape without reading `catalog.json`.
+ */
+export function projectCatalogExportInTx(
+  tx: ConfigReadSqlHandle,
+  catalogRoot: string,
+  owner: ResourceCatalogOwner
+): WorkspaceCatalogExportProjection {
+  const catalog = readSupplyCatalogDocumentInTx(tx, owner);
+  return projectCatalogExportFromDocument(catalog, catalogRoot, { missingAsIntegrity: true });
+}
+
+/**
+ * Legacy file-backed projection reading `catalog.json` directly. Retained only for stopped-root
+ * inspection and legacy unit tests; live exports use `projectCatalogExportInTx`.
+ */
+export function projectCatalogExport(
+  catalogRoot: string,
+  owner: Parameters<typeof readResourceCatalogAt>[1]
+): WorkspaceCatalogExportProjection {
+  const catalog = readResourceCatalogAt(join(catalogRoot, 'catalog.json'), owner);
+  return projectCatalogExportFromDocument(catalog, catalogRoot);
 }
 
 /** Export-relative path for one retained Skill tree. */

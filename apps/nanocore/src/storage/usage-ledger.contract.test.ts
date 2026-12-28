@@ -35,7 +35,7 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger contracts', () => {
@@ -502,7 +502,12 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
 
   function makeUserContext(userId: string): AdmittedOperationContext {
     return {
-      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+      caller: {
+        kind: 'user',
+        userId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
       actor: { kind: 'user', userId, isDeploymentAdministrator: false },
       actorRef: { kind: 'user', id: userId },
       requestId: randomUUID(),
@@ -533,6 +538,7 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
         kind: 'user',
         userId: memberA,
         isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
       }),
       {
         id: privateThreadId,

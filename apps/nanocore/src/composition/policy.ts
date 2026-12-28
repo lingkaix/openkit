@@ -1,19 +1,14 @@
-import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
-import {
-  PermissionDecisionIdSchema,
-  type PolicyDocumentV1,
-  WorkspaceIdSchema,
-} from '@openkit/protocol';
+import { PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import type { ConfigurationRevisionService } from '../config/index.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
-  isPolicyAdmissionUnavailable,
-  readAdmittedPolicyDocumentOffMain,
+  readAdmittedPolicyDocument,
+  readAdmittedWorkspacePolicy,
 } from '../policy/admitted-document.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import {
@@ -23,7 +18,6 @@ import {
 } from '../policy/permission-decisions.js';
 import { createResourcePolicyOperationImplementations } from '../policy/resource-policy-operations.js';
 import { checkResourcePolicyCommandIntentAsync } from '../policy/resource-policy-requests.js';
-import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -57,7 +51,10 @@ function policyReadFailure(error: unknown): never {
 }
 
 /** Policy: retained permission decision reads, governed Workspace resource Policy, and off-Main authorization evidence. */
-export function createPolicyModule(services: CoreServices): CoreModule {
+export function createPolicyModule(
+  services: CoreServices,
+  configurationRevisions?: ConfigurationRevisionService
+): CoreModule {
   const { dataRoot, runtimeConfig } = services;
   const filesForActor = (actor: Actor, workspaceId: string) =>
     new RuntimeConfigFileService({
@@ -71,6 +68,8 @@ export function createPolicyModule(services: CoreServices): CoreModule {
     }).asyncView();
   const resourcePolicyOps = createResourcePolicyOperationImplementations({
     dataRoot,
+    mode: services.mode,
+    revisions: configurationRevisions,
     runtimeConfigOperations: {
       manager: runtimeConfig,
       filesForActor,
@@ -83,6 +82,8 @@ export function createPolicyModule(services: CoreServices): CoreModule {
         checkResourcePolicyCommandIntentAsync(
           {
             dataRoot,
+            mode: services.mode,
+            revisions: configurationRevisions,
             manager: runtimeConfig,
             files: filesForActor(actor, record.workspaceId),
           },
@@ -154,27 +155,10 @@ export function createPolicyModule(services: CoreServices): CoreModule {
           // administrator credential gets the comparison with the present Policy.
           if (caller.kind !== 'user' || !caller.isDeploymentAdministrator)
             return { workspaceId, permissionDecision };
-          const snapshot = runtimeConfig.current();
-          const server = await readAdmittedPolicyDocumentOffMain(
-            dataRoot,
-            snapshot.openKitConfig.policy?.mediation
-          ).catch((error: unknown) => {
-            if (isPolicyAdmissionUnavailable(error)) return null;
-            throw error;
+          const compared = comparePermissionDecisionRules(decision, {
+            server: readAdmittedPolicyDocument({ dataRoot }, undefined),
+            workspace: readAdmittedWorkspacePolicy({ dataRoot }, workspaceId) ?? null,
           });
-          const configuredWorkspace = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace
-            .policy?.mediation;
-          let workspace: PolicyDocumentV1 | null;
-          if (configuredWorkspace === undefined) {
-            workspace = EMPTY_POLICY_DOCUMENT;
-          } else {
-            try {
-              workspace = parseWorkspacePolicyDocument(workspaceId, configuredWorkspace);
-            } catch {
-              workspace = null;
-            }
-          }
-          const compared = comparePermissionDecisionRules(decision, { server, workspace });
           return {
             workspaceId,
             permissionDecision,

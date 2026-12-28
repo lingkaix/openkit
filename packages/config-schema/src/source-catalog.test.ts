@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
-  getConfigPolicyCatalog,
   getConfigSchemaCatalog,
   parseWorkspaceDataSourceCatalog,
   requireCredentialFreeHttpsGitLocator,
@@ -165,19 +164,11 @@ describe('workspace data source catalog schema', () => {
     });
   });
 
-  it('exports schema and policy catalog entries', () => {
+  it('exports the Workspace data source schema', () => {
     expect(getConfigSchemaCatalog()).toContainEqual(
       expect.objectContaining({
         kind: 'data-source',
         title: 'OpenKit workspace data source catalog',
-      })
-    );
-    expect(getConfigPolicyCatalog()).toContainEqual(
-      expect.objectContaining({
-        kind: 'data-source',
-        path: '$.sources',
-        owner: 'workspace',
-        secretPolicy: 'secret-ref-only',
       })
     );
   });

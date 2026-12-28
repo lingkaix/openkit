@@ -549,6 +549,9 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         { contentRoot }
       );
       requireTaskGrant(tx, row, cardId, agentId, nowMs);
+      if (!approvedDomain(tx, row, nowMs)) {
+        throw new StorageOperationRefusalError('goal_task_not_allowed');
+      }
       assertDispatchAllowedByBoard(tx, row, card, nowMs, {
         role,
         contentRoot,

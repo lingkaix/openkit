@@ -11,7 +11,6 @@ import {
   type ScopeAdmissionFailure,
   settleReplacedWorkspaceDatabaseScope,
 } from '../bootstrap/readiness.js';
-import { parseOpenKitConfigWithDiagnosticsFromText } from '../config/openkit-config.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
 import {
@@ -22,7 +21,6 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindUnsupportedWorkspaceRecord,
   fileWorkerInspectAndReverseWorkspaceRestore,
-  fileWorkerReadConfigTree,
   fileWorkerReadWorkspaceConfigFiles,
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerStageWorkspaceRestoreTree,
@@ -84,22 +82,15 @@ export async function recheckRestore(
 
 async function admittedServerPolicy(
   dataRoot: string,
-  caller: UserStorageCaller,
   signal?: AbortSignal
 ): Promise<RestoreServerAuthority['currentServerPolicy']> {
   try {
+    signal?.throwIfAborted();
     const loaded = resolveLoadedServerPolicy(dataRoot);
     if (loaded?.invalidError) return { unreadable: true };
-    if (loaded) return await readAdmittedPolicyDocumentOffMain(dataRoot, loaded.document, loaded);
-    const { server } = await fileWorkerReadConfigTree(
-      { dataRoot, scope: 'scoped', userId: caller.userId, workspaceIds: [] },
-      signal
-    );
-    const document = server
-      ? parseOpenKitConfigWithDiagnosticsFromText(server.content, server.path).config.policy
-          ?.mediation
-      : undefined;
-    return await readAdmittedPolicyDocumentOffMain(dataRoot, document);
+    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
+    signal?.throwIfAborted();
+    return document;
   } catch (error) {
     if (signal?.aborted) throw error;
     return { unreadable: true };
@@ -108,12 +99,12 @@ async function admittedServerPolicy(
 
 export async function readRestoreServerAuthority(
   dataRoot: string,
-  caller: UserStorageCaller,
+  _caller: UserStorageCaller,
   ownerUserId: string,
   users: readonly { userId: string; status: 'active' | 'disabled' }[],
   signal?: AbortSignal
 ): Promise<RestoreServerAuthority> {
-  const currentServerPolicy = await admittedServerPolicy(dataRoot, caller, signal);
+  const currentServerPolicy = await admittedServerPolicy(dataRoot, signal);
   return {
     currentRegistryOwnerUserId: ownerUserId,
     currentServerUsers: new Map(users.map((user) => [user.userId, user.status])),
@@ -289,7 +280,7 @@ export async function placeRestore(
     },
     budget.signal()
   );
-  const currentPolicy = await admittedServerPolicy(dataRoot, input.caller, budget.signal());
+  const currentPolicy = await admittedServerPolicy(dataRoot, budget.signal());
   if (
     !currentPolicy ||
     'unreadable' in currentPolicy ||

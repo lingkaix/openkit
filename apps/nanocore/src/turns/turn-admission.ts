@@ -1,4 +1,5 @@
 import type { WorkerEnvironmentStorageChoice } from '@openkit/app-api-schemas';
+import type { ConfigEntityKey } from '@openkit/config-schema';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import type { InterruptTurnRequestSchema, SubmitTurnInputRequestSchema } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -15,7 +16,12 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
+import {
+  type CommittedConfigRevisionRef,
+  captureCoverageOf,
+  resolveDefaultAgentId,
+  selectAdmittedTurnConfigRefs,
+} from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
@@ -33,6 +39,11 @@ import {
 } from '../history/work-history.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import {
+  isResolvedLogicalModelConcreteRoute,
+  isResolvedLogicalModelNestedRoute,
+  type ResolvedLogicalModel,
+} from '../llm/logical-models.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -47,11 +58,35 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import {
   admitStartedTurn,
   isTurnInterruptionRecorded,
   recordTurnInterruption,
 } from './turn-commands.js';
+
+/** Pins the exact standing configuration revisions admitted for one Turn into `turn_config_refs`. */
+export async function pinTurnConfigRefs(
+  dataRoot: string,
+  workspaceId: string,
+  turnId: string,
+  refs: readonly {
+    readonly key: ConfigEntityKey;
+    readonly revisionId: string;
+    readonly documentDigest: string;
+  }[],
+  signal?: AbortSignal
+): Promise<number> {
+  if (refs.length === 0) return 0;
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
+  const result = await getCoreStorageClient(dataRoot).write(
+    target,
+    configStorageOperations.ops.recordTurnConfigRefs,
+    { workspaceId, turnId, refs: [...refs] },
+    { signal }
+  );
+  return result.value.count;
+}
 
 /** What a person can choose for one Worker Turn. */
 export type WorkerTurnRequest = Pick<
@@ -95,7 +130,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   const factsOf = (
     workspaceId: string,
     request: WorkerTurnRequest,
-    chosen: Pick<WorkerTurnFacts, 'agentId' | 'logicalModelId' | 'reasoningEffort'>
+    chosen: Pick<WorkerTurnFacts, 'agentId' | 'logicalModelId' | 'reasoningEffort'>,
+    configRefs?: readonly CommittedConfigRevisionRef[]
   ): WorkerTurnFacts => {
     const snapshot = runtimeConfig.current();
     return {
@@ -105,6 +141,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       configVersion: snapshot.version,
       captureCoverage: captureCoverageOf(snapshot, workspaceId),
       ...(request.skillSelections ? { skillSelections: request.skillSelections } : {}),
+      ...(configRefs && configRefs.length > 0 ? { configRefs } : {}),
     };
   };
 
@@ -237,11 +274,48 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       );
 
     const reasoningEffort = request.reasoningEffort ?? setup.manifest.models.reasoningEffort;
-    return factsOf(workspaceId, request, {
+    const providerIds = collectResolvedProviderIds(setup.logicalModels.allowed);
+    const allowedModelIds = new Set(setup.logicalModels.allowed.map((model) => model.id));
+    const usesModelPresets = snapshot.gatewayConfig.logicalModels.some(
+      (model) => allowedModelIds.has(model.id) && model.routes === 'preset'
+    );
+    const catalogProviderKeys = new Set(Object.keys(snapshot.modelCatalog.providers));
+    const usesModelCatalog =
+      catalogProviderKeys.size > 0 &&
+      providerIds.some((providerId) => {
+        const profile = snapshot.providerRegistry.get(providerId);
+        return (
+          catalogProviderKeys.has(providerId) ||
+          (profile?.vendor !== undefined && catalogProviderKeys.has(profile.vendor))
+        );
+      });
+    const usesSupplyCatalog =
+      (request.skillSelections?.length ?? 0) > 0 ||
+      (setup.manifest.skills?.length ?? 0) > 0 ||
+      (setup.manifest.mcp?.length ?? 0) > 0;
+    const usesWorkspaceDataSources = snapshot.workspaceDataSourceCatalogs.some(
+      (entry) => entry.workspaceId === workspaceId && entry.catalog.sources.length > 0
+    );
+    const configRefs = selectAdmittedTurnConfigRefs(snapshot, {
+      workspaceId,
+      userId,
       agentId: agent.id,
-      logicalModelId: setup.logicalModels.preferredLogicalModelId,
-      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      providerIds,
+      usesModelPresets,
+      usesModelCatalog,
+      usesSupplyCatalog,
+      usesWorkspaceDataSources,
     });
+    return factsOf(
+      workspaceId,
+      request,
+      {
+        agentId: agent.id,
+        logicalModelId: setup.logicalModels.preferredLogicalModelId,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      },
+      configRefs
+    );
   }
 
   /**
@@ -442,6 +516,26 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       stopWorker({ workspaceId, threadId, turnId });
     },
   };
+}
+
+export function collectResolvedProviderIds(
+  models: readonly ResolvedLogicalModel[]
+): readonly string[] {
+  const providers = new Set<string>();
+  const visited = new Set<string>();
+  const walk = (model: ResolvedLogicalModel): void => {
+    if (visited.has(model.id)) return;
+    visited.add(model.id);
+    for (const route of model.routes) {
+      if (isResolvedLogicalModelConcreteRoute(route)) {
+        providers.add(route.providerProfileId);
+      } else if (isResolvedLogicalModelNestedRoute(route)) {
+        walk(route.target);
+      }
+    }
+  };
+  for (const model of models) walk(model);
+  return [...providers].sort();
 }
 
 /** The credential that a request used, by its id. Its secret never leaves authentication. */

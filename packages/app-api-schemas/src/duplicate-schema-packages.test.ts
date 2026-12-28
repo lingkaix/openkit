@@ -85,6 +85,7 @@ describe('GB-DUP1-09 notebook publication page ids', () => {
 describe('GB-DUP1-12 goal request resolution', () => {
   const request = {
     requestId: 'req-1',
+    turnId: 'tu_00000000-0000-71b9-94f9-94567395834c',
     operation: 'vault.grant',
     state: 'resolved' as const,
     resolution: 'granted' as const,

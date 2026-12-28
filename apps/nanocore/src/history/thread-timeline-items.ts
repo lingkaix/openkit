@@ -3,7 +3,13 @@ import type { TimelineItem } from '@openkit/app-api-schemas';
 import { contractsPort, type Item, ItemSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { previewUtf8 } from '../bounded-read-text.js';
+import {
+  findCapabilityCallByIdInTx,
+  readCapabilityAdmissionProofInTx,
+} from '../capability/gateway-storage.js';
 import { readPermissionDecisionResultInTx } from '../policy/policy-storage.js';
+import { readAuditEventRowV1, readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
+import { isBuiltInToolServer } from '../runtime/built-in-tool-servers.js';
 import { steerRefusalOf } from '../runtime/turn-execution.js';
 import { readSteerMembers } from './history-items.js';
 import {
@@ -77,14 +83,94 @@ export function presentItem(
  * a call that it let start, and that later decision is not named by the call. Silence is no permission.
  */
 function policyResult(
-  { tx, owner, mayReadAudit }: TimelineReader,
+  { tx, owner, threadId, mayReadAudit }: TimelineReader,
   item: Item
 ): Pick<TimelineItem, 'policy'> {
   const callId = item.causationId;
-  if (!mayReadAudit || item.type !== 'tool-call' || !callId || item.id !== serverCallItemId(callId))
+  if (
+    !mayReadAudit ||
+    item.type !== 'tool-call' ||
+    (item.status !== 'completed' && item.status !== 'declined') ||
+    !callId ||
+    item.id !== serverCallItemId(callId) ||
+    !item.server ||
+    isBuiltInToolServer(item.server) ||
+    item.threadId !== threadId ||
+    item.owner.kind !== 'workspace' ||
+    item.owner.workspaceId !== owner.workspaceId
+  )
     return {};
-  const permissionDecisionId = serverCallDecisionId(callId);
-  const result = readPermissionDecisionResultInTx(tx, owner.workspaceId, permissionDecisionId);
+
+  // Earlier Items can have a first decision but no retained call. A derived ID
+  // is only a lookup key. Never use it to replace conflicting admission evidence.
+  const firstId = serverCallDecisionId(callId);
+  const call = findCapabilityCallByIdInTx(tx, callId);
+  const proof = readCapabilityAdmissionProofInTx(tx, callId);
+  if (
+    call &&
+    (call.workspace_id !== owner.workspaceId ||
+      call.thread_id !== threadId ||
+      call.turn_id !== item.turnId ||
+      call.item_id !== item.id ||
+      call.family !== 'mcp' ||
+      call.operation !== 'tools/call' ||
+      call.service_ref !== item.server ||
+      call.capability_id !== `mcp.${item.server}.${item.tool}` ||
+      call.status !== (item.status === 'completed' ? 'succeeded' : 'denied'))
+  )
+    return {};
+
+  if (proof.kind === 'missing' && proof.reason !== 'call-not-found' && proof.reason !== 'no-proof')
+    return {};
+  if (proof.kind === 'baseline') {
+    if (
+      !call ||
+      item.status !== 'completed' ||
+      proof.enforcementPoint !== 'worker.tool-call' ||
+      proof.policySnapshotId !== call.policy_snapshot_id ||
+      !/^sha256:[a-f0-9]{64}$/.test(proof.policySnapshotId) ||
+      proof.actor?.kind !== 'agent' ||
+      proof.actor.id !== call.agent_id ||
+      proof.occurredAt !== call.started_at ||
+      readPermissionDecisionResultInTx(tx, owner.workspaceId, firstId) !== null
+    )
+      return {};
+    // Admission predates the visible Item. Check the original execution and
+    // resource, including uniqueness of the admission, before showing an allow.
+    const admissions = tx.all(
+      `SELECT * FROM audit_events WHERE capability_call_id = ? AND action = 'capability.admit' LIMIT 2`,
+      callId
+    );
+    if (admissions.length !== 1) return {};
+    const audit = readAuditEventRowV1(admissions[0]);
+    if (
+      audit.id !== proof.auditEventId ||
+      audit.workspaceId !== owner.workspaceId ||
+      audit.threadId !== threadId ||
+      audit.turnId !== item.turnId ||
+      audit.agentId !== call.agent_id ||
+      audit.resource !== `capability:${call.capability_id}`
+    )
+      return {};
+    return { policy: { outcome: 'allowed', permissionDecisionId: null, capabilityCallId: callId } };
+  }
+
+  const permissionDecisionId = proof.kind === 'decision' ? proof.admissionDecisionId : firstId;
+  const row = tx.get(
+    `SELECT * FROM permission_decisions WHERE decision_id = ? AND owner_scope = 'workspace' AND workspace_id = ?`,
+    permissionDecisionId,
+    owner.workspaceId
+  );
+  if (!row) return {};
+  const { result, action, contextSummary } = readPermissionDecisionRowV1(row);
+  if (
+    action !== 'tool.use' ||
+    !contextSummary ||
+    typeof contextSummary !== 'object' ||
+    !('capabilityCallId' in contextSummary) ||
+    contextSummary.capabilityCallId !== callId
+  )
+    return {};
   const outcome =
     result === 'allow' && item.status === 'completed'
       ? 'allowed'

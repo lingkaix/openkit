@@ -9,7 +9,11 @@ import {
 } from '../internal-agents/delegation.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import {
+  CORE_CALLER,
+  EMPTY_CLOSED_THREADS,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceFixture,
@@ -41,6 +45,7 @@ const MEMBER = {
   kind: 'user' as const,
   userId: 'usr_00000000-0000-7000-8000-000000000001',
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 };
 const OTHER_MEMBER = { ...MEMBER, userId: 'usr_00000000-0000-7000-8000-000000000002' };
 

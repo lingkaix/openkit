@@ -44,7 +44,7 @@ import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { WorkspaceCopy, type WorkspaceExportWriter } from './workspace-copy.js';
 
@@ -749,14 +749,24 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
     const ownerPage = await readAuditPage(
       fixture.dataRoot,
       fixture.workspaceId,
-      { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
+      {
+        kind: 'user',
+        userId: ownerId,
+        isDeploymentAdministrator: true,
+        closed: EMPTY_CLOSED_THREADS,
+      },
       { filter: {}, limit: 50 },
       actionApprovalOperations.ops.auditPage
     );
     const otherPage = await readAuditPage(
       fixture.dataRoot,
       fixture.workspaceId,
-      { kind: 'user', userId: otherMemberId, isDeploymentAdministrator: false },
+      {
+        kind: 'user',
+        userId: otherMemberId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
       { filter: {}, limit: 50 },
       actionApprovalOperations.ops.auditPage
     );

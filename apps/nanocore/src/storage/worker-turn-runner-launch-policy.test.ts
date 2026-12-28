@@ -1,11 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import * as identity from '../auth/identity-storage.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import * as access from '../history/thread-access.js';
 import { workerInputId } from '../history/turn-command-operations.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, recordTurn } from '../history/work-history-writes.js';
@@ -14,19 +16,24 @@ import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from '../hosts/nanohost-lifecycle.js';
-import { commandInputHash } from '../storage/control-store-input.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { copyRoot, disposeCores } from '../test-support/core-process.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
-import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
-import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
-import { createWorkerHarnessBroker } from './worker-harness-broker.js';
+import { OperationError } from '../operation-error-core.js';
+import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
+import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
-} from './worker-storage-binding-records.js';
-import { createWorkerTurnRunner } from './worker-turn-runner.js';
+} from '../runtime/worker-storage-binding-records.js';
+import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { copyRoot, disposeCores, startCore } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
+import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outside-host.js';
+import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
+import { controlStoreFor } from './control-store.js';
+import { commandInputHash } from './control-store-input.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { openWorkspaceDbBesideCore } from './test-support/databases-beside-core.js';
 
 const STORE_ID = '0'.repeat(64);
 const LAYOUT: WorkerStorageLayout = {
@@ -42,9 +49,86 @@ const LAYOUT: WorkerStorageLayout = {
 let provider: ModelProvider;
 let seed: WorkerSeed;
 
+let restrictedThreadId: string;
+let openRevisionId: string;
+let restrictedRevisionId: string;
+
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
+  const { dataRoot, workspaceId, owner } = seed.team;
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  try {
+    restrictedThreadId = await restrictThread(core, workspaceId, owner);
+  } finally {
+    await core.stop();
+  }
+
+  // A stopped copy has lost its Policy head but retains both genuine revisions.
+  const { sqlite } = openWorkspaceDbBesideCore(dataRoot, workspaceId);
+  try {
+    const { revision } = controlStoreFor(sqlite).read((tx) =>
+      readActiveCompiledPolicyInTx(tx, { kind: 'workspace', workspaceId })
+    );
+    if (!revision.predecessorRevisionId)
+      throw new Error('Expected a published Thread restriction.');
+    openRevisionId = revision.predecessorRevisionId;
+    restrictedRevisionId = revision.revisionId;
+    sqlite.transaction(() => {
+      const trigger = sqlite
+        .prepare(
+          "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='policy_heads_no_delete'"
+        )
+        .pluck()
+        .get();
+      if (typeof trigger !== 'string') throw new Error('Expected the Policy head deletion guard.');
+      sqlite.exec('DROP TRIGGER policy_heads_no_delete');
+      expect(
+        sqlite
+          .prepare(
+            "DELETE FROM policy_heads WHERE scope_kind='workspace' AND scope_id=? AND revision_id=?"
+          )
+          .run(workspaceId, restrictedRevisionId).changes
+      ).toBe(1);
+      sqlite.exec(trigger);
+    })();
+  } finally {
+    sqlite.close();
+  }
+});
+
+function restoreOpenHead(dataRoot: string) {
+  const { workspaceId } = seed.team;
+  const { sqlite } = openWorkspaceDbBesideCore(dataRoot, workspaceId);
+  try {
+    sqlite
+      .prepare(
+        "INSERT INTO policy_heads (scope_kind, scope_id, revision_id) VALUES ('workspace', ?, ?)"
+      )
+      .run(workspaceId, openRevisionId);
+  } finally {
+    sqlite.close();
+  }
+}
+
+function applyRestriction(dataRoot: string) {
+  const { workspaceId } = seed.team;
+  const { sqlite } = openWorkspaceDbBesideCore(dataRoot, workspaceId);
+  try {
+    expect(
+      sqlite
+        .prepare(
+          "UPDATE policy_heads SET revision_id=? WHERE scope_kind='workspace' AND scope_id=? AND revision_id=?"
+        )
+        .run(restrictedRevisionId, workspaceId, openRevisionId).changes
+    ).toBe(1);
+  } finally {
+    sqlite.close();
+  }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 afterAll(async () => {
@@ -53,22 +137,21 @@ afterAll(async () => {
   await provider?.close();
 });
 
-async function setupSeededRunner(options: {
-  readonly dataRoot?: string | undefined;
-  readonly readWorkspacePolicyCount: () => number;
-  readonly hideWorkspacePolicy: () => boolean;
-  readonly closeThreadId?: () => string | null;
-  readonly waitForSessionReady?: (() => Promise<void>) | undefined;
-  readonly onPolicyRead?: ((abortShutdown: () => void) => void) | undefined;
-}) {
+async function setupSeededRunner(
+  options: {
+    readonly dataRoot?: string | undefined;
+    readonly onMissingHead?: () => void;
+    readonly restrictAtSync?: boolean;
+  } = {}
+) {
   seed.needHost();
   const dataRoot = options.dataRoot ?? (await copyRoot(seed.team.dataRoot));
   const { workspaceId, owner } = seed.team;
-  const baseConfig = createRuntimeConfigManager({ dataRoot });
+  const runtimeConfig = createRuntimeConfigManager({ dataRoot });
 
   const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
   if (!target) throw new Error('Seeded NanoHost target missing.');
-  const agent = baseConfig.current().agentManifests.find((item) => item.id === WORKER_AGENT);
+  const agent = runtimeConfig.current().agentManifests.find((item) => item.id === WORKER_AGENT);
   if (!agent || agent.runtime.kind === 'assistant') {
     throw new Error('Seeded Worker agent manifest missing.');
   }
@@ -112,81 +195,27 @@ async function setupSeededRunner(options: {
   });
 
   const shutdown = new AbortController();
-  const runtimeConfig = new Proxy(baseConfig, {
-    get(targetObj, prop, receiver) {
-      if (prop === 'current') {
-        return () => {
-          const snapshot = baseConfig.current();
-          if (options.hideWorkspacePolicy()) {
-            options.readWorkspacePolicyCount();
-            return {
-              ...snapshot,
-              workspaceConfigs: snapshot.workspaceConfigs.filter(
-                (entry) => entry.workspaceId !== workspaceId
-              ),
-            };
-          }
-          const closedThreadId = options.closeThreadId?.() ?? null;
-          if (!closedThreadId) {
-            options.onPolicyRead?.(() => shutdown.abort());
-            return snapshot;
-          }
-          const threadOwner = { kind: 'workspace' as const, workspaceId };
-          const resources = [
-            {
-              kind: 'container' as const,
-              container: { owner: threadOwner, kind: 'thread' as const, id: closedThreadId },
-            },
-          ];
-          const closedWorkspaceConfigs = snapshot.workspaceConfigs.map((entry) =>
-            entry.workspaceId !== workspaceId
-              ? entry
-              : {
-                  ...entry,
-                  config: {
-                    ...entry.config,
-                    workspace: {
-                      ...entry.config.workspace,
-                      policy: {
-                        ...entry.config.workspace.policy,
-                        mediation: {
-                          schemaVersion: 1 as const,
-                          statements: [
-                            {
-                              id: `boundary-${closedThreadId}`,
-                              kind: 'managed-boundary' as const,
-                              author: { kind: 'human' as const, id: owner.userId },
-                              authority: { kind: 'human' as const, userId: owner.userId },
-                              authoredAt: '2026-12-22T00:00:00.000Z',
-                              state: 'active' as const,
-                              lifetime: {
-                                anchor: {
-                                  owner: threadOwner,
-                                  kind: 'workspace' as const,
-                                  id: workspaceId,
-                                },
-                              },
-                              scope: { subjects: [], actions: [], resources },
-                            },
-                          ],
-                        },
-                      },
-                    },
-                  },
-                }
-          );
-          return {
-            ...snapshot,
-            get workspaceConfigs() {
-              options.onPolicyRead?.(() => shutdown.abort());
-              return closedWorkspaceConfigs;
-            },
-          };
-        };
+
+  if (options.onMissingHead) {
+    const read = identity.readWorkspaceMembershipOffMain;
+    vi.spyOn(identity, 'readWorkspaceMembershipOffMain').mockImplementation(async (root, input) => {
+      try {
+        return await read(root, input);
+      } catch (error) {
+        if (
+          root === dataRoot &&
+          input.workspaceId === workspaceId &&
+          error instanceof OperationError &&
+          error.storageCheck === 'policy-head-missing-with-revisions'
+        ) {
+          options.onMissingHead?.();
+        }
+        throw error;
       }
-      return Reflect.get(targetObj, prop, receiver);
-    },
-  });
+    });
+  }
+  if (options.restrictAtSync) restoreOpenHead(dataRoot);
+  let restricted = false;
   const readiness = {
     targetId: target.targetId,
     deploymentId: target.deploymentId,
@@ -240,7 +269,12 @@ async function setupSeededRunner(options: {
       readCurrentReadiness: () => readiness,
       watchEpochEnd: () => () => {},
       objectExchange: {
-        waitForSessionReady: options.waitForSessionReady ?? (async () => {}),
+        waitForSessionReady: async () => {
+          if (options.restrictAtSync && !restricted) {
+            applyRestriction(dataRoot);
+            restricted = true;
+          }
+        },
         startSandboxObject: startSandboxSpy,
         stopSandboxObject: vi.fn(async () => {
           throw new Error('Test stops before Sandbox deletion.');
@@ -334,6 +368,8 @@ async function setupSeededRunner(options: {
     inspectImageSpy,
     startSandboxSpy,
     enqueueTurn,
+    restrictionApplied: () => restricted,
+    abortShutdown: () => shutdown.abort(),
     stopOnly: async () => {
       shutdown.abort();
       await runner.stop();
@@ -341,7 +377,7 @@ async function setupSeededRunner(options: {
     close: async () => {
       shutdown.abort();
       await runner.stop();
-      await shutdownAllCoreStorageClients();
+      await shutdownAllCoreStorageClients({ drain: true });
     },
   };
 }
@@ -349,13 +385,10 @@ async function setupSeededRunner(options: {
 describe('a Turn waits and retries when launch authority facts are unreadable', () => {
   it('keeps the Turn waiting while facts are temporarily unreadable and proceeds once readable', async () => {
     // A-POL-67, A-POL-104
-    let hidden = true;
     let hiddenReads = 0;
     const ctx = await setupSeededRunner({
-      hideWorkspacePolicy: () => hidden,
-      readWorkspacePolicyCount: () => {
+      onMissingHead: () => {
         hiddenReads += 1;
-        return hiddenReads;
       },
     });
 
@@ -367,7 +400,7 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
       expect(waitingMeta?.status).toBe('pending');
       expect(waitingMeta?.error).toBeNull();
 
-      hidden = false;
+      restoreOpenHead(ctx.dataRoot);
       await expect.poll(() => ctx.inspectImageSpy.mock.calls.length, { timeout: 5_000 }).toBe(1);
     } finally {
       await ctx.close();
@@ -376,13 +409,10 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
 
   it('ends the Turn as unavailable after the retry bound without launching and unblocks the Thread', async () => {
     // A-POL-67, A-POL-104
-    let hidden = true;
     let hiddenReads = 0;
     const ctx = await setupSeededRunner({
-      hideWorkspacePolicy: () => hidden,
-      readWorkspacePolicyCount: () => {
+      onMissingHead: () => {
         hiddenReads += 1;
-        return hiddenReads;
       },
     });
 
@@ -399,7 +429,7 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
       expect(failedMeta?.error?.code).toBe('operation_unavailable');
       expect(failedMeta?.error?.code).not.toBe('workspace_access_denied');
 
-      hidden = false;
+      restoreOpenHead(ctx.dataRoot);
       await ctx.enqueueTurn('Follow-up after facts recover', first.threadId);
       await expect.poll(() => ctx.inspectImageSpy.mock.calls.length, { timeout: 5_000 }).toBe(1);
     } finally {
@@ -411,16 +441,17 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
     // A-POL-67, A-POL-104
     let hiddenReads = 0;
     const firstRunner = await setupSeededRunner({
-      hideWorkspacePolicy: () => true,
-      readWorkspacePolicyCount: () => {
+      onMissingHead: () => {
         hiddenReads += 1;
-        return hiddenReads;
       },
     });
 
     let restartedRunner: Awaited<ReturnType<typeof setupSeededRunner>> | null = null;
     try {
-      const turn = await firstRunner.enqueueTurn('Waiting across Core stop while unreadable');
+      const turn = await firstRunner.enqueueTurn(
+        'Waiting across Core stop while unreadable',
+        restrictedThreadId
+      );
       await expect.poll(() => hiddenReads, { timeout: 5_000 }).toBeGreaterThanOrEqual(2);
       expect(firstRunner.inspectImageSpy).not.toHaveBeenCalled();
       expect(firstRunner.startSandboxSpy).not.toHaveBeenCalled();
@@ -431,12 +462,9 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
       expect((await getTurnMetadata(firstRunner.scope, turn.turnId))?.status).toBe('pending');
 
       // After Core restarts with facts readable and the Thread closed, the Turn gets its true refused end.
-      restartedRunner = await setupSeededRunner({
-        dataRoot: firstRunner.dataRoot,
-        hideWorkspacePolicy: () => false,
-        readWorkspacePolicyCount: () => 0,
-        closeThreadId: () => turn.threadId,
-      });
+      restoreOpenHead(firstRunner.dataRoot);
+      applyRestriction(firstRunner.dataRoot);
+      restartedRunner = await setupSeededRunner({ dataRoot: firstRunner.dataRoot });
       await expect
         .poll(async () => (await getTurnMetadata(restartedRunner!.scope, turn.turnId))?.status, {
           timeout: 10_000,
@@ -454,33 +482,26 @@ describe('a Turn waits and retries when launch authority facts are unreadable', 
 
   it('records a proved refusal even when Core stops during the permission check, without launching', async () => {
     // A-POL-67, A-POL-104
-    let closedThreadId: string | null = null;
-    let activeThreadId: string | null = null;
-    let armed = false;
-    let policyReads = 0;
     let abortedDuringRefusal = false;
-    const ctx = await setupSeededRunner({
-      hideWorkspacePolicy: () => false,
-      readWorkspacePolicyCount: () => 0,
-      closeThreadId: () => closedThreadId,
-      waitForSessionReady: async () => {
-        closedThreadId = activeThreadId;
-        armed = true;
-      },
-      onPolicyRead: (abortShutdown) => {
-        if (!armed) return;
-        policyReads += 1;
-        // Read 1 is policyAuthorFacts; read 2 is workspaceResourcePolicy inside the authority snapshot.
-        if (policyReads === 2 && !abortedDuringRefusal) {
-          abortedDuringRefusal = true;
-          abortShutdown();
-        }
-      },
+    const ctx = await setupSeededRunner({ restrictAtSync: true });
+    // Stop after the real authority read proves refusal, before checkLaunchPermission returns it.
+    const evaluate = access.evaluateTurnStartAuthority;
+    vi.spyOn(access, 'evaluateTurnStartAuthority').mockImplementation(async (...args) => {
+      const decision = await evaluate(...args);
+      if (
+        args[0].dataRoot === ctx.dataRoot &&
+        ctx.restrictionApplied() &&
+        decision === null &&
+        !abortedDuringRefusal
+      ) {
+        abortedDuringRefusal = true;
+        ctx.abortShutdown();
+      }
+      return decision;
     });
 
     try {
-      const turn = await ctx.enqueueTurn('Refused while Core stops');
-      activeThreadId = turn.threadId;
+      const turn = await ctx.enqueueTurn('Refused while Core stops', restrictedThreadId);
       await expect
         .poll(async () => (await getTurnMetadata(ctx.scope, turn.turnId))?.status, {
           timeout: 10_000,

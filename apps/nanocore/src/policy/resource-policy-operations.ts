@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
-import { parseWorkspacePolicyDocument, WorkspaceConfigSchema } from '@openkit/config-schema';
 import {
   allocateEntityId,
   isSealedTurnTerminal,
   responsibleUserIdForActor,
 } from '@openkit/protocol';
-import { parse } from 'jsonc-parser';
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import type { ConfigurationRevisionService } from '../config/index.js';
+import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
@@ -36,14 +36,16 @@ import {
   type ResourcePolicyRequestDependencies,
   ResourcePolicyRequestIntentSchema,
   raiseResourcePolicyRequest,
+  readWorkspacePolicyHeadForResourceRequest,
   validateWorkspaceResourcePolicyGroups,
 } from './resource-policy-requests.js';
-import { EMPTY_POLICY_DOCUMENT } from './statements.js';
 
 /** Minimal dependencies for Workspace resource Policy request, review check, and confirmed apply. */
 export interface ResourcePolicyOperationDependencies {
   readonly dataRoot?: string | undefined;
   readonly coreDb?: { readonly dataRoot: string } | undefined;
+  readonly mode?: CoreMode | undefined;
+  readonly revisions?: ConfigurationRevisionService | undefined;
   readonly runtimeConfigOperations?:
     | {
         readonly manager: RuntimeConfigManager;
@@ -55,7 +57,7 @@ export interface ResourcePolicyOperationDependencies {
     | undefined;
 }
 
-/** Existing config and Gate services without opening synchronous SQLite handles on Main. */
+/** Existing config, revision, and Gate services without opening synchronous SQLite handles on Main. */
 function resourcePolicyDependencies(
   dependencies: ResourcePolicyOperationDependencies,
   actor: Actor,
@@ -72,6 +74,8 @@ function resourcePolicyDependencies(
   }
   return {
     dataRoot,
+    mode: dependencies.mode,
+    revisions: dependencies.revisions,
     manager: services.manager,
     files: services.filesForActor(actor, workspaceId),
   };
@@ -213,19 +217,17 @@ export function createResourcePolicyOperationImplementations(
           return resourcePolicyRequestView(prior);
         }
 
-        const files = configServices.filesForActor(actor, input.workspaceId);
-        const file = await files.readFile(`workspaces/${input.workspaceId}/workspace.jsonc`);
+        const requestDeps = resourcePolicyDependencies(dependencies, actor, input.workspaceId);
+        const head = await readWorkspacePolicyHeadForResourceRequest(
+          requestDeps,
+          input.workspaceId
+        );
         const change = ResourcePolicyChangeSchema.parse({
           ...input.change,
-          expectedRevision: file.file.revision,
+          expectedRevision: head.headRevisionId,
         });
         if (change.replacement?.groups?.length) {
-          const currentConfig = WorkspaceConfigSchema.parse(parse(file.content));
-          const currentPolicy = parseWorkspacePolicyDocument(
-            input.workspaceId,
-            currentConfig.workspace.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
-          );
-          validateWorkspaceResourcePolicyGroups(currentPolicy, change.replacement);
+          validateWorkspaceResourcePolicyGroups(head.document, change.replacement);
         }
 
         const historyScope = workspaceHistory(dataRoot, input.workspaceId, historyCaller);
@@ -295,7 +297,7 @@ export function createResourcePolicyOperationImplementations(
 
         try {
           const record = await raiseResourcePolicyRequest(
-            { dataRoot, gateCaller },
+            { dataRoot, gateCaller, revisions: requestDeps.revisions, current: head.document },
             raised,
             change,
             origin
@@ -355,6 +357,7 @@ export function createResourcePolicyOperationImplementations(
         );
         return await applyResourcePolicyRequest(requestDeps, {
           requestId: input.approvalRequestId,
+          publicRequestId: context.publicRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
           actor: context.actor,

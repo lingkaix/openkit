@@ -13,18 +13,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { refuseScope } from '../bootstrap/readiness.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { artifactFilePayloadPath } from '../files/file-records.js';
-import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
@@ -47,6 +47,7 @@ import {
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { fileWorkerVerifyWorkspaceBackup, shutdownFileWorker } from './file-worker-client.js';
@@ -57,8 +58,13 @@ import {
   workspaceLiveDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
+import {
+  createScopedPolicyRestoreFixture,
+  managedBoundaryDocument,
+  removeRestorePolicyHead,
+} from './test-support/workspace-restore-policy.js';
 import { coreTarget } from './workspace-target.js';
 
 const roots: string[] = [];
@@ -118,10 +124,23 @@ async function createRestoreFixture() {
       )
       .run(id, name, email);
   }
+  controlStoreFor(core.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
   core.sqlite.close();
 
-  const caller1 = { kind: 'user' as const, userId: admin1, isDeploymentAdministrator: true };
-  const caller2 = { kind: 'user' as const, userId: admin2, isDeploymentAdministrator: true };
+  const caller1 = {
+    kind: 'user' as const,
+    userId: admin1,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const caller2 = {
+    kind: 'user' as const,
+    userId: admin2,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
 
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
     caller: caller1,
@@ -1788,83 +1807,17 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
   });
 
   it('A-POL-75 per-side Thread disclosure: evaluates each side Policy independently and fails closed when settings are unreadable', async () => {
-    const fx = await createRestoreFixture();
-    const { dataRoot, workspaceId, caller1, admin1, member1 } = fx;
-
-    // Create a genuine visibility='workspace' Thread before backup (unrestricted at capture).
-    const opened = await openThread(workspaceHistory(dataRoot, workspaceId, caller1), {
-      actor: { kind: 'user', id: admin1 },
-      authentication: null,
-      userId: admin1,
-      visibility: 'workspace',
-      requestId: randomUUID(),
-      name: 'Confidential Strategy',
-    });
-    const threadId = opened.id;
-
+    const fx = await createScopedPolicyRestoreFixture(roots);
+    const { dataRoot, workspaceId, admin1, member1, threadId } = fx;
     const backupId = await fx.backupNow();
-
-    // After backup, restrict that same visibility='workspace' Thread on the LIVE side using a
-    // managed-boundary granting allow ONLY to member1 (NOT caller1/admin1!).
-    const liveConfigPath = join(
-      workspaceLiveDir(dataRoot, workspaceId),
-      'config',
-      'workspace.jsonc'
+    const restricted = managedBoundaryDocument(
+      workspaceId,
+      admin1,
+      member1,
+      threadId,
+      '2026-12-27T00:00:00.000Z'
     );
-    const liveConfig = JSON.parse(readFileSync(liveConfigPath, 'utf8')) as {
-      requiredFeatures?: string[];
-      workspace: Record<string, unknown>;
-    };
-    liveConfig.requiredFeatures = [
-      ...new Set([...(liveConfig.requiredFeatures ?? []), 'openkit.workspace-resource-policy.v1']),
-    ];
-    const threadTarget = {
-      kind: 'container',
-      container: {
-        owner: { kind: 'workspace', workspaceId },
-        kind: 'thread',
-        id: threadId,
-      },
-    };
-    const wsAnchor = {
-      owner: { kind: 'workspace', workspaceId },
-      kind: 'workspace',
-      id: workspaceId,
-    };
-    liveConfig.workspace.policy = {
-      mediation: {
-        schemaVersion: 1,
-        statements: [
-          {
-            id: 'boundary-confidential',
-            kind: 'managed-boundary',
-            state: 'active',
-            author: { kind: 'human', id: admin1 },
-            authority: { kind: 'human', userId: admin1 },
-            authoredAt: '2026-12-27T00:00:00.000Z',
-            lifetime: { anchor: wsAnchor },
-            scope: { subjects: [], actions: [], resources: [threadTarget] },
-          },
-          {
-            id: 'allow-member-only',
-            kind: 'permission',
-            state: 'active',
-            effect: 'allow',
-            author: { kind: 'human', id: admin1 },
-            authority: { kind: 'human', userId: admin1 },
-            authoredAt: '2026-12-27T00:00:00.000Z',
-            grant: { kind: 'ordinary' },
-            lifetime: { anchor: wsAnchor },
-            scope: {
-              subjects: [{ kind: 'human', id: member1 }],
-              actions: ['thread.read'],
-              resources: [threadTarget],
-            },
-          },
-        ],
-      },
-    };
-    writeFileSync(liveConfigPath, JSON.stringify(liveConfig, null, 2), 'utf8');
+    await fx.publishWorkspacePolicy(restricted);
     await fx.archiveNow();
 
     // Backup side (unrestricted) allows caller1; live side (managed-boundary for member1 only) DENIES caller1!
@@ -1877,15 +1830,40 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(cmp.live.inventory.permittedThreadIds).not.toBeNull();
     expect(cmp.live.inventory.permittedThreadIds).not.toContain(threadId);
 
-    // Corrupt live config/workspace.jsonc -> fails closed (`permittedThreadIds: null`), never allowing!
+    // Damage only the settings. The live restriction must still be enforced.
+    const liveConfigPath = join(
+      workspaceLiveDir(dataRoot, workspaceId),
+      'config',
+      'workspace.jsonc'
+    );
+    const originalSettings = readFileSync(liveConfigPath);
     writeFileSync(liveConfigPath, '{ not valid jsonc !!!', 'utf8');
     const corruptCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
       workspaceId,
       backupId,
     });
-    expect(corruptCmp.live.inventory.permittedThreadIds).toBeNull();
     expect(corruptCmp.live.inventory.unreadableFamilies).toContain('settings');
+    expect(corruptCmp.live.inventory.unreadableFamilies).not.toContain('policy');
+    expect(corruptCmp.live.inventory.settings.policyStatementsDigest).toBe(
+      policyDigest(restricted)
+    );
+    expect(corruptCmp.live.inventory.permittedThreadIds).not.toBeNull();
+    expect(corruptCmp.live.inventory.permittedThreadIds).not.toContain(threadId);
+    expect(corruptCmp.backup.inventory.permittedThreadIds).toContain(threadId);
+
+    // With the original settings restored, loss of the live head alone makes disclosure unknown.
+    writeFileSync(liveConfigPath, originalSettings);
+    await removeRestorePolicyHead(fx.liveDbPath(1), workspaceId);
+    const missing = await inspectWorkspaceRestoreComparison(dataRoot, {
+      ...fx.restore1,
+      workspaceId,
+      backupId,
+    });
+    expect(missing.live.inventory.unreadableFamilies).toContain('policy');
+    expect(missing.live.inventory.unreadableFamilies).not.toContain('settings');
+    expect(missing.live.inventory.permittedThreadIds).toBeNull();
+    expect(missing.backup.inventory.permittedThreadIds).toContain(threadId);
   });
 
   it('Choice hash binds external links vs collected bytes, Vault reference rotations/withdrawals, partial unreadability, and exposes typed needsNewReview on legacy stopped W7', async () => {

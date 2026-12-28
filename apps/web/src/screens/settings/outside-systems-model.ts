@@ -216,7 +216,11 @@ export type ReadActionErrorState =
   | { readonly kind: 'approval-running' }
   | { readonly kind: 'denied'; readonly message: string }
   | { readonly kind: 'refused'; readonly message: string }
-  | { readonly kind: 'unknown' };
+  | {
+      readonly kind: 'unknown';
+      readonly workspaceId: string;
+      readonly requestId: string;
+    };
 
 /** Result of parsing pasted or uploaded proposal text. */
 export type ParsedProposalDocument =
@@ -965,7 +969,8 @@ export function isActivationComplete(state: ActivationRunState | null): boolean 
 /** Classifies an `action.read` error so waiting approvals and lost replies stay distinct from refusals. */
 export function classifyReadActionError(
   error: unknown,
-  expectedWorkspaceId: string
+  expectedWorkspaceId: string,
+  requestId: string
 ): ReadActionErrorState {
   if (error instanceof ApiCallError) {
     if (error.status === 409 && error.code === 'approval_required') {
@@ -984,7 +989,7 @@ export function classifyReadActionError(
       ) {
         return { kind: 'approval-required', workspaceId, threadId, turnId, approvalRequestId };
       }
-      return { kind: 'unknown' };
+      return { kind: 'unknown', workspaceId: expectedWorkspaceId, requestId };
     }
     if (error.status === 409 && error.code === 'approval_running') {
       return { kind: 'approval-running' };
@@ -1006,9 +1011,9 @@ export function classifyReadActionError(
         message: safeOperationMessage(error, 'The read Action did not complete.'),
       };
     }
-    return { kind: 'unknown' };
+    return { kind: 'unknown', workspaceId: expectedWorkspaceId, requestId };
   }
-  return { kind: 'unknown' };
+  return { kind: 'unknown', workspaceId: expectedWorkspaceId, requestId };
 }
 
 /** Inspection describes the current Server. Only the original command can settle a step or advance the reviewed revision. */

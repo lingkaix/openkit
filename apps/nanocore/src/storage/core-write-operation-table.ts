@@ -28,8 +28,10 @@ import {
   grownTurnStreams,
   markStorageTxAborted,
   type RejectAsync,
+  runUnderRunnerReceiptDeleteBarrier,
   type StorageReadTx,
   type StorageScope,
+  type StorageStatementRunResult,
   type StorageWriteTx,
   type SyncValue,
 } from './control-store.js';
@@ -51,6 +53,54 @@ export type { StorageReadTx, StorageScope, StorageWriteTx, SyncValue };
 
 /** Default command-receipt retention window (7 days, A-PRT-102). */
 export const DEFAULT_IDEMPOTENCY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const RUNNER_RECEIPT_DELETE_MAX_KEYS = 256;
+
+/**
+ * Deletes up to 256 explicitly verified expired `idempotency_requests` rows under the exclusive
+ * runner receipt-delete barrier inside an active `ControlStore.write` transaction (S3 §4.5).
+ * Lives in `core-write-operation-table.ts` as the single writer of `idempotency_requests`.
+ */
+export function executeRunnerIdempotencyReceiptDelete(
+  tx: StorageWriteTx,
+  nowIso: string,
+  requestKeys: readonly string[]
+): StorageStatementRunResult {
+  if (
+    typeof nowIso !== 'string' ||
+    nowIso.length === 0 ||
+    !Array.isArray(requestKeys) ||
+    requestKeys.length === 0 ||
+    requestKeys.length > RUNNER_RECEIPT_DELETE_MAX_KEYS
+  ) {
+    markStorageTxAborted(tx);
+    throw new ControlStoreWorkerError('precondition', 'not-committed');
+  }
+  const uniqueKeys: string[] = [];
+  const seen = new Set<string>();
+  for (const key of requestKeys) {
+    if (typeof key !== 'string' || key.length === 0 || seen.has(key)) {
+      markStorageTxAborted(tx);
+      throw new ControlStoreWorkerError('precondition', 'not-committed');
+    }
+    seen.add(key);
+    uniqueKeys.push(key);
+  }
+  const placeholders = uniqueKeys.map(() => '?').join(', ');
+  const fixedSql = `DELETE FROM idempotency_requests
+WHERE expires_at IS NOT NULL
+  AND expires_at <= ?
+  AND request_key IN (
+    SELECT request_key
+    FROM idempotency_requests
+    WHERE expires_at IS NOT NULL
+      AND expires_at <= ?
+      AND request_key IN (${placeholders})
+  )`;
+  return runUnderRunnerReceiptDeleteBarrier(tx, (sqlite) =>
+    sqlite.prepare(fixedSql).run(nowIso, nowIso, ...uniqueKeys)
+  );
+}
 
 /** Closed metadata read back from `idempotency_requests` (never raw response snapshots). */
 export interface StoredIdempotencyReceipt {
@@ -781,10 +831,10 @@ export function defineOwnerStorageOperations<
       spec.readsCore &&
       !isVaultDecision &&
       !grantCommand &&
-      (spec.families.length !== 1 || !['workspace', 'nanohost'].includes(spec.families[0]))
+      (spec.families.length !== 1 || !['workspace', 'nanohost', 'user'].includes(spec.families[0]))
     ) {
       throw new Error(
-        `Only a Workspace or a NanoHost operation reads Core as well, not "${spec.op}".`
+        `Only a Workspace, User, or NanoHost operation reads Core as well, not "${spec.op}".`
       );
     }
     if (spec.readsNanoHost && (spec.families.length !== 1 || spec.families[0] !== 'workspace')) {

@@ -10,6 +10,8 @@ The Vault administration evidence of an older Audit event can include its file b
 
 Vault operation metadata distinguishes item writes, showing a value, grant administration and withdrawal for Workspace and personal items. The Server operations for reviewing a restored deployment, confirming it and declaring an earlier place stopped use the [Vault operation schemas](../app-api-schemas/src/vault-operations.ts).
 
+`src/models/policy-proposal.ts` defines the original Policy command and the retained Policy candidate shared by the Storage Worker and the App API.
+
 ## Boundaries
 
 - The Zod schemas are the authority for the exact shape. The JSON Schema files in `generated/` come from them. JSON Schema cannot express every rule between fields, so a consumer that needs full validation uses the Zod schema.

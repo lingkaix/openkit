@@ -20,6 +20,7 @@ import {
   sampleProposal,
   setup,
   WORKSPACE_A,
+  WORKSPACE_B,
 } from './outside-systems-test-support';
 
 describe('outside-systems-model safety invariants', () => {
@@ -732,5 +733,57 @@ describe('OutsideSystemsScreen', () => {
     expect((screen.getByLabelText('Connection ID') as HTMLInputElement).value).toBe(
       'billing-api-main'
     );
+  });
+
+  it('links View activity after a lost read to /workspace/usage with the original target Workspace and requestId without repeating the read', async () => {
+    const readMock = vi.fn().mockRejectedValueOnce(new TypeError('network dropped'));
+    const { operations } = setup({
+      'administration.connector-list': vi.fn().mockResolvedValue({
+        revision: 3,
+        entries: [
+          {
+            id: 'issue-tracker',
+            currentDigest: DECLARATION_DIGEST,
+            removed: false,
+            binding: {
+              revision: 1,
+              enabled: true,
+              connection: {
+                kind: 'http-openapi',
+                connectionId: 'issue-tracker-main',
+                endpoint: 'https://api.example.test',
+                accountId: 'acct',
+                connectionValues: {},
+                workspaceIds: [WORKSPACE_A.id, WORKSPACE_B.id],
+                audiences: { people: true, workers: false },
+                grants: {},
+              },
+            },
+          },
+        ],
+      }),
+      'action.read': readMock,
+    });
+
+    // Select WORKSPACE_B (Finance) in the Test one read Action picker while WORKSPACE_A is default.
+    const workspacePicker = await screen.findByLabelText('Workspace');
+    await userEvent.click(workspacePicker);
+    await userEvent.click(await screen.findByRole('option', { name: WORKSPACE_B.name }));
+    await userEvent.click(screen.getByRole('button', { name: 'Find read Actions' }));
+    await screen.findByRole('button', { name: 'Run read' });
+    await userEvent.click(screen.getByRole('button', { name: 'Run read' }));
+
+    expect(await screen.findByText('Outcome unknown')).toBeVisible();
+    expect(readMock).toHaveBeenCalledTimes(1);
+    const sent = readMock.mock.calls[0]?.[0] as { workspaceId: string; requestId: string };
+    expect(sent.workspaceId).toBe(WORKSPACE_B.id);
+    expect(sent.requestId).toEqual(expect.any(String));
+
+    const activityLink = screen.getByRole('link', { name: 'View activity' });
+    expect(activityLink).toHaveAttribute(
+      'href',
+      `/workspace/usage?workspaceId=${encodeURIComponent(WORKSPACE_B.id)}&requestId=${encodeURIComponent(sent.requestId)}`
+    );
+    expect(operations['action.read']).toHaveBeenCalledTimes(1);
   });
 });

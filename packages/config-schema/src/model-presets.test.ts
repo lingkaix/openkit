@@ -5,7 +5,6 @@ import {
   GATEWAY_PRESET_TIER_IDS,
   ModelPresetsConfigSchema,
 } from './model-presets.js';
-import { getConfigPolicyCatalog } from './policy.js';
 
 function basePreset() {
   return {
@@ -25,7 +24,7 @@ function basePreset() {
 }
 
 describe('ModelPresetsConfigSchema', () => {
-  it('accepts valid four-tier presets, preserves extensions, strips unknown root keys, and registers catalog/policy', () => {
+  it('accepts four tiers, preserves extensions, strips unknown root keys and registers the schema', () => {
     const parsed = ModelPresetsConfigSchema.parse({
       ...basePreset(),
       unknownDescriptiveKey: 'ignored',
@@ -35,9 +34,6 @@ describe('ModelPresetsConfigSchema', () => {
     expect(parsed.extensions).toEqual({ note: { keep: true } });
     expect('unknownDescriptiveKey' in parsed).toBe(false);
     expect(getConfigSchemaCatalog().find((entry) => entry.kind === 'model-preset')).toBeDefined();
-    expect(
-      getConfigPolicyCatalog().find((entry) => entry.kind === 'model-preset')?.reloadClass
-    ).toBe('hot-swappable');
   });
 
   it('fails closed on missing or unknown schemaVersion and unsupported requiredFeatures', () => {

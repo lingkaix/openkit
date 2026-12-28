@@ -62,6 +62,10 @@ describe('storage layout report', () => {
         'workspace_0009_channel_message_sources',
         'workspace_0010_vault_creation_request',
         'workspace_0011_goal_board_drop_plan_versions',
+        'workspace_0012_policy_revisions',
+        'workspace_0013_s3_storage_formats_and_lifetime',
+        'workspace_0014_s2_runtime_config_spine',
+        'workspace_0015_administration_tool_invocation',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -77,6 +81,9 @@ describe('storage layout report', () => {
         'core_0010_rename_last_used_entry',
         'core_0011_vault_creation_request',
         'core_0012_vault_server_rotations',
+        'core_0013_policy_revisions',
+        'core_0014_s3_storage_formats_and_lifetime',
+        'core_0015_s2_runtime_config_spine',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -120,6 +127,9 @@ describe('storage layout report', () => {
         'core_0010_rename_last_used_entry',
         'core_0011_vault_creation_request',
         'core_0012_vault_server_rotations',
+        'core_0013_policy_revisions',
+        'core_0014_s3_storage_formats_and_lifetime',
+        'core_0015_s2_runtime_config_spine',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -137,6 +147,8 @@ describe('storage layout report', () => {
                 'user_0006_vault_use_open_stop_wish_idx',
                 'user_0007_drop_old_vault_forms',
                 'user_0008_vault_creation_request',
+                'user_0009_s3_storage_formats_and_lifetime',
+                'user_0010_s2_runtime_config_spine',
               ],
             }),
           },
@@ -161,6 +173,10 @@ describe('storage layout report', () => {
               'workspace_0009_channel_message_sources',
               'workspace_0010_vault_creation_request',
               'workspace_0011_goal_board_drop_plan_versions',
+              'workspace_0012_policy_revisions',
+              'workspace_0013_s3_storage_formats_and_lifetime',
+              'workspace_0014_s2_runtime_config_spine',
+              'workspace_0015_administration_tool_invocation',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

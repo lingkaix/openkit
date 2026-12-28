@@ -411,18 +411,16 @@ async function setupSharingFixture() {
     fixture.core
       .prepare(
         `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, workspace_ids_json,
+           token_id, token_hash, owner_user_id, scope,
            status, issued_at, expires_at, schema_version
-         ) VALUES (?, ?, ?, ?, ?, 'active', ?, '2099-12-31T00:00:00.000Z', 1)`
+         ) VALUES (?, ?, ?, ?, 'active', ?, '2099-12-31T00:00:00.000Z', 1)`
       )
-      .run(
-        tokenId,
-        sha256Hex(`tok-${tokenId}`),
-        ownerUserId,
-        scope,
-        JSON.stringify(scope === 'workspace' ? [fixture.workspaceId] : []),
-        BASE_TIME
-      );
+      .run(tokenId, sha256Hex(`tok-${tokenId}`), ownerUserId, scope, BASE_TIME);
+    if (scope === 'workspace') {
+      fixture.core
+        .prepare('INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)')
+        .run(tokenId, fixture.workspaceId);
+    }
   }
   for (const [sid, sidUserId] of [
     [sessionA, userId],

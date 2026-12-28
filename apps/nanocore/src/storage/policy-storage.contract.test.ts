@@ -13,17 +13,22 @@
  * 5. Unwired Gate claim/finish (`applyResourcePolicyRequest`) refuses fail-closed with 503.
  */
 
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
+import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { recordServerAuditEvent, recordUserAuditEvent } from '../audit-events.js';
+import { recordUserAuditEvent } from '../audit-events.js';
 import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
+import {
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from '../config/index.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   compileServerPolicy,
@@ -52,17 +57,23 @@ import {
   recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
 import { policyCopy } from '../policy/policy-copy.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  policyRevisionKind,
+} from '../policy/policy-revision-kind.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
+import { controlStoreFor } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import { bindWorkspaceSqlite, openCoreDb, openUserDb, openWorkspaceDb, type UserDb } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations, applyScopedMigrations } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
@@ -611,8 +622,20 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('decides serving authorization from { dataRoot } snapshots only and throws typed 503 when absent', async () => {
-    const { dataRoot, coreDb, workspaceId, ownerUserId, memberUserId } =
+    const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId, memberUserId } =
       setupCoreWithUserAndWorkspace('openkit-pol-contract-auth-');
+    // Initialize on the stopped owner connection; the fixture handle arranges registry rows below.
+    const initial = openCoreDb(dataRoot);
+    try {
+      controlStoreFor(initial.sqlite).write((tx) =>
+        ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+      );
+    } finally {
+      initial.sqlite.close();
+    }
+    controlStoreFor(workspaceDb.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+    );
     const ownerOnly = { dataRoot };
     const memberActor = { kind: 'session' as const, userId: memberUserId };
     const localActor = { kind: 'local' as const, userId: ownerUserId };
@@ -789,20 +812,20 @@ describe('Policy Tier 1 storage contracts', () => {
       }
     });
 
-    // Unregistered dataRoot (no loaded RuntimeConfigManager) must fail closed with typed 503, never read disk.
-    for (const cleanup of cleanups.splice(0)) cleanup();
+    // All Workspace snapshots cannot replace an absent Server Policy snapshot.
     await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
-      expect(() =>
-        evaluateProductAuthorization(
-          ownerOnly,
-          localActor,
-          { kind: 'server' },
-          'workspace.configure',
-          true
-        )
-      ).toThrow(expect.objectContaining({ code: 'policy_admission_unavailable', status: 503 }));
+      runWithAdmittedPolicySnapshot({ dataRoot, admittedRevisions: new Set(), writes: 0 }, () => {
+        expect(() =>
+          evaluateProductAuthorization(
+            ownerOnly,
+            localActor,
+            { kind: 'server' },
+            'workspace.configure',
+            true
+          )
+        ).toThrow(expect.objectContaining({ code: 'policy_admission_unavailable', status: 503 }));
+      });
     });
-    cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
 
     // Usable administrator counting excludes local users in server mode and excludes admins without an active personal Workspace.
     const localOnlyUserId = allocateEntityId('usr');
@@ -871,18 +894,20 @@ describe('Policy Tier 1 storage contracts', () => {
     coreDb.sqlite
       .prepare(
         `INSERT INTO openkit_access_tokens (
-          token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json,
+          token_id, token_hash, owner_user_id, scope, schema_version,
           status, issued_at, expires_at
-        ) VALUES (?, ?, ?, 'workspace', 1, ?, 'active', ?, ?)`
+        ) VALUES (?, ?, ?, 'workspace', 1, 'active', ?, ?)`
       )
       .run(
         tokenId,
         'hash-worker-token-test',
         memberUserId,
-        JSON.stringify([workspaceId]),
         nowIso,
         new Date(Date.now() + 3_600_000).toISOString()
       );
+    coreDb.sqlite
+      .prepare('INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)')
+      .run(tokenId, workspaceId);
     const triggerActor = { kind: 'user' as const, id: memberUserId };
     const admission: SchedulerAdmissionAuthorityRecord = {
       workspaceId,
@@ -1053,6 +1078,14 @@ describe('Policy Tier 1 storage contracts', () => {
       group: 'channel',
     };
 
+    const scope = { kind: 'server' } as const;
+    controlStoreFor(coreDb.sqlite).write((tx) => ensureInitialPolicyRevisionInTx(tx, scope));
+    controlStoreFor(workspaceDb.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+    );
+    const revisions = createConfigurationRevisionService(
+      createConfigurationRevisionRegistry([policyRevisionKind])
+    );
     const prepareSpy = vi.spyOn(coreDb.sqlite, 'prepare');
     const wsPrepareSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
 
@@ -1080,115 +1113,73 @@ describe('Policy Tier 1 storage contracts', () => {
     }
     expect(prepareSpy).not.toHaveBeenCalled();
 
-    // 2. Inside withWorkerWorkspaceMembership: with no statement and no recorded write the shipped defaults answer; with unadmitted statement BOTH throw identically.
-    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
-      for (const owner of [ownerOnly, coreDb]) {
-        expect(
-          PolicyInterception.isConversationAvailable({
-            coreDb: owner,
-            policy: emptyPolicy,
-            store: threadStore,
-            actor: localActor,
-            workspaceId,
-            threadId,
-          })
-        ).toBe(true);
-        expect(
-          PolicyInterception.isExposureAvailable({
-            coreDb: owner,
-            policy: { schemaVersion: 1, statements: [] },
-            exposure: channelExposure,
-          })
-        ).toBe(true);
-        expect(() =>
-          PolicyInterception.isConversationAvailable({
-            coreDb: owner,
-            policy: ownerDirectPolicy,
-            store: threadStore,
-            actor: localActor,
-            workspaceId,
-            threadId,
-          })
-        ).toThrow('Loaded Policy revision has no admitted native Policy change.');
-        expect(() =>
-          PolicyInterception.isExposureAvailable({
-            coreDb: owner,
-            policy: exposureSwitchPolicy,
-            exposure: channelExposure,
-          })
-        ).toThrow('Loaded Policy revision has no admitted native Policy change.');
-      }
-    });
-    expect(prepareSpy).not.toHaveBeenCalled();
+    // A-POL-33/34. Only a publication changes the answers. Even a previously valid document
+    // cannot override the active revision, and publishing an empty document ends the defaults.
+    const checkSnapshot = async (conversation: boolean, channel: boolean) => {
+      await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
+        for (const owner of [ownerOnly, coreDb]) {
+          for (const policy of [ownerDirectPolicy, exposureSwitchPolicy, emptyPolicy]) {
+            expect(
+              PolicyInterception.isConversationAvailable({
+                coreDb: owner,
+                policy,
+                store: threadStore,
+                actor: localActor,
+                workspaceId,
+                threadId,
+              })
+            ).toBe(conversation);
+            expect(
+              PolicyInterception.isExposureAvailable({
+                coreDb: owner,
+                policy,
+                exposure: channelExposure,
+              })
+            ).toBe(channel);
+          }
+        }
+      });
+      expect(prepareSpy).not.toHaveBeenCalled();
+      expect(wsPrepareSpy).not.toHaveBeenCalled();
+    };
 
-    // 3. Record matching server policy.write admissions through the registered worker.
-    for (const doc of [ownerDirectPolicy, exposureSwitchPolicy]) {
-      const admittedRevision = policyDigest(doc);
-      const decisionId = allocateEntityId('pd');
-      await recordProductPermissionDecision({
-        coreDb,
-        decisionId,
-        ownerScope: 'server',
-        policyEngineVersion: 'openkit-policy-kernel:v1',
-        policySnapshotId: admittedRevision,
-        subjectSummary: { kind: 'human', id: ownerUserId },
-        action: 'workspace.configure',
-        resourceSummary: { kind: 'policy-document', policyRevision: admittedRevision },
-        contextSummary: { operation: 'policy.write' },
-        result: 'allow',
-        reasonCode: 'policy_write_admitted',
-        enforcementPoint: 'administration.configuration.apply',
-      });
-      await recordServerAuditEvent(dataRoot, {
-        action: 'policy.write',
-        actor: { kind: 'user', id: ownerUserId },
-        outcome: 'succeeded',
-        permissionDecisionId: decisionId,
-        resource: 'policy:server',
-        summary: 'The write took effect.',
-      });
+    await checkSnapshot(true, true);
+    let head = await revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', scope, CORE_CALLER);
+    expect(head.revision.origin).toBe('shipped-defaults');
+    for (const [proposed, conversation, channel] of [
+      [ownerDirectPolicy, true, true],
+      [exposureSwitchPolicy, false, false],
+      [emptyPolicy, false, true],
+    ] as const) {
+      const edit = {
+        expectedHeadRevisionId: head.headRevisionId,
+        proposed,
+        rationale: 'Change the active Server Policy for the owner and channel checks.',
+        proposer: { kind: 'human' as const, id: ownerUserId },
+        serverMode: false,
+      };
+      const preview = await revisions.preview(dataRoot, 'policy', scope, edit, CORE_CALLER);
+      expect(preview.valid).toBe(true);
+      const published = await revisions.publish(
+        dataRoot,
+        'policy',
+        scope,
+        {
+          ...edit,
+          requestId: randomUUID(),
+          actor: localActor,
+          reviewContextDigest: preview.reviewContextDigest,
+        },
+        CORE_CALLER
+      );
+      expect(published.outcome).toBe('active');
+      head = await revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', scope, CORE_CALLER);
+      expect(head.headRevisionId).toBe(published.revisionId);
+      expect(head.revision.document).toEqual(proposed);
+      await checkSnapshot(conversation, channel);
     }
 
-    // 4. Reload snapshot: BOTH { dataRoot } and CoreDb return admitted answers with ZERO Main SQLite prepares.
-    prepareSpy.mockClear();
-    wsPrepareSpy.mockClear();
-    await withWorkerWorkspaceMembership(ownerOnly, { mode: 'all', actor: localActor }, () => {
-      for (const owner of [ownerOnly, coreDb]) {
-        expect(
-          PolicyInterception.isConversationAvailable({
-            coreDb: owner,
-            policy: ownerDirectPolicy,
-            store: threadStore,
-            actor: localActor,
-            workspaceId,
-            threadId,
-          })
-        ).toBe(true);
-        // A write that took effect ends the shipped defaults, also when the Policy names no preset or is empty.
-        for (const policy of [exposureSwitchPolicy, emptyPolicy])
-          expect(
-            PolicyInterception.isConversationAvailable({
-              coreDb: owner,
-              policy,
-              store: threadStore,
-              actor: localActor,
-              workspaceId,
-              threadId,
-            })
-          ).toBe(false);
-        expect(
-          PolicyInterception.isExposureAvailable({
-            coreDb: owner,
-            policy: exposureSwitchPolicy,
-            exposure: channelExposure,
-          })
-        ).toBe(false);
-      }
-    });
-    expect(prepareSpy).not.toHaveBeenCalled();
-    expect(wsPrepareSpy).not.toHaveBeenCalled();
-
-    // 5. preparePolicyConfiguration runs async off Main with { dataRoot } only and automatically loads shadow evidence (B1).
+    // preparePolicyConfiguration runs async off Main with { dataRoot } only and automatically loads shadow evidence (B1).
     const mcpToolResource = {
       kind: 'mcp-tool' as const,
       workspaceId,
@@ -1261,31 +1252,29 @@ describe('Policy Tier 1 storage contracts', () => {
       schemaVersion: 1 as const,
       statements: [agentPrincipal, { ...shadowBinding, state: 'active' as const }],
     };
-    const serverConfigJson = JSON.stringify({
-      schemaVersion: 1,
-      policy: { mediation: currentShadowPolicy },
-    });
-    const fakeFiles = {
-      readFile: () => ({
-        file: {
-          id: 'server.jsonc',
-          kind: 'server' as const,
-          path: 'server.jsonc',
-          revision: 'rev-1',
-        },
-        content: serverConfigJson,
-      }),
-      validate: () => ({
-        valid: true,
-        plan: {
-          warnings: [],
-          requiresRestart: [],
-          restartRequired: false,
-          changes: [],
-          effectiveConfig: {},
-        },
-      }),
+    const shadowEdit = {
+      proposed: currentShadowPolicy,
+      expectedHeadRevisionId: head.headRevisionId,
+      rationale: 'Review the gate in shadow before activation.',
+      proposer: { kind: 'human', id: ownerUserId },
+      serverMode: false,
     };
+    const review = await revisions.preview(dataRoot, 'policy', scope, shadowEdit, CORE_CALLER);
+    const shadow = await revisions.publish(
+      dataRoot,
+      'policy',
+      scope,
+      {
+        ...shadowEdit,
+        requestId: randomUUID(),
+        actor: localActor,
+        reviewContextDigest: review.reviewContextDigest,
+      },
+      CORE_CALLER
+    );
+    head = await revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', scope, CORE_CALLER);
+    expect(head.headRevisionId).toBe(shadow.revisionId);
+    expect(head.revision.document).toEqual(currentShadowPolicy);
 
     prepareSpy.mockClear();
     wsPrepareSpy.mockClear();
@@ -1296,14 +1285,12 @@ describe('Policy Tier 1 storage contracts', () => {
           request: {
             targetFamily: 'policy',
             targetId: 'server',
-            expectedRevision: 'rev-1',
+            expectedRevision: head.headRevisionId,
             changes: { proposed: proposedActivePolicy, rationale: 'Activate shadow gate' },
           },
           actor: localActor,
           mode: 'local',
           coreDb: ownerOnly,
-          files: fakeFiles as never,
-          loadedPolicy: currentShadowPolicy,
         })
       ).rejects.toMatchObject({ code: 'policy_shadow_evidence_required', status: 409 });
     });
@@ -1377,14 +1364,12 @@ describe('Policy Tier 1 storage contracts', () => {
         request: {
           targetFamily: 'policy',
           targetId: 'server',
-          expectedRevision: 'rev-1',
+          expectedRevision: head.headRevisionId,
           changes: { proposed: proposedActivePolicy, rationale: 'Activate shadow gate' },
         },
         actor: localActor,
         mode: 'local',
         coreDb: ownerOnly,
-        files: fakeFiles as never,
-        loadedPolicy: currentShadowPolicy,
       });
       expect(prepared.policyProposal.validation).toBe('valid');
 
@@ -1393,7 +1378,7 @@ describe('Policy Tier 1 storage contracts', () => {
         request: {
           targetFamily: 'policy',
           targetId: 'server',
-          expectedRevision: 'rev-1',
+          expectedRevision: head.headRevisionId,
           changes: {
             proposed: {
               schemaVersion: 1,
@@ -1434,8 +1419,6 @@ describe('Policy Tier 1 storage contracts', () => {
         actor: localActor,
         mode: 'local',
         coreDb: ownerOnly,
-        files: fakeFiles as never,
-        loadedPolicy: currentShadowPolicy,
       });
       expect(ineffectiveProposal.plan.warnings).toEqual(
         expect.arrayContaining([
@@ -1587,7 +1570,7 @@ describe('Policy Tier 1 storage contracts', () => {
     }
   });
 
-  it('reuses only the deep-frozen compiled document in readAdmittedPolicyDocumentOffMain and refuses in-place mutations on rawInput identically to fresh copies', async () => {
+  it('A-POL-33/34: neither mutable inputs nor compiled copies can supply or replace the active Server Policy', async () => {
     const { dataRoot, coreDb, workspaceId, ownerUserId, memberUserId } =
       setupCoreWithUserAndWorkspace('openkit-pol-offmain-mutable-');
     const rawPolicy = {
@@ -1628,59 +1611,50 @@ describe('Policy Tier 1 storage contracts', () => {
     const compiled = compileServerPolicy(rawPolicy);
     expect(compiled.invalidError).toBeUndefined();
     expect(compiled.hasActiveStatements).toBe(true);
-    await recordProductPermissionDecision({
-      coreDb,
-      decisionId: allocateEntityId('pd'),
-      ownerScope: 'server',
-      policyEngineVersion: 'nanocore-policy:v1',
-      policySnapshotId: compiled.revision,
-      subjectSummary: { kind: 'user', id: ownerUserId },
-      action: 'workspace.configure',
-      resourceSummary: { kind: 'policy', policyRevision: compiled.revision },
-      contextSummary: { operation: 'policy.write' },
-      result: 'allow',
-      reasonCode: 'granted',
-      enforcementPoint: 'policy.write@decide',
-      auditActor: { kind: 'user', id: ownerUserId },
-    });
-
-    // Mutate the original raw input in place after compiling and admitting the empty-group revision.
+    const captured = structuredClone(rawPolicy);
     rawPolicy.groups[0]!.members.push(memberUserId);
     const freshCopy: PolicyDocumentV1 = structuredClone(rawPolicy);
-
-    // Both the mutated original raw object and a fresh copy of those bytes fail closed as unadmitted.
-    for (const candidate of [rawPolicy, freshCopy]) {
-      await expect(
-        readAdmittedPolicyDocumentOffMain(dataRoot, candidate, compiled)
-      ).rejects.toMatchObject({
-        code: 'policy_admission_unavailable',
-        status: 503,
-      });
-    }
-
-    // Passing the deep-frozen compiled document hits the O(1) fast path without re-parsing.
-    const parseSpy = vi.spyOn(PolicyDocumentV1Schema, 'parse');
-    try {
-      const admitted = await readAdmittedPolicyDocumentOffMain(
-        dataRoot,
-        compiled.document,
-        compiled
-      );
-      expect(admitted).toBe(compiled.document);
-      expect(parseSpy).not.toHaveBeenCalled();
-    } finally {
-      parseSpy.mockRestore();
-    }
-
-    // An invalid compiled Policy still fails closed with 503 on its rawInput.
     const brokenRaw = { schemaVersion: 1, statements: 'not-an-array' };
     const brokenCompiled = compileServerPolicy(brokenRaw);
     expect(brokenCompiled.invalidError).toBeDefined();
-    await expect(
-      readAdmittedPolicyDocumentOffMain(dataRoot, brokenRaw, brokenCompiled)
-    ).rejects.toMatchObject({
-      code: 'policy_admission_unavailable',
-      status: 503,
-    });
+    expect(compiled.document).toEqual(captured);
+    expect(freshCopy).not.toEqual(captured);
+
+    // No supplied document can stand in for a missing Server head.
+    const inputs = [
+      [rawPolicy, compiled],
+      [freshCopy, compiled],
+      [compiled.document, compiled],
+      [brokenRaw, brokenCompiled],
+    ] as const;
+    for (const [candidate, cached] of inputs) {
+      await expect(
+        readAdmittedPolicyDocumentOffMain(dataRoot, candidate, cached)
+      ).rejects.toMatchObject({ code: 'policy_admission_unavailable', status: 503 });
+    }
+
+    coreDb.sqlite.close();
+    await shutdownCoreStorageClient(dataRoot);
+    const imported = openCoreDb(dataRoot);
+    handles.push(imported.sqlite);
+    controlStoreFor(imported.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(
+        tx,
+        { kind: 'server' },
+        {
+          origin: 'admitted-import',
+          sourceFormat: 'legacy-server-jsonc-v1',
+          sourceDigest: policyDigest(captured),
+          sourceActor: { kind: 'user', id: ownerUserId },
+          document: captured,
+          auditAction: 'policy.upgrade-convert',
+        }
+      )
+    );
+    for (const [candidate, cached] of inputs) {
+      const active = await readAdmittedPolicyDocumentOffMain(dataRoot, candidate, cached);
+      expect(active).toEqual(captured);
+      expect(active.groups?.[0]?.members).toEqual([]);
+    }
   });
 });

@@ -4,23 +4,19 @@ import fsSync from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  WORKSPACE_RESOURCE_POLICY_FEATURE,
-  WorkspaceConfigSchema,
-  WorkspacePolicyDocumentSchema,
-} from '@openkit/config-schema';
-import { allocateEntityId, PolicyDocumentV1Schema } from '@openkit/protocol';
+import { PolicyDocumentV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { copyFileForCut, readCanonicalTextFileAsync, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
 import { applyEdits, modify, parse as parseJsonc } from 'jsonc-parser';
 import ts from 'typescript6';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { recordServerAuditEvent } from '../audit-events.js';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import type { RevisionScope } from '../config/index.js';
 import { BootConfigError } from '../config/mode.js';
 import { readAdmittedPolicyRevisionsOffMain } from '../policy/admitted-document.js';
-import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import * as revisions from '../policy/policy-revision-sql.js';
+import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
   configuredCorePorts,
@@ -48,8 +44,8 @@ import { runDataRootRestoreCli } from '../workspace/data-root-restore-cli.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { coreDbPath, serverStoragePath } from './fs-layout.js';
-import { withPrivateReadOnlyDatabase } from './migrate.js';
+import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
+import { withPrivateReadOnlyDatabase, withReadOnlyTxInWorker } from './migrate.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 
 const VAULT_REVIEW_NOTICE =
@@ -118,67 +114,55 @@ async function changePassword(
   );
 }
 
-/** Records an admitted Server Policy document directly on a stopped deployment for test setup. */
+const serverScope = { kind: 'server' } as const;
+
+function policyDb(root: string, scope: RevisionScope) {
+  if (scope.kind === 'server') return coreDbPath(root);
+  const { workspaceId } = scope;
+  const row = withReadOnlyTxInWorker(coreDbPath(root), (tx) =>
+    tx.get<{ generation: number | null }>(
+      'SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id=?',
+      workspaceId
+    )
+  );
+  if (!row?.generation) throw new Error('Expected a selected Workspace database.');
+  return workspaceGenerationPath(
+    join(root, 'workspaces', workspaceId),
+    workspaceId,
+    row.generation
+  );
+}
+
+/** Resolve and verify the exact selected revision, including its normalized content. */
+function activePolicy(root: string, scope: RevisionScope) {
+  return withReadOnlyTxInWorker(policyDb(root, scope), (tx) => {
+    const id = revisions.readPolicyHeadIdInTx(tx, scope);
+    if (!id) throw new Error('Expected an active Policy head.');
+    const revision = revisions.readPolicyRevisionInTx(tx, scope, id);
+    if (!revision) throw new Error('Expected the selected Policy revision.');
+    return revision;
+  });
+}
+
+/** Publish on the stopped deployment through its existing administrator and the real revision owner. */
 async function installAdmittedServerPolicy(
   dataRoot: string,
   administratorId: string,
   statements: readonly Record<string, unknown>[]
 ): Promise<void> {
-  const document = { schemaVersion: 1 as const, statements: [...statements] };
-  const configPath = join(dataRoot, 'config', 'server.jsonc');
-  const before = await readFile(configPath, 'utf8');
-  const after = applyEdits(
-    before,
-    modify(before, ['policy', 'mediation'], document, {
-      formattingOptions: { insertSpaces: true, tabSize: 2 },
-    })
-  );
-  await writeFile(configPath, after, 'utf8');
-  const policyRevision = policyDigest(document);
-  const decisionId = allocateEntityId('pd');
-  await recordProductPermissionDecision({
-    coreDb: { dataRoot },
-    decisionId,
-    ownerScope: 'server',
-    policyEngineVersion: 'openkit-policy-kernel:v1',
-    policySnapshotId: policyRevision,
-    subjectSummary: { kind: 'human', id: administratorId },
-    action: 'workspace.configure',
-    resourceSummary: { kind: 'policy-document', policyRevision },
-    contextSummary: { operation: 'policy.write' },
-    result: 'allow',
-    reasonCode: 'policy_write_admitted',
-    enforcementPoint: 'administration.configuration.apply',
-  } as Parameters<typeof recordProductPermissionDecision>[0]);
-  const nowIso = new Date().toISOString();
-  await recordServerAuditEvent(dataRoot, {
-    action: 'policy.write',
-    actor: { kind: 'user', id: administratorId },
-    category: 'system',
-    outcome: 'succeeded',
-    permissionDecisionId: decisionId,
-    resource: 'policy:server',
-    policyWriteOutcome: {
-      candidate: {
-        artifactId: allocateEntityId('ar'),
-        version: 1,
-        digest: policyRevision,
-      },
-      decider: { kind: 'human', id: administratorId },
-      decidedAt: nowIso,
-      approval: {
-        proposalDigest: policyRevision,
-        policyRevision,
-        authorizationRevision: policyRevision,
-      },
-      validation: 'valid',
-      persistedRevision: policyRevision,
-      activeRevision: policyRevision,
-      outcome: 'active',
-    },
-    summary: 'Admitted Server Policy applied.',
-  });
   await shutdownCoreStorageClient(dataRoot, { drain: true });
+  const proposed = PolicyDocumentV1Schema.parse({ schemaVersion: 1, statements });
+  const current = activePolicy(dataRoot, serverScope);
+  try {
+    await publishServerPolicy(dataRoot, administratorId, proposed);
+  } finally {
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+  }
+  expect(activePolicy(dataRoot, serverScope)).toMatchObject({
+    origin: 'publication',
+    predecessorRevisionId: current.revisionId,
+    document: proposed,
+  });
 }
 
 function serverProhibitUserStatement(
@@ -318,6 +302,7 @@ beforeAll(async () => {
     target: deletedThreadId,
     readers: [team.member],
   });
+  await restrictThread(core, team.workspaceId, team.owner, { readers: [team.owner] });
 
   // Issue Tokens: one to revoke, one server-admin Token with operations delegation to narrow, one to keep.
   const revokedToken = ok(
@@ -552,13 +537,30 @@ describe('whole-deployment restore preserves access endings', () => {
       users: 'auth/better-auth-native.ts (captured)',
       account: 'auth/better-auth-native.ts (reconciled)',
       openkit_access_tokens: 'auth/identity-tx.ts and auth/channel-token-tx.ts',
+      token_workspaces: 'auth/identity-tx.ts (Workspace scope of each access Token)',
       server_settings: 'auth/identity-tx.ts (default server admin token reconciled)',
       workspace_registry: 'workspace/data-root-restore-endings.ts (captured owner)',
       workspace_members: 'auth/membership-copy.ts (captured)',
       workspace_invitations: 'auth/membership-copy.ts (pending proofs revoked)',
       permission_decisions: 'policy/policy-storage.ts (captured Server Policy)',
+      policy_heads: 'policy/policy-revision-sql.ts (captured active revisions)',
+      policy_revisions: 'policy/policy-revision-sql.ts (verified content and provenance)',
+      policy_revision_groups: 'policy/policy-revision-sql.ts (captured groups)',
+      policy_revision_group_members:
+        'policy/policy-revision-sql.ts (captured membership of groups)',
+      policy_revision_statements: 'policy/policy-revision-sql.ts (captured statements)',
+      policy_revision_statement_subjects: 'policy/policy-revision-sql.ts (subjects)',
+      policy_revision_statement_actions: 'policy/policy-revision-sql.ts (actions)',
+      policy_revision_statement_resources: 'policy/policy-revision-sql.ts (resources)',
+      policy_revision_bindings: 'policy/policy-revision-sql.ts (bindings)',
+      policy_revision_permissions: 'policy/policy-revision-sql.ts (permissions)',
+      policy_revision_permission_values: 'policy/policy-revision-sql.ts (grant values)',
+      policy_revision_delegations: 'policy/policy-revision-sql.ts (delegations)',
+      policy_revision_agent_principals: 'policy/policy-revision-sql.ts (Agent principals)',
       mcp_tool_schema_snapshots:
         'capability/gateway-copy.ts (Workspace binding evidence, catalog tools disabled on restore)',
+      pending_requests: 'policy/policy-revision-kind.ts (Workspace approval evidence)',
+      control_workspaces: 'policy/policy-revision-kind.ts (target scope)',
       audit_events: 'audit-events.ts (captured Policy decisions and backup.restore)',
       nanohost_integration_identities: 'hosts/nanohost-transport-storage-ops.ts (reconciled)',
       nanohost_transport_tokens: 'hosts/nanohost-transport-storage-ops.ts (reconciled)',
@@ -575,6 +577,8 @@ describe('whole-deployment restore preserves access endings', () => {
       'policy/authority-evaluator.ts',
       'policy/admitted-document.ts',
       'policy/policy-storage.ts',
+      'policy/policy-revision-sql.ts',
+      'policy/policy-revision-kind.ts',
       'auth/channel-token-tx.ts',
       'hosts/nanohost-transport-storage-ops.ts',
     ];
@@ -652,6 +656,14 @@ describe('whole-deployment restore preserves access endings', () => {
       catalog: {
         status: 'invoked',
         ownerSymbol: 'disableCatalogToolsOnRestore',
+      },
+      'permission and audit history': {
+        status: 'invoked',
+        ownerSymbol: 'restorePolicyHistoryInTx',
+      },
+      'usage history': {
+        status: 'invoked',
+        ownerSymbol: 'restoreGatewayHistoryInTx',
       },
       'Vault history': {
         status: 'invoked',
@@ -893,17 +905,10 @@ describe('whole-deployment restore preserves access endings', () => {
           )
         ).status
       ).toBe(200);
-      const deletedWsConfig = parseJsonc(
-        await readFile(
-          join(dataRoot, 'workspaces', seeded.deletedWorkspaceId, 'config', 'workspace.jsonc'),
-          'utf8'
-        )
-      ) as {
-        workspace: {
-          policy?: { mediation?: { statements: Array<{ kind: string; effect?: string }> } };
-        };
-      };
-      const remainingStatements = deletedWsConfig.workspace.policy?.mediation?.statements ?? [];
+      const remainingStatements = activePolicy(dataRoot, {
+        kind: 'workspace',
+        workspaceId: seeded.deletedWorkspaceId,
+      }).document.statements;
       expect(remainingStatements.some((s) => s.kind === 'managed-boundary')).toBe(true);
       expect(remainingStatements.some((s) => s.kind === 'permission' && s.effect === 'allow')).toBe(
         true
@@ -997,6 +1002,9 @@ describe('whole-deployment restore preserves access endings', () => {
       ]),
     ]);
     await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, []);
+    const capturedPolicy = activePolicy(team.dataRoot, serverScope);
+    expect(capturedPolicy.origin).toBe('publication');
+    expect(capturedPolicy.document.statements).toEqual([]);
 
     // Capture the decided empty Policy and the disabled author's restriction together (A-POL-93).
     core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
@@ -1020,6 +1028,7 @@ describe('whole-deployment restore preserves access endings', () => {
     const admission = await readAdmittedPolicyRevisionsOffMain(team.dataRoot);
     await shutdownCoreStorageClient(team.dataRoot, { drain: true });
     expect(admission.policyWriteEffect).toBe('took-effect');
+    expect(activePolicy(team.dataRoot, serverScope)).toEqual(capturedPolicy);
 
     // The captured owner can use the Workspace and widen the restriction through the public flow.
     core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
@@ -1211,31 +1220,11 @@ describe('whole-deployment restore preserves access endings', () => {
       await coreA.stop();
     }
 
-    // Part B: Tampered unadmitted Server Policy in replaced refuses naming server-policy.
+    // A changed statement no longer agrees with the selected Server revision's digest.
     const unadmittedRoot = await copyRoot(seeded.afterBackupRoot);
-    await writeFile(
-      join(unadmittedRoot, 'config', 'server.jsonc'),
-      applyEdits(
-        await readFile(join(unadmittedRoot, 'config', 'server.jsonc'), 'utf8'),
-        modify(
-          await readFile(join(unadmittedRoot, 'config', 'server.jsonc'), 'utf8'),
-          ['policy', 'mediation'],
-          {
-            schemaVersion: 1,
-            statements: [
-              serverProhibitUserStatement(
-                'forged-unadmitted',
-                seeded.team.administrator.userId,
-                seeded.team.member.userId,
-                ['workspace.write']
-              ),
-            ],
-          },
-          { formattingOptions: { insertSpaces: true, tabSize: 2 } }
-        )
-      ),
-      'utf8'
-    );
+    damagePolicy(unadmittedRoot, serverScope, (update) => {
+      update('policy_revision_statements', "statement_id='forged-unadmitted'", 1);
+    });
     const refusedPolicy = await runRestoreCommand(
       '--backup-root',
       localBackup,
@@ -1244,9 +1233,9 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     expect(refusedPolicy.code).not.toBe(0);
     expect(refusedPolicy.output).toContain('server-policy');
-    expect(refusedPolicy.output).toMatch(/no admitted policy\.write decision/i);
+    expect(refusedPolicy.output).toContain('policy-revision-content-digest-mismatch');
 
-    // Only the unreadable Workspace needs acceptance. Current Core credential checks still apply.
+    // The unreadable Workspace also holds its Policy. Core credentials are still independently proved.
     const wsUnreadableRoot = await copyRoot(seeded.afterBackupRoot);
     const wsDbDir = join(wsUnreadableRoot, 'workspaces', seeded.team.workspaceId, 'db');
     for (const file of await readdir(wsDbDir)) {
@@ -1262,6 +1251,7 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     expect(refusedWs.code).not.toBe(0);
     expect(refusedWs.output).toContain(`workspace:${seeded.team.workspaceId}`);
+    expect(refusedWs.output).toContain(`workspace-policy:${seeded.team.workspaceId}`);
     expect(refusedWs.output).toMatch(/SQLite/i);
     expect(refusedWs.output).not.toContain('- core:');
 
@@ -1271,7 +1261,7 @@ describe('whole-deployment restore preserves access endings', () => {
       '--data-root',
       wsUnreadableRoot,
       '--allow-backup-access-for',
-      `workspace:${seeded.team.workspaceId}`
+      `workspace:${seeded.team.workspaceId},workspace-policy:${seeded.team.workspaceId}`
     );
     expect(acceptedWs.code, acceptedWs.output).toBe(0);
     const acceptedWsSummary = JSON.parse(acceptedWs.output) as { notices: string[] };
@@ -1687,9 +1677,8 @@ describe('whole-deployment restore preserves access endings', () => {
           )
         ).status
       ).toBe(200);
-      const restoredServerConfig = await readFile(
-        join(team.dataRoot, 'config', 'server.jsonc'),
-        'utf8'
+      const restoredServerConfig = JSON.stringify(
+        activePolicy(team.dataRoot, serverScope).document
       );
       expect(restoredServerConfig).not.toContain('prohibit-post-backup-user');
       expect(restoredServerConfig).not.toContain('usr_00000000-0000-7000-8000-000000000099');
@@ -1757,29 +1746,86 @@ function restoreTargetDigest(root: string) {
   return hash.digest('hex');
 }
 
-async function setWorkspaceMediation(root: string, document: unknown) {
-  const path = join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc');
-  const before = await readFile(path, 'utf8');
-  await writeFile(
-    path,
-    applyEdits(before, modify(before, ['workspace', 'policy', 'mediation'], document, {}))
-  );
+function workspaceScope() {
+  return { kind: 'workspace', workspaceId: seeded.team.workspaceId } as const;
 }
 
+type PolicyTable =
+  | 'policy_revisions'
+  | 'policy_revision_statements'
+  | 'policy_revision_statement_subjects'
+  | 'policy_revision_statement_resources'
+  | 'policy_revision_statement_actions'
+  | 'policy_revision_permissions';
+
+/** Inject damage only into the selected revision of a stopped, disposable copy. Restore its exact schema before inspection. */
+function damagePolicy(
+  root: string,
+  scope: RevisionScope,
+  damage: (
+    update: (table: PolicyTable, change: string, count: number, ...values: string[]) => void
+  ) => void
+) {
+  const { revisionId } = activePolicy(root, scope);
+  const db = new Database(policyDb(root, scope), { fileMustExist: true });
+  try {
+    db.transaction(() => {
+      damage((table, change, count, ...values) => {
+        const trigger = `${table}_no_update`;
+        const original = db
+          .prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
+          .pluck()
+          .get(trigger);
+        if (typeof original !== 'string') throw new Error('Missing Policy immutability trigger.');
+        db.exec(`DROP TRIGGER ${trigger}`);
+        const result = db
+          .prepare(`UPDATE ${table} SET ${change} WHERE revision_id=?`)
+          .run(...values, revisionId);
+        expect(result.changes).toBe(count);
+        db.exec(original);
+      });
+    })();
+  } finally {
+    db.close();
+  }
+}
+
+/** A later release can supply new control targets in a well-formed revision. Its digest must agree. */
 async function setServerControls(root: string, kind: string, ids: string[]) {
-  const path = join(root, 'config', 'server.jsonc');
-  const before = await readFile(path, 'utf8');
-  const author = seeded.team.administrator.userId;
-  const statements = ids.map((id, index) => {
-    const control = serverProhibitUserStatement(`control-${index}`, author, author, [
-      'workspace.configure',
-    ]);
-    if (kind === 'context-preset') control.effect = 'allow';
-    control.scope.resources[0]!.container = { owner: { kind: 'server' }, kind, id };
-    return control;
-  });
+  const { administrator, owner, member } = seeded.team;
+  const statements = ids.map((_, i) =>
+    serverProhibitUserStatement(
+      `control-${i}`,
+      administrator.userId,
+      i === 0 ? owner.userId : member.userId,
+      ['workspace.configure']
+    )
+  );
+  await installAdmittedServerPolicy(root, administrator.userId, statements);
+  const preset = kind === 'context-preset';
+  for (const [i, control] of statements.entries()) {
+    control.scope.subjects[0]!.id = administrator.userId;
+    if (preset) control.effect = 'allow';
+    control.scope.resources[0]!.container = { owner: { kind: 'server' }, kind, id: ids[i]! };
+  }
   const document = PolicyDocumentV1Schema.parse({ schemaVersion: 1, statements });
-  await writeFile(path, applyEdits(before, modify(before, ['policy', 'mediation'], document, {})));
+  damagePolicy(root, serverScope, (update) => {
+    update(
+      'policy_revision_statement_resources',
+      'container_kind=?, container_id=?',
+      ids.length,
+      kind,
+      ids[0]!
+    );
+    update(
+      'policy_revision_statement_subjects',
+      'principal_id=?',
+      ids.length,
+      administrator.userId
+    );
+    if (preset) update('policy_revision_permissions', "effect='allow'", ids.length);
+    update('policy_revisions', 'content_digest=?', 1, policyDigest(document));
+  });
 }
 
 async function setRequiredFeature(root: string, scope: string, feature: unknown) {
@@ -1795,49 +1841,23 @@ async function setRequiredFeature(root: string, scope: string, feature: unknown)
   );
 }
 
-async function putWorkspaceProhibition(root: string, withBoundary: boolean) {
-  const {
-    workspaceId,
-    owner: { userId },
-  } = seeded.team;
-  const owner = { kind: 'workspace', workspaceId };
-  const resources = [
-    { kind: 'container', container: { owner, kind: 'thread', id: allocateEntityId('th') } },
-  ];
-  const envelope = {
-    author: { kind: 'human', id: userId },
-    authority: { kind: 'human', userId },
-    authoredAt: '2026-12-26T00:00:00.000Z',
-    state: 'active',
-    lifetime: { anchor: { owner, kind: 'workspace', id: workspaceId } },
-  };
-  const boundary = {
-    ...envelope,
-    kind: 'managed-boundary',
-    id: 'private-thread',
-    scope: { subjects: [], actions: [], resources },
-  };
-  const prohibition = {
-    ...envelope,
-    kind: 'permission',
-    id: 'deny-thread',
-    effect: 'prohibit',
-    grant: { kind: 'ordinary' },
-    scope: { subjects: [{ kind: 'human', id: userId }], actions: ['thread.read'], resources },
-  };
-  const statements = [boundary, prohibition];
-  const config = {
-    schemaVersion: 1,
-    requiredFeatures: [WORKSPACE_RESOURCE_POLICY_FEATURE],
-    workspace: { name: 'Private', policy: { mediation: { schemaVersion: 1, statements } } },
-  };
-  WorkspaceConfigSchema.parse(config);
-  prohibition.scope.actions = ['future.operation'];
-  if (!withBoundary) statements.shift();
-  await writeFile(
-    join(root, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
-    JSON.stringify(config)
-  );
+function putWorkspaceProhibition(root: string, withBoundary: boolean) {
+  const scope = workspaceScope();
+  const active = activePolicy(root, scope);
+  expect(active.document.statements.map((row) => row.kind)).toEqual([
+    'managed-boundary',
+    'permission',
+  ]);
+  damagePolicy(root, scope, (update) => {
+    update('policy_revision_permissions', "effect='prohibit'", 1);
+    update('policy_revision_statement_actions', "action_name='future.operation'", 1);
+    if (!withBoundary)
+      update(
+        'policy_revision_statements',
+        "state=CASE WHEN kind='managed-boundary' THEN 'inactive' ELSE state END",
+        2
+      );
+  });
 }
 
 describe('restore inspection at the command boundary', () => {
@@ -1874,7 +1894,6 @@ describe('restore inspection at the command boundary', () => {
     'reports %s failure before publication with or without prior acceptance',
     async (site, reason) => {
       const root = await copyRoot(seeded.afterBackupRoot);
-      await setWorkspaceMediation(root, { schemaVersion: 1, statements: [] });
       const core = coreDbPath(root);
       if (site === 'mixed') await writeFile(core, 'not a database');
       const before = restoreTargetDigest(root);
@@ -1894,6 +1913,11 @@ describe('restore inspection at the command boundary', () => {
       const { pragma, prepare, close } = Database.prototype;
       try {
         vi.mocked(readCanonicalTextFileAsync).mockImplementation((path, ...args) => {
+          if (
+            site === 'mixed' &&
+            path === join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc')
+          )
+            fail();
           if (
             ['source', 'denied', 'permission', 'vanished'].includes(site) &&
             path === join(root, 'config', 'server.jsonc')
@@ -1942,10 +1966,17 @@ describe('restore inspection at the command boundary', () => {
           if (this.name === privateFile && site === 'close') fail();
           return result;
         });
-        if (site === 'server')
-          vi.spyOn(PolicyDocumentV1Schema, 'safeParse').mockImplementation(fail);
-        if (site === 'workspace' || site === 'mixed')
-          vi.spyOn(WorkspacePolicyDocumentSchema, 'safeParse').mockImplementation(fail);
+        if (site === 'server' || site === 'workspace') {
+          const read = revisions.readPolicyRevisionInTx;
+          vi.spyOn(revisions, 'readPolicyRevisionInTx').mockImplementation((tx, scope, id) => {
+            if (
+              scope.kind === site &&
+              (scope.kind === 'server' || scope.workspaceId === seeded.team.workspaceId)
+            )
+              fail();
+            return read(tx, scope, id);
+          });
+        }
         for (const accepted of [undefined, await allOwners()]) {
           const write = vi.fn();
           const message = await runDataRootRestoreCli(restoreArgs(root, accepted), write).then(
@@ -1999,7 +2030,7 @@ describe('restore inspection at the command boundary', () => {
 
   it('refuses an unavailable Workspace operation even with prior acceptance', async () => {
     const root = await copyRoot(seeded.afterBackupRoot);
-    await putWorkspaceProhibition(root, true);
+    putWorkspaceProhibition(root, true);
     await expectInspectionStop(
       root,
       `workspace-policy:${seeded.team.workspaceId}`,
@@ -2021,25 +2052,30 @@ describe('restore inspection at the command boundary', () => {
         } finally {
           db.close();
         }
+      } else if (kind.endsWith('-policy')) {
+        // A future extension version is valid SQLite but unreadable to this release.
+        damagePolicy(root, workspace ? workspaceScope() : serverScope, (update) => {
+          update('policy_revisions', 'extensions_json=?', 1, JSON.stringify({ schemaVersion: 42 }));
+        });
       } else {
         const path = workspace
           ? join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc')
           : join(root, 'config', 'server.jsonc');
         const before = await readFile(path, 'utf8');
-        const key = kind.endsWith('-policy')
-          ? [...(workspace ? ['workspace'] : []), 'policy', 'mediation']
-          : [];
-        await writeFile(
-          path,
-          applyEdits(before, modify(before, [...key, 'schemaVersion'], 42, {}))
-        );
+        await writeFile(path, applyEdits(before, modify(before, ['schemaVersion'], 42, {})));
       }
       const owner = workspace
         ? `workspace-policy:${seeded.team.workspaceId}`
         : kind === 'record'
           ? await allOwners()
           : 'server-policy';
-      await expectInspectionStop(root, owner, 'Use the release of the deployment being replaced');
+      await expectInspectionStop(
+        root,
+        owner,
+        kind.endsWith('-policy')
+          ? 'Policy uses a newer or unsupported format'
+          : 'Use the release of the deployment being replaced'
+      );
     }
   );
 
@@ -2060,19 +2096,14 @@ describe('restore inspection at the command boundary', () => {
     async (scope) => {
       const root = await copyRoot(seeded.afterBackupRoot);
       const feature = 'example.extension.v2';
-      const policy = {
-        schemaVersion: 1,
-        statements: [{ id: 'new-form', kind: 'future-restriction' }],
-      };
-      if (scope === 'workspace') await setWorkspaceMediation(root, policy);
-      else {
-        const path = join(root, 'config', 'server.jsonc');
-        const before = await readFile(path, 'utf8');
-        await writeFile(
-          path,
-          applyEdits(before, modify(before, ['policy', 'mediation'], policy, {}))
+      damagePolicy(root, scope === 'workspace' ? workspaceScope() : serverScope, (update) => {
+        update(
+          'policy_revisions',
+          'extensions_json=?',
+          1,
+          JSON.stringify({ schemaVersion: 1, kind: 'future-restriction' })
         );
-      }
+      });
       await setRequiredFeature(root, scope, feature);
       await expectInspectionStop(
         root,
@@ -2152,28 +2183,28 @@ describe('restore inspection at the command boundary', () => {
     } else if (kind === 'sidecar') await mkdir(`${coreDbPath(root)}-journal`);
     else if (kind === 'server-feature') await setRequiredFeature(root, 'server', 42);
     else if (kind === 'workspace-feature') await setRequiredFeature(root, 'workspace', 42);
-    else if (kind === 'workspace-no-boundary') await putWorkspaceProhibition(root, false);
+    else if (kind === 'workspace-no-boundary') putWorkspaceProhibition(root, false);
     else if (kind === 'server-missing-version') {
       const path = join(root, 'config', 'server.jsonc');
       const before = await readFile(path, 'utf8');
       await writeFile(path, applyEdits(before, modify(before, ['schemaVersion'], undefined, {})));
     } else if (kind === 'workspace-owner') {
-      const path = join(
-        seeded.backupRoot,
-        'workspaces',
-        seeded.deletedWorkspaceId,
-        'config',
-        'workspace.jsonc'
-      );
-      const config = await readFile(path, 'utf8');
-      const document = WorkspacePolicyDocumentSchema.parse(
-        parseJsonc(config).workspace.policy.mediation
-      );
+      const other = seeded.deletedWorkspaceId;
+      const { document } = activePolicy(await copyRoot(seeded.backupRoot), {
+        kind: 'workspace',
+        workspaceId: other,
+      });
       expect(document.statements.length).toBeGreaterThan(0);
-      await writeFile(
-        join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc'),
-        config
-      );
+      damagePolicy(root, workspaceScope(), (update) => {
+        update(
+          'policy_revision_statements',
+          'lifetime_anchor_owner_id=?, lifetime_anchor_id=?',
+          2,
+          other,
+          other
+        );
+        update('policy_revision_statement_resources', 'container_owner_id=?', 2, other);
+      });
     } else if (kind === 'workspace-syntax')
       await writeFile(
         join(root, 'workspaces', seeded.team.workspaceId, 'config', 'workspace.jsonc'),
@@ -2184,7 +2215,9 @@ describe('restore inspection at the command boundary', () => {
     else if (kind === 'server-shape')
       await writeFile(join(root, 'config', 'server.jsonc'), '{"policy":false}');
     else if (kind === 'workspace')
-      await setWorkspaceMediation(root, { schemaVersion: 1, statements: [{}] });
+      damagePolicy(root, workspaceScope(), (update) => {
+        update('policy_revision_statement_actions', 'item_ordinal=9', 1);
+      });
     else if (kind === 'server') await writeFile(join(root, 'config', 'server.jsonc'), '{');
     else {
       const db = new Database(coreDbPath(root));
@@ -2193,18 +2226,25 @@ describe('restore inspection at the command boundary', () => {
         else if (kind === 'version')
           db.prepare('UPDATE openkit_access_tokens SET schema_version=0').run();
         else if (kind === 'decision')
-          db.prepare(
-            "UPDATE permission_decisions SET resource_summary_json='{' WHERE action='workspace.configure' AND json_extract(context_summary_json,'$.operation')='policy.write'"
-          ).run();
+          expect(
+            db
+              .prepare(
+                `UPDATE permission_decisions SET resource_summary_json='{' WHERE decision_id=(
+              SELECT r.decision_id FROM policy_heads h JOIN policy_revisions r ON r.revision_id=h.revision_id
+              WHERE h.scope_kind='server' AND h.scope_id='server'
+            )`
+              )
+              .run().changes
+          ).toBe(1);
         else if (kind.startsWith('channel-')) {
           const owner = seeded.team.administrator.userId;
           const id = 'channel-fixture';
           const channel = { id: 'fixture', ends: `sha256:${'0'.repeat(64)}` };
           db.prepare(
             `INSERT INTO openkit_access_tokens
-             (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at,
+             (token_id, token_hash, owner_user_id, scope, status, issued_at,
               expires_at, revoked_at, issuer_ref_json, principal_ref_json)
-             VALUES (?, 'fixture', ?, ?, '[]', 'active', '2026-12-26T00:00:00Z', ?, ?, ?, ?)`
+             VALUES (?, 'fixture', ?, ?, 'active', '2026-12-26T00:00:00Z', ?, ?, ?, ?)`
           ).run(
             id,
             owner,
@@ -2214,7 +2254,18 @@ describe('restore inspection at the command boundary', () => {
             JSON.stringify({ kind: 'user', id: owner }),
             JSON.stringify({ kind: 'integration', id, channel })
           );
-        } else db.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = '{'").run();
+        } else {
+          // A server-admin Token cannot have a Workspace binding.
+          expect(
+            db
+              .prepare(
+                `INSERT INTO token_workspaces (token_id, workspace_id)
+                 SELECT token_id, ? FROM openkit_access_tokens
+                 WHERE token_id = ? AND scope = 'server-admin'`
+              )
+              .run(seeded.team.workspaceId, seeded.narrowedAdminTokenId).changes
+          ).toBe(1);
+        }
       } finally {
         db.close();
       }

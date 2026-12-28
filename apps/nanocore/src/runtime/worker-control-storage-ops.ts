@@ -8,10 +8,14 @@ import {
 import { z } from 'zod';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
+  ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
   StorageOperationRefusalError,
+  type StorageWriteContext,
+  type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { RECEIPT_PRUNE_BATCH_LIMIT } from '../storage/receipt-pruning.js';
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
 import { WorkerRouteBindingV1Schema } from './worker-backend-session-storage-ops.js';
@@ -225,6 +229,151 @@ function hasAcceptedFinalInTx(
       packageSnapshotId
     ) !== undefined
   );
+}
+
+/**
+ * Returns true when the owning session's physical epoch is already superseded and fenced in H,
+ * preventing any late event from a closed epoch from becoming a fresh effect even after pruning
+ * (S3 §4.5, §5.2).
+ */
+export function isLaunchEpochClosedAndFencedInTx(
+  readTx: {
+    get<Row = unknown>(sql: string, ...params: readonly unknown[]): Row | undefined;
+  },
+  launchId: string,
+  packageSnapshotId: string
+): boolean {
+  return (
+    readTx.get<{ readonly present: number }>(
+      `SELECT 1 AS present
+       FROM worker_backend_sessions s
+       JOIN nanohost_physical_epochs e
+         ON e.deployment_id = s.deployment_id
+        AND e.runtime_target_id = s.runtime_target_id
+        AND e.physical_epoch = s.origin_physical_epoch
+       WHERE s.launch_id = ?
+         AND s.package_snapshot_id = ?
+         AND e.fenced_by_epoch IS NOT NULL
+         AND e.fence_proof_ref IS NOT NULL
+       LIMIT 1`,
+      launchId,
+      packageSnapshotId
+    ) !== undefined
+  );
+}
+
+/** Result of one bounded H settled-control pruning pass (S3 §4.5). */
+export interface SettledWorkerControlPruneResult {
+  readonly prunedLaunches: readonly {
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+  }[];
+  readonly prunedHarnessInstanceIds: readonly string[];
+}
+
+/**
+ * Prunes terminal `worker_control_records`, `worker_control_sequence_fingerprints`, and disposed
+ * `harness_instance_records` in H ONLY after ALL S3 §4.5 invariants hold:
+ * - superseding epoch with retained fencing watermark (`fenced_by_epoch` + `fence_proof_ref`),
+ * - completed release / cleaned physical session & stopped clean Sandbox,
+ * - zero live `harness_handles` and zero non-disposed `sandbox_participants`,
+ * - accepted `final_status` (no unsettled evidence or active replay dependency).
+ *
+ * Epoch closure alone is never sufficient.
+ */
+export function pruneSettledWorkerControlStateInTx(
+  tx: StorageWriteTx,
+  limit: number = RECEIPT_PRUNE_BATCH_LIMIT
+): SettledWorkerControlPruneResult {
+  if (limit <= 0) return { prunedLaunches: [], prunedHarnessInstanceIds: [] };
+
+  const eligibleLaunches = tx.all<{
+    readonly launchId: string;
+    readonly packageSnapshotId: string;
+  }>(
+    `SELECT DISTINCT w.launch_id AS launchId, w.package_snapshot_id AS packageSnapshotId
+     FROM worker_control_records w
+     JOIN worker_backend_sessions s
+       ON s.launch_id = w.launch_id
+      AND s.package_snapshot_id = w.package_snapshot_id
+     JOIN nanohost_physical_epochs e
+       ON e.deployment_id = s.deployment_id
+      AND e.runtime_target_id = s.runtime_target_id
+      AND e.physical_epoch = s.origin_physical_epoch
+     WHERE w.operation = 'final_status'
+       AND s.runtime_target_id IS NOT NULL
+       AND s.physical_cleaned_at IS NOT NULL
+       AND s.workspace_handoff_state IN ('completed', 'none', 'cleaned', 'not_required')
+       AND e.fenced_by_epoch IS NOT NULL
+       AND e.fence_proof_ref IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM harness_handles h
+         WHERE h.launch_id = w.launch_id
+           AND h.cleanup_state <> 'cleaned'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM sandbox_participants p
+         WHERE p.original_launch_ref = w.launch_id
+           AND p.state <> 'disposed'
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM sandbox_runtime_records sr
+         WHERE sr.sandbox_binding_ref = s.sandbox_binding_ref
+           AND (sr.lifecycle_state <> 'stopped' OR sr.cleanup_state <> 'clean')
+       )
+     ORDER BY w.launch_id ASC, w.package_snapshot_id ASC
+     LIMIT ?`,
+    limit
+  );
+
+  for (const { launchId, packageSnapshotId } of eligibleLaunches) {
+    tx.run(
+      `DELETE FROM worker_control_records
+       WHERE launch_id = ? AND package_snapshot_id = ?`,
+      launchId,
+      packageSnapshotId
+    );
+    tx.run(
+      `DELETE FROM worker_control_sequence_fingerprints
+       WHERE launch_id = ? AND package_snapshot_id = ?`,
+      launchId,
+      packageSnapshotId
+    );
+  }
+
+  const eligibleHarnesses = tx.all<{ readonly harnessInstanceId: string }>(
+    `SELECT hi.harness_instance_id AS harnessInstanceId
+     FROM harness_instance_records hi
+     JOIN sandbox_runtime_records sr
+       ON sr.sandbox_runtime_id = hi.sandbox_runtime_id
+     JOIN nanohost_physical_epochs e
+       ON e.runtime_target_id = sr.runtime_target_id
+      AND e.physical_epoch = sr.origin_physical_epoch
+     WHERE hi.lifecycle_state IN ('disposed', 'stopped')
+       AND hi.open_session_count = 0
+       AND hi.active_turn_count = 0
+       AND sr.lifecycle_state = 'stopped'
+       AND sr.cleanup_state = 'clean'
+       AND e.fenced_by_epoch IS NOT NULL
+       AND e.fence_proof_ref IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM harness_handles h
+         WHERE h.harness_instance_id = hi.harness_instance_id
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM sandbox_participants p
+         WHERE p.harness_instance_id = hi.harness_instance_id
+           AND p.state <> 'disposed'
+       )
+     ORDER BY hi.harness_instance_id ASC
+     LIMIT ?`,
+    limit
+  );
+
+  return {
+    prunedLaunches: eligibleLaunches,
+    prunedHarnessInstanceIds: eligibleHarnesses.map((row) => row.harnessInstanceId),
+  };
 }
 
 function readExistingFingerprintInTx(
@@ -480,7 +629,10 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
         if (hasAcceptedFinalInTx(ctx.readTx, launchId, packageSnapshotId)) {
           return { answerKey: key, status: 'conflict', code: 'final_status_conflict' };
         }
-        if (input.replayOnly) {
+        if (
+          input.replayOnly ||
+          isLaunchEpochClosedAndFencedInTx(ctx.readTx, launchId, packageSnapshotId)
+        ) {
           return { answerKey: key, status: 'lease_not_live' };
         }
         const nextExpected = nextExpectedForStream(
@@ -637,7 +789,11 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
       if (input.sequence < nextExpected) {
         return { answerKey: key, status: 'stale', code: 'worker_control_sequence_stale' };
       }
-      if (input.replayOnly || hasAcceptedFinalInTx(ctx.readTx, launchId, packageSnapshotId)) {
+      if (
+        input.replayOnly ||
+        hasAcceptedFinalInTx(ctx.readTx, launchId, packageSnapshotId) ||
+        isLaunchEpochClosedAndFencedInTx(ctx.readTx, launchId, packageSnapshotId)
+      ) {
         return { answerKey: key, status: 'lease_not_live' };
       }
       const env = writeRetainedV1(JSON.parse(input.recordJson));
@@ -840,6 +996,29 @@ export const workerControlStorageOperations = defineOwnerStorageOperations('Exec
         )
         .map(({ line }) => line)
         .join('\n'),
+  },
+
+  pruneSettled: {
+    kind: 'write',
+    op: 'execution.worker-control.prune-settled',
+    families: ['nanohost'],
+    validateInput: (payload: unknown) => {
+      const raw = (payload ?? {}) as { caller?: unknown; limit?: unknown };
+      const limit =
+        raw.limit === undefined
+          ? RECEIPT_PRUNE_BATCH_LIMIT
+          : z.number().int().positive().parse(raw.limit);
+      return { caller: parseStorageCaller(raw.caller), limit };
+    },
+    bindSubject: () => 'nanohost',
+    authorize: authorizeCoreOnly,
+    receipt: { mode: 'none' },
+    answer: ANSWERS_NO_RECORD,
+    validateOutput: (value: unknown) => value as SettledWorkerControlPruneResult,
+    handler: (
+      ctx: StorageWriteContext,
+      input: { readonly caller: StorageCaller; readonly limit: number }
+    ): SettledWorkerControlPruneResult => pruneSettledWorkerControlStateInTx(ctx.tx, input.limit),
   },
 });
 

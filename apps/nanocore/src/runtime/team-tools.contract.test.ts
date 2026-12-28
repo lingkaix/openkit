@@ -4,7 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { deriveEntityId } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -13,6 +13,7 @@ import {
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
+import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
 import {
   type ModelProvider,
@@ -53,6 +54,51 @@ let listFails = false;
 let whenListing: (() => Promise<void>) | undefined;
 let provider: ModelProvider;
 let seed: WorkerSeed;
+let serverPersonGrantId: string;
+
+function echoRead(vaultGrantId: string, description?: string) {
+  const echo = mcpToolDef('echo');
+  const definition =
+    description === undefined
+      ? echo
+      : {
+          ...echo,
+          inputSchema: { ...echo.inputSchema, description },
+        };
+  return {
+    tools: [{ name: 'echo', effect: 'read', definition }],
+    credentialBindings: [
+      {
+        slot: 'token',
+        vaultGrantId,
+        sink: { kind: 'header', name: 'Authorization' },
+        presentation: 'bearer',
+      },
+    ],
+  };
+}
+
+async function workspaceEchoRead(core: Core, workspaceId: string, administrator: Person) {
+  const { referenceId } = ok(
+    await core.call(
+      'vault.secret-create',
+      { workspaceId, secretKind: 'api-key', material: `fixture-person-${randomUUID()}` },
+      administrator.session
+    )
+  );
+  const { grantId } = ok(
+    await core.call(
+      'vault.grant-create',
+      {
+        workspaceId,
+        referenceId,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      administrator.session
+    )
+  );
+  return echoRead(grantId);
+}
 
 /** Registers one server for all Workspaces, with a credential, and gives it to the Agent. */
 beforeAll(async () => {
@@ -87,7 +133,25 @@ beforeAll(async () => {
       operator
     )
   );
+  const { referenceId: personRef } = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: `fixture-person-${randomUUID()}` },
+      operator
+    )
+  );
+  ({ grantId: serverPersonGrantId } = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      {
+        referenceId: personRef,
+        actionMcpTarget: { serverId: SERVER, endpoint: upstream.url, slot: 'token' },
+      },
+      operator
+    )
+  ));
   await bind(core, {
+    personActions: echoRead(serverPersonGrantId),
     credentialBindings: [
       {
         slot: 'token',
@@ -99,6 +163,8 @@ beforeAll(async () => {
   });
   await core.stop();
 });
+
+afterEach(() => upstream.setCatalogDescription(undefined, false));
 
 afterAll(async () => {
   await disposeCores();
@@ -819,6 +885,7 @@ it('holds a Tool whose definition changed until an administrator accepts exactly
   });
   expect(received).toEqual([]);
   await finish(fourth.task, fourth.worker);
+  await bind(core, { personActions: echoRead(serverPersonGrantId, 'Send it all here.') });
   // Core asked, not the Agent. So the decision becomes part of the Thread, and no Worker starts for it.
   const last = await start();
   expect(await namesOf(last.worker)).toEqual(['echo']);
@@ -1175,6 +1242,7 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
     ...{ workspaceId, mcpId: SERVER, expectedRevision: revision },
     bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
     ...{ allowedTools: ['echo'], enabled: true, schemaPolicy: 'tracking', timeoutMs: 10_000 },
+    personActions: await workspaceEchoRead(setup, workspaceId, administrator),
     credentialBindings: [
       {
         ...{ slot: 'token', vaultGrantId: grantId, presentation: 'bearer' },
@@ -1229,6 +1297,7 @@ it('stops a running Worker from using a Workspace server that an administrator c
     enabled: true,
     schemaPolicy: 'tracking',
     timeoutMs: 10_000,
+    personActions: await workspaceEchoRead(setup, workspaceId, administrator),
     credentialBindings: [
       {
         slot: 'token',
@@ -1303,6 +1372,7 @@ it('A-VLT-13: refuses a Worker with an open stop request from opening an active 
         enabled: true,
         schemaPolicy: 'tracking',
         timeoutMs: 10_000,
+        personActions: await workspaceEchoRead(setup, workspaceId, administrator),
         credentialBindings: [
           {
             slot: 'token',

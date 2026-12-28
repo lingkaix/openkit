@@ -18,6 +18,7 @@ import {
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
 import { PolicyInterception } from '../policy/interception.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { vaultStorageBundles } from '../storage-operations/vault.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
@@ -37,6 +38,7 @@ import {
   sealWorkspaceVaultOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { controlStoreFor } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import {
@@ -46,7 +48,7 @@ import {
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const openDbs: Array<{ close(): void }> = [];
@@ -140,6 +142,12 @@ async function setupVaultFixture(): Promise<{
        ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
     )
     .run(workspaceId, ownerUserId, nowIso, nowIso, nowIso);
+  controlStoreFor(coreDb.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
+  controlStoreFor(wsSqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+  );
   const workspaceDb = bindWorkspaceSqlite(wsSqlite, dataRoot, workspaceId);
 
   const localActor: Actor = { kind: 'local', userId: ownerUserId };
@@ -148,7 +156,12 @@ async function setupVaultFixture(): Promise<{
     modelRole: null,
     actor: localActor,
     actorRef: { kind: 'user', id: ownerUserId },
-    caller: { kind: 'user', userId: ownerUserId, isDeploymentAdministrator: true },
+    caller: {
+      kind: 'user',
+      userId: ownerUserId,
+      isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
+    },
     scope: { kind: 'workspace', workspaceId },
   };
   const unlockState = createVaultUnlockState({
@@ -411,9 +424,12 @@ describe('Vault rows only the storage owner can arrange', () => {
     });
     const insert = coreDb.sqlite.prepare(
       `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, workspace_ids_json, status,
+           token_id, token_hash, owner_user_id, scope, status,
            issued_at, expires_at, run_subject_json
-         ) VALUES (?, ?, ?, 'workspace', ?, 'active', ?, ?, ?)`
+         ) VALUES (?, ?, ?, 'workspace', 'active', ?, ?, ?)`
+    );
+    const insertBinding = coreDb.sqlite.prepare(
+      'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)'
     );
     const otherGrant = allocateEntityId('tok');
     const otherWorkspace = allocateEntityId('tok');
@@ -426,11 +442,11 @@ describe('Vault rows only the storage owner can arrange', () => {
         id,
         `sha256:${digit.repeat(64)}`,
         ownerUserId,
-        JSON.stringify([subject.lineage.workspaceId]),
         now,
         new Date(Date.now() + 3600_000).toISOString(),
         JSON.stringify(subject)
       );
+      insertBinding.run(id, subject.lineage.workspaceId);
     }
     const revokedAt = coreDb.sqlite
       .prepare('SELECT revoked_at FROM openkit_access_tokens WHERE token_id = ?')
@@ -981,6 +997,7 @@ describe('Vault rows only the storage owner can arrange', () => {
         kind: 'user',
         userId: actor.userId,
         isDeploymentAdministrator: isAdministrator,
+        closed: EMPTY_CLOSED_THREADS,
       },
       scope: { kind: 'workspace', workspaceId },
     });
@@ -1090,7 +1107,8 @@ describe('Vault rows only the storage owner can arrange', () => {
     expect(issued).toHaveLength(1);
   });
   it('allocates genuine UUIDv7 grant IDs via receipt.allocatedIdField and rejects expired-receipt replays on prior effect (round 2 A3)', async () => {
-    const { dataRoot, coreDb, localActor, context, unlockState } = await setupVaultFixture();
+    const { dataRoot, coreDb, workspaceDb, localActor, context, unlockState } =
+      await setupVaultFixture();
     const serverMcpOps = createServerMcpVaultOperationImplementations({
       dataRoot,
       vaultUnlockState: unlockState,
@@ -1177,11 +1195,26 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(replayedNarrow.grant.grantId).toBe(narrowed.grant.grantId);
 
         // Expiring the receipt (exact 7-day default TTL window in the past) refuses 409 recovery_required via subject/audit prior-effect check.
-        coreDb.sqlite
-          .prepare(
-            "UPDATE idempotency_requests SET created_at = '2000-01-01T00:00:00.000Z', expires_at = '2000-01-08T00:00:00.000Z' WHERE request_id = ?"
-          )
-          .run(requestId);
+        // Release both arrangement handles before the worker checks for a clean close.
+        for (const handle of [workspaceDb.sqlite, coreDb.sqlite]) {
+          handle.close();
+          const index = openDbs.indexOf(handle);
+          if (index !== -1) openDbs.splice(index, 1);
+        }
+        await shutdownCoreStorageClient(dataRoot, { drain: true });
+        const stopped = openCoreDb(dataRoot);
+        try {
+          const expired = stopped.sqlite
+            .prepare(
+              "UPDATE idempotency_requests SET created_at = '2000-01-01T00:00:00.000Z', expires_at = '2000-01-08T00:00:00.000Z' WHERE request_id = ? RETURNING request_id, expires_at"
+            )
+            .all(requestId);
+          expect(expired).toEqual([
+            { request_id: requestId, expires_at: '2000-01-08T00:00:00.000Z' },
+          ]);
+        } finally {
+          stopped.sqlite.close();
+        }
         await expect(
           serverMcpOps['vault.server-mcp-grant-create'](
             { referenceId: refA.referenceId, destination, requestId },
