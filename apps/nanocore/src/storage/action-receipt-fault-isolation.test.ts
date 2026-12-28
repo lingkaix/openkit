@@ -60,6 +60,39 @@ describe('external Action receipt reader fault isolation', () => {
     ).toThrow();
   });
 
+  it('excludes unverified destination evidence on full and omitted result exports', () => {
+    for (const output of [
+      { result: null },
+      { resultOmitted: true, resultOmittedReason: 'result_too_large' },
+    ]) {
+      for (const destinationObservation of ['http-202-accepted', null, { status: 202 }]) {
+        const receipt = {
+          actorRef: { kind: 'user', id: allocateEntityId('usr') },
+          argumentsDigest: `sha256:${sha256CanonicalJson({})}`,
+          targetKey: {
+            origin: 'connector',
+            scope: { kind: 'server' },
+            entryId: 'orders',
+            actionId: 'submit',
+            version: `sha256:${'a'.repeat(64)}`,
+            bindingRevision: 1,
+          },
+          ...output,
+        };
+        const unverified = { ...receipt, destinationObservation };
+        expect(() => validateActionReceiptExtension(unverified, 'write')).toThrow();
+        expect(validateActionReceiptExtension(unverified, 'read')).toEqual(receipt);
+        const row = stripActionReceiptResultFromRow({
+          extensions_json: JSON.stringify({ [ACTION_RECEIPT_EXTENSION_KEY]: unverified }),
+        });
+        const exported = JSON.parse(row.extensions_json)[ACTION_RECEIPT_EXTENSION_KEY];
+        expect(exported).not.toHaveProperty('destinationObservation');
+        expect(exported).not.toHaveProperty('result');
+        expect(exported.targetKey).toEqual(receipt.targetKey);
+      }
+    }
+  });
+
   it('distinguishes complete binding proof from legacy MCP and damaged connector receipts', () => {
     const base = {
       actorRef: { kind: 'user', id: allocateEntityId('usr') },

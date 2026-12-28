@@ -45,6 +45,7 @@ import {
   stageServerMcpVersionOffMain,
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
+import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   type AdmittedOperationContext,
   type FamilyImplementations,
@@ -62,6 +63,7 @@ import {
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
 import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
+import { checkWorkerConnectors } from '../runtime/worker-supply.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -94,6 +96,7 @@ export interface ServerMcpOperationDependencies {
   readonly dataRoot?: string | undefined;
   readonly coreDb?: AuthorityDataRoot | undefined;
   readonly vaultUnlockState?: VaultUnlockState | undefined;
+  readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'>;
   readonly closeServerMcpSessions?:
     | ((workspaceId?: string, serverId?: string) => Promise<void>)
     | undefined;
@@ -314,9 +317,6 @@ export function createServerMcpOperationImplementations(
       }
       return value;
     } catch (error) {
-      if (error instanceof DeploymentAdminRequiredError) {
-        throw new OperationError('deployment_admin_required', error.message, 403, { cause: error });
-      }
       fail(error);
     }
   };
@@ -369,7 +369,7 @@ export function createServerMcpOperationImplementations(
           }
         }
       }
-    );
+    ).catch(fail);
     return dataRoot;
   }
 
@@ -435,6 +435,38 @@ export function createServerMcpOperationImplementations(
       return {
         revision: catalog.revision,
         entries: (catalog.connectors?.entries ?? []).filter((entry) => !entry.removed),
+      };
+    },
+    'administration.connector-worker-check': async ({ workspaceId, agentId }, context) => {
+      const target = { catalogScope: { kind: 'workspace' as const, workspaceId } };
+      const dataRoot = await checkConnector(target, context, false);
+      const active = () => {
+        const agents = dependencies.runtimeConfig
+          ?.current()
+          .agentManifests.filter((agent) => agent.id === agentId);
+        if (!agents || agents.length !== 1 || !agents[0])
+          throw new OperationError('not_found', 'Agent setup is unavailable.', 404);
+        return agents[0];
+      };
+      const agent = active();
+      const checked = await checkWorkerConnectors(
+        dataRoot,
+        workspaceId,
+        agent.connectors ?? [],
+        dependencies.vaultUnlockState,
+        context.signal
+      );
+      await checkConnector(target, context, false);
+      if (active() !== agent)
+        throw new OperationError(
+          'configuration_changed',
+          'Agent setup changed. Check it again.',
+          409
+        );
+      return {
+        workspaceId,
+        agentId,
+        selections: checked.map(({ entryId, pin }) => ({ entryId, usable: pin !== null })),
       };
     },
     'administration.connector-inspect': inspect,
@@ -779,6 +811,9 @@ export function createServerMcpOperationImplementations(
 
 /** Never publish backend messages, which can contain material or credential-bearing endpoints. */
 function fail(error: unknown): never {
+  if (error instanceof DeploymentAdminRequiredError) {
+    throw new OperationError('deployment_admin_required', error.message, 403, { cause: error });
+  }
   if (error instanceof OperationError) {
     if (error.code === 'catalog_not_found') {
       throw new OperationError('not_found', 'Server MCP entry not found.', 404, { cause: error });

@@ -4379,6 +4379,14 @@ export const OPERATION_METADATA = deepFreeze({
     usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
   },
+  'administration.connector-worker-check': {
+    binding: 'json',
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    mutating: false,
+    policyOperation: 'workspace.read',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
+  },
   'administration.connector-inspect': {
     binding: 'json',
     scope: {

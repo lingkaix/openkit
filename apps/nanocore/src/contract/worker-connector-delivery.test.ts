@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok } from '../test-support/core-process.js';
+import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -136,18 +136,24 @@ afterAll(async () => {
   }
 });
 
-async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary') {
+async function launch(
+  mode: 'ordinary' | 'protected' | 'scheduled' | 'direct' = 'ordinary',
+  starter = seed.team.owner
+) {
   const secure = mode === 'protected';
   const authentication = secure
     ? { kind: 'header', headerName: 'Authorization', scheme: 'bearer' }
     : publicOrders.authentication;
   const declaration = { ...publicOrders, authentication };
   const { workspaceId, administrator, owner } = seed.team;
+  let agentId: string | undefined;
   const { core, host } = await openWorkers(
     seed,
     async (root) => {
+      if (mode === 'direct') await arrangePolicy(root, administrator.userId, []);
       const path = join(root, 'config', 'agents', 'codex.agent.jsonc');
       const agent = JSON.parse(await readFile(path, 'utf8'));
+      agentId = agent.id;
       agent.connectors = [entryId];
       agent.requiredFeatures = [...(agent.requiredFeatures ?? []), 'openkit.agent-connectors.v1'];
       await writeFile(path, JSON.stringify(agent));
@@ -302,10 +308,10 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
       ? await firstRun(
           core,
           workspaceId,
-          owner,
-          await scheduleWork(core, workspaceId, owner, new Date(Date.now() + 1000).toISOString())
+          starter,
+          await scheduleWork(core, workspaceId, starter, new Date(Date.now() + 1000).toISOString())
         )
-      : await startTask(core, workspaceId, owner);
+      : await startTask(core, workspaceId, starter);
   const turn = await workerTurn(host, task);
   const server = 'openkit-generative';
   accepted(await turn.tools(server));
@@ -375,7 +381,31 @@ async function launch(mode: 'ordinary' | 'protected' | 'scheduled' = 'ordinary')
       await endOfTask(core, host, fresh, owner);
     }
   };
-  return { ask, decide, finish, select, target, invoke, core, asks, credential, freshDescription };
+  const checkCurrent = async (usable: boolean) => {
+    const input = { workspaceId, agentId };
+    expect(
+      ok(await core.call('administration.connector-worker-check', input, administrator.session))
+    ).toEqual({
+      ...input,
+      selections: [{ entryId, usable }],
+    });
+  };
+  return {
+    ask,
+    decide,
+    finish,
+    select,
+    target,
+    invoke,
+    core,
+    asks,
+    credential,
+    freshDescription,
+    checkCurrent,
+    turn,
+    task,
+    host,
+  };
 }
 
 it('A-PRT-58–61: Worker consent sends one read while running and one write after completion; refusal and retries send nothing', async () => {
@@ -425,6 +455,55 @@ it('A-PRT-58–61: Worker consent sends one read while running and one write aft
       actor: expect.objectContaining({ kind: 'agent' }),
     })
   );
+  for (const [approvalRequestId, operation] of [
+    [read, 'action.read'],
+    [write, 'action.call'],
+  ] as const) {
+    const selected = events.actionLinks.filter(
+      (link: import('@openkit/app-api-schemas').ActionLink) =>
+        link.gate?.approvalRequestId === approvalRequestId &&
+        link.call?.admitEventId === link.eventId
+    );
+    expect(selected).toHaveLength(1);
+    expect(selected[0]).toMatchObject({
+      operation,
+      actor: { kind: 'agent' },
+      requestId: approvalRequestId.slice('ap_cap_'.length),
+      gate: {
+        resolution: 'granted',
+        disposition: 'approved-executed',
+        answer: { actor: { kind: 'user' } },
+      },
+      call: { status: 'succeeded', finishEventId: expect.any(String) },
+    });
+    expect(selected[0]).not.toHaveProperty('incomplete');
+    const actual = delivered.find((call: { operation: string }) => call.operation === operation);
+    expect(selected[0].call.capabilityCallId).toBe(actual.id);
+    expect(selected[0].turnId).toBe(actual.turnId);
+    expect(selected[0].threadId).toBe(actual.threadId);
+    expect(selected[0].pin.key.actionId).toBe(operation === 'action.call' ? 'submit' : 'lookup');
+    const single = ok(
+      await core.call(
+        'audit.workspace-list',
+        {
+          workspaceId,
+          capabilityCallId: actual.id,
+          limit: 1,
+        },
+        administrator.session
+      )
+    );
+    expect(single.auditEvents).toHaveLength(1);
+    const event = single.auditEvents[0];
+    expect(event.capabilityCallId).toBe(actual.id);
+    expect([selected[0].call.admitEventId, selected[0].call.finishEventId]).toContain(event.id);
+    expect(single.actionLinks).toEqual([{ ...selected[0], eventId: event.id }]);
+  }
+  const refusal = events.actionLinks.find(
+    (link: import('@openkit/app-api-schemas').ActionLink) => link.gate?.approvalRequestId === denied
+  );
+  expect(refusal).toMatchObject({ gate: { resolution: 'denied' } });
+  expect(refusal).not.toHaveProperty('call');
   expect(JSON.stringify([events, usage]).includes(title)).toBe(false);
 }, 120_000);
 
@@ -519,6 +598,64 @@ it('A-POL-104: a changed binding neither executes waiting consent nor unlocks a 
   expect(calls).toHaveLength(from);
 }, 120_000);
 
+it('A-PRT-58, A-EVD-7: a direct Worker read has one original Tool and no consent', async () => {
+  const { workspaceId, owner } = seed.team;
+  const { core, invoke, target, finish, asks } = await launch('direct');
+  const from = calls.length;
+  await invoke('action_read', { ...target('lookup'), arguments: { orderId: '42' } }, 'direct-read');
+  expect(await asks()).toEqual([]);
+  await finish();
+  const usage = ok(await core.call('usage.read', { workspaceId }, seed.team.administrator.session));
+  const tools = usage.capabilityCalls.filter(
+    (call: { capabilityId: string }) => call.capabilityId === 'mcp.openkit-generative.action_read'
+  );
+  expect(tools).toHaveLength(1);
+  const page = ok(
+    await core.call('audit.workspace-list', { workspaceId, limit: 200 }, owner.session)
+  );
+  const links = page.actionLinks.filter(
+    (link: import('@openkit/app-api-schemas').ActionLink) => link.operation === 'action.read'
+  );
+  expect(links).toHaveLength(2);
+  for (const link of links) {
+    expect(link).toMatchObject({
+      requestId: tools[0].id.slice('cap_'.length),
+      representedPerson: owner.userId,
+      threadId: tools[0].threadId,
+      turnId: tools[0].turnId,
+      call: { status: 'succeeded' },
+    });
+    expect(link).not.toHaveProperty('gate');
+    expect(link).not.toHaveProperty('pin');
+  }
+  expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+}, 120_000);
+
+it('A-POL-65/104: a scheduled Worker reads for a non-owner member only while membership is current', async () => {
+  const { workspaceId, member, owner } = seed.team;
+  const { core, invoke, target, turn, task, host } = await launch('scheduled', member);
+  const from = calls.length;
+  const input = { ...target('lookup'), arguments: { orderId: '42' } };
+  const result = await invoke('action_read', input, 'member-read');
+  expect(result.isError, JSON.stringify(result.structuredContent)).toBeUndefined();
+  expect(result.structuredContent.result).toEqual({ ok: true });
+  expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+  const description = await invoke('action_describe', target('lookup'), 'member-lookup');
+  expect(description.structuredContent.authority.invalidatingFacts.responsibleUserId).toBe(
+    member.userId
+  );
+  await removeMember(core, workspaceId, owner, member);
+  const denied = await turn.tool('openkit-generative', 'action_read', input, 'removed-member-read');
+  expect(denied.status).toBe(403);
+  expect(JSON.parse(denied.text)).toEqual({
+    code: 'workspace_access_denied',
+    message: 'Workspace access denied.',
+  });
+  await turn.finish();
+  expect((await endOfTask(core, host, task, owner)).completedAt).not.toBeNull();
+  expect(calls).toHaveLength(from + 1);
+}, 120_000);
+
 it('A-POL-39/104: scheduled work uses its fixed starter for all four Action operations', async () => {
   const { owner } = seed.team;
   const { ask, decide, finish, invoke, target } = await launch('scheduled');
@@ -544,8 +681,19 @@ it('A-POL-39/104: scheduled work uses its fixed starter for all four Action oper
 for (const change of ['rotate', 'revoke'] as const) {
   it(`A-POL-104, A-VLT-13: ${change} invalidates a waiting Worker write before transport`, async () => {
     const from = calls.length;
-    const { ask, asks, decide, finish, credential, invoke, target, core, freshDescription } =
-      await launch('protected');
+    const {
+      ask,
+      asks,
+      decide,
+      finish,
+      credential,
+      invoke,
+      target,
+      core,
+      freshDescription,
+      checkCurrent,
+    } = await launch('protected');
+    await checkCurrent(true);
     if (!credential) throw new Error('Expected an issued connector grant.');
     const describe = (bindingRevision: number) =>
       invoke('action_describe', { ...target('submit'), bindingRevision }, randomUUID());
@@ -566,14 +714,17 @@ for (const change of ['rotate', 'revoke'] as const) {
     };
     if (change === 'rotate') {
       const reselect = await credential.rotate();
+      await checkCurrent(false);
       await blocked(1);
       await refuseGrant();
       await reselect();
+      await checkCurrent(true);
       await blocked(1);
       await blocked(2);
       await refuseGrant();
     } else {
       await credential.revoke();
+      await checkCurrent(false);
       await blocked(1);
       await refuseGrant();
     }

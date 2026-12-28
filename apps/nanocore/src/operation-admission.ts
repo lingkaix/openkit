@@ -553,9 +553,10 @@ export async function prepareOperation(
     use: (admitted: {
       input: Record<string, unknown>;
       context: AdmittedOperationContext;
-    }) => T | Promise<T>
+    }) => T | Promise<T>,
+    selection = selector
   ): Promise<T> =>
-    withWorkerWorkspaceMembership(owner, selector, async () => {
+    withWorkerWorkspaceMembership(owner, selection, async () => {
       try {
         await entry.recheckEntry?.();
         const context = await admit(owner, { id, definition, input, entry, target });
@@ -596,11 +597,27 @@ export async function prepareOperation(
             return project(current);
           });
         const recheckAdmission = () => recheck(() => undefined);
+        // Only the admitted Worker identifies the starter and Token issuers. Select their Core
+        // User records as well as their memberships; the decision still checks current authority.
+        const actionCaller = admitted.actionCaller;
+        const actionSelector =
+          actionCaller?.kind === 'worker'
+            ? {
+                ...selector,
+                extraUserIds: [
+                  ...new Set([
+                    ...(selector.extraUserIds ?? []),
+                    actionCaller.starterUserId,
+                    ...(actionCaller.issuerUserIds ?? []),
+                  ]),
+                ],
+              }
+            : selector;
         const context: AdmittedOperationContext = {
           ...admitted,
           recheckAdmission,
           ...(admitted.appActionDecision ? { recheckActionDiscovery: recheck } : {}),
-          ...(admitted.actionCaller
+          ...(actionCaller
             ? {
                 checkAction: ({ target, operation }) =>
                   check(({ context: current }) => {
@@ -628,7 +645,7 @@ export async function prepareOperation(
                       operation,
                       target,
                     });
-                  }),
+                  }, actionSelector),
               }
             : {}),
         };

@@ -77,8 +77,9 @@ export async function approvalEffect(
     serverId === 'openkit-actions' ||
     (serverId === 'openkit-generative' &&
       (toolName === 'action_call' || toolName === 'action_read'));
+  const preview = action ? await previewActionApproval(dataRoot, gate).catch(() => null) : null;
   const effect = action
-    ? await previewActionApproval(dataRoot, gate).catch(() => null)
+    ? preview?.detail
     : serverId
       ? canonicalArgumentsJson && {
           serverId,
@@ -89,9 +90,18 @@ export async function approvalEffect(
       : governedIntent && { ...governedIntent, ...reviewed };
   if (!effect) return unavailable('The request holds no complete effect.');
   const detail = canonicalJsonText(effect);
-  if (Buffer.byteLength(detail) > DETAIL_BYTES)
+  const connector = preview && 'action' in preview ? preview.action : undefined;
+  if (
+    Buffer.byteLength(detail) + (connector ? Buffer.byteLength(canonicalJsonText(connector)) : 0) >
+    DETAIL_BYTES
+  )
     return unavailable('The complete effect exceeds the limit of this view.');
   const title = boundedJsonText(gate.title ?? 'Approval requested', 512);
   const description = boundedJsonText(gate.description ?? 'Inspect the complete effect.', 1024);
-  return { status: 'available', summary: `${title}\n${description}`, detail };
+  return {
+    status: 'available',
+    summary: `${title}\n${description}`,
+    detail,
+    ...(connector ? { action: connector } : {}),
+  };
 }

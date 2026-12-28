@@ -50,8 +50,7 @@ export function workerEntry(
   };
 }
 
-/** The request of the operation that one call runs. The number inside the name of a call is a UUID. */
-export const requestOfCall = (callId: string): string => callId.slice(callId.indexOf('_') + 1);
+export { requestOfCall } from '../history/action-request.js';
 
 /** Those of the operations whose group no administrator turned off. */
 export async function availableOperations(

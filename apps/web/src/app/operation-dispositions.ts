@@ -16,6 +16,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
     disposition: { kind: 'workflow', surface: 'thread' },
   },
   { key: 'action.call', disposition: { kind: 'workflow', surface: 'thread' } },
+  { key: 'action.connector-check', disposition: { kind: 'roadmap', issue: 1115 } },
   { key: 'action.describe', disposition: { kind: 'workflow', surface: 'thread' } },
   // An App exports only Actions that change something, so there is no Action to read with yet.
   { key: 'action.read', disposition: { kind: 'roadmap', issue: 1132 } },
@@ -25,6 +26,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
     key: 'administration.configuration-apply',
     disposition: { kind: 'live', surface: 'administration' },
   },
+  { key: 'administration.connector-worker-check', disposition: { kind: 'roadmap', issue: 1115 } },
   {
     key: 'administration.conversation-submit',
     disposition: { kind: 'live', surface: 'administration' },

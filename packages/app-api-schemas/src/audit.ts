@@ -1,11 +1,23 @@
 import {
+  ActorRefSchema,
+  ApprovalRequestIdSchema,
   AuditEventIdSchema,
   AuditEventSchema,
+  CapabilityCallIdSchema,
+  CapabilityCallStatusSchema,
+  PendingRequestDispositionSchema,
+  PendingRequestEndingSchema,
+  PendingRequestStateSchema,
   PermissionDecisionIdSchema,
   PolicyDecisionV1Schema,
+  RequestIdSchema,
+  ThreadIdSchema,
+  TurnIdSchema,
+  UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { ConnectorPinSchema, DestinationObservationSchema } from './action-operations.js';
 
 const PermissionDecisionResultSchema = z.enum([
   'allow',
@@ -103,10 +115,47 @@ export const ServerPermissionDecisionSchema = z
   })
   .strict();
 
+/** Redacted owner evidence anchored to one visible Workspace event, never a result payload. */
+export const ActionLinkSchema = z.strictObject({
+  eventId: AuditEventIdSchema,
+  requestId: RequestIdSchema,
+  operation: z.enum(['action.read', 'action.call']),
+  threadId: ThreadIdSchema.nullable(),
+  turnId: TurnIdSchema.nullable(),
+  actor: ActorRefSchema,
+  representedPerson: UserIdSchema,
+  pin: ConnectorPinSchema.optional(),
+  targetKeys: z.array(z.string()).optional(),
+  gate: z
+    .strictObject({
+      approvalRequestId: ApprovalRequestIdSchema,
+      state: PendingRequestStateSchema,
+      resolution: z.enum(['granted', 'denied']).nullable(),
+      ending: PendingRequestEndingSchema.nullable(),
+      disposition: PendingRequestDispositionSchema.nullable(),
+      answer: z.strictObject({ eventId: AuditEventIdSchema, actor: ActorRefSchema }).optional(),
+    })
+    .optional(),
+  call: z
+    .strictObject({
+      capabilityCallId: CapabilityCallIdSchema,
+      admitEventId: AuditEventIdSchema,
+      finishEventId: AuditEventIdSchema.optional(),
+      status: CapabilityCallStatusSchema,
+      errorCode: z.string().nullable(),
+      resultOmittedReason: z.literal('result_too_large').optional(),
+      destinationObservation: DestinationObservationSchema.optional(),
+    })
+    .optional(),
+  incomplete: z.enum(['missing', 'ambiguous', 'unavailable']).optional(),
+});
+export type ActionLink = z.infer<typeof ActionLinkSchema>;
+
 /** Read-only workspace audit event ledger for one workspace. */
 export const ListWorkspaceAuditEventsResponseSchema = z
   .object({
     workspaceId: WorkspaceIdSchema,
+    actionLinks: z.array(ActionLinkSchema),
     auditEvents: z.array(AuditEventSchema),
     nextCursor: z.string().nullable(),
   })

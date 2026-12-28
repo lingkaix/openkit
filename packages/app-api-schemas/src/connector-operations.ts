@@ -8,7 +8,7 @@ import {
   ConnectorVersionSchema,
   GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
-import { RequestIdSchema } from '@openkit/protocol';
+import { AgentIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
@@ -16,6 +16,7 @@ const revision = z.int().nonnegative();
 const target = z.strictObject({ catalogScope: CatalogScopeSchema, entryId: ConnectorIdSchema });
 const command = target.extend({ requestId: RequestIdSchema, expectedRevision: revision });
 const result = z.strictObject({ revision });
+const workerSetup = z.strictObject({ workspaceId: WorkspaceIdSchema, agentId: AgentIdSchema });
 const administration = {
   binding: 'json',
   stability: 'release-coupled',
@@ -47,6 +48,18 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
     mutating: false,
     inputSchema: z.strictObject({}),
     outputSchema: result.extend({ entries: z.array(ConnectorEntrySchema) }),
+  },
+  'administration.connector-worker-check': {
+    ...administration,
+    description: 'Check the active Agent connector selections for Workers in one Workspace.',
+    mutating: false,
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    target: { kind: 'workspace' },
+    policyOperation: 'workspace.read',
+    inputSchema: workerSetup,
+    outputSchema: workerSetup.extend({
+      selections: z.array(z.strictObject({ entryId: ConnectorIdSchema, usable: z.boolean() })),
+    }),
   },
   'administration.connector-inspect': {
     ...administration,
