@@ -73,7 +73,7 @@ import {
   type PlacementTargetCandidate,
   selectPlacementTarget,
 } from '../hosts/target-placement.js';
-import { OperationError } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { isPolicyAdmissionUnavailable } from '../policy/admitted-document.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
@@ -3743,7 +3743,7 @@ export function createWorkerTurnRunner(deps: {
             return {
               kind: 'refused',
               refusal: {
-                code: 'workspace_access_denied',
+                code: WORKSPACE_ACCESS_DENIED.code,
                 message: 'The Worker can no longer read its earlier outcomes.',
               },
             };
