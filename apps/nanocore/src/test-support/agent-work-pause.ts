@@ -1,18 +1,26 @@
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { type Core, ok, type Person } from './core-process.js';
+import {
+  applyStandingConfig,
+  type Core,
+  type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+} from './core-process.js';
+import { openOperator } from './stored-credentials.js';
 
-/** An administrator pauses the work of agents, or ends the pause, in the configuration of a running Core. */
+/** An administrator pauses the work of agents, or ends the pause, in the Server runtime configuration of a running Core. */
 export async function pauseAgentWork(
   core: Core,
-  { session }: Person,
+  administrator: Person,
   pauseAgentWork: boolean
 ): Promise<void> {
-  const path = join(core.dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  await writeFile(
-    path,
-    JSON.stringify({ ...config, security: { ...config.security, pauseAgentWork } })
+  const operator = await openOperator(core, administrator);
+  const current = await readStandingConfig(core, operator, SERVER_RUNTIME_KEY);
+  await applyStandingConfig(
+    core,
+    operator,
+    SERVER_RUNTIME_KEY,
+    { ...current.document, security: { ...current.document?.security, pauseAgentWork } },
+    current,
+    pauseAgentWork ? 'Pause the work of agents.' : 'End the pause of agent work.'
   );
-  ok(await core.call('runtime.reload', { dryRun: false, mode: 'safe' }, session));
 }

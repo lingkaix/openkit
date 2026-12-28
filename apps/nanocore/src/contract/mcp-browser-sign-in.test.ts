@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   auth,
@@ -35,6 +35,7 @@ import {
   connection,
   callback as redirect,
   registerClient,
+  setStoppedPublicAddress,
   clientState as state,
 } from '../test-support/mcp-sign-in.js';
 import {
@@ -53,9 +54,9 @@ let browser: Caller;
 
 beforeAll(async () => {
   team = await seedTeam();
-  await configureSignIn(team.dataRoot, issuer);
   // Sign in at the public origin so the session cookies have the HTTPS prefix.
   const configured = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureSignIn(configured, await openSession(configured, 'administrator'), issuer);
   team = {
     ...team,
     member: await openSession(configured, 'member'),
@@ -461,9 +462,8 @@ it('honours an explicit write choice and a shorter lifetime, then refuses a disa
 it.each([undefined, 'http://core.example.invalid'])(
   'keeps manual Tokens usable with browser sign-in unavailable at %s',
   async (publicBaseUrl) => {
-    const dataRoot = await copyRoot(team.dataRoot);
-    await configureSignIn(dataRoot, publicBaseUrl);
-    const at = await startCore({ dataRoot, mode: 'server' });
+    const at = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+    await configureSignIn(at, team.administrator, publicBaseUrl);
     const discovery = await at.request('/.well-known/oauth-authorization-server', {
       method: 'GET',
     });
@@ -487,11 +487,7 @@ it.each([undefined, 'http://core.example.invalid'])(
 it('connects the local person on loopback, requires fresh registration on restart and refuses a public local address', async () => {
   const dataRoot = join(await fixtureRoot(), 'local');
   const origin = 'http://127.0.0.1:8080';
-  await mkdir(join(dataRoot, 'config'), { recursive: true });
-  await writeFile(
-    join(dataRoot, 'config', 'server.jsonc'),
-    JSON.stringify({ schemaVersion: 1, server: { publicBaseUrl: origin } })
-  );
+  await setStoppedPublicAddress(dataRoot, origin);
   let at = await startCore({ dataRoot });
   const { offer, query, exchange } = await connection(at, { origin });
   const choice = {
@@ -509,7 +505,7 @@ it('connects the local person on loopback, requires fresh registration on restar
   expect(old.body.code).toBe('invalid_client');
   await connection(at, { origin });
   await at.stop();
-  await configureSignIn(dataRoot, issuer);
+  await setStoppedPublicAddress(dataRoot, issuer);
   at = await startCore({ dataRoot });
   expect(
     (await at.request('/.well-known/oauth-protected-resource', { method: 'GET' })).body.message

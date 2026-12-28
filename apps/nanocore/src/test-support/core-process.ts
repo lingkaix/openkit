@@ -468,6 +468,14 @@ export interface StandingConfigKey {
   readonly instanceId: string;
 }
 
+/** The Server runtime configuration: public address, browser origins, sign-up and the agent work pause. */
+export const SERVER_RUNTIME_KEY: StandingConfigKey = {
+  scopeKind: 'server',
+  ownerId: 'server',
+  kind: 'server.runtime',
+  instanceId: 'default',
+};
+
 /** Public standing configuration head returned by `config.read`. */
 export interface StandingConfigHead {
   readonly targetGeneration: string;
@@ -620,12 +628,7 @@ export async function enableTestWebOrigin(
   caller: Caller,
   options?: { readonly signup?: boolean; readonly requireShippedDefaults?: boolean }
 ): Promise<StandingConfigHead> {
-  const key: StandingConfigKey = {
-    scopeKind: 'server',
-    ownerId: 'server',
-    kind: 'server.runtime',
-    instanceId: 'default',
-  };
+  const key = SERVER_RUNTIME_KEY;
   const current = await readStandingConfig(core, caller, key);
   if (
     !current.currentRevisionId ||
