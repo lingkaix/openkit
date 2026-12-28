@@ -20,6 +20,7 @@ import {
   fileWorkerReadRestoreCopy,
   fileWorkerVerifyWorkspaceBackup,
 } from '../storage/file-worker-client.js';
+import type { FileWorkerWorkspaceLoss } from '../storage/file-worker-protocol.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type WorkspaceRestoreCanonicalChoice,
@@ -558,6 +559,7 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
   readonly liveInventory: WorkspaceInventorySnapshot;
   readonly accessChangesDigest: string;
   readonly coverage: WorkspaceRestoreCoverageFacts;
+  readonly liveWorkerLossDigest?: string | undefined;
   readonly resets: WorkspaceRestoreResetFacts;
 }): WorkspaceRestoreCanonicalChoice {
   const lossesDigest = `sha256:${sha256CanonicalJson({
@@ -593,6 +595,7 @@ export function buildWorkspaceRestoreCanonicalChoice(input: {
     backupUnreadableFamilies: input.coverage.backupUnreadableFamilies,
     liveUnreadableFamilies: input.coverage.liveUnreadableFamilies,
     liveDamage: input.coverage.liveDamage,
+    ...(input.liveWorkerLossDigest ? { liveWorkerLossDigest: input.liveWorkerLossDigest } : {}),
     unknowns: input.coverage.unknowns,
   })}`;
   const resetsDigest = `sha256:${sha256CanonicalJson({ resets: input.resets, liveWork: input.liveInventory.inFlightWork })}`;
@@ -675,8 +678,10 @@ export async function inspectWorkspaceRestoreComparison(
   >
 ): Promise<WorkspaceRestoreComparisonEvidence> {
   requireAdministratorCaller(input.caller);
-  return withWorkspacePublisherGate(dataRoot, input.workspaceId, () =>
-    compareClosedWorkspace(dataRoot, input)
+  return withWorkspacePublisherGate(
+    dataRoot,
+    input.workspaceId,
+    async () => (await compareClosedWorkspace(dataRoot, input)).comparison
   );
 }
 
@@ -702,7 +707,10 @@ async function compareClosedWorkspace(
     readonly overrideTargetRegistryRevision?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }
-): Promise<WorkspaceRestoreComparisonEvidence> {
+): Promise<{
+  readonly comparison: WorkspaceRestoreComparisonEvidence;
+  readonly liveLostWorkerFiles: FileWorkerWorkspaceLoss['lostWorkerFiles'];
+}> {
   requireAdministratorCaller(input.caller);
   try {
     const client = getCoreStorageClient(dataRoot);
@@ -736,6 +744,7 @@ async function compareClosedWorkspace(
       read.serverUsers,
       input.signal
     );
+    let liveWorkerLoss: FileWorkerWorkspaceLoss | undefined;
     let liveDamage: WorkspaceRestoreCoverageFacts['liveDamage'] = {
       status: 'clean',
       damaged: false,
@@ -748,14 +757,20 @@ async function compareClosedWorkspace(
     // intact bytes. Inspection failure still fails closed and blocks replacement.
     if (effectiveGeneration !== null) {
       try {
-        const inspectDamage =
-          input.damageInspector ?? ((req) => fileWorkerFindWorkspaceDamage(req, input.signal));
-        const damage = await inspectDamage({
+        const target = {
           dataRoot,
           workspaceId: input.workspaceId,
           sourceGeneration: effectiveGeneration,
-        });
-        if (damage) {
+        };
+        const damage = input.damageInspector
+          ? await input.damageInspector(target)
+          : await fileWorkerFindWorkspaceDamage(
+              { ...target, includeWorkerLoss: true },
+              input.signal
+            );
+        if (damage && 'lostWorkerFiles' in damage) {
+          liveWorkerLoss = damage;
+        } else if (damage) {
           liveDamage = {
             status: 'damaged',
             damaged: true,
@@ -932,6 +947,7 @@ async function compareClosedWorkspace(
               grants ?? null
             ),
             coverage,
+            liveWorkerLossDigest: liveWorkerLoss?.observationDigest,
             resets,
           })
         : null;
@@ -946,7 +962,7 @@ async function compareClosedWorkspace(
         { details: { reason: 'restore_choice_changed' } }
       );
     }
-    return {
+    const comparison: WorkspaceRestoreComparisonEvidence = {
       workspaceId: input.workspaceId,
       backup,
       live: {
@@ -967,6 +983,7 @@ async function compareClosedWorkspace(
       canRestore: blockers.length === 0 && canonicalChoice !== null,
       blockers,
     };
+    return { comparison, liveLostWorkerFiles: liveWorkerLoss?.lostWorkerFiles ?? [] };
   } catch (error) {
     mapBackupWorkerError(error);
   }
@@ -1564,7 +1581,7 @@ export async function restoreWorkspaceWithChoice(
     confirmedChoice: input.confirmedChoice,
     replayWithoutSourceBackup: true,
     recomputeChoiceUnderExclusion: async () => {
-      const fresh = await compareClosedWorkspace(dataRoot, {
+      const { comparison: fresh, liveLostWorkerFiles } = await compareClosedWorkspace(dataRoot, {
         ...restorePrincipal(input),
         recheck: input.recheck,
         workspaceId: input.workspaceId,
@@ -1609,7 +1626,7 @@ export async function restoreWorkspaceWithChoice(
           409
         );
       }
-      return fresh.canonicalChoice;
+      return { choice: fresh.canonicalChoice, liveLostWorkerFiles };
     },
     fileAdmission: input.fileAdmission,
     reloadRecoveredWorkspace: input.reloadRecoveredWorkspace,
@@ -1701,7 +1718,7 @@ export async function finishWorkspaceRestoreAttempt(
       acceptDamagedState,
       signal,
     }) => {
-      const fresh = await compareClosedWorkspace(dataRoot, {
+      const { comparison: fresh } = await compareClosedWorkspace(dataRoot, {
         ...restorePrincipal(input),
         recheck: input.recheck,
         workspaceId,

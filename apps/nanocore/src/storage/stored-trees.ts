@@ -98,12 +98,15 @@ export function measureTree(
   root: string,
   {
     unchanged = () => undefined,
+    unreadable,
     other = (path) => {
       throw new WorkerTaskError('recovery_required', `${path} is no file and no directory.`);
     },
   }: {
     /** The digest of a file that is still as it was measured before. */
     readonly unchanged?: (path: string, state: string) => string | undefined;
+    /** Takes responsibility for a failed read. Only measured files enter the inventory. */
+    readonly unreadable?: (path: string, state: string, cause: unknown) => void;
     /** Takes a link or a special file. Without it, the tree must have none. */
     readonly other?: (path: string) => void;
   } = {}
@@ -123,8 +126,20 @@ export function measureTree(
         directories.push({ path, mode });
         walk(path);
       } else if (stat.isFile()) {
-        const sha256 =
-          unchanged(path, fileState(stat)) ?? measureCanonicalFile(absolute).contentDigest;
+        const state = fileState(stat);
+        let sha256 = unchanged(path, state);
+        if (sha256 === undefined) {
+          try {
+            sha256 = measureCanonicalFile(absolute).contentDigest;
+          } catch (cause) {
+            if (!unreadable) throw cause;
+            const after = lstatSync(absolute, { bigint: true });
+            if (!after.isFile() || after.dev !== stat.dev || fileState(after) !== state)
+              throw cause;
+            unreadable(path, state, cause);
+            continue;
+          }
+        }
         files.push({ path, mode, bytes: Number(stat.size), sha256 });
       } else {
         other(path);

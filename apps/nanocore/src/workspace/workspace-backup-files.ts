@@ -577,6 +577,26 @@ const UNREADABLE = new Set([
   'EPERM',
 ]);
 
+/** Only failures to read source bytes can be submitted to the record owners as losses. */
+export function isUnreadableSource(error: unknown): boolean {
+  return UNREADABLE.has((error as NodeJS.ErrnoException).code ?? '');
+}
+
+/** A read failure is tolerable only when the owner independently named that loss. */
+export function requireNamedWorkerLosses(
+  unreadable: ReadonlyMap<string, unknown>,
+  lost: readonly LostWorkerFile[]
+): void {
+  const named = new Set(lost.map(({ path }) => path));
+  for (const [path, cause] of unreadable)
+    if (!named.has(path))
+      throw new WorkerTaskError(
+        'recovery_required',
+        `A file of this Workspace cannot be read: ${path}`,
+        { cause }
+      );
+}
+
 function keepsValues(purpose: ServerWorkspaceBackupPurpose | 'export') {
   return purpose === 'backup' || purpose === 'preservation';
 }
@@ -618,7 +638,7 @@ export async function copyWorkspaceTree(
       // This only reads the source, so its failure says nothing about the destination.
       measured = measureCanonicalFile(sourcePath);
     } catch (error) {
-      if (!unreadable || !UNREADABLE.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      if (!unreadable || !isUnreadableSource(error)) throw error;
       unreadable.set(relPath, error);
       continue;
     }
@@ -695,15 +715,7 @@ export async function captureWorkspaceBackupAsync(
           new Set(unreadable.keys())
         )
       );
-      // Only the owner of a file can say that the Workspace goes on without it.
-      const named = new Set(lost.map(({ path }) => path));
-      for (const [path, cause] of unreadable)
-        if (!named.has(path))
-          throw new WorkerTaskError(
-            'recovery_required',
-            `A file of this Workspace cannot be read: ${path}`,
-            { cause }
-          );
+      requireNamedWorkerLosses(unreadable, lost);
       return {
         knowledgeBaseIds: input.knowledgeBaseIds,
         inventory: [...staged.files],

@@ -51,6 +51,7 @@ import type {
   RestoreServerAuthority,
 } from '../workspace/workspace-restore-inventory.js';
 import type { ContentOwner } from './content-body.js';
+import type { LostWorkerFile } from './workspace-copy.js';
 
 /** The copy that a restore kept of the Workspace that it replaced, as the restore recorded it. */
 export interface FileWorkerKeptWorkspace {
@@ -462,6 +463,7 @@ export type FileWorkerRequest =
   | {
       readonly id: number;
       readonly kind: 'find-workspace-damage';
+      readonly includeWorkerLoss?: boolean;
       readonly dataRoot: string;
       readonly workspaceId: string;
       readonly sourceGeneration: number;
@@ -731,6 +733,12 @@ export interface FileWorkerWorkspaceDamage {
   readonly failedChecks: readonly string[];
   /** The room that a copy of the state needs. */
   readonly keptBytes: number;
+}
+
+/** A sound Workspace can still have losses that its preservation backup must name. */
+export interface FileWorkerWorkspaceLoss {
+  readonly lostWorkerFiles: readonly LostWorkerFile[];
+  readonly observationDigest: string;
 }
 
 /** A damaged state that a person accepted, and the identity of the copy that keeps it. */

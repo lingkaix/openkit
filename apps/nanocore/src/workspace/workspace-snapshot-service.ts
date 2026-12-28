@@ -1,7 +1,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createZstdCompress } from 'node:zlib';
-import { allocateEntityId, RequestIdSchema } from '@openkit/protocol';
+import { allocateEntityId, compareCodeUnits, RequestIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   type WorkspaceRestoreKnowledgeSchemaChange,
@@ -28,7 +28,7 @@ import {
 } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { collectRestoreWarnings } from '../storage/workspace-copy.js';
+import { collectRestoreWarnings, type LostWorkerFile } from '../storage/workspace-copy.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
@@ -602,6 +602,7 @@ async function keepReplacedWorkspace(
     readonly request: ServerWorkspaceBackupRequestBinding;
     readonly acceptDamagedState: string | undefined;
     readonly legalHoldsReadable: boolean;
+    readonly expectedLosses: readonly LostWorkerFile[] | undefined;
     readonly fileAdmission: FileStorageAdmission | undefined;
     readonly withinFreeze: WorkspaceFreeze;
     readonly signal: AbortSignal;
@@ -610,8 +611,9 @@ async function keepReplacedWorkspace(
   const { replaced, backupId, request, signal } = input;
   const { workspaceId } = replaced;
   let captureError: unknown;
+  let capture: WorkspaceSnapshotReport['capture'];
   try {
-    const { capture } = await captureWorkspaceBackupOffMain(dataRoot, {
+    ({ capture } = await captureWorkspaceBackupOffMain(dataRoot, {
       caller: input.caller,
       workspaceId,
       backupId,
@@ -620,10 +622,23 @@ async function keepReplacedWorkspace(
       fileAdmission: input.fileAdmission,
       withinFreeze: input.withinFreeze,
       signal,
-    });
-    if (capture) return { manifestDigest: capture.manifestDigest, failedChecks: [] };
+    }));
   } catch (error) {
     captureError = error;
+  }
+  if (capture) {
+    if (input.expectedLosses) {
+      const digest = (files: readonly LostWorkerFile[]) =>
+        sha256CanonicalJson([...files].sort((a, b) => compareCodeUnits(a.path, b.path)));
+      if (digest(input.expectedLosses) !== digest(capture.coverage.lostWorkerFiles))
+        throw new OperationError(
+          'conflict',
+          'The files lost from finished Workers changed after review. Review the updated comparison.',
+          409,
+          { details: { reason: 'restore_choice_changed' } }
+        );
+    }
+    return { manifestDigest: capture.manifestDigest, failedChecks: [] };
   }
 
   const place = { dataRoot, workspaceId, sourceGeneration: replaced.activeDbGeneration! };
@@ -703,7 +718,10 @@ export async function restoreWorkspaceBackupOffMain(
           readonly backupCreatedAt: string;
           readonly record: CoreWorkspaceRegistryRecord;
           readonly holdRecordIds: readonly string[] | null;
-        }) => Promise<WorkspaceRestoreCanonicalChoice>)
+        }) => Promise<{
+          readonly choice: WorkspaceRestoreCanonicalChoice;
+          readonly liveLostWorkerFiles: readonly LostWorkerFile[];
+        }>)
       | undefined;
     /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
     readonly replayWithoutSourceBackup?: boolean | undefined;
@@ -865,6 +883,7 @@ export async function restoreWorkspaceBackupOffMain(
               { details: { holdRecordIds: preflight.holdRecordIds } }
             );
           }
+          let expectedLosses: readonly LostWorkerFile[] | undefined;
           if (input.confirmedChoice) {
             const c = input.confirmedChoice;
             if (
@@ -891,7 +910,7 @@ export async function restoreWorkspaceBackupOffMain(
                 record: preflight.record,
                 holdRecordIds: preflight.holdRecordIds,
               });
-              if (sha256CanonicalJson(recomputed) !== sha256CanonicalJson(c)) {
+              if (sha256CanonicalJson(recomputed.choice) !== sha256CanonicalJson(c)) {
                 throw new OperationError(
                   'conflict',
                   'The Workspace state, access, or unknowns changed after the restore choice was reviewed. Review the updated comparison before continuing.',
@@ -899,6 +918,7 @@ export async function restoreWorkspaceBackupOffMain(
                   { details: { reason: 'restore_choice_changed' } }
                 );
               }
+              expectedLosses = recomputed.liveLostWorkerFiles;
             }
           }
 
@@ -936,6 +956,7 @@ export async function restoreWorkspaceBackupOffMain(
                 },
                 acceptDamagedState: input.acceptDamagedState,
                 legalHoldsReadable: preflight.holdRecordIds !== null,
+                expectedLosses,
                 fileAdmission: input.fileAdmission,
                 withinFreeze: freeze,
                 signal: budget.signal(),

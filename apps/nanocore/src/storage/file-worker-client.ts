@@ -106,6 +106,7 @@ import type {
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceDamage,
   FileWorkerWorkspaceExportVerifyResult,
+  FileWorkerWorkspaceLoss,
   FileWorkerWorkspaceRestoreScan,
   FileWorkerWorkspaceRestoreSlots,
   FileWorkerWriteExportInput,
@@ -1241,14 +1242,24 @@ export function fileWorkerReadClosedWorkspaceInventory(
   return sharedFileWorker.call({ kind: 'read-closed-workspace-inventory', input }, signal);
 }
 
+type DamageTarget = {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly sourceGeneration: number;
+};
+
 export function fileWorkerFindWorkspaceDamage(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly sourceGeneration: number;
-  },
+  input: DamageTarget & { readonly includeWorkerLoss: true },
   signal?: AbortSignal
-): Promise<FileWorkerWorkspaceDamage | null> {
+): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null>;
+export function fileWorkerFindWorkspaceDamage(
+  input: DamageTarget & { readonly includeWorkerLoss?: false },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDamage | null>;
+export function fileWorkerFindWorkspaceDamage(
+  input: DamageTarget & { readonly includeWorkerLoss?: boolean },
+  signal?: AbortSignal
+): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null> {
   return sharedFileWorker.call({ kind: 'find-workspace-damage', ...input }, signal);
 }
 
