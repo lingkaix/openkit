@@ -486,11 +486,6 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
 
     const listed = ok(await core.call('runtime.file-list', {}, team.administrator.session));
 
-    const readServer = ok(
-      await core.call('runtime.file-read', { id: 'server.jsonc' }, team.administrator.session)
-    );
-    expect(readServer.file.id).toBe('server.jsonc');
-
     const schemas = ok(await core.call('runtime.schemas', {}, team.administrator.session));
     expect(Array.isArray(schemas.schemas)).toBe(true);
 

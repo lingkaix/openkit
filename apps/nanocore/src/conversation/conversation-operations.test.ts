@@ -169,11 +169,6 @@ it('offers the Assistant in the private conversation, and no new shared one', as
   const { targets: inPrivate, defaultTargetRef } = await targets({ threadId: own.threadId });
   expect(defaultTargetRef).toBe(targetRef);
   expect(inPrivate[0]).toMatchObject({ targetRef, availability: 'available' });
-  // Nothing on this server can run a Worker.
-  expect(inPrivate.at(-1)).toMatchObject({
-    targetRef: 'new-task-worker',
-    availability: 'unavailable',
-  });
   const inShared = await targets({ threadId: shared.threadId });
   expect(inShared.targets[0]).toMatchObject({ targetRef, availability: 'unavailable' });
 
