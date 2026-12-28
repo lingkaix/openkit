@@ -29,6 +29,7 @@ Vault operation metadata distinguishes item writes, showing a value, grant admin
 - `src/models/`, `src/requests/`, `src/events/`, `src/errors/`: the schemas. In `src/models/policy-v1.ts`, the `worker-environment-maintenance` grant belongs only to Server Policy. Its optional `agentOperations` lists the actions available to the autonomous administration entry. Omitting the list keeps selection mechanical. NanoCore checks the author, Agent and lifetime before use.
 - `src/common/`: entity ids, canonical JSON, object references and `openkit:` URIs, the retained format marker, reasoning effort levels and the protocol version. Use these instead of a local copy.
 - `src/lifecycle-contract.ts` and `src/lifecycle-commit.ts`: the lifecycle transitions of Core objects and the checks around a transition. The authority is [`docs/core/lifecycle-contract.json`](../../docs/core/lifecycle-contract.json).
+- `src/operations.ts` identifies `administration.connector-worker-check` as a read. The [App API schemas](../app-api-schemas/README.md#server-connector-and-external-action-grants) define its result and the Action links on Workspace Audit events.
 - `src/contracts-port.ts`: one frozen object that groups the canonical encoder, the retained format check and the lifecycle contract.
 - `conformance/`: example records that a consumer in another language can test against.
 

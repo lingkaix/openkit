@@ -11,7 +11,7 @@ const REF_ID = 'vault_019af584-1234-7abc-8123-456789abcde0';
 const DIGEST = `sha256:${'a'.repeat(64)}`;
 
 describe('external Actions operation schemas', () => {
-  it('supports origin=mcp on action.describe with separate read and write shapes, requiresApproval=true on writes, and required externallyInfluenced=true', () => {
+  it('reports the current approval decision for MCP writes and permits an approval question for MCP reads', () => {
     const mcpWriteDescribe = {
       key: {
         origin: 'mcp' as const,
@@ -51,12 +51,20 @@ describe('external Actions operation schemas', () => {
 
     const { requiresApproval: _omitted, ...writeWithoutApproval } = mcpWriteDescribe;
     expect(describeOutput.safeParse(writeWithoutApproval).success).toBe(false);
-    expect(describeOutput.safeParse({ ...mcpWriteDescribe, requiresApproval: false }).success).toBe(
-      false
-    );
-    expect(describeOutput.safeParse({ ...mcpReadDescribe, requiresApproval: true }).success).toBe(
-      false
-    );
+    expect(describeOutput.parse({ ...mcpWriteDescribe, requiresApproval: false })).toMatchObject({
+      effect: 'write',
+      requiresApproval: false,
+    });
+    expect(describeOutput.parse({ ...mcpReadDescribe, requiresApproval: true })).toMatchObject({
+      effect: 'read',
+      requiresApproval: true,
+    });
+    expect(describeOutput.parse(mcpReadDescribe)).not.toHaveProperty('requiresApproval');
+    for (const action of [mcpWriteDescribe, mcpReadDescribe]) {
+      expect(describeOutput.safeParse({ ...action, requiresApproval: 'false' }).success).toBe(
+        false
+      );
+    }
 
     const { externallyInfluenced: _dropped, ...withoutInfluence } = mcpWriteDescribe;
     expect(describeOutput.safeParse(withoutInfluence).success).toBe(false);
@@ -64,7 +72,9 @@ describe('external Actions operation schemas', () => {
     const jsonSchema = z.toJSONSchema(describeOutput);
     const serialized = JSON.stringify(jsonSchema);
     expect(serialized).toContain('"requiresApproval"');
-    expect(serialized).toContain('does not promise that no approval is needed');
+    expect(ACTION_OPERATION_DEFINITIONS['action.describe'].description).toContain(
+      'External MCP write Actions require human approval in OpenKit by default'
+    );
   });
 
   it('enforces resultOmitted invariants on action.call output and externallyInfluenced on action.read', () => {

@@ -70,38 +70,50 @@ export async function readWorkerConnectorSupply(
   vault: VaultUnlockState | undefined,
   signal?: AbortSignal
 ): Promise<NonNullable<AgentEnvironmentPackage['supply']['connectors']>> {
+  const selections = await checkWorkerConnectors(dataRoot, workspaceId, selected, vault, signal);
+  return selections.map(({ pin }) => {
+    if (!pin)
+      throw new OperationError(
+        'worker_connector_unavailable',
+        'The Agent cannot use its selected Server connectors. Ask an administrator to review the setup.',
+        409
+      );
+    return pin;
+  });
+}
+
+/** Administration sees which selected ID lacks a launch pin, never why a hidden target failed. */
+export async function checkWorkerConnectors(
+  dataRoot: string,
+  workspaceId: string,
+  selected: readonly string[],
+  vault: VaultUnlockState | undefined,
+  signal?: AbortSignal
+) {
   if (!selected.length) return [];
-  const unavailable = () =>
-    new OperationError(
-      'worker_connector_unavailable',
-      'The Agent cannot use its selected Server connectors. Ask an administrator to review the setup.',
-      409
-    );
-  if (new Set(selected).size !== selected.length) throw unavailable();
   const catalog = await readServerCatalogOffMain(dataRoot, CORE_CALLER, signal, {
     confirmedTargetKinds: ['connector'],
   });
   const entries = catalog.connectors?.entries ?? [];
   const versions = catalog.connectors?.versions ?? [];
-  const pins: NonNullable<AgentEnvironmentPackage['supply']['connectors']> = [];
-  for (const id of selected) {
+  async function resolvePin(id: string) {
+    if (selected.indexOf(id) !== selected.lastIndexOf(id)) return null;
     const matching = entries.filter((entry) => entry.id === id);
     const entry = matching[0];
-    if (matching.length !== 1 || !entry || entry.removed || !entry.currentDigest)
-      throw unavailable();
+    if (matching.length !== 1 || !entry || entry.removed || !entry.currentDigest) return null;
     const binding = entry.binding;
     if (
       !binding?.enabled ||
       !isGeneralConnectorConnection(binding.connection) ||
       !binding.connection.workspaceIds.includes(workspaceId)
     )
-      throw unavailable();
+      return null;
     const records = versions.filter(
       (version) => version.entryId === id && version.digest === entry.currentDigest
     );
     const record = records[0];
     if (records.length !== 1 || !record || !isGeneralConnectorDeclaration(record.declaration))
-      throw unavailable();
+      return null;
     const grant = await inspectGeneralConnectorGrant(
       dataRoot,
       vault,
@@ -113,15 +125,17 @@ export async function readWorkerConnectorSupply(
       },
       'workers'
     );
-    if (!grant.usable) throw unavailable();
-    pins.push({
-      scope: 'server',
+    if (!grant.usable) return null;
+    return {
+      scope: 'server' as const,
       entryId: entry.id,
       version: entry.currentDigest,
       bindingRevision: binding.revision,
-    });
+    };
   }
-  return pins;
+  const selections = [];
+  for (const entryId of selected) selections.push({ entryId, pin: await resolvePin(entryId) });
+  return selections;
 }
 
 /**

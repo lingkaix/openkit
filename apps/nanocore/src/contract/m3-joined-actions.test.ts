@@ -9,6 +9,7 @@ import { compileGeneralConnector } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+import { createAuditOperations } from '../entry/audit-operations.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import { createActionOperations } from '../generative-kernel/action-operations.js';
 import { getGate } from '../history/gate.js';
@@ -125,6 +126,7 @@ async function setup() {
     return createOperationEngine(
       {
         ...createActionOperations(dataRoot, actions),
+        ...createAuditOperations(dataRoot),
         ...createPendingRequestOperationImplementations({
           dataRoot,
           resolveWorkspaceTarget: async (id) => workspaceTarget(dataRoot, id, { access: 'write' }),
@@ -228,6 +230,10 @@ async function setup() {
     drop: () => {
       loseReply = true;
     },
+    inspect: async (requestId: string) => {
+      const page = await invoke('audit.workspace-list', { workspaceId, limit: 100 }, requester);
+      return page.actionLinks.filter((link) => link.requestId === requestId);
+    },
     describe: (id: string) => invoke('action.describe', target(id), requester),
     search: () => invoke('action.search', { workspaceId, query: '' }, requester),
     read: (requestId: string) =>
@@ -262,6 +268,9 @@ it('A-PRT-58/60: racing answers claim one connector write and never resend after
   try {
     const id = randomUUID();
     const asked = await pending(f.write(id));
+    expect(await f.inspect(id)).toEqual([
+      expect.objectContaining({ gate: expect.objectContaining({ state: 'pending' }) }),
+    ]);
     expect(f.calls).toEqual([]);
     f.drop();
     const answers = await Promise.allSettled([f.answer(asked), f.answer(asked)]);
@@ -269,6 +278,15 @@ it('A-PRT-58/60: racing answers claim one connector write and never resend after
     expect(winners).toHaveLength(1);
     expect(f.calls).toEqual(['POST']);
     await f.restart();
+
+    const observed = await f.inspect(id);
+    expect(observed.length).toBeGreaterThan(0);
+    for (const link of observed) {
+      expect(link.gate?.disposition).toBe('outcome-unknown');
+      expect(link.call?.status).toBe('unknown');
+      expect(link.call).not.toHaveProperty('destinationObservation');
+    }
+    expect(f.calls).toEqual(['POST']);
 
     // A-PRT-106: uncertainty blocks both repeats, even when the caller changes the input.
     const repeatCode = async (orderId: string) => {
@@ -311,6 +329,13 @@ it('A-POL-102: only the named person on the current Connection can write without
     const id = randomUUID();
     expect(await f.write(id)).toMatchObject({ result: { ok: true } });
     expect(await f.write(id)).toMatchObject({ result: { ok: true } });
+    const direct = await f.inspect(id);
+    expect(direct).toHaveLength(2);
+    for (const link of direct) {
+      expect(link).toMatchObject({ threadId: null, turnId: null, call: { status: 'succeeded' } });
+      expect(link).not.toHaveProperty('gate');
+      expect(link.call).not.toHaveProperty('destinationObservation');
+    }
     // A-PRT-103: this time the original write is proved complete.
     await expect(f.write(id, '43')).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
     expect(f.calls).toEqual(['POST']);
@@ -343,7 +368,8 @@ it('A-POL-102: a reselected Connection does not recover the old exception or con
 it('A-POL-105: the responsible person sees the prepared target and account only in authorized detail', async () => {
   const f = await setup();
   try {
-    const asked = await pending(f.write(randomUUID()));
+    const requestId = randomUUID();
+    const asked = await pending(f.write(requestId));
     const { threadId } = asked as { threadId: string };
     await shutdownCoreStorageClient(f.dataRoot);
     const core = await startCore({ dataRoot: f.dataRoot, mode: 'server' });
@@ -356,6 +382,21 @@ it('A-POL-105: the responsible person sees the prepared target and account only 
       expect(view.status).toBe(200);
       const { approvalEffect } = view.body.pendingRequests[0];
       expect(approvalEffect.status).toBe('available');
+      expect(approvalEffect.action).toMatchObject({
+        requestId,
+        effect: 'write',
+        actor: { kind: 'user', id: team.member.userId },
+        representedPerson: team.member.userId,
+        requiredApprover: {
+          kind: 'responsible-person-or-admin',
+          responsibleUserId: team.member.userId,
+        },
+        targets: { orderId: '42' },
+        arguments: { orderId: '42' },
+        accountId: 'east',
+        endpoint: f.connection.endpoint,
+        conditionalWrite: null,
+      });
       expect(approvalEffect.summary).not.toContain(f.connection.endpoint);
       expect(approvalEffect.summary).not.toContain(f.connection.accountId);
       expect(JSON.parse(approvalEffect.detail)).toMatchObject({
@@ -419,6 +460,31 @@ it('A-POL-104: a second sign-in cannot substitute for the revoked requester of a
   }
 }, 120_000);
 
+it('A-EVD-4/7: two direct reads with one command ID do not prove a unique result', async () => {
+  const f = await setup();
+  try {
+    const requestId = randomUUID();
+    await f.read(requestId);
+    const first = await f.inspect(requestId);
+    expect(first).toHaveLength(2);
+    for (const link of first) {
+      expect(link).toMatchObject({ operation: 'action.read', call: { status: 'succeeded' } });
+      expect(link).not.toHaveProperty('pin');
+      expect(link).not.toHaveProperty('gate');
+    }
+    await f.read(requestId);
+    const repeated = await f.inspect(requestId);
+    expect(repeated).toHaveLength(4);
+    for (const link of repeated) {
+      expect(link.incomplete).toBe('ambiguous');
+      expect(link).not.toHaveProperty('call');
+    }
+    expect(f.calls).toEqual(['GET', 'GET']);
+  } finally {
+    await shutdownCoreStorageClient(f.dataRoot);
+  }
+});
+
 it('A-POL-104: a read waits, then discloses its recorded result without a second external call', async () => {
   const f = await setup();
   try {
@@ -430,6 +496,16 @@ it('A-POL-104: a read waits, then discloses its recorded result without a second
     expect(f.calls).toEqual([]);
     await f.answer(asked);
     expect(f.calls).toEqual(['GET']);
+    const held = await f.inspect(requestId);
+    expect(held).toHaveLength(4);
+    for (const link of held) {
+      expect(link).toMatchObject({
+        operation: 'action.read',
+        gate: { disposition: 'approved-executed' },
+        call: { status: 'succeeded' },
+      });
+      expect(link.call).not.toHaveProperty('destinationObservation');
+    }
     expect(await f.read(requestId)).toMatchObject({ result: { ok: true } });
     await f.policy('prohibit', 'lookup', desc.authority.invalidatingFacts.connectionId);
     await expect(f.read(requestId)).rejects.toMatchObject({ code: 'not_found' });
@@ -466,9 +542,9 @@ it('A-EVD-4/7/8, A-POL-111: only the private Thread reader can join consent, tar
           session
         );
         expect(response.status).toBe(200);
-        return response.body.auditEvents as import('@openkit/protocol').AuditEvent[];
+        return response.body as import('@openkit/app-api-schemas').OperationOutput<'audit.workspace-list'>;
       };
-      const events = await audit(team.member.session);
+      const { auditEvents: events, actionLinks } = await audit(team.member.session);
       const actor = { kind: 'user', id: team.member.userId };
       const thread = { threadId: asked.threadId, turnId: asked.turnId };
       const admitted = events.filter(
@@ -480,21 +556,33 @@ it('A-EVD-4/7/8, A-POL-111: only the private Thread reader can join consent, tar
       expect(admitted).toHaveLength(1);
       const call = admitted[0]!;
       expect(call).toMatchObject({ ...thread, actor, capabilityCallId: expect.any(String) });
-      expect(JSON.parse(call.summary)).toMatchObject({
+      const admittedLinks = actionLinks.filter((link) => link.eventId === call.id);
+      expect(admittedLinks).toHaveLength(1);
+      expect(admittedLinks[0]).toMatchObject({
+        ...thread,
+        actor,
+        requestId,
         operation: 'action.call',
-        effect: 'write',
-        approvalId: asked.approvalRequestId,
         representedPerson: team.member.userId,
-        key: {
-          origin: 'connector',
-          scope: { kind: 'server' },
-          entryId: 'orders',
-          actionId: 'submit',
+        gate: { approvalRequestId: asked.approvalRequestId, disposition: 'approved-executed' },
+        call: {
+          capabilityCallId: call.capabilityCallId,
+          admitEventId: call.id,
+          status: 'succeeded',
+        },
+        pin: {
+          key: {
+            origin: 'connector',
+            scope: { kind: 'server' },
+            entryId: 'orders',
+            actionId: 'submit',
+          },
+          version: compileGeneralConnector(declaration).digest,
+          bindingRevision: 1,
         },
         targetKeys: ['orderId'],
-        version: compileGeneralConnector(declaration).digest,
-        bindingRevision: 1,
       });
+      expect(admittedLinks[0]).not.toHaveProperty('incomplete');
       const gateResource = `gate:${asked.approvalRequestId}`;
       expect(events).toContainEqual(
         expect.objectContaining({
@@ -528,11 +616,40 @@ it('A-EVD-4/7/8, A-POL-111: only the private Thread reader can join consent, tar
       const ids = new Set([call.id, answer[0]!.id, finish[0]!.id]);
       expect(ids.size).toBe(3);
       for (const id of ids) expect(id).toMatch(/^aud_/);
-      const words = JSON.stringify(events.filter((event) => event.threadId === asked.threadId));
+      expect(admittedLinks[0]?.gate?.answer).toEqual({ actor, eventId: answer[0]!.id });
+      expect(admittedLinks[0]?.call?.finishEventId).toBe(finish[0]!.id);
+      const page = await core.call(
+        'audit.workspace-list',
+        { workspaceId, limit: 1, capabilityCallId: call.capabilityCallId },
+        team.member.session
+      );
+      expect(page.status).toBe(200);
+      expect(page.body.auditEvents).toHaveLength(1);
+      expect(page.body.auditEvents[0].capabilityCallId).toBe(call.capabilityCallId);
+      expect([call.id, finish[0]!.id]).toContain(page.body.auditEvents[0].id);
+      expect(page.body.actionLinks).toEqual([
+        { ...admittedLinks[0], eventId: page.body.auditEvents[0].id },
+      ]);
+      expect(page.body.nextCursor).toEqual(expect.any(String));
+      const words = JSON.stringify([
+        events.filter((event) => event.threadId === asked.threadId),
+        actionLinks,
+      ]);
       expect(words).not.toContain(orderId);
       expect(words).not.toContain(f.connection.endpoint);
-      const other = await audit(team.owner.session);
+      const { auditEvents: other, actionLinks: otherLinks } = await audit(team.owner.session);
       expect(other.length).toBeGreaterThan(0);
+      for (const value of [
+        orderId,
+        f.connection.endpoint,
+        requestId,
+        asked.threadId,
+        asked.approvalRequestId,
+        call.capabilityCallId!,
+        ...ids,
+      ])
+        expect(JSON.stringify(otherLinks)).not.toContain(value);
+      expect(f.calls).toEqual(['POST']);
       expect(
         other.filter(
           (event) =>

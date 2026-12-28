@@ -1,6 +1,9 @@
 import { deriveEntityId } from '@openkit/protocol';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 
+/** The request of the operation that one call runs. The number inside the name of a call is a UUID. */
+export const requestOfCall = (callId: string): string => callId.slice(callId.indexOf('_') + 1);
+
 /** These are retained Gate addresses, not independent external request scopes. */
 export const ACTION_APPROVAL_NAMESPACES = {
   mcp: 'origin:mcp',

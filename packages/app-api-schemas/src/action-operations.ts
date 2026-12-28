@@ -17,6 +17,7 @@ import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 
+export const DestinationObservationSchema = z.literal('http-202-accepted');
 const connectorKey = z.strictObject({
   origin: z.literal('connector'),
   scope: CatalogScopeSchema,
@@ -40,6 +41,7 @@ const pin = z.strictObject({
   version: ConnectorDigestSchema,
   bindingRevision: z.int().nonnegative(),
 });
+export const ConnectorPinSchema = pin.extend({ key: connectorKey });
 const summary = pin.extend({
   purpose: z.string().max(512),
   effect: z.enum(['read', 'write']),
@@ -141,11 +143,29 @@ export const ACTION_OPERATION_DEFINITIONS = {
           endpoint: GeneralConnectorEndpointSchema,
         })
       ),
-      currentSelection: z.record(z.string(), z.json()).nullable(),
+      currentSelection: z
+        .strictObject({
+          versionDigest: ConnectorDigestSchema,
+          bindingRevision: z.int().nonnegative(),
+          endpoint: GeneralConnectorEndpointSchema,
+          accountId: GeneralConnectorConnectionSchema.shape.accountId,
+          audiences: GeneralConnectorConnectionSchema.shape.audiences,
+        })
+        .nullable(),
       diff: z.array(z.record(z.string(), z.json())),
       affectedRestrictions: z.array(z.record(z.string(), z.json())),
       selectionHeld: z.boolean(),
-      usableGrants: z.array(z.record(z.string(), z.json())),
+      usableGrants: z.array(
+        z.strictObject({
+          audience: z.enum(['people', 'workers']),
+          usable: z.boolean(),
+          reason: z.string(),
+          field: z.string(),
+          grantId: z.string().nullable(),
+          referenceId: z.string().nullable(),
+          secretVersion: z.int().nonnegative().nullable(),
+        })
+      ),
       activationSteps: z.array(z.record(z.string(), z.json())),
       reviewChecks: z.array(z.string()),
     }),
@@ -228,6 +248,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
         externallyInfluenced: z.literal(true).optional(),
         resultOmitted: z.literal(true).optional(),
         resultOmittedReason: z.literal('result_too_large').optional(),
+        destinationObservation: DestinationObservationSchema.optional(),
       })
       .superRefine((output, context) => {
         if (output.resultOmitted === true) {

@@ -49,6 +49,10 @@ An operation whose result contains a one-time secret declares `returnsOneTimeSec
 
 ## Server connector and external Action grants
 
+`administration.connector-worker-check` takes `workspaceId` and `agentId`. An administrator with Workspace read access gets the loaded Agent's `selections`, each with `entryId` and `usable`. An empty list means no selection. A failed check does not mean an empty list.
+
+After a lost connector reply, read `audit.workspace-list`. Match `actionLinks` by original `requestId` and `operation` across pages. `eventId` identifies the page event, not another invocation. A missing link does not prove that nothing happened. Do not reissue the Action to inspect it. The links omit argument values and results. Core success does not prove completion at the destination.
+
 `action.connector-check` compiles a declaration and endpoint without contact. An administrator can include the proposed `connection` to check audience grants and affected Workspaces. `administration.connector-list` returns the Server catalog revision and current entries to an administrator. For a general HTTP OpenAPI connector, pass `expectedProposalDigest`, `expectedPolicyWrites` and the current `expectedRevision` to both stage and select. Stage also takes `proposedEndpoint`. Select takes `confirmedVersionHeaders` from the review and the exact staged version and Connection. Use the original request ID and input to recover a lost response. A new review is necessary after a conflicting edit.
 
 `action.describe` reports current `authority` for eligible external Actions. Use `authority.invalidatingFacts.connectionId` for an exact outside-write exception, not the authored label. `action.read` accepts a `requestId` to distinguish a fresh request from retrieval of an approved result.
