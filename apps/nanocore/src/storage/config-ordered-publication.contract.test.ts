@@ -86,7 +86,10 @@ interface OrderedPubHarness {
   ) => AdmittedOperationContext;
 }
 
-function createOrderedPubHarness(mode: 'server' | 'local' = 'server'): OrderedPubHarness {
+function createOrderedPubHarness(
+  mode: 'server' | 'local' = 'server',
+  options?: { readonly authTtlMs?: number }
+): OrderedPubHarness {
   const userId = allocateEntityId('usr');
   const sessionId = allocateEntityId('auth');
   const adminTokenId = allocateEntityId('tok');
@@ -102,7 +105,7 @@ function createOrderedPubHarness(mode: 'server' | 'local' = 'server'): OrderedPu
   );
 
   const now = new Date();
-  const expiresMs = now.getTime() + 60 * 60 * 1000;
+  const expiresMs = now.getTime() + (options?.authTtlMs ?? 60 * 60 * 1000);
   core
     .prepare(
       `INSERT INTO users(id, display_name, email, status, kind, personal_workspace_id)
@@ -774,19 +777,13 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     // 3–5. Genuine day-7 expiry WITH real owner receipt present at deciding lookup vs actual prune
     // on the SAME aged publication using owner-controlled time (zero trigger drop, zero synthetic key).
     const t0 = Date.parse('2026-12-10T00:00:00.000Z');
-    const agedValidUntilMs = t0 + 30 * 24 * 60 * 60 * 1000;
+    const agedAuthTtlMs = 30 * 24 * 60 * 60 * 1000;
     const configRegistry = createStorageOperationRegistry([configStorageOperations]);
 
     vi.useFakeTimers();
     try {
       vi.setSystemTime(t0);
-      const agedH = createOrderedPubHarness('server');
-      agedH.fixture.core
-        .prepare(`UPDATE session SET expires_at = ? WHERE user_id = ?`)
-        .run(agedValidUntilMs, agedH.userId);
-      agedH.fixture.core
-        .prepare(`UPDATE openkit_access_tokens SET expires_at = ? WHERE token_id = ?`)
-        .run(new Date(agedValidUntilMs).toISOString(), agedH.adminTokenId);
+      const agedH = createOrderedPubHarness('server', { authTtlMs: agedAuthTtlMs });
 
       const agedWsKey: ConfigEntityKey = {
         scopeKind: 'workspace',
@@ -2095,10 +2092,11 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       db.exec(`DROP TRIGGER test_fail_member2_after_member1;`);
     });
 
-    // Control: with ONLY the mid-write trigger removed, the exact same bundle commits cleanly,
-    // proving the earlier rejection came strictly from member 2 faulting after member 1 wrote.
+    // Control: with ONLY the mid-write trigger removed, the exact same bundle input (including the
+    // original boomReqId) commits cleanly, proving the earlier rejection came strictly from member 2
+    // faulting after member 1 wrote and left zero receipt or state residue behind.
     const cleanBundleAfterDrop = await h.ops['config.bundle-apply'](
-      { ...boomBundleInput, requestId: randomUUID() },
+      boomBundleInput,
       h.makeContext({ kind: 'server' })
     );
     expect(cleanBundleAfterDrop.results).toHaveLength(2);
