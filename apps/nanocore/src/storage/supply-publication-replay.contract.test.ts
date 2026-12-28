@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -9,16 +8,36 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
-import * as resourceCatalog from '../catalog/resource-catalog.js';
+import {
+  publishSupplyCatalogDocumentInTx,
+  readSupplyCatalogDocumentInTx,
+} from '../catalog/supply-catalog-sql.js';
 import { readToolServersOffMain, supplyStorageOperations } from '../catalog/supply-storage.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
+
+function makeSqlHandle(db: Database.Database): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: db.prepare(sql).run(...params).changes,
+    }),
+  };
+}
 
 function skillTree(name: string, body: string) {
   return [
@@ -117,6 +136,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   const fixture = createStorageFixture(members);
   fixtures.push(fixture);
   seedAdminUsers(fixture, members);
+  initializeFixturePolicy(fixture);
 
   let reloads = 0;
   let closedSessions = 0;
@@ -311,10 +331,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
   it('enforces identity, authority, exact 7-day boundary, pruned expiry, early receipt loss, changed/unknown inputs, and fresh-key revision conflict independently', async () => {
     const h = makeHarness(fixtures, 2);
     const [adminA, adminB] = h.members as [string, string];
-    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: h.fixture.workspaceId,
-    });
 
     // 1. Two Server admins reusing the EXACT same requestId stay independent.
     const sharedServerReqId = randomUUID();
@@ -449,8 +465,14 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
     // 8. Revoked authority returns 403 BEFORE revealing replay, conflict, or recovery_required!
-    // Break catalog.json to ensure even recovery_required is not disclosed to a revoked caller.
-    writeFileSync(wsPath, '{not valid json', 'utf8');
+    // Damage a persisted supply_entries row so authorized reads fail closed with recovery_required
+    // (digest mismatch), proving that a revoked caller receives 403 before storage damage is disclosed.
+    h.workspaceDb.prepare(`UPDATE supply_entries SET display_name = 'Tampered Entry'`).run();
+    await expect(
+      h.runWs(adminB, (ctx) =>
+        h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     // Remove adminA from Workspace membership and drop deployment administrator role.
     h.fixture.workspace
       .prepare(
@@ -481,16 +503,9 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ status: 403 });
   });
 
-  it('handles interruption before file write, interruption after file write with Commit 2 rollback, restart, missing file, unconfirmed dependent reads, and concurrent same-key requests with zero extra side effects', async () => {
+  it('handles concurrent same-key requests, Commit 1 interruption and Commit 2 rollback across restart, and damaged SQLite Supply state with zero extra side effects', async () => {
     const h = makeHarness(fixtures, 1);
     const [adminA] = h.members as [string];
-    const wsPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: h.fixture.workspaceId,
-    });
-    const serverPath = resourceCatalog.resourceCatalogDocumentPath(h.fixture.dataRoot, {
-      kind: 'server',
-    });
 
     // --- 1. Concurrent same-key requests (Workspace & Server): at most 1 publication, 1 audit, 1 receipt ---
     const wsConcurrentInput = {
@@ -514,7 +529,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     for (const r of wsRejected) {
       expect(r.reason).toMatchObject({ code: 'recovery_required', status: 409 });
     }
-    expect(JSON.parse(readFileSync(wsPath, 'utf8')).revision).toBe(1);
+    const wsAfterFirst = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+    );
+    expect(wsAfterFirst.revision).toBe(1);
+    expect(wsAfterFirst.mcp).toHaveLength(1);
     expect(h.reloads).toBe(1);
     expect(h.countReceipts('workspace')).toBe(1);
     // Subsequent retry replays cleanly with zero extra reload.
@@ -548,19 +567,23 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     for (const r of srvRejected) {
       expect(r.reason).toMatchObject({ code: 'recovery_required', status: 409 });
     }
-    expect(JSON.parse(readFileSync(serverPath, 'utf8')).revision).toBe(1);
+    const srvAfterFirst = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-list']({}, ctx)
+    );
+    expect(srvAfterFirst.revision).toBe(1);
+    expect(srvAfterFirst.entries).toHaveLength(1);
     expect(h.closedSessions).toBe(1);
     expect(h.countReceipts('server')).toBe(1);
 
-    // --- 2. Interruption after Commit 1 BEFORE file write + restart ---
-    const preFileReqId = randomUUID();
-    const preFileInput = {
+    // --- 2. Interruption after Commit 1 BEFORE Commit 2 + restart ---
+    const preCommitReqId = randomUUID();
+    const preCommitInput = {
       workspaceId: h.fixture.workspaceId,
-      requestId: preFileReqId,
+      requestId: preCommitReqId,
       expectedRevision: 1,
-      displayName: 'Interrupted Pre File',
+      displayName: 'Interrupted Pre Commit',
       allowedTools: ['a'],
-      declaration: { kind: 'http' as const, endpoint: 'https://prefile.example.test/mcp' },
+      declaration: { kind: 'http' as const, endpoint: 'https://precommit.example.test/mcp' },
     };
     const client = getCoreStorageClient(h.fixture.dataRoot);
     await client.write(
@@ -572,36 +595,46 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         dataRoot: h.fixture.dataRoot,
         admissionAuditEventId: allocateEntityId('aud'),
         commandName: 'catalog.mcp-create',
-        input: preFileInput,
+        input: preCommitInput,
       }
     );
     // Simulate Core restart (cold worker client)
     await h.restartWorker();
-    const wsBytesBeforeRetry = readFileSync(wsPath, 'utf8');
+    const wsSnapshotBeforeRetry = JSON.stringify(
+      await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+      )
+    );
     const auditsBeforeRetry = h.countAudits('workspace');
     const receiptsBeforeRetry = h.countReceipts('workspace');
     const reloadsBeforeRetry = h.reloads;
     // Retry with identical input AND changed input both refuse recovery_required with zero changes!
     await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](preFileInput, ctx))
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](preCommitInput, ctx))
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     await expect(
       h.runWs(adminA, (ctx) =>
-        h.catalogOps['catalog.mcp-create']({ ...preFileInput, displayName: 'Changed Name' }, ctx)
+        h.catalogOps['catalog.mcp-create']({ ...preCommitInput, displayName: 'Changed Name' }, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(wsPath, 'utf8')).toBe(wsBytesBeforeRetry);
+    expect(
+      JSON.stringify(
+        await h.runWs(adminA, (ctx) =>
+          h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+        )
+      )
+    ).toBe(wsSnapshotBeforeRetry);
     expect(h.countAudits('workspace')).toBe(auditsBeforeRetry);
     expect(h.countReceipts('workspace')).toBe(receiptsBeforeRetry);
     expect(h.reloads).toBe(reloadsBeforeRetry);
 
-    // --- 3. Interruption AFTER file write with Commit 2 rolled back + restart + dependent read guard ---
+    // --- 3. Commit 2 rolled back + restart: SQLite rolls back atomically while exact retry stays refused ---
     h.workspaceDb.exec(
       `CREATE TRIGGER fail_mcp_create_complete BEFORE INSERT ON audit_events
        WHEN NEW.action = 'catalog.mcp-create'
        BEGIN SELECT RAISE(ABORT, 'commit2_blocked'); END;`
     );
-    const postFileInput = {
+    const rolledBackInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
       expectedRevision: 1,
@@ -610,42 +643,59 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       declaration: { kind: 'http' as const, endpoint: 'https://unconfirmed.example.test/mcp' },
     };
     await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](postFileInput, ctx))
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](rolledBackInput, ctx))
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     h.workspaceDb.exec('DROP TRIGGER fail_mcp_create_complete;');
 
     // Restart storage workers and verify:
     await h.restartWorker();
-    const wsBytesAfterFault = readFileSync(wsPath, 'utf8');
+    const wsAfterFault = await h.runWs(adminA, (ctx) =>
+      h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+    );
+    const wsSnapshotAfterFault = JSON.stringify(wsAfterFault);
     const auditsAfterFault = h.countAudits('workspace');
     const receiptsAfterFault = h.countReceipts('workspace');
     const reloadsAfterFault = h.reloads;
-    expect(JSON.parse(wsBytesAfterFault).revision).toBe(2);
+    // Atomic SQLite Commit 2 rollback keeps standing catalog clean at revision 1.
+    expect(wsAfterFault.revision).toBe(1);
+    expect(wsAfterFault.mcp.map((entry) => entry.displayName)).toEqual(['Concurrent Tool']);
 
-    // (a) Dependent tool-server execution read refuses unconfirmed MCP target!
-    await expect(
-      readToolServersOffMain(h.fixture.dataRoot, h.fixture.workspaceId, CORE_CALLER)
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    // (a) Dependent tool-server execution read sees only the confirmed revision-1 entries (not the rolled-back entry).
+    const toolServers = await readToolServersOffMain(
+      h.fixture.dataRoot,
+      h.fixture.workspaceId,
+      CORE_CALLER
+    );
+    expect(toolServers.servers.map((server) => server.transport.endpoint)).toEqual([
+      'https://concurrent-ws.example.test/mcp',
+      'https://concurrent-srv.example.test/mcp',
+    ]);
 
-    // (b) Retrying postFileInput (same OR changed input) refuses recovery_required with zero changes!
+    // (b) Retrying rolledBackInput (same OR changed input) refuses recovery_required with zero changes!
     await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](postFileInput, ctx))
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.mcp-create'](rolledBackInput, ctx))
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
     await expect(
       h.runWs(adminA, (ctx) =>
-        h.catalogOps['catalog.mcp-create']({ ...postFileInput, displayName: 'Different' }, ctx)
+        h.catalogOps['catalog.mcp-create']({ ...rolledBackInput, displayName: 'Different' }, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(wsPath, 'utf8')).toBe(wsBytesAfterFault);
+    expect(
+      JSON.stringify(
+        await h.runWs(adminA, (ctx) =>
+          h.catalogOps['catalog.read']({ workspaceId: h.fixture.workspaceId }, ctx)
+        )
+      )
+    ).toBe(wsSnapshotAfterFault);
     expect(h.countAudits('workspace')).toBe(auditsAfterFault);
     expect(h.countReceipts('workspace')).toBe(receiptsAfterFault);
     expect(h.reloads).toBe(reloadsAfterFault);
 
     // (c) Server-side Commit 1 admission without Commit 2 + restart also refuses with zero side effects.
-    const srvPreFileInput = {
+    const srvPreCommitInput = {
       requestId: randomUUID(),
       expectedRevision: 1,
-      displayName: 'Server Pre File',
+      displayName: 'Server Pre Commit',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://srv-pre.example.test/mcp' },
     };
@@ -658,53 +708,58 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         dataRoot: h.fixture.dataRoot,
         admissionAuditEventId: allocateEntityId('aud'),
         commandName: 'administration.server-mcp-create',
-        input: srvPreFileInput,
+        input: srvPreCommitInput,
       }
     );
     await h.restartWorker();
-    const srvBytesBefore = readFileSync(serverPath, 'utf8');
+    const srvSnapshotBefore = JSON.stringify(
+      await h.runServer(adminA, (ctx) => h.serverOps['administration.server-mcp-list']({}, ctx))
+    );
     const srvAuditsBefore = h.countAudits('server');
     const srvReceiptsBefore = h.countReceipts('server');
     const srvClosedBefore = h.closedSessions;
     const srvVaultBefore = h.vaultCalls;
     await expect(
       h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-create'](srvPreFileInput, ctx)
+        h.serverOps['administration.server-mcp-create'](srvPreCommitInput, ctx)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(serverPath, 'utf8')).toBe(srvBytesBefore);
+    expect(
+      JSON.stringify(
+        await h.runServer(adminA, (ctx) => h.serverOps['administration.server-mcp-list']({}, ctx))
+      )
+    ).toBe(srvSnapshotBefore);
     expect(h.countAudits('server')).toBe(srvAuditsBefore);
     expect(h.countReceipts('server')).toBe(srvReceiptsBefore);
     expect(h.closedSessions).toBe(srvClosedBefore);
     expect(h.vaultCalls).toBe(srvVaultBefore);
 
-    // --- 4. Missing catalog.json after publication refuses recovery_required (never read as empty) ---
-    rmSync(serverPath, { force: true });
+    // --- 4. Damaged SQLite Supply revision after publication refuses recovery_required (never read as empty) ---
+    h.coreDb.prepare(`UPDATE supply_entries SET display_name = 'Tampered Server Entry'`).run();
+    await h.restartWorker();
     await expect(
-      h.runServer(adminA, (ctx) =>
-        h.serverOps['administration.server-mcp-create'](srvConcurrentInput, ctx)
-      )
+      h.runServer(adminA, (ctx) => h.serverOps['administration.server-mcp-list']({}, ctx))
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    // Even a fresh new Server write refuses recovery_required instead of treating missing file as rev 0!
-    const srvAuditsBeforeMissingWrite = h.countAudits('server');
+    // Even a fresh new Server write refuses recovery_required instead of overwriting damaged state!
+    const srvAuditsBeforeDamagedWrite = h.countAudits('server');
     await expect(
       h.runServer(adminA, (ctx) =>
         h.serverOps['administration.server-mcp-create'](
           {
             requestId: randomUUID(),
             expectedRevision: 0,
-            displayName: 'Should Refuse On Missing File',
+            displayName: 'Should Refuse On Damaged Supply',
             allowedTools: ['run'],
-            declaration: { kind: 'http', endpoint: 'https://missing.example.test/mcp' },
+            declaration: { kind: 'http', endpoint: 'https://damaged.example.test/mcp' },
           },
           ctx
         )
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(h.countAudits('server')).toBe(srvAuditsBeforeMissingWrite);
+    expect(h.countAudits('server')).toBe(srvAuditsBeforeDamagedWrite);
   });
 
-  it('preserves full catalog IDs above 128 characters across retained reads, accepted writes, replay, and rollback (review2-n3-725e717b4 A1)', async () => {
+  it('preserves full catalog IDs above 128 characters across retained reads, accepted writes, replay, and interruption isolation', async () => {
     const id128 = `s${'a'.repeat(127)}`;
     const id129 = `s${'b'.repeat(128)}`;
     const id255 = `s${'c'.repeat(254)}`;
@@ -714,21 +769,24 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(id255).toHaveLength(255);
     expect(id300).toHaveLength(300);
 
-    // 1. Retained Skills seeded without publicationAuditRefs remain readable at 128, 129, and 255 chars.
+    // 1. Skills imported through the public owner interface remain readable at 128, 129, and 255 chars.
     for (const [index, skillId] of [id128, id129, id255].entries()) {
       const h = makeHarness(fixtures, 1);
       const [adminA] = h.members as [string];
-      const seeded = resourceCatalog.importWorkspaceSkill({
-        createdAt: new Date().toISOString(),
-        dataRoot: h.fixture.dataRoot,
-        workspaceId: h.fixture.workspaceId,
-        expectedRevision: 0,
-        id: skillId,
-        displayName: `Retained Skill ${skillId.length}`,
-        activate: true,
-        producer: { id: adminA, kind: 'user' },
-        tree: skillTree(skillId, `retained-body-${index}`),
-      });
+      const seeded = await h.runWs(adminA, (ctx) =>
+        h.catalogOps['catalog.skill-import'](
+          {
+            workspaceId: h.fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            id: skillId,
+            displayName: `Retained Skill ${skillId.length}`,
+            activate: true,
+            tree: skillTree(skillId, `retained-body-${index}`),
+          },
+          ctx
+        )
+      );
       const listed = await h.runWs(adminA, (ctx) =>
         h.catalogOps['catalog.skill-list']({ workspaceId: h.fixture.workspaceId }, ctx)
       );
@@ -771,39 +829,72 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       );
     }
 
-    // 2. A retained >255-char purged catalog entry also remains readable without truncation,
+    // 2. A retained >255-char purged SQLite catalog entry also remains readable without truncation,
     // and an invalid non-catalog lookup string returns 404 rather than 500.
     const hLegacy = makeHarness(fixtures, 1);
     const [legacyAdmin] = hLegacy.members as [string];
-    const legacySeed = resourceCatalog.importWorkspaceSkill({
-      createdAt: new Date().toISOString(),
-      dataRoot: hLegacy.fixture.dataRoot,
-      workspaceId: hLegacy.fixture.workspaceId,
-      expectedRevision: 0,
-      id: id129,
-      displayName: 'Base Retained 129',
-      activate: true,
-      producer: { id: legacyAdmin, kind: 'user' },
-      tree: skillTree(id129, 'base-129'),
-    });
-    const legacyPath = resourceCatalog.catalogDocumentPath(
-      hLegacy.fixture.dataRoot,
-      hLegacy.fixture.workspaceId
+    const legacySeed = await hLegacy.runWs(legacyAdmin, (ctx) =>
+      hLegacy.catalogOps['catalog.skill-import'](
+        {
+          workspaceId: hLegacy.fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          id: id129,
+          displayName: 'Base Retained 129',
+          activate: true,
+          tree: skillTree(id129, 'base-129'),
+        },
+        ctx
+      )
     );
-    const legacyDoc = JSON.parse(readFileSync(legacyPath, 'utf8'));
-    legacyDoc.skills.entries.push({
-      id: id300,
-      displayName: 'Retained Purged 300',
-      description: null,
-      availability: 'available',
-      currentDigest: null,
+    const legacyOwner = {
+      kind: 'workspace' as const,
+      workspaceId: hLegacy.fixture.workspaceId,
+    };
+    const legacyTx = makeSqlHandle(hLegacy.workspaceDb);
+    const legacyDoc = readSupplyCatalogDocumentInTx(legacyTx, legacyOwner);
+    publishSupplyCatalogDocumentInTx(legacyTx, {
+      owner: legacyOwner,
+      expectedRevision: legacyDoc.revision,
+      document: {
+        ...legacyDoc,
+        revision: legacyDoc.revision + 1,
+        skills: {
+          ...legacyDoc.skills,
+          entries: [
+            ...legacyDoc.skills.entries,
+            {
+              id: id300,
+              displayName: 'Retained Purged 300',
+              description: null,
+              availability: 'available',
+              currentDigest: null,
+            },
+          ],
+          versions: [
+            ...legacyDoc.skills.versions,
+            {
+              ...legacySeed.version,
+              entryId: id300,
+              contentState: 'purged',
+            },
+          ],
+        },
+      },
+      proposer: { kind: 'user', id: legacyAdmin },
+      reason: 'Seed retained >255-char purged Skill entry in SQLite',
+      decisionId: `dec_${randomUUID()}`,
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: new Date().toISOString(),
+      targetGeneration: 'gen_1',
+      requestKey: `seed-300:${randomUUID()}`,
+      inputHash: 'a'.repeat(64),
     });
-    legacyDoc.skills.versions.push({
-      ...legacySeed.version,
-      entryId: id300,
-      contentState: 'purged',
-    });
-    writeFileSync(legacyPath, `${JSON.stringify(legacyDoc, null, 2)}\n`, 'utf8');
+    hLegacy.workspaceDb
+      .prepare(
+        `UPDATE supply_payload_state SET content_state = 'purged' WHERE entry_id = ? AND digest = ?`
+      )
+      .run(id300, legacySeed.version.digest);
 
     const versions300 = await hLegacy.runWs(legacyAdmin, (ctx) =>
       hLegacy.catalogOps['catalog.skill-version-list'](
@@ -836,13 +927,9 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ status: 404 });
 
     // 3. Accepted write range (129 and 255 chars): confirmed publication, expired-receipt replay,
-    // rollback refusal, and unrelated healthy long-ID isolation.
+    // Commit 2 rollback refusal, and unrelated healthy long-ID isolation.
     const hWrite = makeHarness(fixtures, 1);
     const [adminW] = hWrite.members as [string];
-    const wsPath = resourceCatalog.catalogDocumentPath(
-      hWrite.fixture.dataRoot,
-      hWrite.fixture.workspaceId
-    );
 
     const import129Req = {
       workspaceId: hWrite.fixture.workspaceId,
@@ -874,10 +961,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(imported255.entry.id).toBe(id255);
     expect(imported255.revision).toBe(2);
 
-    const docAfterImport = JSON.parse(readFileSync(wsPath, 'utf8'));
-    expect(docAfterImport.publicationAuditRefs[`skill:${id129}`]).toBeTruthy();
-    expect(docAfterImport.publicationAuditRefs[`skill:${id255}`]).toBeTruthy();
-
     const versions255 = await hWrite.runWs(adminW, (ctx) =>
       hWrite.catalogOps['catalog.skill-version-list'](
         { workspaceId: hWrite.fixture.workspaceId, skillId: id255 },
@@ -896,7 +979,6 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       digest: imported255.version.digest,
       expectedPinDigest: null,
     };
-    const beforePinDoc = readFileSync(wsPath, 'utf8');
     const pinned255 = await hWrite.runWs(adminW, (ctx) =>
       hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx)
     );
@@ -908,34 +990,41 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     expect(replayedPin255).toEqual(pinned255);
 
-    // Roll back catalog.json for the 255-char Skill (keeping rev 3 so only target 255 is rolled back).
-    const rolledDoc = JSON.parse(beforePinDoc);
-    rolledDoc.revision = 3;
-    writeFileSync(wsPath, `${JSON.stringify(rolledDoc, null, 2)}\n`, 'utf8');
+    // Abort Commit 2 on a subsequent 255-char update: exact retry refuses recovery_required while
+    // SQLite preserves the confirmed revision-3 state and keeps the unrelated 129-char Skill readable.
+    hWrite.workspaceDb.exec(
+      `CREATE TRIGGER fail_255_unpin_complete BEFORE INSERT ON audit_events
+       WHEN NEW.action = 'catalog.skill-pin'
+       BEGIN SELECT RAISE(ABORT, 'commit2_blocked'); END;`
+    );
+    const unpin255Req = {
+      workspaceId: hWrite.fixture.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: 3,
+      skillId: id255,
+      digest: null,
+      expectedPinDigest: imported255.version.digest,
+    };
+    await expect(
+      hWrite.runWs(adminW, (ctx) => hWrite.catalogOps['catalog.skill-pin'](unpin255Req, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    hWrite.workspaceDb.exec('DROP TRIGGER fail_255_unpin_complete;');
 
     await expect(
-      hWrite.runWs(adminW, (ctx) =>
-        hWrite.catalogOps['catalog.skill-version-list'](
-          { workspaceId: hWrite.fixture.workspaceId, skillId: id255 },
-          ctx
-        )
+      hWrite.runWs(adminW, (ctx) => hWrite.catalogOps['catalog.skill-pin'](unpin255Req, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const confirmed255 = await hWrite.runWs(adminW, (ctx) =>
+      hWrite.catalogOps['catalog.skill-version-read'](
+        {
+          workspaceId: hWrite.fixture.workspaceId,
+          skillId: id255,
+          digest: imported255.version.digest,
+        },
+        ctx
       )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      hWrite.runWs(adminW, (ctx) =>
-        hWrite.catalogOps['catalog.skill-version-read'](
-          {
-            workspaceId: hWrite.fixture.workspaceId,
-            skillId: id255,
-            digest: imported255.version.digest,
-          },
-          ctx
-        )
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      hWrite.runWs(adminW, (ctx) => hWrite.catalogOps['catalog.skill-pin'](pin255Req, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    );
+    expect(confirmed255.version.entryId).toBe(id255);
 
     // Healthy unrelated 129-char Skill stays readable!
     const healthy129 = await hWrite.runWs(adminW, (ctx) =>
