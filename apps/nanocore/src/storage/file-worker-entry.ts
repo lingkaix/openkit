@@ -75,7 +75,11 @@ import {
 } from '../knowledge/knowledge-package/format.js';
 import { remintKnowledgePackage } from '../knowledge/knowledge-package-remint.js';
 import { admitMemoryPageSources } from '../knowledge/memory-page-sources.js';
-import { KnowledgeNotebook, validateNotebookFiles } from '../knowledge/notebook.js';
+import {
+  findIntroducingCommitsStreaming,
+  KnowledgeNotebook,
+  validateNotebookFiles,
+} from '../knowledge/notebook.js';
 import { attributeNotebookPages } from '../knowledge/notebook-edit.js';
 import { NotebookError } from '../knowledge/notebook-error.js';
 import { type NotebookIdentity, readNotebookOrigins } from '../knowledge/notebook-origins.js';
@@ -165,9 +169,12 @@ import { WorkerTaskError } from './file-worker-error.js';
 import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
+  FileWorkerDerivedTextInput,
+  FileWorkerDerivedTextOutcome,
   FileWorkerInstallPackageFilesResult,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerMatchedHistoryItem,
+  FileWorkerMessage,
   FileWorkerNotebookListPage,
   FileWorkerNotebookRefusal,
   FileWorkerNotebookValidation,
@@ -710,20 +717,26 @@ function* derivedTextParts(text: string): Generator<Buffer> {
 /** The disk or the process has no room for the file. A name that is taken counts as no room, too. */
 const NO_ROOM = ['ENOSPC', 'EDQUOT', 'EFBIG', 'EMFILE', 'ENFILE', 'EEXIST'];
 
-async function writeDerivedText(
-  request: Extract<FileWorkerRequest, { kind: 'write-derived-text' }>
+/** Writes and verifies one derived text file inside an already-created private directory. */
+async function writeOneDerivedText(
+  directory: string,
+  file: FileWorkerDerivedTextInput,
+  deadlineAt: number,
+  signal: AbortSignal
 ): Promise<void> {
+  signal.throwIfAborted();
+  if (Date.now() > deadlineAt)
+    throw new WorkerTaskError('storage_capacity_unavailable', 'The write took too long.');
   const digest = createHash('sha256');
   let written = 0;
   try {
-    await makePrivateTreeDirectory(request.directory);
     await writePrivateTreeFile({
-      path: join(request.directory, request.name),
-      source: Readable.from(derivedTextParts(request.text), { objectMode: true, highWaterMark: 1 }),
-      signal: new AbortController().signal,
+      path: join(directory, file.name),
+      source: Readable.from(derivedTextParts(file.text), { objectMode: true, highWaterMark: 1 }),
+      signal,
       cancellationMessage: 'The write of a derived text was stopped.',
       onChunk: (bytes) => {
-        if (Date.now() > request.deadlineAt)
+        if (Date.now() > deadlineAt)
           throw new WorkerTaskError('storage_capacity_unavailable', 'The write took too long.');
         digest.update(bytes);
       },
@@ -731,10 +744,26 @@ async function writeDerivedText(
         written += count;
       },
       validate: () => {
-        if (written !== request.byteLength || digest.digest('hex') !== request.contentDigest)
+        if (written !== file.byteLength || digest.digest('hex') !== file.contentDigest)
           throw new WorkerTaskError('conflict', 'The text is not the one that was named.');
       },
     });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
+      throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.', {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+}
+
+async function writeDerivedText(
+  request: Extract<FileWorkerRequest, { kind: 'write-derived-text' }>
+): Promise<void> {
+  try {
+    await makePrivateTreeDirectory(request.directory);
   } catch (error) {
     if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
       throw new WorkerTaskError('storage_capacity_unavailable', 'There is no room for the text.', {
@@ -743,6 +772,54 @@ async function writeDerivedText(
     }
     throw error;
   }
+  await writeOneDerivedText(
+    request.directory,
+    request,
+    request.deadlineAt,
+    new AbortController().signal
+  );
+}
+
+async function writeDerivedTexts(
+  request: Extract<FileWorkerRequest, { kind: 'write-derived-texts' }>,
+  signal: AbortSignal
+): Promise<{ readonly results: readonly FileWorkerDerivedTextOutcome[] }> {
+  signal.throwIfAborted();
+  if (request.files.length === 0) return { results: [] };
+  try {
+    await makePrivateTreeDirectory(request.directory);
+  } catch (error) {
+    if (NO_ROOM.includes((error as NodeJS.ErrnoException).code ?? '')) {
+      return {
+        results: request.files.map(() => ({
+          ok: false as const,
+          code: 'storage_capacity_unavailable' as const,
+        })),
+      };
+    }
+    throw error;
+  }
+  const results: FileWorkerDerivedTextOutcome[] = [];
+  for (let index = 0; index < request.files.length; index++) {
+    signal.throwIfAborted();
+    const file = request.files[index]!;
+    try {
+      await writeOneDerivedText(request.directory, file, request.deadlineAt, signal);
+      results.push({ ok: true });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof WorkerTaskError && error.code === 'storage_capacity_unavailable') {
+        results.push({ ok: false, code: 'storage_capacity_unavailable' });
+      } else {
+        throw error;
+      }
+    }
+    if (index % 16 === 15) {
+      await setImmediate();
+      signal.throwIfAborted();
+    }
+  }
+  return { results };
 }
 
 async function readRegularFileNoFollow(filePath: string, maxBytes?: number): Promise<Buffer> {
@@ -905,7 +982,7 @@ function orRefusal<T>(work: () => T): T | FileWorkerNotebookRefusal {
   }
 }
 
-async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
+async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): Promise<unknown> {
   switch (request.kind) {
     case 'exists':
       return { exists: existsSync(request.path) };
@@ -1099,6 +1176,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'search-knowledge-pages': {
+      signal.throwIfAborted();
       if (!existsSync(request.repoPath)) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
@@ -1106,15 +1184,27 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       if (!parsedQuery.ok || parsedQuery.query.terms.length === 0) {
         return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
       }
-      const notebook = new KnowledgeNotebook({
+      const notebook = await new KnowledgeNotebook({
         repositoryPath: request.repoPath,
         selectedRevision: request.revision,
-      });
+      }).withPreparedReadsAsync([request.revision], { sources: true }, signal);
+      signal.throwIfAborted();
       const snapshot = await notebook.readRevisionWithSourcesAsync(request.revision, {
         sources: false,
       });
-      const matches: FileWorkerKnowledgeSearchMatch[] = [];
+      const searchable: {
+        readonly id: string;
+        readonly title: string;
+        readonly matched: boolean;
+      }[] = [];
+      const preloadedSources = new Map<string, readonly string[]>();
+      let scanned = 0;
       for (const [pagePath, content] of Object.entries(snapshot.files)) {
+        if (scanned > 0 && scanned % 16 === 0) {
+          await setImmediate();
+          signal.throwIfAborted();
+        }
+        scanned += 1;
         if (!pagePath.endsWith('.md')) continue;
         const id = pagePath.slice(0, -3);
         const parsed = parseOkfDocument({ path: pagePath, content });
@@ -1129,27 +1219,58 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
           typeof parsed.document.frontmatter.status === 'string' &&
           parsed.document.frontmatter.status !== 'stable'
         ) {
+          const draftSources =
+            parsed.document.frontmatter.sources !== undefined
+              ? extractOkfSourceReferences(parsed.document)
+              : [];
+          if (draftSources !== null) {
+            preloadedSources.set(`${request.revision}\0${pagePath}`, draftSources);
+          }
           continue;
         }
         const rawSources = parsed.document.frontmatter.sources;
-        if (rawSources !== undefined && extractOkfSourceReferences(parsed.document) === null) {
+        const parsedSources =
+          rawSources !== undefined ? extractOkfSourceReferences(parsed.document) : [];
+        if (parsedSources === null) {
           throw new WorkerTaskError(
             'recovery_required',
             `Workspace Knowledge page "${pagePath}" has invalid sources metadata.`
           );
         }
+        preloadedSources.set(`${request.revision}\0${pagePath}`, parsedSources);
         const rawTitle =
           typeof parsed.document.frontmatter.title === 'string'
             ? parsed.document.frontmatter.title.trim()
             : '';
         const title = rawTitle || id;
         const body = parsed.document.body;
-        if (!containsQueryInFields([title, id, body], parsedQuery.query)) {
-          continue;
-        }
-        matches.push({ id, title });
+        searchable.push({
+          id,
+          title,
+          matched: containsQueryInFields([title, id, body], parsedQuery.query),
+        });
       }
-      matches.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      searchable.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      if (searchable.length === 0) {
+        return { matches: [] satisfies readonly FileWorkerKnowledgeSearchMatch[] };
+      }
+      signal.throwIfAborted();
+      // Search checks the same pages for every word before filtering by match.
+      const [listed] = await readNotebookOrigins(
+        notebook,
+        request.identity,
+        [{ before: null, after: request.revision, paths: searchable.map(({ id }) => `${id}.md`) }],
+        { preloadedSources, signal }
+      );
+      const originsByPath = new Map((listed?.texts ?? []).map(({ path, after }) => [path, after]));
+      const matches: FileWorkerKnowledgeSearchMatch[] = searchable.map(
+        ({ id, title, matched }) => ({
+          id,
+          title,
+          matched,
+          origins: originsByPath.get(`${id}.md`) ?? NO_WORK,
+        })
+      );
       return { matches };
     }
 
@@ -1199,7 +1320,8 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       return readNotebookOrigins(
         new KnowledgeNotebook({ repositoryPath: request.repoPath }),
         request.identity,
-        request.comparisons
+        request.comparisons,
+        { signal }
       );
 
     case 'read-notebook-pages': {
@@ -1516,6 +1638,9 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
       await writeDerivedText(request);
       return { ok: true };
 
+    case 'write-derived-texts':
+      return writeDerivedTexts(request, signal);
+
     case 'remove-derived-tree':
       await removePrivateTree(request.path);
       return { ok: true };
@@ -1551,6 +1676,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
     }
 
     case 'exec-notebook-git': {
+      if (!request.mutating) signal.throwIfAborted();
       const root = lstatSync(request.repositoryPath, { throwIfNoEntry: false });
       if (root && (!root.isDirectory() || root.isSymbolicLink())) {
         throw new WorkerTaskError(
@@ -1590,6 +1716,7 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
             {
               encoding: 'buffer',
               maxBuffer: request.maxBuffer,
+              ...(request.mutating ? {} : { signal }),
               env: {
                 PATH: process.env.PATH,
                 LANG: 'C',
@@ -1613,8 +1740,28 @@ async function handleRequest(request: FileWorkerRequest): Promise<unknown> {
         });
         return { bytes: new Uint8Array(stdout.buffer, stdout.byteOffset, stdout.byteLength) };
       } catch (error) {
+        if (!request.mutating) signal.throwIfAborted();
         logRedactedErrorCause('notebook_git_plumbing_failed', error);
         throw new WorkerTaskError('recovery_required', 'Notebook Git plumbing command failed.', {
+          cause: error,
+        });
+      }
+    }
+
+    case 'find-notebook-introducing-commits': {
+      signal.throwIfAborted();
+      try {
+        const commits = await findIntroducingCommitsStreaming({
+          repositoryPath: request.repositoryPath,
+          revision: request.revision,
+          expectedBlobs: new Map(Object.entries(request.expectedBlobs)),
+          signal,
+        });
+        return { commits: Object.fromEntries(commits) };
+      } catch (error) {
+        signal.throwIfAborted();
+        logRedactedErrorCause('notebook_git_plumbing_failed', error);
+        throw new WorkerTaskError('recovery_required', 'Notebook Git history walk failed.', {
           cause: error,
         });
       }
@@ -1988,8 +2135,15 @@ function messageOf(error: unknown): string {
 
 if (parentPort) {
   const port = parentPort;
-  port.on('message', (message: FileWorkerRequest) => {
-    void handleRequest(message)
+  const activeTaskControllers = new Map<number, AbortController>();
+  port.on('message', (message: FileWorkerMessage) => {
+    if (message.kind === 'cancel-task') {
+      activeTaskControllers.get(message.targetId)?.abort();
+      return;
+    }
+    const controller = new AbortController();
+    activeTaskControllers.set(message.id, controller);
+    void handleRequest(message, controller.signal)
       .then((value) => {
         const reply: FileWorkerReply = { id: message.id, ok: true, value };
         // A secret moves to the asking thread, and no copy of it stays here.
@@ -1997,8 +2151,9 @@ if (parentPort) {
         port.postMessage(reply, secret ? [secret.buffer] : []);
       })
       .catch((error: unknown) => {
-        const reply: FileWorkerReply =
-          error instanceof WorkerTaskError
+        const reply: FileWorkerReply = controller.signal.aborted
+          ? { id: message.id, ok: false, code: 'io_error', message: 'File operation aborted.' }
+          : error instanceof WorkerTaskError
             ? { id: message.id, ok: false, code: error.code, message: error.message }
             : {
                 id: message.id,
@@ -2007,6 +2162,9 @@ if (parentPort) {
                 message: messageOf(error),
               };
         port.postMessage(reply);
+      })
+      .finally(() => {
+        activeTaskControllers.delete(message.id);
       });
   });
 }

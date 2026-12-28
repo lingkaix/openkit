@@ -44,6 +44,16 @@ const FILES = {
   ],
 };
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 function makeClient(listFiles: CoreClient['operations']['runtime.file-list']): CoreClient {
   return {
     operations: {
@@ -354,40 +364,311 @@ describe('Configuration settings', () => {
     await waitFor(() => expect(listFiles).toHaveBeenCalledTimes(2));
   });
 
-  it('keeps a conflicting draft until the user explicitly reloads the file', async () => {
+  // A-STO-43 and DESIGN.md §9.12. A read cannot discard work or change its base.
+  it('keeps a conflicting draft until the person reviews and explicitly accepts the latest file', async () => {
     const user = userEvent.setup();
     const client = makeClient(vi.fn().mockResolvedValue(FILES));
-    const getFile = vi.mocked(client.operations['runtime.file-read']);
-    getFile
-      .mockResolvedValueOnce({
-        file: FILES.files[0],
-        content: '{\n  "mode": "server"\n}\n',
-      })
-      .mockResolvedValueOnce({
-        file: { ...FILES.files[0], revision: 'revision-remote' },
-        content: '{\n  "mode": "remote"\n}\n',
-      });
-    vi.mocked(client.operations['runtime.file-update']).mockRejectedValueOnce(
-      new ApiCallError(409, 'revision conflict', { code: 'config_file_revision_conflict' })
+    const read = vi.mocked(client.operations['runtime.file-read']);
+    const update = vi.mocked(client.operations['runtime.file-update']);
+    const latest = {
+      file: { ...FILES.files[0], revision: 'other-editor' },
+      content: '{"mode":"server","futureOption":42}',
+    };
+    update.mockRejectedValueOnce(
+      new ApiCallError(409, 'conflict', { code: 'config_file_revision_conflict' })
     );
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(true);
     renderScreen(client);
-
-    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
-    const localDraft = '{\n  "mode": "local"\n}\n';
-    fireEvent.change(editor, { target: { value: localDraft } });
-    await user.click(screen.getByRole('button', { name: 'Save file' }));
-
-    expect(
-      await screen.findByText(
-        'This file changed after it was opened. Reload it before saving your draft.'
-      )
-    ).toBeInTheDocument();
-    expect(editor).toHaveValue(localDraft);
-
+    const editor = () => screen.getByRole('textbox', { name: 'server.jsonc source' });
+    await screen.findByRole('textbox', { name: 'server.jsonc source' });
+    const draft = '{"mode":"local"}';
+    fireEvent.change(editor(), { target: { value: draft } });
+    read.mockResolvedValue(latest);
+    const save = () => screen.getByRole('button', { name: 'Save file' });
+    await user.click(save());
+    expect(await screen.findByText(/file changed/i)).toBeVisible();
+    expect(editor()).toHaveValue(draft);
+    expect(update.mock.calls[0]?.[0]).toMatchObject({
+      content: draft,
+      expectedRevision: 'revision-1',
+    });
+    expect(save()).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Reload file' }));
-    await waitFor(() => expect(editor).toHaveValue('{\n  "mode": "remote"\n}\n'));
-    expect(getFile).toHaveBeenCalledTimes(2);
+    const discard = await screen.findByRole('button', { name: /discard edits and use latest/i });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(screen.getByText(/latest version/i)).toBeVisible();
+    expect(document.body).toHaveTextContent('futureOption');
+    expect(editor()).toHaveValue(draft);
+    expect(save()).toBeDisabled();
+    expect(update).toHaveBeenCalledTimes(1);
+    await user.click(discard);
+    await waitFor(() => expect(editor()).toHaveValue(latest.content));
+    const edited = latest.content.replace('server', 'local');
+    fireEvent.change(editor(), { target: { value: edited } });
+    await user.click(save());
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1][0]).toMatchObject({
+      content: edited,
+      expectedRevision: 'other-editor',
+    });
+  });
+
+  it.each(['clean', 'dirty'])(
+    'keeps typing that starts after Reload file on a %s editor',
+    async (initial) => {
+      const user = userEvent.setup();
+      const client = makeClient(vi.fn().mockResolvedValue(FILES));
+      const read = vi.mocked(client.operations['runtime.file-read']);
+      const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(true);
+      const { queryClient } = renderScreen(client);
+      const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
+      if (initial === 'dirty') fireEvent.change(editor, { target: { value: '// First\n{}' } });
+      const pending = deferred<Awaited<ReturnType<typeof read>>>();
+      read.mockReturnValueOnce(pending.promise);
+      await user.click(screen.getByRole('button', { name: 'Reload file' }));
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      const draft = '// Later typing\n{}';
+      fireEvent.change(editor, { target: { value: draft } });
+      await act(async () =>
+        pending.resolve({
+          file: { ...FILES.files[0], revision: 'newer' },
+          content: '// Other person\n{}',
+        })
+      );
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      await waitFor(() => {
+        expect(screen.getByRole('textbox', { name: 'server.jsonc source' })).toHaveValue(draft);
+        expect(screen.getByText(/file changed/i)).toBeVisible();
+      });
+      expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['old content', 'error'])(
+    'ignores a superseded refresh that returns %s after the newer file',
+    async (outcome) => {
+      const user = userEvent.setup();
+      const client = makeClient(vi.fn().mockResolvedValue(FILES));
+      const read = vi.mocked(client.operations['runtime.file-read']);
+      const { queryClient } = renderScreen(client);
+      const name = 'server.jsonc source';
+      const original = ((await screen.findByRole('textbox', { name })) as HTMLTextAreaElement)
+        .value;
+      const slow = deferred<Awaited<ReturnType<typeof read>>>();
+      read.mockReturnValueOnce(slow.promise).mockResolvedValue({
+        file: { ...FILES.files[0], revision: 'current' },
+        content: '// Latest\n{}',
+      });
+      // The first background refresh resolves after the second one.
+      const earlier = queryClient.refetchQueries();
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      await act(async () => queryClient.refetchQueries());
+      await waitFor(() =>
+        expect(screen.getByRole('textbox', { name })).toHaveValue('// Latest\n{}')
+      );
+      const draft = '// Edit of latest\n{}';
+      fireEvent.change(screen.getByRole('textbox', { name }), { target: { value: draft } });
+      await act(async () => {
+        if (outcome === 'error') slow.reject(new ApiCallError(503, 'late'));
+        else slow.resolve({ file: FILES.files[0], content: original });
+        await earlier;
+      });
+      expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Save file' }));
+      await waitFor(() =>
+        expect(client.operations['runtime.file-update']).toHaveBeenCalledWith({
+          id: 'server.jsonc',
+          kind: 'server',
+          content: draft,
+          expectedRevision: 'current',
+        })
+      );
+    }
+  );
+
+  it('keeps edits and blocks Save when a refreshed file is missing and the next check fails', async () => {
+    const user = userEvent.setup();
+    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const read = vi.mocked(client.operations['runtime.file-read']);
+    const { queryClient } = renderScreen(client);
+    const name = 'server.jsonc source';
+    const draft = '// Keep me\n{}';
+    fireEvent.change(await screen.findByRole('textbox', { name }), { target: { value: draft } });
+    read
+      .mockRejectedValueOnce(new ApiCallError(404, 'gone'))
+      .mockRejectedValueOnce(new ApiCallError(503, 'offline'));
+    await act(async () => queryClient.refetchQueries());
+    const retry = await screen.findByRole('button', { name: /try again|check file/i });
+    expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
+    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+    await user.click(retry);
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
+    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+    expect(client.operations['runtime.file-update']).not.toHaveBeenCalled();
+  });
+
+  it('saves only the submitted text and keeps later typing on the acknowledged revision', async () => {
+    const user = userEvent.setup();
+    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const update = vi.mocked(client.operations['runtime.file-update']);
+    const pending = deferred<Awaited<ReturnType<typeof update>>>();
+    update.mockReturnValueOnce(pending.promise);
+    const { queryClient } = renderScreen(client);
+    const editor = await screen.findByRole('textbox', { name: 'server.jsonc source' });
+    const save = () => screen.getByRole('button', { name: 'Save file' });
+    const submitted = '// Submitted\n{}';
+    const later = '// Typed later\n{}';
+    fireEvent.change(editor, { target: { value: submitted } });
+    await user.click(save());
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(save()).toBeDisabled();
+    fireEvent.change(editor, { target: { value: later } });
+    await act(async () =>
+      pending.resolve({ file: { ...FILES.files[0], revision: 'ack' }, diagnostics: [] })
+    );
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(screen.getByRole('textbox', { name: 'server.jsonc source' })).toHaveValue(later);
+    expect(screen.getByText('Unsaved')).toBeVisible();
+    await user.click(save());
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(
+      update.mock.calls.map(([{ content, expectedRevision }]) => [content, expectedRevision])
+    ).toEqual([
+      [submitted, 'revision-1'],
+      [later, 'ack'],
+    ]);
+  });
+
+  it.each(['acknowledged', 'unknown'])(
+    'protects a return to the original text during a save whose outcome is %s',
+    async (outcome) => {
+      const user = userEvent.setup();
+      const client = makeClient(vi.fn().mockResolvedValue(FILES));
+      const original = '{}';
+      const submitted = '// Submitted\n{}';
+      vi.mocked(client.operations['runtime.file-read']).mockImplementation(async ({ id }) => ({
+        file: FILES.files.find((file) => file.id === id)!,
+        content: id === 'server.jsonc' ? original : '// Provider\n{}',
+      }));
+      const update = vi.mocked(client.operations['runtime.file-update']);
+      const pending = deferred<Awaited<ReturnType<typeof update>>>();
+      update.mockReturnValueOnce(pending.promise);
+      const { queryClient } = renderScreen(client);
+      const source = { name: 'server.jsonc source' };
+      const editor = await screen.findByRole('textbox', source);
+      expect(editor).toHaveValue(original);
+      fireEvent.change(editor, { target: { value: submitted } });
+      await user.click(screen.getByRole('button', { name: 'Save file' }));
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+      expect(update.mock.calls[0][0]).toMatchObject({
+        content: submitted,
+        expectedRevision: 'revision-1',
+      });
+      fireEvent.change(editor, { target: { value: original } });
+      if (outcome === 'unknown') {
+        await act(async () => pending.reject(new Error('connection lost')));
+        expect(await screen.findByRole('button', { name: 'Check file' })).toBeVisible();
+        expect(screen.queryByText('Saved')).not.toBeInTheDocument();
+        expect(screen.getByRole('textbox', source)).toHaveValue(original);
+        expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+        expect(update).toHaveBeenCalledTimes(1);
+        return;
+      }
+
+      const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(false);
+      await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
+      await act(async () =>
+        pending.resolve({ file: { ...FILES.files[0], revision: 'ack' }, diagnostics: [] })
+      );
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('textbox', source)).toHaveValue(original);
+      expect(screen.getByText('Unsaved')).toBeVisible();
+      await user.click(screen.getByRole('button', { name: 'Save file' }));
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+      expect(update.mock.calls[1][0]).toMatchObject({
+        id: 'server.jsonc',
+        content: original,
+        expectedRevision: 'ack',
+      });
+    }
+  );
+
+  it('keeps the selected file and its revision when a save of another file finishes late', async () => {
+    const user = userEvent.setup();
+    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const [server, provider] = FILES.files;
+    vi.mocked(client.operations['runtime.file-read']).mockImplementation(async ({ id }) => ({
+      file: id === server.id ? server : provider,
+      content: id === server.id ? '{}' : '// Provider\n{}',
+    }));
+    const update = vi.mocked(client.operations['runtime.file-update']);
+    const pending = deferred<Awaited<ReturnType<typeof update>>>();
+    update
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({ file: { ...provider, revision: 'saved-provider' }, diagnostics: [] });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const { queryClient } = renderScreen(client);
+    fireEvent.change(await screen.findByRole('textbox', { name: 'server.jsonc source' }), {
+      target: { value: '// Server\n{}' },
+    });
+    await user.click(screen.getByRole('button', { name: 'Save file' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByRole('row', { name: 'openai.provider.jsonc' }));
+    const name = `${provider.path} source`;
+    const draft = '// My provider\n{}';
+    fireEvent.change(await screen.findByRole('textbox', { name }), { target: { value: draft } });
+    await act(async () =>
+      pending.resolve({
+        file: { ...FILES.files[0], revision: 'late-server-save' },
+        diagnostics: [],
+      })
+    );
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    expect(screen.getByRole('textbox', { name })).toHaveValue(draft);
+    await user.click(screen.getByRole('button', { name: 'Save file' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1][0]).toMatchObject({
+      id: provider.id,
+      kind: provider.kind,
+      expectedRevision: provider.revision,
+      content: draft,
+    });
+  });
+
+  it('checks an unknown save without replaying the write or discarding the draft', async () => {
+    const user = userEvent.setup();
+    const client = makeClient(vi.fn().mockResolvedValue(FILES));
+    const update = vi
+      .mocked(client.operations['runtime.file-update'])
+      .mockRejectedValueOnce(new Error('connection lost'));
+    const read = vi.mocked(client.operations['runtime.file-read']);
+    renderScreen(client);
+    const draft = '// My draft\n{}';
+    fireEvent.change(await screen.findByRole('textbox', { name: 'server.jsonc source' }), {
+      target: { value: draft },
+    });
+    await user.click(screen.getByRole('button', { name: 'Save file' }));
+    expect(
+      await screen.findByText(/could not confirm|couldn't confirm|unknown|not sure/i)
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+    expect(screen.queryByText('Saved')).not.toBeInTheDocument();
+    read.mockResolvedValue({
+      file: { ...FILES.files[0], revision: 'different' },
+      content: '// Different\n{}',
+    });
+    await user.click(screen.getByRole('button', { name: 'Check file' }));
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/file changed/i)).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'server.jsonc source' })).toHaveValue(draft);
+    expect(screen.getByRole('button', { name: 'Save file' })).toBeDisabled();
+    expect(update).toHaveBeenCalledTimes(1);
   });
 
   it('loads the server-owned schema on demand and follows the selected file kind', async () => {

@@ -7,6 +7,7 @@ import {
   type ResolvedLogicalModel,
   type ResolvedLogicalModelConcreteRoute,
   type ResolvedTranscriptionRoute,
+  selectLayerRouteMembers,
 } from './logical-models.js';
 import type { PiAiFailure, PiAiFailureKind } from './pi-ai-failure.js';
 import type { CachedSubscriptionQuotaSnapshot } from './provider-subscription-accounts.js';
@@ -393,48 +394,47 @@ function expandLogicalModel(
     memberPath: readonly string[],
     viaSmartSoFar: boolean
   ): MemberExpansion => {
-    if (isLogicalModelAllowed && !isLogicalModelAllowed(node.id)) {
+    if (
+      logicalPath.includes(node.id) ||
+      (isLogicalModelAllowed && !isLogicalModelAllowed(node.id))
+    ) {
       return { ready: [], cooling: [], excluded: [] };
     }
     const nextLogicalPath = [...logicalPath, node.id];
     const viaSmart = viaSmartSoFar || node.routing.strategy === 'smart';
     const strategy = node.routing.strategy;
-    const excluded: GatewaySelection[] = [];
+    const selected = selectLayerRouteMembers(node);
 
     if (strategy === 'manual') {
-      const targetMember =
-        node.routing.pick !== undefined
-          ? node.routes.find((route) => route.id === node.routing.pick)
-          : node.routes[0];
-      const ready: CandidateNode[] = [];
-      const cooling: CandidateNode[] = [];
-      for (const member of node.routes) {
+      const targetMember = selected[0];
+      const expanded = targetMember
+        ? expandMember(targetMember, nextLogicalPath, [...memberPath, targetMember.id], viaSmart)
+        : { ready: [], cooling: [], excluded: [] };
+      const excluded = node.routes.flatMap((member) => {
+        if (member === targetMember) return expanded.excluded;
+        if (!isResolvedLogicalModelConcreteRoute(member)) return [];
         const nextPath = [...memberPath, member.id];
-        if (member !== targetMember) {
-          if (isResolvedLogicalModelConcreteRoute(member)) {
-            excluded.push({
-              route: { ...member, id: makePathId(nextPath) },
-              path: nextPath,
-              logicalModelIds: nextLogicalPath,
-              viaSmart,
-              selected: false,
-              reason: 'manual_unselected',
-            });
-          }
-          continue;
-        }
-        const expanded = expandMember(member, nextLogicalPath, nextPath, viaSmart);
-        ready.push(...expanded.ready);
-        cooling.push(...expanded.cooling);
-        excluded.push(...expanded.excluded);
-      }
-      return { ready, cooling, excluded };
+        return [
+          {
+            route: { ...member, id: makePathId(nextPath) },
+            path: nextPath,
+            logicalModelIds: nextLogicalPath,
+            viaSmart,
+            selected: false,
+            reason: 'manual_unselected',
+          },
+        ];
+      });
+      return { ready: expanded.ready, cooling: expanded.cooling, excluded };
     }
 
-    const memberExpansions = node.routes.map((member) =>
-      expandMember(member, nextLogicalPath, [...memberPath, member.id], viaSmart)
+    return orderMemberExpansions(
+      node.id,
+      strategy,
+      selected.map((member) =>
+        expandMember(member, nextLogicalPath, [...memberPath, member.id], viaSmart)
+      )
     );
-    return orderMemberExpansions(node.id, strategy, memberExpansions, excluded);
   };
 
   const expandMember = (
@@ -505,9 +505,6 @@ function expandLogicalModel(
         : { ready: [node], cooling: [], excluded: [] };
     }
 
-    if (isLogicalModelAllowed && !isLogicalModelAllowed(member.logicalModelId)) {
-      return { ready: [], cooling: [], excluded: [] };
-    }
     return expandLayer(member.target, logicalPath, nextPath, viaSmart);
   };
 
@@ -690,24 +687,24 @@ export async function planLogicalModelAsync(
 function orderMemberExpansions(
   logicalModelId: string,
   strategy: 'order' | 'rotate' | 'smart',
-  memberExpansions: readonly MemberExpansion[],
-  excluded: GatewaySelection[]
+  memberExpansions: readonly MemberExpansion[]
 ): MemberExpansion {
-  const allExcluded = [...excluded, ...memberExpansions.flatMap((m) => m.excluded)];
+  const excluded = memberExpansions.flatMap((m) => m.excluded);
 
   if (strategy === 'order') {
     return {
       ready: memberExpansions.flatMap((m) => m.ready),
       cooling: memberExpansions.flatMap((m) => m.cooling),
-      excluded: allExcluded,
+      excluded,
     };
   }
 
+  const readyMembers = memberExpansions.filter((m) => m.ready.length > 0);
+  const coolingMembers = memberExpansions.filter(
+    (m) => m.ready.length === 0 && m.cooling.length > 0
+  );
+
   if (strategy === 'rotate') {
-    const readyMembers = memberExpansions.filter((m) => m.ready.length > 0);
-    const coolingMembers = memberExpansions.filter(
-      (m) => m.ready.length === 0 && m.cooling.length > 0
-    );
     let orderedReady = readyMembers;
     if (readyMembers.length > 0) {
       const cursor = (rotateCursors.get(logicalModelId) ?? 0) % readyMembers.length;
@@ -732,15 +729,11 @@ function orderMemberExpansions(
         ...orderedReady.flatMap((m) => m.cooling),
         ...coolingMembers.flatMap((m) => m.cooling),
       ],
-      excluded: allExcluded,
+      excluded,
     };
   }
 
   // strategy === 'smart'
-  const readyMembers = memberExpansions.filter((m) => m.ready.length > 0);
-  const coolingMembers = memberExpansions.filter(
-    (m) => m.ready.length === 0 && m.cooling.length > 0
-  );
   // Representative leaf of a ready group is its first ready leaf (design.md §2).
   const sortedReady = [...readyMembers].sort((left, right) =>
     compareSmartRank(left.ready[0]!.smartRank, right.ready[0]!.smartRank)
@@ -754,7 +747,7 @@ function orderMemberExpansions(
   return {
     ready: sortedReady.flatMap((m) => m.ready),
     cooling: [...sortedReady.flatMap((m) => m.cooling), ...sortedCooling.flatMap((m) => m.cooling)],
-    excluded: allExcluded,
+    excluded,
   };
 }
 

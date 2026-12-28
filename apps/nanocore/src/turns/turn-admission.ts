@@ -154,6 +154,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
         supportedRequiredFeatures: supportedFeatures,
         releaseWorkerImage: services.releaseWorkerImage,
         gatewayConfig: snapshot.gatewayConfig,
+        modelPresets: snapshot.modelPresets,
         providerRegistry: snapshot.providerRegistry,
         providerCredentialConfigured: ports.providerCredentialConfigured,
         subscriptionAccounts: ports.subscriptionAccounts,

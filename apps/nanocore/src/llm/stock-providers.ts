@@ -15,6 +15,11 @@ export const PI_AI_PROVIDER_ALIASES: Readonly<Record<string, readonly string[]>>
   zhipu: ['zai'],
 };
 
+/** Returns only owned alias entries for an adapter ID, never Object.prototype properties. */
+export function piAiProviderAliases(adapterId: string): readonly string[] {
+  return Object.hasOwn(PI_AI_PROVIDER_ALIASES, adapterId) ? PI_AI_PROVIDER_ALIASES[adapterId]! : [];
+}
+
 /**
  * Creates the default pi-ai model collection used by NanoCore provider routing.
  *
@@ -53,7 +58,7 @@ function getStockProviders(): ReadonlyMap<string, Provider> {
  */
 export function officialProviderBaseUrl(adapterId: string): string | null {
   const stock = getStockProviders();
-  const candidates = [adapterId, ...(PI_AI_PROVIDER_ALIASES[adapterId] ?? [])];
+  const candidates = [adapterId, ...piAiProviderAliases(adapterId)];
   for (const id of candidates) {
     const baseUrl = stock.get(id)?.baseUrl;
     if (typeof baseUrl === 'string' && baseUrl.trim().length > 0) {

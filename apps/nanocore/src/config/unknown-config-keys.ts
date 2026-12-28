@@ -19,6 +19,7 @@ export type TolerantConfigKind =
   | 'gateway'
   | 'provider'
   | 'model-catalog'
+  | 'model-preset'
   | 'internal-role';
 
 /** Narrows a JSON object while excluding arrays and null. */
@@ -100,7 +101,7 @@ export function unknownConfigKeys(
   const keys = strippedKeys(raw, parsed, '$');
   const source = record(raw);
   const accepted = record(parsed);
-  if (kind === 'server' || !source || !accepted) return keys;
+  if (kind === 'server' || kind === 'model-preset' || !source || !accepted) return keys;
 
   if (
     kind === 'gateway' ||

@@ -8,11 +8,11 @@ Core copies three files with the additional ending `.example`, so they are not l
 
 - `openai-compatible-custom`: an endpoint that OpenAI clients can use. Fill in the address, the model and its real context size.
 - `openai-flagship`: more models for the OpenAI profile, with their metadata. Merge its `models` and `modelMetadata` into the existing `openai` profile; do not activate a second file with the same profile ID.
-- `openai-codex-subscription`: the four shipped tiers over a ChatGPT subscription, plus the models from `openai-flagship` for authored routes. Replace `operator-selected-slot` with the account slot ID of a connected subscription and remove the final `.example` from the filename. Reload configuration. OpenKit caps subscription context at 256000 tokens.
+- `openai-codex-subscription`: the four preset tiers over a ChatGPT subscription, plus the models from `openai-flagship` for authored routes. Replace `operator-selected-slot` with the account slot ID of a connected subscription and remove the final `.example` from the filename. Reload configuration. OpenKit caps subscription context at 256000 tokens.
 
 ## Logical models
 
-`../gateway.jsonc` ships four logical models: `pro`, `core`, `flash` and `lite`, each with `"routes": "shipped"`; `core` is the default and `lite` names new Threads. OpenKit fills each shipped tier on read from the official providers you connected, without writing routes back to disk or warning about providers you did not connect. An administrator can replace `"routes": "shipped"` with an authored list or add other models, and `src/config/shipped-templates.test.ts` checks that each compaction threshold fits every shipped tier model. Custom and local providers never enter shipped tiers automatically; choose their models in a route list.
+`../gateway.jsonc` ships four logical models: `pro`, `core`, `flash` and `lite`, each with `"routes": "preset"`; `core` is the default and `lite` names new Threads. Their ordered model lists live in `../model-presets.jsonc`, which OpenKit supplies once on a fresh Data Root and which an administrator can edit and reload. OpenKit expands each preset tier on read from the official providers you connected, without writing routes back to disk or warning about providers you did not connect. An administrator can edit `../model-presets.jsonc`, replace `"routes": "preset"` with an authored list, or add other models, and `src/config/shipped-templates.test.ts` checks that each compaction threshold fits every preset tier model. Custom and local providers never enter preset tiers automatically; choose their models in a route list.
 
 The subscription alone supplies all four tiers. To use an additional model such as GPT-6 Astra, add a logical model with one route.
 

@@ -6,6 +6,8 @@ Connector operations accept a signed-in session. NanoCore checks current adminis
 
 Only the confirmed personal and Workspace reveal operations return fields for one display. Personal consent is identified by shareId on Workspace grants and their requested terms. Vault operations report lock state, references and use history without a backend identifier. A Vault use identifies a Worker or connection program that receives the value. Uses inside Core and displays to a person have no holder. Withdrawal previews and results report `shownToPerson` for a successful display. The person is never counted as a Worker or program. A Workspace withdrawal lists earlier backups. The owner or an administrator can confirm a restore with `workspace.restore-confirm`.
 
+The provider API-key request requires `expectedSecretRef` alongside `providerId` and `apiKey`. A null value means that the caller observed no reference.
+
 ## Boundaries
 
 - Stable Core records, commands, events, errors and retained formats belong to [`@openkit/protocol`](../protocol/README.md). This package composes them into requests and read models and never defines a second copy.

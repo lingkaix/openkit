@@ -83,6 +83,8 @@ it('shows the sender, Workspace and current account before joining once by keybo
     pending.resolve({ invitation: { effectiveStatus: 'accepted', workspaceId: 'project' } })
   );
   expect(await screen.findByText(/You joined/)).toBeVisible();
+  expect(screen.getByText(/connect a desktop agent/i)).toBeVisible();
+  expect(screen.getByText(/\/mcp$/)).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
   const states = [
     ...queryClient.getQueryCache().getAll(),
@@ -113,6 +115,8 @@ it('clears the previous join when a new invitation opens in the same tab', async
   const { operations, user } = openLink();
   await user.click(await screen.findByRole('button', { name: 'Accept' }));
   expect(await screen.findByText(/You joined/)).toBeVisible();
+  expect(screen.getByText(/connect a desktop agent/i)).toBeVisible();
+  expect(screen.getByText(/\/mcp$/)).toBeVisible();
   operations['workspace.invitation-preview'].mockResolvedValue({
     ...offer,
     workspaceName: 'Second project',

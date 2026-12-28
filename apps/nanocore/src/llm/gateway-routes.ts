@@ -118,7 +118,7 @@ export { LogicalModelRoutesExhaustedError } from './gateway-execution.js';
 
 import { parseUsage, publicGatewayUsage } from './gateway-usage.js';
 import {
-  collectEmptyShippedReasons,
+  collectEmptyPresetReasons,
   hasSelectableAvailableLeaf,
   type LogicalModelSupply,
   type ResolvedLogicalModel,
@@ -3477,14 +3477,14 @@ export async function dispatchLogicalModel<T>(input: {
     return live;
   }
 
-  const emptyShippedReasons = collectEmptyShippedReasons(
+  const emptyPresetReasons = collectEmptyPresetReasons(
     input.logicalModel,
     input.isLogicalModelAllowed
   );
   return executeGatewayPlan({
     logicalModelId: input.logicalModel.id,
     emptyUnavailableDetail:
-      emptyShippedReasons.length > 0 ? emptyShippedReasons.join(' ') : undefined,
+      emptyPresetReasons.length > 0 ? emptyPresetReasons.join(' ') : undefined,
     selections: async (execution) => {
       const assertSelectionWindow = async (selections: readonly GatewaySelection[]) => {
         execution.signal.throwIfAborted();
@@ -4218,7 +4218,8 @@ export function registerLlmGatewayRoutes({
         snapshot.gatewayConfig,
         snapshot.providerRegistry,
         providerSubscriptionAccountManager,
-        providerCredentialConfigured
+        providerCredentialConfigured,
+        snapshot.modelPresets
       )
         .filter((model) =>
           planLogicalModel(model, [], () => true).some((member) => member.selected)

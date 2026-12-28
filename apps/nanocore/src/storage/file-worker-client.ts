@@ -76,6 +76,8 @@ import type {
   FileWorkerBackupDownloadChunkResult,
   FileWorkerBackupDownloadPlan,
   FileWorkerDeletedWorkspace,
+  FileWorkerDerivedTextInput,
+  FileWorkerDerivedTextOutcome,
   FileWorkerErrorCode,
   FileWorkerExportPlace,
   FileWorkerInstallPackageFilesResult,
@@ -83,6 +85,7 @@ import type {
   FileWorkerKeptWorkspace,
   FileWorkerKnowledgeSearchMatch,
   FileWorkerMatchedHistoryItem,
+  FileWorkerMessage,
   FileWorkerNotebookListPage,
   FileWorkerNotebookPageOrigin,
   FileWorkerNotebookRefusal,
@@ -155,10 +158,12 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'measure-derived-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'write-derived-text' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'write-derived-texts' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-derived-tree' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'install-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remove-package-files' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'exec-notebook-git' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'find-notebook-introducing-commits' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'write-knowledge-package-format' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-knowledge-package-format' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'copy-workspace-for-export' }>, 'id'>
@@ -233,6 +238,7 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'config-delete' ||
     request.kind === 'append-text-durable' ||
     request.kind === 'write-derived-text' ||
+    request.kind === 'write-derived-texts' ||
     request.kind === 'remove-derived-tree' ||
     request.kind === 'install-package-files' ||
     request.kind === 'remove-package-files' ||
@@ -411,9 +417,30 @@ class SharedFileWorkerClient {
     if (mutating) {
       // Once dispatched to the worker, always return the real mutation outcome to the owner so
       // callers never discard a completed exclusive publication on a mid-flight client abort.
-      const outcome = await workerOutcome;
-      if (outcome.ok) return outcome.value as T;
-      throw outcome.error;
+      // Batched disposable spill writes allow cooperative cancellation while still awaiting worker
+      // completion so caller cleanup never races an in-flight write.
+      const canCancel = request.kind === 'write-derived-texts';
+      const onAbort = () => {
+        try {
+          slot.worker.postMessage({
+            kind: 'cancel-task',
+            targetId: id,
+          } satisfies FileWorkerMessage);
+        } catch {
+          // Worker already exited.
+        }
+      };
+      if (canCancel && signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+      }
+      try {
+        const outcome = await workerOutcome;
+        if (outcome.ok) return outcome.value as T;
+        throw outcome.error;
+      } finally {
+        if (canCancel && signal) signal.removeEventListener('abort', onAbort);
+      }
     }
 
     if (!signal) {
@@ -433,6 +460,14 @@ class SharedFileWorkerClient {
     }
     return new Promise<T>((resolve, reject) => {
       const onAbort = () => {
+        try {
+          slot.worker.postMessage({
+            kind: 'cancel-task',
+            targetId: id,
+          } satisfies FileWorkerMessage);
+        } catch {
+          // Worker already exited.
+        }
         notifyAbortAfterPost();
         reject(new FileWorkerError('io_error', 'File operation aborted.'));
       };
@@ -623,6 +658,7 @@ export function fileWorkerSearchKnowledgePages(
     readonly repoPath: string;
     readonly revision: string;
     readonly query: string;
+    readonly identity: NotebookIdentity;
   },
   signal?: AbortSignal
 ): Promise<readonly FileWorkerKnowledgeSearchMatch[]> {
@@ -633,6 +669,7 @@ export function fileWorkerSearchKnowledgePages(
         repoPath: input.repoPath,
         revision: input.revision,
         query: input.query,
+        identity: input.identity,
       },
       signal
     )
@@ -930,6 +967,27 @@ export function fileWorkerWriteDerivedText(
     .then(() => undefined);
 }
 
+/**
+ * Writes a batch of temporary texts for another local process into one private directory. Capacity
+ * or deadline exhaustion degrades only the affected entries; content conflicts, invalid UTF-8, or
+ * aborts fail the batch immediately.
+ */
+export function fileWorkerWriteDerivedTexts(
+  input: {
+    readonly directory: string;
+    readonly files: readonly FileWorkerDerivedTextInput[];
+    readonly deadlineAt: number;
+  },
+  signal?: AbortSignal
+): Promise<readonly FileWorkerDerivedTextOutcome[]> {
+  return sharedFileWorker
+    .call<{ readonly results: readonly FileWorkerDerivedTextOutcome[] }>(
+      { kind: 'write-derived-texts', ...input },
+      signal
+    )
+    .then(({ results }) => results);
+}
+
 /** Removes a file or a tree that can be made again. A missing path is removed already. */
 export function fileWorkerRemoveDerivedTree(path: string): Promise<void> {
   return sharedFileWorker
@@ -995,6 +1053,22 @@ export function fileWorkerExecNotebookGit(
   return sharedFileWorker
     .call<{ readonly bytes: Uint8Array }>({ kind: 'exec-notebook-git', ...input }, signal)
     .then((res) => Buffer.from(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength));
+}
+
+export function fileWorkerFindNotebookIntroducingCommits(
+  input: {
+    readonly repositoryPath: string;
+    readonly revision: string;
+    readonly expectedBlobs: Readonly<Record<string, string>>;
+  },
+  signal?: AbortSignal
+): Promise<Readonly<Record<string, string>>> {
+  return sharedFileWorker
+    .call<{ readonly commits: Readonly<Record<string, string>> }>(
+      { kind: 'find-notebook-introducing-commits', ...input },
+      signal
+    )
+    .then(({ commits }) => commits);
 }
 
 export function fileWorkerWriteKnowledgePackageFormat(

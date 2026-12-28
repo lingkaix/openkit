@@ -1,8 +1,8 @@
-// Contract & format-condition proofs for routes: "shipped" (A-MED-41 and Format Conditions 1-4, 6).
+// Contract & format-condition proofs for routes: "preset" (A-MED-41 and Format Conditions 1-4, 6).
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import type { GatewayConfig, ProviderProfile } from '@openkit/config-schema';
-import { GATEWAY_ROUTING_FEATURE, GATEWAY_SHIPPED_TIER_IDS } from '@openkit/config-schema';
+import type { GatewayConfig, ModelPresetsConfig, ProviderProfile } from '@openkit/config-schema';
+import { GATEWAY_PRESET_TIER_IDS, GATEWAY_ROUTING_FEATURE } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { Hono } from 'hono';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
@@ -18,6 +18,10 @@ import {
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
 } from '../capability/gateway-storage.js';
+import {
+  parseModelPresetsFromText,
+  readSuppliedModelPresetsTemplate,
+} from '../config/model-presets.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
@@ -45,15 +49,22 @@ import {
 } from './logical-models.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
-import { SHIPPED_MODEL_TIERS } from './shipped-model-tiers.js';
 
-const CORE_CODEX_MODEL = SHIPPED_MODEL_TIERS.core.find((e) => e.provider === 'openai-codex')!.model;
-const CORE_OPENAI_MODEL = SHIPPED_MODEL_TIERS.core.find((e) => e.provider === 'openai')!.model;
-const CORE_XAI_MODEL = SHIPPED_MODEL_TIERS.core.find((e) => e.provider === 'xai')!.model;
-const CORE_ANTHROPIC_MODEL = SHIPPED_MODEL_TIERS.core.find(
+const SUPPLIED_MODEL_PRESETS: ModelPresetsConfig = parseModelPresetsFromText(
+  readSuppliedModelPresetsTemplate(),
+  'data-templates/config/model-presets.jsonc'
+)!;
+const CORE_CODEX_MODEL = SUPPLIED_MODEL_PRESETS.tiers.core.find(
+  (e) => e.provider === 'openai-codex'
+)!.model;
+const CORE_OPENAI_MODEL = SUPPLIED_MODEL_PRESETS.tiers.core.find(
+  (e) => e.provider === 'openai'
+)!.model;
+const CORE_XAI_MODEL = SUPPLIED_MODEL_PRESETS.tiers.core.find((e) => e.provider === 'xai')!.model;
+const CORE_ANTHROPIC_MODEL = SUPPLIED_MODEL_PRESETS.tiers.core.find(
   (e) => e.provider === 'anthropic'
 )!.model;
-const CORE_OPENROUTER_ANTHROPIC_MODEL = SHIPPED_MODEL_TIERS.core.find(
+const CORE_OPENROUTER_ANTHROPIC_MODEL = SUPPLIED_MODEL_PRESETS.tiers.core.find(
   (e) => e.provider === 'openrouter' && e.model.startsWith('anthropic/')
 )!.model;
 
@@ -61,7 +72,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function shippedGateway(...extraModels: GatewayConfig['logicalModels']): GatewayConfig {
+function presetGateway(...extraModels: GatewayConfig['logicalModels']): GatewayConfig {
   return {
     schemaVersion: 1,
     enabled: true,
@@ -72,7 +83,7 @@ function shippedGateway(...extraModels: GatewayConfig['logicalModels']): Gateway
         id: 'core',
         displayName: 'Core',
         contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
-        routes: 'shipped',
+        routes: 'preset',
       },
       ...extraModels,
     ],
@@ -164,7 +175,7 @@ function agentManifest(overrides: Partial<AuthoredAgentConfig> = {}): AuthoredAg
   } as AuthoredAgentConfig;
 }
 
-it('never expands a custom, local, or non-official baseUrl profile into a shipped tier', async () => {
+it('never expands a custom, local, or non-official baseUrl profile into a preset tier', async () => {
   const customProxy = directProfile('custom-proxy', {
     kind: 'custom',
     vendor: 'openai',
@@ -237,17 +248,36 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
     officialExplicit,
     officialDefault,
   ]);
-  const [core] = resolveLogicalModelCatalog(shippedGateway(), registry, undefined, () => true);
+  const [core] = resolveLogicalModelCatalog(
+    presetGateway(),
+    registry,
+    undefined,
+    () => true,
+    SUPPLIED_MODEL_PRESETS
+  );
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   expect(concrete.map((r) => [r.providerProfileId, r.providerModel])).toEqual([
     ['openai-official', CORE_OPENAI_MODEL],
     ['anthropic-official', CORE_ANTHROPIC_MODEL],
   ]);
 
-  // When only custom/non-official profiles exist, a shipped tier call fails 503 with zero Provider contact,
+  // With no authored preset configuration (modelPresets: null), preset tiers expand to zero routes
+  // even when official profiles are connected (A-MED-41: no fallback list in code).
+  const [missingPresetCore] = resolveLogicalModelCatalog(
+    presetGateway(),
+    registry,
+    undefined,
+    () => true,
+    null
+  );
+  expect(missingPresetCore!.routes).toEqual([]);
+  expect(missingPresetCore!.preset?.missingPreset).toBe(true);
+  expect(missingPresetCore!.preset?.emptyReason).toContain('model-presets.jsonc');
+
+  // When only custom/non-official profiles exist, a preset tier call fails 503 with zero Provider contact,
   // while an explicit authored route member can still reach the custom profile.
   const onlyCustomRegistry = new ProviderRegistry([customProxy, nonOfficialProxy]);
-  const config = shippedGateway(
+  const config = presetGateway(
     model('explicit-custom', [leaf('custom-proxy', 'c', CORE_OPENAI_MODEL)])
   );
   const userId = allocateEntityId('usr');
@@ -255,6 +285,7 @@ it('never expands a custom, local, or non-official baseUrl profile into a shippe
   onTestFinished(fixture.close);
   const snapshot = {
     gatewayConfig: config,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: onlyCustomRegistry,
     openKitConfig: { schemaVersion: 1 },
   } as unknown as RuntimeConfigSnapshot;
@@ -356,10 +387,11 @@ it('orders subscription accounts before API keys across codex/openai and within 
     xaiKeyMissing,
   ]);
   const [core] = resolveLogicalModelCatalog(
-    shippedGateway(),
+    presetGateway(),
     registry,
     subs.manager,
-    (secretRef) => secretRef !== 'vault_missing'
+    (secretRef) => secretRef !== 'vault_missing',
+    SUPPLIED_MODEL_PRESETS
   );
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   // Codex subscription precedes OpenAI API key; xAI subscriptions precede xAI API keys in code-unit id order;
@@ -381,7 +413,8 @@ it('orders subscription accounts before API keys across codex/openai and within 
   onTestFinished(fixture.close);
   const twoProviderRegistry = new ProviderRegistry([openaiKey, codexSub]);
   const snapshot = {
-    gatewayConfig: shippedGateway(),
+    gatewayConfig: presetGateway(),
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: twoProviderRegistry,
     openKitConfig: { schemaVersion: 1 },
   } as unknown as RuntimeConfigSnapshot;
@@ -459,32 +492,42 @@ it('matches vendorless profiles by id via readProviderAdapterId, prefixed models
     openrouter,
     anthropicUnlisted,
   ]);
-  const [core] = resolveLogicalModelCatalog(shippedGateway(), registry, subs.manager, () => true);
+  const [core] = resolveLogicalModelCatalog(
+    presetGateway(),
+    registry,
+    subs.manager,
+    () => true,
+    SUPPLIED_MODEL_PRESETS
+  );
   const concrete = core!.routes.filter(isResolvedLogicalModelConcreteRoute);
   expect(concrete.map((r) => [r.id, r.providerProfileId, r.providerModel])).toEqual([
     [
-      `shipped:codex-prefixed:openai-codex/${CORE_CODEX_MODEL}`,
+      `preset:codex-prefixed:openai-codex/${CORE_CODEX_MODEL}`,
       'codex-prefixed',
       `openai-codex/${CORE_CODEX_MODEL}`,
     ],
-    [`shipped:openai:${CORE_OPENAI_MODEL}`, 'openai', CORE_OPENAI_MODEL],
+    [`preset:openai:${CORE_OPENAI_MODEL}`, 'openai', CORE_OPENAI_MODEL],
     [
-      `shipped:openrouter-main:${CORE_OPENROUTER_ANTHROPIC_MODEL}`,
+      `preset:openrouter-main:${CORE_OPENROUTER_ANTHROPIC_MODEL}`,
       'openrouter-main',
       CORE_OPENROUTER_ANTHROPIC_MODEL,
     ],
   ]);
 });
 
-it('explains empty shipped tier expansions in readiness, setup diagnostics, and 503 responses while diagnostics.app shows present members', async () => {
+it('explains empty preset tier expansions in readiness, setup diagnostics, and 503 responses while diagnostics.app shows present members and preset entries', async () => {
   const userId = allocateEntityId('usr');
   const fixture = await createWorkspaceFixture([userId]);
   onTestFinished(fixture.close);
 
-  const emptyConfig = shippedGateway(model('team-wrapper', [link('core')]));
+  const emptyConfig = presetGateway(model('team-wrapper', [link('core')]));
   const emptyRegistry = new ProviderRegistry([]);
   const supplySummary = summarizeGatewayModelSupply(
-    { gatewayConfig: emptyConfig, providerRegistry: emptyRegistry },
+    {
+      gatewayConfig: emptyConfig,
+      providerRegistry: emptyRegistry,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
+    },
     undefined,
     () => true
   );
@@ -511,6 +554,7 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     {
       gatewayConfig: emptyConfig,
       providerRegistry: emptyRegistry,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     }
   );
@@ -529,6 +573,7 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     {
       gatewayConfig: emptyConfig,
       providerRegistry: emptyRegistry,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     }
   );
@@ -545,6 +590,7 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     runtimeConfig: () =>
       ({
         gatewayConfig: emptyConfig,
+        modelPresets: SUPPLIED_MODEL_PRESETS,
         providerRegistry: emptyRegistry,
         openKitConfig: { schemaVersion: 1 },
       }) as unknown as RuntimeConfigSnapshot,
@@ -585,12 +631,13 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
     expect(chatBody503.error.message).toContain('openai');
   }
 
-  // Once an official profile connects, diagnostics.app exposes the present shipped tier members.
+  // Once an official profile connects, diagnostics.app exposes the present preset tier members and entry statuses.
   const connectedRegistry = new ProviderRegistry([
     directProfile('openai-main', { vendor: 'openai', models: [CORE_OPENAI_MODEL] }),
   ]);
   const connectedSnapshot = {
     gatewayConfig: emptyConfig,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: connectedRegistry,
     openKitConfig: { schemaVersion: 1 },
     providerDiagnostics: { summaries: [] },
@@ -630,16 +677,27 @@ it('explains empty shipped tier expansions in readiness, setup diagnostics, and 
   const coreDiag = appDiag.gateway.models.find((m) => m.id === 'core');
   expect(coreDiag?.routes).toEqual([
     {
-      id: `shipped:openai-main:${CORE_OPENAI_MODEL}`,
+      id: `preset:openai-main:${CORE_OPENAI_MODEL}`,
       providerProfileId: 'openai-main',
       providerModel: CORE_OPENAI_MODEL,
       available: true,
       unavailableReason: null,
     },
   ]);
+  expect(coreDiag?.presetEntries).toEqual(
+    expect.arrayContaining([
+      { provider: 'openai', model: CORE_OPENAI_MODEL, status: 'active' },
+      {
+        provider: 'anthropic',
+        model: CORE_ANTHROPIC_MODEL,
+        status: 'unused',
+        reason: 'provider_not_connected',
+      },
+    ])
+  );
 });
 
-it('enforces Policy and Agent allowlists on expanded shipped members at call time and records synthetic routeMemberId in usage and lineage', async () => {
+it('enforces Policy and Agent allowlists on expanded preset members at call time and records synthetic routeMemberId in usage and lineage', async () => {
   const userId = allocateEntityId('usr');
   const fixture = await createWorkspaceFixture([userId]);
   onTestFinished(fixture.close);
@@ -648,10 +706,16 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
     models: [CORE_OPENAI_MODEL],
   });
   const registry = new ProviderRegistry([openaiOfficial]);
-  const config = shippedGateway(model('team-wrapper', [link('core')]));
+  const config = presetGateway(model('team-wrapper', [link('core')]));
 
-  // Agent allowlist forbids reaching shipped tier `core` through `team-wrapper`.
-  const resolved = resolveLogicalModelCatalog(config, registry, undefined, () => true);
+  // Agent allowlist forbids reaching preset tier `core` through `team-wrapper`.
+  const resolved = resolveLogicalModelCatalog(
+    config,
+    registry,
+    undefined,
+    () => true,
+    SUPPLIED_MODEL_PRESETS
+  );
   const wrapper = resolved.find((m) => m.id === 'team-wrapper')!;
   expect(
     planLogicalModel(wrapper, [], () => true, {
@@ -667,6 +731,7 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
   // Policy enforcement at call time (after discovery) + synthetic routeMemberId in usage and lineage.
   const snapshot = {
     gatewayConfig: config,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: registry,
     openKitConfig: { schemaVersion: 1 },
   } as unknown as RuntimeConfigSnapshot;
@@ -743,7 +808,7 @@ it('enforces Policy and Agent allowlists on expanded shipped members at call tim
     expect.arrayContaining([
       expect.objectContaining({
         kind: 'attempt',
-        routeMemberId: `shipped:openai-official:${CORE_OPENAI_MODEL}`,
+        routeMemberId: `preset:openai-official:${CORE_OPENAI_MODEL}`,
         providerProfileId: 'openai-official',
         providerModel: CORE_OPENAI_MODEL,
       }),
@@ -835,12 +900,18 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
     vendor: 'openai',
     models: [CORE_OPENAI_MODEL],
   });
-  const config = shippedGateway(
+  const config = presetGateway(
     model('second-model', [leaf('openai-authored', 'o', CORE_OPENAI_MODEL)])
   );
   const registry = new ProviderRegistry([xaiRealCatalog, authoredBackup]);
 
-  const resolved = resolveLogicalModelCatalog(config, registry, undefined, () => true);
+  const resolved = resolveLogicalModelCatalog(
+    config,
+    registry,
+    undefined,
+    () => true,
+    SUPPLIED_MODEL_PRESETS
+  );
   const core = resolved.find((m) => m.id === 'core')!;
   expect(
     core.routes
@@ -861,7 +932,7 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
       models: [CORE_OPENAI_MODEL],
     }),
   ]);
-  const xaiOnlyConfig = shippedGateway(
+  const xaiOnlyConfig = presetGateway(
     model('second-model', [leaf('custom-second', 'c', CORE_OPENAI_MODEL)])
   );
   const dispatcher = new LLMGatewayProviderDispatcher({});
@@ -887,6 +958,7 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
 
   let activeSnapshot = {
     gatewayConfig: xaiOnlyConfig,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: xaiOnlyCoreRegistry,
     openKitConfig: { schemaVersion: 1 },
   } as unknown as RuntimeConfigSnapshot;
@@ -946,10 +1018,11 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
   };
   const mixedRegistry = new ProviderRegistry([tinyOpenAi, xaiRealCatalog]);
   const [mixedCore] = resolveLogicalModelCatalog(
-    shippedGateway(),
+    presetGateway(),
     mixedRegistry,
     undefined,
-    () => true
+    () => true,
+    SUPPLIED_MODEL_PRESETS
   );
   expect(
     mixedCore!.routes
@@ -959,6 +1032,7 @@ it('serves xai with real catalog limits (output = context) and isolates unfit sh
 
   activeSnapshot = {
     gatewayConfig: xaiOnlyConfig,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: new ProviderRegistry([
       tinyOpenAi,
       directProfile('custom-second', {
@@ -1071,7 +1145,7 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
       },
     },
   };
-  const config = shippedGateway();
+  const config = presetGateway();
   const startRegistry = new ProviderRegistry([openaiLarge]);
   const manifest = agentManifest({
     models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
@@ -1080,6 +1154,7 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
     gatewayConfig: config,
     providerRegistry: startRegistry,
     providerCredentialConfigured: () => true,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
@@ -1145,11 +1220,18 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
   // Mid-Turn, codex-small (higher in tier order, 64k context) connects and shrinks core.contract.context to 64k.
   await subs.login('codex-small-slot', 'openai-codex');
   const midTurnRegistry = new ProviderRegistry([codexSmall, openaiLarge]);
-  const [liveCore] = resolveLogicalModelCatalog(config, midTurnRegistry, subs.manager, () => true);
+  const [liveCore] = resolveLogicalModelCatalog(
+    config,
+    midTurnRegistry,
+    subs.manager,
+    () => true,
+    SUPPLIED_MODEL_PRESETS
+  );
   expect(liveCore?.contract?.context).toBe(64_000);
 
   const liveSnapshot = {
     gatewayConfig: config,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: midTurnRegistry,
     openKitConfig: { schemaVersion: 1 },
     agentManifests: [manifest],
@@ -1257,48 +1339,62 @@ it('resolves a shipped tier for a Codex-login Agent using only the Codex member 
     vendor: 'anthropic',
     models: [CORE_ANTHROPIC_MODEL],
   });
-  const config = shippedGateway();
+  const config = presetGateway();
 
   // With both Codex and Anthropic profiles present, Codex harness resolution selects only the Codex member.
   const mixedRegistry = new ProviderRegistry([anthropicProfile, codexProfile]);
-  const explicit = resolveHarnessLogicalModelCatalog(config, mixedRegistry, ['core']);
+  const explicit = resolveHarnessLogicalModelCatalog(
+    config,
+    mixedRegistry,
+    ['core'],
+    SUPPLIED_MODEL_PRESETS
+  );
   expect(explicit).toHaveLength(1);
   expect(
     explicit[0]!.routes
       .filter(isResolvedLogicalModelConcreteRoute)
       .map((r) => [r.providerProfileId, r.providerModel])
   ).toEqual([['codex-harness', CORE_CODEX_MODEL]]);
-  expect(resolveHarnessLogicalModelCatalog(config, mixedRegistry, 'all').map((m) => m.id)).toEqual([
-    'core',
-  ]);
+  expect(
+    resolveHarnessLogicalModelCatalog(config, mixedRegistry, 'all', SUPPLIED_MODEL_PRESETS).map(
+      (m) => m.id
+    )
+  ).toEqual(['core']);
 
   // With only an Anthropic profile, explicit Codex harness resolution fails closed with a plain reason.
   const anthropicOnlyRegistry = new ProviderRegistry([anthropicProfile]);
-  expect(() => resolveHarnessLogicalModelCatalog(config, anthropicOnlyRegistry, ['core'])).toThrow(
-    /Shipped logical model core has no OpenAI Codex profile/
-  );
-  expect(resolveHarnessLogicalModelCatalog(config, anthropicOnlyRegistry, 'all')).toEqual([]);
+  expect(() =>
+    resolveHarnessLogicalModelCatalog(
+      config,
+      anthropicOnlyRegistry,
+      ['core'],
+      SUPPLIED_MODEL_PRESETS
+    )
+  ).toThrow(/Preset logical model core has no OpenAI Codex profile/);
+  expect(
+    resolveHarnessLogicalModelCatalog(config, anthropicOnlyRegistry, 'all', SUPPLIED_MODEL_PRESETS)
+  ).toEqual([]);
 });
 
-it('expands every shipped tier to the real first choice from SHIPPED_MODEL_TIERS for a single connected provider', () => {
+it('expands every preset tier to the real first choice from model-presets.jsonc for a single connected provider', () => {
   const allTiersConfig: GatewayConfig = {
     schemaVersion: 1,
     enabled: true,
     requiredFeatures: [GATEWAY_ROUTING_FEATURE],
     defaultLogicalModelId: 'core',
-    logicalModels: GATEWAY_SHIPPED_TIER_IDS.map((id) => ({
+    logicalModels: GATEWAY_PRESET_TIER_IDS.map((id) => ({
       id,
       displayName: id,
       contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
-      routes: 'shipped',
+      routes: 'preset',
     })),
   };
 
   for (const vendor of ['openai', 'anthropic', 'google', 'xai', 'openrouter'] as const) {
     const models = [
       ...new Set(
-        GATEWAY_SHIPPED_TIER_IDS.flatMap((tier) =>
-          SHIPPED_MODEL_TIERS[tier]
+        GATEWAY_PRESET_TIER_IDS.flatMap((tier) =>
+          SUPPLIED_MODEL_PRESETS.tiers[tier]
             .filter((entry) => entry.provider === vendor)
             .map((entry) => entry.model)
         )
@@ -1316,10 +1412,13 @@ it('expands every shipped tier to the real first choice from SHIPPED_MODEL_TIERS
       allTiersConfig,
       new ProviderRegistry([profile]),
       undefined,
-      () => true
+      () => true,
+      SUPPLIED_MODEL_PRESETS
     );
-    for (const tier of GATEWAY_SHIPPED_TIER_IDS) {
-      const expectedFirst = SHIPPED_MODEL_TIERS[tier].find((entry) => entry.provider === vendor);
+    for (const tier of GATEWAY_PRESET_TIER_IDS) {
+      const expectedFirst = SUPPLIED_MODEL_PRESETS.tiers[tier].find(
+        (entry) => entry.provider === vendor
+      );
       expect(expectedFirst, `${vendor} in ${tier}`).toBeDefined();
       const logical = resolved.find((m) => m.id === tier)!;
       const concrete = logical.routes.filter(isResolvedLogicalModelConcreteRoute);
@@ -1336,12 +1435,14 @@ it('expands every shipped tier to the real first choice from SHIPPED_MODEL_TIERS
 /** A model server that keeps each request and answers `xai ok`. */
 async function modelStub() {
   const capturedPayloads: Array<Record<string, unknown>> = [];
+  const capturedAuthHeaders: Array<string | undefined> = [];
   const stubServer: Server = createServer((req, res) => {
     void (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
       capturedPayloads.push(payload);
+      capturedAuthHeaders.push(req.headers.authorization);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       if (req.url?.includes('/responses')) {
         const events = [
@@ -1451,7 +1552,7 @@ async function modelStub() {
   const address = stubServer.address();
   if (!address || typeof address === 'string') throw new Error('Stub server unavailable.');
   const stubBaseUrl = `http://127.0.0.1:${address.port}/v1`;
-  return { capturedPayloads, stubBaseUrl };
+  return { capturedPayloads, capturedAuthHeaders, stubBaseUrl };
 }
 
 /** The inference route of one Worker whose Turn started with the logical model `core`. */
@@ -1463,6 +1564,8 @@ function workerInference({
   turn,
   dispatcher,
   resolveGatewayProvider,
+  providerSubscriptionAccountManager,
+  providerCredentialConfigured = () => true,
 }: {
   readonly config: GatewayConfig;
   readonly registry: ProviderRegistry;
@@ -1473,6 +1576,12 @@ function workerInference({
   readonly resolveGatewayProvider: Parameters<
     typeof registerWorkerInferenceRoutes
   >[0]['resolveGatewayProvider'];
+  readonly providerSubscriptionAccountManager?: Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['providerSubscriptionAccountManager'];
+  readonly providerCredentialConfigured?: Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['providerCredentialConfigured'];
 }) {
   const manifest = agentManifest({
     models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
@@ -1480,7 +1589,11 @@ function workerInference({
   const setupResult = resolveAgentSetup(manifest, {
     gatewayConfig: config,
     providerRegistry: registry,
-    providerCredentialConfigured: () => true,
+    ...(providerSubscriptionAccountManager
+      ? { subscriptionAccounts: providerSubscriptionAccountManager }
+      : {}),
+    providerCredentialConfigured,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
   expect(setupResult.diagnostics).toEqual([]);
@@ -1546,6 +1659,7 @@ function workerInference({
   });
   const liveSnapshot = {
     gatewayConfig: config,
+    modelPresets: SUPPLIED_MODEL_PRESETS,
     providerRegistry: registry,
     openKitConfig: { schemaVersion: 1 },
     agentManifests: [manifest],
@@ -1567,7 +1681,8 @@ function workerInference({
     coreDb: { dataRoot: fixture.dataRoot },
     isOn: async () => true,
     llmGatewayDispatcher: dispatcher,
-    providerCredentialConfigured: () => true,
+    ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
+    providerCredentialConfigured,
     workerControlGateway: controlGateway,
     runtimeConfig: () => liveSnapshot,
     resolveGatewayProvider,
@@ -1581,7 +1696,7 @@ function workerInference({
     }),
     onRawOutputStop: async () => {},
   });
-  return { app, workerInferenceToken };
+  return { app, workerInferenceToken, setupResult };
 }
 
 /** A running Turn that this person started. */
@@ -1640,9 +1755,15 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
     secretRef: 'vault_xai',
     models: [CORE_XAI_MODEL],
   };
-  const config = shippedGateway();
+  const config = presetGateway();
   const registry = new ProviderRegistry([xaiProfile]);
-  const [resolvedCore] = resolveLogicalModelCatalog(config, registry, undefined, () => true);
+  const [resolvedCore] = resolveLogicalModelCatalog(
+    config,
+    registry,
+    undefined,
+    () => true,
+    SUPPLIED_MODEL_PRESETS
+  );
   expect(resolvedCore?.contract).toMatchObject({ context: 500_000, output: 500_000 });
 
   const workspaceId = fixture.workspaceId;
@@ -1732,7 +1853,7 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
     logicalModel: resolvedCore!,
     resolveLogicalModelSupply: (id) =>
       resolveLogicalModelSupply(
-        { gatewayConfig: config, providerRegistry: registry },
+        { gatewayConfig: config, providerRegistry: registry, modelPresets: SUPPLIED_MODEL_PRESETS },
         id,
         undefined,
         () => true
@@ -1874,7 +1995,7 @@ it.each([
     const started = await startedTurn(fixture, userId);
     for (const order of [members, members.toReversed()]) {
       const config: GatewayConfig = {
-        ...shippedGateway(),
+        ...presetGateway(),
         logicalModels: [
           {
             id: 'core',
@@ -1930,3 +2051,244 @@ it.each([
     }
   }
 );
+
+it('bounds Worker Responses and Chat Completions output limits (omitted and explicit) to the unstated default in both orders while keeping smaller explicit limits', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const { capturedPayloads, stubBaseUrl } = await modelStub();
+  const members = [
+    {
+      model: 'unstated-256k',
+      limit: { context: 256_000 },
+    },
+    {
+      model: 'explicit-48k',
+      limit: { context: 256_000, output: 48_000 },
+    },
+  ] as const;
+  const registry = new ProviderRegistry(
+    members.map(({ model: modelId, limit }) => ({
+      id: modelId,
+      displayName: modelId,
+      kind: 'custom' as const,
+      baseUrl: stubBaseUrl,
+      models: [modelId],
+      modelMetadata: { [modelId]: { limit, modalities: { input: ['text'] } } },
+    }))
+  );
+  const started = await startedTurn(fixture, userId);
+
+  for (const order of [members, [...members].reverse()]) {
+    const config: GatewayConfig = {
+      ...presetGateway(),
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: order.map(({ model: modelId }) => ({
+            id: modelId,
+            providerProfileId: modelId,
+            providerModel: modelId,
+          })),
+        },
+      ],
+    };
+    const { app, workerInferenceToken, setupResult } = workerInference({
+      config,
+      registry,
+      fixture,
+      ...started,
+      dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+      resolveGatewayProvider: async (id, nativeModel, _context, profiles) => ({
+        ...(await resolveProviderProfileToLLMConfig(profiles.get(id)!, () => null, nativeModel)),
+        baseUrl: stubBaseUrl,
+      }),
+    });
+    expect(setupResult.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+      contextWindow: 256_000,
+      maxOutputTokens: 32_000,
+      inputModalities: ['text'],
+      reasoning: false,
+    });
+
+    const sentLimit = () => {
+      const sent = capturedPayloads.at(-1)!;
+      return sent.max_output_tokens ?? sent.max_completion_tokens ?? sent.max_tokens;
+    };
+    const askResponses = (body: object) =>
+      app.request('/api/worker-inference/v1/responses', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${workerInferenceToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'core', input: 'Hello', ...body }),
+      });
+    const askChat = (body: object) =>
+      app.request('/api/worker-inference/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${workerInferenceToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'core',
+          messages: [{ role: 'user', content: 'Hello' }],
+          ...body,
+        }),
+      });
+
+    // Responses: omitted -> 32,000; explicit 40,000 -> capped to 32,000; smaller 10,000 -> stays 10,000.
+    expect((await askResponses({})).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askResponses({ max_output_tokens: 40_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askResponses({ max_output_tokens: 10_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(10_000);
+
+    // Chat Completions: omitted -> 32,000; explicit 40,000 -> capped to 32,000; smaller 10,000 -> stays 10,000.
+    expect((await askChat({})).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askChat({ max_tokens: 40_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(32_000);
+    expect((await askChat({ max_tokens: 10_000 })).status).toBe(200);
+    expect(sentLimit()).toBe(10_000);
+
+    expect(capturedPayloads.splice(0)).toHaveLength(6);
+  }
+});
+
+it('keeps a running Worker on transient shipped subscription bounds and dispatches to the recovered subscription without excluding it', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const { capturedPayloads, capturedAuthHeaders, stubBaseUrl } = await modelStub();
+
+  const directOfficial: ProviderProfile = {
+    id: 'openai-official',
+    displayName: 'OpenAI Official',
+    kind: 'direct',
+    vendor: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    secretRef: 'vault_openai',
+    models: [CORE_OPENAI_MODEL],
+    modelMetadata: {
+      [CORE_OPENAI_MODEL]: {
+        limit: { context: 128_000, output: 4_096 },
+        modalities: { input: ['text', 'image'], output: ['text'] },
+      },
+    },
+  };
+  const codexOfficial: ProviderProfile = {
+    id: 'codex-official',
+    displayName: 'OpenAI Codex Official',
+    kind: 'oauth',
+    vendor: 'openai-codex',
+    models: [CORE_CODEX_MODEL],
+    extensions: { openkit: { subscriptionAccount: { accountSlotId: 'codex-slot' } } },
+    modelMetadata: {
+      [CORE_CODEX_MODEL]: {
+        limit: { context: 64_000, output: 2_048 },
+        modalities: { input: ['text'], output: ['text'] },
+      },
+    },
+  };
+
+  let codexUnavailableReason: 'subscription_vault_unavailable' | null =
+    'subscription_vault_unavailable';
+  let openaiConfigured = true;
+  const subscriptionManager = {
+    gatewayUnavailableReason: () => codexUnavailableReason,
+  } as unknown as Parameters<
+    typeof registerWorkerInferenceRoutes
+  >[0]['providerSubscriptionAccountManager'];
+
+  const config: GatewayConfig = {
+    ...presetGateway(),
+    logicalModels: [
+      {
+        id: 'core',
+        displayName: 'Core',
+        contextManagement: [{ type: 'compaction', compactThreshold: 48_000 }],
+        routes: 'preset',
+      },
+    ],
+  };
+  const registry = new ProviderRegistry([directOfficial, codexOfficial]);
+  const started = await startedTurn(fixture, userId);
+
+  const { app, workerInferenceToken, setupResult } = workerInference({
+    config,
+    registry,
+    fixture,
+    ...started,
+    providerSubscriptionAccountManager: subscriptionManager,
+    providerCredentialConfigured: (ref) => (ref === 'vault_openai' ? openaiConfigured : true),
+    dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+    resolveGatewayProvider: async (id, nativeModel, _context, profiles) => {
+      const profile = profiles.get(id)!;
+      if (id === 'codex-official') {
+        const resolved = await resolveProviderProfileToLLMConfig(
+          directOfficial,
+          () => 'test-codex-key',
+          CORE_OPENAI_MODEL
+        );
+        return {
+          ...resolved,
+          id: profile.id,
+          displayName: profile.displayName,
+          models: [nativeModel],
+          modelMetadata: profile.modelMetadata,
+          baseUrl: stubBaseUrl,
+        };
+      }
+      return {
+        ...(await resolveProviderProfileToLLMConfig(profile, () => 'test-openai-key', nativeModel)),
+        baseUrl: stubBaseUrl,
+      };
+    },
+  });
+
+  // Setup bounds the Worker to 64k/2048 while Codex is transiently unavailable.
+  expect(setupResult.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
+    contextWindow: 64_000,
+    maxOutputTokens: 2_048,
+    inputModalities: ['text'],
+    reasoning: true,
+  });
+
+  const ask = (body: object) =>
+    app.request('/api/worker-inference/v1/responses', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${workerInferenceToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'core', input: 'Hello', ...body }),
+    });
+
+  // While Vault is unavailable, dispatch skips Codex and uses Direct, capping 3,000 to pinned 2,048.
+  const first = await ask({ max_output_tokens: 3_000 });
+  expect(first.status, await first.clone().text()).toBe(200);
+  expect(capturedAuthHeaders).toEqual(['Bearer test-openai-key']);
+  const firstPayload = capturedPayloads.at(-1)!;
+  expect(
+    firstPayload.max_output_tokens ?? firstPayload.max_completion_tokens ?? firstPayload.max_tokens
+  ).toBe(2_048);
+
+  // When Vault recovers mid-Turn and Direct leaves supply, the running Worker fails over
+  // cleanly to Codex because its pinned 64k/2048 contract admits the recovered subscription.
+  codexUnavailableReason = null;
+  openaiConfigured = false;
+  const second = await ask({ max_output_tokens: 1_024 });
+  expect(second.status, await second.clone().text()).toBe(200);
+  expect(capturedAuthHeaders).toEqual(['Bearer test-openai-key', 'Bearer test-codex-key']);
+  const secondPayload = capturedPayloads.at(-1)!;
+  expect(
+    secondPayload.max_output_tokens ??
+      secondPayload.max_completion_tokens ??
+      secondPayload.max_tokens
+  ).toBe(1_024);
+});

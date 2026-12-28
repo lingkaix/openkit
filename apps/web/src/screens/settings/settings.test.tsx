@@ -712,17 +712,17 @@ function makeClient(
           },
         ],
       }),
-      'runtime.file-read': vi.fn().mockResolvedValue({
+      'runtime.file-read': vi.fn(async ({ id }: { id: string }) => ({
         file: {
-          id: 'server',
-          kind: 'server',
-          path: 'config/server.jsonc',
+          id,
+          kind: id === 'gateway.jsonc' ? 'gateway' : 'server',
+          path: id === 'gateway.jsonc' ? id : 'config/server.jsonc',
           exists: true,
           revision: 'rev1',
           updatedAt: TIMESTAMP,
         },
         content: JSON.stringify({ apiKey: POISON_SECRET }),
-      }),
+      })),
       'runtime.file-create': vi.fn(),
       'runtime.validate': vi.fn(),
       'runtime.file-update': vi.fn(),

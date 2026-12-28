@@ -409,7 +409,8 @@ async function materializeServerPages(
         return reloaded;
       },
       new Set(),
-      suppressions
+      suppressions,
+      signal
     );
   return open();
 }

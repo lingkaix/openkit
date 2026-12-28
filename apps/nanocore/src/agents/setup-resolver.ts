@@ -2,6 +2,7 @@ import type {
   AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentCredentialRequirement,
   GatewayConfig,
+  ModelPresetsConfig,
   UserConfig,
   WorkspaceConfig,
 } from '@openkit/config-schema';
@@ -17,6 +18,7 @@ import {
   type ResolvedLogicalModel,
   resolveHarnessLogicalModelCatalog,
   resolveLogicalModelCatalog,
+  workerModelInputRefusal,
 } from '../llm/logical-models.js';
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import type { ProviderCredentialConfigured, ProviderRegistry } from '../providers/registry.js';
@@ -32,6 +34,7 @@ export interface AgentSetupDiagnostic {
     | 'agent_setup.missing_credential_binding'
     | 'agent_setup.logical_model_not_allowed'
     | 'agent_setup.logical_model_not_found'
+    | 'agent_setup.model_incompatible_inputs'
     | 'agent_setup.gateway_disabled'
     | 'agent_setup.missing_control_binary'
     | 'agent_setup.release_worker_image_missing'
@@ -76,6 +79,7 @@ export interface AgentSetupResolveResult {
 export interface AgentSetupResolverDependencies {
   providerRegistry: ProviderRegistry;
   gatewayConfig: GatewayConfig;
+  modelPresets?: ModelPresetsConfig | null | undefined;
   /** Current network-free subscription supply when its live owner is available. */
   subscriptionAccounts?:
     | Pick<ProviderSubscriptionAccountManager, 'gatewayUnavailableReason'>
@@ -259,14 +263,17 @@ export function resolveAgentSetup(
       catalog = resolveHarnessLogicalModelCatalog(
         gatewayConfig,
         dependencies.providerRegistry,
-        allowedDeclaration
+        allowedDeclaration,
+        dependencies.modelPresets ?? null
       );
     } else {
       catalog = resolveLogicalModelCatalog(
         gatewayConfig,
         dependencies.providerRegistry,
         dependencies.subscriptionAccounts,
-        dependencies.providerCredentialConfigured
+        dependencies.providerCredentialConfigured,
+        dependencies.modelPresets ?? null,
+        isAllowed
       ).filter((model) => hasEligibleModelSupply(model, isAllowed));
     }
   } catch {
@@ -310,6 +317,23 @@ export function resolveAgentSetup(
       message: refusal.message,
       severity: 'error',
     });
+  } else {
+    const preferredModel = allowed.find((model) => model.id === preferredLogicalModelId);
+    if (preferredModel) {
+      const inputRefusal = workerModelInputRefusal(
+        preferredModel,
+        dependencies.providerRegistry,
+        isAllowed
+      );
+      if (inputRefusal !== null) {
+        diagnostics.push({
+          agentId: config.id,
+          code: 'agent_setup.model_incompatible_inputs',
+          message: inputRefusal,
+          severity: 'error',
+        });
+      }
+    }
   }
 
   const skillReferences = [

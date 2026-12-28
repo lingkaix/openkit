@@ -120,6 +120,7 @@ import {
   vaultReferencePeopleMaySee,
   vaultReferenceWorkersMayHold,
 } from './vault-native-codecs.js';
+import { reserveProviderKeyWrite } from './vault-references.js';
 import { settleProvedStopWishesOffMain } from './vault-stop-wishes.js';
 import {
   advanceVaultReferenceOffMain,
@@ -159,11 +160,8 @@ const VAULT_UNLOCK_FAILURE_LIMIT = 5;
 const VAULT_UNLOCK_FAILURE_WINDOW_MS = 60_000;
 const SAFE_PROVIDER_API_KEY_REFERENCE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Shared invocation constructs families per request; retain the existing process-local counters and write fence with the app's unique unlock-state owner across HTTP and MCP entries. */
-const administrationStates = new WeakMap<
-  VaultUnlockState,
-  { vaultUnlockFailuresByActor: Map<string, number[]>; providerApiKeyWrites: Set<string> }
->();
+/** The unlock limit applies across requests and entry points. */
+const unlockFailures = new WeakMap<VaultUnlockState, Map<string, number[]>>();
 
 /** What a withdrawal ended. Another grant can still give the same credential to Workers. */
 const endedBy = (credential: WithdrawnCredential, verb: 'gets' | 'has') =>
@@ -298,17 +296,11 @@ export function createVaultOperationImplementations(dependencies: {
     stopWorkersOf: dependencies.stopWorkersOf,
     closeMcpCredentialGrants: dependencies.closeMcpCredentialGrants,
   };
-  let administrationState = vaultUnlockState
-    ? administrationStates.get(vaultUnlockState)
-    : undefined;
-  if (!administrationState) {
-    administrationState = {
-      vaultUnlockFailuresByActor: new Map<string, number[]>(),
-      providerApiKeyWrites: new Set<string>(),
-    };
-    if (vaultUnlockState) administrationStates.set(vaultUnlockState, administrationState);
-  }
-  const { vaultUnlockFailuresByActor, providerApiKeyWrites } = administrationState;
+  const priorFailures = vaultUnlockState && unlockFailures.get(vaultUnlockState);
+  const vaultUnlockFailuresByActor = priorFailures ?? new Map<string, number[]>();
+  if (vaultUnlockState && !priorFailures)
+    unlockFailures.set(vaultUnlockState, vaultUnlockFailuresByActor);
+
   async function reveal(
     referenceId: string,
     owner:
@@ -2272,10 +2264,19 @@ export function createVaultOperationImplementations(dependencies: {
         );
       }
 
-      const profile = matchingProfiles[0]!;
-      const referenceId = profile.secretRef ? readVaultReferenceId(profile.secretRef) : null;
+      const { expectedSecretRef } = input;
+      if ((matchingProfiles[0]!.secretRef ?? null) !== expectedSecretRef) {
+        return providerApiKeyError(
+          c,
+          `The secret reference for provider "${providerId}" changed. Reload the provider before saving the API key.`,
+          'provider_api_key_reference_changed',
+          409
+        );
+      }
+      const referenceId = expectedSecretRef ? readVaultReferenceId(expectedSecretRef) : null;
 
       if (
+        !expectedSecretRef ||
         !referenceId ||
         !isEntityId('vault', referenceId) ||
         !SAFE_PROVIDER_API_KEY_REFERENCE_ID.test(referenceId)
@@ -2287,17 +2288,17 @@ export function createVaultOperationImplementations(dependencies: {
           400
         );
       }
-      if (providerApiKeyWrites.has(referenceId)) {
+      const release = reserveProviderKeyWrite(dataRoot, expectedSecretRef);
+      if (!release) {
         return providerApiKeyError(
           c,
-          'Provider API-key update is already in progress.',
+          'The provider key is being updated or removed. Reload the provider before saving the key.',
           'provider_api_key_update_active',
           409,
           'denied'
         );
       }
 
-      providerApiKeyWrites.add(referenceId);
       const change = async () => {
         const backend = vaultUnlockState.backend();
 
@@ -2333,14 +2334,20 @@ export function createVaultOperationImplementations(dependencies: {
           );
           return;
         }
-        const isExactReference =
+        const isServerProviderApiKeyReference =
           reference.ownerScope === 'server' &&
           reference.workspaceId === null &&
           reference.userId === null &&
           reference.displayName === 'Provider API key' &&
-          reference.secretKind === 'provider-api-key' &&
-          reference.status === 'active';
-        if (!isExactReference)
+          reference.secretKind === 'provider-api-key';
+        if (isServerProviderApiKeyReference && reference.status !== 'active')
+          return providerApiKeyError(
+            c,
+            'This provider API-key Vault reference was removed and cannot be reused. Assign a new secretRef on the provider profile and save the key again.',
+            'provider_api_key_reference_removed',
+            409
+          );
+        if (!isServerProviderApiKeyReference)
           return providerApiKeyError(
             c,
             'Provider API-key storage requires recovery.',
@@ -2396,7 +2403,7 @@ export function createVaultOperationImplementations(dependencies: {
               error
             );
       } finally {
-        providerApiKeyWrites.delete(referenceId);
+        release();
       }
     },
     'vault.server-use-list': async () => {
