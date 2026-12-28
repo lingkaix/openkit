@@ -58,6 +58,7 @@ import {
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import {
   ServerWorkspaceBackupManifestSchema,
@@ -80,11 +81,15 @@ import {
   readWorkspaceMemberStatusOffMain,
   recoverRestoringWorkspaces,
 } from '../workspace/workspace-provisioning.js';
+import {
+  inspectWorkspaceCurrentHolds,
+  inspectWorkspaceRestoreComparison,
+  restoreWorkspaceWithChoice,
+} from '../workspace/workspace-restore-evidence.js';
 import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   downloadWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -313,14 +318,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     }
 
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId,
-        backupId,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...(await reviewedStorageRestore(dataRoot, {
+          caller: admin,
+          actor,
+          recheck: async () => {},
+          workspaceId,
+          backupId,
+        })),
         requestId: randomUUID(),
-        acknowledgeLostSafety: true,
       })
     ).rejects.toThrow();
 
@@ -367,14 +373,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId,
     });
     const restoreReqId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId,
-      backupId,
+    const { report: restored } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: admin,
+        actor,
+        recheck: async () => {},
+        workspaceId,
+        backupId,
+      })),
       requestId: restoreReqId,
-      acknowledgeLostSafety: true,
     });
     expect(restored.disposition).toBe('restored');
     const afterCleanRestore = await kernel['kernel.records.list'](
@@ -382,52 +389,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ctx
     );
     expect(afterCleanRestore.items.map((row) => row.data.note)).toEqual(['before']);
-
-    // B2: exact repeat succeeds while Active AND after re-archive; different backupId refuses 409.
-    const repeatWhileActive = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId,
-      backupId,
-      requestId: restoreReqId,
-      acknowledgeLostSafety: true,
-    });
-    expect(repeatWhileActive.disposition).toBe('restored');
-
-    await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId,
-        backupId: allocateEntityId('wsbak'),
-        requestId: restoreReqId,
-        acknowledgeLostSafety: true,
-      })
-    ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
-
-    await archiveWorkspaceOffMain(dataRoot, {
-      modelRole: null,
-      requestId: randomUUID(),
-      caller: admin,
-      workspaceId,
-    });
-    const repeatAfterRearchive = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId,
-      backupId,
-      requestId: restoreReqId,
-      acknowledgeLostSafety: true,
-    });
-    expect(repeatAfterRearchive.disposition).toBe('restored');
-    const regAfterRepeat = await readCoreWorkspaceRegistryOffMain(dataRoot, {
-      kind: 'registry',
-      workspaceId,
-    });
-    expect(regAfterRepeat.kind === 'registry' && regAfterRepeat.record?.activeDbGeneration).toBe(2);
   });
 
   it('A2 + A3 + B1: captures/restores catalog/evidence/runtime, keeps revoked invitations revoked, and interrupts captured running Turns', async () => {
@@ -630,14 +591,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId,
     });
     const restoreReqId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+    const choice = await reviewedStorageRestore(dataRoot, {
       caller: admin,
       actor,
       recheck: async () => {},
       workspaceId,
       backupId,
+    });
+    const { report: restored, attemptKey } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choice,
       requestId: restoreReqId,
-      acknowledgeLostSafety: true,
     });
 
     // A2: catalog reverted to rev 1 (and evidence/runtime preserved).
@@ -676,23 +639,24 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     );
     expect(inviteeMembership).toBeNull();
 
-    // W1/T10: captured Running work fails. Replay preserves the exact interruption list.
+    // A-STO-32: captured Running work fails. The completed attempt records the interruptions.
     expect(restored.capture?.interruptedTurnIds).toContain(turnId);
     const restoredTurn = await getTurn(workspaceHistory(dataRoot, workspaceId, admin), turnId);
     expect(restoredTurn.status).toBe('failed');
     expect(restoredTurn.error?.code).toBe('restored_from_snapshot');
     expect(restoredTurn.completedAt).not.toBeNull();
 
-    const replayWhileActive = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId,
-      backupId,
+    const replay = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choice,
       requestId: restoreReqId,
-      acknowledgeLostSafety: true,
     });
-    expect(replayWhileActive.capture?.interruptedTurnIds).toEqual([turnId]);
+    expect(replay.attemptKey).toEqual(attemptKey);
+    expect(replay).toMatchObject({
+      attempt: {
+        attempt: { restoreOriginalKey: attemptKey.restoreOriginalKey },
+        outcome: { kind: 'completed', interruptedTurnIds: [turnId] },
+      },
+    });
   });
 
   it('A4 + A5 + A6: blocks restore and direct W8 delete under legal holds, requires verified backup & closure on W8, and writes verified closure + catalog backup on normal delete', async () => {
@@ -725,6 +689,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       caller: admin,
       workspaceId: heldWorkspaceId,
     });
+    const beforeHold = await reviewedStorageRestore(dataRoot, {
+      caller: admin,
+      actor,
+      recheck: async () => {},
+      workspaceId: heldWorkspaceId,
+      backupId,
+    });
     insertLegalHold(dataRoot, heldWorkspaceId, 1);
 
     const heldReg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -736,14 +707,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A4: restore service AND direct W7 both refuse under legal hold.
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId: heldWorkspaceId,
-        backupId,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...beforeHold,
         requestId: randomUUID(),
-        acknowledgeLostSafety: true,
       })
     ).rejects.toMatchObject({ code: 'workspace_deletion_blocked', status: 409 });
 
@@ -1510,17 +1476,38 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId,
       requestId: randomUUID(),
     });
+    const move = await inspectWorkspaceRestoreComparison(dataRoot, {
+      caller: admin,
+      actor,
+      recheck: async () => {},
+      workspaceId,
+      backupId: moveBackupId,
+    });
+    expect(move.canRestore).toBe(false);
+    expect(move.blockers).toContainEqual(
+      expect.objectContaining({ code: 'backup_not_restorable' })
+    );
+    expect(move.canonicalChoice).toMatchObject({ workspaceId, backupId: moveBackupId });
+    const registry = () =>
+      readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'registry', workspaceId });
+    const before = await registry();
+    expect(before).toMatchObject({ record: { lifecycleState: 'archived' } });
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
+      restoreWorkspaceWithChoice(dataRoot, {
         caller: admin,
         actor,
         recheck: async () => {},
         workspaceId,
         backupId: moveBackupId,
         requestId: randomUUID(),
-        acknowledgeLostSafety: true,
+        confirmedChoice: move.canonicalChoice!,
       })
-    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_request',
+      message: expect.stringMatching(/purpose.*move/i),
+    });
+    expect(await registry()).toEqual(before);
   });
 
   it('lets other work take turns during capture, verify, and download (Commit 2A)', async () => {
@@ -1702,14 +1689,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     const reloaded: string[] = [];
     const restoreReqId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+    const choice = await reviewedStorageRestore(dataRoot, {
       caller: admin,
       actor,
       recheck: async () => {},
       workspaceId,
       backupId,
+    });
+    const { report: restored } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choice,
       requestId: restoreReqId,
-      acknowledgeLostSafety: true,
       fileAdmission,
       reloadRecoveredWorkspace: (id) => {
         reloaded.push(id);
@@ -1807,14 +1796,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId,
       requestId: randomUUID(),
     });
-    const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId,
-      backupId,
+    const { report: replayed } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choice,
       requestId: restoreReqId,
-      acknowledgeLostSafety: true,
     });
     expect(replayed.disposition).toBe('restored');
     const regStillArchived = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -1825,15 +1809,20 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       'archived'
     );
 
+    expect(
+      regStillArchived.kind === 'registry' && regStillArchived.record?.activeDbGeneration
+    ).toBe(2);
+
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId,
-        backupId: preservationBackupId,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...(await reviewedStorageRestore(dataRoot, {
+          caller: admin,
+          actor,
+          recheck: async () => {},
+          workspaceId,
+          backupId: preservationBackupId,
+        })),
         requestId: restoreReqId,
-        acknowledgeLostSafety: true,
       })
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
 
@@ -1850,14 +1839,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       expireDb.sqlite.close();
     }
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId,
-        backupId,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...choice,
         requestId: restoreReqId,
-        acknowledgeLostSafety: true,
       })
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
   });
@@ -2054,14 +2038,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         return res;
       });
     try {
-      const res = await restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId: lost.id,
-        backupId: lostBakId,
+      const { report: res } = await restoreWorkspaceWithChoice(dataRoot, {
+        ...(await reviewedStorageRestore(dataRoot, {
+          caller: admin,
+          actor,
+          recheck: async () => {},
+          workspaceId: lost.id,
+          backupId: lostBakId,
+        })),
         requestId: randomUUID(),
-        acknowledgeLostSafety: true,
       });
       expect(res.disposition).toBe('restored');
       expect(droppedOnce).toBe(true);
@@ -2633,14 +2618,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId: ws.id,
       requestId: randomUUID(),
     });
-    await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId: ws.id,
-      backupId: bakId,
+    await restoreWorkspaceWithChoice(dataRoot, {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: admin,
+        actor,
+        recheck: async () => {},
+        workspaceId: ws.id,
+        backupId: bakId,
+      })),
       requestId: randomUUID(),
-      acknowledgeLostSafety: true,
     });
     expect(lstatSync(notesDir).mode & 0o777).toBe(0o750);
     expect(lstatSync(nestedDir).mode & 0o777).toBe(0o750);
@@ -2718,14 +2704,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId: ws.id,
       requestId: randomUUID(),
     });
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: admin,
-      actor,
-      recheck: async () => {},
-      workspaceId: ws.id,
-      backupId: bakId,
+    const { report: restored } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: admin,
+        actor,
+        recheck: async () => {},
+        workspaceId: ws.id,
+        backupId: bakId,
+      })),
       requestId: randomUUID(),
-      acknowledgeLostSafety: true,
       reloadRecoveredWorkspace: (id, configFiles) => {
         configManager.reloadRecoveredWorkspaceFromFiles(id, configFiles, () => undefined);
       },
@@ -2876,7 +2863,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Part 2 (review2-n1-5f8803c28 A1): ONE-SHOT reload failure after W1 runs the callback ONCE,
     // keeps W1 committed (Active gen 3), fences ONLY this Workspace, throws 409 recovery_required,
-    // AND repeating the same restore request while still fenced ALSO refuses 409 recovery_required.
+    // and leaves the completed publication readable on an exact repeat despite the fence.
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       caller: admin,
@@ -2885,15 +2872,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const failingReqId = randomUUID();
     let reloadCalls = 0;
+    const beforeReloadFailure = await reviewedStorageRestore(dataRoot, {
+      caller: admin,
+      actor,
+      recheck: async () => {},
+      workspaceId: ws.id,
+      backupId: bakId,
+    });
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId: ws.id,
-        backupId: bakId,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...beforeReloadFailure,
         requestId: failingReqId,
-        acknowledgeLostSafety: true,
         reloadRecoveredWorkspace: () => {
           reloadCalls += 1;
           if (reloadCalls === 1) {
@@ -2911,18 +2900,53 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(regAfter.kind === 'registry' && regAfter.record?.activeDbGeneration).toBe(3);
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
 
-    // Repeat with the exact same requestId while refresh remains unresolved must stay recovery_required.
-    await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId: ws.id,
-        backupId: bakId,
-        requestId: failingReqId,
-        acknowledgeLostSafety: true,
-      })
-    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
+    // A-PRT-105: replay the proved W1 publication without repeating the effect or lifting the fence.
+    const publishedRevision = regAfter.kind === 'registry' && regAfter.record?.registryRevision;
+    const replay = await restoreWorkspaceWithChoice(dataRoot, {
+      ...beforeReloadFailure,
+      requestId: failingReqId,
+      reloadRecoveredWorkspace: () => {
+        reloadCalls += 1;
+      },
+    });
+    expect(replay.attemptKey).toEqual({
+      workspaceId: ws.id,
+      requestedBy: adminId,
+      requestId: failingReqId,
+      restoreOriginalKey: workspaceRestoreW7OriginalKey(ws.id, adminId, failingReqId),
+      w7Revision: beforeReloadFailure.confirmedChoice.targetRegistryRevision + 1,
+    });
+    expect(replay.attempt).toMatchObject({
+      state: 'completed',
+      source: { backupId: bakId },
+      outcome: { kind: 'completed', toGeneration: 3, toRevision: publishedRevision },
+    });
+    expect(replay.report).toMatchObject({
+      disposition: 'restored',
+      nextAction: 'inspect',
+      currentRevision: publishedRevision,
+    });
+    expect(reloadCalls).toBe(1);
+    const afterReplay = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(afterReplay).toMatchObject({
+      kind: 'registry',
+      record: {
+        lifecycleState: 'active',
+        activeDbGeneration: 3,
+        registryRevision: publishedRevision,
+      },
+    });
+    const holds = await inspectWorkspaceCurrentHolds(dataRoot, {
+      caller: admin,
+      actor,
+      recheck: beforeReloadFailure.recheck,
+      workspaceId: ws.id,
+    });
+    expect(holds.scopeAdmitted).toBe(false);
+    expect(holds.admissionFailureCheck).toBe('recovery');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(false);
   });
 
@@ -2974,14 +2998,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
     try {
       await expect(
-        restoreWorkspaceBackupOffMain(dataRoot, {
-          caller: admin,
-          actor,
-          recheck: async () => {},
-          workspaceId: ws.id,
-          backupId: bakId,
+        restoreWorkspaceWithChoice(dataRoot, {
+          ...(await reviewedStorageRestore(dataRoot, {
+            caller: admin,
+            actor,
+            recheck: async () => {},
+            workspaceId: ws.id,
+            backupId: bakId,
+          })),
           requestId: randomUUID(),
-          acknowledgeLostSafety: true,
         })
       ).rejects.toThrow();
       expect(droppedW7).toBe(true);
@@ -3008,14 +3033,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
     try {
       await expect(
-        restoreWorkspaceBackupOffMain(dataRoot, {
-          caller: admin,
-          actor,
-          recheck: async () => {},
-          workspaceId: ws.id,
-          backupId: bakId,
+        restoreWorkspaceWithChoice(dataRoot, {
+          ...(await reviewedStorageRestore(dataRoot, {
+            caller: admin,
+            actor,
+            recheck: async () => {},
+            workspaceId: ws.id,
+            backupId: bakId,
+          })),
           requestId: randomUUID(),
-          acknowledgeLostSafety: true,
           restoreBudgetMs: 30,
         })
       ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
@@ -3046,14 +3072,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
     try {
       await expect(
-        restoreWorkspaceBackupOffMain(dataRoot, {
-          caller: admin,
-          actor,
-          recheck: async () => {},
-          workspaceId: ws.id,
-          backupId: bakId,
+        restoreWorkspaceWithChoice(dataRoot, {
+          ...(await reviewedStorageRestore(dataRoot, {
+            caller: admin,
+            actor,
+            recheck: async () => {},
+            workspaceId: ws.id,
+            backupId: bakId,
+          })),
           requestId: randomUUID(),
-          acknowledgeLostSafety: true,
           restoreBudgetMs: 2_500,
         })
       ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
@@ -3114,14 +3141,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
     try {
       await expect(
-        restoreWorkspaceBackupOffMain(dataRoot, {
-          caller: admin,
-          actor,
-          recheck: async () => {},
-          workspaceId: ws.id,
-          backupId: bakId,
+        restoreWorkspaceWithChoice(dataRoot, {
+          ...(await reviewedStorageRestore(dataRoot, {
+            caller: admin,
+            actor,
+            recheck: async () => {},
+            workspaceId: ws.id,
+            backupId: bakId,
+          })),
           requestId: randomUUID(),
-          acknowledgeLostSafety: true,
         })
       ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     } finally {
@@ -3175,14 +3203,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       });
     try {
       await expect(
-        restoreWorkspaceBackupOffMain(dataRoot, {
-          caller: admin,
-          actor,
-          recheck: async () => {},
-          workspaceId: ws.id,
-          backupId: bakId,
+        restoreWorkspaceWithChoice(dataRoot, {
+          ...(await reviewedStorageRestore(dataRoot, {
+            caller: admin,
+            actor,
+            recheck: async () => {},
+            workspaceId: ws.id,
+            backupId: bakId,
+          })),
           requestId: randomUUID(),
-          acknowledgeLostSafety: true,
         })
       ).rejects.toMatchObject({ code: 'recovery_required' });
       expect(tamperedProofAtW1).toBe(true);
@@ -3207,14 +3236,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       () => 64n
     );
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: admin,
-        actor,
-        recheck: async () => {},
-        workspaceId: ws.id,
-        backupId: bakId,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...(await reviewedStorageRestore(dataRoot, {
+          caller: admin,
+          actor,
+          recheck: async () => {},
+          workspaceId: ws.id,
+          backupId: bakId,
+        })),
         requestId: randomUUID(),
-        acknowledgeLostSafety: true,
         fileAdmission: tinyAdmission,
       })
     ).rejects.toMatchObject({ status: 507, code: 'storage_capacity_unavailable' });
@@ -3263,14 +3293,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId: ws.id,
       requestId: randomUUID(),
     });
-    const resA = await restoreWorkspaceBackupOffMain(dataRoot, {
+    const choiceA = await reviewedStorageRestore(dataRoot, {
       caller: adminA,
       actor: actorA,
       recheck: async () => {},
       workspaceId: ws.id,
       backupId: bak1,
+    });
+    const { report: resA } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choiceA,
       requestId: sharedReqId,
-      acknowledgeLostSafety: true,
     });
     expect(resA.disposition).toBe('restored');
 
@@ -3281,14 +3313,23 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId: ws.id,
       requestId: randomUUID(),
     });
-    const resB = await restoreWorkspaceBackupOffMain(dataRoot, {
+    const changedA = await reviewedStorageRestore(dataRoot, {
+      caller: adminA,
+      actor: actorA,
+      recheck: async () => {},
+      workspaceId: ws.id,
+      backupId: bak2,
+    });
+    const choiceB = await reviewedStorageRestore(dataRoot, {
       caller: adminB,
       actor: actorB,
       recheck: async () => {},
       workspaceId: ws.id,
       backupId: bak2,
+    });
+    const { report: resB } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choiceB,
       requestId: sharedReqId,
-      acknowledgeLostSafety: true,
     });
     expect(resB.disposition).toBe('restored');
     const regAfterB = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -3299,24 +3340,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // Changed input for Admin A conflicts; exact replay for Admin B succeeds.
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: adminA,
-        actor: actorA,
-        recheck: async () => {},
-        workspaceId: ws.id,
-        backupId: bak2,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...changedA,
         requestId: sharedReqId,
-        acknowledgeLostSafety: true,
       })
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
-    const replayB = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: adminB,
-      actor: actorB,
-      recheck: async () => {},
-      workspaceId: ws.id,
-      backupId: bak2,
+    const { report: replayB } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choiceB,
       requestId: sharedReqId,
-      acknowledgeLostSafety: true,
     });
     expect(replayB.disposition).toBe('restored');
 
@@ -3340,24 +3371,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       coreDb.sqlite.close();
     }
     await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: adminA,
-        actor: actorA,
-        recheck: async () => {},
-        workspaceId: ws.id,
-        backupId: bak1,
+      restoreWorkspaceWithChoice(dataRoot, {
+        ...choiceA,
         requestId: sharedReqId,
-        acknowledgeLostSafety: true,
       })
     ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-    const replayBStillValid = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: adminB,
-      actor: actorB,
-      recheck: async () => {},
-      workspaceId: ws.id,
-      backupId: bak2,
+    const { report: replayBStillValid } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choiceB,
       requestId: sharedReqId,
-      acknowledgeLostSafety: true,
     });
     expect(replayBStillValid.disposition).toBe('restored');
   });

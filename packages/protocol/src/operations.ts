@@ -5816,6 +5816,19 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'workspace',
     },
   },
+  'workspace.backup-restore-preview': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'workspace',
+    },
+  },
   'workspace.backup-restore': {
     binding: 'json',
     scope: {

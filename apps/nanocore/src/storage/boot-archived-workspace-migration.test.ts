@@ -23,6 +23,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -489,27 +490,20 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     }
 
     // Overwrite-restore still works against the damaged archived Workspace.
-    const damageOffer = await retryCall(
+    const selected = await restorePreview(
       core,
-      'workspace.backup-restore',
-      { workspaceId: badWorkspaceId, backupId, acknowledgeLostSafety: true },
+      { workspaceId: badWorkspaceId, backupId },
       administrator.session
     );
-    expect(damageOffer.status, damageOffer.raw).toBe(409);
-    expect(damageOffer.body?.code, damageOffer.raw).toBe('workspace_damaged');
-    const damageDigest = damageOffer.body?.details?.damageDigest as string;
+    expect(selected.canRestore).toBe(false);
+    const { damageDigest } = selected.kept;
     expect(damageDigest).toMatch(/^sha256:/);
 
     const restored = ok(
       await retryCall(
         core,
         'workspace.backup-restore',
-        {
-          workspaceId: badWorkspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          acceptDamagedState: damageDigest,
-        },
+        await reviewedRestore(core, badWorkspaceId, backupId, administrator.session, damageDigest),
         administrator.session
       )
     );

@@ -8,6 +8,7 @@ This directory holds what several tests of NanoCore share. No production code us
 - `reserveHostPort` in `host-port.ts` reserves the Host port number across test processes and Core restarts until `disposeCores`. A UDP socket holds the number while Core alone listens on TCP.
 - `outside-host.ts` stands in for a NanoHost, and `outside-agent.ts` is an agent that calls `/mcp`. `model-provider-stub.ts` answers inference requests, `mcp-http-stub.ts` is an MCP server, and `discord-sender.ts` signs messages as Discord does.
 - `older-data-roots/` holds Data Roots that earlier releases wrote.
+- `administrator-cli.ts` runs the bundled administrator command against a test Core for Web and App API comparisons.
 - `main-loop-probe.ts` measures the main thread of a running Core.
 
 ## Arrangements

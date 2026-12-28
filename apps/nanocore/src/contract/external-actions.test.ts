@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -22,6 +23,7 @@ import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { fileWorkerCaptureWorkspaceBackup } from '../storage/file-worker-client.js';
 import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeActionRules } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -1834,7 +1836,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       await callRetryBusy(
         core,
         'workspace.backup-restore',
-        { workspaceId: team.workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, team.workspaceId, backupId, operator),
         operator,
         randomUUID()
       )
@@ -1997,7 +1999,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       await callRetryBusy(
         core,
         'workspace.backup-restore',
-        { workspaceId: team.workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, team.workspaceId, backupId, operator),
         operator,
         randomUUID()
       )

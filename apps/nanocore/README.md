@@ -86,6 +86,8 @@ Workers need a prepared NanoHost; follow [the NanoHost host recipe](../../docs/c
 
 The `dev` and `start` scripts give Node a larger thread pool (`UV_THREADPOOL_SIZE`, current default 16) unless you set it. A direct `node` command uses the default of Node.
 
+For one archived Workspace, [restore-report.ts](src/workspace/restore-report.ts) presents the same comparison and result to Web and the administrator command. [Workspace restore evidence](src/workspace/workspace-restore-evidence.ts) supplies verified facts, checks the choice under writer exclusion and identifies the exact attempt. The report uses the permitted Thread IDs of each inventory separately and withholds names and IDs if permission is unknown. It reports the Vault owner's decisions about saved content separately from the end of grants. It uses the activation evidence for historical access, not current membership. It compares historical content only when the source and kept original match the recorded digests for the exact attempt. It never substitutes the current Workspace for either side or opens a sealed original to list later files. If Core cannot read the contents of a known restore slot, the report says **Not known** and recommends inspection rather than finishing or abandoning the restore. The [operator guide](../../skills/openkit-ops/references/using-openkit.en.md) explains confirmation and inspection.
+
 ## Check A Change
 
 ```bash

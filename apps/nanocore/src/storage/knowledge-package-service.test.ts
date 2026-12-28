@@ -29,6 +29,7 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import { getAppApiRouteDefinition } from '../openapi.js';
 import { OperationError } from '../operation-error.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { copyRoot, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
@@ -1866,7 +1867,7 @@ describe('knowledge package off-Main export and import', () => {
       ok(
         await core.call(
           'workspace.backup-restore',
-          { workspaceId: maskedWorkspace, backupId: backupB0, acknowledgeLostSafety: true },
+          await reviewedRestore(core, maskedWorkspace, backupB0, team.administrator.session),
           team.administrator.session
         )
       );

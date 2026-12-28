@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -91,7 +92,12 @@ async function openEmptyWorkspace(name: string) {
       ok(await call('workspace.backup-capture', { ...backup, purpose: 'backup' }, administrator));
       return async () => {
         ok(await call('workspace.archive', { workspaceId }, owner));
-        const input = { ...backup, acknowledgeLostSafety: true };
+        const input = await reviewedRestore(
+          core,
+          workspaceId,
+          backup.backupId,
+          administrator.session
+        );
         const restored = ok(await call('workspace.backup-restore', input, administrator));
         expect(restored.disposition).toBe('restored');
         return restored;
@@ -200,7 +206,8 @@ describe('Knowledge masks across Workspace restore (A-KNW-28)', () => {
     expect(await masked()).toEqual(['ferry']);
 
     const restored = await withoutNotebook();
-    expect(restored.capture.knowledgeSchemaChange).toMatchObject({
+    expect(restored.outcome.kind).toBe('completed');
+    expect(restored.outcome.knowledgeSchemaChange).toMatchObject({
       status: 'changed',
       restoredSchemaVersion: null,
       restoredSchemaDigest: null,

@@ -19,6 +19,7 @@ import {
 } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { exportWorkspaceOffMain } from '../workspace/export-service.js';
 import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
@@ -27,11 +28,9 @@ import {
   inspectWorkspaceRestoreAttempt,
   inspectWorkspaceRestoreAttemptInventories,
   inspectWorkspaceRestoreComparison,
+  restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
-import {
-  captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
-} from '../workspace/workspace-snapshot-service.js';
+import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
@@ -233,20 +232,84 @@ function expectNoMaskAudit(dbPath: string, requestId: string) {
   }
 }
 
+async function reviewedDamage(
+  dataRoot: string,
+  target: Parameters<typeof reviewedStorageRestore>[1],
+  blocked: Awaited<ReturnType<typeof inspectWorkspaceRestoreComparison>>
+) {
+  expect(blocked.canRestore).toBe(false);
+  expect(blocked.blockers).toContainEqual(
+    expect.objectContaining({ code: 'live_damage_unaccepted' })
+  );
+  const { damageDigest, failedChecks } = blocked.coverage.liveDamage;
+  expect(damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+  const accepted = await inspectWorkspaceRestoreComparison(dataRoot, {
+    ...target,
+    acceptDamagedState: damageDigest!,
+  });
+  expect(accepted.canRestore, JSON.stringify(accepted.blockers)).toBe(true);
+  expect(accepted.canonicalChoice).toMatchObject({
+    workspaceId: target.workspaceId,
+    backupId: target.backupId,
+  });
+  const choice = { ...target, confirmedChoice: accepted.canonicalChoice! };
+
+  // A-FLT-64. A confirmed comparison alone never accepts damage.
+  const refusal = restoreWorkspaceWithChoice(dataRoot, { ...choice, requestId: randomUUID() });
+  await expect(refusal).rejects.toBeInstanceOf(OperationError);
+  await expect(refusal).rejects.toMatchObject({
+    code: 'workspace_damaged',
+    details: { damageDigest, failedChecks },
+  });
+  return { ...choice, acceptDamagedState: damageDigest!, requestId: randomUUID() };
+}
+
+async function expectSchemaReplay(
+  dataRoot: string,
+  input: Parameters<typeof restoreWorkspaceWithChoice>[1],
+  original: Awaited<ReturnType<typeof restoreWorkspaceWithChoice>>
+) {
+  const replayed = await restoreWorkspaceWithChoice(dataRoot, input);
+  expect(original.attemptKey.requestId).toBe(input.requestId);
+  expect(replayed.attemptKey).toEqual(original.attemptKey);
+  const { restoreOriginalKey, w7Revision } = original.attemptKey;
+  const inspected = await inspectWorkspaceRestoreAttempt(dataRoot, {
+    caller: input.caller,
+    actor: input.actor,
+    recheck: input.recheck,
+    workspaceId: input.workspaceId,
+    selector: { restoreOriginalKey, w7Revision },
+  });
+  for (const { outcome } of [replayed.attempt, inspected]) {
+    expect(outcome.kind).toBe('completed');
+    if (outcome.kind === 'completed') {
+      expect(outcome.knowledgeSchemaChange).toEqual(original.report.capture?.knowledgeSchemaChange);
+    }
+  }
+  return replayed;
+}
+
 async function reportedCopies(
   fx: Awaited<ReturnType<typeof openWorkspaceFixture>>,
   backupId: string,
-  requestId: string
+  attemptKey: Awaited<ReturnType<typeof restoreWorkspaceWithChoice>>['attemptKey']
 ) {
   const { dataRoot, caller, workspaceId } = fx;
   const evidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
     caller,
     ...fx.restoreAuth,
     workspaceId,
-    selector: { requestId, actorUserId: caller.userId },
+    selector: {
+      restoreOriginalKey: attemptKey.restoreOriginalKey,
+      w7Revision: attemptKey.w7Revision,
+    },
   });
   const capturedAt = captureTime(dataRoot, workspaceId, backupId);
-  expect(evidence).toMatchObject({ state: 'completed', source: { backupId, capturedAt } });
+  expect(evidence).toMatchObject({
+    state: 'completed',
+    attempt: { requestId: attemptKey.requestId, requestedBy: caller.userId },
+    source: { backupId, capturedAt },
+  });
   const { restoreOriginalKey, w7Revision } = evidence.attempt;
   const copies = await inspectWorkspaceRestoreAttemptInventories(dataRoot, {
     caller,
@@ -360,18 +423,20 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
       restoredMaskPageIds: [],
     });
     const requestId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
+    expect(comparison.canRestore).toBe(true);
+    expect(comparison.canonicalChoice).toMatchObject({ workspaceId, backupId });
+    const { report: restored, attemptKey } = await restoreWorkspaceWithChoice(dataRoot, {
       caller: fx.caller,
       ...fx.restoreAuth,
       workspaceId,
       backupId,
       requestId,
-      acknowledgeLostSafety: true,
+      confirmedChoice: comparison.canonicalChoice!,
     });
     expect(restored.disposition).toBe('restored');
     expect(restored.capture?.knowledgeSchemaChange?.status).toBe('unchanged');
 
-    const copies = await reportedCopies(fx, backupId, requestId);
+    const copies = await reportedCopies(fx, backupId, attemptKey);
     expect(copies.source).toMatchObject({
       inventory: { knowledge: { activeMasks: [{ pageId: 'before' }] } },
     });
@@ -496,13 +561,14 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
 
     // Restore B1 so p is actively masked again under M.
     await fx.archiveNow();
-    const restoredB1 = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      backupId: b1,
+    const { report: restoredB1 } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: fx.caller,
+        ...fx.restoreAuth,
+        workspaceId,
+        backupId: b1,
+      })),
       requestId: randomUUID(),
-      acknowledgeLostSafety: true,
     });
     expect(restoredB1.disposition).toBe('restored');
     const masksAfterB1 = await listWorkspaceNotebookMasksAsync(dataRoot, { workspaceId }, ctx);
@@ -531,14 +597,15 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
 
     await fx.archiveNow();
     const restoreB2ReqId = randomUUID();
-    const restoredB2 = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: secondAdminCaller,
-      actor: seedRestoreActor(dataRoot, secondAdminCaller),
-      recheck: async () => {},
-      workspaceId,
-      backupId: b2,
+    const { report: restoredB2 } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: secondAdminCaller,
+        actor: seedRestoreActor(dataRoot, secondAdminCaller),
+        recheck: async () => {},
+        workspaceId,
+        backupId: b2,
+      })),
       requestId: restoreB2ReqId,
-      acknowledgeLostSafety: true,
     });
     expect(restoredB2.disposition).toBe('restored');
 
@@ -659,34 +726,15 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
       const { fx, target, list, beforeDelete } = await damagedMask(when);
       const { dataRoot, workspaceId, ctx, knowledgeOps } = fx;
       const { backupId } = target;
-      let damageDigest: string;
-      try {
-        await restoreWorkspaceBackupOffMain(dataRoot, {
-          ...target,
-          requestId: randomUUID(),
-          acknowledgeLostSafety: true,
-        });
-        throw new Error('Expected workspace_damaged refusal.');
-      } catch (error) {
-        expect(error).toBeInstanceOf(OperationError);
-        const refusal = error as OperationError;
-        expect(refusal.code).toBe('workspace_damaged');
-        const details = refusal.details as { damageDigest: string; failedChecks: string[] };
-        expect(details.damageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
-        expect(details.failedChecks).toContain('Knowledge masks');
-        expect(details.failedChecks).not.toContain('Knowledge notebook');
-        damageDigest = details.damageDigest;
-      }
-      const requestId = randomUUID();
-      const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-        ...target,
-        requestId,
-        acknowledgeLostSafety: true,
-        acceptDamagedState: damageDigest,
-      });
+      const blocked = await inspectWorkspaceRestoreComparison(dataRoot, target);
+      expect(blocked.coverage.liveDamage.failedChecks).toContain('Knowledge masks');
+      expect(blocked.coverage.liveDamage.failedChecks).not.toContain('Knowledge notebook');
+      const input = await reviewedDamage(dataRoot, target, blocked);
+      const { requestId } = input;
+      const { report: restored, attemptKey } = await restoreWorkspaceWithChoice(dataRoot, input);
       expect(restored.disposition).toBe('restored');
       expect(restored.capture?.knowledgeSchemaChange?.status).toBe('unchanged');
-      const copies = await reportedCopies(fx, backupId, requestId);
+      const copies = await reportedCopies(fx, backupId, attemptKey);
       expect(copies.predecessor).toMatchObject({ status: 'damaged', asFound: true });
       const listed = await list();
       expect(listed.pages.map((page) => page.path).sort()).toEqual(
@@ -766,35 +814,14 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     expect(comparison.live.inventory.readable).toBe(false);
     expect(comparison.access.knowledgeMaskChange.lostLaterMaskPageIds).toBeNull();
     expect(comparison.coverage.unknowns.join(' ')).toMatch(/database.*masks.*unknown/i);
-    let damageDigest = '';
-    try {
-      await restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: fx.caller,
-        ...fx.restoreAuth,
-        workspaceId,
-        backupId,
-        requestId: randomUUID(),
-        acknowledgeLostSafety: true,
-      });
-      throw new Error('Expected workspace_damaged refusal.');
-    } catch (error) {
-      const opErr = error as OperationError;
-      expect(opErr.code, `${opErr.message}\n${String(opErr.cause)}\n${opErr.stack}`).toBe(
-        'workspace_damaged'
-      );
-      damageDigest = (opErr.details as { damageDigest: string }).damageDigest;
-    }
-
-    const requestId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      backupId,
-      requestId,
-      acknowledgeLostSafety: true,
-      acceptDamagedState: damageDigest,
-    });
+    const input = await reviewedDamage(
+      dataRoot,
+      { caller: fx.caller, ...fx.restoreAuth, workspaceId, backupId },
+      comparison
+    );
+    const { requestId } = input;
+    const original = await restoreWorkspaceWithChoice(dataRoot, input);
+    const { report: restored } = original;
     expect(restored.disposition).toBe('restored');
     expect(restored.capture?.knowledgeSchemaChange).toMatchObject({
       status: 'live_unreadable',
@@ -806,33 +833,8 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
       /^sha256:[a-f0-9]{64}$/
     );
 
-    // Replaying the same requestId returns the exact stored knowledgeSchemaChange.
-    const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      backupId,
-      requestId,
-      acknowledgeLostSafety: true,
-      acceptDamagedState: damageDigest,
-    });
-    expect(replayed.capture?.knowledgeSchemaChange).toEqual(
-      restored.capture?.knowledgeSchemaChange
-    );
-    const attemptEvidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      selector: { requestId },
-    });
-    expect(attemptEvidence.outcome.kind).toBe('completed');
-    if (attemptEvidence.outcome.kind === 'completed') {
-      expect(attemptEvidence.outcome.knowledgeSchemaChange).toEqual(
-        restored.capture?.knowledgeSchemaChange
-      );
-    }
-
-    const copies = await reportedCopies(fx, backupId, requestId);
+    await expectSchemaReplay(dataRoot, input, original);
+    const copies = await reportedCopies(fx, backupId, original.attemptKey);
     expect(copies.predecessor).toMatchObject({ status: 'damaged', asFound: true });
     expectNoMaskAudit(fx.liveDbPath(2), requestId);
     // Captured pages return visible as captured, with zero synthetic masks added.
@@ -881,14 +883,17 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
 
     await fx.archiveNow();
     const requestId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      backupId,
+    const input = {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: fx.caller,
+        ...fx.restoreAuth,
+        workspaceId,
+        backupId,
+      })),
       requestId,
-      acknowledgeLostSafety: true,
-    });
+    };
+    const original = await restoreWorkspaceWithChoice(dataRoot, input);
+    const { report: restored } = original;
     expect(restored.disposition).toBe('restored');
     expect(restored.capture?.knowledgeSchemaChange).toEqual({
       status: 'changed',
@@ -905,30 +910,8 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     expect(sha256Of(afterSchemaText)).toBe(originalSchemaDigest);
     expect(afterSchemaText).toContain('maintainer: "OpenKit"');
 
-    // Repeated request replays the exact same knowledgeSchemaChange from stored WorkspaceRestoreActivate.
-    const replayed = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      backupId,
-      requestId,
-      acknowledgeLostSafety: true,
-    });
-    expect(replayed.capture?.knowledgeSchemaChange).toEqual(
-      restored.capture?.knowledgeSchemaChange
-    );
-    const attemptEvidence = await inspectWorkspaceRestoreAttempt(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      selector: { requestId },
-    });
-    expect(attemptEvidence.outcome.kind).toBe('completed');
-    if (attemptEvidence.outcome.kind === 'completed') {
-      expect(attemptEvidence.outcome.knowledgeSchemaChange).toEqual(
-        restored.capture?.knowledgeSchemaChange
-      );
-    }
+    const replayed = await expectSchemaReplay(dataRoot, input, original);
+    expect(JSON.stringify(replayed)).not.toContain('PostBackupTeam');
   });
 
   it('fails closed with recovery_required when stored knowledgeSchemaChange is damaged', async () => {
@@ -939,14 +922,16 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
     const backupId = await fx.backupNow();
     await fx.archiveNow();
     const requestId = randomUUID();
-    const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-      caller: fx.caller,
-      ...fx.restoreAuth,
-      workspaceId,
-      backupId,
+    const input = {
+      ...(await reviewedStorageRestore(dataRoot, {
+        caller: fx.caller,
+        ...fx.restoreAuth,
+        workspaceId,
+        backupId,
+      })),
       requestId,
-      acknowledgeLostSafety: true,
-    });
+    };
+    const { report: restored } = await restoreWorkspaceWithChoice(dataRoot, input);
     expect(restored.disposition).toBe('restored');
     await shutdownAllCoreStorageClients();
 
@@ -971,15 +956,8 @@ describe('Workspace restore Knowledge masks and Scope Schema (A-KNW-28, A-KNW-29
       core.sqlite.close();
     }
 
-    await expect(
-      restoreWorkspaceBackupOffMain(dataRoot, {
-        caller: fx.caller,
-        ...fx.restoreAuth,
-        workspaceId,
-        backupId,
-        requestId,
-        acknowledgeLostSafety: true,
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required' });
+    await expect(restoreWorkspaceWithChoice(dataRoot, input)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
   });
 });

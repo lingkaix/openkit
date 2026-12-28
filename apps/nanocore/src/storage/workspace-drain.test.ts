@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,6 +36,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
   archiveWorkspaceOffMain,
@@ -45,9 +47,9 @@ import {
 } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
 import {
   captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -176,15 +178,16 @@ async function captureHistoricalFixture() {
   });
   return backupId;
 }
-const restore = (backupId: string) =>
-  restoreWorkspaceBackupOffMain(dataRoot, {
-    workspaceId,
-    caller,
-    actor: seedRestoreActor(dataRoot, caller),
-    recheck: async () => {},
-    backupId,
+const restore = async (backupId: string) =>
+  restoreWorkspaceWithChoice(dataRoot, {
+    ...(await reviewedStorageRestore(dataRoot, {
+      workspaceId,
+      caller,
+      actor: seedRestoreActor(dataRoot, caller),
+      recheck: async () => {},
+      backupId,
+    })),
     requestId: randomUUID(),
-    acknowledgeLostSafety: true,
   });
 const archive = async () => {
   const preview = await previewCascadeImpact(

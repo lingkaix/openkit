@@ -45,6 +45,11 @@ const MAINTENANCE = [
     hint: 'Inspect current ownership and explicitly recover access under administrator authority.',
   },
   {
+    path: '/settings/workspace-restore',
+    title: 'Restore a Workspace',
+    hint: 'Compare a verified backup against the current Workspace, confirm losses, and inspect the result.',
+  },
+  {
     path: '/settings/data-root-backup',
     title: 'Deployment data-root backup',
     hint: 'Create or verify the supported data-root backup. This does not provide whole-server recovery.',

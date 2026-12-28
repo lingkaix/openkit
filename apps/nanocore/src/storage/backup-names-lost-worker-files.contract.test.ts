@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -160,7 +162,11 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     expect(checked.disposition).toBe('verified');
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
     const restored = ok(
-      await ask(core, 'workspace.backup-restore', { backupId, acknowledgeLostSafety: true })
+      await ask(
+        core,
+        'workspace.backup-restore',
+        await reviewedRestore(core, workspaceId, backupId, seed.team.administrator.session)
+      )
     );
     expect(restored.disposition).toBe('restored');
     expect(lostIn(checked)).toEqual(lostIn(captured));
@@ -224,7 +230,11 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
 
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
     const restored = ok(
-      await ask(core, 'workspace.backup-restore', { backupId, acknowledgeLostSafety: true })
+      await ask(
+        core,
+        'workspace.backup-restore',
+        await reviewedRestore(core, workspaceId, backupId, seed.team.administrator.session)
+      )
     );
     expect(restored.disposition).toBe('restored');
     expect(lostIn(restored)).toEqual(lost);
