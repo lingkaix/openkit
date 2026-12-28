@@ -472,23 +472,19 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
         expect(versionCols, sqlPath).toContain('mcp_transport_kind');
 
         // Fresh schema enforces http-only CHECK on supply_versions.mcp_transport_kind.
-        db.prepare(
-          `INSERT INTO config_revisions (revision_id, scope_kind, owner_id, kind, instance_id, parent_revision_id, origin, document_schema_version, payload_sha256, audit_event_id, published_at, target_generation)
-           VALUES ('rev_1', 'workspace', 'ws_1', 'supply.catalog', 'default', NULL, 'admitted-import', 2, 'sha256:0', 'aud_1', '2026-12-28T00:00:00.000Z', 'gen_1')`
-        ).run();
         expect(() =>
           db
             .prepare(
-              `INSERT INTO supply_versions (revision_id, family, entry_id, digest, format, created_at, mcp_transport_kind)
-               VALUES ('rev_1', 'mcp', 'retired-echo', 'sha256:${'a'.repeat(64)}', 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio')`
+              `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
+               VALUES ('mcp', 'retired-echo', 'sha256:${'a'.repeat(64)}', 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio', 1)`
             )
             .run()
         ).toThrow(/CHECK constraint failed/i);
         expect(() =>
           db
             .prepare(
-              `INSERT INTO supply_versions (revision_id, family, entry_id, digest, format, created_at, mcp_transport_kind, mcp_endpoint)
-               VALUES ('rev_1', 'mcp', 'healthy-http', 'sha256:${'b'.repeat(64)}', 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'http', 'https://mcp.example.test/mcp')`
+              `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, mcp_endpoint, schema_version)
+               VALUES ('mcp', 'healthy-http', 'sha256:${'b'.repeat(64)}', 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'http', 'https://mcp.example.test/mcp', 1)`
             )
             .run()
         ).not.toThrow();
@@ -739,7 +735,7 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
       },
       (message) => {
         expect(message).toContain('legacy-http-conn');
-        expect(message).toContain('removed "http"');
+        expect(message).toMatch(/removed.*http.*connector kind/i);
       }
     );
 

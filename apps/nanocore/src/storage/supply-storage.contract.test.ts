@@ -2746,8 +2746,8 @@ describe('Supply storage and composition contract', () => {
           JSON.stringify({
             $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
             mcpServers: {
-              retiredStdio: { type: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
-              healthyHttp: { type: 'streamable-http', url: 'https://mcp.example.test/mcp' },
+              'retired-stdio': { type: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+              'healthy-http': { type: 'streamable-http', url: 'https://mcp.example.test/mcp' },
             },
           }),
           'utf8'
@@ -2775,7 +2775,8 @@ describe('Supply storage and composition contract', () => {
     expect(JSON.stringify(summary)).not.toContain(retiredArg);
     expect(JSON.stringify(summary)).not.toContain('--offline');
     expect(summary.mcp).toHaveLength(1);
-    expect(summary.mcp[0]?.transportKind).toBe('http');
+    expect(summary.mcp[0]?.id).toBe('healthy-http');
+    expect(summary.mcp[0]?.versions[0]?.transportKind).toBe('http');
 
     // 3. Retained Workspace catalog.json directly holding a retired stdio version fails closed on
     //    catalog.read naming the setting and removal step with zero command/arg disclosure, while an

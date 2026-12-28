@@ -201,7 +201,7 @@ describe('connector version switch and Action write receipts', () => {
       writeFileSync(catalogPath, serialized, 'utf8');
 
       expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/retired-entry/);
-      expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/removed "http"/);
+      expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/removed.*http.*connector kind/i);
       expect(readFileSync(catalogPath, 'utf8')).toBe(serialized);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });

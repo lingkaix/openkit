@@ -658,48 +658,54 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       // 1. Write refusal: retired stdio declaration is refused on administration.server-mcp-create
       //    without disclosing the retired command or arguments.
       const retiredArg = 'old server.js';
+      const writeReqId = randomUUID();
       const writeRefusal = await core.call(
         'administration.server-mcp-create',
         {
-          requestId: randomUUID(),
+          requestId: writeReqId,
           displayName: 'Retired Stdio Tool',
           allowedTools: ['read'],
           declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
           expectedRevision: 0,
         },
-        operator
+        operator,
+        writeReqId
       );
       expect(writeRefusal.status, writeRefusal.raw).toBe(400);
       expect(writeRefusal.raw).not.toContain(retiredArg);
       expect(writeRefusal.raw).not.toContain('--offline');
 
       // 2. Unrelated HTTP Server MCP entry and HTTP Workspace MCP entry continue to work cleanly.
+      const httpServerReqId = randomUUID();
       const httpServer = ok(
         await core.call(
           'administration.server-mcp-create',
           {
-            requestId: randomUUID(),
+            requestId: httpServerReqId,
             displayName: 'Healthy HTTP Tool',
             allowedTools: ['ping'],
             declaration: { kind: 'http', endpoint: localUpstream.url },
             expectedRevision: 0,
           },
-          operator
+          operator,
+          httpServerReqId
         )
       );
       expect(httpServer.entry.transportKind).toBe('http');
+      const wsHttpReqId = randomUUID();
       const wsHttp = ok(
         await core.call(
           'catalog.mcp-create',
           {
             workspaceId,
-            requestId: randomUUID(),
+            requestId: wsHttpReqId,
             displayName: 'Workspace HTTP Tool',
             allowedTools: ['ping'],
             declaration: { kind: 'http', endpoint: localUpstream.url },
             expectedRevision: 0,
           },
-          operator
+          operator,
+          wsHttpReqId
         )
       );
       expect(wsHttp.entry.transportKind).toBe('http');

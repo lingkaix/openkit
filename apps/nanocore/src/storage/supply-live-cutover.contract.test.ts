@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { OperationInput } from '@openkit/app-api-schemas';
+import {
+  CATALOG_OPERATION_DEFINITIONS,
+  type OperationInput,
+  SERVER_MCP_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   digestMcpConfig,
@@ -21,6 +25,7 @@ import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js
 import {
   CatalogIntegrityError,
   importWorkspaceSkill,
+  mcpEntries,
   readResourceCatalogAt,
   resourceCatalogDocumentPath,
   skillSnapshotPath,
@@ -28,6 +33,7 @@ import {
 import {
   buildSupplyCatalogRollbackDocument,
   convertLegacyCatalogDocumentToSupplyV2,
+  ensureSupplyCatalogSchema,
   importLegacySkillCandidateInTx,
   importLegacySkillPayloadStateInTx,
   inspectSkillPayloadStateInTx,
@@ -48,6 +54,7 @@ import {
   decideSkillCandidateOffMain,
   diffWorkspaceSkillVersionsOffMain,
   disableOrRemoveConnectorOffMain,
+  importPluginOffMain,
   importSkillOffMain,
   pinSkillOffMain,
   projectServerCatalogToolResetOffMain,
@@ -81,6 +88,7 @@ import {
 import { hasPersistedS2ConfigHeadsInExistingDbs } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
+  ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
   readConfigRevisionInTx,
@@ -1951,5 +1959,280 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).resolves.toStrictEqual(lightAppOk);
     expect(serverEvidence()).toStrictEqual(beforeServerReplay);
     expect(appEvidence()).toStrictEqual(beforeAppReplay);
+  });
+
+  it('refuses retired stdio across Server MCP and Workspace catalog public boundaries without disclosing commands while HTTP siblings work (A-SUP-22, Decision 9010)', async () => {
+    const { fixture, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const retiredArg = 'old server.js';
+
+    // 1. Public App API input schemas refuse retired stdio on both Server and Workspace write surfaces
+    //    and output schemas cannot carry retired stdio commands/arguments.
+    const srvWriteParsed = SERVER_MCP_OPERATION_DEFINITIONS[
+      'administration.server-mcp-create'
+    ].inputSchema.safeParse({
+      requestId: randomUUID(),
+      displayName: 'Retired Server Stdio',
+      allowedTools: ['read'],
+      declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+      expectedRevision: 0,
+    });
+    expect(srvWriteParsed.success).toBe(false);
+    if (!srvWriteParsed.success) {
+      const text = srvWriteParsed.error.issues.map((i) => i.message).join('\n');
+      expect(text).not.toContain(retiredArg);
+      expect(text).not.toContain('--offline');
+    }
+
+    const wsWriteParsed = CATALOG_OPERATION_DEFINITIONS['catalog.mcp-create'].inputSchema.safeParse(
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        displayName: 'Retired Workspace Stdio',
+        allowedTools: ['read'],
+        declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+        expectedRevision: 0,
+      }
+    );
+    expect(wsWriteParsed.success).toBe(false);
+    if (!wsWriteParsed.success) {
+      const text = wsWriteParsed.error.issues.map((i) => i.message).join('\n');
+      expect(text).not.toContain(retiredArg);
+      expect(text).not.toContain('--offline');
+    }
+
+    // Worker boundary also refuses retired stdio writes on both Server and Workspace scopes.
+    for (const attempt of [
+      () =>
+        createServerMcpOffMain(dataRoot, {
+          caller: adminCaller,
+          sender: adminSender,
+          command: {
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Server Stdio',
+            allowedTools: ['read'],
+            declaration: {
+              kind: 'stdio',
+              command: 'node',
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+        }),
+      () =>
+        createMcpOffMain(dataRoot, {
+          caller: adminCaller,
+          sender: adminSender,
+          command: {
+            workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Workspace Stdio',
+            allowedTools: ['read'],
+            declaration: {
+              kind: 'stdio',
+              command: 'node',
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+        }),
+    ]) {
+      let caught: unknown;
+      try {
+        await attempt();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeDefined();
+      const msg = caught instanceof Error ? caught.message : String(caught);
+      expect(msg).not.toContain(retiredArg);
+      expect(msg).not.toContain('--offline');
+    }
+
+    // 2. Unrelated HTTP Server MCP entry continues to work on Server MCP read/list projections.
+    const srvHttp = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'healthy-server-http',
+        displayName: 'Healthy Server HTTP',
+        allowedTools: ['ping'],
+        declaration: { kind: 'http', endpoint: 'https://server-mcp.example.test/mcp', headers: {} },
+      },
+    });
+    const srvCatalog = await readServerCatalogOffMain(dataRoot, adminCaller);
+    const srvProjected = mcpEntries(srvCatalog);
+    expect(srvProjected).toHaveLength(1);
+    expect(srvProjected[0]).toMatchObject({ id: srvHttp.value.entry.id, transportKind: 'http' });
+    expect(
+      SERVER_MCP_OPERATION_DEFINITIONS['administration.server-mcp-list'].outputSchema.safeParse({
+        entries: srvProjected,
+        revision: srvCatalog.revision,
+      }).success
+    ).toBe(true);
+
+    // 3. Workspace plugin import with retired stdio + valid HTTP sibling keeps stdio unavailable
+    //    with zero command/argument disclosure while the HTTP sibling works on catalog.read.
+    const mixedPluginTree = [
+      {
+        kind: 'file' as const,
+        path: 'plugin.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+            name: 'mixed-stdio-http',
+            version: '1.0.0',
+            description: 'Mixed transport plugin',
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'skills/helper/SKILL.md',
+        contentBase64: Buffer.from(
+          '---\nname: helper\ndescription: Helper\n---\nHelper skill.\n',
+          'utf8'
+        ).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'mcp.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+            mcpServers: {
+              'retired-stdio': { type: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+              'healthy-http': { type: 'streamable-http', url: 'https://ws-mcp.example.test/mcp' },
+            },
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+    ];
+    const imported = await importPluginOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        install: true,
+        tree: mixedPluginTree,
+      },
+    });
+    expect(JSON.stringify(imported.value.diagnostics)).not.toContain(retiredArg);
+    expect(JSON.stringify(imported.value.diagnostics)).not.toContain('--offline');
+
+    const wsCatalog = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    const wsProjected = mcpEntries(wsCatalog);
+    expect(JSON.stringify(wsProjected)).not.toContain(retiredArg);
+    expect(JSON.stringify(wsProjected)).not.toContain('--offline');
+    expect(wsProjected).toHaveLength(1);
+    expect(wsProjected[0]?.id).toBe('healthy-http');
+    expect(wsProjected[0]?.versions).toHaveLength(1);
+    expect(wsProjected[0]?.versions[0]?.transportKind).toBe('http');
+    expect(
+      CATALOG_OPERATION_DEFINITIONS['catalog.read'].outputSchema.safeParse({
+        candidates: [],
+        mcp: wsProjected,
+        plugins: [],
+        revision: wsCatalog.revision,
+        skills: [],
+      }).success
+    ).toBe(true);
+
+    // 4. Predecessor SQLite row holding mcp_transport_kind='stdio' fails closed in
+    //    readSupplyCatalogDocumentInTx naming the retired entry and removal step without disclosing commands.
+    const legacyDb = new Database(':memory:');
+    try {
+      const legacyTx = sqlHandle(legacyDb);
+      ensureConfigSpineSchema(legacyTx, 'server');
+      ensureSupplyCatalogSchema(legacyTx, 'server');
+      const seeded = initializeConfigRevisionInTx(legacyTx, supplyCatalogKindDescriptor, {
+        key: supplyCatalogConfigKey({ kind: 'server' }),
+        origin: 'admitted-import',
+        document: {
+          schemaVersion: 2,
+          scope: 'server',
+          skills: { entries: [], versions: [], pins: [] },
+          mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+          plugins: { entries: [], versions: [], installations: [] },
+          connectors: { entries: [], versions: [] },
+          lightApps: { entries: [], versions: [], pins: [] },
+        },
+        auditEventId: 'aud_1',
+        publishedAt: '2026-12-28T00:00:00.000Z',
+        targetGeneration: 'gen_1',
+        reason: 'Seed server catalog before simulating pre-9010 stdio row',
+      });
+      // Recreate supply_versions without the http-only CHECK to simulate a pre-9010 database row.
+      legacyDb.exec(`
+        DROP TABLE supply_versions;
+        CREATE TABLE supply_versions (
+          family TEXT NOT NULL,
+          entry_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          format TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          producer_kind TEXT,
+          producer_id TEXT,
+          publisher_label TEXT,
+          publisher_version TEXT,
+          base_digest TEXT,
+          parent_digest TEXT,
+          source_locator TEXT,
+          source_commit TEXT,
+          source_subpath TEXT,
+          uploaded_source_id TEXT,
+          plugin_version_digest TEXT,
+          plugin_member_key TEXT,
+          mcp_transport_kind TEXT,
+          mcp_endpoint TEXT,
+          mcp_package_root_digest TEXT,
+          definition_json TEXT,
+          schema_version INTEGER NOT NULL,
+          extensions_json TEXT,
+          PRIMARY KEY (family, entry_id, digest)
+        );
+      `);
+      const digest = `sha256:${'f'.repeat(64)}`;
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
+           VALUES ('mcp', 'legacy-stdio-row', ?, 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio', 1)`
+        )
+        .run(digest);
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
+           VALUES (?, 'mcp', 'legacy-stdio-row', ?, 0)`
+        )
+        .run(seeded.revisionId, digest);
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_entries (revision_id, family, entry_id, ordinal, availability, display_name, selected_digest)
+           VALUES (?, 'mcp', 'legacy-stdio-row', 0, 'available', 'Legacy Stdio', ?)`
+        )
+        .run(seeded.revisionId, digest);
+
+      let sqlReadErr: unknown;
+      try {
+        readSupplyCatalogDocumentInTx(legacyTx, { kind: 'server' });
+      } catch (error) {
+        sqlReadErr = error;
+      }
+      expect(sqlReadErr).toBeDefined();
+      const msg = sqlReadErr instanceof Error ? sqlReadErr.message : String(sqlReadErr);
+      expect(msg).toContain('legacy-stdio-row');
+      expect(msg).toContain('stdio');
+      expect(msg).toMatch(/remove/i);
+      expect(msg).not.toContain(retiredArg);
+      expect(msg).not.toContain('--offline');
+    } finally {
+      legacyDb.close();
+    }
   });
 });
