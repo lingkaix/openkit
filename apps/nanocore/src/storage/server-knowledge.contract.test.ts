@@ -8,8 +8,10 @@ import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   type Core,
+  copyRoot,
   disposeCores,
   ok,
+  openSession,
   type Person,
   runningCore,
   seedTeam,
@@ -215,14 +217,17 @@ it('Server Knowledge: a rejected change stays out, a disjoint older Proposal suc
 it('Server Knowledge: a request id belongs to the administrator who used it, also after its answer expired', async () => {
   // A-PRT-102, A-PRT-103, A-PRT-105
   const second = team.member;
-  ok(
-    await call('token.create', {
-      scope: 'server-admin',
-      workspaceIds: [],
-      ownerUserId: second.userId,
-      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-    })
-  );
+  const tokenExpiresAt = new Date(Date.now() + 9 * 86_400_000).toISOString();
+  for (const ownerUserId of [team.administrator.userId, second.userId]) {
+    ok(
+      await call('token.create', {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId,
+        expiresAt: tokenExpiresAt,
+      })
+    );
+  }
   const requestId = randomUUID();
   const { proposalId, candidateRevision } = await add('barge.md', 'Barge', 'The barge is blue.');
   const deferred = await decisionOn(proposalId, 'deferred');
@@ -240,31 +245,52 @@ it('Server Knowledge: a request id belongs to the administrator who used it, als
   expect(later.review.reviewId).not.toBe(first.review.reviewId);
 
   const elsewhere = { ...accepted, proposalId: `kp_${'0'.repeat(64)}` };
-  const unchanged = async () => {
-    expect(ok(await decide(deferred, requestId))).toEqual(first);
-    expect(ok(await decide(accepted, requestId, second))).toEqual(later);
-    expect(await decide(elsewhere, requestId, second)).toMatchObject({
+  const unchanged = async (
+    targetCore: Core = core,
+    admin: Person = team.administrator,
+    other: Person = second
+  ) => {
+    const decideOn = (decision: object, id: string, person: Person) =>
+      targetCore.call(
+        'knowledge.server.proposal.decide',
+        decision as Readonly<Record<string, unknown>>,
+        person.session,
+        id
+      );
+    expect(ok(await decideOn(deferred, requestId, admin))).toEqual(first);
+    expect(ok(await decideOn(accepted, requestId, other))).toEqual(later);
+    expect(await decideOn(elsewhere, requestId, other)).toMatchObject({
       status: 409,
       body: { code: 'idempotency_key_conflict' },
     });
-    expect(await decide(elsewhere, randomUUID(), second)).toMatchObject({ status: 404 });
+    expect(await decideOn(elsewhere, randomUUID(), other)).toMatchObject({ status: 404 });
   };
   await unchanged();
   // The same holds when the notebook has moved on and the stored answers have expired.
   const next = await add('raft.md', 'Raft', 'The raft is brown.');
   ok(await decide(await decisionOn(next.proposalId, 'accepted')));
-  const database = new Database(join(team.dataRoot, 'server', 'knowledge', 'knowledge.sqlite'));
-  const { changes } = database
-    .prepare(
-      `UPDATE idempotency_requests
-       SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
-       WHERE request_id = ?`
-    )
-    .run(requestId);
-  database.close();
-  expect(changes).toBe(2);
-  await unchanged();
-  expect(await found('barge')).toEqual(['barge']);
+  await core.stop();
+  const expiredCore = await startCore({
+    dataRoot: await copyRoot(team.dataRoot),
+    mode: 'server',
+    identified: true,
+    daysLater: 8,
+  });
+  try {
+    const expiredAdmin = await openSession(expiredCore, 'administrator');
+    const expiredSecond = await openSession(expiredCore, 'member');
+    await unchanged(expiredCore, expiredAdmin, expiredSecond);
+    const retrieval = ok(
+      await expiredCore.call(
+        'knowledge.retrieval',
+        { workspaceId, query: 'barge', sourceScope: 'server' },
+        expiredAdmin.session
+      )
+    );
+    expect(retrieval.selected.map(({ reference }: Any) => reference.objectId)).toEqual(['barge']);
+  } finally {
+    await expiredCore.stop();
+  }
 });
 
 it('Server Knowledge: answers a repeat with the same result and asks no model again', async () => {

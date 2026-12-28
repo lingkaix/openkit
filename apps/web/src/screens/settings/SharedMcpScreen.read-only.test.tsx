@@ -7,7 +7,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { SharedMcpScreen } from './SharedMcpScreen';
 
 // Policy / Technical Administration. Web inspection must not publish or contact supply.
-function setup(retained = false) {
+function setup() {
   const digest = `sha256:${'a'.repeat(64)}`;
   const entry = {
     id: 'example',
@@ -18,14 +18,9 @@ function setup(retained = false) {
     allowedTools: ['read'],
     bindingRevision: 3,
     schemaPolicy: 'tracking',
-    transportKind: retained ? 'stdio' : 'http',
-    ...(retained
-      ? { inactive: { reason: 'stdio-inactive', instruction: 'Create a new HTTP entry.' } }
-      : {}),
+    transportKind: 'http' as const,
   };
-  const declaration = retained
-    ? { kind: 'stdio', command: 'node', args: ['old server.js', '--offline'] }
-    : { kind: 'http', endpoint: 'https://example.invalid/mcp' };
+  const declaration = { kind: 'http' as const, endpoint: 'https://example.invalid/mcp' };
   const list = vi.fn().mockResolvedValue({ entries: [entry], revision: 7 });
   const operations = {
     'administration.server-mcp-list': list,
@@ -68,15 +63,6 @@ it('shows current supply without configuration, preview, or allowed-without-poli
   ).not.toBeInTheDocument();
   expect(operations['administration.mcp-discovery-preview']).not.toHaveBeenCalled();
   expect(operations['administration.server-mcp-update-binding']).not.toHaveBeenCalled();
-});
-it('omits retired stdio command settings and keeps inspection read-only', async () => {
-  setup(true);
-  await inspect();
-  expect(screen.queryByText(/Retained stdio command/i)).not.toBeInTheDocument();
-  expect(screen.queryByText('["old server.js","--offline"]')).not.toBeInTheDocument();
-  expect(
-    screen.queryByRole('button', { name: /preview|enable|bind|stage/i })
-  ).not.toBeInTheDocument();
 });
 it('hides cached supply on a current denial', async () => {
   const { list } = setup();

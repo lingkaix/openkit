@@ -12,7 +12,11 @@ import {
   isProtectedNativeEnvironmentName,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
-import { ConnectorEntrySchema, ConnectorVersionSchema } from './action-declaration.js';
+import {
+  ConnectorEntrySchema,
+  ConnectorVersionSchema,
+  withRemovedConnectorRefusal,
+} from './action-declaration.js';
 import { AuthoredAgentMcpEntrySchema, AuthoredAgentSkillEntrySchema } from './agent.js';
 import {
   AgentEnvironmentBinarySchema,
@@ -85,6 +89,7 @@ import {
   ResourceInventoryEntrySchema,
   SkillEntryRecordSchema,
   SkillPinRecordSchema,
+  withRetiredStdioMcpRefusal,
 } from './resource-catalog.js';
 import {
   AuthoredConfigRequiredFeaturesSchema,
@@ -1652,15 +1657,16 @@ export const SupplyCatalogConfigV2Schema = z
       })
       .strict()
       .default({ entries: [], versions: [], pins: [] }),
-    mcp: z
-      .object({
-        entries: z.array(McpEntryRecordSchema).default([]),
-        versions: z.array(McpConfigVersionRecordSchema).default([]),
-        bindings: z.array(McpBindingRecordSchema).default([]),
-        disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
+    mcp: withRetiredStdioMcpRefusal(
+      z
+        .object({
+          entries: z.array(McpEntryRecordSchema).default([]),
+          versions: z.array(McpConfigVersionRecordSchema).default([]),
+          bindings: z.array(McpBindingRecordSchema).default([]),
+          disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
+        })
+        .strict()
+    ).default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
     plugins: z
       .object({
         entries: z.array(PluginEntryRecordSchema).default([]),
@@ -1669,13 +1675,14 @@ export const SupplyCatalogConfigV2Schema = z
       })
       .strict()
       .default({ entries: [], versions: [], installations: [] }),
-    connectors: z
-      .object({
-        entries: z.array(ConnectorEntrySchema).default([]),
-        versions: z.array(ConnectorVersionSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [] }),
+    connectors: withRemovedConnectorRefusal(
+      z
+        .object({
+          entries: z.array(ConnectorEntrySchema).default([]),
+          versions: z.array(ConnectorVersionSchema).default([]),
+        })
+        .strict()
+    ).default({ entries: [], versions: [] }),
     lightApps: z
       .object({
         entries: z.array(LightAppDefinitionEntryRecordSchema).default([]),

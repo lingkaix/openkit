@@ -1,6 +1,6 @@
 import {
-  GeneralConnectorConditionalWriteSchema,
-  GeneralConnectorEndpointSchema,
+  ConnectorConditionalWriteSchema,
+  ConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
 import { ActorRefSchema, RequestIdSchema, TurnIdSchema, UserIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
@@ -18,7 +18,7 @@ export const ConnectorApprovalSchema = ConnectorPinSchema.extend({
   }),
   effect: z.enum(['read', 'write']),
   accountId: z.string(),
-  endpoint: GeneralConnectorEndpointSchema,
+  endpoint: ConnectorEndpointSchema,
   url: z.string(),
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
   targets: z.record(z.string(), z.json()),
@@ -30,7 +30,7 @@ export const ConnectorApprovalSchema = ConnectorPinSchema.extend({
     })
   ),
   arguments: z.record(z.string(), z.json()),
-  conditionalWrite: GeneralConnectorConditionalWriteSchema.nullable(),
+  conditionalWrite: ConnectorConditionalWriteSchema.nullable(),
   consequence: z.string(),
 });
 

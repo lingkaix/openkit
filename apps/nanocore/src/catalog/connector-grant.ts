@@ -1,13 +1,13 @@
-import type { GeneralConnectorAction } from '@openkit/config-schema/action-declaration';
+import type { ConnectorAction } from '@openkit/config-schema/action-declaration';
 import { originOfEndpoint } from '../vault/destination.js';
-import { generalConnectorCapability } from '../vault/server-mcp-authority.js';
+import { connectorCapability } from '../vault/server-mcp-authority.js';
 import type { ServerConnectorGrantCheck } from '../vault/vault-port.js';
 
 export type ConnectorGrantPin = Pick<
-  GeneralConnectorAction,
+  ConnectorAction,
   'version' | 'connection' | 'authentication'
 > & {
-  readonly key: Pick<GeneralConnectorAction['key'], 'scope' | 'entryId'>;
+  readonly key: Pick<ConnectorAction['key'], 'scope' | 'entryId'>;
 };
 
 /** Use the staged version and exact selection for review, publication, approval and use. */
@@ -20,7 +20,7 @@ export function connectorGrantCheck(
   return {
     grantId,
     destination: originOfEndpoint(connection.endpoint),
-    targetCapabilityId: generalConnectorCapability({
+    targetCapabilityId: connectorCapability({
       scope: key.scope,
       entryId: key.entryId,
       versionDigest: version,

@@ -61,6 +61,7 @@ import {
   CORE_CALLER,
 } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+import { RETIRED_SWITCH_ALIASES } from './compiled-policy.js';
 import {
   isPolicyRestriction,
   isServerUserProhibitionStatement,
@@ -106,13 +107,14 @@ import {
 const EMPTY_POLICY_DOCUMENT: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
 const GROUPS_WITHOUT_SWITCH = new Set(['worker-control', 'nanohost']);
 
-function groupWithoutSwitch(statement: PolicyDocumentV1['statements'][number]): string | null {
+function forbiddenSwitchGroup(statement: PolicyDocumentV1['statements'][number]): string | null {
   for (const resource of statement.scope.resources) {
     if (
       resource.kind === 'container' &&
       resource.container.owner.kind === 'server' &&
       resource.container.kind === 'route-group-switch' &&
-      GROUPS_WITHOUT_SWITCH.has(resource.container.id)
+      (GROUPS_WITHOUT_SWITCH.has(resource.container.id) ||
+        Object.hasOwn(RETIRED_SWITCH_ALIASES, resource.container.id))
     ) {
       return resource.container.id;
     }
@@ -777,7 +779,7 @@ function assertNoSelfWidening(
   }
 }
 
-/** Checks that no unswitchable route groups (`worker-control`, `nanohost`) are added or changed. */
+/** Stored retired or unsupported switches can stay unchanged or be removed. */
 function assertNoForbiddenRouteGroupSwitches(
   proposedDoc: PolicyDocumentV1,
   diff: PolicyRevisionDiff
@@ -785,7 +787,7 @@ function assertNoForbiddenRouteGroupSwitches(
   const touched = new Set([...diff.addedStatementIds, ...diff.changedStatementIds]);
   for (const statement of proposedDoc.statements) {
     if (!touched.has(statement.id)) continue;
-    const forbidden = groupWithoutSwitch(statement);
+    const forbidden = forbiddenSwitchGroup(statement);
     if (forbidden) {
       throw new StorageOperationRefusalError('conflict', {
         owner: 'Policy',

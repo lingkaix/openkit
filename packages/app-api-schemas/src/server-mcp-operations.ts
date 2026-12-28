@@ -1,9 +1,8 @@
 import {
+  ConnectorAuthSchema,
   ConnectorConnectionSchema,
   ConnectorDigestSchema,
   ConnectorIdSchema,
-  GeneralConnectorAuthSchema,
-  GeneralConnectorConnectionSchema,
 } from '@openkit/config-schema/action-declaration';
 import {
   ActionMcpGrantTargetSchema,
@@ -44,30 +43,23 @@ const request = z.object({ requestId: RequestIdSchema }).strict();
 const referenceRequest = request.safeExtend({ referenceId: VaultReferenceIdSchema });
 const grantRequest = request.safeExtend({ grantId: VaultGrantIdSchema });
 const stagedConnector = { entryId: ConnectorIdSchema, versionDigest: ConnectorDigestSchema };
-const generalConnection = GeneralConnectorConnectionSchema.shape;
+const connectorConnection = ConnectorConnectionSchema.shape;
 const materialVersion = z.number().int().positive();
-const generalTarget = z.strictObject({
+const connectorAccountTarget = z.strictObject({
   ...stagedConnector,
   slot: z.literal('secret'),
   audience: z.enum(['people', 'workers']),
-  authentication: GeneralConnectorAuthSchema.options[1],
+  authentication: ConnectorAuthSchema.options[1],
   connection: z.strictObject({
-    kind: generalConnection.kind,
-    connectionId: generalConnection.connectionId,
-    endpoint: generalConnection.endpoint,
-    accountId: generalConnection.accountId,
-    connectionValues: generalConnection.connectionValues,
-    workspaceIds: generalConnection.workspaceIds,
+    kind: connectorConnection.kind,
+    connectionId: connectorConnection.connectionId,
+    endpoint: connectorConnection.endpoint,
+    accountId: connectorConnection.accountId,
+    connectionValues: connectorConnection.connectionValues,
+    workspaceIds: connectorConnection.workspaceIds,
   }),
 });
-const connectorTarget = z.discriminatedUnion('slot', [
-  z.strictObject({
-    ...stagedConnector,
-    connection: ConnectorConnectionSchema.omit({ grants: true }),
-    slot: ConnectorConnectionSchema.shape.grants.keyof(),
-  }),
-  generalTarget.extend({ expectedVersion: materialVersion }),
-]);
+const connectorTarget = connectorAccountTarget.extend({ expectedVersion: materialVersion });
 const reference = z
   .object({
     ...VaultAdminWorkspaceReferenceSchema.shape,
@@ -92,28 +84,13 @@ const entries = z
   .strict();
 
 /** Non-secret administrative view; canonical declaration validation remains with the catalog owner. */
-const declaration = z.discriminatedUnion('kind', [
-  z
-    .object({
-      kind: z.literal('http'),
-      endpoint: McpHttpEndpointSchema,
-      headers: z.record(z.string(), z.string()),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('stdio'),
-      command: z.string().min(1),
-      args: z.array(z.string()),
-      cwd: z.string().nullable(),
-      environment: z.record(z.string(), z.string()),
-      environmentSlots: z.record(
-        z.string(),
-        z.object({ credentialSlot: z.string().min(1) }).strict()
-      ),
-    })
-    .strict(),
-]);
+const declaration = z
+  .object({
+    kind: z.literal('http'),
+    endpoint: McpHttpEndpointSchema,
+    headers: z.record(z.string(), z.string()),
+  })
+  .strict();
 const pinnedSchemaSnapshotId = z.string().min(1).nullable();
 
 /** Fixed Server authority; handlers also recheck the current administrator before effects and replay. */
@@ -271,7 +248,9 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         ...RotateWorkspaceVaultSecretRequestShape,
         expectedVersion: materialVersion,
         confirmedAccounts: z
-          .array(z.strictObject({ grantId: VaultGrantIdSchema, connectorTarget: generalTarget }))
+          .array(
+            z.strictObject({ grantId: VaultGrantIdSchema, connectorTarget: connectorAccountTarget })
+          )
           .optional(),
       })
       .strict()

@@ -1,4 +1,3 @@
-import { allocateEntityId } from '@openkit/protocol';
 import { RUNTIME_FILE_SUPPLY_BY_KIND, SUPPLY_OPERATION_IDS } from '../policy/default-policy.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from './operation-inputs.js';
 
@@ -42,12 +41,20 @@ export function supplyCommands(workspaceId: string) {
         ? { tree: [{ kind: 'file', path: 'SKILL.md', contentBase64: 'IyBTa2lsbA==' }] }
         : {}),
     });
+    if (id === 'administration.connector-stage') {
+      const declaration = base.declaration as {
+        actions?: Array<{ openapi?: { path?: string; response?: Record<string, unknown> } }>;
+      };
+      const firstAction = declaration.actions?.[0];
+      if (firstAction?.openapi) {
+        firstAction.openapi.path = '/items';
+        firstAction.openapi.response = { successStatus: [200], emptyBody: true };
+      }
+    }
     if (id === 'administration.connector-select') {
       const connection = base.connection as Record<string, unknown>;
-      connection.grants = {
-        appKey: allocateEntityId('grant'),
-        secretKey: allocateEntityId('grant'),
-      };
+      connection.endpoint = 'https://example.invalid/api';
+      connection.grants = {};
     }
     const bodies = id.startsWith('runtime.file-')
       ? (id === 'runtime.file-delete' ? ['provider'] : ['gateway', 'provider']).map((kind) => ({

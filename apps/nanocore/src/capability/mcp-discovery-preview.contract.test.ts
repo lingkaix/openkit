@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, renameSync } from 'node:fs';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { afterAll, describe, expect, it } from 'vitest';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -21,43 +22,58 @@ afterAll(async () => {
   await upstream?.close();
 });
 
-const SHOPS_CONNECTOR_DECLARATION: ConnectorDeclaration = {
-  kind: 'http',
-  authentication: 'restosuite-signature',
+const RECORDS_ENDPOINT = 'https://records.example.invalid/api';
+const RECORDS_CONNECTOR_DECLARATION: ConnectorDeclaration = {
+  kind: 'http-openapi',
+  authentication: { kind: 'none' },
+  connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
   actions: [
     {
-      id: 'shops',
-      purpose: 'Read shop data',
+      id: 'records',
+      purpose: 'Read record data',
       effect: 'read',
-      objectType: 'Shop',
-      input: { type: 'object', properties: {}, required: [] },
-      output: {
-        type: 'object',
-        properties: {
-          list: {
-            type: 'array',
-            maxItems: 5,
-            items: {
-              type: 'object',
-              properties: {
-                shopId: { type: 'string', dataClass: 'workspace', maxLength: 64 },
+      objectType: 'Record',
+      targets: ['orgSlug'],
+      dataClass: 'workspace',
+      openapi: {
+        method: 'GET',
+        path: '/orgs/{org}/records',
+        parameters: [
+          { name: 'org', in: 'path', required: true, schema: { connectionField: 'orgSlug' } },
+        ],
+        response: {
+          successStatus: [200],
+          schema: {
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                maxItems: 5,
+                items: {
+                  type: 'object',
+                  properties: {
+                    recordId: { type: 'string', maxLength: 64 },
+                  },
+                  required: ['recordId'],
+                },
               },
-              required: ['shopId'],
             },
+            required: ['items'],
           },
         },
-        required: ['list'],
-      },
-      targets: ['corporationId'],
-      http: {
-        method: 'POST',
-        path: '/api/v1/bo/shop/queryShopList',
-        response: 'biz-data',
-        body: { corporationId: { from: 'connection', field: 'corporationId' } },
       },
     },
   ],
 };
+const stageReviewFields = (entryId: string, declaration = RECORDS_CONNECTOR_DECLARATION) => ({
+  proposedEndpoint: RECORDS_ENDPOINT,
+  expectedProposalDigest: computeConnectorProposalDigest({
+    entryId,
+    endpoint: RECORDS_ENDPOINT,
+    declaration,
+  }),
+  expectedPolicyWrites: 0,
+});
 
 describe('Workspace-scoped administration MCP preview and connector operations (A-VLT-13, A-POL-23)', () => {
   it('runs Workspace and Server connector stage/inspect, Server/shared MCP catalog ops, and Workspace MCP preview off-Main without 503, and refuses after Workspace archive', async () => {
@@ -71,45 +87,54 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     const workspaceScope = { kind: 'workspace', workspaceId } as const;
     const serverScope = { kind: 'server' } as const;
 
-    // 1. Workspace connector inspect (missing) -> stage at revision 0 -> inspect at revision 1 (A1 + A2).
+    // 1. Workspace connector inspect (missing) and Workspace-scoped http-openapi stage refusal (Server-only guard).
     const missingWsConnector = await core.call(
       'administration.connector-inspect',
-      { catalogScope: workspaceScope, entryId: 'shops-ws' },
+      { catalogScope: workspaceScope, entryId: 'records-ws' },
       operator
     );
     expect(missingWsConnector.status, missingWsConnector.raw).toBe(404);
 
-    const stagedWs = ok(
-      await core.call(
-        'administration.connector-stage',
-        {
-          catalogScope: workspaceScope,
-          entryId: 'shops-ws',
-          expectedRevision: 0,
-          declaration: SHOPS_CONNECTOR_DECLARATION,
-        },
-        operator
-      )
+    const refusedWsStageWithReview = await core.call(
+      'administration.connector-stage',
+      {
+        catalogScope: workspaceScope,
+        entryId: 'records-ws',
+        expectedRevision: 0,
+        declaration: RECORDS_CONNECTOR_DECLARATION,
+        ...stageReviewFields('records-ws'),
+      },
+      operator
     );
-    expect(stagedWs.revision).toBe(1);
-    expect(typeof stagedWs.versionDigest).toBe('string');
+    expect(refusedWsStageWithReview.status, refusedWsStageWithReview.raw).toBe(400);
+    expect(refusedWsStageWithReview.body?.code).toBe('invalid_request');
 
-    const inspectedWs = ok(
-      await core.call(
-        'administration.connector-inspect',
-        { catalogScope: workspaceScope, entryId: 'shops-ws' },
-        operator
-      )
+    const refusedWsStage = await core.call(
+      'administration.connector-stage',
+      {
+        catalogScope: workspaceScope,
+        entryId: 'records-ws',
+        expectedRevision: 0,
+        declaration: RECORDS_CONNECTOR_DECLARATION,
+      },
+      operator
     );
-    expect(inspectedWs.revision).toBe(1);
-    expect(inspectedWs.entry.id).toBe('shops-ws');
-    expect(inspectedWs.versions).toHaveLength(1);
-    expect(inspectedWs.versions[0].digest).toBe(stagedWs.versionDigest);
+    expect(refusedWsStage.status, refusedWsStage.raw).toBe(409);
+    expect(refusedWsStage.body?.code).toBe('conflict');
+
+    const wsAfterRefusedStage = ok(await core.call('catalog.read', { workspaceId }, operator));
+    expect(wsAfterRefusedStage.revision).toBe(0);
+    const stillMissingWsConnector = await core.call(
+      'administration.connector-inspect',
+      { catalogScope: workspaceScope, entryId: 'records-ws' },
+      operator
+    );
+    expect(stillMissingWsConnector.status, stillMissingWsConnector.raw).toBe(404);
 
     // 2. Server connector control: missing -> stage at revision 0 -> inspect at revision 1 (A2).
     const missingServerConnector = await core.call(
       'administration.connector-inspect',
-      { catalogScope: serverScope, entryId: 'shops-srv' },
+      { catalogScope: serverScope, entryId: 'records-srv' },
       operator
     );
     expect(missingServerConnector.status, missingServerConnector.raw).toBe(404);
@@ -119,9 +144,10 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         'administration.connector-stage',
         {
           catalogScope: serverScope,
-          entryId: 'shops-srv',
+          entryId: 'records-srv',
           expectedRevision: 0,
-          declaration: SHOPS_CONNECTOR_DECLARATION,
+          declaration: RECORDS_CONNECTOR_DECLARATION,
+          ...stageReviewFields('records-srv'),
         },
         operator
       )
@@ -130,12 +156,12 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     const inspectedServer = ok(
       await core.call(
         'administration.connector-inspect',
-        { catalogScope: serverScope, entryId: 'shops-srv' },
+        { catalogScope: serverScope, entryId: 'records-srv' },
         operator
       )
     );
     expect(inspectedServer.revision).toBe(1);
-    expect(inspectedServer.entry.id).toBe('shops-srv');
+    expect(inspectedServer.entry.id).toBe('records-srv');
 
     // 3. Server MCP create/read + Workspace shared-mcp list/set-disabled run cleanly off-Main (A2).
     const serverTool = await registerTool(core, operator, serverScope, upstream.url);
@@ -146,7 +172,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     const sharedBefore = ok(
       await core.call('catalog.shared-mcp-list', { workspaceId }, owner.session)
     );
-    expect(sharedBefore.revision).toBe(1);
+    expect(sharedBefore.revision).toBe(0);
     expect(sharedBefore.items.some((item: { id: string }) => item.id === serverTool.mcpId)).toBe(
       true
     );
@@ -162,7 +188,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         operator
       )
     );
-    expect(sharedDisabled.revision).toBe(2);
+    expect(sharedDisabled.revision).toBe(1);
 
     // 4. Active Workspace MCP preview succeeds through real admission and delivers the Workspace secret.
     const wsTool = await registerTool(core, operator, workspaceScope, upstream.url);
@@ -203,9 +229,10 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       'administration.connector-stage',
       {
         catalogScope: workspaceScope,
-        entryId: 'shops-ws-after-archive',
+        entryId: 'records-ws-after-archive',
         expectedRevision: wsTool.revision,
-        declaration: SHOPS_CONNECTOR_DECLARATION,
+        declaration: RECORDS_CONNECTOR_DECLARATION,
+        ...stageReviewFields('records-ws-after-archive'),
       },
       operator
     );
@@ -296,60 +323,45 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       expect(staleCreate.status, staleCreate.raw).toBe(409);
       expect(staleCreate.body?.code).toBe('conflict');
 
-      // A2: Workspace connector stage completed receipt, replay, conflict, and stale revision.
+      // A2: Workspace-scoped http-openapi connector stage is refused (Server-only guard) without changing revision.
       const wsStageReqId = randomUUID();
       const wsStageInput = {
         requestId: wsStageReqId,
         catalogScope: workspaceScope,
-        entryId: 'shops-ws-receipt',
+        entryId: 'records-ws-receipt',
         expectedRevision: 0,
-        declaration: SHOPS_CONNECTOR_DECLARATION,
+        declaration: RECORDS_CONNECTOR_DECLARATION,
+        ...stageReviewFields('records-ws-receipt'),
       };
-      const wsStaged = ok(
-        await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId)
-      );
-      expect(wsStaged.revision).toBe(1);
-      const wsReplayed = ok(
-        await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId)
-      );
-      expect(wsReplayed).toEqual(wsStaged);
-
-      const changedDeclaration: ConnectorDeclaration = {
-        ...SHOPS_CONNECTOR_DECLARATION,
-        actions: [
-          {
-            ...SHOPS_CONNECTOR_DECLARATION.actions[0]!,
-            purpose: 'Read updated shop data',
-          },
-        ],
-      };
-      const wsConflicting = await core.call(
+      const wsStageRefused = await core.call(
         'administration.connector-stage',
-        { ...wsStageInput, declaration: changedDeclaration },
+        wsStageInput,
         operator,
         wsStageReqId
       );
-      expect(wsConflicting.status, wsConflicting.raw).toBe(409);
-      expect(wsConflicting.body?.code).toBe('idempotency_key_conflict');
+      expect(wsStageRefused.status, wsStageRefused.raw).toBe(400);
+      expect(wsStageRefused.body?.code).toBe('invalid_request');
+      expect(ok(await core.call('catalog.read', { workspaceId }, operator)).revision).toBe(0);
 
-      const wsStaleReqId = randomUUID();
-      const wsStale = await core.call(
-        'administration.connector-stage',
-        { ...wsStageInput, requestId: wsStaleReqId },
-        operator,
-        wsStaleReqId
-      );
-      expect(wsStale.status, wsStale.raw).toBe(409);
-      expect(wsStale.body?.code).toBe('conflict');
+      const changedDeclaration: ConnectorDeclaration = {
+        ...RECORDS_CONNECTOR_DECLARATION,
+        actions: [
+          {
+            ...RECORDS_CONNECTOR_DECLARATION.actions[0]!,
+            purpose: 'Read updated record data',
+          },
+        ],
+      };
 
       // A2: Server connector stage completed receipt, replay, and conflict.
       const srvStageReqId = randomUUID();
       const srvStageInput = {
         requestId: srvStageReqId,
         catalogScope: serverScope,
-        entryId: 'shops-srv-receipt',
+        entryId: 'records-srv-receipt',
         expectedRevision: 1,
-        declaration: SHOPS_CONNECTOR_DECLARATION,
+        declaration: RECORDS_CONNECTOR_DECLARATION,
+        ...stageReviewFields('records-srv-receipt'),
       };
       const srvStaged = ok(
         await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
@@ -362,7 +374,11 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       ).toEqual(srvStaged);
       const srvConflicting = await core.call(
         'administration.connector-stage',
-        { ...srvStageInput, declaration: changedDeclaration },
+        {
+          ...srvStageInput,
+          declaration: changedDeclaration,
+          ...stageReviewFields('records-srv-receipt', changedDeclaration),
+        },
         operator,
         srvStageReqId
       );
@@ -375,13 +391,13 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: disableReqId,
         workspaceId,
         mcpId: 'team-tool',
-        expectedRevision: 1,
+        expectedRevision: 0,
         disabled: true,
       };
       const disabled = ok(
         await core.call('catalog.shared-mcp-set-disabled', disableInput, operator, disableReqId)
       );
-      expect(disabled.revision).toBe(2);
+      expect(disabled.revision).toBe(1);
       expect(
         ok(await core.call('catalog.shared-mcp-set-disabled', disableInput, operator, disableReqId))
       ).toEqual(disabled);
@@ -402,9 +418,6 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         ok(await core.call('administration.server-mcp-create', createInput, operator, createReqId))
       ).toEqual(created);
       expect(
-        ok(await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId))
-      ).toEqual(wsStaged);
-      expect(
         ok(
           await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
         )
@@ -423,7 +436,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           {
             requestId: srvDisableReqId,
             catalogScope: { kind: 'server' },
-            entryId: 'shops-srv-receipt',
+            entryId: 'records-srv-receipt',
             expectedRevision: 2,
           },
           operator,
@@ -439,14 +452,14 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             requestId: wsReEnableReqId,
             workspaceId,
             mcpId: 'team-tool',
-            expectedRevision: 2,
+            expectedRevision: 1,
             disabled: false,
           },
           operator,
           wsReEnableReqId
         )
       );
-      expect(wsReEnabled.revision).toBe(3);
+      expect(wsReEnabled.revision).toBe(2);
 
       // Legitimate later edits in both scopes preserve exact replays of earlier commands.
       expect(
@@ -468,7 +481,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         // instead of treating the missing file as an empty catalog (CR-SUPPLY-REPLAY-1222, A-STO-12).
         const inspectMissingServer = await core.call(
           'administration.connector-inspect',
-          { catalogScope: { kind: 'server' }, entryId: 'shops-srv-receipt' },
+          { catalogScope: { kind: 'server' }, entryId: 'records-srv-receipt' },
           operator
         );
         expect(inspectMissingServer.status, inspectMissingServer.raw).toBe(409);
@@ -488,7 +501,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           {
             requestId: srvDisableReqId,
             catalogScope: { kind: 'server' },
-            entryId: 'shops-srv-receipt',
+            entryId: 'records-srv-receipt',
             expectedRevision: 2,
           },
           operator,
@@ -523,20 +536,11 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         // instead of treating the missing file as an empty catalog (CR-SUPPLY-REPLAY-1222, A-STO-12).
         const inspectMissingWs = await core.call(
           'administration.connector-inspect',
-          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'shops-ws-receipt' },
+          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'records-ws-receipt' },
           operator
         );
         expect(inspectMissingWs.status, inspectMissingWs.raw).toBe(409);
         expect(inspectMissingWs.body?.code).toBe('recovery_required');
-
-        const missingWsStageReplay = await core.call(
-          'administration.connector-stage',
-          wsStageInput,
-          operator,
-          wsStageReqId
-        );
-        expect(missingWsStageReplay.status, missingWsStageReplay.raw).toBe(409);
-        expect(missingWsStageReplay.body?.code).toBe('recovery_required');
 
         const missingDisableReplay = await core.call(
           'catalog.shared-mcp-set-disabled',
@@ -553,9 +557,6 @@ describe('Workspace-scoped administration MCP preview and connector operations (
 
       // After restoring both canonical files, exact replays succeed again.
       expect(
-        ok(await core.call('administration.connector-stage', wsStageInput, operator, wsStageReqId))
-      ).toEqual(wsStaged);
-      expect(
         ok(
           await core.call('administration.connector-stage', srvStageInput, operator, srvStageReqId)
         )
@@ -571,10 +572,10 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         (await archive()).body?.state === 'archived' ? true : undefined
       );
       const archivedWsReplay = await core.call(
-        'administration.connector-stage',
-        wsStageInput,
+        'catalog.shared-mcp-set-disabled',
+        disableInput,
         operator,
-        wsStageReqId
+        disableReqId
       );
       expect(archivedWsReplay.status, archivedWsReplay.raw).toBeGreaterThanOrEqual(400);
       expect(archivedWsReplay.status, archivedWsReplay.raw).not.toBe(503);
@@ -593,6 +594,102 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         createReqId
       );
       expect([401, 403]).toContain(revokedServerReplay.status);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('refuses retired stdio on Server MCP public operations without disclosing commands while HTTP siblings work (A-SUP-22)', async () => {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    const localUpstream = await createMcpHttpStub();
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const { workspaceId, administrator } = team;
+      const { token: operatorSecret, record: operatorRecord } = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            workspaceIds: [],
+            ownerUserId: administrator.userId,
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          administrator.session
+        )
+      );
+      ok(
+        await core.call(
+          'token.set-delegation',
+          { tokenId: operatorRecord.tokenId, enabled: true },
+          administrator.session
+        )
+      );
+      const operator = { authorization: `Bearer ${operatorSecret}` };
+
+      // 1. Write refusal: retired stdio declaration is refused on administration.server-mcp-create
+      //    without disclosing the retired command or arguments.
+      const retiredArg = 'old server.js';
+      const writeReqId = randomUUID();
+      const writeRefusal = await core.call(
+        'administration.server-mcp-create',
+        {
+          requestId: writeReqId,
+          displayName: 'Retired Stdio Tool',
+          allowedTools: ['read'],
+          declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+          expectedRevision: 0,
+        },
+        operator,
+        writeReqId
+      );
+      expect(writeRefusal.status, writeRefusal.raw).toBe(400);
+      expect(writeRefusal.raw).not.toContain(retiredArg);
+      expect(writeRefusal.raw).not.toContain('--offline');
+
+      // 2. Unrelated HTTP Server MCP entry and HTTP Workspace MCP entry continue to work cleanly.
+      const httpServerReqId = randomUUID();
+      const httpServer = ok(
+        await core.call(
+          'administration.server-mcp-create',
+          {
+            requestId: httpServerReqId,
+            displayName: 'Healthy HTTP Tool',
+            allowedTools: ['ping'],
+            declaration: { kind: 'http', endpoint: localUpstream.url },
+            expectedRevision: 0,
+          },
+          operator,
+          httpServerReqId
+        )
+      );
+      expect(httpServer.entry.transportKind).toBe('http');
+      const wsHttpReqId = randomUUID();
+      const wsHttp = ok(
+        await core.call(
+          'catalog.mcp-create',
+          {
+            workspaceId,
+            requestId: wsHttpReqId,
+            displayName: 'Workspace HTTP Tool',
+            allowedTools: ['ping'],
+            declaration: { kind: 'http', endpoint: localUpstream.url },
+            expectedRevision: 0,
+          },
+          operator,
+          wsHttpReqId
+        )
+      );
+      expect(wsHttp.entry.transportKind).toBe('http');
+
+      // Predecessor SQLite retired-stdio refusal across administration.server-mcp-list,
+      // administration.server-mcp-read, and catalog.read is proven directly against live SQLite in
+      // apps/nanocore/src/storage/supply-storage.contract.test.ts (storage-owner test root).
+      const wsCatalog = ok(await core.call('catalog.read', { workspaceId }, operator));
+      expect(wsCatalog.mcp.map((entry: { id: string }) => entry.id)).toContain(wsHttp.entry.id);
+      expect(
+        wsCatalog.mcp.every((entry: { transportKind: string }) => entry.transportKind === 'http')
+      ).toBe(true);
     } finally {
       await localUpstream.close();
     }

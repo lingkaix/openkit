@@ -142,7 +142,20 @@ function seedWorkspaceOwner(db: Database.Database, workspaceId: string): void {
   );
 }
 
-function seedAppMetadata(db: Database.Database, appId: string, workspaceId: string): void {
+const fullSha256 = (hexChar: string): string => `sha256:${hexChar.repeat(64)}`;
+const APP_SCHEMA_DIGEST_A = fullSha256('a');
+const APP_SCHEMA_DIGEST_B = fullSha256('b');
+const APP_SCHEMA_DIGEST_C = fullSha256('c');
+const APP_SCHEMA_DIGEST_D = fullSha256('d');
+const APP_SCHEMA_DIGEST_E = fullSha256('e');
+const APP_SCHEMA_DIGEST_F = fullSha256('f');
+
+function seedAppMetadata(
+  db: Database.Database,
+  appId: string,
+  workspaceId: string,
+  schemaDigest: string = APP_SCHEMA_DIGEST_A
+): void {
   db.prepare(
     `INSERT INTO app_metadata (
        app_id, workspace_id, schema_version, app_revision, schema_revision,
@@ -150,8 +163,8 @@ function seedAppMetadata(db: Database.Database, appId: string, workspaceId: stri
        creator_kind, creator_id, creator_responsible_user_id,
        last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
        create_request_id, last_request_id
-     ) VALUES (?, ?, 1, 1, 1, 'sha256:aaa', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
-  ).run(appId, workspaceId, NOW, NOW, randomUUID(), randomUUID());
+     ) VALUES (?, ?, 1, 1, 1, ?, 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
+  ).run(appId, workspaceId, schemaDigest, NOW, NOW, randomUUID(), randomUUID());
 }
 
 describe('Core store owner guards (scope-moves-1224)', () => {
@@ -639,9 +652,9 @@ describe('App store owner guards (scope-moves-1224)', () => {
          creator_kind, creator_id, creator_responsible_user_id,
          last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
          create_request_id, last_request_id
-       ) VALUES ('app_1', 'ws_owner', 1, 2, 1, 'sha256:bbb', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)
+       ) VALUES ('app_1', 'ws_owner', 1, 2, 1, ?, 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)
        ON CONFLICT(app_id) DO UPDATE SET schema_digest = excluded.schema_digest, app_revision = excluded.app_revision`
-    ).run(NOW, NOW, randomUUID(), randomUUID());
+    ).run(APP_SCHEMA_DIGEST_B, NOW, NOW, randomUUID(), randomUUID());
     db.prepare(
       `INSERT OR REPLACE INTO app_metadata (
          app_id, workspace_id, schema_version, app_revision, schema_revision,
@@ -649,8 +662,8 @@ describe('App store owner guards (scope-moves-1224)', () => {
          creator_kind, creator_id, creator_responsible_user_id,
          last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
          create_request_id, last_request_id
-       ) VALUES ('app_1', 'ws_owner', 1, 3, 1, 'sha256:ccc', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
-    ).run(NOW, NOW, randomUUID(), randomUUID());
+       ) VALUES ('app_1', 'ws_owner', 1, 3, 1, ?, 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
+    ).run(APP_SCHEMA_DIGEST_C, NOW, NOW, randomUUID(), randomUUID());
     const meta = db
       .prepare(`SELECT app_id, workspace_id, schema_digest, app_revision FROM app_metadata`)
       .get() as {
@@ -662,12 +675,14 @@ describe('App store owner guards (scope-moves-1224)', () => {
     expect(meta).toEqual({
       app_id: 'app_1',
       workspace_id: 'ws_owner',
-      schema_digest: 'sha256:ccc',
+      schema_digest: APP_SCHEMA_DIGEST_C,
       app_revision: 3,
     });
 
     // Inserting a second App ID, replacing with a foreign workspace_id for the same app_id, or updating app_id/workspace_id rejected.
-    expect(() => seedAppMetadata(db, 'app_2', 'ws_owner')).toThrow(/app_metadata/);
+    expect(() => seedAppMetadata(db, 'app_2', 'ws_owner', APP_SCHEMA_DIGEST_D)).toThrow(
+      /app_metadata/
+    );
     expect(() =>
       db
         .prepare(
@@ -677,9 +692,9 @@ describe('App store owner guards (scope-moves-1224)', () => {
              creator_kind, creator_id, creator_responsible_user_id,
              last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
              create_request_id, last_request_id
-           ) VALUES ('app_1', 'ws_other', 1, 4, 1, 'sha256:ddd', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
+           ) VALUES ('app_1', 'ws_other', 1, 4, 1, ?, 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)`
         )
-        .run(NOW, NOW, randomUUID(), randomUUID())
+        .run(APP_SCHEMA_DIGEST_E, NOW, NOW, randomUUID(), randomUUID())
     ).toThrow(/app_metadata/);
     expect(() =>
       db
@@ -690,10 +705,10 @@ describe('App store owner guards (scope-moves-1224)', () => {
              creator_kind, creator_id, creator_responsible_user_id,
              last_mutator_kind, last_mutator_id, last_mutator_responsible_user_id,
              create_request_id, last_request_id
-           ) VALUES ('app_1', 'ws_other', 1, 4, 1, 'sha256:ddd', 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)
+           ) VALUES ('app_1', 'ws_other', 1, 4, 1, ?, 'active', ?, ?, 'user', 'usr_owner', NULL, 'user', 'usr_owner', NULL, ?, ?)
            ON CONFLICT(app_id) DO UPDATE SET schema_digest = excluded.schema_digest`
         )
-        .run(NOW, NOW, randomUUID(), randomUUID())
+        .run(APP_SCHEMA_DIGEST_F, NOW, NOW, randomUUID(), randomUUID())
     ).toThrow(/app_metadata/);
     expect(() =>
       db.prepare(`UPDATE app_metadata SET app_id = 'app_2' WHERE app_id = 'app_1'`).run()
@@ -1005,6 +1020,14 @@ describe('NanoHost upgrade from 0003', () => {
       const { last_used_channel: last_used_entry, ...kept } = row as Record<string, unknown>;
       return { ...kept, last_used_entry };
     });
+    // 0007 appends four nullable columns to worker_control_records while keeping every pre-upgrade column unchanged.
+    beforeRows.worker_control_records = beforeRows.worker_control_records!.map((row) => ({
+      ...(row as Record<string, unknown>),
+      event_kind: null,
+      observation_id: null,
+      chunk_ordinal: null,
+      terminal_outcome: null,
+    }));
 
     const upgraded = new Database(nhPath, { readonly: true });
     try {

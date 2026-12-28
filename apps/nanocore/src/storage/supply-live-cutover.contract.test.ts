@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { OperationInput } from '@openkit/app-api-schemas';
+import {
+  CATALOG_OPERATION_DEFINITIONS,
+  type OperationInput,
+  SERVER_MCP_OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   digestMcpConfig,
@@ -14,13 +18,15 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
+import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import {
   CatalogIntegrityError,
   importWorkspaceSkill,
+  mcpEntries,
   readResourceCatalogAt,
   resourceCatalogDocumentPath,
   skillSnapshotPath,
@@ -28,6 +34,7 @@ import {
 import {
   buildSupplyCatalogRollbackDocument,
   convertLegacyCatalogDocumentToSupplyV2,
+  ensureSupplyCatalogSchema,
   importLegacySkillCandidateInTx,
   importLegacySkillPayloadStateInTx,
   inspectSkillPayloadStateInTx,
@@ -50,6 +57,7 @@ import {
   decideSkillCandidateOffMain,
   diffWorkspaceSkillVersionsOffMain,
   disableOrRemoveConnectorOffMain,
+  importPluginOffMain,
   importSkillOffMain,
   pinSkillOffMain,
   projectServerCatalogToolResetOffMain,
@@ -75,9 +83,16 @@ import {
   updateServerMcpBindingOffMain,
   withdrawSkillCandidateOffMain,
 } from '../catalog/supply-storage.js';
+import {
+  bootConfigPath,
+  legacyMixedServerConfigPath,
+  loadBootConfig,
+} from '../config/boot-config.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
+import { hasPersistedS2ConfigHeadsInExistingDbs } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
+  ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
@@ -93,7 +108,9 @@ import {
 } from '../workspace/channel-refusal.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { StorageOperationRefusalError } from './core-write-operation-table.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import type { StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import type { WorkspaceRestore } from './workspace-copy.js';
@@ -132,41 +149,51 @@ function skillTree(name: string, body: string) {
   ];
 }
 
+const SAMPLE_CONNECTOR_ENDPOINT = 'https://records.example.invalid/api';
+
 function sampleConnectorDecl(purpose: string): ConnectorDeclaration {
   return {
-    kind: 'http',
-    authentication: 'restosuite-signature',
+    kind: 'http-openapi',
+    authentication: { kind: 'none' },
+    connectionFields: [{ name: 'orgSlug', required: true, maxLength: 64 }],
     actions: [
       {
-        id: 'list_shops',
+        id: 'list_records',
         purpose,
         effect: 'read',
-        objectType: 'Shop',
-        targets: ['corporationId'],
-        input: { type: 'object', properties: {}, required: [] },
-        output: {
-          type: 'object',
-          properties: {
-            list: {
-              type: 'array',
-              maxItems: 10,
-              items: {
-                type: 'object',
-                properties: {
-                  shopId: { type: 'string', dataClass: 'workspace', maxLength: 64 },
-                },
-                required: ['shopId'],
-              },
+        objectType: 'Record',
+        targets: ['orgSlug'],
+        dataClass: 'workspace',
+        openapi: {
+          method: 'GET',
+          path: '/orgs/{org}/records',
+          parameters: [
+            {
+              name: 'org',
+              in: 'path',
+              required: true,
+              schema: { connectionField: 'orgSlug' },
             },
-          },
-          required: ['list'],
-        },
-        http: {
-          method: 'POST',
-          path: '/api/v1/bo/shop/queryShopList',
-          response: 'biz-data',
-          body: {
-            corporationId: { from: 'connection', field: 'corporationId' },
+          ],
+          response: {
+            successStatus: [200],
+            schema: {
+              type: 'object',
+              properties: {
+                items: {
+                  type: 'array',
+                  maxItems: 10,
+                  items: {
+                    type: 'object',
+                    properties: {
+                      recordId: { type: 'string', maxLength: 64 },
+                    },
+                    required: ['recordId'],
+                  },
+                },
+              },
+              required: ['items'],
+            },
           },
         },
       },
@@ -498,7 +525,73 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(exported.catalog.lightApps.entries.map((e) => e.id)).toEqual(['notes']);
     expect(exported.payloads).toHaveLength(2);
 
-    // Restore projection reports disabled MCP carrying personActions & fails closed on bad tx.
+    // Restore projection reports empty SQLite cleanly (catalog-missing, no targets), fails closed
+    // on damaged SQLite and bad tx, and reports disabled MCP carrying personActions on populated SQLite.
+    const emptyFixture = createStorageFixture([ownerId]);
+    fixtures.push(emptyFixture);
+    expect(
+      projectSupplyToolResetInTx(sqlHandle(emptyFixture.workspace) as never, {
+        kind: 'workspace',
+        workspaceId: emptyFixture.workspaceId,
+      })
+    ).toEqual({
+      available: true,
+      reason: 'catalog-missing',
+      catalogRevision: 0,
+      catalogDigest: null,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    });
+    expect(
+      projectSupplyToolResetInTx(sqlHandle(emptyFixture.core) as never, { kind: 'server' })
+    ).toEqual({
+      available: true,
+      reason: 'catalog-missing',
+      catalogRevision: 0,
+      catalogDigest: null,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    });
+    // Corrupt ONLY supply_disabled_shared_mcp on a copy of a populated SQLite catalog -> fails closed with proof-unverified.
+    const damagedFixture = createStorageFixture([ownerId]);
+    fixtures.push(damagedFixture);
+    const damagedWsOwner: ResourceCatalogOwner = {
+      kind: 'workspace',
+      workspaceId: damagedFixture.workspaceId,
+    };
+    const damagedWsSql = sqlHandle(damagedFixture.workspace);
+    initializeConfigRevisionInTx(damagedWsSql, supplyCatalogKindDescriptor, {
+      key: supplyCatalogConfigKey(damagedWsOwner),
+      origin: 'admitted-import',
+      document: {
+        schemaVersion: 2,
+        scope: 'workspace',
+        skills: { entries: [], versions: [], pins: [] },
+        mcp: { entries: [], versions: [], bindings: [], disabledServerIds: ['shared-a'] },
+        plugins: { entries: [], versions: [], installations: [] },
+        connectors: { entries: [], versions: [] },
+        lightApps: { entries: [], versions: [], pins: [] },
+      },
+      auditEventId: allocateEntityId('aud'),
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: 'gen_1',
+      reason: 'Seed workspace supply catalog before simulating digest corruption',
+    });
+    damagedFixture.workspace
+      .prepare(`UPDATE supply_disabled_shared_mcp SET server_id = 'tampered'`)
+      .run();
+    expect(projectSupplyToolResetInTx(damagedWsSql as never, damagedWsOwner)).toEqual({
+      available: false,
+      reason: 'proof-unverified',
+      catalogRevision: null,
+      catalogDigest: null,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    });
+
     expect(projectSupplyToolResetInTx({} as never, wsOwner)).toMatchObject({
       available: false,
       reason: 'proof-unverified',
@@ -655,15 +748,21 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     // 1. Server Connector: stage V1 -> select (binding_revision 1) -> stage inactive V2 (source-only: binding_revision stays 1!)
     //    -> disable (2) -> re-enable (3).
     const conn: ConnectorConnection = {
-      connectionId: 'merchant-1',
-      region: 'SEA',
-      corporationId: 'corp-1',
+      kind: 'http-openapi',
+      connectionId: 'records-primary',
+      endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+      accountId: 'acct-1',
+      connectionValues: { orgSlug: 'org-1' },
       workspaceIds: [workspaceId],
-      grants: {
-        appKey: allocateEntityId('grant'),
-        secretKey: allocateEntityId('grant'),
-      },
+      audiences: { people: true, workers: false },
+      grants: {},
     };
+    const declV1 = sampleConnectorDecl('Records v1');
+    const v1ProposalDigest = computeConnectorProposalDigest({
+      entryId: 'records',
+      endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+      declaration: declV1,
+    });
     const staged1 = await stageConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -671,8 +770,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: 0,
-        entryId: 'pos',
-        declaration: sampleConnectorDecl('Shops v1'),
+        entryId: 'records',
+        declaration: declV1,
+        proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
+        expectedProposalDigest: v1ProposalDigest,
       },
     });
     const selected1 = await selectConnectorOffMain(dataRoot, {
@@ -682,9 +783,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: staged1.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
+        expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
       reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
@@ -695,6 +797,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(rev1Head.document!.connectors.entries[0]!.binding?.revision).toBe(1);
 
     // Stage inactive V2 -> V1 historical revision export remains byte-exact, and binding_revision stays 1!
+    const declV2 = sampleConnectorDecl('Records v2 inactive');
     const staged2 = await stageConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -702,8 +805,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: selected1.value.revision,
-        entryId: 'pos',
-        declaration: sampleConnectorDecl('Shops v2 inactive'),
+        entryId: 'records',
+        declaration: declV2,
+        proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
+        expectedProposalDigest: computeConnectorProposalDigest({
+          entryId: 'records',
+          endpoint: SAMPLE_CONNECTOR_ENDPOINT,
+          declaration: declV2,
+        }),
       },
     });
     const rev1ReadBack = readConfigRevisionInTx(
@@ -727,7 +836,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: staged2.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
       },
     });
     const reenabled = await selectConnectorOffMain(dataRoot, {
@@ -737,9 +846,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         catalogScope: srvOwner,
         requestId: randomUUID(),
         expectedRevision: disabled.value.revision,
-        entryId: 'pos',
+        entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
+        expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
       reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
@@ -1133,13 +1243,17 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         expectedCurrentDigest: v4Digest,
       },
     });
-    const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const oldCreatedAtMs = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    const oldCreatedAt = new Date(oldCreatedAtMs).toISOString();
+    const oldExpiresAt = new Date(oldCreatedAtMs + 7 * 24 * 60 * 60 * 1000).toISOString();
     fixture.workspace
-      .prepare(`UPDATE idempotency_requests SET expires_at = ? WHERE request_id = ?`)
-      .run(oldTime, replayReqId);
+      .prepare(
+        `UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?`
+      )
+      .run(oldCreatedAt, oldExpiresAt, replayReqId);
     fixture.workspace
       .prepare(`UPDATE audit_events SET created_at = ? WHERE request_id = ?`)
-      .run(oldTime, replayReqId);
+      .run(oldCreatedAt, replayReqId);
     const replayedAfterExpiry = await selectSkillOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -2155,5 +2269,646 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).count;
     expect(rolledBackAuditCount).toBe(0);
     assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('refuses Server, Workspace, Promotion, and Light App Supply writes on unconverted or mixed roots before admission, file staging, or head creation (P1, S2 §§4.6,5.4)', async () => {
+    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const tokenId = allocateEntityId('tok');
+    const lightAppCaller: AdmittedOperationContext = {
+      kind: 'public',
+      modelRole: null,
+      authentication: { credentialKind: 'token', credentialId: tokenId },
+      actor: { kind: 'token', userId: ownerId, tokenScope: 'server-admin', tokenId },
+      actorRef: { kind: 'user', id: ownerId },
+      caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
+      scope: { kind: 'workspace', workspaceId },
+    };
+    const defOps = createDefinitionOperations(dataRoot);
+    const p1LightAppDefinition = {
+      format: 'openkit.light-app' as const,
+      schemaVersion: 1 as const,
+      title: 'P1 Notes',
+      purpose: 'P1 root-authority Light App definition.',
+      references: [],
+      collections: [
+        {
+          name: 'notes',
+          type: 'base' as const,
+          description: 'Notes.',
+          fields: [{ name: 'title', type: 'text' as const, required: true, description: 'Title.' }],
+          indexes: [],
+        },
+      ],
+    };
+    const serverJsoncPath = legacyMixedServerConfigPath(dataRoot);
+    const bootJsoncPath = bootConfigPath(dataRoot);
+    const wsCatalogDir = join(dataRoot, 'workspaces', workspaceId, 'catalog');
+
+    const countRows = (db: Database.Database, sql: string, ...params: unknown[]): number =>
+      (db.prepare(sql).get(...params) as { readonly count: number }).count;
+
+    // 1) Unconverted predecessor root: config/server.jsonc present, zero config_heads rows.
+    mkdirSync(join(dataRoot, 'config'), { recursive: true });
+    writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
+
+    const serverReqId = randomUUID();
+    await expect(
+      createServerMcpOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          requestId: serverReqId,
+          expectedRevision: 0,
+          id: 'p1-server-mcp',
+          displayName: 'P1 Server MCP',
+          allowedTools: ['read_item'],
+          declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+        },
+      })
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+
+    const skillReqId = randomUUID();
+    await expect(
+      importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: skillReqId,
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'P1 Unconverted Skill',
+          id: 'p1-skill',
+        },
+        tree: skillTree('p1-skill', 'must not stage on unconverted root'),
+      })
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+
+    const lightAppReqId = randomUUID();
+    await expect(
+      defOps['catalog.light-app-import'](
+        {
+          workspaceId,
+          requestId: lightAppReqId,
+          entryId: 'p1-notes',
+          expectedRevision: 0,
+          selectDefault: true,
+          displayName: 'P1 Notes',
+          definition: p1LightAppDefinition,
+        },
+        lightAppCaller
+      )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+
+    // Zero residual heads, admissions, completions, receipts, or staged files across both scopes.
+    expect(countRows(fixture.core, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(countRows(fixture.workspace, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(
+      countRows(
+        fixture.core,
+        'SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?',
+        serverReqId
+      )
+    ).toBe(0);
+    expect(
+      countRows(
+        fixture.workspace,
+        'SELECT COUNT(*) AS count FROM audit_events WHERE request_id IN (?, ?)',
+        skillReqId,
+        lightAppReqId
+      )
+    ).toBe(0);
+    expect(
+      countRows(
+        fixture.core,
+        'SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?',
+        serverReqId
+      )
+    ).toBe(0);
+    expect(
+      countRows(
+        fixture.workspace,
+        'SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id IN (?, ?)',
+        skillReqId,
+        lightAppReqId
+      )
+    ).toBe(0);
+    expect(existsSync(wsCatalogDir)).toBe(false);
+
+    // 2) Mixed-root boundary with config/boot.jsonc beside config/server.jsonc refuses with 409 unconverted_mixed_root.
+    writeFileSync(bootJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
+    await expect(
+      createServerMcpOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          id: 'p1-mixed-server-mcp',
+          displayName: 'P1 Mixed Server MCP',
+          allowedTools: ['read_item'],
+          declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+        },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    await expect(
+      importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'P1 Mixed Skill',
+          id: 'p1-mixed-skill',
+        },
+        tree: skillTree('p1-mixed-skill', 'must not stage on mixed root'),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    expect(countRows(fixture.core, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(countRows(fixture.workspace, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(existsSync(wsCatalogDir)).toBe(false);
+
+    // 3) Ordinary fresh S2 root (config/server.jsonc absent): Server, Workspace, Candidate submit,
+    //    and Light App writes succeed and survive restart cleanly.
+    rmSync(serverJsoncPath);
+    rmSync(bootJsoncPath);
+
+    const serverOk = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: serverReqId,
+        expectedRevision: 0,
+        id: 'p1-server-mcp',
+        displayName: 'P1 Server MCP',
+        allowedTools: ['read_item'],
+        declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+      },
+    });
+    expect(serverOk.value.revision).toBe(1);
+
+    const skillOk = await importSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      publicInput: {
+        workspaceId,
+        requestId: skillReqId,
+        expectedRevision: 0,
+        activate: true,
+        displayName: 'P1 Fresh Skill',
+        id: 'p1-skill',
+      },
+      tree: skillTree('p1-skill', 'v1 fresh body'),
+    });
+    expect(skillOk.value.revision).toBe(1);
+
+    const lightAppOk = await defOps['catalog.light-app-import'](
+      {
+        workspaceId,
+        requestId: lightAppReqId,
+        entryId: 'p1-notes',
+        expectedRevision: 1,
+        selectDefault: true,
+        displayName: 'P1 Notes',
+        definition: p1LightAppDefinition,
+      },
+      lightAppCaller
+    );
+    expect(lightAppOk.revision).toBe(2);
+
+    const submittedCand = await submitSkillCandidateOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        skillId: 'p1-skill',
+        baseDigest: skillOk.value.version.digest,
+        summary: 'Candidate for promotion root-authority check',
+      },
+      producer: { kind: 'user', id: ownerId },
+      uploadedSourceId: randomUUID(),
+      evidenceRefs: ['ev:p1-promote'],
+      tree: skillTree('p1-skill', 'v2 candidate body'),
+    });
+    expect(submittedCand.value.revision).toBe(3);
+
+    // Restart boundary: close direct test handles before draining the Storage Worker cleanly,
+    // then verify the fresh S2 root boots cleanly and reads persisted Server + Workspace Supply.
+    fixture.workspace.close();
+    fixture.core.close();
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    expect(loadBootConfig({ dataRoot, env: {}, explicitMode: 'local' }).launchView.mode).toBe(
+      'local'
+    );
+    const srvAfterRestart = await readServerCatalogOffMain(dataRoot, adminCaller);
+    expect(srvAfterRestart.revision).toBe(1);
+    const wsAfterRestart = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(wsAfterRestart.revision).toBe(3);
+    const appAfterRestart = await defOps['catalog.light-app-read'](
+      { workspaceId, entryId: 'p1-notes' },
+      lightAppCaller
+    );
+    expect(appAfterRestart.revision).toBe(3);
+
+    // 4) Re-introducing config/server.jsonc beside persisted supply.catalog/default heads (no boot.jsonc)
+    //    prevents startup and new writes, including promotion.
+    writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
+    expect(await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot)).toBe(true);
+    expect(() => loadBootConfig({ dataRoot, env: {}, explicitMode: 'local' })).toThrow(
+      /unconverted mixed/i
+    );
+
+    const promoteReqId = randomUUID();
+    await expect(
+      decideSkillCandidateOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: promoteReqId,
+          expectedRevision: 3,
+          candidateId: submittedCand.value.candidate.id,
+          decision: 'promoted',
+          expectedCurrentDigest: skillOk.value.version.digest,
+        },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    const wsRead = new Database(
+      workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
+      { readonly: true }
+    );
+    try {
+      expect(
+        countRows(
+          wsRead,
+          'SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?',
+          promoteReqId
+        )
+      ).toBe(0);
+    } finally {
+      wsRead.close();
+    }
+
+    // A-PRT-105. The completed requests still identify their original results under current authority.
+    const replayEvidence = (path: string, owner: ResourceCatalogOwner, requestId: string) => {
+      const db = new Database(path, { readonly: true });
+      try {
+        const head = readSupplyCatalogHeadStateInTx(sqlHandle(db), owner);
+        expect(head.revisionId).not.toBeNull();
+        const audits = countRows(
+          db,
+          'SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?',
+          requestId
+        );
+        const receipts = countRows(
+          db,
+          'SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?',
+          requestId
+        );
+        expect(audits).toBeGreaterThan(0);
+        expect(receipts).toBe(1);
+        return {
+          head,
+          audits,
+          receipts,
+          payloads: db
+            .prepare(
+              'SELECT entry_id, digest, content_state FROM supply_payload_state ORDER BY entry_id, digest'
+            )
+            .all(),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const serverEvidence = () =>
+      replayEvidence(coreDbPath(dataRoot), { kind: 'server' }, serverReqId);
+    const appEvidence = () =>
+      replayEvidence(
+        workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
+        { kind: 'workspace', workspaceId },
+        lightAppReqId
+      );
+    const beforeServerReplay = serverEvidence();
+    const beforeAppReplay = appEvidence();
+    await expect(
+      createServerMcpOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          requestId: serverReqId,
+          expectedRevision: 0,
+          id: 'p1-server-mcp',
+          displayName: 'P1 Server MCP',
+          allowedTools: ['read_item'],
+          declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+        },
+      })
+    ).resolves.toStrictEqual({ replayed: true, value: serverOk.value });
+    await expect(
+      defOps['catalog.light-app-import'](
+        {
+          workspaceId,
+          requestId: lightAppReqId,
+          entryId: 'p1-notes',
+          expectedRevision: 1,
+          selectDefault: true,
+          displayName: 'P1 Notes',
+          definition: p1LightAppDefinition,
+        },
+        lightAppCaller
+      )
+    ).resolves.toStrictEqual(lightAppOk);
+    expect(serverEvidence()).toStrictEqual(beforeServerReplay);
+    expect(appEvidence()).toStrictEqual(beforeAppReplay);
+  });
+
+  it('refuses retired stdio across Server MCP and Workspace catalog public boundaries without disclosing commands while HTTP siblings work (A-SUP-22, Decision 9010)', async () => {
+    const { fixture, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const retiredArg = 'old server.js';
+
+    // 1. Public App API input schemas refuse retired stdio on both Server and Workspace write surfaces
+    //    and output schemas cannot carry retired stdio commands/arguments.
+    const srvWriteParsed = SERVER_MCP_OPERATION_DEFINITIONS[
+      'administration.server-mcp-create'
+    ].inputSchema.safeParse({
+      requestId: randomUUID(),
+      displayName: 'Retired Server Stdio',
+      allowedTools: ['read'],
+      declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+      expectedRevision: 0,
+    });
+    expect(srvWriteParsed.success).toBe(false);
+    if (!srvWriteParsed.success) {
+      const text = srvWriteParsed.error.issues.map((i) => i.message).join('\n');
+      expect(text).not.toContain(retiredArg);
+      expect(text).not.toContain('--offline');
+    }
+
+    const wsWriteParsed = CATALOG_OPERATION_DEFINITIONS['catalog.mcp-create'].inputSchema.safeParse(
+      {
+        workspaceId,
+        requestId: randomUUID(),
+        displayName: 'Retired Workspace Stdio',
+        allowedTools: ['read'],
+        declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+        expectedRevision: 0,
+      }
+    );
+    expect(wsWriteParsed.success).toBe(false);
+    if (!wsWriteParsed.success) {
+      const text = wsWriteParsed.error.issues.map((i) => i.message).join('\n');
+      expect(text).not.toContain(retiredArg);
+      expect(text).not.toContain('--offline');
+    }
+
+    // Worker boundary also refuses retired stdio writes on both Server and Workspace scopes.
+    for (const attempt of [
+      () =>
+        createServerMcpOffMain(dataRoot, {
+          caller: adminCaller,
+          sender: adminSender,
+          command: {
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Server Stdio',
+            allowedTools: ['read'],
+            declaration: {
+              kind: 'stdio',
+              command: 'node',
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+        }),
+      () =>
+        createMcpOffMain(dataRoot, {
+          caller: adminCaller,
+          sender: adminSender,
+          command: {
+            workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            displayName: 'Retired Workspace Stdio',
+            allowedTools: ['read'],
+            declaration: {
+              kind: 'stdio',
+              command: 'node',
+              args: [retiredArg, '--offline'],
+            } as never,
+          },
+        }),
+    ]) {
+      let caught: unknown;
+      try {
+        await attempt();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeDefined();
+      const msg = caught instanceof Error ? caught.message : String(caught);
+      expect(msg).not.toContain(retiredArg);
+      expect(msg).not.toContain('--offline');
+    }
+
+    // 2. Unrelated HTTP Server MCP entry continues to work on Server MCP read/list projections.
+    const srvHttp = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        id: 'healthy-server-http',
+        displayName: 'Healthy Server HTTP',
+        allowedTools: ['ping'],
+        declaration: { kind: 'http', endpoint: 'https://server-mcp.example.test/mcp', headers: {} },
+      },
+    });
+    const srvCatalog = await readServerCatalogOffMain(dataRoot, adminCaller);
+    const srvProjected = mcpEntries(srvCatalog);
+    expect(srvProjected).toHaveLength(1);
+    expect(srvProjected[0]).toMatchObject({ id: srvHttp.value.entry.id, transportKind: 'http' });
+    expect(
+      SERVER_MCP_OPERATION_DEFINITIONS['administration.server-mcp-list'].outputSchema.safeParse({
+        entries: srvProjected,
+        revision: srvCatalog.revision,
+      }).success
+    ).toBe(true);
+
+    // 3. Workspace plugin import with retired stdio + valid HTTP sibling keeps stdio unavailable
+    //    with zero command/argument disclosure while the HTTP sibling works on catalog.read.
+    const mixedPluginTree = [
+      {
+        kind: 'file' as const,
+        path: 'plugin.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+            name: 'mixed-stdio-http',
+            version: '1.0.0',
+            description: 'Mixed transport plugin',
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'skills/helper/SKILL.md',
+        contentBase64: Buffer.from(
+          '---\nname: helper\ndescription: Helper\n---\nHelper skill.\n',
+          'utf8'
+        ).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'mcp.json',
+        contentBase64: Buffer.from(
+          JSON.stringify({
+            $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+            mcpServers: {
+              'retired-stdio': { type: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+              'healthy-http': { type: 'streamable-http', url: 'https://ws-mcp.example.test/mcp' },
+            },
+          }),
+          'utf8'
+        ).toString('base64'),
+      },
+    ];
+    const imported = await importPluginOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        install: true,
+        tree: mixedPluginTree,
+      },
+    });
+    expect(JSON.stringify(imported.value.diagnostics)).not.toContain(retiredArg);
+    expect(JSON.stringify(imported.value.diagnostics)).not.toContain('--offline');
+
+    const wsCatalog = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    const wsProjected = mcpEntries(wsCatalog);
+    expect(JSON.stringify(wsProjected)).not.toContain(retiredArg);
+    expect(JSON.stringify(wsProjected)).not.toContain('--offline');
+    expect(wsProjected).toHaveLength(1);
+    expect(wsProjected[0]?.id).toBe('healthy-http');
+    expect(wsProjected[0]?.versions).toHaveLength(1);
+    expect(wsProjected[0]?.versions[0]?.transportKind).toBe('http');
+    expect(
+      CATALOG_OPERATION_DEFINITIONS['catalog.read'].outputSchema.safeParse({
+        candidates: [],
+        mcp: wsProjected,
+        plugins: [],
+        revision: wsCatalog.revision,
+        skills: [],
+      }).success
+    ).toBe(true);
+
+    // 4. Predecessor SQLite row holding mcp_transport_kind='stdio' fails closed in
+    //    readSupplyCatalogDocumentInTx naming the retired entry and removal step without disclosing commands.
+    const legacyDb = new Database(':memory:');
+    try {
+      const legacyTx = sqlHandle(legacyDb);
+      ensureConfigSpineSchema(legacyTx, 'server');
+      ensureSupplyCatalogSchema(legacyTx, 'server');
+      const seeded = initializeConfigRevisionInTx(legacyTx, supplyCatalogKindDescriptor, {
+        key: supplyCatalogConfigKey({ kind: 'server' }),
+        origin: 'admitted-import',
+        document: {
+          schemaVersion: 2,
+          scope: 'server',
+          skills: { entries: [], versions: [], pins: [] },
+          mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+          plugins: { entries: [], versions: [], installations: [] },
+          connectors: { entries: [], versions: [] },
+          lightApps: { entries: [], versions: [], pins: [] },
+        },
+        auditEventId: 'aud_1',
+        publishedAt: '2026-12-28T00:00:00.000Z',
+        targetGeneration: 'gen_1',
+        reason: 'Seed server catalog before simulating pre-9010 stdio row',
+      });
+      // Recreate supply_versions without the http-only CHECK to simulate a pre-9010 database row.
+      legacyDb.exec(`
+        DROP TABLE supply_versions;
+        CREATE TABLE supply_versions (
+          family TEXT NOT NULL,
+          entry_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          format TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          producer_kind TEXT,
+          producer_id TEXT,
+          publisher_label TEXT,
+          publisher_version TEXT,
+          base_digest TEXT,
+          parent_digest TEXT,
+          source_locator TEXT,
+          source_commit TEXT,
+          source_subpath TEXT,
+          uploaded_source_id TEXT,
+          plugin_version_digest TEXT,
+          plugin_member_key TEXT,
+          mcp_transport_kind TEXT,
+          mcp_endpoint TEXT,
+          mcp_package_root_digest TEXT,
+          definition_json TEXT,
+          schema_version INTEGER NOT NULL,
+          extensions_json TEXT,
+          PRIMARY KEY (family, entry_id, digest)
+        );
+      `);
+      const digest = `sha256:${'f'.repeat(64)}`;
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
+           VALUES ('mcp', 'legacy-stdio-row', ?, 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio', 1)`
+        )
+        .run(digest);
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
+           VALUES (?, 'mcp', 'legacy-stdio-row', ?, 0)`
+        )
+        .run(seeded.revisionId, digest);
+      legacyDb
+        .prepare(
+          `INSERT INTO supply_entries (revision_id, family, entry_id, ordinal, availability, display_name, selected_digest)
+           VALUES (?, 'mcp', 'legacy-stdio-row', 0, 'available', 'Legacy Stdio', ?)`
+        )
+        .run(seeded.revisionId, digest);
+
+      let sqlReadErr: unknown;
+      try {
+        readSupplyCatalogDocumentInTx(legacyTx, { kind: 'server' });
+      } catch (error) {
+        sqlReadErr = error;
+      }
+      expect(sqlReadErr).toBeDefined();
+      const msg = sqlReadErr instanceof Error ? sqlReadErr.message : String(sqlReadErr);
+      expect(msg).toContain('legacy-stdio-row');
+      expect(msg).toContain('stdio');
+      expect(msg).toMatch(/remove/i);
+      expect(msg).not.toContain(retiredArg);
+      expect(msg).not.toContain('--offline');
+    } finally {
+      legacyDb.close();
+    }
   });
 });

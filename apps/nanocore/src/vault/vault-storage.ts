@@ -563,7 +563,6 @@ const VaultClaimInputSchema = VaultOwnerTargetSchema.extend({
   target: z.string().min(1).nullable().optional(),
   destination: z.string().min(1).nullable().optional(),
   helperHost: z.string().min(1).nullable().optional(),
-  connectorDigestVerified: z.boolean().optional(),
   connectionId: z.string().min(1).nullable().optional(),
   agentId: z.string().min(1).nullable().optional(),
   launchId: z.string().min(1).nullable().optional(),
@@ -2249,7 +2248,7 @@ function executeVaultClaimInTx(
     }
 
     // Tool-server exact origin destination enforcement (`A-VLT-33`).
-    if (payload.injectionPath === 'gateway-only' && !payload.connectorDigestVerified) {
+    if (payload.injectionPath === 'gateway-only') {
       if (grant.destination == null) {
         return refuseClaim(
           'grant-destination-missing',

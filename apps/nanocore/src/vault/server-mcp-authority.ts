@@ -49,7 +49,7 @@ export function isServerConnectorCapabilityId(
 }
 
 /** The staged version, exact connection and single audience that may use this header. */
-export function generalConnectorCapability(input: {
+export function connectorCapability(input: {
   readonly scope: ResourceCatalogOwner;
   readonly entryId: string;
   readonly versionDigest: string;
@@ -78,36 +78,17 @@ export function generalConnectorCapability(input: {
   })}`;
 }
 
-/**
- * Single owner of the Server connector grant capability target.
- * `workspaceIds` and optional `shopIds` are sorted by code unit before hashing; when `shopIds` is
- * absent, the hashed object is identical to pre-shopIds digests.
- */
+/** Single owner of the Server connector grant capability target (`workspaceIds` sorted by code unit). */
 export function serverConnectorCapability(target: ServerConnectorTarget): string {
-  if (target.slot === 'secret') {
-    return generalConnectorCapability({
-      scope: { kind: 'server' },
-      entryId: target.entryId,
-      versionDigest: target.versionDigest,
-      ...target.connection,
-      audience: target.audience,
-      headerName: target.authentication.headerName,
-      scheme: target.authentication.scheme,
-    });
-  }
-  const { entryId, versionDigest, connection, slot } = target;
-  return `${SERVER_CONNECTOR_CAPABILITY_PREFIX}${sha256CanonicalJson({
-    entryId,
-    versionDigest,
-    connection: {
-      ...connection,
-      workspaceIds: connection.workspaceIds.toSorted(compareCodeUnits),
-      ...(connection.shopIds === undefined
-        ? {}
-        : { shopIds: connection.shopIds.toSorted(compareCodeUnits) }),
-    },
-    slot,
-  })}`;
+  return connectorCapability({
+    scope: { kind: 'server' },
+    entryId: target.entryId,
+    versionDigest: target.versionDigest,
+    ...target.connection,
+    audience: target.audience,
+    headerName: target.authentication.headerName,
+    scheme: target.authentication.scheme,
+  });
 }
 
 /** Classifies the bounded shared-MCP family without admitting other Server credential lifecycles. */

@@ -91,7 +91,6 @@ export interface ClaimVaultValueInput {
   readonly target?: string | null;
   readonly destination?: string | null;
   readonly helperHost?: string | null;
-  readonly connectorDigestVerified?: boolean;
   readonly connectionId?: string | null;
   readonly agentId?: string | null;
   readonly launchId?: string | null;
@@ -202,9 +201,6 @@ async function claim(
     ...(input.target !== undefined ? { target: input.target } : {}),
     ...(input.destination !== undefined ? { destination: input.destination } : {}),
     ...(input.helperHost !== undefined ? { helperHost: input.helperHost } : {}),
-    ...(input.connectorDigestVerified !== undefined
-      ? { connectorDigestVerified: input.connectorDigestVerified }
-      : {}),
     ...(input.connectionId !== undefined ? { connectionId: input.connectionId } : {}),
     ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
     ...(input.launchId !== undefined ? { launchId: input.launchId } : {}),

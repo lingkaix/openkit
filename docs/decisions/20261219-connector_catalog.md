@@ -1,5 +1,5 @@
 ---
-status: Accepted
+status: Superseded
 id: connector_catalog
 date: "2026-12-19"
 level: L2
@@ -7,6 +7,7 @@ decider: engineer
 ruling: ENG-DESIGN-FORMAT-1219, ENG-DESIGN-ANSWERS-1219, ENG-CONNECTOR-KINDS-1219
 discussion: "Engineer and SUPERVISOR, ACTION-REGISTRY-DESIGN-V2-1219, sections 1, 2 and 4, unit U3"
 supersedes: none
+superseded-by: single_http_openapi_connector
 ---
 
 # Retain HTTP connector versions in the scoped catalog
@@ -30,7 +31,7 @@ The engineer approved additive retained definitions and grant references. The ex
 ## Premises
 
 1. The scoped resource catalog already has a single writer and a revision check. Existing Light App versions demonstrate retained inline content and digest verification.
-2. The five reviewed RestoSuite operations are reads. The merchant account determines the available shops. A declaration supplies no account authority.
+2. The five reviewed external-service operations are reads. The merchant account determines the available shops. A declaration supplies no account authority.
 
 ## Effects
 
@@ -42,3 +43,5 @@ The engineer approved additive retained definitions and grant references. The ex
 ## Reasoning
 
 Staging preserves the previous selection. A source change keeps unchanged binding authority stable, while withdrawal or changed authority invalidates pending use. The existing Server MCP command path supplies pre-effect evidence and receipt replay. The generic routers remain closed to execution pending Action Policy and Gateway admission.
+
+Superseded under SUP-NO-VENDOR-IN-CORE-1228 and ENG-CLEAN-MIGRATION-020-1228 by `single_http_openapi_connector`.
