@@ -15,7 +15,7 @@ import { type ConfigEntityKey, formatSubscriptionInstanceId } from '@openkit/con
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { createBetterAuth } from '../auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
@@ -2967,6 +2967,67 @@ describe('Atomic initial provider creation with Vault API key', () => {
     }
   }
 
+  async function observeEmittedLogs<T>(fn: () => Promise<T>): Promise<{
+    readonly result: T;
+    readonly output: string;
+    readonly entries: readonly string[];
+  }> {
+    const entries: string[] = [];
+    const renderArg = (arg: unknown): string => {
+      if (typeof arg === 'string') return arg;
+      if (arg instanceof Error) {
+        let extra = '';
+        try {
+          extra = JSON.stringify(arg, Object.getOwnPropertyNames(arg));
+        } catch {
+          extra = '';
+        }
+        return `${arg.name}: ${arg.message}\n${arg.stack ?? ''}\n${extra}`;
+      }
+      try {
+        return JSON.stringify(arg);
+      } catch {
+        return String(arg);
+      }
+    };
+    const record = (args: readonly unknown[]): void => {
+      entries.push(args.map(renderArg).join(' '));
+    };
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const spies = [
+      vi.spyOn(console, 'log').mockImplementation((...args) => record(args)),
+      vi.spyOn(console, 'info').mockImplementation((...args) => record(args)),
+      vi.spyOn(console, 'warn').mockImplementation((...args) => record(args)),
+      vi.spyOn(console, 'error').mockImplementation((...args) => record(args)),
+      vi.spyOn(console, 'debug').mockImplementation((...args) => record(args)),
+      vi.spyOn(process.stdout, 'write').mockImplementation(((
+        chunk: string | Uint8Array,
+        encoding?: BufferEncoding | ((err?: Error | null) => void),
+        cb?: (err?: Error | null) => void
+      ) => {
+        entries.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return origStdoutWrite(chunk, encoding as BufferEncoding, cb);
+      }) as typeof process.stdout.write),
+      vi.spyOn(process.stderr, 'write').mockImplementation(((
+        chunk: string | Uint8Array,
+        encoding?: BufferEncoding | ((err?: Error | null) => void),
+        cb?: (err?: Error | null) => void
+      ) => {
+        entries.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+        return origStderrWrite(chunk, encoding as BufferEncoding, cb);
+      }) as typeof process.stderr.write),
+    ];
+    try {
+      const result = await fn();
+      return { result, output: entries.join('\n'), entries };
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  }
+
   it('creates a new key-backed provider and its Vault API key atomically on a fresh Server, proves usable and secret-free evidence, and supports rotation and removal', async () => {
     const boot = await bootRealComposedCore('server');
     const bootstrap = await ensureServerBootstrapTokenForStartup({ dataRoot: boot.dataRoot });
@@ -3018,28 +3079,32 @@ describe('Atomic initial provider creation with Vault API key', () => {
     const initialApiKey = `prov-initial-material-${randomUUID()}`;
     const initialKeySha256 = createHash('sha256').update(initialApiKey).digest('hex');
 
-    // Unauthenticated call with initialProviderApiKey must fail closed 401 without echoing secret or mutating state.
+    // Unauthenticated call with initialProviderApiKey must fail closed 401 without echoing secret in response or logs or mutating state.
     const unauthReqId = randomUUID();
-    const unauthRes = await boot.app.fetch(
-      new Request('http://localhost/api/app/operations/config.apply', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          requestId: unauthReqId,
-          key: providerKey,
-          targetGeneration: `sha256:${'a'.repeat(64)}`,
-          expectedRevisionId: null,
-          text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
-          remove: false,
-          reason: 'Unauthenticated initial provider create',
-          initialProviderApiKey: initialApiKey,
-        }),
-      })
-    );
-    expect(unauthRes.status).toBe(401);
-    const unauthBody = await unauthRes.text();
-    expect(unauthBody).not.toContain(initialApiKey);
-    expect(unauthBody).not.toContain(initialKeySha256);
+    const unauthObserved = await observeEmittedLogs(async () => {
+      const res = await boot.app.fetch(
+        new Request('http://localhost/api/app/operations/config.apply', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            requestId: unauthReqId,
+            key: providerKey,
+            targetGeneration: `sha256:${'a'.repeat(64)}`,
+            expectedRevisionId: null,
+            text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
+            remove: false,
+            reason: 'Unauthenticated initial provider create',
+            initialProviderApiKey: initialApiKey,
+          }),
+        })
+      );
+      return { status: res.status, body: await res.text() };
+    });
+    expect(unauthObserved.result.status).toBe(401);
+    expect(unauthObserved.result.body).not.toContain(initialApiKey);
+    expect(unauthObserved.result.body).not.toContain(initialKeySha256);
+    expect(unauthObserved.output).not.toContain(initialApiKey);
+    expect(unauthObserved.output).not.toContain(initialKeySha256);
     expect(countSideEffects(boot.dataRoot, 'prov_fresh_server', referenceId, unauthReqId)).toEqual({
       revisions: 0,
       heads: 0,
@@ -3050,20 +3115,30 @@ describe('Atomic initial provider creation with Vault API key', () => {
       decisions: 0,
     });
 
-    // Non-delegated server-admin bearer token must also be refused 403 by the supply entry class with zero effects.
+    // Non-delegated server-admin bearer token must also be refused 403 by the supply entry class with zero effects or log leaks.
     const bearerReqId = randomUUID();
-    await expect(
-      rawAdminTokenClient.operations['config.apply']({
-        requestId: bearerReqId,
-        key: providerKey,
-        targetGeneration: `sha256:${'a'.repeat(64)}`,
-        expectedRevisionId: null,
-        text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
-        remove: false,
-        reason: 'Raw server-admin token cannot publish provider supply',
-        initialProviderApiKey: initialApiKey,
-      })
-    ).rejects.toMatchObject({ status: 403 });
+    const bearerObserved = await observeEmittedLogs(async () => {
+      try {
+        await rawAdminTokenClient.operations['config.apply']({
+          requestId: bearerReqId,
+          key: providerKey,
+          targetGeneration: `sha256:${'a'.repeat(64)}`,
+          expectedRevisionId: null,
+          text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
+          remove: false,
+          reason: 'Raw server-admin token cannot publish provider supply',
+          initialProviderApiKey: initialApiKey,
+        });
+        return null;
+      } catch (error) {
+        return error;
+      }
+    });
+    expect(bearerObserved.result).toMatchObject({ status: 403 });
+    expect(JSON.stringify(bearerObserved.result)).not.toContain(initialApiKey);
+    expect(JSON.stringify(bearerObserved.result)).not.toContain(initialKeySha256);
+    expect(bearerObserved.output).not.toContain(initialApiKey);
+    expect(bearerObserved.output).not.toContain(initialKeySha256);
     expect(countSideEffects(boot.dataRoot, 'prov_fresh_server', referenceId, bearerReqId)).toEqual({
       revisions: 0,
       heads: 0,
@@ -3082,18 +3157,21 @@ describe('Atomic initial provider creation with Vault API key', () => {
     expect(beforeRead.providerKeyBinding).toBeUndefined();
 
     const createReqId = randomUUID();
-    const applied = ConfigApplyResponseSchema.parse(
-      await adminClient.operations['config.apply']({
-        requestId: createReqId,
-        key: providerKey,
-        targetGeneration: beforeRead.targetGeneration,
-        expectedRevisionId: null,
-        text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
-        remove: false,
-        reason: 'Add initial OpenAI provider with API key',
-        initialProviderApiKey: initialApiKey,
-      })
+    const appliedObserved = await observeEmittedLogs(async () =>
+      ConfigApplyResponseSchema.parse(
+        await adminClient.operations['config.apply']({
+          requestId: createReqId,
+          key: providerKey,
+          targetGeneration: beforeRead.targetGeneration,
+          expectedRevisionId: null,
+          text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
+          remove: false,
+          reason: 'Add initial OpenAI provider with API key',
+          initialProviderApiKey: initialApiKey,
+        })
+      )
     );
+    const applied = appliedObserved.result;
     expect(applied.replayed).toBe(false);
     expect(applied.removed).toBe(false);
     expect(applied.predecessorId).toBeNull();
@@ -3101,6 +3179,8 @@ describe('Atomic initial provider creation with Vault API key', () => {
     const appliedJson = JSON.stringify(applied);
     expect(appliedJson).not.toContain(initialApiKey);
     expect(appliedJson).not.toContain(initialKeySha256);
+    expect(appliedObserved.output).not.toContain(initialApiKey);
+    expect(appliedObserved.output).not.toContain(initialKeySha256);
 
     // Live runtime snapshot and authorized config.read reflect the saved Provider + non-secret v1 binding.
     const snapshot = boot.runtimeConfig.current();
@@ -3510,16 +3590,62 @@ describe('Atomic initial provider creation with Vault API key', () => {
       (await boot.client.operations['config.read']({ key: provKey })).currentRevisionId
     ).toBeNull();
 
-    // 6. Mid-transaction abort on vault_material rolls back config_revisions, heads, decision, Audit, vault_references, and receipt together.
+    // 6. Late receipt-stage abort fires ONLY after config_revisions, config_heads, config_provider_bodies,
+    //    permission_decisions, audit_events, vault_references, and vault_material v1 ALL wrote inside the
+    //    SAME Core SQLite transaction, rolling back every table together with zero secret escape in logs.
     const abortRefId = allocateEntityId('vault');
     const abortSecretRef = `vault://${abortRefId}`;
     const abortReqId = randomUUID();
+    const abortApiKey = `aborted-tx-secret-${randomUUID()}`;
+    const abortApiKeySha256 = createHash('sha256').update(abortApiKey).digest('hex');
+    const abortInput = {
+      requestId: abortReqId,
+      key: provKey,
+      targetGeneration: initialRead.targetGeneration,
+      expectedRevisionId: null,
+      text: vaultKeyProviderText('prov_atomic_conflict', 'Abort Atomic', abortSecretRef),
+      remove: false,
+      reason: 'Mid-tx abort must roll back all tables',
+      initialProviderApiKey: abortApiKey,
+    } as const;
     const triggerDb = new Database(coreDbPath(boot.dataRoot));
     try {
       triggerDb.exec(
         `CREATE TRIGGER fail_initial_provider_material
-         BEFORE INSERT ON vault_material
-         WHEN NEW.reference_id = '${abortRefId}'
+         BEFORE INSERT ON idempotency_requests
+         WHEN NEW.request_id = '${abortReqId}'
+           AND EXISTS (
+             SELECT 1
+             FROM config_revisions r
+             JOIN config_heads h
+               ON h.scope_kind = r.scope_kind
+              AND h.owner_id = r.owner_id
+              AND h.kind = r.kind
+              AND h.instance_id = r.instance_id
+              AND h.revision_id = r.revision_id
+             JOIN config_provider_bodies b
+               ON b.revision_id = r.revision_id
+             JOIN permission_decisions d
+               ON d.decision_id = r.decision_id
+             JOIN audit_events a
+               ON a.audit_event_id = r.audit_event_id
+             JOIN vault_references v
+               ON v.reference_id = '${abortRefId}'
+             JOIN vault_material vm
+               ON vm.reference_id = v.reference_id
+              AND vm.material_version = 1
+             WHERE r.scope_kind = 'server'
+               AND r.owner_id = 'server'
+               AND r.kind = 'provider'
+               AND r.instance_id = 'prov_atomic_conflict'
+               AND r.removed = 0
+               AND b.provider_id = 'prov_atomic_conflict'
+               AND b.secret_ref = '${abortSecretRef}'
+               AND a.request_id = '${abortReqId}'
+               AND a.action = 'config.apply'
+               AND v.status = 'active'
+               AND v.current_version = 1
+           )
          BEGIN
            SELECT RAISE(ABORT, 'simulated_initial_provider_material_abort');
          END;`
@@ -3528,18 +3654,22 @@ describe('Atomic initial provider creation with Vault API key', () => {
       triggerDb.close();
     }
 
-    await expect(
-      boot.client.operations['config.apply']({
-        requestId: abortReqId,
-        key: provKey,
-        targetGeneration: initialRead.targetGeneration,
-        expectedRevisionId: null,
-        text: vaultKeyProviderText('prov_atomic_conflict', 'Abort Atomic', abortSecretRef),
-        remove: false,
-        reason: 'Mid-tx abort must roll back all tables',
-        initialProviderApiKey: 'aborted-tx-secret',
-      })
-    ).rejects.toThrow();
+    const abortObserved = await observeEmittedLogs(async () => {
+      try {
+        await boot.client.operations['config.apply'](abortInput);
+        return null;
+      } catch (error) {
+        return {
+          status: (error as { status?: unknown }).status,
+          code: (error as { code?: unknown }).code,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    });
+    expect(abortObserved.result).toMatchObject({ status: 500 });
+    expect(abortObserved.entries.length).toBeGreaterThan(0);
+    expect(abortObserved.output).not.toContain(abortApiKey);
+    expect(abortObserved.output).not.toContain(abortApiKeySha256);
 
     const dropDb = new Database(coreDbPath(boot.dataRoot));
     try {
@@ -3560,19 +3690,33 @@ describe('Atomic initial provider creation with Vault API key', () => {
       }
     );
     expect(await canOpenServerKey(boot.vault, abortRefId)).toBe(false);
+    expect(
+      (await boot.client.operations['config.read']({ key: provKey })).currentRevisionId
+    ).toBeNull();
 
-    // Same request now commits cleanly once the abort trigger is gone, and a competing expectedRevisionId: null conflicts cleanly.
-    const committed = await boot.client.operations['config.apply']({
-      requestId: abortReqId,
-      key: provKey,
-      targetGeneration: initialRead.targetGeneration,
-      expectedRevisionId: null,
-      text: vaultKeyProviderText('prov_atomic_conflict', 'Committed Cleanly', abortSecretRef),
-      remove: false,
-      reason: 'Retry after rolled-back abort',
-      initialProviderApiKey: 'clean-after-abort-secret',
-    });
+    // With ONLY the receipt-stage trigger removed, the IDENTICAL request (exact same requestId,
+    // text, reason, and initialProviderApiKey) commits cleanly as a fresh non-replayed write.
+    const committed = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply'](abortInput)
+    );
     expect(committed.replayed).toBe(false);
+    expect(committed.removed).toBe(false);
+    expect(committed.predecessorId).toBeNull();
+    const afterRetryRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    expect(afterRetryRead.currentRevisionId).toBe(committed.revisionId);
+    expect(afterRetryRead.providerKeyBinding).toEqual({
+      secretRef: abortSecretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
+    const openedAfterRetry = await boot.vault.backend().resolve({
+      referenceId: abortRefId,
+      owner: { ownerScope: 'server' },
+    });
+    expect(vaultSecretMaterialToString(openedAfterRetry)).toBe(abortApiKey);
+    if (openedAfterRetry instanceof Uint8Array) openedAfterRetry.fill(0);
 
     const loserRefId = allocateEntityId('vault');
     const loserReqId = randomUUID();
