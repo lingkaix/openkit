@@ -93,6 +93,12 @@ function workerRequest(
     : null;
 }
 
+/** Only the current submission when the Agent cannot read the rest of the Thread. */
+export function workerMessage(turn: Turn): WorkerInput | null {
+  const request = workerRequest(turn, null);
+  return request && { ...request, outcomesDigest: null };
+}
+
 async function readOutcomes(
   scope: WorkspaceHistoryScope,
   target: StorageDbTarget<'workspace'>,

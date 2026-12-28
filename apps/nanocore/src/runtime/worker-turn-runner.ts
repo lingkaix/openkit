@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { StartWaitReason, TurnStartWait } from '@openkit/app-api-schemas';
 import {
   AGENT_CONNECTORS_FEATURE,
@@ -38,6 +39,7 @@ import {
   type FilesSettlement,
 } from '../files/workspace-collection.js';
 import type { TurnEnding } from '../history/history-turns.js';
+import { workspaceUserCaller } from '../history/thread-access.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { endTurn, startWorkerTurn } from '../history/work-history-writes.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
@@ -98,6 +100,7 @@ import {
   readWorkerInputIdentity,
   submittedInput,
   type WorkerInput,
+  workerMessage,
 } from '../turns/turn-commands.js';
 import type { SteerResult } from '../turns/turn-steer-operations.js';
 import type { WorkerHolderPlace } from '../vault/program-place.js';
@@ -3714,7 +3717,8 @@ export function createWorkerTurnRunner(deps: {
           queueEntryId: job.automationQueueEntryId ?? claim.queueEntryId,
         }
       );
-      if (permission.kind !== 'allowed' || ready || !('inputRef' in job)) return permission;
+      if (permission.kind !== 'allowed' || !('inputRef' in job)) return permission;
+      if (ready && !ready.workerInput.outcomesDigest) return permission;
       try {
         const reader = await readerOf(
           { dataRoot, runtimeConfig },
@@ -3733,11 +3737,48 @@ export function createWorkerTurnRunner(deps: {
             },
           }
         );
-        const scope = workspaceHistory(dataRoot, workspaceId, reader.caller);
+        // Earlier outcomes are protected Thread content, even after preparation.
+        if (ready) {
+          if (!reader.isOwnOpen)
+            return {
+              kind: 'refused',
+              refusal: {
+                code: 'workspace_access_denied',
+                message: 'The Worker can no longer read its earlier outcomes.',
+              },
+            };
+          return permission;
+        }
+        // A person may address an Agent without opening the Thread to it. The person's
+        // current rights authorize only this Turn's message, never a delivery or past outcome.
+        if (reader.caller.kind !== 'user')
+          throw new OperationError(
+            'recovery_required',
+            'Worker input needs a current reader.',
+            409
+          );
+        const caller = reader.isOwnOpen
+          ? reader.caller
+          : await workspaceUserCaller(
+              { dataRoot, runtimeConfig },
+              workspaceId,
+              reader.caller.userId
+            );
+        const scope = workspaceHistory(dataRoot, workspaceId, caller);
         const storedTurn = await getTurn(scope, turnId);
-        if (storedTurn.threadId !== threadId)
-          throw new OperationError('recovery_required', 'Worker Turn changed Thread.', 409);
-        const workerInput = await readWorkerInput(scope, storedTurn);
+        if (
+          storedTurn.threadId !== threadId ||
+          storedTurn.agentId !== job.storedTurn.agentId ||
+          !isDeepStrictEqual(storedTurn.triggerActor, job.storedTurn.triggerActor)
+        )
+          throw new OperationError(
+            'recovery_required',
+            'Worker Turn changed after admission.',
+            409
+          );
+        const workerInput = reader.isOwnOpen
+          ? await readWorkerInput(scope, storedTurn)
+          : workerMessage(storedTurn);
         if (
           !workerInput ||
           workerInput.itemId !== job.inputRef.inputId ||
