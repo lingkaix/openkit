@@ -1738,15 +1738,18 @@ describe('Administration', () => {
   });
 
   it('labels a policy configuration candidate as Policy, not Gateway', async () => {
+    const edit = {
+      proposed: { schemaVersion: 1 as const, statements: [] },
+      rationale: 'Require human review for one tool.',
+    };
     const policyPayload = {
       kind: 'administration-configuration-candidate',
       targetFamily: 'policy' as const,
       targetId: 'server',
       expectedRevision: CONFIG_REVISION,
-      changes: {
-        proposed: { schemaVersion: 1, statements: [] },
-        rationale: 'Require human review for one tool.',
-      },
+      reviewContextDigest: `sha256:${'b'.repeat(64)}`,
+      originalEdit: edit,
+      changes: edit,
       before: { schemaVersion: 1, statements: [] },
       after: { schemaVersion: 1, statements: [] },
       restartRequired: true,
@@ -1790,15 +1793,18 @@ describe('Administration', () => {
       message:
         'MCP Tool school-sis/delete_record has not been observed in Workspace ws_00000000-0000-7000-8000-000000000001; the statement applies when a Tool with this exact name is exposed.',
     };
+    const edit = {
+      proposed: { schemaVersion: 1 as const, statements: [] },
+      rationale: 'Prohibit one future tool.',
+    };
     const policyPayload = {
       kind: 'administration-configuration-candidate',
       targetFamily: 'policy' as const,
       targetId: 'server',
       expectedRevision: CONFIG_REVISION,
-      changes: {
-        proposed: { schemaVersion: 1, statements: [] },
-        rationale: 'Prohibit one future tool.',
-      },
+      reviewContextDigest: `sha256:${'c'.repeat(64)}`,
+      originalEdit: edit,
+      changes: edit,
       before: { schemaVersion: 1, statements: [] },
       after: { schemaVersion: 1, statements: [] },
       restartRequired: false,
@@ -1836,6 +1842,206 @@ describe('Administration', () => {
     const [ended, kept] = within(effect).getAllByRole('list');
     expect(ended).toHaveTextContent('Conversations that all members of a Workspace see');
     expect(kept).toHaveTextContent('Private conversations of a person');
+  });
+
+  it('keeps an rc.8-shaped Policy candidate readable with a plain pre-update notice and no Apply action', async () => {
+    const applyAdministrationConfiguration = vi.fn();
+    const warning = {
+      code: 'mcp_tool_unobserved' as const,
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      serverId: 'school-sis',
+      toolName: 'delete_record',
+      message:
+        'MCP Tool school-sis/delete_record has not been observed in Workspace ws_00000000-0000-7000-8000-000000000001; the statement applies when a Tool with this exact name is exposed.',
+    };
+    // rc.8 named a Goal delegation by its Plan. An unrelated change carried that statement along.
+    const olderDelegation = {
+      kind: 'delegation',
+      state: 'inactive',
+      purpose: 'goal-domain',
+      source: {
+        planVersionId: 'plan-from-rc8',
+        planDigest: `sha256:${'f'.repeat(64)}`,
+        approvalRequestId: '00000000-0000-4000-8000-000000000008',
+      },
+    };
+    const rc8Document = { schemaVersion: 1, statements: [olderDelegation] };
+    // Genuine v0.2.0-rc.8 candidate shape: omits reviewContextDigest and originalEdit.
+    const rc8PolicyPayload = {
+      kind: 'administration-configuration-candidate',
+      targetFamily: 'policy' as const,
+      targetId: 'server',
+      expectedRevision: CONFIG_REVISION,
+      changes: {
+        proposed: rc8Document,
+        rationale: 'Require approval before external calls.',
+      },
+      before: rc8Document,
+      after: rc8Document,
+      restartRequired: false,
+      command: 'administration.configuration.apply',
+      operation: 'update',
+      policyProposal: {
+        schemaVersion: 1,
+        proposer: { kind: 'human', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        rationale: 'Require approval before external calls.',
+        baseRevision: CONFIG_REVISION,
+        proposed: rc8Document,
+        validation: 'valid' as const,
+      },
+      warnings: [warning],
+      shippedDefaults: { kept: ['owner-direct'], ended: ['workspace-members', 'agent-initiated'] },
+    };
+    const client = makeClient(
+      { 'administration.configuration-apply': applyAdministrationConfiguration },
+      {
+        'artifact.read': vi.fn().mockResolvedValue({
+          ...CONFIG_ARTIFACT,
+          content: { format: 'json' as const, body: JSON.stringify(rc8PolicyPayload) },
+        }),
+        'thread.items': vi.fn().mockResolvedValue({ items: [CONFIG_ITEM] }),
+        'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
+      }
+    );
+    const { queryClient } = renderScreen(client);
+
+    expect(await screen.findByText('Prepared configuration change')).toBeInTheDocument();
+    expect(screen.getAllByText('Policy server').length).toBeGreaterThan(0);
+    expect(screen.getByText(`Base revision ${CONFIG_REVISION}`)).toBeInTheDocument();
+    expect(screen.getByText(warning.message)).toBeInTheDocument();
+    expect(screen.getAllByText(/plan-from-rc8/)).toHaveLength(2);
+    expect(
+      screen.getByText(
+        'This Policy change was prepared before the update and can no longer be applied. Prepare the change again.'
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Ready for review')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review configuration' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Apply configuration' })).not.toBeInTheDocument();
+    expect(applyAdministrationConfiguration).not.toHaveBeenCalled();
+
+    // Access stays as decided by Core: a refresh denial hides retained older candidate facts too.
+    const queryKey = ['settings', 'administration', 'thread', QUICK_CHAT.id, ADMIN_THREAD.id];
+    vi.mocked(client.operations['thread.read']).mockRejectedValue(
+      new ApiCallError(403, 'private-parent-denied')
+    );
+    await act(() => queryClient.invalidateQueries({ queryKey, exact: true }));
+    await waitFor(() => expect(screen.queryAllByText('Policy server')).toHaveLength(0));
+    expect(
+      screen.queryByText(
+        'This Policy change was prepared before the update and can no longer be applied. Prepare the change again.'
+      )
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps the true recorded result for an rc.8-shaped Policy candidate that was already applied', async () => {
+    const rc8PolicyPayload = {
+      kind: 'administration-configuration-candidate',
+      targetFamily: 'policy' as const,
+      targetId: 'server',
+      expectedRevision: CONFIG_REVISION,
+      changes: {
+        proposed: { schemaVersion: 1, statements: [] },
+        rationale: 'Already applied before RC9.',
+      },
+      before: { schemaVersion: 1, statements: [] },
+      after: { schemaVersion: 1, statements: [] },
+      restartRequired: false,
+      command: 'administration.configuration.apply',
+      operation: 'update',
+      policyProposal: {
+        schemaVersion: 1,
+        proposer: { kind: 'human', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        rationale: 'Already applied before RC9.',
+        baseRevision: CONFIG_REVISION,
+        proposed: { schemaVersion: 1, statements: [] },
+        validation: 'valid' as const,
+      },
+    };
+    const appliedOutcome = {
+      candidate: CONFIG_CANDIDATE,
+      persisted: true,
+      reload: 'applied' as const,
+      restartRequired: false,
+      revision: `sha256:${'d'.repeat(64)}`,
+    };
+    const client = makeClient(
+      {},
+      {
+        'artifact.read': vi.fn().mockImplementation(async ({ artifactId }) =>
+          artifactId === CONFIG_CANDIDATE.artifactId
+            ? {
+                ...CONFIG_ARTIFACT,
+                content: { format: 'json' as const, body: JSON.stringify(rc8PolicyPayload) },
+              }
+            : {
+                ...CONFIG_OUTCOME_ARTIFACT,
+                content: { format: 'json' as const, body: JSON.stringify(appliedOutcome) },
+              }
+        ),
+        'thread.items': vi.fn().mockResolvedValue({ items: [CONFIG_ITEM, CONFIG_OUTCOME_ITEM] }),
+        'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
+      }
+    );
+    renderScreen(client);
+
+    expect(await screen.findByText('Prepared configuration change')).toBeInTheDocument();
+    expect(screen.getByText('Applied')).toBeInTheDocument();
+    expect(screen.getAllByText('Policy server').length).toBeGreaterThan(0);
+    expect(screen.getByText('Configuration write persisted')).toBeInTheDocument();
+    expect(screen.getByText(`Revision ${appliedOutcome.revision}`)).toBeInTheDocument();
+    expect(screen.getByText('Reload applied')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review configuration' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Apply configuration' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        'This Policy change was prepared before the update and can no longer be applied. Prepare the change again.'
+      )
+    ).not.toBeInTheDocument();
+  });
+
+  it('refuses a malformed current Policy candidate with only one of reviewContextDigest or originalEdit', async () => {
+    const malformedPayload = {
+      kind: 'administration-configuration-candidate',
+      targetFamily: 'policy' as const,
+      targetId: 'server',
+      expectedRevision: CONFIG_REVISION,
+      reviewContextDigest: `sha256:${'e'.repeat(64)}`,
+      changes: {
+        proposed: { schemaVersion: 1, statements: [] },
+        rationale: 'Missing originalEdit should not downgrade to pre-update display.',
+      },
+      before: { schemaVersion: 1, statements: [] },
+      after: { schemaVersion: 1, statements: [] },
+      restartRequired: false,
+      command: 'administration.configuration.apply',
+      operation: 'update',
+      policyProposal: {
+        schemaVersion: 1,
+        proposer: { kind: 'human', id: 'usr_00000000-0000-7000-8000-000000000001' },
+        rationale: 'Missing originalEdit should not downgrade to pre-update display.',
+        baseRevision: CONFIG_REVISION,
+        proposed: { schemaVersion: 1, statements: [] },
+        validation: 'valid' as const,
+      },
+    };
+    const readArtifact = vi.fn().mockResolvedValue({
+      ...CONFIG_ARTIFACT,
+      content: { format: 'json' as const, body: JSON.stringify(malformedPayload) },
+    });
+    const client = makeClient(
+      {},
+      {
+        'artifact.read': readArtifact,
+        'thread.items': vi.fn().mockResolvedValue({ items: [CONFIG_ITEM] }),
+        'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
+      }
+    );
+    renderScreen(client);
+
+    await waitFor(() => expect(readArtifact).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('Prepared configuration change')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review configuration' })).not.toBeInTheDocument();
   });
 
   it('applies the exact private Thread candidate after human review', async () => {
