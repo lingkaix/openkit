@@ -10,6 +10,10 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  WorkspaceDataSourcesConfigV2Schema,
+  WorkspaceSettingsConfigV2Schema,
+} from '@openkit/config-schema';
 import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -21,6 +25,12 @@ import {
   scopeAuthorityFailure,
   withScopeAdmissionReadiness,
 } from '../bootstrap/readiness.js';
+import {
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
@@ -65,6 +75,7 @@ import { runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { applyMigrations, stageNewWorkspaceGeneration } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
+import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -125,13 +136,15 @@ async function withPhysicalBlocker(
   }
 }
 
-function createTestRoot(): {
+function createTestRoot(options?: { readonly seedLegacyConfigTemplates?: boolean }): {
   readonly dataRoot: string;
   readonly seedUser: (userId: string, email: string) => void;
 } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-lifecycle-'));
   tempRoots.push(dataRoot);
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, {
+    seedLegacyConfigTemplates: options?.seedLegacyConfigTemplates ?? false,
+  });
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   core.sqlite.close();
@@ -415,7 +428,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
   });
 
   it('keeps an unpublished candidate that Core cannot check, closes only that Workspace, and publishes it once readable', async () => {
-    const { dataRoot, seedUser } = createTestRoot();
+    const { dataRoot, seedUser } = createTestRoot({ seedLegacyConfigTemplates: true });
     const healthyUser = allocateEntityId('usr');
     const unreadableDbUser = allocateEntityId('usr');
     const unreadableCfgUser = allocateEntityId('usr');
@@ -577,7 +590,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
   });
 
   it('keeps an unverifiable candidate across next sign-in and repeated workspace.create, leaves other Workspaces usable, and publishes once readable', async () => {
-    const { dataRoot, seedUser } = createTestRoot();
+    const { dataRoot, seedUser } = createTestRoot({ seedLegacyConfigTemplates: true });
     const personalUser = allocateEntityId('usr');
     const repeatUser = allocateEntityId('usr');
     const lateUser = allocateEntityId('usr');
@@ -1634,10 +1647,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     // Manually plant a valid-looking general DB on disk under the personal reservation and prove activate + recovery both refuse it.
     ensureWorkspaceLayout(dataRoot, personalRes.value.workspaceId);
-    writeFileSync(
-      join(dataRoot, 'workspaces', personalRes.value.workspaceId, 'config', 'workspace.jsonc'),
-      `${JSON.stringify({ schemaVersion: 1, workspace: { name: 'SpoofedGeneral' } }, null, 2)}\n`
-    );
     const spoofedPersonalGenPath = workspaceGenerationPath(
       join(dataRoot, 'workspaces', personalRes.value.workspaceId),
       personalRes.value.workspaceId,
@@ -1652,6 +1661,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           JSON.stringify(
             writeRetainedV1({
               id: personalRes.value.workspaceId,
+              name: 'SpoofedGeneral',
               kind: 'general',
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -1668,6 +1678,53 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           nowIso,
           nowIso
         );
+        const wsSql: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            wsTx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            wsTx.all<T>(sql, ...params),
+          run: (sql: string, ...params: unknown[]) => ({
+            changes: wsTx.run(sql, ...params).changes,
+          }),
+        };
+        const seedAuditId = allocateEntityId('aud');
+        initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: personalRes.value.workspaceId,
+            kind: 'workspace.settings',
+            instanceId: 'default',
+          },
+          origin: 'shipped-defaults',
+          document: WorkspaceSettingsConfigV2Schema.parse({
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          }),
+          auditEventId: seedAuditId,
+          publishedAt: nowIso,
+          targetGeneration: 'gen_1',
+        });
+        initializeConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: personalRes.value.workspaceId,
+            kind: 'workspace.data-sources',
+            instanceId: 'default',
+          },
+          origin: 'shipped-defaults',
+          document: WorkspaceDataSourcesConfigV2Schema.parse({
+            schemaVersion: 2,
+            sources: [],
+          }),
+          auditEventId: seedAuditId,
+          publishedAt: nowIso,
+          targetGeneration: 'gen_1',
+        });
+        const seededIdentity = readWorkspaceIdentityInTx(wsTx, personalRes.value.workspaceId);
+        expect(seededIdentity?.name).toBe('SpoofedGeneral');
+        expect(seededIdentity?.settingsHead).not.toBeNull();
         const policyScope = {
           kind: 'workspace' as const,
           workspaceId: personalRes.value.workspaceId,
@@ -1691,7 +1748,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           bindPersonalForUserId: userA,
         },
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      code: 'conflict',
+      status: 409,
+      storageCheck: 'workspace-activate-kind-mismatch',
+    });
 
     await recoverRestoringWorkspaces(dataRoot);
     const afterBadPersonalRecover = await readCoreWorkspaceRegistryOffMain(dataRoot, {
@@ -1756,10 +1817,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
 
     // Plant a crafted personal DB on disk for generalRes -> lifecycleActivate refuses, recoverRestoringWorkspaces takes W3 Deleted.
     ensureWorkspaceLayout(dataRoot, generalRes.value.workspaceId);
-    writeFileSync(
-      join(dataRoot, 'workspaces', generalRes.value.workspaceId, 'config', 'workspace.jsonc'),
-      `${JSON.stringify({ schemaVersion: 1, workspace: { name: 'SpoofedPersonal' } }, null, 2)}\n`
-    );
     const spoofedGeneralGenPath = workspaceGenerationPath(
       join(dataRoot, 'workspaces', generalRes.value.workspaceId),
       generalRes.value.workspaceId,
@@ -1774,6 +1831,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           JSON.stringify(
             writeRetainedV1({
               id: generalRes.value.workspaceId,
+              name: 'SpoofedPersonal',
               kind: 'personal',
               createdAt: nowIso,
               updatedAt: nowIso,
@@ -1790,6 +1848,53 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           nowIso,
           nowIso
         );
+        const wsSql: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            wsTx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            wsTx.all<T>(sql, ...params),
+          run: (sql: string, ...params: unknown[]) => ({
+            changes: wsTx.run(sql, ...params).changes,
+          }),
+        };
+        const seedAuditId = allocateEntityId('aud');
+        initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: generalRes.value.workspaceId,
+            kind: 'workspace.settings',
+            instanceId: 'default',
+          },
+          origin: 'shipped-defaults',
+          document: WorkspaceSettingsConfigV2Schema.parse({
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          }),
+          auditEventId: seedAuditId,
+          publishedAt: nowIso,
+          targetGeneration: 'gen_1',
+        });
+        initializeConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: generalRes.value.workspaceId,
+            kind: 'workspace.data-sources',
+            instanceId: 'default',
+          },
+          origin: 'shipped-defaults',
+          document: WorkspaceDataSourcesConfigV2Schema.parse({
+            schemaVersion: 2,
+            sources: [],
+          }),
+          auditEventId: seedAuditId,
+          publishedAt: nowIso,
+          targetGeneration: 'gen_1',
+        });
+        const seededIdentity = readWorkspaceIdentityInTx(wsTx, generalRes.value.workspaceId);
+        expect(seededIdentity?.name).toBe('SpoofedPersonal');
+        expect(seededIdentity?.settingsHead).not.toBeNull();
         const policyScope = {
           kind: 'workspace' as const,
           workspaceId: generalRes.value.workspaceId,
@@ -1811,7 +1916,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           expectedRegistryRevision: generalRes.value.registryRevision,
         },
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      code: 'conflict',
+      status: 409,
+      storageCheck: 'workspace-activate-kind-mismatch',
+    });
     const wrong = candidateFiles(dataRoot, generalRes.value.workspaceId);
     expect(present(wrong)).toEqual([spoofedGeneralGenPath]);
     await recoverRestoringWorkspaces(dataRoot);
