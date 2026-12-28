@@ -21,7 +21,7 @@ import {
   createVaultProviderCredentialResolver,
 } from '../providers/vault-credential-resolver.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { gateway, leaf, model, profile } from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { vaultCredentialWriterOf } from '../vault/vault-native-codecs.js';
@@ -398,7 +398,12 @@ async function createKeyHandoverHarness(baseUrl: string, routes = [leaf('primary
     llmGatewayDispatcher: dispatcher,
   });
 
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  const caller = {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
   const actor = { kind: 'user' as const, id: userId };
   const owner = { kind: 'workspace' as const, workspaceId };
 

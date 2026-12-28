@@ -72,7 +72,7 @@ import {
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
@@ -3848,11 +3848,13 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         kind: 'user' as const,
         userId: memberId,
         isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
       };
       const peerCaller = {
         kind: 'user' as const,
         userId: peerId,
         isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
       };
       const outsiderCaller = {
         kind: 'user' as const,
@@ -4288,7 +4290,12 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       const rows = await attention({
         workspaceId: fixture.workspaceId,
         context: {
-          caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
+          caller: {
+            kind: 'user',
+            userId: memberId,
+            isDeploymentAdministrator: false,
+            closed: EMPTY_CLOSED_THREADS,
+          },
         } as never,
       });
       for (const row of rows) {
@@ -4322,7 +4329,12 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       const rowsAfter = await attention({
         workspaceId: fixture.workspaceId,
         context: {
-          caller: { kind: 'user', userId: memberId, isDeploymentAdministrator: false },
+          caller: {
+            kind: 'user',
+            userId: memberId,
+            isDeploymentAdministrator: false,
+            closed: EMPTY_CLOSED_THREADS,
+          },
         } as never,
       });
       expect(rowsAfter.some((row) => row.id === `execution-attempt:${attemptId}`)).toBe(false);
