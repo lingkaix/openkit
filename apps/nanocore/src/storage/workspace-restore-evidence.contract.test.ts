@@ -24,6 +24,7 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
@@ -46,6 +47,7 @@ import {
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { fileWorkerVerifyWorkspaceBackup, shutdownFileWorker } from './file-worker-client.js';
@@ -56,7 +58,7 @@ import {
   workspaceLiveDir,
 } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import {
   createScopedPolicyRestoreFixture,
@@ -122,10 +124,23 @@ async function createRestoreFixture() {
       )
       .run(id, name, email);
   }
+  controlStoreFor(core.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
   core.sqlite.close();
 
-  const caller1 = { kind: 'user' as const, userId: admin1, isDeploymentAdministrator: true };
-  const caller2 = { kind: 'user' as const, userId: admin2, isDeploymentAdministrator: true };
+  const caller1 = {
+    kind: 'user' as const,
+    userId: admin1,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const caller2 = {
+    kind: 'user' as const,
+    userId: admin2,
+    isDeploymentAdministrator: true,
+    closed: EMPTY_CLOSED_THREADS,
+  };
 
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
     caller: caller1,
