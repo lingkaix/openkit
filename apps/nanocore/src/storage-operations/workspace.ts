@@ -109,13 +109,14 @@ import {
   readActiveCompiledPolicyInTx,
 } from '../policy/policy-revision-kind.js';
 import {
-  findPolicyRevisionByRequestKeyInTx,
   narrowPolicyOnRestoreInTx,
   type PolicyRestoreLoss,
   type PolicyRestorePlan,
   planPolicyRestoreNarrowing,
   readPolicyHeadIdInTx,
   readPolicyRevisionInTx,
+  verifyPolicyRestoreProofInTx,
+  workspacePolicyRestoreRequestKey,
 } from '../policy/policy-revision-sql.js';
 import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
@@ -1678,14 +1679,6 @@ export function workspaceRestoreServerPolicyNarrowingDigest(
   return `sha256:${sha256CanonicalJson({ loss, plan })}`;
 }
 
-function workspacePolicyRestoreRequestKey(
-  workspaceId: string,
-  requestedBy: string,
-  requestId: string
-): string {
-  return `policy.restore:workspace:${workspaceId}:${requestedBy}:${requestId}`;
-}
-
 export const workspaceRestoreCommand = ({
   workspaceId,
   backupId,
@@ -2072,55 +2065,34 @@ function readRestoreProof(
       closed.serverPolicyNarrowing.expectedHeadRevisionId !== w7.serverPolicyHeadRevisionId
     )
       uncertainRestore('publication-policy-binding');
-    const expectedRequestKey = workspacePolicyRestoreRequestKey(
-      workspaceId,
-      w7.actor.id,
-      w7.requestId
-    );
-    // Verify historical Policy proof via policy_revisions without requiring it to remain today's head.
-    const predecessor = readPolicyRevisionInTx(
-      tx,
-      { kind: 'server' },
-      closed.serverPolicyHeadRevisionId
-    );
-    if (!predecessor) uncertainRestore('publication-policy-predecessor');
-    const byKey = findPolicyRevisionByRequestKeyInTx(tx, { kind: 'server' }, expectedRequestKey);
-    if (closed.serverPolicyNarrowing.outcome === 'narrowed') {
-      const narrowed = closed.serverPolicyNarrowing;
-      if (narrowed.requestKey !== expectedRequestKey)
-        uncertainRestore('publication-policy-request-key');
-      const byId = readPolicyRevisionInTx(tx, { kind: 'server' }, narrowed.successorRevisionId);
+    const narrowing = closed.serverPolicyNarrowing;
+    // Verify historical Policy proof via C's typed owner without checking policy_heads.
+    verifyPolicyRestoreProofInTx(tx, {
+      restore: {
+        kind: 'workspace',
+        workspaceId,
+        generation: closed.toGeneration,
+        requestedBy: w7.actor.id,
+        requestId: w7.requestId,
+      },
+      expectedHeadRevisionId: closed.serverPolicyHeadRevisionId,
+      successorRevisionId: narrowing.outcome === 'narrowed' ? narrowing.successorRevisionId : null,
+      originalInputHash: narrowing.outcome === 'narrowed' ? narrowing.originalInputHash : null,
+    });
+    if (narrowing.outcome === 'narrowed') {
+      const expectedRequestKey = workspacePolicyRestoreRequestKey(
+        workspaceId,
+        w7.actor.id,
+        w7.requestId
+      );
+      const byId = readPolicyRevisionInTx(tx, { kind: 'server' }, narrowing.successorRevisionId);
       if (
         !byId ||
-        !byKey ||
-        byId.revisionId !== byKey.revisionId ||
-        byId.origin !== 'restore-authority-narrowing' ||
-        byId.predecessorRevisionId !== narrowed.expectedHeadRevisionId ||
-        byId.auditEventId !== narrowed.auditEventId ||
-        byId.restore?.requestKey !== narrowed.requestKey ||
-        byId.restore?.originalInputHash !== narrowed.originalInputHash ||
-        byId.restore?.decidingActor.responsibleUserId !== w7.actor.id
+        narrowing.requestKey !== expectedRequestKey ||
+        byId.auditEventId !== narrowing.auditEventId ||
+        byId.restore?.requestKey !== narrowing.requestKey
       )
         uncertainRestore('publication-policy-successor');
-      const auditRow = tx.get<{
-        readonly resource: string | null;
-        readonly resource_revision: number | null;
-        readonly request_id: string | null;
-      }>(
-        `SELECT resource, resource_revision, request_id
-         FROM audit_events
-         WHERE audit_event_id = ?`,
-        narrowed.auditEventId
-      );
-      if (
-        !auditRow ||
-        auditRow.resource !== `workspace:${workspaceId}` ||
-        auditRow.resource_revision !== closed.toGeneration ||
-        auditRow.request_id !== w7.requestId
-      )
-        uncertainRestore('publication-policy-audit');
-    } else if (byKey !== null) {
-      uncertainRestore('publication-policy-orphan');
     }
   }
   // A pruned receipt is ordinary only after its required lifetime. Expiry never erases the originals.

@@ -2342,4 +2342,209 @@ describe('SUP-RESTORE-HEAD-BINDING-1228 (7604f8d1, 0b7a1991, 58dc0f84)', () => {
     rewriteIntent(w7Key, missingHeadW7);
     await expect(readLookup()).rejects.toMatchObject({ code: 'recovery_required' });
   });
+
+  it('refuses an Audit-only orphan on a proved no-op restore while keeping a separate valid attempt by the same requester with a different requestId valid (8c578688)', async () => {
+    const fx = await createConvertedFixture('NoOp Audit Orphan Harbor');
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+
+    // 1. Proved no-op damaged restore (empty Server Policy -> 0 removals, outcome: 'no_op').
+    const head1 = readServerHeadId(fx.dataRoot);
+    const gen1Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    writeFileSync(gen1Path, 'corrupt-noop-attempt-1', 'utf8');
+    const dmgProbe1 = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const damageDigest1 = dmgProbe1.coverage.liveDamage.damageDigest!;
+    const dmgPreview1 = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest1,
+    });
+    expect(dmgPreview1.canRestore).toBe(true);
+    expect(dmgPreview1.resets.authorityNarrowing?.removedServerPolicyStatements).toEqual([]);
+
+    const reqId1 = randomUUID();
+    const attempt1 = await restoreWorkspaceWithChoice(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      requestId: reqId1,
+      acceptDamagedState: damageDigest1,
+      confirmedChoice: dmgPreview1.canonicalChoice!,
+    });
+    expect(attempt1.report.disposition).toBe('restored');
+
+    // Verify attempt 1 recorded outcome: 'no_op' with expectedHeadRevisionId === head1.
+    const lookup1Before = await getCoreStorageClient(fx.dataRoot).read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreOriginalLookup,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        query: {
+          workspaceId: fx.workspaceId,
+          restoreOriginalKey: attempt1.attemptKey.restoreOriginalKey,
+          w7Revision: attempt1.attemptKey.w7Revision,
+        },
+      }
+    );
+    expect(lookup1Before.w1?.serverPolicyNarrowing).toEqual({
+      outcome: 'no_op',
+      expectedHeadRevisionId: head1,
+    });
+
+    // 2. Archive and complete a SECOND valid attempt by the SAME requester with a DIFFERENT requestId (narrowed).
+    await fx.archiveNow();
+    await shutdownAllCoreStorageClients({ drain: true });
+    const head2 = publishServerPolicyDocument(
+      fx.dataRoot,
+      fx.adminId,
+      makeIsolatedFiniteAllowDoc(fx.workspaceId, fx.adminId, 'ws-second-attempt-allow')
+    );
+    const gen2Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      2
+    );
+    writeFileSync(gen2Path, 'corrupt-attempt-2', 'utf8');
+    const dmgProbe2 = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    const damageDigest2 = dmgProbe2.coverage.liveDamage.damageDigest!;
+    const dmgPreview2 = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest2,
+    });
+    expect(dmgPreview2.canRestore).toBe(true);
+
+    const reqId2 = randomUUID();
+    expect(reqId2).not.toBe(reqId1);
+    const attempt2 = await restoreWorkspaceWithChoice(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      requestId: reqId2,
+      acceptDamagedState: damageDigest2,
+      confirmedChoice: dmgPreview2.canonicalChoice!,
+    });
+    expect(attempt2.report.disposition).toBe('restored');
+    const narrowedHead2 = readServerHeadId(fx.dataRoot);
+    expect(narrowedHead2).not.toBe(head2);
+
+    // Both attempt 1 (no-op) and attempt 2 (narrowed, same requester, different requestId) verify cleanly!
+    const client = getCoreStorageClient(fx.dataRoot);
+    const replay1Ok = await client.read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreReceiptRead,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        query: {
+          workspaceId: fx.workspaceId,
+          backupId,
+          acknowledgeLostSafety: true,
+          acceptDamagedState: damageDigest1,
+          confirmedChoice: dmgPreview1.canonicalChoice!,
+          requestId: reqId1,
+        },
+      }
+    );
+    expect(replay1Ok.status).toBe('match');
+    const replay2Ok = await client.read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreReceiptRead,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        query: {
+          workspaceId: fx.workspaceId,
+          backupId,
+          acknowledgeLostSafety: true,
+          acceptDamagedState: damageDigest2,
+          confirmedChoice: dmgPreview2.canonicalChoice!,
+          requestId: reqId2,
+        },
+      }
+    );
+    expect(replay2Ok.status).toBe('match');
+
+    // 3. Insert an Audit-only orphan (policy.restore-authority-narrowing Audit with NO policy_revisions row) for attempt 1 (no_op).
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const coreDb = new Database(coreDbPath(fx.dataRoot));
+      try {
+        controlStoreFor(coreDb).write((tx) => {
+          appendAuditEvent(
+            tx,
+            prepareAuditEvent({
+              actor: { kind: 'system', id: 'openkit-restore', responsibleUserId: fx.adminId },
+              subject: { kind: 'user', id: fx.adminId },
+              category: 'system',
+              action: 'policy.restore-authority-narrowing',
+              outcome: 'succeeded',
+              now: new Date('2026-12-28T12:40:00.000Z'),
+              resource: `workspace:${fx.workspaceId}`,
+              resourceRevision: 2,
+              requestId: reqId1,
+              permissionDecisionId: null,
+              summary: 'Orphan Audit-only narrowing event for proved no-op restore.',
+            })
+          );
+        });
+      } finally {
+        coreDb.close();
+      }
+    }
+
+    // Attempt 1 (no_op) now refuses with 409 recovery_required due to the Audit-only orphan!
+    await expect(
+      getCoreStorageClient(fx.dataRoot).read(
+        coreTarget(fx.dataRoot),
+        workspaceStorageOperations.ops.restoreReceiptRead,
+        {
+          caller: fx.caller,
+          actor: fx.restore.actor,
+          query: {
+            workspaceId: fx.workspaceId,
+            backupId,
+            acknowledgeLostSafety: true,
+            acceptDamagedState: damageDigest1,
+            confirmedChoice: dmgPreview1.canonicalChoice!,
+            requestId: reqId1,
+          },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // Attempt 2 (same requester, different requestId) STILL succeeds independently!
+    const replay2StillOk = await getCoreStorageClient(fx.dataRoot).read(
+      coreTarget(fx.dataRoot),
+      workspaceStorageOperations.ops.restoreReceiptRead,
+      {
+        caller: fx.caller,
+        actor: fx.restore.actor,
+        query: {
+          workspaceId: fx.workspaceId,
+          backupId,
+          acknowledgeLostSafety: true,
+          acceptDamagedState: damageDigest2,
+          confirmedChoice: dmgPreview2.canonicalChoice!,
+          requestId: reqId2,
+        },
+      }
+    );
+    expect(replay2StillOk.status).toBe('match');
+  });
 });
