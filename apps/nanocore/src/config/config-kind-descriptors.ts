@@ -381,7 +381,11 @@ export const gatewayKindDescriptor: ConfigKindDescriptor<'gateway', GatewayConfi
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    const doc = { ...parsed.data };
+    if (doc.providerAccessShapes && doc.providerAccessShapes.length === 0) {
+      delete doc.providerAccessShapes;
+    }
+    return { document: doc, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('gateway', 1, doc),
@@ -829,7 +833,11 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    const doc = { ...parsed.data };
+    if (doc.modelMetadata && Object.keys(doc.modelMetadata).length === 0) {
+      delete doc.modelMetadata;
+    }
+    return { document: doc, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('provider', 2, doc),
@@ -1442,7 +1450,11 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    const doc = { ...parsed.data };
+    if (doc.profiles && doc.profiles.length === 0) delete doc.profiles;
+    if (doc.skills && doc.skills.length === 0) delete doc.skills;
+    if (doc.mcp && doc.mcp.length === 0) delete doc.mcp;
+    return { document: doc, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('agent', 2, doc),
@@ -1778,7 +1790,13 @@ export const workspaceSettingsKindDescriptor: ConfigKindDescriptor<
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    const doc = { ...parsed.data };
+    if (doc.assistant?.resources && doc.assistant.resources.skillIds.length === 0) {
+      const assistant = { ...doc.assistant };
+      delete assistant.resources;
+      doc.assistant = assistant;
+    }
+    return { document: doc, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('workspace.settings', 2, doc),

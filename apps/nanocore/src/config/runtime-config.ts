@@ -80,6 +80,7 @@ import {
   loadBootConfig,
   type ResolvedBootConfig,
 } from './boot-config.js';
+import { type CommittedConfigRevisionRef, configEntityRefKey } from './config-spine-contract.js';
 import { parseJsoncObject } from './jsonc.js';
 import { BootConfigError, type CoreMode, resolveMode } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
@@ -134,6 +135,96 @@ interface RuntimeConfigSnapshotConstructionInput {
   workspaceDataSourceCatalogs: LoadedWorkspaceDataSourceCatalog[];
   workspaceMcpServerCatalogs: LoadedWorkspaceMcpServerCatalog[];
   diagnostics: RuntimeConfigDiagnostic[];
+  /** Active S2 SQLite standing configuration revision refs carried by this immutable snapshot. */
+  committedConfigRefs?: ReadonlyMap<string, CommittedConfigRevisionRef> | undefined;
+}
+
+export { type CommittedConfigRevisionRef, configEntityRefKey };
+
+/**
+ * Selects ONLY the exact committed S2 standing configuration references actually used to admit
+ * one Worker Turn (S2 §4.8). Never blanket-pins all heads, omits unused providers/agents/scopes,
+ * and preserves empty applicable sets when no committed S2 revisions apply.
+ */
+export function selectAdmittedTurnConfigRefs(
+  snapshot: RuntimeConfigSnapshot,
+  selected: {
+    readonly workspaceId: string;
+    readonly userId: string;
+    readonly agentId: string;
+    readonly providerIds: readonly string[];
+    readonly usesModelPresets: boolean;
+    readonly usesModelCatalog: boolean;
+    readonly usesSupplyCatalog: boolean;
+    readonly usesWorkspaceDataSources: boolean;
+  }
+): readonly CommittedConfigRevisionRef[] {
+  if (snapshot.committedConfigRefs.size === 0) return [];
+  const candidateKeys: ConfigEntityKey[] = [
+    { scopeKind: 'server', ownerId: 'server', kind: 'server.runtime', instanceId: 'default' },
+    { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+    { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: selected.agentId },
+    {
+      scopeKind: 'workspace',
+      ownerId: selected.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    },
+    {
+      scopeKind: 'user',
+      ownerId: selected.userId,
+      kind: 'user.preferences',
+      instanceId: 'default',
+    },
+  ];
+  if (selected.usesModelPresets) {
+    candidateKeys.push({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'model-presets',
+      instanceId: 'default',
+    });
+  }
+  if (selected.usesModelCatalog) {
+    candidateKeys.push({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'model-catalog',
+      instanceId: 'default',
+    });
+  }
+  for (const providerId of new Set(selected.providerIds)) {
+    candidateKeys.push({
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: providerId,
+    });
+  }
+  if (selected.usesWorkspaceDataSources) {
+    candidateKeys.push({
+      scopeKind: 'workspace',
+      ownerId: selected.workspaceId,
+      kind: 'workspace.data-sources',
+      instanceId: 'default',
+    });
+  }
+  if (selected.usesSupplyCatalog) {
+    candidateKeys.push({
+      scopeKind: 'workspace',
+      ownerId: selected.workspaceId,
+      kind: 'supply.catalog',
+      instanceId: 'default',
+    });
+  }
+  const refs: CommittedConfigRevisionRef[] = [];
+  for (const key of candidateKeys) {
+    const ref = snapshot.committedConfigRefs.get(configEntityRefKey(key));
+    if (ref) refs.push(ref);
+  }
+  return refs.sort((left, right) =>
+    compareCodeUnits(configEntityRefKey(left.key), configEntityRefKey(right.key))
+  );
 }
 
 /**
@@ -251,6 +342,8 @@ export interface RuntimeConfigSnapshot {
   workspaceMcpServerCatalogs: LoadedWorkspaceMcpServerCatalog[];
   /** Runtime config diagnostics. */
   diagnostics: RuntimeConfigDiagnostic[];
+  /** Active S2 SQLite standing configuration revision refs carried by this immutable snapshot. */
+  readonly committedConfigRefs: ReadonlyMap<string, CommittedConfigRevisionRef>;
 }
 
 /**
@@ -353,7 +446,8 @@ export interface RuntimeConfigManager {
   publishCommittedConfigRevision(
     key: ConfigEntityKey,
     document: unknown | null,
-    removed: boolean
+    removed: boolean,
+    meta?: { readonly revisionId: string; readonly documentDigest: string } | undefined
   ): void;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
@@ -1176,10 +1270,20 @@ export function createRuntimeConfigManager(
         channels,
       });
     },
-    publishCommittedConfigRevision: (key, document, removed) => {
+    publishCommittedConfigRevision: (key, document, removed, meta) => {
       s2ConfigActive = true;
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
+      const nextRefs = new Map(current.committedConfigRefs);
+      if (removed) {
+        nextRefs.delete(configEntityRefKey(key));
+      } else if (meta) {
+        nextRefs.set(configEntityRefKey(key), {
+          key,
+          revisionId: meta.revisionId,
+          documentDigest: meta.documentDigest,
+        });
+      }
       if (key.kind === 'server.runtime' && !removed && document) {
         const sr = document as ServerRuntimeConfigV1;
         const nextOpenKitConfig: OpenKitConfig = {
@@ -1213,6 +1317,7 @@ export function createRuntimeConfigManager(
             version: current.version + 1,
             loadedAt: now,
             openKitConfig: nextOpenKitConfig,
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1226,6 +1331,7 @@ export function createRuntimeConfigManager(
             version: current.version + 1,
             loadedAt: now,
             gatewayConfig: document as GatewayConfig,
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1239,6 +1345,7 @@ export function createRuntimeConfigManager(
             version: current.version + 1,
             loadedAt: now,
             modelPresets: document as ModelPresetsConfig,
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1252,6 +1359,7 @@ export function createRuntimeConfigManager(
             version: current.version + 1,
             loadedAt: now,
             modelCatalog: document as ModelCatalog,
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1265,6 +1373,29 @@ export function createRuntimeConfigManager(
             version: current.version + 1,
             loadedAt: now,
             internalRoleProfiles: document as InternalRoleProfilesConfig,
+            committedConfigRefs: nextRefs,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'agent') {
+        const nextAgents = current.agentManifests.filter((entry) => entry.id !== key.instanceId);
+        if (!removed && document) {
+          const agentDoc = document as Record<string, unknown>;
+          nextAgents.push({
+            ...agentDoc,
+            schemaVersion: 1,
+          } as unknown as AgentManifest);
+        }
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            agentManifests: nextAgents,
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1311,6 +1442,7 @@ export function createRuntimeConfigManager(
               profiles: existingProfiles,
               diagnostics: [],
             }),
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1354,6 +1486,7 @@ export function createRuntimeConfigManager(
               ],
               key.ownerId
             ),
+            committedConfigRefs: nextRefs,
           })
         );
         return;
@@ -1373,9 +1506,21 @@ export function createRuntimeConfigManager(
             version: current.version + 1,
             loadedAt: now,
             userConfigs: nextUsers,
+            committedConfigRefs: nextRefs,
           })
         );
+        return;
       }
+
+      installSnapshot(
+        createRuntimeConfigSnapshot({
+          ...current,
+          dataRoot,
+          version: current.version + 1,
+          loadedAt: now,
+          committedConfigRefs: nextRefs,
+        })
+      );
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);
@@ -2419,6 +2564,7 @@ function createRuntimeConfigSnapshot(
     openKitConfig,
     workspaceConfigs,
     compiledServerPolicy,
+    committedConfigRefs: input.committedConfigRefs ?? new Map(),
     loadedAt,
     contentHash: '',
   };

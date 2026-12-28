@@ -19,6 +19,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { ensureLocalUserOffMain } from '../auth/identity-storage.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
 import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
@@ -31,8 +32,11 @@ import {
   SOURCE_BUILD_WORKER_IMAGE,
 } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
+import { startedTurnIdForCommand } from '../history/history-tx.js';
+import { workspaceUserCaller } from '../history/thread-access.js';
+import { workspaceAuthority } from '../operation-admission.js';
 import { configStorageOperations } from '../storage-operations/config.js';
-import { pinTurnConfigRefs } from '../turns/turn-admission.js';
+import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
@@ -1112,6 +1116,640 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(headAfterCleanRestart.currentRevisionId).toBe(committedRevisionId);
     } finally {
       recoveredClean.vault.lock();
+    }
+  });
+
+  it('captures selective atomic Turn config refs inside the Turn creation tx, preserves them across edits/restarts/replay, omits unused heads, leaves zero stray rows on refusal, and rejects conflicting refs', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-turn-refs-'));
+    tempRoots.push(dataRoot);
+    const freshInit = await admitDataRootForBoot(dataRoot);
+    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
+    ensureUserLayout(dataRoot, localUserId);
+
+    const bootInstance = async () => {
+      const startup = loadStartupBootAndConfig({
+        dataRoot,
+        env: { OPENKIT_CORE_MODE: 'local' },
+      });
+      const bootId = createBootId();
+      const stopping = new AbortController();
+      const vault = createVaultUnlockState({ dataRoot });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      const composition = composeCore(
+        {
+          dataRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000120',
+          mode: startup.mode,
+          bootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig,
+          vault,
+          fileAdmission: new FileStorageAdmission(dataRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: stopping.signal,
+        },
+        {}
+      );
+      for (const module of composition.modules) await module.recover?.();
+      const app = createApp({ composition, localUserId });
+      const client = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+      });
+      const begunTurnIds: string[] = [];
+      const turnAdmission = createTurnAdmission(composition.services, {
+        assistantTurns: {
+          runs: () => false,
+          interrupt: async () => false,
+        } as unknown as Parameters<typeof createTurnAdmission>[1]['assistantTurns'],
+        execution: {
+          supportedFeatures: ['gateway.routing.v1'],
+          canWait: () => true,
+          begin: async (turn: { readonly turnId: string }) => {
+            begunTurnIds.push(turn.turnId);
+          },
+          stop: async () => undefined,
+        } as unknown as NonNullable<Parameters<typeof createTurnAdmission>[1]['execution']>,
+        providerCredentialConfigured: () => true,
+      });
+      return { composition, runtimeConfig, vault, client, turnAdmission, begunTurnIds };
+    };
+
+    const makeAgentDoc = (id: string, displayName: string) => ({
+      schemaVersion: 2,
+      id,
+      displayName,
+      models: {
+        preferredLogicalModelId: 'direct-core',
+        allowedLogicalModelIds: ['direct-core'],
+      },
+      runtime: {
+        adapter: 'codex',
+        kind: 'codex',
+        binaries: [
+          { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+          { id: 'node', path: '/usr/local/bin/node' },
+        ],
+        image: {
+          kind: 'reference',
+          ref: 'openkit/worker-runtimes:dev',
+          pullPolicy: 'if-not-present',
+        },
+      },
+      skills: [],
+      mcp: [],
+      workspace: { root: '.' },
+    });
+
+    const makeProviderDoc = (id: string, displayName: string, model: string) => ({
+      schemaVersion: 2,
+      id,
+      kind: 'direct',
+      vendor: 'openai',
+      displayName,
+      baseUrl: 'https://api.openai.com/v1',
+      models: [model],
+      defaultModel: model,
+      modelMetadata: {
+        [model]: {
+          limit: { context: 128000, output: 16384 },
+          reasoning: false,
+          tool_call: true,
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+      credentialSource: { kind: 'vault-key', secretRef: `vault://provider_${id}` },
+    });
+
+    const startAdmittedTurn = async (
+      inst: Awaited<ReturnType<typeof bootInstance>>,
+      command: 'turn.start' | 'task.start',
+      input: {
+        readonly workspaceId: string;
+        readonly threadId: string;
+        readonly requestId: string;
+        readonly input: string;
+        readonly agentId: string;
+      }
+    ) => {
+      const actor = { kind: 'local' as const, userId: localUserId };
+      const caller = await workspaceUserCaller(
+        { dataRoot, runtimeConfig: inst.runtimeConfig },
+        input.workspaceId,
+        localUserId
+      );
+      const context = {
+        actor,
+        actorRef: { kind: 'user' as const, id: localUserId },
+        caller,
+        ingress: 'api' as const,
+        authentication: null,
+      } as unknown as Parameters<ReturnType<typeof createTurnAdmission>['start']>[2];
+      return await withWorkerWorkspaceMembership(
+        inst.composition.services.admission,
+        workspaceAuthority(inst.composition.services.admission, actor, input.workspaceId),
+        () => inst.turnAdmission.start(command, input, context)
+      );
+    };
+
+    const inst1 = await bootInstance();
+    let wsUsedId: string;
+    let wsOtherId: string;
+    let thread1Id: string;
+    let thread2Id: string;
+    let turn1Id: string;
+    let turn1RequestId: string;
+    let turn2Id: string;
+    let expectedTurn1Refs: readonly {
+      readonly key: {
+        readonly scopeKind: string;
+        readonly ownerId: string;
+        readonly kind: string;
+        readonly instanceId: string;
+      };
+      readonly revisionId: string;
+      readonly documentDigest: string;
+    }[];
+    let wsSettingsRev2Id: string;
+    let wsSettingsRev2Digest: string;
+    let providerUsedRev2Id: string;
+    let providerUsedRev2Digest: string;
+
+    try {
+      // Create two Workspaces: wsUsed (where Turns run) and wsOther (unused workspace scope).
+      wsUsedId = (
+        await inst1.client.operations['workspace.create']({
+          name: 'Turn Refs Used WS',
+          requestId: randomUUID(),
+        })
+      ).id;
+      wsOtherId = (
+        await inst1.client.operations['workspace.create']({
+          name: 'Turn Refs Unused WS',
+          requestId: randomUUID(),
+        })
+      ).id;
+
+      // Create two threads in wsUsed.
+      const thread1 = await inst1.client.operations['thread.create']({
+        workspaceId: wsUsedId,
+        requestId: randomUUID(),
+        name: 'Turn 1 Thread',
+        visibility: 'private',
+      });
+      thread1Id = thread1.id;
+      const thread2 = await inst1.client.operations['thread.create']({
+        workspaceId: wsUsedId,
+        requestId: randomUUID(),
+        name: 'Turn 2 Shared Thread',
+        visibility: 'workspace',
+      });
+      thread2Id = thread2.id;
+
+      // Commit USED server/workspace/user heads + UNUSED heads via real config.apply!
+      const serverRuntimeRev = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'server.runtime',
+          instanceId: 'default',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: false } }),
+        remove: false,
+        reason: 'Seed server.runtime',
+      });
+      const providerUsedRev1 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'provider_used',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider', 'gpt-used-1')),
+        remove: false,
+        reason: 'Seed used provider',
+      });
+      await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'provider_unused',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify(makeProviderDoc('provider_unused', 'Unused Provider', 'gpt-unused-1')),
+        remove: false,
+        reason: 'Seed unused provider that MUST be omitted',
+      });
+      const gatewayRev = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({
+          schemaVersion: 1,
+          enabled: true,
+          requiredFeatures: ['gateway.routing.v1'],
+          defaultLogicalModelId: 'direct-core',
+          logicalModels: [
+            {
+              id: 'direct-core',
+              displayName: 'Direct Core',
+              contextManagement: [{ type: 'compaction', compactThreshold: 64000 }],
+              routes: [
+                {
+                  id: 'r1',
+                  providerProfileId: 'provider_used',
+                  providerModel: 'gpt-used-1',
+                },
+              ],
+            },
+          ],
+        }),
+        remove: false,
+        reason: 'Seed explicit concrete route gateway (no preset)',
+      });
+      // Unused model-presets (gateway uses concrete routes, not 'preset') + unused internal-roles + unused agent!
+      await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'model-presets',
+          instanceId: 'default',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({
+          schemaVersion: 1,
+          tiers: { pro: [], core: [], flash: [], lite: [] },
+        }),
+        remove: false,
+        reason: 'Seed unused model-presets',
+      });
+      await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'internal-roles',
+          instanceId: 'default',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 1, profiles: [] }),
+        remove: false,
+        reason: 'Seed unused internal-roles',
+      });
+      const agentUsedRev = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_used' },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify(makeAgentDoc('agent_used', 'Used Agent')),
+        remove: false,
+        reason: 'Seed used agent',
+      });
+      await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_unused' },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify(makeAgentDoc('agent_unused', 'Unused Agent')),
+        remove: false,
+        reason: 'Seed unused agent',
+      });
+
+      const wsUsedKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: wsUsedId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const wsUsedInitial = await inst1.client.operations['config.read']({ key: wsUsedKey });
+      const wsUsedRev1 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsUsedKey,
+        targetGeneration: 'gen_1',
+        expectedRevisionId: wsUsedInitial.currentRevisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          defaultAgentId: 'agent_used',
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Configure wsUsed rev1',
+      });
+      const wsOtherKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: wsOtherId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const wsOtherInitial = await inst1.client.operations['config.read']({ key: wsOtherKey });
+      await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsOtherKey,
+        targetGeneration: 'gen_1',
+        expectedRevisionId: wsOtherInitial.currentRevisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Configure unused wsOther',
+      });
+      const userPrefsRev = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'user',
+          ownerId: localUserId,
+          kind: 'user.preferences',
+          instanceId: 'default',
+        },
+        targetGeneration: 'usr_gen_1',
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
+        remove: false,
+        reason: 'Configure triggering user preferences',
+      });
+
+      // 1. Admit Turn #1 through the REAL Turn admission entry -> atomic Workspace tx!
+      turn1RequestId = randomUUID();
+      const turn1 = await startAdmittedTurn(inst1, 'turn.start', {
+        workspaceId: wsUsedId,
+        threadId: thread1Id,
+        requestId: turn1RequestId,
+        input: 'Run real Turn #1',
+        agentId: 'agent_used',
+      });
+      turn1Id = turn1.id;
+
+      const wsTargetRead = await workspaceTarget(dataRoot, wsUsedId, { access: 'read' });
+      const turn1Refs = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: turn1Id }
+      );
+
+      // Assert EXACT selective refs (6 used keys ONLY; ZERO unused providers/agents/presets/internal-roles/other-ws)!
+      expect(
+        turn1Refs.map(
+          (r) => `${r.key.scopeKind}:${r.key.ownerId}:${r.key.kind}:${r.key.instanceId}`
+        )
+      ).toEqual([
+        'server:server:agent:agent_used',
+        'server:server:gateway:default',
+        'server:server:provider:provider_used',
+        'server:server:server.runtime:default',
+        `user:${localUserId}:user.preferences:default`,
+        `workspace:${wsUsedId}:workspace.settings:default`,
+      ]);
+      expect(turn1Refs).toEqual([
+        {
+          key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_used' },
+          revisionId: agentUsedRev.revisionId,
+          documentDigest: agentUsedRev.documentDigest,
+        },
+        {
+          key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+          revisionId: gatewayRev.revisionId,
+          documentDigest: gatewayRev.documentDigest,
+        },
+        {
+          key: {
+            scopeKind: 'server',
+            ownerId: 'server',
+            kind: 'provider',
+            instanceId: 'provider_used',
+          },
+          revisionId: providerUsedRev1.revisionId,
+          documentDigest: providerUsedRev1.documentDigest,
+        },
+        {
+          key: {
+            scopeKind: 'server',
+            ownerId: 'server',
+            kind: 'server.runtime',
+            instanceId: 'default',
+          },
+          revisionId: serverRuntimeRev.revisionId,
+          documentDigest: serverRuntimeRev.documentDigest,
+        },
+        {
+          key: {
+            scopeKind: 'user',
+            ownerId: localUserId,
+            kind: 'user.preferences',
+            instanceId: 'default',
+          },
+          revisionId: userPrefsRev.revisionId,
+          documentDigest: userPrefsRev.documentDigest,
+        },
+        {
+          key: wsUsedKey,
+          revisionId: wsUsedRev1.revisionId,
+          documentDigest: wsUsedRev1.documentDigest,
+        },
+      ]);
+      expectedTurn1Refs = turn1Refs;
+
+      // 2. Refusal inside Workspace tx (task.start on private thread1 -> shared_thread_required)
+      // leaves ZERO stray turn_config_refs rows!
+      const refusedRequestId = randomUUID();
+      await expect(
+        startAdmittedTurn(inst1, 'task.start', {
+          workspaceId: wsUsedId,
+          threadId: thread1Id,
+          requestId: refusedRequestId,
+          input: 'Must refuse private thread task.start',
+          agentId: 'agent_used',
+        })
+      ).rejects.toThrow();
+      const refusedTurnId = startedTurnIdForCommand('task.start', {
+        actor: { kind: 'user', id: localUserId },
+        owner: { kind: 'workspace', workspaceId: wsUsedId },
+        threadId: thread1Id,
+        requestId: refusedRequestId,
+      });
+      const refusedRefs = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: refusedTurnId }
+      );
+      expect(refusedRefs).toEqual([]);
+
+      // 3. Later config.apply edits advance workspace.settings & provider_used -> Turn #1 pins stay UNCHANGED!
+      const wsUsedRev2 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsUsedKey,
+        targetGeneration: 'gen_1',
+        expectedRevisionId: wsUsedRev1.revisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          channels: 'off',
+          defaultAgentId: 'agent_used',
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Advance wsUsed to rev2',
+      });
+      wsSettingsRev2Id = wsUsedRev2.revisionId;
+      wsSettingsRev2Digest = wsUsedRev2.documentDigest;
+      const providerUsedRev2 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'provider_used',
+        },
+        targetGeneration: 'srv_gen_1',
+        expectedRevisionId: providerUsedRev1.revisionId,
+        text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider v2', 'gpt-used-1')),
+        remove: false,
+        reason: 'Advance provider_used to rev2',
+      });
+      providerUsedRev2Id = providerUsedRev2.revisionId;
+      providerUsedRev2Digest = providerUsedRev2.documentDigest;
+
+      // Exact replay of Turn #1 requestId returns Turn #1 with UNCHANGED rev1 pins!
+      const replayedTurn1 = await startAdmittedTurn(inst1, 'turn.start', {
+        workspaceId: wsUsedId,
+        threadId: thread1Id,
+        requestId: turn1RequestId,
+        input: 'Run real Turn #1',
+        agentId: 'agent_used',
+      });
+      expect(replayedTurn1.id).toBe(turn1Id);
+      const turn1RefsAfterEditAndReplay = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: turn1Id }
+      );
+      expect(turn1RefsAfterEditAndReplay).toEqual(expectedTurn1Refs);
+
+      // 4. Turn #2 captures the NEW rev2 revisions/digests!
+      const turn2 = await startAdmittedTurn(inst1, 'turn.start', {
+        workspaceId: wsUsedId,
+        threadId: thread2Id,
+        requestId: randomUUID(),
+        input: 'Run real Turn #2 after edits',
+        agentId: 'agent_used',
+      });
+      turn2Id = turn2.id;
+      const turn2Refs = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: turn2Id }
+      );
+      expect(turn2Refs.find((r) => r.key.kind === 'workspace.settings')).toEqual({
+        key: wsUsedKey,
+        revisionId: wsSettingsRev2Id,
+        documentDigest: wsSettingsRev2Digest,
+      });
+      expect(turn2Refs.find((r) => r.key.kind === 'provider')).toEqual({
+        key: {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'provider_used',
+        },
+        revisionId: providerUsedRev2Id,
+        documentDigest: providerUsedRev2Digest,
+      });
+
+      // 5. Exact replay of pinTurnConfigRefs succeeds, while conflicting revision/digest is REJECTED (no silent conflict loss)!
+      await expect(
+        pinTurnConfigRefs(dataRoot, wsUsedId, turn1Id, [
+          {
+            key: wsUsedKey,
+            revisionId: wsUsedRev1.revisionId,
+            documentDigest: wsUsedRev1.documentDigest,
+          },
+        ])
+      ).resolves.toBe(1);
+      await expect(
+        pinTurnConfigRefs(dataRoot, wsUsedId, turn1Id, [
+          {
+            key: wsUsedKey,
+            revisionId: wsSettingsRev2Id,
+            documentDigest: wsSettingsRev2Digest,
+          },
+        ])
+      ).rejects.toThrow();
+      const turn1RefsAfterConflict = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: turn1Id }
+      );
+      expect(turn1RefsAfterConflict).toEqual(expectedTurn1Refs);
+      // Empty applicable set is preserved cleanly.
+      await expect(pinTurnConfigRefs(dataRoot, wsUsedId, turn1Id, [])).resolves.toBe(0);
+    } finally {
+      inst1.vault.lock();
+    }
+
+    // 6. Full restart: BOTH Turn #1 (rev1) and Turn #2 (rev2) pinned refs survive intact!
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    const inst2 = await bootInstance();
+    try {
+      const wsTargetRead2 = await workspaceTarget(dataRoot, wsUsedId, { access: 'read' });
+      const turn1AfterRestart = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead2,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: turn1Id }
+      );
+      const turn2AfterRestart = await getCoreStorageClient(dataRoot).read(
+        wsTargetRead2,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId: wsUsedId, turnId: turn2Id }
+      );
+      expect(turn1AfterRestart).toEqual(expectedTurn1Refs);
+      expect(turn2AfterRestart.find((r) => r.key.kind === 'workspace.settings')?.revisionId).toBe(
+        wsSettingsRev2Id
+      );
+      expect(turn2AfterRestart.find((r) => r.key.kind === 'provider')?.revisionId).toBe(
+        providerUsedRev2Id
+      );
+    } finally {
+      inst2.vault.lock();
     }
   });
 });
