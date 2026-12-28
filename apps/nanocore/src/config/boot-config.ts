@@ -190,8 +190,10 @@ function validateCleanOriginUrl(raw: string, label: string): string {
   let url: URL;
   try {
     url = new URL(raw);
-  } catch {
-    throw new OperationError('invalid_boot_config', `${label} must be a valid HTTP(S) URL.`, 400);
+  } catch (error) {
+    throw new OperationError('invalid_boot_config', `${label} must be a valid HTTP(S) URL.`, 400, {
+      cause: error,
+    });
   }
   if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) {
     throw new OperationError(

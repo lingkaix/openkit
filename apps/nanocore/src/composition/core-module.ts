@@ -6,7 +6,8 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
-import type { CoreListenerSnapshot, ListenerTlsRenewalOutcome } from '../bootstrap/listeners.js';
+import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
+import type { ListenerTlsRenewalOutcome } from '../config/config-spine-contract.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
