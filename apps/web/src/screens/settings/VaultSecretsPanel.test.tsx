@@ -131,6 +131,85 @@ function cacheBytes(cache: QueryClient) {
 }
 
 describe('Vault secret administration', () => {
+  it('sends the exact destination for Gateway-only grants, shows Core 400 refusals cleanly, and hides destination on other delivery paths', async () => {
+    const { operations, cache } = setup();
+    const { ApiCallError } = await import('@openkit/core-client');
+    const destination = await screen.findByLabelText('Grant destination (scheme://host[:port])');
+    await waitFor(() => expect(destination).toBeEnabled());
+
+    // 1. Blank destination refused by Core shows Core's own plain-language message and stays editable.
+    operations['vault.grant-create'].mockRejectedValueOnce(
+      new ApiCallError(
+        400,
+        'Tool-server grants require one exact destination origin (scheme://host[:port]).',
+        { code: 'invalid_request' }
+      )
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    const blankDialog = within(await screen.findByRole('dialog'));
+    expect(blankDialog.getByText('Destination: Not entered')).toBeInTheDocument();
+    await userEvent.click(blankDialog.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Tool-server grants require one exact destination origin (scheme://host[:port]).'
+    );
+    expect(destination).toBeEnabled();
+
+    // 2. Malformed destination refused by Core keeps the draft in place for correction.
+    await userEvent.type(destination, 'https://tools.example.test/mcp');
+    operations['vault.grant-create'].mockRejectedValueOnce(
+      new ApiCallError(400, 'Invalid grant destination.', { code: 'invalid_request' })
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid grant destination.');
+    expect(destination).toHaveValue('https://tools.example.test/mcp');
+
+    // 3. A 400 carrying secret-shaped text still falls back to the generic safe error.
+    operations['vault.grant-create'].mockRejectedValueOnce(new ApiCallError(400, SECRET));
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Vault request failed. Refresh inventory before a new request.'
+    );
+    expect(cacheBytes(cache)).not.toContain(SECRET);
+    expect(document.body.textContent).not.toContain(SECRET);
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+    await waitFor(() => expect(destination).toBeEnabled());
+
+    // 4. Valid exact origin succeeds, shows in the confirmation dialog, and clears on success.
+    await userEvent.clear(destination);
+    await userEvent.type(destination, 'https://tools.example.test:8443');
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    const confirmDialog = within(await screen.findByRole('dialog'));
+    expect(
+      confirmDialog.getByText('Destination: https://tools.example.test:8443')
+    ).toBeInTheDocument();
+    await userEvent.click(confirmDialog.getByRole('button', { name: 'Confirm' }));
+    await waitFor(() =>
+      expect(operations['vault.grant-create']).toHaveBeenLastCalledWith({
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        referenceId: reference.referenceId,
+        destination: 'https://tools.example.test:8443',
+      })
+    );
+    expect(destination).toHaveValue('');
+
+    // 5. Switching away from Gateway only hides and clears the destination field.
+    await userEvent.type(destination, 'https://tools.example.test');
+    await userEvent.click(screen.getByRole('button', { name: /New grant delivery/ }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Worker file' }));
+    expect(screen.queryByLabelText('Grant destination (scheme://host[:port])')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    await waitFor(() =>
+      expect(operations['vault.grant-create']).toHaveBeenLastCalledWith({
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        referenceId: reference.referenceId,
+        injectionPath: 'runtime-file',
+      })
+    );
+  });
+
   it('issues exact entered restrictions instead of first creating a broad grant', async () => {
     const { operations } = setup();
     const agent = await screen.findByRole('button', { name: /Grant target Agent/ });
@@ -777,6 +856,7 @@ describe('Vault secret administration', () => {
 });
 
 it.each([
+  ['create', 'Grant destination (scheme://host[:port])', 'destination'],
   ['create', 'Grant expiry (UTC)', 'targetAgentId'],
   ['narrow', 'Grant expiry (UTC)', 'targetAgentId'],
 ] as const)(
@@ -827,7 +907,7 @@ it.each([
     expect(operations['vault.grant-narrow']).not.toHaveBeenCalled();
     expect(cache.getMutationCache().getAll()).toHaveLength(0);
     expect(cacheBytes(cache)).not.toContain(SECRET);
-    expect(screen.getByLabelText('Grant expiry (UTC)')).toHaveValue('');
+    expect(screen.getByLabelText(label)).toHaveValue('');
     expect(screen.getByLabelText('Secret value')).toHaveValue('');
     expect(document.body.textContent).not.toContain(SECRET);
   }

@@ -2479,27 +2479,80 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
   await expect(workspaceVaultCard.getByText('api-key · version 1 · active')).toBeVisible();
   await expect(workspaceVaultCard.getByText('0 active grants')).toBeVisible();
 
-  await workspaceVaultCard.getByRole('button', { name: /New grant delivery/i }).click();
-  await page.getByRole('option', { name: 'Worker file', exact: true }).click();
+  // 1. Preselected Gateway-only delivery without destination shows Core's exact 400 refusal.
+  const destinationField = workspaceVaultCard.getByLabel(
+    'Grant destination (scheme://host[:port])',
+    { exact: true }
+  );
+  await expect(destinationField).toBeVisible();
   await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
-  const grantDialog = page.getByRole('dialog');
-  await expect(grantDialog).toBeVisible();
-  await grantDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+  const blankDialog = page.getByRole('dialog');
+  await expect(blankDialog).toBeVisible();
+  await blankDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
   await expect.poll(() => observed.length).toBe(2);
   expect(observed[1]).toMatchObject({
+    op: 'vault.grant-create',
+    status: 400,
+    hasBodyRequestId: false,
+  });
+  await expect(
+    workspaceVaultCard.getByText(
+      'Tool-server grants require one exact destination origin (scheme://host[:port]).'
+    )
+  ).toBeVisible();
+
+  // 2. Malformed destination with a path shows Core's exact 400 refusal while staying editable.
+  const targetOrigin = 'https://tools.example.test:8443';
+  await destinationField.fill(`${targetOrigin}/mcp`);
+  await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(() => observed.length).toBe(3);
+  expect(observed[2]).toMatchObject({
+    op: 'vault.grant-create',
+    status: 400,
+    hasBodyRequestId: false,
+  });
+  await expect(workspaceVaultCard.getByText('Invalid grant destination.')).toBeVisible();
+
+  // 3. Exact origin succeeds on preselected Gateway-only delivery and persists the destination.
+  await destinationField.fill(targetOrigin);
+  await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
+  const gatewayDialog = page.getByRole('dialog');
+  await expect(gatewayDialog).toContainText(`Destination: ${targetOrigin}`);
+  await gatewayDialog.getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(() => observed.length).toBe(4);
+  expect(observed[3]).toMatchObject({
     op: 'vault.grant-create',
     status: 200,
     hasBodyRequestId: false,
   });
 
   await expect(workspaceVaultCard.getByText('1 active grant')).toBeVisible();
+  await expect(workspaceVaultCard.getByText(targetOrigin)).toBeVisible();
   expect((await page.locator('body').textContent())?.includes(secretValue)).toBe(false);
 
-  expect(observed).toHaveLength(2);
+  // 4. Worker file delivery hides destination and still creates a runtime-file grant cleanly.
+  await workspaceVaultCard.getByRole('button', { name: /New grant delivery/i }).click();
+  await page.getByRole('option', { name: 'Worker file', exact: true }).click();
+  await expect(destinationField).toHaveCount(0);
+  await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await expect.poll(() => observed.length).toBe(5);
+  expect(observed[4]).toMatchObject({
+    op: 'vault.grant-create',
+    status: 200,
+    hasBodyRequestId: false,
+  });
+  await expect(workspaceVaultCard.getByText('2 active grants')).toBeVisible();
+  expect((await page.locator('body').textContent())?.includes(secretValue)).toBe(false);
+
+  expect(observed).toHaveLength(5);
+  const seenRequestIds = new Set<string>();
   for (const item of observed) {
     expect(item.requestId).toMatch(/^[0-9a-f-]{36}$/i);
+    seenRequestIds.add(item.requestId!);
   }
-  expect(observed[0]?.requestId).not.toBe(observed[1]?.requestId);
+  expect(seenRequestIds.size).toBe(5);
 
   const [references, grants] = await Promise.all([
     stack.client.operations['vault.reference-list']({ workspaceId: stack.primaryWorkspaceId }),
@@ -2511,9 +2564,21 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
     currentVersion: 1,
     status: 'active',
   });
-  expect(grants.items).toHaveLength(1);
-  expect(grants.items[0]).toMatchObject({
+  expect(grants.items).toHaveLength(2);
+  const gatewayGrant = grants.items.find((item) =>
+    item.allowedInjectionPaths.includes('gateway-only')
+  );
+  const fileGrant = grants.items.find((item) =>
+    item.allowedInjectionPaths.includes('runtime-file')
+  );
+  expect(gatewayGrant).toMatchObject({
     vaultReferenceId: references.items[0]!.referenceId,
     status: 'active',
+    destination: targetOrigin,
+  });
+  expect(fileGrant).toMatchObject({
+    vaultReferenceId: references.items[0]!.referenceId,
+    status: 'active',
+    destination: null,
   });
 });
