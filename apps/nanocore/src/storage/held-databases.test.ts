@@ -81,7 +81,15 @@ async function deployment() {
            VALUES (?, 1, 1, '{"kind":"general"}')`
         )
         .run(id);
-      workspace.close();
+      const store = controlStoreFor(workspace);
+      let initAuditEventId: string;
+      try {
+        initAuditEventId = store.write((tx) =>
+          ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: id })
+        ).auditEventId;
+      } finally {
+        store.closeClean();
+      }
       inCore((core) =>
         core
           .prepare(
@@ -91,7 +99,7 @@ async function deployment() {
           )
           .run(id)
       );
-      return { id, path };
+      return { id, path, initAuditEventId };
     },
     restart: async () => {
       await shutdownAllCoreStorageClients();
@@ -119,6 +127,37 @@ function damage(path: string, table: string): void {
 
 const probe = { action: 'probe', outcome: 'succeeded', summary: 'Probe.' } as const;
 
+async function expectHealthyWorkspaceAudit(
+  dataRoot: string,
+  workspace: { readonly id: string; readonly initAuditEventId: string }
+): Promise<void> {
+  const recorded = await recordWorkspaceAuditEvent(dataRoot, {
+    ...probe,
+    workspaceId: workspace.id,
+  });
+  const events = await listWorkspaceAuditEvents(dataRoot, workspace.id, CORE_CALLER);
+  expect(events).toHaveLength(2);
+  expect(events).toEqual([
+    expect.objectContaining({
+      id: workspace.initAuditEventId,
+      workspaceId: workspace.id,
+      category: 'system',
+      action: 'core.initialize',
+      actor: { kind: 'system', id: 'nanocore-policy-init', responsibleUserId: null },
+      resource: `policy:workspace:${workspace.id}`,
+      outcome: 'succeeded',
+      severity: 'info',
+    }),
+    expect.objectContaining({
+      id: recorded.id,
+      workspaceId: workspace.id,
+      action: probe.action,
+      outcome: probe.outcome,
+      summary: probe.summary,
+    }),
+  ]);
+}
+
 it('refuses every use of a damaged Workspace and keeps its bytes, while another one works', async () => {
   const { dataRoot, addWorkspace, restart } = await deployment();
   const damaged = addWorkspace();
@@ -136,8 +175,7 @@ it('refuses every use of a damaged Workspace and keeps its bytes, while another 
   );
   const direct = await workspaceTarget(dataRoot, damaged.id);
   await expect(getCoreStorageClient(dataRoot).openDb(direct)).rejects.toMatchObject(held);
-  await recordWorkspaceAuditEvent(dataRoot, { ...probe, workspaceId: healthy.id });
-  expect(await listWorkspaceAuditEvents(dataRoot, healthy.id, CORE_CALLER)).toHaveLength(1);
+  await expectHealthyWorkspaceAudit(dataRoot, healthy);
 
   await shutdownAllCoreStorageClients();
   expect(readFileSync(damaged.path).equals(before)).toBe(true);
@@ -335,8 +373,7 @@ it('contains a corrupt NanoHost database during boot, preserves its bytes and ca
   });
 
   // Independent Workspace storage keeps operating normally.
-  await recordWorkspaceAuditEvent(dataRoot, { ...probe, workspaceId: healthy.id });
-  expect(await listWorkspaceAuditEvents(dataRoot, healthy.id, CORE_CALLER)).toHaveLength(1);
+  await expectHealthyWorkspaceAudit(dataRoot, healthy);
 
   await shutdownAllCoreStorageClients();
   expect(readFileSync(nhPath).equals(before)).toBe(true);
@@ -473,7 +510,6 @@ it.each([
       expect(readFileSync(nhPath).equals(before)).toBe(true);
     }
 
-    await recordWorkspaceAuditEvent(dataRoot, { ...probe, workspaceId: healthy.id });
-    expect(await listWorkspaceAuditEvents(dataRoot, healthy.id, CORE_CALLER)).toHaveLength(1);
+    await expectHealthyWorkspaceAudit(dataRoot, healthy);
   }
 );
