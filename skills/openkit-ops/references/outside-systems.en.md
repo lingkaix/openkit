@@ -247,7 +247,7 @@ Deployment administrators open **Settings → Administration → Outside systems
 
 Use the administrator CLI (`openkit`) with one JSON object on standard input. The CLI sends `requestId` in `x-openkit-request-id`. An error message can hide the ID, so keep the one printed before sending. Run one step at a time. Do not paste the whole example. Stop on a missing or unexpected answer. For each new write, create and keep a separate request ID before sending. Keep the Server, administrator, operation and exact non-secret input with it. Do not put a secret in arguments, shell history, files, logs or agent messages.
 
-The example uses Bash, Node.js and `jq`. Prepare each input file without `requestId`. Use `openkit ops describe <operation> --schema` for the exact fields. Run `new_id` only for a new request. It prints the ID before `send` uses it. Reuse the saved ID and unchanged input for a repeat, not the output of another `new_id`.
+The example uses Bash, Node.js and `jq`. Prepare each input file without `requestId`. Use `openkit ops describe <operation> --schema` for the exact fields. Create a new request ID only for a new request. The first function in the example creates and prints it before `send` uses it. To repeat a request, use its saved ID and unchanged input. Do not create another ID.
 
 ```bash
 new_id() {
