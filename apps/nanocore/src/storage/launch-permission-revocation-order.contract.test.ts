@@ -7,11 +7,7 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { OperationError } from '../operation-error-core.js';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-} from '../storage/core-write-entry.js';
-import { openWorkspaceDbBesideCore } from '../storage/test-support/databases-beside-core.js';
+import { checkLaunchPermission, type WaitingLaunch } from '../runtime/launch-permission.js';
 import { copyRoot, disposeCores, joinWorkspace, ok } from '../test-support/core-process.js';
 import { dispatchFor, workerDelegation } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -23,7 +19,8 @@ import {
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
-import { checkLaunchPermission, type WaitingLaunch } from './launch-permission.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { openWorkspaceDbBesideCore } from './test-support/databases-beside-core.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
