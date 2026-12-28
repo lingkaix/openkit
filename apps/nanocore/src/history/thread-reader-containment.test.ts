@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  applyResourcePolicyRequest,
+  raiseResourcePolicyRequest,
+  readWorkspacePolicyHeadForResourceRequest,
+} from '../policy/resource-policy-requests.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type ClosedThreads,
@@ -18,6 +23,7 @@ import {
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
 import { agentDeliveryOperations } from '../turns/agent-delivery-operations.js';
+import { respondGate } from './gate.js';
 import { mayUseThreadForDestination, readOpenSources } from './source-lineage-read.js';
 import { closedThreadsOf, policyAuthorFacts, type ThreadAccessOwner } from './thread-access.js';
 import { openThread } from './thread-commands.js';
@@ -34,15 +40,11 @@ const EMPTY_CLOSED: ClosedThreads = {
   workspaceIds: [],
 };
 
-function policyFor(statements: PolicyDocumentV1['statements']): PolicyDocumentV1 {
-  return { schemaVersion: 1, statements };
-}
-
 function managedBoundaryStatements(
   workspaceId: string,
   threadId: string,
   readers: readonly string[]
-): PolicyDocumentV1['statements'] {
+) {
   const owner = { kind: 'workspace' as const, workspaceId };
   const resource = {
     kind: 'container' as const,
@@ -59,7 +61,7 @@ function managedBoundaryStatements(
     {
       ...base,
       id: `boundary-${threadId}`,
-      kind: 'managed-boundary',
+      kind: 'managed-boundary' as const,
       scope: { subjects: [], actions: [], resources: [resource] },
     },
     ...readers.map((userId) => ({
@@ -77,23 +79,10 @@ function managedBoundaryStatements(
   ];
 }
 
-function ownerWithPolicy(
-  dataRoot: string,
-  workspaceId: string,
-  mediation: PolicyDocumentV1
-): ThreadAccessOwner {
+function accessOwnerFor(dataRoot: string): ThreadAccessOwner {
   const snapshot = {
     openKitConfig: {},
-    workspaceConfigs: [
-      {
-        workspaceId,
-        config: {
-          workspace: {
-            policy: { mediation },
-          },
-        },
-      },
-    ],
+    workspaceConfigs: [],
     agentManifests: [],
   } as unknown as ReturnType<RuntimeConfigManager['current']>;
   return {
@@ -151,9 +140,96 @@ describe('Point 32 Item 1: reader containment, always-loaded closed lists, and f
     );
   }
 
+  async function publishThreadBoundary(
+    deskThreadId: string,
+    targetThreadId: string,
+    readers: readonly string[]
+  ): Promise<void> {
+    const { dataRoot, workspaceId } = fixture;
+    const actor = { kind: 'session' as const, userId: OWNER };
+    const deps = {
+      dataRoot,
+      mode: 'server' as const,
+      manager: accessOwnerFor(dataRoot).runtimeConfig as RuntimeConfigManager,
+      files: {} as never,
+    };
+    const head = await readWorkspacePolicyHeadForResourceRequest(deps, workspaceId);
+    const turnId = allocateEntityId('tu');
+    const itemId = allocateEntityId('it');
+    await createTurn(core(), {
+      turn: {
+        id: turnId,
+        threadId: deskThreadId,
+        owner: { kind: 'workspace', workspaceId },
+        triggerActor: { kind: 'user', id: OWNER },
+        triggerSource: { kind: 'user-input', summary: 'Restrict thread' },
+        agentId: null,
+        agentProfileId: null,
+        error: null,
+        configVersion: null,
+        startedAt: TIME,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Restrict thread',
+      start: true,
+      captureCoverage: { scope: 'server', value: 'off' },
+    });
+    const gate = await raiseResourcePolicyRequest(
+      { dataRoot, current: head.document },
+      {
+        requestId: randomUUID(),
+        workspaceId,
+        threadId: deskThreadId,
+        raisingTurnId: turnId,
+        requestItemId: itemId,
+        requesterKind: 'person',
+        responsibleUserId: OWNER,
+        now: TIME,
+      },
+      {
+        resource: { family: 'thread', id: targetThreadId },
+        replacement: {
+          schemaVersion: 1,
+          statements: managedBoundaryStatements(workspaceId, targetThreadId, readers),
+        },
+        expectedRevision: head.headRevisionId,
+      },
+      { kind: 'public', actor }
+    );
+    await endTurn(core(), turnId, { outcome: 'completed' });
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    await respondGate(dataRoot, target, {
+      approvalRequestId: gate.requestId,
+      workspaceId,
+      threadId: deskThreadId,
+      turnId,
+      decision: 'granted',
+      actorId: OWNER,
+      actorAuthority: {
+        isDeploymentAdministrator: false,
+        policyPermits: true,
+        policyVersionId: head.headRevisionId,
+      },
+      decidingCredential: actor,
+      requestId: randomUUID(),
+      expectedUpdatedAt: gate.updatedAt,
+      expectedGeneration: target.generation,
+      expectedTurnRevision: 1,
+      now: TIME,
+    });
+    await applyResourcePolicyRequest(deps, {
+      requestId: gate.requestId,
+      workspaceId,
+      threadId: deskThreadId,
+      actor,
+      confirmation: 'APPLY WORKSPACE RESOURCE POLICY',
+    });
+  }
+
   it('always loads a ClosedThreads object even without managed boundaries and refuses unloaded user callers and CORE_CALLER', async () => {
     const { dataRoot, workspaceId } = fixture;
-    const accessOwner = ownerWithPolicy(dataRoot, workspaceId, policyFor([]));
+    const accessOwner = accessOwnerFor(dataRoot);
     const closed = await loadClosed(accessOwner, OWNER);
     expect(closed).toBeDefined();
     expect(closed?.threadIds).toEqual([]);
@@ -255,11 +331,9 @@ describe('Point 32 Item 1: reader containment, always-loaded closed lists, and f
     const narrowerGrandchild = await childThread(narrower, 'Narrower grandchild');
 
     // Goal G is restricted to [OWNER, MEMBER]; child N below G is further restricted to [OWNER] only.
-    const policy = policyFor([
-      ...managedBoundaryStatements(workspaceId, goal, [OWNER, MEMBER]),
-      ...managedBoundaryStatements(workspaceId, narrower, [OWNER]),
-    ]);
-    const accessOwner = ownerWithPolicy(dataRoot, workspaceId, policy);
+    await publishThreadBoundary(open, goal, [OWNER, MEMBER]);
+    await publishThreadBoundary(open, narrower, [OWNER]);
+    const accessOwner = accessOwnerFor(dataRoot);
     const ownerClosed = await loadClosed(accessOwner, OWNER);
     expect(ownerClosed).toBeDefined();
     const ownerScope = workspaceHistory(dataRoot, workspaceId, {
