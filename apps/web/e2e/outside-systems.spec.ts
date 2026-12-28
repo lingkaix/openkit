@@ -2115,20 +2115,44 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   await expect(page.getByRole('heading', { level: 1, name: 'Usage & audit' })).toBeVisible();
   await page.getByRole('button', { name: /^Records$/i }).click();
   await expect(
-    page.getByText(`Action: ${entryId} · create_ticket (revision 1)`).first()
+    page
+      .getByText(`Action: ${entryId} · create_ticket (version ${writePin!.version}, revision 1)`)
+      .first()
   ).toBeVisible();
   await expect(page.getByText('Target fields: projectId, title').first()).toBeVisible();
   await expect(page.getByText(`Action request: ${writeId1}`).first()).toBeVisible();
   await expect(
     page.getByText(`Decision: Approved by user · ${stack.localUserId}.`).first()
   ).toBeVisible();
-  await expect(page.getByText('Outcome: Completed.').first()).toBeVisible();
+  await expect(
+    page.getByText('Outcome: Finished in OpenKit. Outside completion isn’t confirmed.').first()
+  ).toBeVisible();
+  await expect(page.getByText('Outcome: Completed.')).toHaveCount(0);
   const auditBodyText = await page.locator('main').textContent();
   expect(auditBodyText).not.toContain(canarySecret);
   expect(auditBodyText).not.toContain('Quarterly notice');
 
-  // 5. Distinct read request IDs and lost read reply in Web stay Outcome unknown with no retry.
+  // 5. Distinct read request IDs and lost read reply in Web stay Outcome unknown with no retry,
+  // and View activity reaches the original Workspace's audit record even when another Workspace is active.
+  const primaryWorkspace = (await stack.client.operations['workspace.list']({})).items.find(
+    (item) => item.workspace.id === stack!.primaryWorkspaceId
+  )?.workspace;
+  expect(primaryWorkspace?.name).toBeTruthy();
+  // Make Separate Team (otherWorkspaceId) the active current Workspace before running a read in primaryWorkspaceId.
+  await openLoadedView(
+    page,
+    `${stack.webUrl}/workspace/usage?workspaceId=${stack.otherWorkspaceId}`
+  );
+  await expect(page.getByText('Separate Team').first()).toBeVisible();
+
   await openLoadedView(page, `${stack.webUrl}/settings/outside-systems`);
+  const readSection = page
+    .getByRole('heading', { name: 'Test one read Action' })
+    .locator(
+      'xpath=ancestor::div[contains(@class,"flex-col")][.//button[normalize-space()="Find read Actions"]][1]'
+    );
+  await readSection.getByRole('button', { name: /Workspace/i }).click();
+  await page.getByRole('option', { name: primaryWorkspace!.name }).click();
   const seenReadIds: string[] = [];
   let dropNextRead = false;
   await page.route('**/api/app/operations/action.read', async (route) => {
@@ -2159,10 +2183,19 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   await expect(page.locator('body')).toContainText(seenReadIds[2]!);
   expect(recordedCalls).toHaveLength(4);
 
+  // Follow View activity with Separate Team still current; must open primary Workspace's activity with zero extra read.
+  await page.getByRole('link', { name: 'View activity' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Usage & audit' })).toBeVisible();
+  await expect(page.locator('main')).toContainText(primaryWorkspace!.name);
+  await expect(page.getByText(`Action request: ${seenReadIds[2]!}`).first()).toBeVisible();
+  expect(recordedCalls).toHaveLength(4);
+
   await page.context().close();
 });
 
-test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished through action.call and Workspace Audit', async () => {
+test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished through action.call and Workspace Audit', async ({
+  browser,
+}) => {
   test.setTimeout(120_000);
   recordedCalls.length = 0;
   recordedWriteBodies.length = 0;
@@ -2375,4 +2408,36 @@ test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished th
     call: { status: 'succeeded' },
   });
   expect(link204?.call?.destinationObservation).toBeUndefined();
+
+  // Verify both empty-reply writes in Web Workspace Audit by their own request IDs, showing
+  // both version and binding revision and qualifying outside completion as unconfirmed.
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await openLoadedView(
+    page,
+    `${stack.webUrl}/workspace/usage?workspaceId=${stack.primaryWorkspaceId}`
+  );
+  await expect(page.getByRole('heading', { level: 1, name: 'Usage & audit' })).toBeVisible();
+  await page.getByRole('button', { name: /^Records$/i }).click();
+  await expect(page.getByText('Outcome: Completed.')).toHaveCount(0);
+
+  for (const requestId of [acceptedWrite.requestId, finishedWrite.requestId]) {
+    const finishSummary = page
+      .locator('section[aria-labelledby="workspace-audit-events"] div.border-s')
+      .filter({ hasText: `Action request: ${requestId}` })
+      .filter({ hasText: 'Outcome:' })
+      .first();
+    await expect(finishSummary).toBeVisible();
+    await expect(finishSummary).toContainText(
+      `Action: ${entryId} · dispatch_notice (version ${pin!.version}, revision 1)`
+    );
+    await expect(finishSummary).toContainText(`Action request: ${requestId}`);
+    await expect(finishSummary).toContainText(`Decision: Approved by user · ${stack.localUserId}.`);
+    await expect(finishSummary).toContainText(
+      'Outcome: Finished in OpenKit. Outside completion isn’t confirmed.'
+    );
+    await expect(finishSummary).not.toContainText('Outcome: Completed.');
+  }
+  expect(recordedCalls).toHaveLength(2);
+  await context.close();
 });

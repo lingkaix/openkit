@@ -43,8 +43,15 @@ import { projectSafeValue } from './secret-safe';
 export function UsageScreen() {
   const [searchParams] = useSearchParams();
   const selectors = evidenceSelectors(searchParams.toString());
+  const requestedWorkspaceId = searchParams.get('workspaceId')?.trim() || null;
+  const requestedRequestId = searchParams.get('requestId')?.trim() || null;
   const workspaces = useWorkspaces();
-  const workspaceId = useCurrentWorkspaceId();
+  const selectedWorkspaceId = useCurrentWorkspaceId(requestedWorkspaceId);
+  const requestedUnauthorized =
+    Boolean(requestedWorkspaceId) &&
+    workspaces.isSuccess &&
+    !workspaces.data.some((candidate) => candidate.id === requestedWorkspaceId);
+  const workspaceId = requestedUnauthorized ? null : selectedWorkspaceId;
   const workspace = workspaces.data?.find((candidate) => candidate.id === workspaceId) ?? null;
   const evidence = useUsageAndAudit(workspaceId, selectors);
   const activity = useThreadActivity([
@@ -68,6 +75,19 @@ export function UsageScreen() {
         <InlineAlert
           message="Couldn't load workspaces."
           onRetry={() => void workspaces.refetch()}
+        />
+      </Page>
+    );
+  }
+
+  if (requestedUnauthorized) {
+    return (
+      <Page>
+        <UsageHeader />
+        <EmptyState
+          icon="usage"
+          title="Workspace unavailable"
+          hint="You don’t have access to the requested Workspace, or it is no longer available. Select an available Workspace to view its usage and audit records."
         />
       </Page>
     );
@@ -97,6 +117,12 @@ export function UsageScreen() {
         }
       />
 
+      {requestedRequestId ? (
+        <p className="break-all text-xs text-fg-muted">
+          Filtering loaded records for request {projectSafeValue(requestedRequestId) as string}.
+        </p>
+      ) : null}
+
       {evidence.isError ? (
         <InlineAlert
           message="Couldn't load usage and audit records."
@@ -107,6 +133,7 @@ export function UsageScreen() {
           evidence={evidence.data}
           activity={activity}
           workspaceId={workspaceId}
+          requestedRequestId={requestedRequestId}
           hasNextPage={evidence.hasNextPage}
           isFetchingNextPage={evidence.isFetchingNextPage}
           fetchNextPage={() => void evidence.fetchNextPage()}
@@ -125,6 +152,7 @@ function UsageRecords({
   evidence,
   activity,
   workspaceId,
+  requestedRequestId,
   hasNextPage,
   isFetchingNextPage,
   fetchNextPage,
@@ -132,6 +160,7 @@ function UsageRecords({
   evidence: NonNullable<ReturnType<typeof useUsageAndAudit>['data']>;
   activity: ReturnType<typeof useThreadActivity>;
   workspaceId: string | null;
+  requestedRequestId: string | null;
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
   fetchNextPage: () => void;
@@ -165,6 +194,9 @@ function UsageRecords({
   return (
     <>
       <LongList
+        key={`${workspaceId ?? ''}:${requestedRequestId ?? ''}`}
+        initialQuery={requestedRequestId ?? ''}
+        initialOpen={Boolean(requestedRequestId)}
         summary={(filter) => {
           const lines = [
             ...evidence.capabilityCalls
@@ -281,7 +313,13 @@ function UsageRecords({
                 .filter((event) =>
                   matchesLoadedRow(filter, {
                     outcome: event.outcome,
-                    title: event.summary || event.action,
+                    title: [
+                      event.summary || event.action,
+                      event.requestId,
+                      event.actionLink?.requestId,
+                    ]
+                      .filter(Boolean)
+                      .join(' '),
                     at: event.recordedAt,
                   })
                 )

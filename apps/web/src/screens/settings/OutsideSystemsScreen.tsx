@@ -1413,7 +1413,7 @@ export function OutsideSystemsScreen() {
       });
     } catch (error) {
       if (seq !== readSeqRef.current) return;
-      const classified = classifyReadActionError(error, targetWs);
+      const classified = classifyReadActionError(error, targetWs, requestId);
       if (classified.kind === 'denied') resetReadVerification();
       setReadRunError(classified);
     } finally {
@@ -2425,11 +2425,16 @@ export function OutsideSystemsScreen() {
                 message={
                   <div className="flex flex-col gap-2">
                     <p>
-                      We can’t confirm whether the read finished. Check the request before starting
-                      another read.
+                      We can’t confirm whether the read finished. Check this request in{' '}
+                      {workspaceChoices.find((w) => w.id === readRunError.workspaceId)?.label ??
+                        readRunError.workspaceId}{' '}
+                      before starting another read.
                     </p>
                     <p>
-                      <Link className="text-accent underline" to="/settings/usage">
+                      <Link
+                        className="text-accent underline"
+                        to={`/workspace/usage?workspaceId=${encodeURIComponent(readRunError.workspaceId)}&requestId=${encodeURIComponent(readRunError.requestId)}`}
+                      >
                         View activity
                       </Link>
                     </p>

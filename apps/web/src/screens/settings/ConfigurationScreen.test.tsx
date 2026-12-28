@@ -282,6 +282,57 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
   await waitFor(() => expect(workerCheck).toHaveBeenCalledTimes(2));
 });
 
+it.each([
+  ['plain duplicate', '"connectors": ["alpha"],\n  "connectors": ["beta"]'],
+  ['escaped duplicate', '"connectors": ["alpha"],\n  "connec\\u0074ors": ["beta"]'],
+])(
+  'refuses structured outside-systems confirmation on %s connectors key, keeps the draft untouched, and lets the admin repair it',
+  async (_label, duplicateLine) => {
+    const path = 'agents/dup.agent.jsonc';
+    const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+    const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+    const source = `{\n  // Keep operator comment\n  "schemaVersion": 1,\n  "id": "dup",\n  "displayName": "Duplicate Agent",\n  ${duplicateLine}\n}\n`;
+    vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+    const update = vi.mocked(client.operations['runtime.file-update']);
+    update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+    renderScreen({
+      ...client,
+      operations: {
+        ...client.operations,
+        'workspace.list': vi
+          .fn()
+          .mockResolvedValue({ items: [makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha')] }),
+        'administration.connector-list': vi.fn().mockResolvedValue({ revision: 2, entries: [] }),
+        'administration.connector-worker-check': vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ALPHA_ID,
+          agentId: 'dup',
+          selections: [],
+        }),
+      },
+    });
+
+    await screen.findByText('Outside systems for Duplicate Agent');
+    expect(await screen.findByText(/defines connectors more than once/i)).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: /Confirm no systems|Confirm these systems/i })
+    ).not.toBeInTheDocument();
+
+    const editor = screen.getByRole('textbox', { name: `${path} source` }) as HTMLTextAreaElement;
+    expect(editor.value).toBe(source);
+    expect(update).not.toHaveBeenCalled();
+
+    // Once the administrator removes the duplicate key in the raw editor, confirmation works cleanly.
+    const repaired =
+      '{\n  // Keep operator comment\n  "schemaVersion": 1,\n  "id": "dup",\n  "displayName": "Duplicate Agent",\n  "connectors": ["beta"]\n}\n';
+    fireEvent.change(editor, { target: { value: repaired } });
+    await userEvent.click(await screen.findByRole('switch', { name: 'beta' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm no systems' }));
+    expect(editor.value).toContain('"connectors": []');
+    expect(editor.value).toContain('"openkit.agent-connectors.v1"');
+    expect(editor.value).not.toContain('"beta"');
+  }
+);
+
 it('never guesses Worker availability from connector-list when administration.connector-worker-check fails', async () => {
   const path = 'agents/ops.agent.jsonc';
   const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };

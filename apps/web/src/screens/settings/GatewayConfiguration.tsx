@@ -7,15 +7,7 @@ import {
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  applyEdits,
-  getNodeValue,
-  type Node as JsoncNode,
-  modify,
-  type ParseError,
-  parse,
-  parseTree,
-} from 'jsonc-parser';
+import { applyEdits, getNodeValue, modify, type ParseError, parse, parseTree } from 'jsonc-parser';
 import {
   createContext,
   type Ref,
@@ -46,6 +38,7 @@ import {
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
 import { useFileDraft } from './file-draft';
+import { assertNoDuplicateJsoncKeys } from './jsonc-keys';
 import { projectSafeValue, redactSecretShapedText } from './secret-safe';
 
 const PROVIDER_READINESS_STALE_AFTER_MS = 5 * 60_000;
@@ -1167,19 +1160,6 @@ interface StructuredPresetRow {
   readonly displayModel: string;
   readonly opaqueProvider: boolean;
   readonly opaqueModel: boolean;
-}
-
-function assertNoDuplicateJsoncKeys(node: JsoncNode, onlyKeys?: ReadonlySet<string>): void {
-  if (node.type !== 'object' || !node.children) throw new Error('Expected JSONC object.');
-  const seen = new Set<string>();
-  for (const prop of node.children) {
-    if (prop.type !== 'property' || !prop.children || prop.children.length < 1) continue;
-    const key = prop.children[0]?.value;
-    if (typeof key !== 'string') continue;
-    if (onlyKeys && !onlyKeys.has(key)) continue;
-    if (seen.has(key)) throw new Error(`Duplicate key ${key}.`);
-    seen.add(key);
-  }
 }
 
 /**

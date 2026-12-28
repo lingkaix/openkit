@@ -1,11 +1,15 @@
-import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
+import { applyEdits, getNodeValue, modify, type ParseError, parseTree } from 'jsonc-parser';
+import { findDuplicateJsoncKeys } from './jsonc-keys';
 
 /** Required feature flag proving an administrator explicitly confirmed an Agent's connector list. */
 export const AGENT_CONNECTORS_FEATURE = 'openkit.agent-connectors.v1';
 
+const AGENT_CONNECTOR_CONTROL_KEYS = new Set(['connectors', 'requiredFeatures']);
+
 /** Non-destructive view of an Agent JSONC document's connector selection state. */
 export interface ParsedAgentConnectors {
   readonly parseable: boolean;
+  readonly duplicateKeys: readonly string[];
   readonly agentId: string | null;
   readonly agentLabel: string | null;
   readonly hasConnectorsField: boolean;
@@ -38,13 +42,34 @@ function distinctStrings(value: unknown): string[] {
 /** Reads `connectors` and `requiredFeatures` from Agent JSONC without mutating source text. */
 export function parseAgentConnectorSelection(content: string): ParsedAgentConnectors {
   const errors: ParseError[] = [];
-  const raw: unknown = parse(content, errors, { allowTrailingComma: true });
-  const doc = errors.length === 0 ? asRecord(raw) : null;
-  if (!doc) {
+  const root = parseTree(content, errors, {
+    allowTrailingComma: true,
+    disallowComments: false,
+  });
+  const doc =
+    errors.length === 0 && root && root.type === 'object' ? asRecord(getNodeValue(root)) : null;
+  if (!doc || !root) {
     return {
       parseable: false,
+      duplicateKeys: [],
       agentId: null,
       agentLabel: null,
+      hasConnectorsField: false,
+      connectors: [],
+      requiredFeatures: [],
+      confirmed: false,
+      unmarked: false,
+    };
+  }
+  const displayName = typeof doc.displayName === 'string' && doc.displayName.trim();
+  const id = typeof doc.id === 'string' && doc.id.trim() ? doc.id.trim() : null;
+  const duplicateKeys = findDuplicateJsoncKeys(root, AGENT_CONNECTOR_CONTROL_KEYS);
+  if (duplicateKeys.length > 0) {
+    return {
+      parseable: true,
+      duplicateKeys,
+      agentId: id,
+      agentLabel: displayName || id || null,
       hasConnectorsField: false,
       connectors: [],
       requiredFeatures: [],
@@ -56,10 +81,9 @@ export function parseAgentConnectorSelection(content: string): ParsedAgentConnec
   const connectors = distinctStrings(doc.connectors);
   const requiredFeatures = distinctStrings(doc.requiredFeatures);
   const confirmed = requiredFeatures.includes(AGENT_CONNECTORS_FEATURE);
-  const displayName = typeof doc.displayName === 'string' && doc.displayName.trim();
-  const id = typeof doc.id === 'string' && doc.id.trim() ? doc.id.trim() : null;
   return {
     parseable: true,
+    duplicateKeys: [],
     agentId: id,
     agentLabel: displayName || id || null,
     hasConnectorsField,
@@ -73,13 +97,15 @@ export function parseAgentConnectorSelection(content: string): ParsedAgentConnec
 /**
  * Writes the explicitly confirmed connector list (including `[]`) together with
  * `openkit.agent-connectors.v1` in `requiredFeatures`, preserving existing JSONC comments.
+ * Refuses ambiguous documents with duplicate decoded `connectors` or `requiredFeatures` keys
+ * before modifying the draft, and verifies the resulting document round-trips to the exact list.
  */
 export function applyConfirmedAgentConnectors(
   content: string,
   selectedIds: readonly string[]
 ): string | null {
   const parsed = parseAgentConnectorSelection(content);
-  if (!parsed.parseable) return null;
+  if (!parsed.parseable || parsed.duplicateKeys.length > 0) return null;
   const distinctSelected = distinctStrings(selectedIds);
   const nextFeatures = parsed.requiredFeatures.includes(AGENT_CONNECTORS_FEATURE)
     ? [...parsed.requiredFeatures]
@@ -94,5 +120,17 @@ export function applyConfirmedAgentConnectors(
     formattingOptions,
   });
   updated = applyEdits(updated, featuresEdits);
+
+  // Confirm the edited JSONC decodes cleanly without duplicates and matches the exact confirmed list.
+  const verified = parseAgentConnectorSelection(updated);
+  if (
+    !verified.parseable ||
+    verified.duplicateKeys.length > 0 ||
+    !verified.confirmed ||
+    verified.connectors.length !== distinctSelected.length ||
+    verified.connectors.some((entry, index) => entry !== distinctSelected[index])
+  ) {
+    return null;
+  }
   return updated;
 }

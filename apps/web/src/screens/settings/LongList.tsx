@@ -145,13 +145,20 @@ export function usePhoneLayout(): boolean {
 export function LongList({
   summary,
   records,
+  initialQuery = '',
+  initialOpen = false,
 }: {
   summary: (filter: ListFilter) => ReactNode;
   records: (filter: ListFilter) => ReactNode;
+  initialQuery?: string;
+  initialOpen?: boolean;
 }) {
   const phone = usePhoneLayout();
-  const [filter, setFilter] = useState<ListFilter>(EMPTY_LIST_FILTER);
-  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState<ListFilter>(() => ({
+    ...EMPTY_LIST_FILTER,
+    query: initialQuery,
+  }));
+  const [open, setOpen] = useState(initialOpen);
   const fields = (
     <div className="flex flex-col gap-3">
       <Picker

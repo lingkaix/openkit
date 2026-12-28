@@ -422,7 +422,9 @@ function AgentConnectorsCard({
   const workerCheckChanged =
     workerCheckQuery.error instanceof ApiCallError &&
     workerCheckQuery.error.code === 'configuration_changed';
+  const hasDuplicates = parsed.duplicateKeys.length > 0;
   const hasUncheckedSelections =
+    !hasDuplicates &&
     workerCheckQuery.isSuccess &&
     (dirty || !parsed.confirmed || chosenIds.some((id) => !workerUsability.has(id)));
 
@@ -434,6 +436,7 @@ function AgentConnectorsCard({
   }
 
   function confirmSelection() {
+    if (hasDuplicates) return;
     const nextContent = applyConfirmedAgentConnectors(draft, chosenIds);
     if (nextContent !== null) onConfirm(nextContent);
   }
@@ -448,8 +451,22 @@ function AgentConnectorsCard({
             each time.
           </p>
         </div>
-        <StatusLight tone={parsed.unmarked ? 'notice' : parsed.confirmed ? 'positive' : 'neutral'}>
-          {parsed.unmarked ? 'Not in use' : parsed.confirmed ? 'Confirmed' : 'Not set'}
+        <StatusLight
+          tone={
+            !parsed.parseable || hasDuplicates || parsed.unmarked
+              ? 'notice'
+              : parsed.confirmed
+                ? 'positive'
+                : 'neutral'
+          }
+        >
+          {!parsed.parseable || hasDuplicates
+            ? 'Needs repair'
+            : parsed.unmarked
+              ? 'Not in use'
+              : parsed.confirmed
+                ? 'Confirmed'
+                : 'Not set'}
         </StatusLight>
       </div>
 
@@ -514,6 +531,10 @@ function AgentConnectorsCard({
 
       {!parsed.parseable ? (
         <InlineAlert message="Fix JSONC syntax errors in this Agent file before confirming outside systems." />
+      ) : hasDuplicates ? (
+        <InlineAlert
+          message={`This Agent file defines ${parsed.duplicateKeys.join(' and ')} more than once. Remove the duplicate key in the editor before confirming outside systems.`}
+        />
       ) : connectorsQuery.isLoading ? (
         <Skeleton lines={3} />
       ) : connectorsQuery.isError ? (

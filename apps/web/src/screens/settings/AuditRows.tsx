@@ -180,7 +180,8 @@ function ActionLinkSummary({ link }: { link: AuditActionLinkDisplay }) {
     <div className="mt-1 flex flex-col gap-0.5 border-s border-separator ps-2 text-xs text-fg-muted">
       {link.pin ? (
         <p className="break-all">
-          Action: {link.pin.entryId} · {link.pin.actionId} (revision {link.pin.bindingRevision})
+          Action: {link.pin.entryId} · {link.pin.actionId} (version {link.pin.version}, revision{' '}
+          {link.pin.bindingRevision})
         </p>
       ) : null}
       {link.targetKeys && link.targetKeys.length > 0 ? (
@@ -225,7 +226,9 @@ function formatActionLinkOutcome(
     if (call.destinationObservationUnavailable) {
       return 'Finished in OpenKit. Outside system observation is unavailable.';
     }
-    return 'Completed.';
+    return operation === 'action.call'
+      ? 'Finished in OpenKit. Outside completion isn’t confirmed.'
+      : 'Finished in OpenKit.';
   }
   if (call.status === 'queued' || call.status === 'running') return 'In progress.';
   if (call.status === 'denied' || call.status === 'cancelled') return 'Not sent.';
