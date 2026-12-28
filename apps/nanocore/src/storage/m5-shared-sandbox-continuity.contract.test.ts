@@ -733,6 +733,43 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       })
     ).toEqual({ allowed: true, fastPath: false });
 
+    // B and C still agree and can read A's Thread, but neither retains A's model reach.
+    const narrowed = {
+      dataRoot: f.fixture.dataRoot,
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
+        workspaceAgents: ['agent-b', 'agent-c'].map((agentId) => ({
+          agentId,
+          allowedLogicalModelIds: ['gpt-5'],
+        })),
+      }),
+    };
+    expect(
+      await evaluateSharedSandboxCallParity({
+        owner: narrowed,
+        sandboxRuntimeId: 'sbx_m5_call_1',
+        initialExposure: envA.initialExposure,
+        storedState: {
+          fenced: false,
+          openParticipants: [storedRefOf(workerB)],
+          disposedParticipants: [disposedA],
+        },
+        openWorkers: [workerB],
+      })
+    ).toMatchObject({ allowed: false, action: 'refuse-and-stop', reason: 'live-reach-mismatch' });
+    expect(
+      await evaluateSandboxSharingAdmission({
+        owner: narrowed,
+        candidate: workerC,
+        candidateManifest: f.manifest,
+        sandbox: f.makeSandbox([
+          f.participantRow(workerA, 'disposed', envA),
+          f.participantRow(workerB, 'claimed', envA),
+        ]),
+        sandboxManifest: f.manifest,
+        openResidents: [workerB],
+      })
+    ).toMatchObject({ decision: 'separate-sandbox', reason: 'live-reach-mismatch' });
+
     // 2. Narrowed disposed Thread A after A exited: LONE surviving Worker B (openParticipants.length === 1) MUST refuse-and-stop.
     // A managed boundary allowing only agent-a keeps agent-b and agent-c with identical live reach
     // with each other — proving the stop is driven strictly by disposed Participant A.

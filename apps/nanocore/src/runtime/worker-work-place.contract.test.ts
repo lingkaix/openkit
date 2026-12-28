@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   arrangeActionRules,
@@ -9,8 +10,10 @@ import {
   arrangeToolRestriction,
 } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  completeTurn,
   endOfTask,
   type OutsideHost,
   openWorkers,
@@ -358,22 +361,50 @@ describe('the storage of a Thread', () => {
   });
 
   it('wakes on a fresh Sandbox incarnation with the retained durable Volume after sleep and refuses stale pre-sleep authority (A-SBX-67..70, A-FLT-42)', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, withSources(attached));
     const { workspaceId } = seed.team;
+    // The Host's second patch contains edits to tracked files and a new, untracked file.
+    const changes = Buffer.from(hostCandidates.find(({ name }) => name === 'second')!.patch);
+    const captures: unknown[] = [];
+    host.beforeReport = async (status) => {
+      if (
+        status.kind === 'transfer' &&
+        status.phase === 'succeeded' &&
+        'outcome' in status.result
+      ) {
+        if (status.result.outcome !== 'baseline') captures.push(status.result);
+      }
+    };
+    host.worker = async (turn) => {
+      expect((await turn.infer('Before sleep')).status).toBe(200);
+      host.leave(turn, changes);
+      await completeTurn(turn);
+    };
     const first = await work(core, host);
     expect(first.end).toMatchObject({ status: 'completed', error: null });
+    expect(captures).toMatchObject([
+      { outcome: 'candidate', sha256: `sha256:${sha256Hex(changes)}` },
+    ]);
     const firstSandboxId = first.turn.place.spec.sandboxId;
     const firstGeneration = first.turn.place.spec.storage.attachmentGeneration;
 
     // Sleep boundary: the first incarnation ended while the durable Volume stays retained on the Host.
+    captures.length = 0;
+    host.worker = async (turn) => {
+      expect([401, 403]).toContain((await first.turn.infer('After sleep')).status);
+      expect((await turn.infer('After sleep')).status).toBe(200);
+      await completeTurn(turn);
+    };
     const woken = await work(core, host, first.threadId);
     expect(woken.end).toMatchObject({ status: 'completed', error: null });
+    // Without a second write, the Host hashes the retained bytes against the first capture.
+    expect(captures).toMatchObject([{ outcome: 'no_new_head', unstable: false }]);
     expect(woken.turn.place.spec.sandboxId).not.toBe(firstSandboxId);
     expect(storageOf(woken.turn)).toBe(storageOf(first.turn));
     expect(woken.turn.place.spec.storage.attachmentGeneration).toBeGreaterThan(firstGeneration);
     expect(resumeOf(woken.turn)).toMatchObject({ locator: first.turn.lineage.launchId });
 
-    // Stale pre-sleep authority: an unauthorized/forged session cannot wake the retained Volume or start a Sandbox.
+    // Separately, a fabricated human session cannot start a Task.
     const refusedWake = await core.call(
       'task.start',
       { workspaceId, threadId: first.threadId, input: 'Attempt wake with stale session.' },

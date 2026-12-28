@@ -54,7 +54,6 @@ import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-
 import {
   type OpenExecutionSandboxSummary,
   readSandboxTokenFenceOffMain,
-  type SandboxParticipantSummary,
 } from './execution-turn-storage-ops.js';
 import { OPENKIT_WORK_TOOLS } from './openkit-work-supply.js';
 import {
@@ -947,7 +946,14 @@ interface SharedEvaluationContext {
   readonly hasGoalTaskByWorkerKey: ReadonlyMap<string, boolean>;
 }
 
-interface EvaluatedWorkerReach {
+/** Live only: distinguish ordinary grant withdrawal from loss of access to resident data. */
+export interface IncarnationExposure {
+  readonly exposureDigest: string;
+  readonly nonGrantDigest: string;
+  readonly grantUses: ReadonlySet<string>;
+}
+
+interface EvaluatedWorkerReach extends IncarnationExposure {
   readonly worker: SharingWorkerContext;
   readonly admission: SchedulerAdmissionAuthorityRecord;
   readonly aep: AgentEnvironmentPackage;
@@ -955,7 +961,6 @@ interface EvaluatedWorkerReach {
   readonly entry: ThreadAccessEntry;
   readonly ownThreadAudience: ThreadAudience;
   readonly reachKey: string;
-  readonly exposureDigest: string;
 }
 
 function workerGoalKey(worker: Pick<SharingWorkerContext, 'threadId' | 'turnId'>): string {
@@ -1290,9 +1295,40 @@ async function evaluateWorkerReachInSnapshot(input: {
       .sort((a, b) => compareCodeUnits(a.id, b.id)),
   };
 
+  // Keep the complete v2 comparison at JOIN. At use, A-VLT-13 permits only subtraction
+  // of mediated grant operations, not a new operation or a change to any other right.
+  const grantUses = new Set<string>();
+  for (const grant of reachableWorkspaceVaultGrants) {
+    for (const use of grant.allowed) {
+      grantUses.add(canonicalJsonText(['workspace', grant.grantId, grant.vaultReferenceId, use]));
+    }
+  }
+  for (const grant of reachableServerMcpGrants) {
+    for (const use of grant.allowedOps) {
+      grantUses.add(canonicalJsonText(['server', grant.grantId, grant.vaultReferenceId, use]));
+    }
+  }
+  const nonGrantDigest = sha256CanonicalJson({
+    ...reachPayload,
+    reachableWorkspaceVaultGrants: [],
+    reachableServerMcpGrants: [],
+    liveTeamToolAccess: reachPayload.liveTeamToolAccess.map((server) => {
+      if (!server.bindings) return server;
+      const bindings = server.bindings.map(({ allowedOps, ...binding }) => {
+        for (const use of allowedOps) {
+          grantUses.add(canonicalJsonText(['tool', server.serverId, binding, use]));
+        }
+        return binding;
+      });
+      return { ...server, bindings };
+    }),
+  });
+
   return {
     ok: true,
     reach: {
+      nonGrantDigest,
+      grantUses,
       worker,
       admission,
       aep,
@@ -1630,6 +1666,7 @@ export async function evaluateCreatorSharingEnvelope(input: {
 }): Promise<{
   readonly sharingGroup: string;
   readonly exposureDigest: string;
+  readonly initialExposure: IncarnationExposure;
   readonly exposureVersion: typeof SHARED_SANDBOX_EXPOSURE_VERSION;
   readonly subject: TurnSharingSubject;
 } | null> {
@@ -1645,6 +1682,11 @@ export async function evaluateCreatorSharingEnvelope(input: {
   return {
     sharingGroup: reach.subject.sharingGroupKey,
     exposureDigest: reach.exposureDigest,
+    initialExposure: {
+      exposureDigest: reach.exposureDigest,
+      nonGrantDigest: reach.nonGrantDigest,
+      grantUses: reach.grantUses,
+    },
     exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
     subject: reach.subject,
   };
@@ -1706,8 +1748,11 @@ export async function evaluateSandboxSharingAdmission(input: {
   if (openParticipantRows.some((p) => p.threadId === candidate.threadId)) {
     return separate('sandbox-duplicate-thread');
   }
+  const exposed = sandbox.participants.filter(
+    (p) => p.state !== 'disposed' || !p.unusedReservation
+  );
   if (
-    sandbox.participants.some((p) => p.exposureVersion !== SHARED_SANDBOX_EXPOSURE_VERSION) ||
+    exposed.some((p) => p.exposureVersion !== SHARED_SANDBOX_EXPOSURE_VERSION) ||
     !sandbox.sandboxCompatibilityKey.startsWith('compat-v2:')
   ) {
     return separate('sandbox-legacy-incompatible');
@@ -1723,9 +1768,7 @@ export async function evaluateSandboxSharingAdmission(input: {
     return separate('stored-participants-mismatch');
   }
 
-  const disposedParticipants: readonly SandboxParticipantSummary[] = sandbox.participants.filter(
-    (p) => p.state === 'disposed'
-  );
+  const disposedParticipants = exposed.filter((p) => p.state === 'disposed');
 
   const result = await evaluateWorkerSetParity({
     owner,
@@ -1739,21 +1782,10 @@ export async function evaluateSandboxSharingAdmission(input: {
   }
   const candidateReach = result.evaluated[0]!;
   if (disposedParticipants.length > 0) {
-    // When open residents remain, compare disposed rows against the persisted resident envelope
-    // (live parity between candidate and openResidents was already proved above); when zero open
-    // residents remain (warm Sandbox), compare disposed rows directly against candidateReach.
-    const baselineSharingGroup =
-      openParticipantRows.length > 0
-        ? openParticipantRows[0]!.sharingGroup
-        : candidateReach.subject.sharingGroupKey;
-    const baselineExposureDigest =
-      openParticipantRows.length > 0
-        ? openParticipantRows[0]!.exposureDigest
-        : candidateReach.exposureDigest;
-    if (disposedParticipants.some((p) => p.sharingGroup !== baselineSharingGroup)) {
+    if (exposed.some((p) => p.sharingGroup !== candidateReach.subject.sharingGroupKey)) {
       return separate('person-or-credential-mismatch', candidateReach.subject);
     }
-    if (disposedParticipants.some((p) => p.exposureDigest !== baselineExposureDigest)) {
+    if (exposed.some((p) => p.exposureDigest !== candidateReach.exposureDigest)) {
       return separate('live-reach-mismatch', candidateReach.subject);
     }
   }
@@ -1780,6 +1812,7 @@ export async function evaluateSandboxSharingAdmission(input: {
 export async function evaluateSharedSandboxCallParity(input: {
   readonly owner: SharingEvaluationOwner;
   readonly sandboxRuntimeId: string;
+  readonly initialExposure?: IncarnationExposure | undefined;
   /** Optional already-read stored fence + participant state; if omitted, reads `nanohost.sqlite`. */
   readonly storedState?:
     | {
@@ -1865,11 +1898,22 @@ export async function evaluateSharedSandboxCallParity(input: {
     }
     return refuseAndStop(result.reason);
   }
-  if (disposedParticipants.length > 0) {
-    const liveSharingGroup = result.evaluated[0]!.subject.sharingGroupKey;
-    if (disposedParticipants.some((p) => p.sharingGroup !== liveSharingGroup)) {
-      return refuseAndStop('person-or-credential-mismatch');
-    }
+  const live = result.evaluated[0]!;
+  if (disposedParticipants.some((p) => p.sharingGroup !== live.subject.sharingGroupKey)) {
+    return refuseAndStop('person-or-credential-mismatch');
+  }
+  const initial = input.initialExposure;
+  const expected = initial?.exposureDigest ?? live.exposureDigest;
+  if (disposedParticipants.some((p) => p.exposureDigest !== expected)) {
+    return refuseAndStop('live-reach-mismatch');
+  }
+  if (
+    initial &&
+    live.exposureDigest !== expected &&
+    (live.nonGrantDigest !== initial.nonGrantDigest ||
+      [...live.grantUses].some((use) => !initial.grantUses.has(use)))
+  ) {
+    return refuseAndStop('live-reach-mismatch');
   }
   return { allowed: true, fastPath: false };
 }

@@ -140,6 +140,7 @@ import {
   evaluateCreatorSharingEnvelope,
   evaluateSandboxSharingAdmission,
   evaluateSharedSandboxCallParity,
+  type IncarnationExposure,
   isRestrictedPlacement,
   type OpenSharingWorkerContext,
   type SandboxStaticManifest,
@@ -620,6 +621,7 @@ interface LiveSharedSandbox {
   readonly sandboxCompatibilityKey: string;
   readonly maxActiveTurns: number;
   readonly staticManifest: SandboxStaticManifest;
+  readonly initialExposure: IncarnationExposure | undefined;
   readonly creatorIdentity: {
     readonly backendSessionId: string;
     readonly packageSnapshotId: string;
@@ -2045,6 +2047,7 @@ export function createWorkerTurnRunner(deps: {
     const decision = await evaluateSharedSandboxCallParity({
       owner: { dataRoot, runtimeConfig },
       sandboxRuntimeId: live.sandboxRuntimeId,
+      initialExposure: live.initialExposure,
       storedState: stored,
       openWorkers,
     });
@@ -4699,6 +4702,7 @@ export function createWorkerTurnRunner(deps: {
               const parity = await evaluateSharedSandboxCallParity({
                 owner: { dataRoot, runtimeConfig },
                 sandboxRuntimeId: candidate.sandboxRuntimeId,
+                initialExposure: candidate.initialExposure,
                 storedState: storedFence,
                 openWorkers: workersForStoredOpenParticipants(
                   candidate,
@@ -5110,6 +5114,7 @@ export function createWorkerTurnRunner(deps: {
         sandboxCompatibilityKey: creatorCompatibilityKey,
         maxActiveTurns: effectiveMaxActiveTurns,
         staticManifest: creatorManifest,
+        initialExposure: creatorSharing?.initialExposure,
         creatorIdentity: identity,
         creatorAttemptId: attemptId,
         knownParticipants: new Map(),

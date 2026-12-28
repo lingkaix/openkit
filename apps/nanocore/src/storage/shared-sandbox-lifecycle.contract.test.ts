@@ -4556,6 +4556,11 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
 
     // 5. Compatible joiner reuses Participant A's freed slot cleanly while disposed Participant A remains tracked!
+    fixture.core
+      .prepare(
+        "UPDATE scheduler_execution_attempts SET disposition = 'not_accepted' WHERE attempt_id = ?"
+      )
+      .run(workerWarmReuse.attemptId);
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -4601,6 +4606,36 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         exposureVersion: '2',
       },
     ]);
+
+    // The Turn ends before contributor admission or delivery. J2 retains the reservation,
+    // but only A's actual exposure can constrain B or a later joiner.
+    const unused = {
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      participantId: 'sp_warm_reuse',
+      closeRef: `pre-t1:sp_warm_reuse:${workerWarmReuse.attemptId}`,
+    };
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'close-participant',
+      ...unused,
+      closeDeadlineAt: '2099-01-01T00:10:00.000Z',
+    });
+    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+      kind: 'dispose-participant',
+      ...unused,
+      proof: { kind: 'never-sent-pre-t1' },
+    });
+    const afterRefusal = await readSandboxTokenFenceOffMain(fixture.dataRoot, sbx.sandboxRuntimeId);
+    expect(afterRefusal.disposedParticipants).toEqual(afterWarm.disposedParticipants);
+    const current = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).find(
+      (s) => s.sandboxRuntimeId === sbx.sandboxRuntimeId
+    )!;
+    expect(current.participants).toContainEqual(
+      expect.objectContaining({
+        participantId: unused.participantId,
+        state: 'disposed',
+        unusedReservation: true,
+      })
+    );
   });
 });
 
