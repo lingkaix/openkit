@@ -38,6 +38,7 @@ import {
   finishCapabilityCallOffMain,
   type McpToolDefinitionAdmission,
   mcpToolContactUsage,
+  readCapabilityAdmissionProofOffMain,
   readMcpToolSchemaSnapshotOffMain,
   type StartedCapabilityCall,
   startCapabilityCallOffMain,
@@ -76,7 +77,7 @@ import {
   readAdmittedPolicyDocumentOffMain,
   resolveAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
-import { PolicyInterception } from '../policy/interception.js';
+import { type DeterministicPolicyParticipant, PolicyInterception } from '../policy/interception.js';
 import {
   currentWorkspaceAuthority,
   isCurrentServerPolicyAuthor,
@@ -177,6 +178,8 @@ export interface WorkerToolPorts {
   ) => ToolServer;
   /** The credentials that the running Worker of a Turn holds. */
   readonly secretsOf: (turnId: string) => readonly string[];
+  /** Optional deterministic participant used by required Policy gates. */
+  readonly policyParticipant?: DeterministicPolicyParticipant | undefined;
 }
 
 /** A Worker with the decision about what its person may do here and its canonical mediation subject. */
@@ -273,7 +276,7 @@ export function createWorkerTools(
   ports: WorkerToolPorts
 ): { readonly mountRoutes: (app: CoreApp) => void; readonly capturedCall: CapturedCall } {
   const { admission, dataRoot, runtimeConfig, shutdown } = services;
-  const interception = new PolicyInterception();
+  const interception = new PolicyInterception(ports.policyParticipant);
   const builtIn = new Map([
     [OPENKIT_WORK_MCP_ID, createOpenkitWorkTools(services, ports.captureFile)],
     [OPENKIT_GENERATIVE_MCP_ID, createOpenkitGenerativeTools(services)],
@@ -864,6 +867,7 @@ export function createWorkerTools(
     signal: AbortSignal
   ): Promise<{
     readonly recorded: boolean;
+    readonly decisionId?: string | undefined;
     readonly refusal: CallEnd | null;
     readonly policyRevision: string;
     readonly evaluatedRules: PolicyEvaluatedRulesV1 | undefined;
@@ -938,6 +942,8 @@ export function createWorkerTools(
               })
             : worker.kernel,
       });
+      const decisionId = decision.routineBaselineCallAllow ? undefined : decision.decisionId;
+      const recorded = decisionId !== undefined;
       const current = policyDigest(
         await readAdmittedPolicyDocumentOffMain(
           dataRoot,
@@ -945,21 +951,31 @@ export function createWorkerTools(
         )
       );
       if (current !== policyRevision || signal.aborted)
-        return {
-          recorded: true,
-          refusal: refused,
-          policyRevision: current,
-          evaluatedRules: undefined,
-        };
+        return recorded && decision.result !== 'allow'
+          ? {
+              recorded: true,
+              decisionId,
+              refusal: refused,
+              policyRevision: current,
+              evaluatedRules: undefined,
+            }
+          : {
+              recorded: false,
+              refusal: refused,
+              policyRevision: current,
+              evaluatedRules: undefined,
+            };
       if (decision.result !== 'allow')
         return {
-          recorded: true,
+          recorded,
+          ...(decisionId ? { decisionId } : {}),
           refusal: refused,
           policyRevision,
           evaluatedRules: decision.evaluatedRules,
         };
       return {
-        recorded: true,
+        recorded,
+        ...(decisionId ? { decisionId } : {}),
         refusal: null,
         policyRevision,
         evaluatedRules: decision.evaluatedRules,
@@ -1429,26 +1445,33 @@ export function createWorkerTools(
     const approved = approval && (await check());
     let first = approved ?? (await admit());
     let gateRecorded = false;
+    let gateDecisionId: string | undefined;
     let gateRevision: string | undefined;
     if (!first.refusal && !server.needsRunningTurn) {
-      const gate = await askRequiredGate(
-        environment,
-        server,
-        toolName,
-        id,
-        input,
-        authorize,
-        signal
-      );
-      gateRecorded = gate.recorded;
-      gateRevision = gate.policyRevision;
-      if (gate.refusal)
-        first = {
-          policyRevision: gate.policyRevision,
-          evaluatedRules: gate.evaluatedRules,
-          refusal: gate.refusal,
-          decided: true,
-        };
+      const existingProof = await readCapabilityAdmissionProofOffMain(owner, id);
+      const alreadyStarted =
+        existingProof.kind !== 'missing' || existingProof.reason !== 'call-not-found';
+      if (!alreadyStarted) {
+        const gate = await askRequiredGate(
+          environment,
+          server,
+          toolName,
+          id,
+          input,
+          authorize,
+          signal
+        );
+        gateRecorded = gate.recorded;
+        gateDecisionId = gate.decisionId;
+        gateRevision = gate.policyRevision;
+        if (gate.refusal)
+          first = {
+            policyRevision: gate.policyRevision,
+            evaluatedRules: gate.evaluatedRules,
+            refusal: gate.refusal,
+            decided: true,
+          };
+      }
     }
     const waitsForPerson = !first.refusal && first.needsApproval;
     // S3 §4.4: A routine baseline allow (final, successful built-in baseline with proved empty,
@@ -1474,7 +1497,10 @@ export function createWorkerTools(
             true
           )
         : undefined;
-    const startWasAllowed = startDecision?.result === 'allow' || isRoutineBaselineAllow;
+    const gateAllowedStart =
+      recordsTeamDecision && !first.refusal && !waitsForPerson && gateDecisionId !== undefined;
+    const startWasAllowed =
+      startDecision?.result === 'allow' || isRoutineBaselineAllow || gateAllowedStart;
     let allowRecorded = startWasAllowed;
     const baselineAdmissionProof =
       isRoutineBaselineAllow && recordsTeamDecision
@@ -1484,6 +1510,21 @@ export function createWorkerTools(
             enforcementPoint: 'worker.tool-call',
           } as const)
         : undefined;
+    const gateAdmissionProof =
+      recordsTeamDecision &&
+      !approval &&
+      !startDecision &&
+      !baselineAdmissionProof &&
+      !waitsForPerson &&
+      gateDecisionId
+        ? ({
+            kind: 'decision',
+            admissionDecisionId: gateDecisionId,
+          } as const)
+        : undefined;
+    const admissionProof = baselineAdmissionProof ?? gateAdmissionProof;
+    const validCommandRequestId =
+      requestId && RequestIdSchema.safeParse(requestId).success ? requestId : undefined;
     const started = await startCapabilityCallOffMain(owner, {
       callId: id,
       context: {
@@ -1494,7 +1535,6 @@ export function createWorkerTools(
         turnId,
         agentId,
         launchId,
-        ...(requestId && RequestIdSchema.safeParse(requestId).success ? { requestId } : {}),
         packageSnapshotId: environment.snapshotId,
         family: 'mcp',
         operation: TOOL_CALL,
@@ -1504,8 +1544,11 @@ export function createWorkerTools(
         schemaSnapshotId: approved && !approved.refusal ? approved.schemaSnapshotId : null,
         redactionClass: 'metadata-only',
       },
+      ...(validCommandRequestId
+        ? { auditLineage: { commandRequestId: validCommandRequestId } }
+        : {}),
       ...(startDecision ? { decision: startDecision } : {}),
-      ...(baselineAdmissionProof ? { admissionProof: baselineAdmissionProof } : {}),
+      ...(admissionProof ? { admissionProof } : {}),
     });
     if (!started.inserted)
       return (
@@ -1532,8 +1575,13 @@ export function createWorkerTools(
         const now = await check();
         if (now.refusal) {
           if (approval) await storeLater(decisionOf(now, approval, false));
-          else if (recordsTeamDecision && now.decided && startWasAllowed)
-            await storeLater(decidedOf(now, false));
+          else if (recordsTeamDecision && now.decided && (startWasAllowed || waitsForPerson))
+            await storeLater(
+              decidedOf(
+                now,
+                waitsForPerson && !startDecision && !baselineAdmissionProof && !gateRecorded
+              )
+            );
           return now.refusal;
         }
         const { worker, call, needsApproval } = now;
@@ -1548,6 +1596,7 @@ export function createWorkerTools(
             authorize,
             signal
           );
+          const priorGateRecorded = gateRecorded;
           if (gate.recorded) gateRecorded = true;
           gateRevision = gate.policyRevision;
           if (gate.refusal) {
@@ -1564,7 +1613,7 @@ export function createWorkerTools(
                   false
                 )
               );
-            else if (recordsTeamDecision && startWasAllowed)
+            else if (recordsTeamDecision && (startWasAllowed || (waitsForPerson && !gate.recorded)))
               await storeLater(
                 decidedOf(
                   {
@@ -1573,7 +1622,7 @@ export function createWorkerTools(
                     refusal: gate.refusal,
                     decided: true,
                   },
-                  false
+                  waitsForPerson && !startDecision && !baselineAdmissionProof && !priorGateRecorded
                 )
               );
             return gate.refusal;
