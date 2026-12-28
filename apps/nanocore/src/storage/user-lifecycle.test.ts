@@ -168,8 +168,16 @@ describe('canonical user lifecycle', () => {
       expect(getOpenKitAccessTokenRecordInTx(tx, tokenId)).toEqual(stored);
       const workspace = allocateEntityId('ws');
       const change = coreDb.sqlite.prepare(
-        'UPDATE openkit_access_tokens SET scope = ?, workspace_ids_json = ?, expires_at = ?, status = ?, revoked_at = ? WHERE token_id = ?'
+        'UPDATE openkit_access_tokens SET scope = ?, expires_at = ?, status = ?, revoked_at = ? WHERE token_id = ?'
       );
+      const clear = coreDb.sqlite.prepare('DELETE FROM token_workspaces WHERE token_id = ?');
+      const bind = coreDb.sqlite.prepare(
+        'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)'
+      );
+      const setBindings = (ids: readonly string[]) => {
+        clear.run(tokenId);
+        for (const id of ids) bind.run(tokenId, id);
+      };
       const read = () => getOpenKitAccessTokenRecordInTx(tx, tokenId);
       for (const [expires, status, revoked] of [
         ['not a date', 'active', null],
@@ -178,31 +186,32 @@ describe('canonical user lifecycle', () => {
         [input.expiresAt, 'revoked', 'not a date'],
         [input.expiresAt, 'unexpected', null],
       ] as const) {
-        change.run('user', '[]', expires, status, revoked, tokenId);
+        change.run('user', expires, status, revoked, tokenId);
         expect.soft(read, `Channel lifecycle: ${status} / ${expires} / ${revoked}`).toThrow();
       }
       for (const [scope, ids] of [
         ['unknown', [workspace]],
         ['workspace', []],
-        ['workspace-readonly', [workspace, null]],
+        ['workspace-readonly', []],
+        ['workspace-readonly', [workspace, 'not a Workspace ID']],
         ['workspace', ['not a Workspace ID']],
         ['user', [workspace]],
-        ['user', [false]],
-        ['user', {}],
+        ['server-admin', [workspace]],
+        ['server-admin', []],
       ] as const) {
-        change.run(scope, JSON.stringify(ids), input.expiresAt, 'active', null, tokenId);
+        change.run(scope, input.expiresAt, 'active', null, tokenId);
+        setBindings(ids);
         expect.soft(read, `Channel scope: ${scope} / ${JSON.stringify(ids)}`).toThrow();
       }
-      change.run(
-        'workspace',
-        JSON.stringify([workspace]),
-        now.toISOString(),
-        'expired',
-        null,
-        tokenId
-      );
+      setBindings([workspace]);
+      for (const scope of ['workspace', 'workspace-readonly'] as const) {
+        change.run(scope, input.expiresAt, 'active', null, tokenId);
+        expect(read()).toMatchObject({ scope, status: 'active', workspaceIds: [workspace] });
+      }
+      change.run('workspace', now.toISOString(), 'expired', null, tokenId);
       expect(read()).toMatchObject({ status: 'expired', workspaceIds: [workspace] });
-      change.run('user', '[]', input.expiresAt, 'active', null, tokenId);
+      clear.run(tokenId);
+      change.run('user', input.expiresAt, 'active', null, tokenId);
       expect(revokeOpenKitAccessTokenRecordInTx(tx, tokenId, now)?.status).toBe('revoked');
       expect(read()).toMatchObject({ status: 'revoked', revokedAt: now.toISOString() });
       // A reader must also check the association when a restored row did not pass through insert.

@@ -85,11 +85,11 @@ export async function setupAdminFixture() {
   fixture.core
     .prepare(
       `INSERT INTO openkit_access_tokens (
-         token_id, token_hash, owner_user_id, scope, workspace_ids_json,
+         token_id, token_hash, owner_user_id, scope,
          status, issued_at, expires_at, revoked_at, predecessor_token_id,
          rotated_grace_expires_at, last_used_at, last_used_entry, last_used_source,
          schema_version, issuer_ref_json, principal_ref_json, run_subject_json
-       ) VALUES (?, ?, ?, 'server-admin', '[]', 'active', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL, NULL, NULL)`
+       ) VALUES (?, ?, ?, 'server-admin', 'active', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL, NULL, NULL)`
     )
     .run(tokenId, 'a'.repeat(64), adminUserId, nowIso, futureIso);
 

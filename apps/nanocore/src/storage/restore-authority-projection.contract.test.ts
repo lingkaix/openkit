@@ -102,7 +102,7 @@ it('requires the original restore credential even with another active administra
   const issue = (id: string) =>
     db
       .prepare(
-        `INSERT INTO openkit_access_tokens (token_id,token_hash,owner_user_id,scope,workspace_ids_json,status,issued_at,expires_at) VALUES (?,?,?,'server-admin','[]','active',?,'2099-01-01T00:00:00.000Z')`
+        `INSERT INTO openkit_access_tokens (token_id,token_hash,owner_user_id,scope,status,issued_at,expires_at) VALUES (?,?,?,'server-admin','active',?,'2099-01-01T00:00:00.000Z')`
       )
       .run(id, id, ownerA, AT);
   issue(ids[0]);

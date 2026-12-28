@@ -117,14 +117,13 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
       try {
         db.prepare(
           `INSERT INTO openkit_access_tokens (
-             token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json,
+             token_id, token_hash, owner_user_id, scope, schema_version,
              status, issued_at, expires_at, issuer_ref_json, principal_ref_json
-           ) VALUES (?, ?, ?, 'workspace', 1, ?, 'active', ?, ?, ?, ?)`
+           ) VALUES (?, ?, ?, 'workspace', 1, 'active', ?, ?, ?, ?)`
         ).run(
           channelTokenId,
           hashOpenKitAccessTokenSecret(channelTokenSecret),
           owner.userId,
-          JSON.stringify([workspaceId]),
           nowIso,
           expiresAt,
           JSON.stringify({ kind: 'user', id: owner.userId }),
@@ -133,6 +132,10 @@ describe('RC9 restore mechanism boundaries and retained format invariants', () =
             id: channelTokenId,
             channel: { id: 'ch_test_restore', ends: `sha256:${'a'.repeat(64)}` },
           })
+        );
+        db.prepare('INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)').run(
+          channelTokenId,
+          workspaceId
         );
       } finally {
         db.close();

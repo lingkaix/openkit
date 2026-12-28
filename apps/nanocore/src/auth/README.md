@@ -41,7 +41,7 @@ A Token never does more than its person may do now, and every issuer before it m
 
 ## Records of people and Tokens
 
-`identity-storage.ts` and `identity-tx.ts` run the reads and writes of identity in the storage worker. The files with `codecs` in their name describe what crosses to the worker; it never gets a password or a Token, only a hash. Each change is stored in one transaction with its Audit event.
+`identity-storage.ts` and `identity-tx.ts` run the reads and writes of identity in the storage worker. The files with `codecs` in their name describe what crosses to the worker; it never gets a password or a Token, only a hash. Each change is stored in one transaction with its Audit event. Workspace bindings live in the `token_workspaces(token_id, workspace_id)` child relation in Core: `workspace` and `workspace-readonly` Tokens require a non-empty set, `server-admin` and `user` Tokens require none, and reads, writes, rotation, admin recovery, and whole-deployment restore enforce those bounds in the same transaction.
 
 - The exchange in `mcp-oauth.ts` uses the same Token transaction for a person's own client. It requires current membership in each selected Workspace and gives the client an integration identity.
 - `credential-operations.ts` lists, issues, rotates and withdraws credentials.

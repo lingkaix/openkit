@@ -144,7 +144,7 @@ function initializePolicy(target: StorageFixture, adminId: string, adminTokenId:
     );
   target.core
     .prepare(
-      `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json, status, issued_at, expires_at) VALUES (?, ?, ?, 'server-admin', 1, '[]', 'active', ?, ?)`
+      `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, status, issued_at, expires_at) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?)`
     )
     .run(
       adminTokenId,

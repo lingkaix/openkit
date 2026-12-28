@@ -537,6 +537,7 @@ describe('whole-deployment restore preserves access endings', () => {
       users: 'auth/better-auth-native.ts (captured)',
       account: 'auth/better-auth-native.ts (reconciled)',
       openkit_access_tokens: 'auth/identity-tx.ts and auth/channel-token-tx.ts',
+      token_workspaces: 'auth/identity-tx.ts (Workspace scope of each access Token)',
       server_settings: 'auth/identity-tx.ts (default server admin token reconciled)',
       workspace_registry: 'workspace/data-root-restore-endings.ts (captured owner)',
       workspace_members: 'auth/membership-copy.ts (captured)',
@@ -2241,9 +2242,9 @@ describe('restore inspection at the command boundary', () => {
           const channel = { id: 'fixture', ends: `sha256:${'0'.repeat(64)}` };
           db.prepare(
             `INSERT INTO openkit_access_tokens
-             (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at,
+             (token_id, token_hash, owner_user_id, scope, status, issued_at,
               expires_at, revoked_at, issuer_ref_json, principal_ref_json)
-             VALUES (?, 'fixture', ?, ?, '[]', 'active', '2026-12-26T00:00:00Z', ?, ?, ?, ?)`
+             VALUES (?, 'fixture', ?, ?, 'active', '2026-12-26T00:00:00Z', ?, ?, ?, ?)`
           ).run(
             id,
             owner,
@@ -2253,7 +2254,18 @@ describe('restore inspection at the command boundary', () => {
             JSON.stringify({ kind: 'user', id: owner }),
             JSON.stringify({ kind: 'integration', id, channel })
           );
-        } else db.prepare("UPDATE openkit_access_tokens SET workspace_ids_json = '{'").run();
+        } else {
+          // A server-admin Token cannot have a Workspace binding.
+          expect(
+            db
+              .prepare(
+                `INSERT INTO token_workspaces (token_id, workspace_id)
+                 SELECT token_id, ? FROM openkit_access_tokens
+                 WHERE token_id = ? AND scope = 'server-admin'`
+              )
+              .run(seeded.team.workspaceId, seeded.narrowedAdminTokenId).changes
+          ).toBe(1);
+        }
       } finally {
         db.close();
       }

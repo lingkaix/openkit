@@ -132,7 +132,7 @@ interface RecoveryTokenRow {
   token_hash: string;
   owner_user_id: string;
   scope: string;
-  workspace_ids_json: string;
+  workspace_count: number;
   status: string;
   expires_at: string;
   revoked_at: string | null;
@@ -374,7 +374,7 @@ function assertCompletedRecovery(
     token.token_hash !== hashOpenKitAccessTokenSecret(envelope.token) ||
     token.owner_user_id !== envelope.ownerUserId ||
     token.scope !== 'server-admin' ||
-    token.workspace_ids_json !== '[]' ||
+    token.workspace_count !== 0 ||
     token.status !== 'active' ||
     token.expires_at !== envelope.expiresAt ||
     token.revoked_at !== null ||
@@ -410,10 +410,11 @@ function assertCompletedRecovery(
 function readRecoveryToken(coreDb: CoreDb, tokenId: string): RecoveryTokenRow | undefined {
   return coreDb.sqlite
     .prepare(
-      `SELECT token_id, token_hash, owner_user_id, scope, workspace_ids_json, status,
-              expires_at, revoked_at, predecessor_token_id, rotated_grace_expires_at
-       FROM openkit_access_tokens
-       WHERE token_id = ?`
+      `SELECT t.token_id, t.token_hash, t.owner_user_id, t.scope,
+              (SELECT count(*) FROM token_workspaces tw WHERE tw.token_id = t.token_id) AS workspace_count,
+              t.status, t.expires_at, t.revoked_at, t.predecessor_token_id, t.rotated_grace_expires_at
+       FROM openkit_access_tokens AS t
+       WHERE t.token_id = ?`
     )
     .get(tokenId) as RecoveryTokenRow | undefined;
 }

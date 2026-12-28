@@ -200,10 +200,10 @@ function createHarness(options?: {
     fixture.core
       .prepare(
         `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, schema_version, workspace_ids_json,
+           token_id, token_hash, owner_user_id, scope, schema_version,
            status, issued_at, expires_at, predecessor_token_id, issuer_ref_json,
            principal_ref_json, run_subject_json
-         ) VALUES (?, ?, ?, 'server-admin', 1, '[]', 'active', ?, ?, NULL, NULL, NULL, NULL)`
+         ) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?, NULL, NULL, NULL, NULL)`
       )
       .run(tokenId, hashOpenKitAccessTokenSecret(`okt_${tokenId}`), ownerUserId, PAST, expiresAt);
   }

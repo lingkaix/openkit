@@ -25,8 +25,8 @@ it('checks current supply authority in discovery and again before a write', asyn
       .run(userId, 'Person', `${userId}@example.test`);
     core
       .prepare(`INSERT INTO openkit_access_tokens
-      (token_id, token_hash, owner_user_id, scope, workspace_ids_json, status, issued_at, expires_at)
-      VALUES (?, 'hash', ?, 'server-admin', '[]', 'active', ?, '2099-01-01T00:00:00.000Z')`)
+      (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+      VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`)
       .run(adminTokenId, userId, time);
     const commands = supplyCommands(workspaceId);
     const ids = [...new Set(commands.map(({ id }) => id))];
