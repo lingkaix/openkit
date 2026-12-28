@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   type ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentRequestSchema,
@@ -32,7 +33,7 @@ import {
   readWorkerImageEnvironmentOffMain,
 } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
-import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
@@ -88,6 +89,8 @@ export interface PublishSelectedAgentConfigInput {
 export interface PublishSelectedAgentConfigResult {
   readonly revisionId: string;
   readonly reconciled: boolean;
+  /** True only when the exact published revision is still the active, unremoved head at the reviewed generation. */
+  readonly publishedRevisionActive: boolean;
 }
 
 /** Off-Main ordered publication callback for one selected Server Agent update. */
@@ -147,10 +150,11 @@ export async function publishSelectedAgentConfigurationOffMain(
     );
   }
   let reconciled = false;
+  let publishedRevisionActive = false;
   try {
     const currentHead = await client.read(
       target,
-      configStorageOperations.ops.readHeadOrRevision,
+      configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
       { key },
       { signal: input.signal }
     );
@@ -165,11 +169,16 @@ export async function publishSelectedAgentConfigurationOffMain(
         }
       );
       reconciled = true;
+      publishedRevisionActive =
+        !currentHead.selected.removed &&
+        currentHead.selected.revisionId === applied.revision.revisionId &&
+        currentHead.targetGeneration === input.targetGeneration;
     }
   } catch {
     reconciled = false;
+    publishedRevisionActive = false;
   }
-  return { revisionId: applied.revision.revisionId, reconciled };
+  return { revisionId: applied.revision.revisionId, reconciled, publishedRevisionActive };
 }
 
 /** Current caller context for one Worker environment activation. */
@@ -196,6 +205,7 @@ export interface ReplaceWorkerEnvironmentResidentWorkInput {
   readonly requestId: string;
   readonly resolvedCandidate: WorkerEnvironmentCandidateRef;
   readonly target: WorkerEnvironmentTarget;
+  readonly targetGeneration: string;
 }
 
 /** Callback for fencing writers and starting the ordinary successor Turn. */
@@ -391,6 +401,7 @@ export function createWorkerEnvironmentActivation(
       let configuration: EstablishedConfiguration | null = null;
       let affected = unchangedAffected(request.affectedStorage);
       let reloadApplied = false;
+      let replacementAuthorized = false;
       try {
         await dependencies.requireCurrentAdministrator(context.actor);
         await requireCurrentCandidateAudiences(dependencies, context, request);
@@ -408,7 +419,7 @@ export function createWorkerEnvironmentActivation(
             requestId: deterministicActivationConfigRequestId(request.requestId),
             agentId: request.target.agentId,
             expectedRevisionId: request.configuration.expectedRevision,
-            targetGeneration: recheckedUpdate.targetGeneration,
+            targetGeneration: request.configuration.targetGeneration,
             text: recheckedUpdate.text,
             reason: `Activate Worker environment image ${inspection.imageDigest} for Agent ${request.target.agentId}`,
             signal: context.signal,
@@ -422,6 +433,7 @@ export function createWorkerEnvironmentActivation(
           configuration = { revision: written.revisionId };
           await history.record(request.target.agentId, inspection.imageDigest);
           reloadApplied = written.reconciled;
+          replacementAuthorized = written.reconciled && written.publishedRevisionActive;
         } else {
           const current = await dependencies.readSelectedAgentConfig(
             request.target.agentId,
@@ -430,21 +442,23 @@ export function createWorkerEnvironmentActivation(
           if (
             !current ||
             current.revisionId !== request.configuration.expectedRevision ||
-            current.targetGeneration !== recheckedUpdate.targetGeneration
+            current.targetGeneration !== request.configuration.targetGeneration
           ) {
             throw new WorkerEnvironmentOperationError(
               'revision_conflict',
-              'Agent configuration revision changed before activation.'
+              'Agent configuration revision or installation generation changed before activation.'
             );
           }
           configuration = recheckedUpdate.configuration;
           await history.record(request.target.agentId, inspection.imageDigest);
           reloadApplied = true;
+          replacementAuthorized = true;
         }
       } catch (error) {
         if (
           (error instanceof ControlStoreWorkerError && error.commit === 'unknown') ||
           (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') ||
+          (error instanceof OperationError && error.code === 'recovery_required') ||
           (error instanceof WorkerEnvironmentOperationError && error.code === 'recovery_required')
         ) {
           throw new WorkerEnvironmentOperationError(
@@ -454,9 +468,10 @@ export function createWorkerEnvironmentActivation(
           );
         }
         reloadApplied = false;
+        replacementAuthorized = false;
       }
 
-      if (configuration && reloadApplied && request.replaceNow && group) {
+      if (configuration && reloadApplied && replacementAuthorized && request.replaceNow && group) {
         try {
           if (!dependencies.replaceResidentWork) {
             throw new Error('Resident replacement runner is unavailable.');
@@ -478,6 +493,7 @@ export function createWorkerEnvironmentActivation(
               requestId: request.requestId,
               resolvedCandidate: request.resolvedCandidate,
               target: request.target,
+              targetGeneration: request.configuration.targetGeneration,
             })
           );
         } catch {
@@ -816,6 +832,7 @@ function canonicalCandidateFacts(input: {
     affectedStorage: canonicalWorkerEnvAffectedStorage(input.affectedStorage),
     configuration: {
       expectedRevision: input.configuration.expectedRevision,
+      targetGeneration: input.configuration.targetGeneration,
     },
     replaceNow: input.replaceNow
       ? {
@@ -864,7 +881,8 @@ async function prepareAgentConfigurationUpdate(
     if (
       cause instanceof WorkerEnvironmentOperationError ||
       cause instanceof StorageOperationRefusalError ||
-      cause instanceof ControlStoreWorkerError
+      cause instanceof ControlStoreWorkerError ||
+      (cause instanceof OperationError && cause.code === 'recovery_required')
     ) {
       throw cause;
     }
@@ -874,10 +892,14 @@ async function prepareAgentConfigurationUpdate(
       { cause }
     );
   }
-  if (!selected || selected.revisionId !== configuration.expectedRevision) {
+  if (
+    !selected ||
+    selected.revisionId !== configuration.expectedRevision ||
+    selected.targetGeneration !== configuration.targetGeneration
+  ) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
-      'Agent configuration revision changed before activation.'
+      'Agent configuration revision or installation generation changed before activation.'
     );
   }
   const current = parseAgentConfiguration(selected.document, target);
@@ -891,7 +913,7 @@ async function prepareAgentConfigurationUpdate(
     return {
       previousImage,
       text: null,
-      targetGeneration: selected.targetGeneration,
+      targetGeneration: configuration.targetGeneration,
       configuration: { revision: selected.revisionId },
     };
   }
@@ -913,7 +935,7 @@ async function prepareAgentConfigurationUpdate(
   return {
     previousImage,
     text,
-    targetGeneration: selected.targetGeneration,
+    targetGeneration: configuration.targetGeneration,
     configuration: null,
   };
 }
@@ -955,17 +977,30 @@ export async function activeWorkerDigest(
   return (await settled(pin)) === pin ? pin : null;
 }
 
+/** Verified standing `worker-environment-maintenance` Policy grant identity (Decision 9087). */
+export interface WorkerMaintenanceGrantIdentity {
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly responsibleUserId: string;
+}
+
 /**
- * Verifies the selected Server Agent revision in Core SQLite against the admitted manifest.
- * Automatic upkeep writes stay closed until ordered `worker-environment-maintenance` publication
- * authority exists in `policy/config-publication-authority.ts` (`9007`, wave2-l3-1228 line 57).
+ * Plans and returns an ordered Core SQLite Agent image update executed strictly under the verified
+ * standing `worker-environment-maintenance` Policy grant inside the winning Core write transaction
+ * (Decision 9087). Binds exact `expectedRevisionId`, `targetGeneration`, `agentId`, and standing
+ * grant identity; refuses mismatch, revocation, expiry, or stale generation with `conflict` and
+ * zero published writes, and fails closed explicitly on unknown commit outcomes.
  */
-export async function planWorkerImageSelection(
-  readSelectedAgentConfig: ReadSelectedAgentConfiguration,
-  agent: AuthoredAgentConfig | AgentConfigV2,
-  digest: string,
-  signal?: AbortSignal
-) {
+export async function planWorkerImageSelection(input: {
+  readonly dataRoot: string;
+  readonly readSelectedAgentConfig: ReadSelectedAgentConfiguration;
+  readonly agent: AuthoredAgentConfig | AgentConfigV2;
+  readonly digest: string;
+  readonly permission: WorkerMaintenanceGrantIdentity;
+  readonly requestId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
+}) {
+  const { dataRoot, readSelectedAgentConfig, agent, digest, permission, signal } = input;
   const selected = await readSelectedAgentConfig(agent.id, signal);
   if (!selected) {
     throw new Error('Worker Agent configuration not found.');
@@ -977,17 +1012,54 @@ export async function planWorkerImageSelection(
   }
   const { text } = await prepareAgentConfigurationUpdate(
     readSelectedAgentConfig,
-    { expectedRevision: selected.revisionId },
+    { expectedRevision: selected.revisionId, targetGeneration: selected.targetGeneration },
     { kind: 'agent', agentId: agent.id },
     { digest },
     signal
   );
   if (!text) throw new Error('Worker image selection changed.');
+  const requestId = input.requestId ?? randomUUID();
   return async () => {
-    throw new WorkerEnvironmentOperationError(
-      'unavailable',
-      'Automatic Worker image upkeep cannot write selected Agent configuration until ordered worker-environment-maintenance publication authority is supported.'
-    );
+    try {
+      const writeResult = await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        configStorageOperations.ops.applyWorkerMaintenanceAgentCore,
+        {
+          requestId,
+          agentId: agent.id,
+          expectedRevisionId: selected.revisionId,
+          targetGeneration: selected.targetGeneration,
+          targetImageDigest: digest,
+          text,
+          reason: `Automatic Worker image selection ${digest} for Agent ${agent.id} under standing grant ${permission.statementId}`,
+          grant: {
+            statementId: permission.statementId,
+            statementDigest: permission.statementDigest,
+            responsibleUserId: permission.responsibleUserId,
+          },
+        },
+        { signal }
+      );
+      if (!writeResult.value.revision.decisionId || !writeResult.value.revision.auditEventId) {
+        throw new WorkerEnvironmentOperationError(
+          'recovery_required',
+          'Committed automatic Worker image selection is missing its linked authority evidence.'
+        );
+      }
+    } catch (error) {
+      if (
+        (error instanceof ControlStoreWorkerError && error.commit === 'unknown') ||
+        (error instanceof StorageOperationRefusalError && error.code === 'recovery_required') ||
+        (error instanceof OperationError && error.code === 'recovery_required')
+      ) {
+        throw new WorkerEnvironmentOperationError(
+          'recovery_required',
+          'Automatic Worker image selection outcome is unknown; inspect storage before retrying.',
+          { cause: error }
+        );
+      }
+      throw error;
+    }
   };
 }
 

@@ -3,14 +3,20 @@ import {
   type ConfigEntityKey,
   ConfigEntityKeySchema,
   type ConfigScopeKind,
+  expandRestrictedOperations,
 } from '@openkit/config-schema';
 import {
   type ActorRef,
   allocateEntityId,
   PolicyDigestV1Schema,
+  type PolicyDocumentV1,
+  type PolicyEvaluatedRulesV1,
+  type PolicyEvaluatedRuleV1,
   RequestIdSchema,
+  WorkerMaintenanceAgentOperationsSchema,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
+import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { permitsNativeEntryInTx, txAuthorityReader } from '../auth/identity-tx.js';
@@ -24,11 +30,14 @@ import { readActiveMemberRevision, type StorageCaller } from '../storage/storage
 import {
   type AuthorityFactReader,
   evaluateWithClientAuthority,
+  isServerPolicyAuthorEligible,
   readAccessTokenActor,
   readClientAuthorityInputs,
   readProductAuthInput,
   resolveSessionAdminToken,
 } from './authority-evaluator.js';
+import { compiledPolicyDigest } from './compiled-policy.js';
+import { statementAuthorApplies } from './default-policy.js';
 import { readActiveCompiledPolicyInTx } from './policy-revision-kind.js';
 import {
   recordProductPermissionDecisionInTx,
@@ -38,7 +47,331 @@ import {
 import {
   buildEvaluatedRulesOrUndefined,
   evaluatedRulesOfKernelDecision,
+  evaluatePolicyKernel,
 } from './workspace-access.js';
+
+const WORKER_MAINTENANCE_APPLY_ACTION = 'worker-environment.maintenance-apply';
+export type OperationsAgentOperation =
+  (typeof WorkerMaintenanceAgentOperationsSchema.element.options)[number];
+type MaintenanceOperation = OperationsAgentOperation | typeof WORKER_MAINTENANCE_APPLY_ACTION;
+export type RequestedWorkerMaintenancePermission = {
+  statementId: string;
+  statementDigest: string;
+  responsibleUserId?: string;
+};
+type MaintenanceDenial = 'no_permission' | 'permission_expired' | 'permission_author_inactive';
+type MaintenancePermission = {
+  effect: 'allow';
+  reason: string;
+  responsibleUserId: string;
+  statementId: string;
+  statementDigest: string;
+  policyRevision: string;
+};
+export type WorkerMaintenanceDecision =
+  | MaintenancePermission
+  | {
+      effect: 'deny';
+      reason: MaintenanceDenial;
+      policyRevision: string;
+      evaluatedRules?: PolicyEvaluatedRulesV1;
+    };
+export type MaintenanceDecision = (
+  | MaintenancePermission
+  | {
+      effect: 'deny';
+      reason:
+        | MaintenanceDenial
+        | 'operation_not_granted'
+        | 'prohibited'
+        | 'policy_changed'
+        | 'policy_unreadable';
+      policyRevision: string;
+    }
+) & { evaluatedRules: PolicyEvaluatedRulesV1 | undefined };
+
+export function operationsAgentKernelAction(operation: OperationsAgentOperation): string {
+  return `worker-environment.maintenance.agent.${operation}`;
+}
+
+function maintenanceRefusingRules(
+  document: PolicyDocumentV1,
+  decision: ReturnType<typeof evaluatePolicyKernel>,
+  matched: PolicyEvaluatedRuleV1
+) {
+  const rules = evaluatedRulesOfKernelDecision(decision);
+  if (!rules?.some((entry) => entry.role === 'decided')) return undefined;
+  const entries = [matched];
+  for (const rule of rules) {
+    const original = document.statements.find((statement) => statement.id === rule.statementId);
+    if (rule.document !== 'server' || !original) return undefined;
+    entries.push({ ...rule, digest: effectivePolicyStatementDigest(original, document) });
+  }
+  return buildEvaluatedRulesOrUndefined(entries);
+}
+
+function maintenanceAgentResource(agentId: string) {
+  return {
+    kind: 'container',
+    container: { owner: { kind: 'server' }, kind: 'agent', id: agentId },
+  } as const;
+}
+
+function maintenanceRestrictions(
+  document: PolicyDocumentV1,
+  resource: ReturnType<typeof maintenanceAgentResource>,
+  action: string,
+  knowledge: 'knowledge.read' | 'knowledge.write' | null
+) {
+  return document.statements.flatMap((entry) => {
+    if (entry.kind !== 'permission' || entry.state !== 'active' || entry.effect !== 'prohibit')
+      return [];
+    if (entry.lifetime.anchor.kind === 'quarantine')
+      return [{ ...entry, scope: { ...entry.scope, actions: [action] } }];
+    if (
+      !entry.scope.resources.some(
+        (item) =>
+          item.kind === 'container' &&
+          item.container.owner.kind === 'server' &&
+          ((item.container.kind === 'agent' && item.container.id === resource.container.id) ||
+            (item.container.kind === 'server' && item.container.id === 'server') ||
+            (knowledge && item.container.kind === 'knowledge'))
+      )
+    )
+      return [];
+    if (
+      !expandRestrictedOperations(entry.scope.actions).some(
+        (name) =>
+          name === action ||
+          name === WORKER_MAINTENANCE_APPLY_ACTION ||
+          name === 'api.call' ||
+          name === knowledge ||
+          (knowledge === 'knowledge.write' && name === 'knowledge.propose')
+      )
+    )
+      return [];
+    return [{ ...entry, scope: { ...entry.scope, actions: [action], resources: [resource] } }];
+  });
+}
+
+/** One current statement must authorize every operation in the request. */
+export function evaluateMaintenance(
+  document: PolicyDocumentV1,
+  agentId: string,
+  now: number,
+  authorCurrent: (id: string) => boolean,
+  operations: readonly [MaintenanceOperation, ...MaintenanceOperation[]],
+  requested?: RequestedWorkerMaintenancePermission
+): MaintenanceDecision {
+  const policyRevision = compiledPolicyDigest(document);
+  const resource = maintenanceAgentResource(agentId);
+  type Refusal = Extract<MaintenanceDecision, { effect: 'deny' }>;
+  let refusal: Refusal = {
+    effect: 'deny',
+    reason: 'no_permission',
+    policyRevision,
+    evaluatedRules: buildEvaluatedRulesOrUndefined([]),
+  };
+  grants: for (const statement of document.statements) {
+    if (
+      statement.kind !== 'permission' ||
+      statement.state !== 'active' ||
+      statement.effect !== 'allow' ||
+      statement.grant.kind !== 'worker-environment-maintenance' ||
+      statement.author.kind !== 'human' ||
+      statement.authority.kind !== 'human' ||
+      statement.author.id !== statement.authority.userId ||
+      statement.lifetime.anchor.owner.kind !== 'server' ||
+      statement.lifetime.anchor.kind !== 'agent' ||
+      statement.lifetime.anchor.id !== agentId
+    )
+      continue;
+    const userId = statement.author.id;
+    const [subject] = statement.scope.subjects;
+    if (statement.scope.subjects.length !== 1 || subject?.kind !== 'human' || subject.id !== userId)
+      continue;
+    const digest = effectivePolicyStatementDigest(statement, document);
+    if (
+      requested &&
+      (requested.statementId !== statement.id ||
+        requested.statementDigest !== digest ||
+        (requested.responsibleUserId !== undefined && requested.responsibleUserId !== userId))
+    )
+      continue;
+
+    const matched = {
+      document: 'server',
+      statementId: statement.id,
+      digest,
+      role: 'matched',
+    } as const;
+    function deny(
+      reason: Refusal['reason'],
+      restriction?: ReturnType<typeof evaluatePolicyKernel>
+    ) {
+      if (refusal.reason === 'no_permission' || reason === 'prohibited') {
+        refusal = {
+          effect: 'deny',
+          reason,
+          policyRevision,
+          evaluatedRules: restriction
+            ? maintenanceRefusingRules(document, restriction, matched)
+            : buildEvaluatedRulesOrUndefined([matched]),
+        };
+      }
+    }
+    if (statement.lifetime.notAfter && Date.parse(statement.lifetime.notAfter) <= now) {
+      deny('permission_expired');
+      continue;
+    }
+    if (!statementAuthorApplies(statement, authorCurrent)) {
+      deny('permission_author_inactive');
+      continue;
+    }
+    const facts = {
+      userId,
+      activeUser: true,
+      administrator: true,
+      credential: { kind: 'retained-author', current: true, readOnly: false, workspaceBound: true },
+    } as const;
+    const manual = evaluatePolicyKernel({
+      facts,
+      operation: 'api.call',
+      target: { kind: 'server' },
+      mutating: true,
+      serverPolicy: { document, now },
+    });
+    if (manual.effect !== 'allow') {
+      deny('prohibited', manual);
+      continue;
+    }
+    const granted = statement.grant.agentOperations;
+    if (
+      operations[0] !== WORKER_MAINTENANCE_APPLY_ACTION &&
+      (!granted || !WorkerMaintenanceAgentOperationsSchema.safeParse(granted).success)
+    ) {
+      deny('no_permission');
+      continue;
+    }
+    let reason = 'granted';
+    for (const operation of operations) {
+      const action =
+        operation === WORKER_MAINTENANCE_APPLY_ACTION
+          ? WORKER_MAINTENANCE_APPLY_ACTION
+          : operationsAgentKernelAction(operation);
+      const knowledge =
+        operation === 'server-knowledge'
+          ? 'knowledge.read'
+          : operation === 'propose-server-knowledge-finding'
+            ? 'knowledge.write'
+            : null;
+      if (knowledge) {
+        const surface = evaluatePolicyKernel({
+          facts,
+          operation: knowledge,
+          target: { kind: 'server', family: 'knowledge' },
+          mutating: knowledge === 'knowledge.write',
+          serverPolicy: { document, now },
+        });
+        if (surface.effect !== 'allow') {
+          deny('prohibited', surface);
+          continue grants;
+        }
+      }
+      const principal =
+        operation === WORKER_MAINTENANCE_APPLY_ACTION
+          ? subject
+          : ({ kind: 'agent', id: ADMINISTRATION_AGENT_ID } as const);
+      const decision = evaluatePolicyKernel({
+        operation: action,
+        subject: {
+          principal,
+          process: null,
+          ...(operation === WORKER_MAINTENANCE_APPLY_ACTION ? {} : { responsibleHumanId: userId }),
+        },
+        resource,
+        domain: {
+          id: statement.id,
+          scope:
+            operation === WORKER_MAINTENANCE_APPLY_ACTION
+              ? { ...statement.scope, subjects: [subject] }
+              : {
+                  subjects: [principal],
+                  actions: (granted ?? []).map(operationsAgentKernelAction),
+                  resources: [resource],
+                },
+        },
+        policy: {
+          document: {
+            ...document,
+            statements: maintenanceRestrictions(document, resource, action, knowledge),
+          },
+          documentScope: 'server',
+          now,
+          authorCurrent,
+          anchorCurrent: () => true,
+        },
+      });
+      if (decision.effect !== 'allow') {
+        if (decision.trace.matchedProhibitions.length) deny('prohibited', decision);
+        else
+          deny(
+            operation === WORKER_MAINTENANCE_APPLY_ACTION
+              ? 'no_permission'
+              : 'operation_not_granted'
+          );
+        continue grants;
+      }
+      reason = decision.reasons[0]?.code ?? 'granted';
+    }
+    return {
+      effect: 'allow',
+      reason,
+      responsibleUserId: userId,
+      statementId: statement.id,
+      statementDigest: digest,
+      policyRevision,
+      evaluatedRules: buildEvaluatedRulesOrUndefined([{ ...matched, role: 'decided' }]),
+    };
+  }
+  return refusal;
+}
+
+export function selectionMaintenanceDecision(
+  decision: MaintenanceDecision
+): WorkerMaintenanceDecision {
+  const { evaluatedRules, ...result } = decision;
+  if (result.effect === 'allow') return result;
+  const { reason, policyRevision } = result;
+  return {
+    effect: 'deny',
+    reason:
+      reason === 'permission_expired' || reason === 'permission_author_inactive'
+        ? reason
+        : 'no_permission',
+    policyRevision,
+    ...(evaluatedRules ? { evaluatedRules } : {}),
+  };
+}
+
+export function evaluateWorkerMaintenance(
+  document: PolicyDocumentV1,
+  agentId: string,
+  now: number,
+  authorCurrent: (id: string) => boolean,
+  requested?: RequestedWorkerMaintenancePermission
+): WorkerMaintenanceDecision {
+  return selectionMaintenanceDecision(
+    evaluateMaintenance(
+      document,
+      agentId,
+      now,
+      authorCurrent,
+      [WORKER_MAINTENANCE_APPLY_ACTION],
+      requested
+    )
+  );
+}
 
 /** The operation owner supplies these from public admission, not from the submitted document. */
 export interface ConfigPublicationAuthorityInput {
@@ -322,6 +655,252 @@ export function authorizeConfigPublicationInTx(
     beforeCommit() {
       if (checked.size || !isDeepStrictEqual(authority, currentAuthority(ctx, input)))
         refuse('config-publication-changed');
+    },
+  };
+}
+
+/** Existing system actor id for automatic Worker image selection under a standing Policy grant (Decision 9087). */
+export const WORKER_MAINTENANCE_PUBLICATION_ACTOR_ID = 'worker-image-maintenance';
+
+/** Builds the system actor reference carrying the standing grant's responsible human author (no fabricated session). */
+export function workerMaintenancePublicationActor(responsibleUserId: string): ActorRef {
+  return {
+    kind: 'system',
+    id: WORKER_MAINTENANCE_PUBLICATION_ACTOR_ID,
+    responsibleUserId,
+  };
+}
+
+/** Input for standing `worker-environment-maintenance` ordered Agent publication inside the winning Core tx. */
+export interface WorkerMaintenancePublicationAuthorityInput {
+  readonly agentId: string;
+  readonly requestId: string;
+  readonly targetGeneration: string;
+  readonly expectedRevisionId: string;
+  readonly grant: {
+    readonly statementId: string;
+    readonly statementDigest: string;
+    readonly responsibleUserId: string;
+  };
+}
+
+function refuseMaintenanceConflict(check: string): never {
+  throw new StorageOperationRefusalError('conflict', {
+    owner: 'Policy',
+    check,
+    stage: 'authorize',
+  });
+}
+
+function currentWorkerMaintenanceAuthority(
+  ctx: StorageReadContext,
+  input: WorkerMaintenancePublicationAuthorityInput,
+  options: { readonly allowStaleGeneration?: boolean } = {}
+) {
+  if (
+    ctx.scope !== 'core' ||
+    ctx.dbKey !== 'core' ||
+    !input.agentId ||
+    !RequestIdSchema.safeParse(input.requestId).success ||
+    !PolicyDigestV1Schema.safeParse(input.targetGeneration).success ||
+    !PolicyDigestV1Schema.safeParse(input.expectedRevisionId).success ||
+    !input.grant.statementId ||
+    !PolicyDigestV1Schema.safeParse(input.grant.statementDigest).success ||
+    !input.grant.responsibleUserId
+  ) {
+    refuseMaintenanceConflict('worker-maintenance-target');
+  }
+  const generation = readRevisionGenerationContextInTx(ctx.tx, []);
+  if (!options.allowStaleGeneration && generation.generationDigest !== input.targetGeneration) {
+    refuseMaintenanceConflict('worker-maintenance-generation-stale');
+  }
+  const server = readActiveCompiledPolicyInTx(ctx.tx, { kind: 'server' });
+  const now = new Date();
+  const nowMs = now.getTime();
+  const reader = txAuthorityReader(ctx.tx);
+  const authorCurrent = (humanId: string): boolean =>
+    evaluatePolicyKernel({
+      facts: {
+        userId: humanId,
+        activeUser: reader.isUserActive(humanId),
+        administrator: isServerPolicyAuthorEligible(reader, humanId, now),
+        credential: {
+          kind: 'retained-author',
+          current: true,
+          workspaceBound: true,
+          readOnly: false,
+        },
+      },
+      target: { kind: 'server' },
+      operation: 'workspace.configure',
+      mutating: true,
+    }).effect === 'allow';
+  const decision = evaluateWorkerMaintenance(
+    server.revision.document,
+    input.agentId,
+    nowMs,
+    authorCurrent,
+    {
+      statementId: input.grant.statementId,
+      statementDigest: input.grant.statementDigest,
+      responsibleUserId: input.grant.responsibleUserId,
+    }
+  );
+  if (
+    decision.effect !== 'allow' ||
+    decision.statementId !== input.grant.statementId ||
+    decision.statementDigest !== input.grant.statementDigest ||
+    decision.responsibleUserId !== input.grant.responsibleUserId
+  ) {
+    refuseMaintenanceConflict('worker-maintenance-grant-unavailable');
+  }
+  return {
+    head: server.headRevisionId,
+    generation: generation.generationDigest,
+    statementId: decision.statementId,
+    statementDigest: decision.statementDigest,
+    responsibleUserId: decision.responsibleUserId,
+    reasonCode: decision.reason,
+  };
+}
+
+/**
+ * Authorizes an automatic Worker image selection write against the exact current standing
+ * `worker-environment-maintenance` Policy grant inside the winning Core write transaction (Decision 9087).
+ * Mismatch, revocation, expiry, inactive author, or changed generation refuses with `conflict` and zero writes.
+ */
+export function authorizeWorkerMaintenancePublicationInTx(
+  ctx: StorageReadContext,
+  input: WorkerMaintenancePublicationAuthorityInput,
+  options: { readonly allowStaleGeneration?: boolean } = {}
+): ConfigPublicationGrant {
+  const authority = currentWorkerMaintenanceAuthority(ctx, input, options);
+  const expectedKey: ConfigEntityKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: input.agentId,
+  };
+  const checked = new Map<string, string>();
+  let writing = false;
+  return {
+    check(member) {
+      const id = policyDigest(member.key);
+      if (
+        writing ||
+        checked.has(id) ||
+        !isDeepStrictEqual(member.key, expectedKey) ||
+        member.action !== 'replace' ||
+        member.expectedRevisionId !== input.expectedRevisionId ||
+        member.documentDigest === null ||
+        !PolicyDigestV1Schema.safeParse(member.documentDigest).success ||
+        member.targetGeneration !== authority.generation ||
+        member.removesChannelRefusal ||
+        member.rollbackSourceRevisionId !== null ||
+        !PolicyDigestV1Schema.safeParse(member.dependenciesDigest).success ||
+        !PolicyDigestV1Schema.safeParse(member.inputHash).success
+      ) {
+        refuseMaintenanceConflict('worker-maintenance-member');
+      }
+      checked.set(id, policyDigest(member));
+    },
+    record(write, member) {
+      const id = policyDigest(member.key);
+      if (
+        write.readTx !== ctx.tx ||
+        write.dbKey !== ctx.dbKey ||
+        checked.get(id) !== policyDigest(member)
+      ) {
+        refuseMaintenanceConflict('worker-maintenance-unchecked');
+      }
+      writing = true;
+      checked.delete(id);
+      const decisionId = allocateEntityId('pd');
+      const auditEventId = allocateEntityId('aud');
+      const now = new Date();
+      const systemActor = workerMaintenancePublicationActor(authority.responsibleUserId);
+      const standingGrant = {
+        kind: 'worker-environment-maintenance' as const,
+        statementId: authority.statementId,
+        statementDigest: authority.statementDigest,
+        authorUserId: authority.responsibleUserId,
+      };
+      const evaluatedRules = buildEvaluatedRulesOrUndefined([
+        {
+          document: 'server',
+          statementId: authority.statementId,
+          digest: authority.statementDigest,
+          role: 'decided',
+        },
+      ]);
+      appendAuditEvent(
+        write.tx,
+        prepareAuditEvent({
+          auditEventId,
+          permissionDecisionId: decisionId,
+          workspaceId: null,
+          requestId: input.requestId,
+          actor: systemActor,
+          delegatedBy: [{ kind: 'user', id: authority.responsibleUserId }],
+          agentId: input.agentId,
+          category: 'approval',
+          action: 'config.apply',
+          severity: 'info',
+          outcome: 'succeeded',
+          now,
+          resource: `server:server:agent:${input.agentId}`,
+          summary: `Automatic Worker image selection for agent ${input.agentId} under standing grant ${authority.statementId} (${authority.statementDigest}) authored by ${authority.responsibleUserId}.`,
+        })
+      );
+      recordProductPermissionDecisionInTx(write.tx, {
+        ownerScope: 'server',
+        workspaceId: null,
+        decision: {
+          decisionId,
+          auditEventId,
+          auditActor: systemActor,
+          now: now.toISOString(),
+          policyEngineVersion: 'nanocore-policy:v1',
+          policySnapshotId: authority.head,
+          action: 'worker-environment.maintenance-apply',
+          result: 'allow',
+          reasonCode: authority.reasonCode,
+          enforcementPoint: 'config.apply@worker-maintenance-decide',
+          ...(evaluatedRules ? { evaluatedRules } : {}),
+          subjectSummary: {
+            actor: systemActor,
+            responsibleHumanId: authority.responsibleUserId,
+            authentication: null,
+            adminTokenId: null,
+            standingGrant,
+          },
+          resourceSummary: {
+            key: member.key,
+            action: member.action,
+            expectedRevisionId: member.expectedRevisionId,
+            documentDigest: member.documentDigest,
+            widening: member.widening,
+            removesChannelRefusal: member.removesChannelRefusal,
+            rollbackSourceRevisionId: member.rollbackSourceRevisionId,
+          },
+          contextSummary: {
+            operation: 'config.apply',
+            requestId: input.requestId,
+            targetGeneration: authority.generation,
+            inputHash: member.inputHash,
+            dependenciesDigest: member.dependenciesDigest,
+            standingGrant,
+          },
+        },
+      });
+      return { decisionId, auditEventId };
+    },
+    beforeCommit() {
+      if (
+        checked.size ||
+        !isDeepStrictEqual(authority, currentWorkerMaintenanceAuthority(ctx, input))
+      )
+        refuseMaintenanceConflict('worker-maintenance-grant-changed');
     },
   };
 }

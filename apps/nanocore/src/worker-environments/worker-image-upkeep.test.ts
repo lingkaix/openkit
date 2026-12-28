@@ -455,6 +455,11 @@ it('keeps a manual rollback made during preparation even when the restored selec
   };
   const audit = vi.fn();
   const admit = vi.fn();
+  const grantIdentity = {
+    statementId: 'upkeep',
+    statementDigest: digest('7'),
+    responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+  };
   const notice = await maintainWorkerImage({
     agentId: agent.id,
     reference: old,
@@ -472,10 +477,10 @@ it('keeps a manual rollback made during preparation even when the restored selec
     authorize: async () => ({
       effect: 'allow',
       reason: 'association-grant',
-      statementId: 'upkeep',
-      statementDigest: digest('7'),
+      statementId: grantIdentity.statementId,
+      statementDigest: grantIdentity.statementDigest,
       policyRevision: digest('8'),
-      responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      responsibleUserId: grantIdentity.responsibleUserId,
     }),
     prepare: async () => {
       for (const image of [target, old]) {
@@ -484,19 +489,20 @@ it('keeps a manual rollback made during preparation even when the restored selec
       }
       return { ...active, digest: target, admit };
     },
-    plan: (_, image) => planWorkerImageSelection(readSelectedAgentConfig, agent, image),
+    plan: (_, image, permission) =>
+      planWorkerImageSelection({
+        dataRoot: '/tmp/unused-rollback-root',
+        readSelectedAgentConfig,
+        agent,
+        digest: image,
+        permission: permission ?? grantIdentity,
+      }),
     reload: async () => true,
   });
   expect(notice?.code).toBe('worker_image_update_already_selected_previously');
   expect(selectedSnapshot.document.runtime.image).toMatchObject({ ref: old });
   expect(admit).not.toHaveBeenCalled();
   expect(audit).not.toHaveBeenCalled();
-
-  // When no manual rollback intervened, automatic upkeep keeps the Agent write closed until
-  // ordered maintenance publication authority exists (no silent file fallback or fabricated proof).
-  const write = await planWorkerImageSelection(readSelectedAgentConfig, agent, target);
-  await expect(write()).rejects.toMatchObject({ code: 'unavailable' });
-  expect(selectedSnapshot.document.runtime.image).toMatchObject({ ref: old });
 });
 
 it('does not report an offline update failure for an unproved or custom pin', async () => {

@@ -475,7 +475,8 @@ export async function readWorkerEnvironmentTargetManifest(
     if (
       error instanceof WorkerEnvironmentOperationError ||
       error instanceof StorageOperationRefusalError ||
-      error instanceof ControlStoreWorkerError
+      error instanceof ControlStoreWorkerError ||
+      (error instanceof OperationError && error.code === 'recovery_required')
     ) {
       throw error;
     }
@@ -485,10 +486,14 @@ export async function readWorkerEnvironmentTargetManifest(
       { cause: error }
     );
   }
-  if (!selected || selected.revisionId !== input.configuration.expectedRevision) {
+  if (
+    !selected ||
+    selected.revisionId !== input.configuration.expectedRevision ||
+    selected.targetGeneration !== input.configuration.targetGeneration
+  ) {
     throw new WorkerEnvironmentOperationError(
       'revision_conflict',
-      'Agent configuration revision changed before preparation.'
+      'Agent configuration revision or installation generation changed before preparation.'
     );
   }
   const parsed = AgentConfigV2Schema.safeParse(selected.document);

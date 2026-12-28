@@ -354,10 +354,11 @@ export const WorkerEnvironmentTargetSchema = z
   })
   .strict();
 
-/** Selected Server Agent configuration revision used for compare-and-swap (9007). */
+/** Selected Server Agent configuration revision and installation generation from one authorized read (9007, 9087). */
 export const WorkerEnvironmentConfigurationSchema = z
   .object({
     expectedRevision: Sha256DigestSchema,
+    targetGeneration: Sha256DigestSchema,
   })
   .strict();
 
@@ -599,6 +600,7 @@ export function workerEnvironmentActivationConfirmation(input: {
     defaultsDigest: input.image.environmentDefaults?.defaultsDigest ?? null,
     configuration: {
       expectedRevision: input.configuration.expectedRevision,
+      targetGeneration: input.configuration.targetGeneration,
     },
     replaceNow: input.replaceNow
       ? {

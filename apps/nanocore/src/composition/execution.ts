@@ -553,6 +553,21 @@ export function createExecutionModule(
       ) {
         throw new Error('Worker source audience changed.');
       }
+      const selectedConfig = await readSelectedAgentConfigurationOffMain(
+        dataRoot,
+        target.agentId,
+        shutdown
+      );
+      if (
+        !selectedConfig ||
+        selectedConfig.revisionId !== input.configuration.revision ||
+        selectedConfig.targetGeneration !== input.targetGeneration ||
+        selectedConfig.document.runtime.image.kind !== 'reference' ||
+        selectedConfig.document.runtime.image.pullPolicy !== 'never' ||
+        selectedConfig.document.runtime.image.ref !== candidate.resolved.image.digest
+      ) {
+        throw new Error('Selected Agent configuration revision or generation changed.');
+      }
       return { binding, candidate };
     };
 
@@ -625,6 +640,7 @@ export function createExecutionModule(
       throw new Error('Worker storage changed during interruption.');
     }
 
+    await requireAuthority();
     const snapshot = runtimeConfig.current();
     assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
     await withWorkerWorkspaceMembership(
@@ -674,7 +690,13 @@ export function createExecutionModule(
       ...(workspaceConfig ? { workspaceConfig } : {}),
       ...(userConfig ? { userConfig } : {}),
     });
-    if (!setup || diagnostics.length > 0) {
+    if (
+      !setup ||
+      diagnostics.length > 0 ||
+      selectedAgent.runtime.image.kind !== 'reference' ||
+      selectedAgent.runtime.image.pullPolicy !== 'never' ||
+      selectedAgent.runtime.image.ref !== candidate.resolved.image.digest
+    ) {
       throw new Error('Target Agent setup is not ready for replacement.');
     }
     const workerStorageChoice = {

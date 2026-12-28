@@ -198,8 +198,15 @@ export function createWorkerImageUpkeep(input: Upkeep) {
             },
           };
         },
-        plan: (_author, digest) =>
-          planWorkerImageSelection(input.readSelectedAgentConfig, agent, digest, signal),
+        plan: (_author, digest, permission) =>
+          planWorkerImageSelection({
+            dataRoot,
+            readSelectedAgentConfig: input.readSelectedAgentConfig,
+            agent,
+            digest,
+            permission,
+            signal,
+          }),
         reload: async () => {
           const selected = await input.readSelectedAgentConfig(agent.id, signal);
           if (!selected) return false;

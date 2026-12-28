@@ -59,8 +59,10 @@ import {
 import { OperationError } from '../operation-error-core.js';
 import {
   authorizeConfigPublicationInTx,
+  authorizeWorkerMaintenancePublicationInTx,
   type ConfigPublicationGrant,
   type ConfigPublicationMember,
+  workerMaintenancePublicationActor,
 } from '../policy/config-publication-authority.js';
 import { StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import {
@@ -427,11 +429,60 @@ type ApplyPayload = Omit<z.infer<typeof ApplyPayloadRawSchema>, 'caller'> & {
   readonly caller: StorageCaller;
 };
 
+type OrderedSingleApplyInput = Omit<ApplyPayload, 'actor' | 'caller' | 'serverMode'>;
+
+const WorkerMaintenanceGrantPayloadSchema = z
+  .object({
+    statementId: z.string().min(1),
+    statementDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    responsibleUserId: z.string().min(1),
+  })
+  .strict();
+
+const ApplyWorkerMaintenanceAgentPayloadSchema = z
+  .object({
+    requestId: RequestIdSchema,
+    agentId: z.string().min(1),
+    expectedRevisionId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    targetGeneration: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    targetImageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    text: z.string().min(1),
+    reason: z.string().trim().min(1),
+    grant: WorkerMaintenanceGrantPayloadSchema,
+  })
+  .strict();
+
+type ApplyWorkerMaintenanceAgentPayload = z.infer<typeof ApplyWorkerMaintenanceAgentPayloadSchema>;
+
+function workerMaintenanceToOrderedInput(
+  input: ApplyWorkerMaintenanceAgentPayload
+): OrderedSingleApplyInput {
+  return {
+    actorRef: workerMaintenancePublicationActor(input.grant.responsibleUserId),
+    requestId: input.requestId,
+    key: {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: input.agentId,
+    },
+    expectedRevisionId: input.expectedRevisionId,
+    text: input.text,
+    remove: false,
+    reason: input.reason,
+    targetGeneration: input.targetGeneration,
+    rollbackSourceRevisionId: null,
+    approvedCandidateId: null,
+  };
+}
+
 type BundleApplyPayload = Omit<z.infer<typeof BundleApplyPayloadRawSchema>, 'caller'> & {
   readonly caller: StorageCaller;
 };
 
-function canonicalSingleCandidateValue(input: ApplyPayload): Readonly<Record<string, unknown>> {
+function canonicalSingleCandidateValue(
+  input: OrderedSingleApplyInput
+): Readonly<Record<string, unknown>> {
   if (input.remove) {
     return { remove: true, document: null };
   }
@@ -455,7 +506,7 @@ function canonicalSingleCandidateValue(input: ApplyPayload): Readonly<Record<str
   }
 }
 
-function canonicalSingleSemanticInput(input: ApplyPayload) {
+function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
   return {
     operation: 'config.apply' as const,
     actor: input.actorRef,
@@ -472,11 +523,11 @@ function canonicalSingleSemanticInput(input: ApplyPayload) {
   };
 }
 
-function singleCommandRequestKey(input: ApplyPayload): string {
+function singleCommandRequestKey(input: OrderedSingleApplyInput): string {
   return `config.apply:${input.key.scopeKind}:${input.key.ownerId}:${input.requestId}`;
 }
 
-function singleCommandInputHash(input: ApplyPayload): string {
+function singleCommandInputHash(input: OrderedSingleApplyInput): string {
   return policyDigest(['openkit.config-apply.command.v1', canonicalSingleSemanticInput(input)]);
 }
 
@@ -1301,7 +1352,7 @@ function readTrustedGenerationDigestInTx(
 
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
-  input: ApplyPayload,
+  input: OrderedSingleApplyInput,
   grant: ConfigPublicationGrant
 ): ConfigApplyTextResult {
   if (input.approvedCandidateId !== undefined && input.approvedCandidateId !== null) {
@@ -1504,7 +1555,7 @@ function executeOrderedSingleApply(
 
 function projectSingleApplyAnswer(
   tx: StorageReadTx,
-  input: ApplyPayload,
+  input: OrderedSingleApplyInput,
   source: {
     readonly written?: ConfigApplyTextResult | undefined;
     readonly receipt?: StoredIdempotencyReceipt | null | undefined;
@@ -2505,6 +2556,177 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
   applyTextCore: makeOrderedSingleApplySpec('core', 'server'),
   applyTextWorkspace: makeOrderedSingleApplySpec('workspace', 'workspace'),
   applyTextUser: makeOrderedSingleApplySpec('user', 'user'),
+
+  applyWorkerMaintenanceAgentCore: {
+    kind: 'write' as const,
+    op: 'config.spine.apply-worker-maintenance-agent',
+    families: ['core'] as const,
+    validateInput: (payload: unknown): ApplyWorkerMaintenanceAgentPayload =>
+      ApplyWorkerMaintenanceAgentPayloadSchema.parse(payload),
+    bindSubject: () => 'core',
+    authorize: (ctx: StorageReadContext, input: ApplyWorkerMaintenanceAgentPayload) => ({
+      allowed: true as const,
+      grant: authorizeWorkerMaintenancePublicationInTx(ctx, {
+        agentId: input.agentId,
+        requestId: input.requestId,
+        targetGeneration: input.targetGeneration,
+        expectedRevisionId: input.expectedRevisionId,
+        grant: input.grant,
+      }),
+    }),
+    validateOutput: (value: unknown) => value as ConfigApplyTextResult,
+    receipt: {
+      mode: 'required' as const,
+      commandName: 'config.apply.core',
+      keyFromInput: (input: ApplyWorkerMaintenanceAgentPayload) => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        return {
+          requestId: input.requestId,
+          scope: {
+            kind: 'config.apply',
+            scopeKind: 'server' as const,
+            ownerId: 'server',
+          },
+          semanticInput: canonicalSingleSemanticInput(ordered),
+          responseKind: 'config-apply',
+          responseId: singleCommandRequestKey(ordered),
+        };
+      },
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: ApplyWorkerMaintenanceAgentPayload,
+        existingReceipt: StoredIdempotencyReceipt | null
+      ) => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        const grant = authorizeWorkerMaintenancePublicationInTx(
+          ctx,
+          {
+            agentId: input.agentId,
+            requestId: input.requestId,
+            targetGeneration: input.targetGeneration,
+            expectedRevisionId: input.expectedRevisionId,
+            grant: input.grant,
+          },
+          { allowStaleGeneration: existingReceipt !== null }
+        );
+        if (existingReceipt !== null) {
+          const proof = verifyConfigPublicationEvidenceInTx(ctx.tx, {
+            operation: 'config.apply',
+            scopeKind: 'server',
+            ownerId: 'server',
+            requestId: input.requestId,
+            commandRequestKey: singleCommandRequestKey(ordered),
+            commandInputHash: '',
+            mode: 'live-receipt-proof',
+            nowMs: Date.now(),
+            expiredReceipt: null,
+          });
+          if (typeof proof !== 'object') {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Entry',
+              check: 'config-live-receipt-proof-incomplete',
+              stage: 'replay',
+            });
+          }
+        }
+        return { allowed: true as const, grant };
+      },
+      checkPriorEffectOnMiss: (
+        tx: StorageReadTx,
+        input: ApplyWorkerMaintenanceAgentPayload,
+        expiredReceipt: StoredIdempotencyReceipt | null,
+        nowMs: number
+      ): EarlierRequest => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        return verifyConfigPublicationEvidenceInTx(tx, {
+          operation: 'config.apply',
+          scopeKind: 'server',
+          ownerId: 'server',
+          requestId: input.requestId,
+          commandRequestKey: singleCommandRequestKey(ordered),
+          commandInputHash: singleCommandInputHash(ordered),
+          expectedSingleKey: ordered.key,
+          mode: 'miss',
+          nowMs,
+          expiredReceipt,
+        });
+      },
+    },
+    answer: {
+      requested: (_ctx: StorageReadContext, input: ApplyWorkerMaintenanceAgentPayload) =>
+        singleCommandRequestKey(workerMaintenanceToOrderedInput(input)),
+      key: (output: ConfigApplyTextResult, input: ApplyWorkerMaintenanceAgentPayload) =>
+        output.revision.key.scopeKind === 'server' &&
+        output.revision.key.ownerId === 'server' &&
+        output.revision.key.kind === 'agent' &&
+        output.revision.key.instanceId === input.agentId
+          ? singleCommandRequestKey(workerMaintenanceToOrderedInput(input))
+          : null,
+      project: (
+        tx: StorageReadTx,
+        input: ApplyWorkerMaintenanceAgentPayload,
+        source: {
+          readonly written?: ConfigApplyTextResult | undefined;
+          readonly receipt?: StoredIdempotencyReceipt | null | undefined;
+        }
+      ) => projectSingleApplyAnswer(tx, workerMaintenanceToOrderedInput(input), source),
+    },
+    handler: (
+      ctx: StorageWriteContext,
+      input: ApplyWorkerMaintenanceAgentPayload,
+      grant: ConfigPublicationGrant
+    ): ConfigApplyTextResult => {
+      requireConfigTablesInWriteTx(ctx.readTx);
+      const ordered = workerMaintenanceToOrderedInput(input);
+      const sql = wrapReadTx(ctx.readTx);
+      const head = readConfigHeadInTx(sql, agentKindDescriptor, ordered.key);
+      if (!head || head.removed || !head.document || head.revisionId !== input.expectedRevisionId) {
+        throw new StorageOperationRefusalError('conflict', {
+          owner: 'Entry',
+          check: 'worker-maintenance-agent-head-stale',
+          stage: 'validate',
+        });
+      }
+      let nextAgent: AgentConfigV2;
+      try {
+        const raw = parseStrictConfigJsonc(
+          input.text,
+          undefined,
+          `${ordered.key.kind}/${ordered.key.instanceId}`
+        );
+        nextAgent = agentKindDescriptor.parseDocument(raw, ordered.key).document;
+      } catch (error) {
+        rethrowAsStorageRefusal(error, 'worker-maintenance-agent-invalid');
+      }
+      const expectedImage = {
+        kind: 'reference' as const,
+        pullPolicy: 'never' as const,
+        ref: input.targetImageDigest,
+      };
+      const expectedNext: AgentConfigV2 = {
+        ...head.document,
+        runtime: {
+          ...head.document.runtime,
+          image: expectedImage,
+        },
+      };
+      if (!isDeepStrictEqual(nextAgent, expectedNext)) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'worker-maintenance-agent-image-only',
+          stage: 'validate',
+        });
+      }
+      return executeOrderedSingleApply(ctx, ordered, grant);
+    },
+    beforeCommit: (
+      _ctx: StorageReadContext,
+      _input: ApplyWorkerMaintenanceAgentPayload,
+      grant: ConfigPublicationGrant
+    ) => {
+      grant.beforeCommit();
+    },
+  },
 
   bundleExport: {
     kind: 'read',

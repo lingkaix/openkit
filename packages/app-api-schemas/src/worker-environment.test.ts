@@ -29,6 +29,8 @@ import { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from './worker-environment-o
 const STORAGE_REF = 'wst_01890f3e-0000-7000-8000-000000000001';
 const DIGEST = `sha256:${'b'.repeat(64)}`;
 const CONFIG_REVISION = `sha256:${'c'.repeat(64)}`;
+const TARGET_GENERATION = `sha256:${'d'.repeat(64)}`;
+const OTHER_TARGET_GENERATION = `sha256:${'e'.repeat(64)}`;
 const REQUEST_ID = '11111111-1111-4111-8111-111111111111';
 const TIMESTAMP = '2026-09-10T00:00:00.000Z';
 const layout = {
@@ -213,6 +215,7 @@ describe('Worker environment App API schemas', () => {
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
       configuration: {
         expectedRevision: CONFIG_REVISION,
+        targetGeneration: TARGET_GENERATION,
       },
       declaration: { kind: 'reference', pullPolicy: 'never', ref: DIGEST },
       mode: 'prepare',
@@ -226,17 +229,31 @@ describe('Worker environment App API schemas', () => {
     }
     expect(prepared.declaration).toMatchObject({ kind: 'reference', ref: DIGEST });
     expect(prepared.replaceNow).toBeNull();
-    // Reject retired fileId and extra fields on new writes.
+    // Reject missing targetGeneration, retired fileId, and extra fields on new writes.
     expect(
       PrepareWorkerEnvironmentRequestSchema.safeParse({
         ...prepared,
-        configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+        configuration: { expectedRevision: CONFIG_REVISION },
+      }).success
+    ).toBe(false);
+    expect(
+      PrepareWorkerEnvironmentRequestSchema.safeParse({
+        ...prepared,
+        configuration: {
+          expectedRevision: CONFIG_REVISION,
+          targetGeneration: TARGET_GENERATION,
+          fileId: 'agents/codex.agent.jsonc',
+        },
       }).success
     ).toBe(false);
     expect(
       WorkerEnvironmentPrepareInputSchema.safeParse({
         administrationThreadId: prepared.administrationThreadId,
-        configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+        configuration: {
+          expectedRevision: CONFIG_REVISION,
+          targetGeneration: TARGET_GENERATION,
+          fileId: 'agents/codex.agent.jsonc',
+        },
         declaration: prepared.declaration,
         requestId: REQUEST_ID,
         target: prepared.target,
@@ -245,7 +262,11 @@ describe('Worker environment App API schemas', () => {
     expect(
       PrepareWorkerEnvironmentRequestSchema.safeParse({
         ...prepared,
-        configuration: { expectedRevision: CONFIG_REVISION, extra: true },
+        configuration: {
+          expectedRevision: CONFIG_REVISION,
+          targetGeneration: TARGET_GENERATION,
+          extra: true,
+        },
       }).success
     ).toBe(false);
     expect(
@@ -323,6 +344,7 @@ describe('Worker environment App API schemas', () => {
       affectedStorage: [{ expectedRevision: 4, storageRef: STORAGE_REF }],
       configuration: {
         expectedRevision: CONFIG_REVISION,
+        targetGeneration: TARGET_GENERATION,
       },
       replaceNow: {
         prompt: 'Continue the implementation with the prepared image.',
@@ -352,21 +374,68 @@ describe('Worker environment App API schemas', () => {
     };
 
     expect(ActivateWorkerEnvironmentRequestSchema.parse(request)).toEqual(request);
-    // Reject fileId on live activation requests and confirmations.
+    // Reject missing targetGeneration, mismatched targetGeneration, and fileId on live activation requests and confirmations.
     expect(
       ActivateWorkerEnvironmentRequestSchema.safeParse({
         ...request,
-        configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+        configuration: { expectedRevision: CONFIG_REVISION },
+      }).success
+    ).toBe(false);
+    expect(
+      ActivateWorkerEnvironmentRequestSchema.safeParse({
+        ...request,
+        configuration: {
+          expectedRevision: CONFIG_REVISION,
+          targetGeneration: OTHER_TARGET_GENERATION,
+        },
+      }).success
+    ).toBe(false);
+    expect(
+      ActivateWorkerEnvironmentRequestSchema.safeParse({
+        ...request,
+        configuration: {
+          expectedRevision: CONFIG_REVISION,
+          targetGeneration: TARGET_GENERATION,
+          fileId: 'agents/codex.agent.jsonc',
+        },
       }).success
     ).toBe(false);
     const payload = JSON.parse(request.confirmation.slice('activate-worker-environment:'.length));
-    expect(payload.configuration).toEqual({ expectedRevision: CONFIG_REVISION });
+    expect(payload.configuration).toEqual({
+      expectedRevision: CONFIG_REVISION,
+      targetGeneration: TARGET_GENERATION,
+    });
     expect(
       ActivateWorkerEnvironmentRequestSchema.safeParse({
         ...request,
         confirmation: `activate-worker-environment:${JSON.stringify({
           ...payload,
-          configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+          configuration: { expectedRevision: CONFIG_REVISION },
+        })}`,
+      }).success
+    ).toBe(false);
+    expect(
+      ActivateWorkerEnvironmentRequestSchema.safeParse({
+        ...request,
+        confirmation: `activate-worker-environment:${JSON.stringify({
+          ...payload,
+          configuration: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: OTHER_TARGET_GENERATION,
+          },
+        })}`,
+      }).success
+    ).toBe(false);
+    expect(
+      ActivateWorkerEnvironmentRequestSchema.safeParse({
+        ...request,
+        confirmation: `activate-worker-environment:${JSON.stringify({
+          ...payload,
+          configuration: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            fileId: 'agents/codex.agent.jsonc',
+          },
         })}`,
       }).success
     ).toBe(false);
@@ -398,6 +467,7 @@ describe('Worker environment App API schemas', () => {
         },
         affectedStorage: [{ storageRef: STORAGE_REF, expectedRevision: 4 }],
         configuration: {
+          targetGeneration: exact.configuration.targetGeneration,
           expectedRevision: exact.configuration.expectedRevision,
         },
         replaceNow: {
@@ -538,6 +608,7 @@ describe('Worker environment App API schemas', () => {
       affectedStorage: [],
       configuration: {
         expectedRevision: CONFIG_REVISION,
+        targetGeneration: TARGET_GENERATION,
       },
       replaceNow: null,
       resolvedCandidate,
@@ -620,6 +691,7 @@ describe('Worker environment App API schemas', () => {
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
       configuration: {
         expectedRevision: CONFIG_REVISION,
+        targetGeneration: TARGET_GENERATION,
       },
       declaration: baseDeclaration(content),
       requestId: REQUEST_ID,
@@ -661,6 +733,7 @@ describe('Worker environment App API schemas', () => {
         affectedStorage: [],
         configuration: {
           expectedRevision: CONFIG_REVISION,
+          targetGeneration: TARGET_GENERATION,
         },
         declaration: baseDeclaration('a'.repeat(300_000)),
         kind: 'worker-environment-authored-candidate',
