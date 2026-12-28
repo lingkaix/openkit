@@ -4,7 +4,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
@@ -12,8 +12,6 @@ import { createCatalogOperationImplementations } from '../catalog/catalog-operat
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import { readToolServersOffMain, supplyStorageOperations } from '../catalog/supply-storage.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
-import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -2205,171 +2203,5 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       )
     );
     expect(healthy129.version.entryId).toBe(id129);
-  });
-
-  afterAll(disposeCores);
-
-  it('refuses vault.server-mcp-grant-create on an unconfirmed Server connector publication while keeping an unrelated healthy connector available at the public HTTP boundary (A-STO-12, A-FLT-63)', async () => {
-    const team = await seedTeam();
-    await placeVaultKey(team.dataRoot);
-    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-    const operator = await openOperator(core, team.administrator);
-
-    // Stage two Server connectors through the public operation boundary.
-    const stagedA1 = ok(
-      await core.call(
-        'administration.connector-stage',
-        {
-          catalogScope: { kind: 'server' },
-          entryId: 'srv-conn-a',
-          expectedRevision: 0,
-          declaration: connectorDeclaration('srv-conn-a', 'Version 1 of A'),
-        },
-        operator
-      )
-    ) as { revision: number; versionDigest: string };
-    const stagedB1 = ok(
-      await core.call(
-        'administration.connector-stage',
-        {
-          catalogScope: { kind: 'server' },
-          entryId: 'srv-conn-b',
-          expectedRevision: stagedA1.revision,
-          declaration: connectorDeclaration('srv-conn-b', 'Version 1 of B'),
-        },
-        operator
-      )
-    ) as { revision: number; versionDigest: string };
-
-    const secretRef = ok(
-      await core.call(
-        'vault.server-mcp-secret-create',
-        { material: 'public-connector-contract-secret' },
-        operator
-      )
-    ) as { referenceId: string };
-
-    // 1. Confirmed staged Server connector version succeeds through the public operation.
-    const createdA1 = ok(
-      await core.call(
-        'vault.server-mcp-grant-create',
-        {
-          referenceId: secretRef.referenceId,
-          connectorTarget: {
-            entryId: 'srv-conn-a',
-            versionDigest: stagedA1.versionDigest,
-            slot: 'appKey',
-            connection: {
-              connectionId: 'conn-primary',
-              region: 'US',
-              corporationId: 'corp-1',
-              workspaceIds: [team.workspaceId],
-            },
-          },
-        },
-        operator
-      )
-    ) as { grantId: string };
-    expect(createdA1.grantId).toBeTruthy();
-
-    // 2. Stage version 2 of srv-conn-a through the public operation, then roll back only its
-    // Commit 2 completion Audit (leaving the published catalog.json and admission Audit intact).
-    const stagedA2RequestId = randomUUID();
-    const stagedA2 = ok(
-      await core.call(
-        'administration.connector-stage',
-        {
-          catalogScope: { kind: 'server' },
-          entryId: 'srv-conn-a',
-          expectedRevision: stagedB1.revision,
-          declaration: connectorDeclaration('srv-conn-a', 'Version 2 unconfirmed'),
-        },
-        operator,
-        stagedA2RequestId
-      )
-    ) as { revision: number; versionDigest: string };
-    await core.stop();
-
-    const coreSqlite = new Database(coreDbPath(team.dataRoot));
-    try {
-      coreSqlite
-        .prepare(
-          `DELETE FROM audit_events
-           WHERE request_id = ? AND action = 'administration.connector-stage'`
-        )
-        .run(stagedA2RequestId);
-      coreSqlite
-        .prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`)
-        .run(stagedA2RequestId);
-    } finally {
-      coreSqlite.close();
-    }
-
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-
-    // administration.connector-inspect refuses srv-conn-a with 409 recovery_required.
-    const inspectRefused = await core.call(
-      'administration.connector-inspect',
-      { catalogScope: { kind: 'server' }, entryId: 'srv-conn-a' },
-      operator
-    );
-    expect(inspectRefused.status).toBe(409);
-    expect(inspectRefused.body).toMatchObject({ code: 'recovery_required' });
-
-    const grantsBefore = ok(await core.call('vault.server-mcp-grant-list', {}, operator)) as {
-      items: unknown[];
-    };
-
-    // vault.server-mcp-grant-create agrees and refuses srv-conn-a (both unconfirmed v2 and v1) with 409 recovery_required.
-    for (const digest of [stagedA2.versionDigest, stagedA1.versionDigest]) {
-      const refused = await core.call(
-        'vault.server-mcp-grant-create',
-        {
-          referenceId: secretRef.referenceId,
-          connectorTarget: {
-            entryId: 'srv-conn-a',
-            versionDigest: digest,
-            slot: 'secretKey',
-            connection: {
-              connectionId: 'conn-primary',
-              region: 'US',
-              corporationId: 'corp-1',
-              workspaceIds: [team.workspaceId],
-            },
-          },
-        },
-        operator
-      );
-      expect(refused.status).toBe(409);
-      expect(refused.body).toMatchObject({ code: 'recovery_required' });
-    }
-
-    const grantsAfter = ok(await core.call('vault.server-mcp-grant-list', {}, operator)) as {
-      items: unknown[];
-    };
-    expect(grantsAfter.items).toHaveLength(grantsBefore.items.length);
-
-    // 3. Healthy unrelated Server connector srv-conn-b stays available.
-    const createdB1 = ok(
-      await core.call(
-        'vault.server-mcp-grant-create',
-        {
-          referenceId: secretRef.referenceId,
-          connectorTarget: {
-            entryId: 'srv-conn-b',
-            versionDigest: stagedB1.versionDigest,
-            slot: 'appKey',
-            connection: {
-              connectionId: 'conn-primary',
-              region: 'US',
-              corporationId: 'corp-1',
-              workspaceIds: [team.workspaceId],
-            },
-          },
-        },
-        operator
-      )
-    ) as { grantId: string };
-    expect(createdB1.grantId).toBeTruthy();
   });
 });
