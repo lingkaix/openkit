@@ -46,6 +46,7 @@ import {
   settingsKeys,
 } from './data';
 import {
+  externalErasureMessage,
   GatewayActivation,
   GatewayConfiguration,
   GuidedSubscriptionSetup,
@@ -54,6 +55,7 @@ import {
   LocalSpeechCard,
   ProfileRemoval,
   ProviderHeader,
+  type ProviderRemovalNotice,
   ProviderWriteFeedback,
   type ProviderWriteRefusal,
   usedByLabels,
@@ -479,6 +481,7 @@ function GatewayPiles({
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
 }) {
   const [refusals, setRefusals] = useState<ProviderWriteRefusal[]>([]);
+  const [removalNotices, setRemovalNotices] = useState<ProviderRemovalNotice[]>([]);
   function setRefusal(providerId: string, message: ProviderWriteRefusal['message'] | null) {
     setRefusals((current) => {
       const others = current.filter((row) => row.providerId !== providerId);
@@ -486,14 +489,54 @@ function GatewayPiles({
       return others.length === current.length ? current : others;
     });
   }
+  function recordRemoval(notice: ProviderRemovalNotice) {
+    setRemovalNotices((current) => [
+      ...current.filter((row) => row.providerId !== notice.providerId),
+      notice,
+    ]);
+  }
+  function dismissRemoval(providerId: string) {
+    setRemovalNotices((current) => current.filter((row) => row.providerId !== providerId));
+  }
   const registry = diagnostics?.providers.registry;
   return (
-    <ProviderWriteFeedback.Provider value={{ refusals, setRefusal }}>
+    <ProviderWriteFeedback.Provider value={{ refusals, setRefusal, recordRemoval }}>
       {refusals.map((row) =>
         registry?.some((profile) => profile.id === row.providerId) ? null : (
           <InlineAlert key={row.providerId} message={row.message} />
         )
       )}
+      {removalNotices.map((notice) => {
+        const erasure = notice.externalErasure
+          ? externalErasureMessage(notice.externalErasure)
+          : null;
+        return (
+          <Card key={notice.providerId} className="flex flex-col gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <p role="status" className="text-xs text-fg-muted">
+                  Provider removed ({notice.displayName}) · revision {notice.revisionId}.
+                </p>
+                <ActivationNotices horizons={notice.horizons} warnings={notice.warnings} />
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onPress={() => dismissRemoval(notice.providerId)}
+              >
+                Dismiss
+              </Button>
+            </div>
+            {erasure?.variant === 'notice' ? (
+              <InlineAlert variant="notice" message={erasure.text} />
+            ) : erasure ? (
+              <p role="status" className="text-xs text-fg-muted">
+                {erasure.text}
+              </p>
+            ) : null}
+          </Card>
+        );
+      })}
       <GatewayConfiguration
         client={client}
         disconnected={disconnected}
@@ -1837,6 +1880,24 @@ export function dependencyMessage(error: unknown, dependency: string): string {
       : `Couldn't load ${dependency}.`;
 }
 
+class PresetReplacementRequiredError extends Error {
+  readonly modelId: string;
+  constructor(modelId: string) {
+    super(
+      `Model setup "${modelId}" uses a preset. Edit its preset in Model routes instead, or explicitly choose to replace the preset below.`
+    );
+    this.modelId = modelId;
+  }
+}
+
+class UnsupportedRoutesShapeError extends Error {
+  constructor(modelId: string) {
+    super(
+      `Model setup "${modelId}" has an unsupported routes configuration. Edit it directly in Configuration.`
+    );
+  }
+}
+
 /** Creates one Provider v2 standing configuration (optionally bundled with a Gateway model route). */
 function ProviderProfileForm({
   client,
@@ -1853,6 +1914,7 @@ function ProviderProfileForm({
 }) {
   const [id, setId] = useState('');
   const vaultCandidate = useRef<{ providerId: string; referenceId: string } | null>(null);
+  const pendingKeyRef = useRef<string | null>(null);
   const [displayName, setDisplayName] = useState('');
   const [kind, setKind] = useState<(typeof PROVIDER_KINDS)[number]>('custom');
   const [vendor, setVendor] = useState('');
@@ -1863,6 +1925,14 @@ function ProviderProfileForm({
   const [oauthAccountKey, setOauthAccountKey] = useState<string | null>(null);
   const [routeModelId, setRouteModelId] = useState('');
   const [routeDisplayName, setRouteDisplayName] = useState('');
+  const [replacePresetTarget, setReplacePresetTarget] = useState<string | null>(null);
+  const [replacePresetConfirmed, setReplacePresetConfirmed] = useState(false);
+  useEffect(
+    () => () => {
+      pendingKeyRef.current = null;
+    },
+    []
+  );
   const providerIdValid = ProviderApiKeyProfileIdSchema.safeParse(id.trim()).success;
   const needsInitialKey = kind === 'direct' || kind === 'llm-gateway' || kind === 'custom';
   const oauthSlots = accounts.flatMap((provider) =>
@@ -1879,8 +1949,9 @@ function ProviderProfileForm({
       horizons: readonly ConfigFieldHorizon[];
       warnings: readonly ConfigExtensionWarning[];
     }> => {
+      const submittedKey = pendingKeyRef.current ?? '';
+      pendingKeyRef.current = null;
       const providerId = id.trim();
-      const submittedKey = initialApiKey.trim();
       const modelList = models
         .split(/[,\n]/)
         .map((model) => model.trim())
@@ -1957,7 +2028,7 @@ function ProviderProfileForm({
             ? gatewayRead.document
             : {
                 schemaVersion: 1,
-                requiredFeatures: ['openkit.gateway-routing.v1'],
+                requiredFeatures: ['gateway.routing.v1'],
                 enabled: true,
                 logicalModels: [],
               };
@@ -1972,8 +2043,17 @@ function ProviderProfileForm({
         const matchIndex = existingModels.findIndex((item) => item.id === bundledModelId);
         if (matchIndex >= 0) {
           const target = existingModels[matchIndex]!;
-          const routes = Array.isArray(target.routes) ? [...target.routes, newRoute] : [newRoute];
-          existingModels[matchIndex] = { ...target, routes };
+          if (target.routes === 'preset') {
+            if (!(replacePresetConfirmed && replacePresetTarget === bundledModelId)) {
+              setReplacePresetTarget(bundledModelId);
+              throw new PresetReplacementRequiredError(bundledModelId);
+            }
+            existingModels[matchIndex] = { ...target, routes: [newRoute] };
+          } else if (Array.isArray(target.routes)) {
+            existingModels[matchIndex] = { ...target, routes: [...target.routes, newRoute] };
+          } else {
+            throw new UnsupportedRoutesShapeError(bundledModelId);
+          }
         } else {
           existingModels.push({
             id: bundledModelId,
@@ -2029,9 +2109,11 @@ function ProviderProfileForm({
       };
     },
     onError: () => {
+      pendingKeyRef.current = null;
       setInitialApiKey('');
     },
     onSuccess: () => {
+      pendingKeyRef.current = null;
       vaultCandidate.current = null;
       setId('');
       setDisplayName('');
@@ -2043,7 +2125,12 @@ function ProviderProfileForm({
       setOauthAccountKey(null);
       setRouteModelId('');
       setRouteDisplayName('');
+      setReplacePresetTarget(null);
+      setReplacePresetConfirmed(false);
       onCreated();
+    },
+    onSettled: () => {
+      pendingKeyRef.current = null;
     },
   });
 
@@ -2052,6 +2139,12 @@ function ProviderProfileForm({
       <InlineAlert message="Access denied. The Provider profile was not created." />
     ) : null;
   }
+  const formBusy = disconnected || create.isPending;
+  const presetError = create.error instanceof PresetReplacementRequiredError ? create.error : null;
+  const routesShapeError =
+    create.error instanceof UnsupportedRoutesShapeError ? create.error : null;
+  const showReplacePresetSwitch =
+    !needsInitialKey && replacePresetTarget !== null && replacePresetTarget === routeModelId.trim();
   const form = (
     <Card className="flex flex-col gap-3">
       <h3 className="text-sm font-bold text-fg-strong">New provider profile</h3>
@@ -2059,7 +2152,7 @@ function ProviderProfileForm({
         label="Provider id"
         value={id}
         onChange={setId}
-        isDisabled={disconnected}
+        isDisabled={formBusy}
         isInvalid={id.length > 0 && !providerIdValid}
         description="Use 1–119 letters, numbers, underscores, or hyphens; secret-shaped prefixes are not allowed."
       />
@@ -2067,7 +2160,7 @@ function ProviderProfileForm({
         label="Provider display name"
         value={displayName}
         onChange={setDisplayName}
-        isDisabled={disconnected}
+        isDisabled={formBusy}
       />
       <Picker
         label="Provider kind"
@@ -2080,9 +2173,11 @@ function ProviderProfileForm({
           ) {
             setKind(key as (typeof PROVIDER_KINDS)[number]);
             setInitialApiKey('');
+            setReplacePresetTarget(null);
+            setReplacePresetConfirmed(false);
           }
         }}
-        isDisabled={disconnected}
+        isDisabled={formBusy}
       />
       {kind === 'oauth' ? (
         <Picker
@@ -2092,30 +2187,25 @@ function ProviderProfileForm({
           onSelectionChange={(key) => {
             if (typeof key === 'string') setOauthAccountKey(key);
           }}
-          isDisabled={disconnected || oauthSlots.length === 0}
+          isDisabled={formBusy || oauthSlots.length === 0}
         />
       ) : (
         <>
-          <TextField label="Vendor" value={vendor} onChange={setVendor} isDisabled={disconnected} />
-          <TextField
-            label="Base URL"
-            value={baseUrl}
-            onChange={setBaseUrl}
-            isDisabled={disconnected}
-          />
+          <TextField label="Vendor" value={vendor} onChange={setVendor} isDisabled={formBusy} />
+          <TextField label="Base URL" value={baseUrl} onChange={setBaseUrl} isDisabled={formBusy} />
         </>
       )}
       <TextField
         label="Provider models"
         value={models}
         onChange={setModels}
-        isDisabled={disconnected}
+        isDisabled={formBusy}
       />
       <TextField
         label="Default model"
         value={defaultModel}
         onChange={setDefaultModel}
-        isDisabled={disconnected}
+        isDisabled={formBusy}
       />
       {needsInitialKey ? (
         <TextField
@@ -2124,7 +2214,7 @@ function ProviderProfileForm({
           autoComplete="off"
           value={initialApiKey}
           onChange={setInitialApiKey}
-          isDisabled={disconnected || create.isPending}
+          isDisabled={formBusy}
           description="Stored in Vault with the provider in one save; never written into configuration text."
         />
       ) : (
@@ -2132,8 +2222,14 @@ function ProviderProfileForm({
           <TextField
             label="Add to model setup id (optional)"
             value={routeModelId}
-            onChange={setRouteModelId}
-            isDisabled={disconnected}
+            onChange={(value) => {
+              setRouteModelId(value);
+              if (value.trim() !== replacePresetTarget) {
+                setReplacePresetTarget(null);
+                setReplacePresetConfirmed(false);
+              }
+            }}
+            isDisabled={formBusy}
             description="When set, saves this provider and its model route together in one change."
           />
           {routeModelId.trim() ? (
@@ -2141,20 +2237,39 @@ function ProviderProfileForm({
               label="Model setup display name (optional)"
               value={routeDisplayName}
               onChange={setRouteDisplayName}
-              isDisabled={disconnected}
+              isDisabled={formBusy}
             />
+          ) : null}
+          {showReplacePresetSwitch ? (
+            <Switch
+              isSelected={replacePresetConfirmed}
+              onChange={setReplacePresetConfirmed}
+              isDisabled={formBusy}
+            >
+              Replace preset routes for {replacePresetTarget} with this single provider
+            </Switch>
           ) : null}
         </>
       )}
       {create.isError ? (
         <InlineAlert
+          {...(presetError || isConfigUnknownOutcome(create.error)
+            ? { variant: 'notice' as const }
+            : {})}
           message={
-            isConfigUnknownOutcome(create.error)
-              ? 'Could not confirm whether the provider profile was saved. Refresh before retrying.'
-              : dependencyMessage(create.error, "Couldn't create that provider profile.")
+            presetError
+              ? presetError.message
+              : routesShapeError
+                ? routesShapeError.message
+                : isConfigUnknownOutcome(create.error)
+                  ? 'Could not confirm whether the provider profile was saved. Refresh before retrying.'
+                  : dependencyMessage(create.error, "Couldn't create that provider profile.")
           }
           onRetry={
-            needsInitialKey || isConfigUnknownOutcome(create.error)
+            needsInitialKey ||
+            presetError ||
+            routesShapeError ||
+            isConfigUnknownOutcome(create.error)
               ? undefined
               : () => create.mutate()
           }
@@ -2172,8 +2287,7 @@ function ProviderProfileForm({
         <Button
           size="sm"
           isDisabled={
-            disconnected ||
-            create.isPending ||
+            formBusy ||
             !providerIdValid ||
             !displayName.trim() ||
             !models.trim() ||
@@ -2181,7 +2295,16 @@ function ProviderProfileForm({
             (needsInitialKey && !initialApiKey.trim()) ||
             (kind === 'oauth' && !oauthAccountKey)
           }
-          onPress={() => create.mutate()}
+          onPress={() => {
+            if (create.isPending) return;
+            if (needsInitialKey) {
+              const trimmedKey = initialApiKey.trim();
+              if (!trimmedKey) return;
+              pendingKeyRef.current = trimmedKey;
+              setInitialApiKey('');
+            }
+            create.mutate();
+          }}
         >
           Create provider profile
         </Button>

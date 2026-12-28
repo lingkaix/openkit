@@ -109,6 +109,16 @@ const DEDICATED_SETTING_OWNERS: Partial<
   },
 };
 
+interface ConfirmedAgentSelection {
+  readonly keyId: string;
+  readonly baseRevisionId: string | null;
+  readonly connectors: readonly string[];
+}
+
+function sameConnectorSelection(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
 /** Deployment-admin settings editor over the S2 configuration operations. */
 export function ConfigurationScreen() {
   const client = useCoreClient();
@@ -116,6 +126,8 @@ export function ConfigurationScreen() {
   const workspacesQuery = useWorkspaces();
   const [listVisible, setListVisible] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [confirmedAgentSelection, setConfirmedAgentSelection] =
+    useState<ConfirmedAgentSelection | null>(null);
 
   const activeWorkspaces = useMemo(
     () => (workspacesQuery.data ?? []).filter((workspace) => workspace.status === 'active'),
@@ -145,6 +157,7 @@ export function ConfigurationScreen() {
           summary,
         }));
 
+      const unavailableWorkspaces: string[] = [];
       if (activeWorkspaces.length > 0) {
         const wsResults = await Promise.allSettled(
           activeWorkspaces.map(async (workspace) => {
@@ -164,8 +177,9 @@ export function ConfigurationScreen() {
               }));
           })
         );
-        for (const result of wsResults) {
+        for (const [index, result] of wsResults.entries()) {
           if (result.status === 'fulfilled') items.push(...result.value);
+          else unavailableWorkspaces.push(activeWorkspaces[index]!.name);
         }
       }
 
@@ -179,13 +193,14 @@ export function ConfigurationScreen() {
         if (kindDiff !== 0) return kindDiff;
         return compareCodeUnits(left.key.instanceId, right.key.instanceId);
       });
-      return { targetGeneration: serverList.targetGeneration, items };
+      return { targetGeneration: serverList.targetGeneration, items, unavailableWorkspaces };
     },
     gcTime: 0,
     retry: false,
   });
 
   const listedItems = settingsQuery.data?.items ?? [];
+  const unavailableWorkspaces = settingsQuery.data?.unavailableWorkspaces ?? [];
 
   useEffect(() => {
     if (!selectedId && listedItems[0]) {
@@ -225,15 +240,77 @@ export function ConfigurationScreen() {
     },
   });
 
+  const savedAgentConnectors = useMemo(
+    () =>
+      selectedKey?.kind === 'agent' && current
+        ? parseAgentConnectorSelection(current.base.content)
+        : null,
+    [selectedKey?.kind, current]
+  );
+  const draftAgentConnectors = useMemo(
+    () => (selectedKey?.kind === 'agent' && current ? parseAgentConnectorSelection(draft) : null),
+    [selectedKey?.kind, current, draft]
+  );
+  const agentSelectionUnchanged = Boolean(
+    savedAgentConnectors &&
+      draftAgentConnectors &&
+      savedAgentConnectors.parseable &&
+      draftAgentConnectors.parseable &&
+      savedAgentConnectors.duplicateKeys.length === 0 &&
+      draftAgentConnectors.duplicateKeys.length === 0 &&
+      savedAgentConnectors.hasConnectorsField === draftAgentConnectors.hasConnectorsField &&
+      savedAgentConnectors.confirmed === draftAgentConnectors.confirmed &&
+      sameConnectorSelection(savedAgentConnectors.connectors, draftAgentConnectors.connectors)
+  );
+  const agentConsentMatches = Boolean(
+    selectedKey?.kind === 'agent' &&
+      current &&
+      draftAgentConnectors &&
+      draftAgentConnectors.parseable &&
+      draftAgentConnectors.duplicateKeys.length === 0 &&
+      draftAgentConnectors.confirmed &&
+      confirmedAgentSelection &&
+      confirmedAgentSelection.keyId === selectedId &&
+      confirmedAgentSelection.baseRevisionId === current.base.currentRevisionId &&
+      sameConnectorSelection(confirmedAgentSelection.connectors, draftAgentConnectors.connectors)
+  );
+  const agentDuplicateKeysBlocked = Boolean(
+    selectedKey?.kind === 'agent' &&
+      current &&
+      !dedicatedOwner &&
+      dirty &&
+      draftAgentConnectors &&
+      draftAgentConnectors.parseable &&
+      draftAgentConnectors.duplicateKeys.length > 0
+  );
+  const agentConfirmationRequired = Boolean(
+    selectedKey?.kind === 'agent' &&
+      current &&
+      !dedicatedOwner &&
+      dirty &&
+      draftAgentConnectors &&
+      draftAgentConnectors.parseable &&
+      draftAgentConnectors.duplicateKeys.length === 0 &&
+      !agentSelectionUnchanged &&
+      !agentConsentMatches
+  );
+
   const validation =
     validateDraft.data ??
     (!dirty || !saveSetting.data?.revisionId ? saveSetting.data?.checked : null);
-  const cannotSave = !listed || !dirty || editor.blocked || validateDraft.isPending;
+  const cannotSave =
+    !listed ||
+    !dirty ||
+    editor.blocked ||
+    validateDraft.isPending ||
+    agentDuplicateKeysBlocked ||
+    agentConfirmationRequired;
 
   function save() {
     if (cannotSave) return;
     validateDraft.reset();
     editor.submit(() => {
+      setConfirmedAgentSelection(null);
       void queryClient.invalidateQueries({ queryKey: ['settings', 'configuration', 'entities'] });
       void queryClient.invalidateQueries({
         queryKey: ['settings', 'configuration', 'connector-worker-check'],
@@ -246,6 +323,7 @@ export function ConfigurationScreen() {
     if (id === selectedId) return;
     if (dirty && !window.confirm('Discard the unsaved configuration draft?')) return;
     editor.discard();
+    setConfirmedAgentSelection(null);
     validateDraft.reset();
     setSelectedId(id);
   }
@@ -313,6 +391,13 @@ export function ConfigurationScreen() {
         />
       ) : (
         <div className="flex min-w-0 flex-col gap-3">
+          {unavailableWorkspaces.length > 0 ? (
+            <InlineAlert
+              variant="notice"
+              message={`Couldn't load settings for ${unavailableWorkspaces.join(', ')}.`}
+              onRetry={() => void settingsQuery.refetch()}
+            />
+          ) : null}
           <div className="flex items-center gap-3">
             <ActionButton
               isQuiet
@@ -461,6 +546,17 @@ export function ConfigurationScreen() {
                         </div>
                       ) : null}
 
+                      {agentDuplicateKeysBlocked ? (
+                        <InlineAlert
+                          variant="notice"
+                          message="Fix duplicate outside-systems keys in the draft before saving."
+                        />
+                      ) : agentConfirmationRequired ? (
+                        <InlineAlert
+                          variant="notice"
+                          message="Outside systems changed in this draft. Confirm the listed systems below before saving."
+                        />
+                      ) : null}
                       <div className="flex flex-wrap justify-end gap-2">
                         <ActionButton
                           isQuiet
@@ -474,7 +570,10 @@ export function ConfigurationScreen() {
                           isQuiet
                           size="sm"
                           isDisabled={!dirty || editor.blocked}
-                          onPress={editor.discard}
+                          onPress={() => {
+                            editor.discard();
+                            setConfirmedAgentSelection(null);
+                          }}
                         >
                           Reset draft
                         </ActionButton>
@@ -501,7 +600,19 @@ export function ConfigurationScreen() {
                       draft={draft}
                       dirty={dirty}
                       disabled={editor.blocked || saveSetting.isPending}
-                      onConfirm={(nextContent) => {
+                      confirmationRequired={agentConfirmationRequired}
+                      selectionConfirmed={
+                        Boolean(draftAgentConnectors?.confirmed) &&
+                        (agentSelectionUnchanged || agentConsentMatches)
+                      }
+                      onConfirm={(nextContent, confirmedIds) => {
+                        if (selectedId) {
+                          setConfirmedAgentSelection({
+                            keyId: selectedId,
+                            baseRevisionId: current.base.currentRevisionId,
+                            connectors: confirmedIds,
+                          });
+                        }
                         editor.edit(nextContent);
                         validateDraft.reset();
                       }}
@@ -525,6 +636,8 @@ function AgentConnectorsCard({
   draft,
   dirty,
   disabled,
+  confirmationRequired,
+  selectionConfirmed,
   onConfirm,
 }: {
   agentInstanceId: string;
@@ -532,7 +645,9 @@ function AgentConnectorsCard({
   draft: string;
   dirty: boolean;
   disabled: boolean;
-  onConfirm: (nextContent: string) => void;
+  confirmationRequired: boolean;
+  selectionConfirmed: boolean;
+  onConfirm: (nextContent: string, confirmedIds: readonly string[]) => void;
 }) {
   const client = useCoreClient();
   const currentWorkspaceId = useCurrentWorkspaceId();
@@ -635,7 +750,10 @@ function AgentConnectorsCard({
   function confirmSelection() {
     if (hasDuplicates) return;
     const nextContent = applyConfirmedAgentConnectors(draft, chosenIds);
-    if (nextContent !== null) onConfirm(nextContent);
+    if (nextContent !== null) {
+      const verified = parseAgentConnectorSelection(nextContent);
+      onConfirm(nextContent, verified.connectors);
+    }
   }
 
   return (
@@ -650,20 +768,22 @@ function AgentConnectorsCard({
         </div>
         <StatusLight
           tone={
-            !parsed.parseable || hasDuplicates || parsed.unmarked
+            !parsed.parseable || hasDuplicates || confirmationRequired || parsed.unmarked
               ? 'notice'
-              : parsed.confirmed
+              : selectionConfirmed
                 ? 'positive'
                 : 'neutral'
           }
         >
           {!parsed.parseable || hasDuplicates
             ? 'Needs repair'
-            : parsed.unmarked
-              ? 'Not in use'
-              : parsed.confirmed
-                ? 'Confirmed'
-                : 'Not set'}
+            : confirmationRequired
+              ? 'Needs confirmation'
+              : parsed.unmarked
+                ? 'Not in use'
+                : selectionConfirmed
+                  ? 'Confirmed'
+                  : 'Not set'}
         </StatusLight>
       </div>
 

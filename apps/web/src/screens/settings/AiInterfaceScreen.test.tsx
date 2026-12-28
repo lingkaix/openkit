@@ -1392,16 +1392,23 @@ describe('Gateway deployment-admin workflow', () => {
     expect(await screen.findByText(/Provider saved/)).toBeInTheDocument();
   });
 
-  it('allocates one canonical Vault reference, sends initialProviderApiKey once, and retains the reference across retry', async () => {
+  it('allocates one canonical Vault reference, clears initialProviderApiKey immediately while pending, freezes inputs, and classifies dropped replies as unconfirmed', async () => {
     const user = userEvent.setup();
     const client = makeClient();
+    let rejectFirst!: (error: unknown) => void;
+    const firstPending = new Promise<never>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
     vi.mocked(client.operations['config.apply'])
-      .mockRejectedValueOnce(new ApiCallError(400, 'Fixture create failed.'))
+      .mockReturnValueOnce(firstPending)
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockRejectedValueOnce(new ApiCallError(400, 'Fixture retry failed.'));
-    renderScreen(client);
+    const { queryClient } = renderScreen(client);
 
-    await user.type(await screen.findByLabelText('Provider id'), 'openrouter');
-    await user.type(screen.getByLabelText('Provider display name'), 'OpenRouter');
+    const idInput = await screen.findByLabelText('Provider id');
+    const nameInput = screen.getByLabelText('Provider display name');
+    await user.type(idInput, 'openrouter');
+    await user.type(nameInput, 'OpenRouter');
     await user.click(screen.getByRole('button', { name: /Provider kind/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'custom' })
@@ -1415,7 +1422,27 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(initialKeyInput, API_KEY);
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalled());
+    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(1));
+    // While still pending: key is cleared immediately, never in mutation variables, and form inputs are frozen.
+    expect(initialKeyInput).toHaveValue('');
+    expect(idInput).toBeDisabled();
+    expect(nameInput).toBeDisabled();
+    expect(
+      JSON.stringify(
+        queryClient
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => mutation.state.variables)
+      )
+    ).not.toContain(API_KEY);
+
+    await act(async () => {
+      rejectFirst(new ApiCallError(400, 'Fixture create failed.'));
+    });
+    await waitFor(() => expect(idInput).toBeEnabled());
+    expect(idInput).toHaveValue('openrouter');
+    expect(nameInput).toHaveValue('OpenRouter');
+
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'openrouter' },
@@ -1434,17 +1461,26 @@ describe('Gateway deployment-admin workflow', () => {
       /^vault:\/\/vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
     );
     expect(firstDoc.defaultModel).toBe('openai/gpt-5.1');
+
+    // Dropped reply classifies as unconfirmed without offering blind retry and keeps non-secret draft.
     await user.type(initialKeyInput, API_KEY);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
     );
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
     await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByText(
+        'Could not confirm whether the provider profile was saved. Refresh before retrying.'
+      )
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+    expect(idInput).toHaveValue('openrouter');
     expect(vi.mocked(client.operations['config.apply']).mock.calls[1]?.[0]?.text).toEqual(
       created!.text
     );
-    await user.clear(screen.getByLabelText('Provider id'));
-    await user.type(screen.getByLabelText('Provider id'), 'second-profile');
+    await user.clear(idInput);
+    await user.type(idInput, 'second-profile');
     await user.type(initialKeyInput, API_KEY);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
@@ -1459,13 +1495,106 @@ describe('Gateway deployment-admin workflow', () => {
     );
   });
 
-  it('bundles a new provider profile and model route atomically through config.bundle-apply', async () => {
+  it('bundles a new provider profile and model route atomically, protects routes: "preset" unless explicitly replaced, and emits gateway.routing.v1 on absent or removed Gateway heads', async () => {
     const user = userEvent.setup();
     const client = makeClient();
+    const removedRev = `sha256:${'9'.repeat(64)}`;
+    let gatewayReadMode: 'live-preset' | 'absent' | 'removed' = 'live-preset';
+    vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) => {
+      if (key.kind === 'gateway') {
+        if (gatewayReadMode === 'absent') {
+          return configRead(key, null, null);
+        }
+        if (gatewayReadMode === 'removed') {
+          return {
+            key,
+            targetGeneration: TARGET_GEN,
+            currentRevisionId: removedRev,
+            selectedRevision: {
+              key,
+              revisionId: removedRev,
+              predecessorId: REV_GATEWAY,
+              documentDigest: removedRev,
+              documentVersion: 1,
+              schemaVersion: 1,
+              origin: 'publication' as const,
+              removed: true,
+              publishedAt: TIMESTAMP,
+              decisionId: 'dec_rm',
+              auditEventId: 'aud_rm',
+              reason: 'Removed',
+            },
+            document: null,
+          };
+        }
+        return configRead(key, REV_GATEWAY, {
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          enabled: true,
+          logicalModels: [
+            {
+              id: 'core',
+              displayName: 'Core',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: 'preset',
+            },
+          ],
+        });
+      }
+      return defaultProviderRead(key);
+    });
     renderScreen(client);
 
+    // 1) Appending onto an existing tier with routes: "preset" is refused until explicitly confirmed.
     await user.type(await screen.findByLabelText('Provider id'), 'bundled-local');
     await user.type(screen.getByLabelText('Provider display name'), 'Bundled Local');
+    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
+    );
+    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
+    await user.type(screen.getByLabelText('Default model'), 'llama-3');
+    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'core');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    expect(
+      await screen.findByText(
+        /Model setup "core" uses a preset\. Edit its preset in Model routes instead/i
+      )
+    ).toBeVisible();
+    expect(client.operations['config.bundle-apply']).not.toHaveBeenCalled();
+
+    // Explicit opt-in replaces the preset tier with the single explicit route.
+    await user.click(
+      screen.getByRole('switch', {
+        name: 'Replace preset routes for core with this single provider',
+      })
+    );
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(1));
+    expect(client.operations['config.apply']).not.toHaveBeenCalled();
+    const presetReplaceReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[0]![0];
+    expect(presetReplaceReq.expectedRevisions).toEqual({
+      'provider/bundled-local': null,
+      'gateway/default': REV_GATEWAY,
+    });
+    const replacedGatewayDoc = JSON.parse(presetReplaceReq.files['gateway/default.json']!);
+    expect(replacedGatewayDoc.logicalModels[0]).toMatchObject({
+      id: 'core',
+      routes: [
+        {
+          id: 'bundled-local-llama-3',
+          providerProfileId: 'bundled-local',
+          providerModel: 'llama-3',
+        },
+      ],
+    });
+
+    // 2) Absent Gateway head emits gateway.routing.v1 with expectedRevisionId: null.
+    gatewayReadMode = 'absent';
+    await user.type(screen.getByLabelText('Provider id'), 'absent-gw-local');
+    await user.type(screen.getByLabelText('Provider display name'), 'Absent GW Local');
     await user.click(screen.getByRole('button', { name: /Provider kind/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
@@ -1476,28 +1605,44 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(screen.getByLabelText('Model setup display name (optional)'), 'Bundled Tier');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(1));
-    expect(client.operations['config.apply']).not.toHaveBeenCalled();
-    const request = vi.mocked(client.operations['config.bundle-apply']).mock.calls[0]![0];
-    expect(request.scopeKind).toBe('server');
-    expect(request.ownerId).toBe('server');
-    expect(request.targetGeneration).toBe(TARGET_GEN);
-    expect(request.expectedRevisions).toEqual({
-      'provider/bundled-local': null,
-      'gateway/default': REV_GATEWAY,
+    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(2));
+    const absentGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[1]![0];
+    expect(absentGwReq.expectedRevisions).toEqual({
+      'provider/absent-gw-local': null,
+      'gateway/default': null,
     });
-    expect(request.manifest.documents.map((doc) => `${doc.kind}/${doc.instanceId}`)).toEqual([
-      'provider/bundled-local',
-      'gateway/default',
-    ]);
-    const gatewayDoc = JSON.parse(request.files['gateway/default.json']!);
-    expect(gatewayDoc.logicalModels).toContainEqual(
+    const absentGwDoc = JSON.parse(absentGwReq.files['gateway/default.json']!);
+    expect(absentGwDoc.requiredFeatures).toEqual(['gateway.routing.v1']);
+    expect(absentGwDoc.logicalModels).toContainEqual(
       expect.objectContaining({
         id: 'bundled-tier',
         displayName: 'Bundled Tier',
         contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
       })
     );
+
+    // 3) Removed Gateway head keeps the removal-head revision and emits gateway.routing.v1.
+    gatewayReadMode = 'removed';
+    await user.type(screen.getByLabelText('Provider id'), 'removed-gw-local');
+    await user.type(screen.getByLabelText('Provider display name'), 'Removed GW Local');
+    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
+    );
+    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
+    await user.type(screen.getByLabelText('Default model'), 'llama-3');
+    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'restored-tier');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(3));
+    const removedGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[2]![0];
+    expect(removedGwReq.expectedRevisions).toEqual({
+      'provider/removed-gw-local': null,
+      'gateway/default': removedRev,
+    });
+    expect(JSON.parse(removedGwReq.files['gateway/default.json']!).requiredFeatures).toEqual([
+      'gateway.routing.v1',
+    ]);
   });
 
   it('rejects provider ids that cannot form a writable redacted API-key profile', async () => {
@@ -1525,25 +1670,61 @@ describe('Gateway deployment-admin workflow', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('submits a masked API key through vault.provider-api-key-set and never keeps it in query or rendered state', async () => {
+  it('submits a masked API key through vault.provider-api-key-set, clears immediately while pending, classifies dropped replies as uncertain, and never keeps it in query or rendered state', async () => {
     const user = userEvent.setup();
-    const client = makeClient();
+    let rejectPending!: (error: unknown) => void;
+    const pendingSave = new Promise<never>((_resolve, reject) => {
+      rejectPending = reject;
+    });
+    const setKeyMock = vi
+      .fn()
+      .mockReturnValueOnce(pendingSave)
+      .mockResolvedValue({ providerId: 'provider_demo', configured: true });
+    const client = makeClient({
+      operations: { 'vault.provider-api-key-set': setKeyMock },
+    });
     const { queryClient } = renderScreen(client);
 
     const keyField = await screen.findByLabelText('Provider API key');
     await user.type(keyField, API_KEY);
     await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
 
-    const apiKeys = client.operations as unknown as {
-      'vault.provider-api-key-set': ReturnType<typeof vi.fn>;
-    };
     await waitFor(() =>
-      expect(apiKeys['vault.provider-api-key-set']).toHaveBeenCalledWith({
+      expect(setKeyMock).toHaveBeenCalledWith({
         providerId: 'provider_demo',
         expectedSecretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
         apiKey: API_KEY,
       })
     );
+    // While request is still in flight: password input is cleared immediately and absent from cache.
+    expect(keyField).toHaveValue('');
+    expect(document.body.textContent).not.toContain(API_KEY);
+    expect(
+      JSON.stringify(
+        queryClient
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => ({ data: mutation.state.data, variables: mutation.state.variables }))
+      )
+    ).not.toContain(API_KEY);
+
+    // Transport drop classifies outcome as unknown and requires Reload provider before another save.
+    await act(async () => {
+      rejectPending(new TypeError('Failed to fetch'));
+    });
+    expect(
+      await screen.findByText(
+        /Could not confirm whether the API key was saved\. Reload the provider/i
+      )
+    ).toBeVisible();
+    expect(screen.queryByText(/API-key replacement failed/i)).not.toBeInTheDocument();
+    expect(keyField).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Reload provider' }));
+    await waitFor(() => expect(keyField).toBeEnabled());
+
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    expect(await screen.findByText('API key saved.')).toBeVisible();
     expect(keyField).toHaveValue('');
     expect(document.body.textContent).not.toContain(API_KEY);
     expect(
@@ -2536,30 +2717,77 @@ describe('Unified Gateway acceptance', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('reports completed setup steps after profile failure and retries only the failed step', async () => {
+  it('reports completed setup steps after profile failure, inspects dropped replies without blind retry, and resumes only remaining steps', async () => {
     const user = userEvent.setup();
+    let providerPersisted = false;
     const apply = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(403, 'private-canary'))
-      .mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
-        configApplyResult(key, REV_2, {
-          horizons: [{ fieldPath: 'credentialSource', horizon: 'immediate' }],
-        })
-      );
-    const client = makeClient({ operations: { 'config.apply': apply } });
+      .mockImplementationOnce(async () => {
+        // Server committed the profile, then transport dropped before the browser received the reply.
+        providerPersisted = true;
+        throw new TypeError('Failed to fetch');
+      });
+    const client = makeClient({
+      operations: {
+        'config.apply': apply,
+        'config.read': withGateway(async (key) => {
+          if (key.kind === 'provider' && key.instanceId === 'codex-new') {
+            return providerPersisted
+              ? configRead(key, REV_2, {
+                  schemaVersion: 2,
+                  id: 'codex-new',
+                  displayName: 'codex-new',
+                  kind: 'oauth',
+                  credentialSource: {
+                    kind: 'subscription',
+                    subscriptionProviderId: 'openai-codex',
+                    accountSlotId: 'secondary',
+                  },
+                })
+              : configRead(key, null, null);
+          }
+          return defaultProviderRead(key);
+        }),
+      },
+    });
     renderScreen(client);
-    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-new');
-    await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
-    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    const idField = await screen.findByLabelText('Setup Provider id');
+    const slotField = screen.getByLabelText('Setup account slot');
+    const modelsField = screen.getByLabelText('Setup models');
+    await user.type(idField, 'codex-new');
+    await user.type(slotField, 'secondary');
+    await user.type(modelsField, 'gpt-5');
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(await screen.findByText(/Slot creation: completed/)).toBeInTheDocument();
     expect(await screen.findByText(/Profile creation: Access denied/)).toBeInTheDocument();
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+
+    // Retry profile creation hits a dropped reply after server persistence: classified as unknown, no blind retry.
     await user.click(screen.getByRole('button', { name: 'Retry profile creation' }));
-    expect(await screen.findByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Profile creation: outcome unknown\. Inspect current state/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Retry profile creation' })
+    ).not.toBeInTheDocument();
+    expect(idField).toHaveValue('codex-new');
+    expect(slotField).toHaveValue('secondary');
+    expect(modelsField).toHaveValue('gpt-5');
+
+    // Inspecting discovers the persisted profile and continues directly with device login without re-running config.apply.
+    await user.click(screen.getByRole('button', { name: 'Inspect current state' }));
+    expect(
+      await screen.findByText(
+        `Provider profile already exists at revision ${REV_2}. Continue with device login.`
+      )
+    ).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Continue setup' }));
+    await waitFor(() =>
+      expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1)
+    );
+    expect(apply).toHaveBeenCalledTimes(2);
     expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
-    expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Applies right away')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('private-canary');
   });
 
@@ -2630,8 +2858,8 @@ describe('Unified Gateway acceptance', () => {
     }
   );
 
-  // A-POL-102 and Decision 9022. Confirmation must name the irreversible key withdrawal.
-  it('explains key withdrawal before removing the provider and honors Cancel', async () => {
+  // A-POL-102 and Decision 9022. Confirmation must read the exact target and name revision, binding version, and irreversible key withdrawal.
+  it('reads exact target before confirmation, explains key withdrawal with revision and binding version, and honors Cancel', async () => {
     const user = userEvent.setup();
     const apply = vi.fn();
     const client = makeClient({ operations: { 'config.apply': apply } });
@@ -2639,11 +2867,13 @@ describe('Unified Gateway acceptance', () => {
     const card = await screen.findByRole('region', { name: 'Demo provider' });
     const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValueOnce(false);
     await user.click(within(card).getByRole('button', { name: 'Remove Provider' }));
-    expect(confirm).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
     expect(apply).not.toHaveBeenCalled();
     expect(screen.queryByText(/Provider removed/)).not.toBeInTheDocument();
     expect(confirm).toHaveBeenCalledWith(
-      'Remove Provider Demo provider? Its model routes will stay authored. Subscription slots are retained. ' +
+      `Remove Provider Demo provider? Provider id: provider_demo. Revision: ${REV_PROVIDER}. ` +
+        'Saved API key binding: version 1 (vault://vault_019f0000-0000-7000-8000-000000000001). ' +
+        'Its model routes will stay authored. Subscription slots are retained. ' +
         'Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider later cannot bring that key back.'
     );
   });
@@ -2653,7 +2883,7 @@ describe('Unified Gateway acceptance', () => {
     ['failed', /Vault backend erasure failed\. Check the Vault\./],
     ['unknown', /Vault backend erasure outcome is unknown\. Check the Vault\./],
   ] as const)(
-    'removes a key profile with expectedProviderKey and reports externalErasure=%s without rewriting routes',
+    'removes a key profile with expectedProviderKey and keeps externalErasure=%s visible above the list after post-removal refresh until dismissed',
     async (status, expectedErasureText) => {
       const user = userEvent.setup();
       const providerKey: ConfigEntityKey = {
@@ -2662,16 +2892,31 @@ describe('Unified Gateway acceptance', () => {
         kind: 'provider',
         instanceId: 'provider_demo',
       };
-      const apply = vi.fn().mockResolvedValue(
-        configApplyResult(providerKey, REV_2, {
+      let removed = false;
+      const apply = vi.fn().mockImplementation(async () => {
+        removed = true;
+        return configApplyResult(providerKey, REV_2, {
           removed: true,
           horizons: [{ fieldPath: 'removed', horizon: 'immediate' }],
           externalErasure: { status, referenceId: 'vault_019f0000-0000-7000-8000-000000000001' },
-        })
+        });
+      });
+      const diagnostics = vi.fn().mockImplementation(async () =>
+        removed
+          ? {
+              ...GATEWAY_DIAGNOSTICS,
+              providers: {
+                ...GATEWAY_DIAGNOSTICS.providers,
+                registry: GATEWAY_DIAGNOSTICS.providers.registry.filter(
+                  (entry) => entry.id !== 'provider_demo'
+                ),
+              },
+            }
+          : GATEWAY_DIAGNOSTICS
       );
       const client = makeClient({
         operations: {
-          'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+          'diagnostics.app': diagnostics,
           'config.apply': apply,
         },
       });
@@ -2695,10 +2940,19 @@ describe('Unified Gateway acceptance', () => {
           })
         )
       );
-      expect(await screen.findByText(`Provider removed · revision ${REV_2}.`)).toBeInTheDocument();
-      expect(screen.getByText('Applies right away')).toBeInTheDocument();
-      expect(screen.getByText(expectedErasureText)).toBeInTheDocument();
+      // Post-removal refresh unmounts the Demo provider card, while the notice stays visible until acknowledged.
+      await waitFor(() =>
+        expect(screen.queryByRole('region', { name: 'Demo provider' })).not.toBeInTheDocument()
+      );
+      expect(
+        screen.getByText(`Provider removed (Demo provider) · revision ${REV_2}.`)
+      ).toBeVisible();
+      expect(screen.getByText('Applies right away')).toBeVisible();
+      expect(screen.getByText(expectedErasureText)).toBeVisible();
       expect(apply).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+      expect(screen.queryByText(expectedErasureText)).not.toBeInTheDocument();
     }
   );
 
@@ -3480,6 +3734,85 @@ describe('Gateway dependency and routing completion', () => {
     expect(screen.getByText('Applies to new turns')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Reload configuration/i })).toBeNull();
   });
+
+  it.each([
+    ['absent', null, null],
+    ['removed head', `sha256:${'9'.repeat(64)}`, true],
+  ] as const)(
+    'creates model-presets cleanly from the preset editor when %s (keeping expectedRevisionId exact)',
+    async (_label, headRevisionId, isRemoved) => {
+      const user = userEvent.setup();
+      const diagnosticsWithPresets = {
+        ...GATEWAY_DIAGNOSTICS,
+        gateway: {
+          ...GATEWAY_DIAGNOSTICS.gateway,
+          models: [
+            {
+              id: 'core',
+              displayName: 'Core',
+              capabilities: ['chat-completions', 'responses', 'tool-calling'],
+              routes: [],
+              presetEntries: [
+                {
+                  provider: 'openai',
+                  model: 'gpt-6.2-sol',
+                  status: 'unused' as const,
+                  reason: 'provider_not_connected',
+                },
+              ],
+            },
+          ],
+        },
+      };
+      const apply = vi.fn().mockResolvedValue(configApplyResult(presetKey, REV_2));
+      const client = makeClient({
+        operations: {
+          'diagnostics.app': vi.fn().mockResolvedValue(diagnosticsWithPresets),
+          'config.read': withGateway(async (key) => {
+            if (key.kind !== 'model-presets') return defaultProviderRead(key);
+            if (!headRevisionId) return configRead(presetKey, null, null);
+            return {
+              key: presetKey,
+              targetGeneration: TARGET_GEN,
+              currentRevisionId: headRevisionId,
+              selectedRevision: {
+                key: presetKey,
+                revisionId: headRevisionId,
+                predecessorId: REV_1,
+                documentDigest: headRevisionId,
+                documentVersion: 1,
+                schemaVersion: 1,
+                origin: 'publication' as const,
+                removed: Boolean(isRemoved),
+                publishedAt: TIMESTAMP,
+                decisionId: 'dec_rm',
+                auditEventId: 'aud_rm',
+                reason: 'Removed',
+              },
+              document: null,
+            };
+          }),
+          'config.apply': apply,
+        },
+      });
+      renderScreen(client);
+      await user.click(await screen.findByRole('button', { name: 'Edit preset' }));
+      await user.click(await screen.findByRole('button', { name: 'Add model' }));
+      await user.type(screen.getByLabelText('Provider, Primary'), 'openai');
+      await user.type(screen.getByLabelText('Model, Primary'), 'gpt-6.2-sol');
+      await user.click(screen.getByRole('button', { name: 'Save preset' }));
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      expect(apply.mock.calls[0]![0]).toMatchObject({
+        key: presetKey,
+        targetGeneration: TARGET_GEN,
+        expectedRevisionId: headRevisionId,
+        remove: false,
+      });
+      expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([
+        { provider: 'openai', model: 'gpt-6.2-sol' },
+      ]);
+    }
+  );
 
   it('preserves untouched secret-like preset values on reorder without displaying raw private text or saving [redacted]', async () => {
     const user = userEvent.setup();

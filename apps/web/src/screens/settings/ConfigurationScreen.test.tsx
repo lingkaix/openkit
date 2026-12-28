@@ -358,6 +358,26 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
   await userEvent.click(screen.getByRole('switch', { name: 'stale-system' }));
   await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
   await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
+  expect(screen.getByText('Confirmed')).toBeVisible();
+
+  // Editing the connector list after confirmation invalidates consent even if openkit.agent-connectors.v1 stays present.
+  const tamperedDraft = editor.value.replace('"orders"', '"other-system"');
+  fireEvent.change(editor, { target: { value: tamperedDraft } });
+  expect(screen.getByText('Needs confirmation')).toBeVisible();
+  expect(screen.queryByText('Confirmed')).not.toBeInTheDocument();
+  expect(
+    screen.getByText(
+      'Outside systems changed in this draft. Confirm the listed systems below before saving.'
+    )
+  ).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+  expect(apply).not.toHaveBeenCalled();
+
+  // Restore `orders` and re-confirm explicitly before saving.
+  await userEvent.click(screen.getByRole('switch', { name: 'other-system' }));
+  await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
+  expect(screen.getByRole('button', { name: 'Save settings' })).toBeEnabled();
   await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
 
   await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
@@ -365,6 +385,7 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
   expect(saved).toContain('// Preserve operator comment');
   expect(saved).toContain('"orders"');
   expect(saved).not.toContain('"stale-system"');
+  expect(saved).not.toContain('"other-system"');
   expect(saved).toContain('"openkit.agent-connectors.v1"');
   await waitFor(() => expect(workerCheck).toHaveBeenCalledTimes(2));
 });
@@ -689,13 +710,29 @@ describe('Configuration settings', () => {
     expect(screen.queryByRole('button', { name: /Apply saved configuration/i })).toBeNull();
   });
 
-  it('keeps selection when discarding is cancelled and opens another setting after confirmation', async () => {
+  it('keeps selection when discarding is cancelled, retains an unsaved draft across list hide/show, and opens another setting after confirmation', async () => {
     const user = userEvent.setup();
     const client = makeClient();
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
     renderScreen(client);
     const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
     fireEvent.change(editor, { target: { value: '// Draft\n{}' } });
+
+    // Toggle the settings list hidden and visible again without losing the draft or refetching.
+    await user.click(screen.getByRole('button', { name: 'Hide settings' }));
+    expect(screen.getByRole('button', { name: 'Show settings' })).toHaveAttribute(
+      'aria-expanded',
+      'false'
+    );
+    expect(editor).toHaveValue('// Draft\n{}');
+    await user.click(screen.getByRole('button', { name: 'Show settings' }));
+    expect(screen.getByRole('button', { name: 'Hide settings' })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    );
+    expect(editor).toHaveValue('// Draft\n{}');
+    expect(client.operations['config.read']).toHaveBeenCalledTimes(1);
+
     await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
     expect(confirm).toHaveBeenCalledWith('Discard the unsaved configuration draft?');
     expect(editor).toHaveValue('// Draft\n{}');
@@ -1191,5 +1228,47 @@ describe('Configuration settings', () => {
 
     expect(client.operations['config.read']).toHaveBeenCalledTimes(readsAfterInitial);
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
+  });
+
+  it('reports unavailable Workspace setting lists rather than presenting rejected Workspaces as empty', async () => {
+    const user = userEvent.setup();
+    let betaAvailable = false;
+    const alphaKey = workspaceConfigKey(WORKSPACE_ALPHA_ID, 'workspace.settings');
+    const betaKey = workspaceConfigKey(WORKSPACE_BETA_ID, 'workspace.settings');
+    const listConfigs = vi
+      .fn()
+      .mockImplementation(
+        async ({ scopeKind, ownerId }: { scopeKind: string; ownerId: string }) => {
+          if (scopeKind === 'server') return DEFAULT_LIST;
+          if (ownerId === WORKSPACE_ALPHA_ID) {
+            return { targetGeneration: TARGET_GEN, items: [summaryFor(alphaKey, REV_2)] };
+          }
+          if (betaAvailable) {
+            return { targetGeneration: TARGET_GEN, items: [summaryFor(betaKey, REV_2)] };
+          }
+          throw new ApiCallError(503, 'Workspace unavailable');
+        }
+      );
+    const client = makeClient(listConfigs);
+    renderScreen({
+      ...client,
+      operations: {
+        ...client.operations,
+        'workspace.list': vi.fn().mockResolvedValue({
+          items: [
+            makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha'),
+            makeWorkspaceAdmission(WORKSPACE_BETA_ID, 'Beta'),
+          ],
+        }),
+      },
+    });
+    expect(await screen.findByText("Couldn't load settings for Beta.")).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Workspace settings · Alpha' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Workspace settings · Beta' })).toBeNull();
+
+    betaAvailable = true;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('button', { name: 'Workspace settings · Beta' })).toBeVisible();
+    expect(screen.queryByText("Couldn't load settings for Beta.")).toBeNull();
   });
 });

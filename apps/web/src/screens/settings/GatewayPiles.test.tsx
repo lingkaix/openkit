@@ -1,4 +1,4 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -17,7 +17,7 @@ const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222
 const GATEWAY_DOC = {
   schemaVersion: 1,
   enabled: true,
-  requiredFeatures: ['openkit.gateway-routing.v1'],
+  requiredFeatures: ['gateway.routing.v1'],
   defaultLogicalModelId: 'notes',
   logicalModels: [
     {
@@ -745,25 +745,117 @@ describe('Gateway piles', () => {
     ).toBeVisible();
   });
 
-  it('removes a provider through Remove Provider with expectedProviderKey without rewriting routes', async () => {
-    const client = makeClient();
-    const apply = client.operations['config.apply'] as ReturnType<typeof vi.fn>;
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+  it('reads exact target before confirmation, rejects concurrent rotation during confirmation without withdrawing the newer key, and requires fresh review', async () => {
+    const user = userEvent.setup();
+    let currentRev = REV_1;
+    let currentKeyVersion = 1;
+    const providerKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_anthropic',
+    };
+    const read = vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => {
+      if (key.kind === 'gateway') {
+        return {
+          key,
+          targetGeneration: TARGET_GEN,
+          currentRevisionId: REV_1,
+          selectedRevision: {
+            key,
+            revisionId: REV_1,
+            predecessorId: null,
+            documentDigest: REV_1,
+            documentVersion: 1,
+            schemaVersion: 1,
+            origin: 'publication' as const,
+            removed: false,
+            publishedAt: TIMESTAMP,
+            decisionId: 'dec_1',
+            auditEventId: 'aud_1',
+            reason: null,
+          },
+          document: GATEWAY_DOC,
+        };
+      }
+      return {
+        key,
+        targetGeneration: TARGET_GEN,
+        currentRevisionId: currentRev,
+        selectedRevision: {
+          key,
+          revisionId: currentRev,
+          predecessorId: null,
+          documentDigest: currentRev,
+          documentVersion: 2,
+          schemaVersion: 2,
+          origin: 'publication' as const,
+          removed: false,
+          publishedAt: TIMESTAMP,
+          decisionId: 'dec_1',
+          auditEventId: 'aud_1',
+          reason: null,
+        },
+        document: {
+          schemaVersion: 2,
+          id: key.instanceId,
+          displayName: 'Anthropic',
+          kind: 'direct',
+          models: ['claude-x'],
+          credentialSource: {
+            kind: 'vault-key',
+            secretRef: `vault://vault_${key.instanceId}`,
+          },
+        },
+        providerKeyBinding: {
+          secretRef: `vault://vault_${key.instanceId}`,
+          state: 'active' as const,
+          materialVersion: currentKeyVersion,
+        },
+      };
+    });
+    const apply = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiCallError(409, 'Provider key rotated concurrently.', {
+          code: 'config_revision_conflict',
+        })
+      )
+      .mockResolvedValueOnce({
+        outcome: 'active' as const,
+        key: providerKey,
+        revisionId: `sha256:${'3'.repeat(64)}`,
+        predecessorId: REV_2,
+        documentDigest: `sha256:${'3'.repeat(64)}`,
+        removed: true,
+        decisionId: 'dec_2',
+        auditEventId: 'aud_2',
+        publishedAt: TIMESTAMP,
+        horizons: [{ fieldPath: 'removed', horizon: 'immediate' as const }],
+        warnings: [],
+        externalErasure: { status: 'confirmed' as const, referenceId: 'vault_provider_anthropic' },
+        replayed: false,
+      });
+    const client = makeClient({ operations: { 'config.read': read, 'config.apply': apply } });
+    const confirm = vi.spyOn(window, 'confirm').mockImplementationOnce((message) => {
+      // Simulate another admin rotating the key and advancing revision while the prompt is open.
+      expect(message).toContain(`Revision: ${REV_1}.`);
+      expect(message).toContain('version 1 (vault://vault_provider_anthropic)');
+      currentRev = REV_2;
+      currentKeyVersion = 2;
+      return true;
+    });
     renderScreen(client);
 
     const provider = await screen.findByRole('region', { name: 'Anthropic' });
     expect(within(provider).getByText(/Notes model \(primary\)/)).toBeVisible();
 
-    await userEvent.click(within(provider).getByRole('button', { name: 'Remove Provider' }));
+    await user.click(within(provider).getByRole('button', { name: 'Remove Provider' }));
 
+    // Submits ONLY the reviewed v1 snapshot (never rereads v2 behind the person's back).
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     expect(apply.mock.calls[0]?.[0]).toMatchObject({
-      key: {
-        scopeKind: 'server',
-        ownerId: 'server',
-        kind: 'provider',
-        instanceId: 'provider_anthropic',
-      },
+      key: providerKey,
       remove: true,
       text: null,
       expectedRevisionId: REV_1,
@@ -771,6 +863,32 @@ describe('Gateway piles', () => {
         secretRef: 'vault://vault_provider_anthropic',
         state: 'active',
         materialVersion: 1,
+      },
+    });
+    expect(
+      await within(provider).findByText(
+        'The provider settings changed or its key is being updated. Reload the provider before removing it.'
+      )
+    ).toBeVisible();
+    // Conflict requires explicit fresh review; does not auto-resubmit v2.
+    expect(apply).toHaveBeenCalledTimes(1);
+
+    confirm.mockImplementationOnce((message) => {
+      expect(message).toContain(`Revision: ${REV_2}.`);
+      expect(message).toContain('version 2 (vault://vault_provider_anthropic)');
+      return true;
+    });
+    await user.click(within(provider).getByRole('button', { name: 'Remove Provider' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]?.[0]).toMatchObject({
+      key: providerKey,
+      remove: true,
+      text: null,
+      expectedRevisionId: REV_2,
+      expectedProviderKey: {
+        secretRef: 'vault://vault_provider_anthropic',
+        state: 'active',
+        materialVersion: 2,
       },
     });
     const routeWrites = apply.mock.calls.filter(
