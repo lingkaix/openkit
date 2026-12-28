@@ -551,7 +551,9 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       runFor(queuedTaskThreadId)
     );
     expect(liveReader.caller.kind).toBe('user');
-    expect(liveReader.caller.isDeploymentAdministrator).toBe(true);
+    if (liveReader.caller.kind === 'user') {
+      expect(liveReader.caller.isDeploymentAdministrator).toBe(true);
+    }
 
     // Still-authorized missing Thread control: live Token + missing Thread stays source_unavailable (409).
     let missingErr: unknown;
