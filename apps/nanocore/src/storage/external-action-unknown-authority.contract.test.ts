@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { digestMcpConfig } from '@openkit/config-schema';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -51,29 +50,30 @@ describe('Supply v2 retained unknown-authority isolation (external-actions toler
     const team = await seedTeam();
     const dataRoot = await copyRoot(team.dataRoot);
     await placeVaultKey(dataRoot);
-    const stub = await createMcpHttpStub({ toolNames: ['read_note', 'write_note'] });
+    const stub = await createMcpHttpStub({ toolNames: ['read_note', 'future_tool'] });
     const local = localMcp(stub);
     const core = await startCore({ dataRoot, mode: 'server', env: local.env });
     try {
       const operator = await openOperator(core, team.administrator);
-      const createReqId = randomUUID();
-      const created = ok(
+      const createNotesReqId = randomUUID();
+      const notesCreated = ok(
         await core.call(
           'catalog.mcp-create',
           {
             workspaceId: team.workspaceId,
             id: 'notes',
             displayName: 'Notes Server',
+            allowedTools: ['read_note'],
             declaration: { kind: 'http', endpoint: local.endpoint(stub), headers: {} },
             expectedRevision: 0,
-            requestId: createReqId,
+            requestId: createNotesReqId,
           },
           operator,
-          createReqId
+          createNotesReqId
         )
       ) as { readonly revision: number };
-      const bindReqId = randomUUID();
-      ok(
+      const bindNotesReqId = randomUUID();
+      const notesBound = ok(
         await core.call(
           'catalog.mcp-binding',
           {
@@ -81,15 +81,57 @@ describe('Supply v2 retained unknown-authority isolation (external-actions toler
             mcpId: 'notes',
             enabled: true,
             allowedTools: ['read_note'],
+            bindingRevision: 1,
+            schemaPolicy: 'tracking',
             personActions: {
               tools: [{ name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') }],
               credentialBindings: [],
             },
-            expectedRevision: created.revision,
-            requestId: bindReqId,
+            expectedRevision: notesCreated.revision,
+            requestId: bindNotesReqId,
           },
           operator,
-          bindReqId
+          bindNotesReqId
+        )
+      ) as { readonly revision: number };
+
+      const createFutureReqId = randomUUID();
+      const futureCreated = ok(
+        await core.call(
+          'catalog.mcp-create',
+          {
+            workspaceId: team.workspaceId,
+            id: 'future-srv',
+            displayName: 'Future Server',
+            allowedTools: ['read_note', 'future_tool'],
+            declaration: { kind: 'http', endpoint: local.endpoint(stub), headers: {} },
+            expectedRevision: notesBound.revision,
+            requestId: createFutureReqId,
+          },
+          operator,
+          createFutureReqId
+        )
+      ) as { readonly revision: number };
+      const bindFutureReqId = randomUUID();
+      ok(
+        await core.call(
+          'catalog.mcp-binding',
+          {
+            workspaceId: team.workspaceId,
+            mcpId: 'future-srv',
+            enabled: true,
+            allowedTools: ['read_note', 'future_tool'],
+            bindingRevision: 1,
+            schemaPolicy: 'tracking',
+            personActions: {
+              tools: [{ name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') }],
+              credentialBindings: [],
+            },
+            expectedRevision: futureCreated.revision,
+            requestId: bindFutureReqId,
+          },
+          operator,
+          bindFutureReqId
         )
       );
 
@@ -109,94 +151,20 @@ describe('Supply v2 retained unknown-authority isolation (external-actions toler
       await core.stop();
     }
 
-    // Plant a retained future-release MCP entry directly into the Supply v2 SQLite tables whose
-    // personActions carries both a known read tool and an unknown future_authority effect.
+    // Mutate only the retained person_actions_json of future-srv in Supply v2 SQLite to add an
+    // unknown future_authority tool alongside valid read_note, and re-seal document_digest.
     const wsDb = new Database(activeWorkspaceDbPath(dataRoot, team.workspaceId));
     try {
       const head = wsDb
         .prepare(
-          `SELECT current_revision_id AS revisionId
+          `SELECT revision_id AS revisionId
            FROM config_heads
            WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default'`
         )
         .get(team.workspaceId) as { readonly revisionId: string } | undefined;
       expect(head?.revisionId).toBeTruthy();
       const revisionId = head!.revisionId;
-      const futureDecl = { kind: 'http' as const, endpoint: local.endpoint(stub), headers: {} };
-      const futureDigest = digestMcpConfig(futureDecl, null);
 
-      const nextEntryOrd =
-        Number(
-          (
-            wsDb
-              .prepare(
-                `SELECT COALESCE(MAX(ordinal), -1) AS maxOrd FROM supply_entries WHERE revision_id = ? AND family = 'mcp'`
-              )
-              .get(revisionId) as { readonly maxOrd: number }
-          ).maxOrd
-        ) + 1;
-      const nextVerOrd =
-        Number(
-          (
-            wsDb
-              .prepare(
-                `SELECT COALESCE(MAX(ordinal), -1) AS maxOrd FROM supply_revision_versions WHERE revision_id = ? AND family = 'mcp'`
-              )
-              .get(revisionId) as { readonly maxOrd: number }
-          ).maxOrd
-        ) + 1;
-
-      wsDb
-        .prepare(
-          `INSERT INTO supply_entries (
-             revision_id, family, entry_id, ordinal, availability, selected_digest, display_name, description, removed
-           ) VALUES (?, 'mcp', 'future-srv', ?, 'available', ?, 'Future Server', NULL, 0)`
-        )
-        .run(revisionId, nextEntryOrd, futureDigest);
-      wsDb
-        .prepare(
-          `INSERT OR IGNORE INTO supply_versions (
-             family, entry_id, digest, format, created_at, mcp_transport_kind, mcp_endpoint, package_root_digest,
-             plugin_version_digest, provenance_json, publisher_label, schema_version
-           ) VALUES ('mcp', 'future-srv', ?, 'openkit-mcp-config-v1', ?, 'http', ?, NULL, NULL, ?, NULL, 1)`
-        )
-        .run(
-          futureDigest,
-          new Date().toISOString(),
-          futureDecl.endpoint,
-          JSON.stringify({ pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null })
-        );
-      wsDb
-        .prepare(
-          `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
-           VALUES (?, 'mcp', 'future-srv', ?, ?)`
-        )
-        .run(revisionId, futureDigest, nextVerOrd);
-      wsDb
-        .prepare(
-          `INSERT INTO supply_mcp_bindings (
-             revision_id, entry_id, enabled, timeout_ms, schema_policy, pinned_schema_snapshot_id,
-             package_data_key, binding_revision, allowed_tools_json, credential_bindings_json, person_actions_json
-           ) VALUES (?, 'future-srv', 1, 10000, 'tracking', NULL, 'future-srv', 1, ?, '[]', ?)`
-        )
-        .run(
-          revisionId,
-          JSON.stringify(['read_note', 'future_tool']),
-          JSON.stringify({
-            futureSection: 'kept-on-read',
-            tools: [
-              { name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') },
-              {
-                name: 'future_tool',
-                effect: 'future_authority',
-                definition: mcpToolDef('future_tool'),
-              },
-            ],
-            credentialBindings: [],
-          })
-        );
-
-      // Re-seal document_digest on config_revisions to match the retained Supply v2 body.
       const tx: ConfigSqlHandle = {
         get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
           wsDb.prepare(sql).get(...params) as T | undefined,
@@ -206,7 +174,19 @@ describe('Supply v2 retained unknown-authority isolation (external-actions toler
           changes: wsDb.prepare(sql).run(...params).changes,
         }),
       };
-      const rawBody = supplyCatalogKindDescriptor.readBodyInTx(
+      const futurePersonActions = {
+        futureSection: 'kept-on-read',
+        tools: [
+          { name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') },
+          {
+            name: 'future_tool',
+            effect: 'future_authority',
+            definition: mcpToolDef('future_tool'),
+          },
+        ],
+        credentialBindings: [],
+      };
+      const baseBody = supplyCatalogKindDescriptor.readBodyInTx(
         tx,
         {
           scopeKind: 'workspace',
@@ -216,14 +196,86 @@ describe('Supply v2 retained unknown-authority isolation (external-actions toler
         },
         revisionId
       );
-      const updatedDigest = `sha256:${sha256CanonicalJson(rawBody)}`;
-      wsDb
+      const mutatedBody = {
+        ...baseBody,
+        mcp: {
+          ...baseBody.mcp,
+          bindings: baseBody.mcp.bindings.map((binding) =>
+            binding.entryId === 'future-srv'
+              ? { ...binding, personActions: futurePersonActions }
+              : binding
+          ),
+        },
+      };
+      const updatedDigest = `sha256:${sha256CanonicalJson(mutatedBody)}`;
+      const currentRev = wsDb
         .prepare(
-          `UPDATE config_revisions
-           SET document_digest = ?
+          `SELECT * FROM config_revisions
            WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default' AND revision_id = ?`
         )
-        .run(updatedDigest, team.workspaceId, revisionId);
+        .get(team.workspaceId, revisionId) as Record<string, unknown>;
+      const newRevisionId = `sha256:${sha256CanonicalJson({
+        predecessorId: revisionId,
+        documentDigest: updatedDigest,
+        kind: 'supply.catalog',
+      })}`;
+      wsDb
+        .prepare(
+          `INSERT INTO config_revisions (
+             scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+             document_digest, document_version, schema_version, origin,
+             proposer_kind, proposer_id, proposer_responsible_user_id, reason,
+             decision_id, audit_event_id, published_at, target_generation,
+             request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
+             removed, extensions_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, 0, NULL)`
+        )
+        .run(
+          currentRev.scope_kind,
+          currentRev.owner_id,
+          currentRev.kind,
+          currentRev.instance_id,
+          newRevisionId,
+          revisionId,
+          updatedDigest,
+          Number(currentRev.document_version) + 1,
+          currentRev.schema_version,
+          currentRev.origin,
+          currentRev.proposer_kind,
+          currentRev.proposer_id,
+          currentRev.proposer_responsible_user_id,
+          'Simulated future-release Supply v2 revision carrying unknown person-action effect.',
+          currentRev.audit_event_id,
+          new Date().toISOString(),
+          currentRev.target_generation
+        );
+
+      // Copy standing Supply v2 rows into the new revision, replacing only future-srv's person_actions_json.
+      for (const stmt of [
+        `INSERT INTO supply_entries (revision_id, family, entry_id, ordinal, availability, selected_digest, display_name, description)
+         SELECT ?, family, entry_id, ordinal, availability, selected_digest, display_name, description
+         FROM supply_entries WHERE revision_id = ?`,
+        `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
+         SELECT ?, family, entry_id, digest, ordinal
+         FROM supply_revision_versions WHERE revision_id = ?`,
+        `INSERT INTO supply_mcp_bindings (revision_id, entry_id, enabled, timeout_ms, schema_policy, pinned_schema_snapshot_id, package_data_key, binding_revision, allowed_tools_json, credential_bindings_json, person_actions_json)
+         SELECT ?, entry_id, enabled, timeout_ms, schema_policy, pinned_schema_snapshot_id, package_data_key, binding_revision, allowed_tools_json, credential_bindings_json,
+           CASE WHEN entry_id = 'future-srv' THEN ? ELSE person_actions_json END
+         FROM supply_mcp_bindings WHERE revision_id = ?`,
+      ]) {
+        if (stmt.includes('CASE WHEN')) {
+          wsDb.prepare(stmt).run(newRevisionId, JSON.stringify(futurePersonActions), revisionId);
+        } else {
+          wsDb.prepare(stmt).run(newRevisionId, revisionId);
+        }
+      }
+      wsDb
+        .prepare(
+          `UPDATE config_heads
+           SET revision_id = ?
+           WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default'`
+        )
+        .run(newRevisionId, team.workspaceId);
     } finally {
       wsDb.close();
     }
