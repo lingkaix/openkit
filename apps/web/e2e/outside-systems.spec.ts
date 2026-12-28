@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,7 @@ import { type APIRequestContext, type Browser, expect, type Page, test } from '@
 import { releaseHostPorts, reserveHostPort } from '../../nanocore/src/test-support/host-port.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { openLoadedView } from './_lib/loaded-view.js';
+import { startIsolatedWebDevServer } from './_lib/servers.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const nanoCoreDist = resolve(repoRoot, 'apps/nanocore/dist');
@@ -232,12 +233,9 @@ function makeNoSecretProposal(
   };
 }
 
-async function waitForUrl(url: string, child?: ChildProcess, timeoutMs = 45_000): Promise<void> {
+async function waitForUrl(url: string, timeoutMs = 45_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (child && child.exitCode !== null) {
-      throw new Error(`Process exited early with code ${child.exitCode} while waiting for ${url}`);
-    }
     try {
       const response = await fetch(url);
       if (response.ok) return;
@@ -478,41 +476,29 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
   let liveCore = await bootInProcessCore();
   const localUserId = liveCore.localUserId;
 
-  // Ensure two distinct Workspaces exist so scoping is proven live.
-  const listed = await coreClient.operations['workspace.list']({});
-  const primaryWorkspaceId = listed.items[0]!.workspace.id;
-  const createdOther = await coreClient.operations['workspace.create']({
-    name: 'Separate Team',
-    requestId: randomUUID(),
-  });
-  const otherWorkspaceId = createdOther.id;
-
-  const vite = spawn(
-    'pnpm',
-    [
-      '--filter',
-      '@openkit/web',
-      'dev',
-      '--host',
-      '127.0.0.1',
-      '--port',
-      String(webPort),
-      '--strictPort',
-    ],
-    {
-      cwd: repoRoot,
-      env: {
-        ...process.env,
-        OPENKIT_WEB_E2E: '1',
-        VITE_CACHE_DIR: join(fixtureRoot, 'vite-cache'),
-        VITE_CORE_BASE_URL: coreUrl,
-        VITE_CORE_URL: coreUrl,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }
-  );
-  await waitForUrl(webUrl, vite);
-  await waitForUrl(`${webUrl}/src/main.tsx`, vite);
+  let primaryWorkspaceId: string;
+  let otherWorkspaceId: string;
+  let web: Awaited<ReturnType<typeof startIsolatedWebDevServer>>;
+  try {
+    // Ensure two distinct Workspaces exist so scoping is proven live.
+    const listed = await coreClient.operations['workspace.list']({});
+    primaryWorkspaceId = listed.items[0]!.workspace.id;
+    const createdOther = await coreClient.operations['workspace.create']({
+      name: 'Separate Team',
+      requestId: randomUUID(),
+    });
+    otherWorkspaceId = createdOther.id;
+    web = await startIsolatedWebDevServer({
+      coreUrl,
+      fixtureRoot,
+      webPorts: [webPort],
+    });
+  } catch (error) {
+    await liveCore.stopCore();
+    releaseHostPorts();
+    await rm(fixtureRoot, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 
   return {
     coreUrl,
@@ -601,22 +587,13 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
       liveCore = await bootInProcessCore();
     },
     stop: async () => {
-      if (vite.exitCode === null) {
-        vite.kill('SIGTERM');
-        await new Promise<void>((resolveExit) => {
-          const timer = setTimeout(() => {
-            if (vite.exitCode === null) vite.kill('SIGKILL');
-            resolveExit();
-          }, 5_000);
-          vite.once('exit', () => {
-            clearTimeout(timer);
-            resolveExit();
-          });
-        });
+      try {
+        await web.stop();
+      } finally {
+        await liveCore.stopCore();
+        releaseHostPorts();
+        await rm(fixtureRoot, { recursive: true, force: true }).catch(() => {});
       }
-      await liveCore.stopCore();
-      releaseHostPorts([corePort, webPort]);
-      await rm(fixtureRoot, { recursive: true, force: true }).catch(() => {});
     },
   };
 }
