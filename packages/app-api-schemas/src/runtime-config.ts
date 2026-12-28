@@ -1,3 +1,4 @@
+import { ConfigKindIdSchema } from '@openkit/config-schema/config-identity';
 import {
   AuthoredNativeEnvironmentSchema,
   NativeEnvironmentRecordSchema,
@@ -193,9 +194,9 @@ export const RuntimeConfigValidationResponseSchema = z
     addRawSecretIssues(value, ctx, []);
   });
 
-/** Runtime config schema catalog entry exposed to source editors. */
+/** Runtime config schema catalog entry exposed to standing configuration editors. */
 export const RuntimeConfigSchemaCatalogEntrySchema = z.object({
-  kind: RuntimeConfigFileKindSchema,
+  kind: ConfigKindIdSchema,
   title: z.string().min(1),
   schema: z.record(z.string(), z.unknown()),
 });

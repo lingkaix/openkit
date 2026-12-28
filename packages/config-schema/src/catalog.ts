@@ -1,6 +1,23 @@
+import { PolicyDocumentV1Schema } from '@openkit/protocol';
 import { z } from 'zod';
 
 import { AuthoredAgentConfigSchema } from './agent.js';
+import type { ConfigKindId } from './config-identity.js';
+import {
+  AgentConfigV2Schema,
+  GatewayConfigV1Schema,
+  InternalRolesConfigV1WriteSchema,
+  LocalAiBackendConfigV1Schema,
+  ModelCatalogConfigV1Schema,
+  ModelPresetsConfigV1Schema,
+  ProviderConfigV2Schema,
+  ServerRuntimeConfigV1Schema,
+  SubscriptionAccountConfigV1Schema,
+  SupplyCatalogConfigV2Schema,
+  UserPreferencesConfigV1Schema,
+  WorkspaceDataSourcesConfigV2Schema,
+  WorkspaceSettingsConfigV2Schema,
+} from './config-kinds.js';
 import { GatewayConfigSchema } from './gateway.js';
 import { InternalRoleProfilesConfigWriteSchema } from './internal-role.js';
 import { WorkspaceMcpServerCatalogSchema } from './mcp-catalog.js';
@@ -86,6 +103,97 @@ export function getConfigSchemaCatalog(): ConfigSchemaCatalogEntry[] {
       kind: 'user',
       title: 'OpenKit User preference config',
       schema: z.toJSONSchema(UserConfigSchema) as Record<string, unknown>,
+    },
+  ];
+}
+
+/**
+ * Standing S2 JSON Schema catalog entry keyed by registered `ConfigKindId`.
+ */
+export interface StandingConfigSchemaCatalogEntry {
+  /** Registered standing configuration kind identifier. */
+  kind: ConfigKindId;
+  /** User-visible schema title. */
+  title: string;
+  /** JSON Schema document generated from the current S2 owner Zod schema. */
+  schema: Record<string, unknown>;
+}
+
+/**
+ * Returns JSON Schema catalog entries for every registered standing configuration kind.
+ * Uses current S2 owner schemas with no legacy file kinds or secret values.
+ */
+export function getStandingConfigSchemaCatalog(): StandingConfigSchemaCatalogEntry[] {
+  return [
+    {
+      kind: 'policy',
+      title: 'OpenKit Policy document',
+      schema: z.toJSONSchema(PolicyDocumentV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'server.runtime',
+      title: 'OpenKit server runtime config',
+      schema: z.toJSONSchema(ServerRuntimeConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'gateway',
+      title: 'OpenKit Gateway config',
+      schema: z.toJSONSchema(GatewayConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'model-presets',
+      title: 'OpenKit default model presets',
+      schema: z.toJSONSchema(ModelPresetsConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'model-catalog',
+      title: 'OpenKit model extension catalog',
+      schema: z.toJSONSchema(ModelCatalogConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'provider',
+      title: 'OpenKit provider profile',
+      schema: z.toJSONSchema(ProviderConfigV2Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'subscription',
+      title: 'OpenKit provider subscription account',
+      schema: z.toJSONSchema(SubscriptionAccountConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'local-ai',
+      title: 'OpenKit local AI backend config',
+      schema: z.toJSONSchema(LocalAiBackendConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'agent',
+      title: 'OpenKit agent config',
+      schema: z.toJSONSchema(AgentConfigV2Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'internal-roles',
+      title: 'OpenKit internal-role profiles',
+      schema: z.toJSONSchema(InternalRolesConfigV1WriteSchema) as Record<string, unknown>,
+    },
+    {
+      kind: 'workspace.settings',
+      title: 'OpenKit workspace settings',
+      schema: z.toJSONSchema(WorkspaceSettingsConfigV2Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'workspace.data-sources',
+      title: 'OpenKit workspace data sources',
+      schema: z.toJSONSchema(WorkspaceDataSourcesConfigV2Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'user.preferences',
+      title: 'OpenKit user preferences',
+      schema: z.toJSONSchema(UserPreferencesConfigV1Schema) as Record<string, unknown>,
+    },
+    {
+      kind: 'supply.catalog',
+      title: 'OpenKit supply catalog',
+      schema: z.toJSONSchema(SupplyCatalogConfigV2Schema) as Record<string, unknown>,
     },
   ];
 }

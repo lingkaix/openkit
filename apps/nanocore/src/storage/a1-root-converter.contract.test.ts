@@ -40,6 +40,7 @@ import {
   type StoppedRootSqlRunner,
 } from '../config/a1-root-converter.js';
 import {
+  agentKindDescriptor,
   providerKindDescriptor,
   subscriptionKindDescriptor,
   workspaceDataSourcesKindDescriptor,
@@ -3213,6 +3214,136 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       expect(countSettingsRevisions(wrongGenVerify)).toBe(1);
     } finally {
       wrongGenVerify.close();
+    }
+  });
+
+  it('converts marked legacy Agent connector selections faithfully, ignores unmarked legacy connectors, and refuses malformed marked input or profile overrides without touching source', () => {
+    const marker = 'openkit.agent-connectors.v1';
+    const baseLegacyAgent = (id: string, extra: Record<string, unknown> = {}) => ({
+      schemaVersion: 1,
+      id,
+      displayName: `Agent ${id}`,
+      models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+      runtime: {
+        adapter: 'codex',
+        kind: 'container',
+        binaries: [{ id: 'codex', path: '/usr/local/bin/codex' }],
+        image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'img:1' },
+      },
+      ...extra,
+    });
+
+    const sourceRoot = makeDir('s2-conn-src-');
+    const recoveryRoot = makeDir('s2-conn-rec-');
+    const candRoot = makeDir('s2-conn-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000071');
+
+    // 1. Marked ordered selection, marked empty selection, and unmarked legacy ignored connectors.
+    writeFileSync(
+      join(sourceRoot, 'config', 'agents', 'marked-ordered.agent.jsonc'),
+      JSON.stringify(
+        baseLegacyAgent('marked-ordered', {
+          requiredFeatures: [marker],
+          connectors: ['issues', 'orders'],
+          mcp: [{ id: 'orders' }],
+        })
+      )
+    );
+    writeFileSync(
+      join(sourceRoot, 'config', 'agents', 'marked-empty.agent.jsonc'),
+      JSON.stringify(
+        baseLegacyAgent('marked-empty', {
+          requiredFeatures: [marker],
+          connectors: [],
+        })
+      )
+    );
+    writeFileSync(
+      join(sourceRoot, 'config', 'agents', 'unmarked-ignored.agent.jsonc'),
+      JSON.stringify(
+        baseLegacyAgent('unmarked-ignored', {
+          connectors: ['orders'],
+        })
+      )
+    );
+
+    const sourceDigestsBefore = snapshotTreeDigests(sourceRoot);
+    const converted = convertA1DataRootInStaging({
+      sourceRoot,
+      recoveryCopyRoot: recoveryRoot,
+      candidateRoot: candRoot,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_conn_conv',
+      convertedAt: '2026-12-28T18:45:00.000Z',
+    });
+    expect(converted.convertedServerKinds).toEqual(
+      expect.arrayContaining([
+        'agent/marked-ordered',
+        'agent/marked-empty',
+        'agent/unmarked-ignored',
+      ])
+    );
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceDigestsBefore);
+
+    const coreDb = new Database(join(candRoot, 'server', 'db', 'core.sqlite'), { readonly: true });
+    try {
+      const readAgent = (id: string) =>
+        readConfigHeadInTx(wrapDb(coreDb), agentKindDescriptor, {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'agent',
+          instanceId: id,
+        })?.document;
+
+      const ordered = readAgent('marked-ordered');
+      expect(ordered?.requiredFeatures).toEqual([marker]);
+      expect(ordered?.connectors).toEqual(['issues', 'orders']);
+      expect(ordered?.mcp).toEqual([{ id: 'orders' }]);
+
+      const empty = readAgent('marked-empty');
+      expect(empty?.requiredFeatures).toEqual([marker]);
+      expect(empty?.connectors).toEqual([]);
+
+      const unmarked = readAgent('unmarked-ignored');
+      expect(unmarked?.requiredFeatures).toBeUndefined();
+      expect(unmarked?.connectors).toBeUndefined();
+    } finally {
+      coreDb.close();
+    }
+
+    // 2. Malformed marked input (missing connectors, duplicates) and profile override refuse unchanged.
+    for (const [label, extra] of [
+      ['missing', { requiredFeatures: [marker] }],
+      ['duplicate', { requiredFeatures: [marker], connectors: ['orders', 'orders'] }],
+      [
+        'profile-override',
+        {
+          requiredFeatures: [marker],
+          connectors: ['orders'],
+          profiles: [{ id: 'p1', connectors: ['issues'] }],
+        },
+      ],
+    ] as const) {
+      const badSrc = makeDir(`s2-conn-bad-${label}-src-`);
+      const badRec = makeDir(`s2-conn-bad-${label}-rec-`);
+      const badCand = makeDir(`s2-conn-bad-${label}-cand-`);
+      seedBaselineRoots(badSrc, badRec, 'dep_0195f000-0000-7000-8000-000000000072');
+      writeFileSync(
+        join(badSrc, 'config', 'agents', `bad-${label}.agent.jsonc`),
+        JSON.stringify(baseLegacyAgent(`bad-${label}`, extra))
+      );
+      const badBefore = snapshotTreeDigests(badSrc);
+      expect(() =>
+        convertA1DataRootInStaging({
+          sourceRoot: badSrc,
+          recoveryCopyRoot: badRec,
+          candidateRoot: badCand,
+          sqlRunner: testSqlRunner,
+          conversionAuditEventId: `aud_conn_bad_${label}`,
+          convertedAt: '2026-12-28T18:46:00.000Z',
+        })
+      ).toThrow();
+      expect(snapshotTreeDigests(badSrc)).toEqual(badBefore);
     }
   });
 });
