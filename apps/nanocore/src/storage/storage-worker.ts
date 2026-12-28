@@ -933,12 +933,6 @@ export function wireStorageWorker(
           scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
         );
       }
-      if (access === 'write') {
-        const currentJournal = String(
-          existing.sqlite.pragma('journal_mode', { simple: true })
-        ).toLowerCase();
-        if (currentJournal !== 'wal') existing.sqlite.pragma('journal_mode = WAL');
-      }
       return existing;
     }
 
@@ -993,15 +987,9 @@ export function wireStorageWorker(
       assertNoPhysicalAlias(dbKey, reopenedPhysical.canonicalPath);
 
       configureOwnedSqlite(sqlite);
-      if (access === 'write') {
-        const currentJournal = String(
-          sqlite.pragma('journal_mode', { simple: true })
-        ).toLowerCase();
-        if (currentJournal !== 'wal') sqlite.pragma('journal_mode = WAL');
-      }
       const journalMode = String(sqlite.pragma('journal_mode', { simple: true })).toLowerCase();
       const synchronous = Number(sqlite.pragma('synchronous', { simple: true }));
-      if (access === 'write' && (journalMode !== 'wal' || synchronous !== 2)) {
+      if (journalMode !== 'wal' || synchronous !== 2) {
         throw new ControlStoreWorkerError(
           'integrity',
           'not-committed',
@@ -1099,6 +1087,11 @@ export function wireStorageWorker(
       }
       assertNoPhysicalAlias(dbKey, reopenedPhysical.canonicalPath);
       configureOwnedSqlite(sqlite);
+      const journalMode = String(sqlite.pragma('journal_mode', { simple: true })).toLowerCase();
+      const synchronous = Number(sqlite.pragma('synchronous', { simple: true }));
+      if (journalMode !== 'wal' || synchronous !== 2) {
+        throw new ControlStoreWorkerError('integrity', 'not-committed');
+      }
       controlStoreFor(sqlite);
       recordKnownFile(dbKey, expectedPath, selection.generation, reopenedPhysical.fileIdentity);
       return sqlite;
