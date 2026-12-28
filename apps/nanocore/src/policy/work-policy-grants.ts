@@ -1,5 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { ActorRef, PolicyDelegationV1Schema } from '@openkit/protocol';
+import {
+  AccessTokenIdSchema,
+  type ActorRef,
+  AuthenticationSessionIdSchema,
+  DeploymentIdSchema,
+  type PolicyDelegationV1Schema,
+} from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import {
@@ -8,6 +14,15 @@ import {
   type PurgeAuditColumns,
   prepareAuditEvent,
 } from '../audit-events.js';
+import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
+import type { Actor } from '../auth/identity.js';
+import {
+  type AdminGrantAuthorityOccurrence,
+  hasInterveningUserDisableInTx,
+  isCredentialUsableInTx,
+  resolveGoalAdminAuthorityOccurrenceInTx,
+  verifyGoalAdminAuthorityOccurrenceInTx,
+} from '../auth/identity-tx.js';
 
 type PolicyDelegationV1 = z.output<typeof PolicyDelegationV1Schema>;
 
@@ -21,10 +36,21 @@ import {
 } from '../storage/retained-format-codec.js';
 import type {
   WorkPolicyAnchorKind,
+  WorkPolicyAuthorityKind,
   WorkPolicyClosureCause,
   WorkPolicyEffect,
 } from '../storage/schema/work-policy.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+
+/** Typed closed authority occurrence persisted on `work_policy_statements` (9004/9005). */
+export type WorkPolicyAuthorityOccurrence =
+  | {
+      readonly kind: 'workspace-membership';
+      readonly membershipId: string;
+      readonly authorityRevision: string;
+      readonly credentialId: string | null;
+    }
+  | AdminGrantAuthorityOccurrence;
 
 /** Typed selector subject member stored in `work_policy_statement_subjects`. */
 export interface WorkPolicySubjectSelector {
@@ -60,9 +86,13 @@ export interface WorkPolicyStatementRecord {
   readonly notAfterMs: number | null;
   readonly maxUses: number | null;
   readonly foundingDecisionId: string | null;
-  readonly membershipId: string;
-  readonly authorityRevision: string;
+  readonly authorityKind: WorkPolicyAuthorityKind;
+  readonly authority: WorkPolicyAuthorityOccurrence;
+  readonly membershipId: string | null;
+  readonly authorityRevision: string | null;
   readonly credentialId: string | null;
+  readonly authSessionId: string | null;
+  readonly deploymentId: string | null;
   readonly createdAt: string;
   readonly subjects: readonly WorkPolicySubjectSelector[];
   readonly actions: readonly string[];
@@ -95,8 +125,10 @@ export interface CreateWorkPolicyStatementInput {
   readonly notAfterMs?: number | null | undefined;
   readonly maxUses?: number | null | undefined;
   readonly foundingDecisionId?: string | null | undefined;
-  readonly membershipId: string;
-  readonly authorityRevision: string;
+  /** Explicit closed authority occurrence; when omitted, `membershipId` + `authorityRevision` form `workspace-membership`. */
+  readonly authority?: WorkPolicyAuthorityOccurrence | undefined;
+  readonly membershipId?: string | null | undefined;
+  readonly authorityRevision?: string | null | undefined;
   readonly credentialId?: string | null | undefined;
   readonly createdAt: string;
   readonly subjects: readonly WorkPolicySubjectSelector[];
@@ -132,6 +164,18 @@ export interface WorkAuthorityContinuityCheck {
     readonly credentialId: string | null;
     readonly since: string;
   }) => boolean;
+  /**
+   * Verifier for administrator authority occurrences (`administrator-access-token`,
+   * `administrator-auth-session`, `local-deployment-administrator`). When omitted, any
+   * administrator permit fails closed.
+   */
+  readonly hasUninterruptedAdminOccurrence?:
+    | ((input: {
+        readonly responsibleUserId: string;
+        readonly occurrence: AdminGrantAuthorityOccurrence;
+        readonly since: string;
+      }) => boolean)
+    | undefined;
   /**
    * Optional explicit live-container verifier. When omitted, presence in `anchorChain` decides.
    */
@@ -184,11 +228,162 @@ interface RawWorkStatementRow {
   readonly notAfterMs: number | null;
   readonly maxUses: number | null;
   readonly foundingDecisionId: string | null;
-  readonly membershipId: string;
-  readonly authorityRevision: string;
+  readonly authorityKind: string;
+  readonly membershipId: string | null;
+  readonly authorityRevision: string | null;
   readonly credentialId: string | null;
+  readonly authSessionId: string | null;
+  readonly deploymentId: string | null;
   readonly createdAt: string;
   readonly extensionsJson: string | null;
+}
+
+function hasWorkPolicyAuthorityColumnsInTx(tx: StorageReadTx): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM pragma_table_info('work_policy_statements') WHERE name = 'authority_kind'`
+    ) !== undefined
+  );
+}
+
+function decodeWorkPolicyAuthorityOccurrence(row: {
+  readonly authorityKind: string;
+  readonly membershipId: string | null;
+  readonly authorityRevision: string | null;
+  readonly credentialId: string | null;
+  readonly authSessionId: string | null;
+  readonly deploymentId: string | null;
+}): WorkPolicyAuthorityOccurrence {
+  switch (row.authorityKind) {
+    case 'workspace-membership': {
+      if (
+        typeof row.membershipId !== 'string' ||
+        row.membershipId.length === 0 ||
+        typeof row.authorityRevision !== 'string' ||
+        row.authorityRevision.length === 0 ||
+        (row.credentialId !== null && row.credentialId.length === 0) ||
+        row.authSessionId !== null ||
+        row.deploymentId !== null
+      ) {
+        policyIntegrityError('work-grant-authority-membership-invalid');
+      }
+      return {
+        kind: 'workspace-membership',
+        membershipId: row.membershipId,
+        authorityRevision: row.authorityRevision,
+        credentialId: row.credentialId,
+      };
+    }
+    case 'administrator-access-token': {
+      if (
+        row.membershipId !== null ||
+        row.authorityRevision !== null ||
+        typeof row.credentialId !== 'string' ||
+        !AccessTokenIdSchema.safeParse(row.credentialId).success ||
+        row.authSessionId !== null ||
+        row.deploymentId !== null
+      ) {
+        policyIntegrityError('work-grant-authority-token-invalid');
+      }
+      return {
+        kind: 'administrator-access-token',
+        credentialId: row.credentialId,
+      };
+    }
+    case 'administrator-auth-session': {
+      if (
+        row.membershipId !== null ||
+        row.authorityRevision !== null ||
+        typeof row.credentialId !== 'string' ||
+        !AccessTokenIdSchema.safeParse(row.credentialId).success ||
+        typeof row.authSessionId !== 'string' ||
+        !AuthenticationSessionIdSchema.safeParse(row.authSessionId).success ||
+        row.deploymentId !== null
+      ) {
+        policyIntegrityError('work-grant-authority-session-invalid');
+      }
+      return {
+        kind: 'administrator-auth-session',
+        authSessionId: row.authSessionId,
+        credentialId: row.credentialId,
+      };
+    }
+    case 'local-deployment-administrator': {
+      if (
+        row.membershipId !== null ||
+        row.authorityRevision !== null ||
+        row.credentialId !== null ||
+        row.authSessionId !== null ||
+        typeof row.deploymentId !== 'string' ||
+        !DeploymentIdSchema.safeParse(row.deploymentId).success
+      ) {
+        policyIntegrityError('work-grant-authority-local-invalid');
+      }
+      return {
+        kind: 'local-deployment-administrator',
+        deploymentId: row.deploymentId,
+      };
+    }
+    default:
+      policyIntegrityError('work-grant-authority-kind-unknown');
+  }
+}
+
+function encodeCreateAuthorityOccurrence(input: CreateWorkPolicyStatementInput): {
+  readonly authorityKind: WorkPolicyAuthorityKind;
+  readonly membershipId: string | null;
+  readonly authorityRevision: string | null;
+  readonly credentialId: string | null;
+  readonly authSessionId: string | null;
+  readonly deploymentId: string | null;
+} {
+  const occurrence: WorkPolicyAuthorityOccurrence =
+    input.authority ??
+    ({
+      kind: 'workspace-membership',
+      membershipId: input.membershipId ?? '',
+      authorityRevision: input.authorityRevision ?? '',
+      credentialId: input.credentialId ?? null,
+    } satisfies WorkPolicyAuthorityOccurrence);
+  const raw =
+    occurrence.kind === 'workspace-membership'
+      ? {
+          authorityKind: occurrence.kind,
+          membershipId: occurrence.membershipId,
+          authorityRevision: occurrence.authorityRevision,
+          credentialId: occurrence.credentialId ?? null,
+          authSessionId: null,
+          deploymentId: null,
+        }
+      : occurrence.kind === 'administrator-access-token'
+        ? {
+            authorityKind: occurrence.kind,
+            membershipId: null,
+            authorityRevision: null,
+            credentialId: occurrence.credentialId,
+            authSessionId: null,
+            deploymentId: null,
+          }
+        : occurrence.kind === 'administrator-auth-session'
+          ? {
+              authorityKind: occurrence.kind,
+              membershipId: null,
+              authorityRevision: null,
+              credentialId: occurrence.credentialId,
+              authSessionId: occurrence.authSessionId,
+              deploymentId: null,
+            }
+          : {
+              authorityKind: occurrence.kind,
+              membershipId: null,
+              authorityRevision: null,
+              credentialId: null,
+              authSessionId: null,
+              deploymentId: occurrence.deploymentId,
+            };
+  // Validate via the same strict closed decoder before writing to SQLite.
+  decodeWorkPolicyAuthorityOccurrence(raw);
+  return raw;
 }
 
 const VALID_ANCHOR_KINDS: ReadonlySet<string> = new Set([
@@ -262,29 +457,59 @@ function loadStatementWithChildrenInTx(
   tx: StorageReadTx,
   grantId: string
 ): WorkPolicyStatementRecord | null {
+  const hasAuthorityCols = hasWorkPolicyAuthorityColumnsInTx(tx);
   const row = tx.get<RawWorkStatementRow>(
-    `SELECT
-       grant_id AS grantId,
-       schema_version AS schemaVersion,
-       statement_id AS statementId,
-       statement_digest AS statementDigest,
-       anchor_kind AS anchorKind,
-       anchor_id AS anchorId,
-       parent_grant_id AS parentGrantId,
-       author_kind AS authorKind,
-       author_id AS authorId,
-       responsible_user_id AS responsibleUserId,
-       effect,
-       not_after_ms AS notAfterMs,
-       max_uses AS maxUses,
-       founding_decision_id AS foundingDecisionId,
-       membership_id AS membershipId,
-       authority_revision AS authorityRevision,
-       credential_id AS credentialId,
-       created_at AS createdAt,
-       extensions_json AS extensionsJson
-     FROM work_policy_statements
-     WHERE grant_id = ?`,
+    hasAuthorityCols
+      ? `SELECT
+           grant_id AS grantId,
+           schema_version AS schemaVersion,
+           statement_id AS statementId,
+           statement_digest AS statementDigest,
+           anchor_kind AS anchorKind,
+           anchor_id AS anchorId,
+           parent_grant_id AS parentGrantId,
+           author_kind AS authorKind,
+           author_id AS authorId,
+           responsible_user_id AS responsibleUserId,
+           effect,
+           not_after_ms AS notAfterMs,
+           max_uses AS maxUses,
+           founding_decision_id AS foundingDecisionId,
+           authority_kind AS authorityKind,
+           membership_id AS membershipId,
+           authority_revision AS authorityRevision,
+           credential_id AS credentialId,
+           auth_session_id AS authSessionId,
+           deployment_id AS deploymentId,
+           created_at AS createdAt,
+           extensions_json AS extensionsJson
+         FROM work_policy_statements
+         WHERE grant_id = ?`
+      : `SELECT
+           grant_id AS grantId,
+           schema_version AS schemaVersion,
+           statement_id AS statementId,
+           statement_digest AS statementDigest,
+           anchor_kind AS anchorKind,
+           anchor_id AS anchorId,
+           parent_grant_id AS parentGrantId,
+           author_kind AS authorKind,
+           author_id AS authorId,
+           responsible_user_id AS responsibleUserId,
+           effect,
+           not_after_ms AS notAfterMs,
+           max_uses AS maxUses,
+           founding_decision_id AS foundingDecisionId,
+           'workspace-membership' AS authorityKind,
+           membership_id AS membershipId,
+           authority_revision AS authorityRevision,
+           credential_id AS credentialId,
+           NULL AS authSessionId,
+           NULL AS deploymentId,
+           created_at AS createdAt,
+           extensions_json AS extensionsJson
+         FROM work_policy_statements
+         WHERE grant_id = ?`,
     grantId
   );
   if (!row) return null;
@@ -294,6 +519,7 @@ function loadStatementWithChildrenInTx(
   validateExtensionsJson(row.extensionsJson, { authority: 'authority', owner: 'Policy' });
   if (row.notAfterMs !== null) assertSafeSqlInteger(row.notAfterMs, 'not_after_ms', { min: 1 });
   if (row.maxUses !== null) assertSafeSqlInteger(row.maxUses, 'max_uses', { min: 1 });
+  const authority = decodeWorkPolicyAuthorityOccurrence(row);
 
   const subjects = tx.all<WorkPolicySubjectSelector & { readonly ordinal: number }>(
     `SELECT ordinal, subject_kind AS kind, subject_id AS id
@@ -341,9 +567,13 @@ function loadStatementWithChildrenInTx(
     notAfterMs: row.notAfterMs,
     maxUses: row.maxUses,
     foundingDecisionId: row.foundingDecisionId,
+    authorityKind: authority.kind,
+    authority,
     membershipId: row.membershipId,
     authorityRevision: row.authorityRevision,
     credentialId: row.credentialId,
+    authSessionId: row.authSessionId,
+    deploymentId: row.deploymentId,
     createdAt: row.createdAt,
     subjects: subjects.map(({ kind, id }) => ({ kind, id })),
     actions: actions.map(({ action }) => action),
@@ -419,35 +649,76 @@ export function activateWorkPolicyStatementInTx(
     }
   }
   const authorCols = encodePrincipalColumns(input.author);
-  tx.run(
-    `INSERT INTO work_policy_statements (
-       grant_id, schema_version, statement_id, statement_digest,
-       anchor_kind, anchor_id, parent_grant_id,
-       author_kind, author_id, responsible_user_id,
-       effect, not_after_ms, max_uses,
-       founding_decision_id,
-       membership_id, authority_revision, credential_id,
-       created_at, extensions_json
-     ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    input.grantId,
-    input.statementId,
-    input.statementDigest,
-    input.anchorKind,
-    input.anchorId,
-    input.parentGrantId ?? null,
-    authorCols.kind,
-    authorCols.id,
-    input.responsibleUserId,
-    input.effect,
-    input.notAfterMs ?? null,
-    input.maxUses ?? null,
-    input.foundingDecisionId ?? null,
-    input.membershipId,
-    input.authorityRevision,
-    input.credentialId ?? null,
-    input.createdAt,
-    extensionsJson
-  );
+  const encodedAuthority = encodeCreateAuthorityOccurrence(input);
+  const hasAuthorityCols = hasWorkPolicyAuthorityColumnsInTx(tx);
+  if (hasAuthorityCols) {
+    tx.run(
+      `INSERT INTO work_policy_statements (
+         grant_id, schema_version, statement_id, statement_digest,
+         anchor_kind, anchor_id, parent_grant_id,
+         author_kind, author_id, responsible_user_id,
+         effect, not_after_ms, max_uses,
+         founding_decision_id,
+         authority_kind, membership_id, authority_revision, credential_id,
+         auth_session_id, deployment_id,
+         created_at, extensions_json
+       ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.grantId,
+      input.statementId,
+      input.statementDigest,
+      input.anchorKind,
+      input.anchorId,
+      input.parentGrantId ?? null,
+      authorCols.kind,
+      authorCols.id,
+      input.responsibleUserId,
+      input.effect,
+      input.notAfterMs ?? null,
+      input.maxUses ?? null,
+      input.foundingDecisionId ?? null,
+      encodedAuthority.authorityKind,
+      encodedAuthority.membershipId,
+      encodedAuthority.authorityRevision,
+      encodedAuthority.credentialId,
+      encodedAuthority.authSessionId,
+      encodedAuthority.deploymentId,
+      input.createdAt,
+      extensionsJson
+    );
+  } else {
+    if (encodedAuthority.authorityKind !== 'workspace-membership') {
+      policyIntegrityError('work-grant-authority-schema-required');
+    }
+    tx.run(
+      `INSERT INTO work_policy_statements (
+         grant_id, schema_version, statement_id, statement_digest,
+         anchor_kind, anchor_id, parent_grant_id,
+         author_kind, author_id, responsible_user_id,
+         effect, not_after_ms, max_uses,
+         founding_decision_id,
+         membership_id, authority_revision, credential_id,
+         created_at, extensions_json
+       ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.grantId,
+      input.statementId,
+      input.statementDigest,
+      input.anchorKind,
+      input.anchorId,
+      input.parentGrantId ?? null,
+      authorCols.kind,
+      authorCols.id,
+      input.responsibleUserId,
+      input.effect,
+      input.notAfterMs ?? null,
+      input.maxUses ?? null,
+      input.foundingDecisionId ?? null,
+      encodedAuthority.membershipId,
+      encodedAuthority.authorityRevision,
+      encodedAuthority.credentialId,
+      input.createdAt,
+      extensionsJson
+    );
+  }
   for (let i = 0; i < input.subjects.length; i += 1) {
     const s = input.subjects[i]!;
     tx.run(
@@ -704,25 +975,38 @@ export function readApplicableWorkGrantsInTx(
       const used = readVerifiedStatementUseCountInTx(tx, { kind: 'work', grantId: stmt.grantId });
       if (used >= stmt.maxUses) return false;
     }
-    // Check uninterrupted membership and issuing authority occurrence.
-    if (
-      !input.continuity.hasUninterruptedMembership({
-        responsibleUserId: stmt.responsibleUserId,
-        membershipId: stmt.membershipId,
-        since: stmt.createdAt,
-      })
-    ) {
-      return false;
-    }
-    if (
-      !input.continuity.hasUninterruptedAuthority({
-        responsibleUserId: stmt.responsibleUserId,
-        authorityRevision: stmt.authorityRevision,
-        credentialId: stmt.credentialId,
-        since: stmt.createdAt,
-      })
-    ) {
-      return false;
+    // Check uninterrupted granting authority occurrence (never substitute member <-> admin).
+    if (stmt.authority.kind === 'workspace-membership') {
+      if (
+        !input.continuity.hasUninterruptedMembership({
+          responsibleUserId: stmt.responsibleUserId,
+          membershipId: stmt.authority.membershipId,
+          since: stmt.createdAt,
+        })
+      ) {
+        return false;
+      }
+      if (
+        !input.continuity.hasUninterruptedAuthority({
+          responsibleUserId: stmt.responsibleUserId,
+          authorityRevision: stmt.authority.authorityRevision,
+          credentialId: stmt.authority.credentialId,
+          since: stmt.createdAt,
+        })
+      ) {
+        return false;
+      }
+    } else {
+      if (
+        !input.continuity.hasUninterruptedAdminOccurrence ||
+        !input.continuity.hasUninterruptedAdminOccurrence({
+          responsibleUserId: stmt.responsibleUserId,
+          occurrence: stmt.authority,
+          since: stmt.createdAt,
+        })
+      ) {
+        return false;
+      }
     }
     // Sub-grants require a live, valid parent and strict containment.
     if (stmt.parentGrantId !== null) {
@@ -1175,11 +1459,24 @@ const WORK_STATEMENT_IMMUTABLE_SCALAR_COLUMNS = [
   'not_after_ms',
   'max_uses',
   'founding_decision_id',
+  'authority_kind',
   'membership_id',
   'authority_revision',
   'credential_id',
+  'auth_session_id',
+  'deployment_id',
   'created_at',
 ] as const;
+
+function normalizeWorkStatementAuthorityRow(row: Record<string, unknown>): Record<string, unknown> {
+  if (row.authority_kind !== undefined) return row;
+  return {
+    ...row,
+    authority_kind: 'workspace-membership',
+    auth_session_id: null,
+    deployment_id: null,
+  };
+}
 
 const WORK_STATEMENT_IMMUTABLE_JSON_COLUMNS = ['extensions_json'] as const;
 
@@ -1548,8 +1845,8 @@ export function restorePolicyHistoryInTx(
             if (
               !existing ||
               !overlappingRowsMatch(
-                existing,
-                stmtRow,
+                normalizeWorkStatementAuthorityRow(existing),
+                normalizeWorkStatementAuthorityRow(stmtRow),
                 WORK_STATEMENT_IMMUTABLE_SCALAR_COLUMNS,
                 WORK_STATEMENT_IMMUTABLE_JSON_COLUMNS
               )
@@ -1838,11 +2135,26 @@ export function restorePolicyHistoryInTx(
               i += 1;
               continue;
             }
-            const columns = Object.keys(stmtRow);
+            const copyHasAuthorityCols = hasWorkPolicyAuthorityColumnsInTx(copyTx);
+            const normalized = normalizeWorkStatementAuthorityRow(stmtRow);
+            if (!copyHasAuthorityCols && normalized.authority_kind !== 'workspace-membership') {
+              policyIntegrityError('restore-work-statement-authority-unsupported');
+            }
+            const rowToInsert: Record<string, unknown> = copyHasAuthorityCols
+              ? normalized
+              : Object.fromEntries(
+                  Object.entries(normalized).filter(
+                    ([col]) =>
+                      col !== 'authority_kind' &&
+                      col !== 'auth_session_id' &&
+                      col !== 'deployment_id'
+                  )
+                );
+            const columns = Object.keys(rowToInsert);
             const placeholders = columns.map(() => '?').join(', ');
             copyTx.run(
               `INSERT INTO work_policy_statements (${columns.join(', ')}) VALUES (${placeholders})`,
-              ...columns.map((col) => stmtRow[col])
+              ...columns.map((col) => rowToInsert[col])
             );
             for (const childTable of [
               'work_policy_statement_subjects',
@@ -2201,6 +2513,14 @@ export function syncGoalDelegationWorkGrantInTx(
     readonly goalId: string;
     readonly responsibleUserId: string;
     readonly actor: ActorRef;
+    /** Exact authenticated human actor from the admitted command (carries `sessionId`/`tokenId`/`adminTokenId`/`kind`). */
+    readonly authActor?: Actor | undefined;
+    /** Ordered Core read transaction for verifying deployment-administrator and active-user occurrences. */
+    readonly coreTx?: StorageReadTx | undefined;
+    /** Current data-root deployment ID (`dep_*`) for `local-deployment-administrator` grants. */
+    readonly deploymentId?: string | null | undefined;
+    /** Authoritative running Core mode (`local` | `server`) from boot/storage context. */
+    readonly coreMode?: 'local' | 'server' | undefined;
     readonly commandAuditEventId: string;
     readonly commandRequestId: string;
     readonly now: string;
@@ -2283,13 +2603,59 @@ export function syncGoalDelegationWorkGrantInTx(
     });
   }
 
-  const member = readActiveGoalMemberInTx(tx, input.workspaceId, input.responsibleUserId);
-  if (!member) {
-    throw new StorageOperationRefusalError('forbidden', {
-      owner: 'Policy',
-      check: 'goal-delegation-member-active',
-      stage: 'authorize',
+  const nowDate = new Date(input.now);
+  let authority: WorkPolicyAuthorityOccurrence | null = null;
+  // Match `policy/operation-authorizer.ts`: select deployment administrator before member when both exist.
+  if (input.coreTx && input.authActor) {
+    if (input.authActor.userId !== input.responsibleUserId) {
+      throw new StorageOperationRefusalError('forbidden', {
+        owner: 'Policy',
+        check: 'goal-delegation-actor-mismatch',
+        stage: 'authorize',
+      });
+    }
+    const adminOccurrence = resolveGoalAdminAuthorityOccurrenceInTx(input.coreTx, {
+      actor: input.authActor,
+      deploymentId: input.deploymentId ?? null,
+      coreMode: input.coreMode,
+      now: nowDate,
     });
+    if (adminOccurrence) {
+      authority = adminOccurrence;
+    }
+  }
+
+  if (!authority) {
+    if (input.coreTx) {
+      if (!isCanonicalUserActiveInTx(input.coreTx, input.responsibleUserId)) {
+        throw new StorageOperationRefusalError('forbidden', {
+          owner: 'Policy',
+          check: 'goal-delegation-user-active',
+          stage: 'authorize',
+        });
+      }
+      if (input.authActor && !isCredentialUsableInTx(input.coreTx, input.authActor, nowDate)) {
+        throw new StorageOperationRefusalError('forbidden', {
+          owner: 'Policy',
+          check: 'goal-delegation-credential-usable',
+          stage: 'authorize',
+        });
+      }
+    }
+    const member = readActiveGoalMemberInTx(tx, input.workspaceId, input.responsibleUserId);
+    if (!member) {
+      throw new StorageOperationRefusalError('forbidden', {
+        owner: 'Policy',
+        check: 'goal-delegation-member-active',
+        stage: 'authorize',
+      });
+    }
+    authority = {
+      kind: 'workspace-membership',
+      membershipId: member.membershipId,
+      authorityRevision: String(member.revision),
+      credentialId: input.credentialId ?? null,
+    };
   }
 
   const resources = delegation.scope.resources.map((resource) =>
@@ -2311,9 +2677,7 @@ export function syncGoalDelegationWorkGrantInTx(
     notAfterMs,
     maxUses: null,
     foundingDecisionId: null,
-    membershipId: member.membershipId,
-    authorityRevision: String(member.revision),
-    credentialId: input.credentialId ?? null,
+    authority,
     createdAt: input.now,
     subjects,
     actions: [...delegation.scope.actions],
@@ -2330,7 +2694,8 @@ export function syncGoalDelegationWorkGrantInTx(
 /**
  * Verifies that a Goal's current committed delegation agrees unambiguously with an active S3 work
  * grant and its founding command Audit event (Workspace, Goal, delegation revision, command
- * request, root card via statement digest, and founding Audit ID; S3 §4.3).
+ * request, root card via statement digest, founding Audit ID, and uninterrupted granting authority
+ * occurrence; S3 §4.3, SUP-ADMIN-GRANT-OCCURRENCE-1228 / 9004, 9005).
  */
 export function verifyGoalDelegationWorkGrantInTx(
   tx: StorageReadTx,
@@ -2340,6 +2705,9 @@ export function verifyGoalDelegationWorkGrantInTx(
     readonly responsibleUserId: string;
     readonly delegation: PolicyDelegationV1;
     readonly nowMs: number;
+    readonly coreTx?: StorageReadTx | undefined;
+    readonly deploymentId?: string | null | undefined;
+    readonly coreMode?: 'local' | 'server' | undefined;
   }
 ): boolean {
   if (!hasWorkPolicyTablesInTx(tx)) return true;
@@ -2347,13 +2715,31 @@ export function verifyGoalDelegationWorkGrantInTx(
   if (input.delegation.scope.resources.some((resource) => resource.kind === 'external-action')) {
     return false;
   }
+  const nowDate = new Date(input.nowMs);
   const continuity: WorkAuthorityContinuityCheck = {
     hasUninterruptedMembership: ({ responsibleUserId, membershipId }) => {
       const active = readActiveGoalMemberInTx(tx, input.workspaceId, responsibleUserId);
       return active !== null && active.membershipId === membershipId;
     },
-    hasUninterruptedAuthority: ({ responsibleUserId }) =>
-      readActiveGoalMemberInTx(tx, input.workspaceId, responsibleUserId) !== null,
+    hasUninterruptedAuthority: ({ responsibleUserId, since }) => {
+      if (readActiveGoalMemberInTx(tx, input.workspaceId, responsibleUserId) === null) return false;
+      if (!input.coreTx) return true;
+      return (
+        isCanonicalUserActiveInTx(input.coreTx, responsibleUserId) &&
+        !hasInterveningUserDisableInTx(input.coreTx, responsibleUserId, since)
+      );
+    },
+    hasUninterruptedAdminOccurrence: ({ responsibleUserId, occurrence, since }) => {
+      if (!input.coreTx) return false;
+      return verifyGoalAdminAuthorityOccurrenceInTx(input.coreTx, {
+        responsibleUserId,
+        occurrence,
+        since,
+        deploymentId: input.deploymentId ?? null,
+        coreMode: input.coreMode,
+        now: nowDate,
+      });
+    },
   };
   const applicable = readApplicableWorkGrantsInTx(tx, {
     anchorChain: [{ kind: 'goal', id: input.goalId }],

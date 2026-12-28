@@ -224,6 +224,8 @@ export interface StorageWriteContext {
   /** See `readsWorkspacesOf`. Coincident target Workspace reuses `readTx`. */
   readonly workspaceViews?: ReadonlyMap<string, StorageReadTx> | undefined;
   readonly dataRoot?: string | undefined;
+  /** Authoritative running Core mode supplied by the boot/storage-client owner, never caller payloads. */
+  readonly coreMode?: 'local' | 'server' | undefined;
 }
 
 /** Context supplied to every registered off-Main synchronous read handler. */
@@ -246,6 +248,8 @@ export interface StorageReadContext {
   readonly workspaceViews?: ReadonlyMap<string, StorageReadTx> | undefined;
   /** The data root that the storage worker serves. Prefer it to a path in the payload. */
   readonly dataRoot?: string | undefined;
+  /** Authoritative running Core mode supplied by the boot/storage-client owner, never caller payloads. */
+  readonly coreMode?: 'local' | 'server' | undefined;
 }
 
 /** Registered write receipt contract (CR-STORAGE-INV-1222 #2, #5): declared on the operation, never optional by missing table. */
@@ -1579,6 +1583,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       | 'ownerTx'
       | 'workspaceViews'
       | 'dataRoot'
+      | 'coreMode'
       | 'appStage'
     > & {
       /** Decides everything up to the handler, and answers only a repeat. */
@@ -1610,7 +1615,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const readTx = asReadOnlyTx(tx);
       const now = new Date().toISOString();
       const nowMs = Date.parse(now);
-      const { workspaceTx, coreTx, nanohostTx, nanohostUnavailable, ownerTx, dataRoot } =
+      const { workspaceTx, coreTx, nanohostTx, nanohostUnavailable, ownerTx, dataRoot, coreMode } =
         options ?? {};
       let workspaceViews = options?.workspaceViews;
       if (options?.includeSelfWorkspaceView) {
@@ -1630,6 +1635,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         ownerTx,
         workspaceViews,
         dataRoot,
+        coreMode,
       };
       const ctx: StorageWriteContext = {
         tx,
@@ -1645,6 +1651,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         ownerTx,
         workspaceViews,
         dataRoot,
+        coreMode,
         appStage: options?.appStage,
       };
 
@@ -1896,7 +1903,13 @@ export function executeRegisteredStorageRead<TResult = unknown>(
   options?: ControlStoreReadOptions &
     Pick<
       StorageReadContext,
-      'workspaceTx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'ownerTx' | 'dataRoot'
+      | 'workspaceTx'
+      | 'coreTx'
+      | 'nanohostTx'
+      | 'nanohostUnavailable'
+      | 'ownerTx'
+      | 'dataRoot'
+      | 'coreMode'
     >,
   prepared?: PreparedStorageReadRequest
 ): TResult {
@@ -1917,6 +1930,7 @@ export function executeRegisteredStorageRead<TResult = unknown>(
         nanohostUnavailable: options?.nanohostUnavailable,
         ownerTx: options?.ownerTx,
         dataRoot: options?.dataRoot,
+        coreMode: options?.coreMode,
       };
       const readGrant = enforceAuthorityDecision(
         entry.authorize(readCtx, ready.payload),

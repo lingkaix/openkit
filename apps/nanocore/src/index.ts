@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { ensureCanonicalDirectory } from '@openkit/storage';
 import { createApp } from './app.js';
+import { recordServerAuditEvent } from './audit-events.js';
 import { createBetterAuth, resolveBetterAuthSecret } from './auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from './auth/bootstrap-ensure.js';
 import { writeServerBootstrapTokenEmission } from './auth/bootstrap-token.js';
@@ -53,7 +54,7 @@ import { OperationError } from './operation-error.js';
 import { unexpectedUnavailableOperations } from './operation-invocation.js';
 import { recordBootPolicySelfCheckDecisions } from './policy/permission-decisions.js';
 import { prepareDatabases } from './storage/boot-preparation.js';
-import { shutdownCoreStorageClient } from './storage/core-write-entry.js';
+import { configureCoreStorageMode, shutdownCoreStorageClient } from './storage/core-write-entry.js';
 import { admitDataRootForBoot } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { shutdownFileWorker } from './storage/file-worker-client.js';
@@ -176,6 +177,7 @@ const boot = await runBootPhases({
         });
         configAuthority = startup.authority;
         mode = startup.mode;
+        configureCoreStorageMode(dataRoot, mode);
         resolveBetterAuthSecret(process.env, mode);
         let initialSnapshot = startup.initialSnapshot;
         if (startup.authority === 'unconverted-legacy') {
@@ -254,6 +256,20 @@ const boot = await runBootPhases({
             migrationIds,
           })
         );
+        if (mode === 'server') {
+          await recordAudit('boot server mode', async () => {
+            await recordServerAuditEvent(dataRoot, {
+              action: 'deployment.mode.server-started',
+              category: 'system',
+              workspaceId: null,
+              actor: { kind: 'system', id: 'openkit-boot', responsibleUserId: null },
+              outcome: 'succeeded',
+              resource: `deployment:${layout.deploymentId}`,
+              severity: 'info',
+              summary: 'NanoCore started in server mode.',
+            });
+          });
+        }
         return { status: 'ok' };
       },
     },

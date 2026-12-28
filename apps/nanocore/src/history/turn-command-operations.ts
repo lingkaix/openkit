@@ -4,6 +4,7 @@ import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openki
 import type { z } from 'zod';
 import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
 import { recordTurnConfigRefsInTx } from '../config/config-spine-sql.js';
+import type { GoalAuthorityReadContext } from '../goals/goal-decisions.js';
 import { continueGoalTask } from '../goals/goal-task-admission.js';
 import { requireTaskTakesWork, whyNoTaskWork } from '../goals/goal-task-state.js';
 import {
@@ -229,7 +230,8 @@ export function admitWorkerTurn(
   facts: WorkerTurnFacts,
   /** Where the message came in. */
   ingress: 'api' | 'remote-mcp' = 'api',
-  caller?: StorageCaller
+  caller?: StorageCaller,
+  authority?: GoalAuthorityReadContext
 ): void {
   const { owner, now } = writer;
   const threadId = thread.thread.id;
@@ -238,7 +240,15 @@ export function admitWorkerTurn(
   // A Task Thread takes work only while its Goal gives out work, whoever writes to it.
   if (owner.kind === 'workspace') {
     requireTaskTakesWork(writer.tx, owner.workspaceId, threadId);
-    continueGoalTask(writer, owner.workspaceId, threadId, turn.id, facts.agentId, caller);
+    continueGoalTask(
+      writer,
+      owner.workspaceId,
+      threadId,
+      turn.id,
+      facts.agentId,
+      caller,
+      authority
+    );
   }
   const outcomes = readyForWorker(
     writer.tx,
@@ -424,7 +434,8 @@ function startCommand(command: StartCommand) {
         },
         input.facts,
         input.ingress,
-        input.caller
+        input.caller,
+        { coreTx: ctx.coreTx, dataRoot: ctx.dataRoot, coreMode: ctx.coreMode }
       );
       audit(ctx, input, command, input.threadId, 'Turn accepted.', id);
     },
@@ -510,7 +521,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
           )
         : [],
     handler: (
-      { tx, coreTx, generation, now }: StorageWriteContext,
+      { tx, coreTx, dataRoot, coreMode, generation, now }: StorageWriteContext,
       input: StartForOutcomesInput
     ): boolean => {
       const outcomes = outcomesToStart(tx, input);
@@ -534,7 +545,8 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         },
         input.facts,
         'api',
-        input.caller
+        input.caller,
+        { coreTx, dataRoot, coreMode }
       );
       return true;
     },

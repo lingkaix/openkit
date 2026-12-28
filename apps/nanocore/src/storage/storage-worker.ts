@@ -104,6 +104,7 @@ export type StorageWorkerRequest =
       readonly op: string;
       readonly payload: unknown;
       readonly replayOnly?: true | undefined;
+      readonly coreMode?: 'local' | 'server' | undefined;
       readonly deadlineAtMs?: number | undefined;
       readonly originBudgetMs?: number | undefined;
     }
@@ -116,6 +117,7 @@ export type StorageWorkerRequest =
       readonly generation?: number | undefined;
       readonly op: string;
       readonly payload: unknown;
+      readonly coreMode?: 'local' | 'server' | undefined;
       readonly deadlineAtMs?: number | undefined;
       readonly originBudgetMs?: number | undefined;
     };
@@ -1441,6 +1443,7 @@ export function wireStorageWorker(
               {
                 ...(deadline ? { deadline } : {}),
                 ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
+                ...(message.coreMode ? { coreMode: message.coreMode } : {}),
                 ...view,
                 appStage,
                 replayOnly: message.replayOnly,
@@ -1576,6 +1579,7 @@ export function wireStorageWorker(
                 {
                   ...(deadline ? { deadline } : {}),
                   ...(configuredRoot ? { dataRoot: configuredRoot } : {}),
+                  ...(message.coreMode ? { coreMode: message.coreMode } : {}),
                   ...view,
                 },
                 prepared

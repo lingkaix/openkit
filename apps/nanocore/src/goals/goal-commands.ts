@@ -1,5 +1,6 @@
 import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import {
+  AuthenticationSessionIdSchema,
   deriveEntityId,
   GoalEntryCommandSchema,
   GoalEntryPayloadSchema,
@@ -103,18 +104,20 @@ import {
 } from './goal-completion.js';
 import {
   applyBoardChangeOperations,
+  approvedDomain,
   BOARD_CHANGE_APPROVAL,
   boardChangeProposalDigest,
   COMPLETION_ACCEPTANCE,
   endGoalEffects,
   endGoalRequests,
+  type GoalAuthorityReadContext,
   goalIntentOf,
+  resolveGoalDeploymentId,
 } from './goal-decisions.js';
 import {
   buildCommittedGoalDelegation,
   GoalDelegationInputSchema,
   requireOwnGoalDelegation,
-  resolveCurrentGoalDelegation,
 } from './goal-delegation.js';
 import {
   artifactVersionInfo,
@@ -180,9 +183,14 @@ const coordinatorCheck = z.strictObject({
   goalId: id,
   turnId: TurnIdSchema,
 });
+/** Internal command actor carrying transient `sessionId` for authority verification only (never stored in GoalFact). */
+const GoalCommandActorSchema = GoalActorContextSchema.extend({
+  sessionId: AuthenticationSessionIdSchema.optional(),
+});
+
 const command = {
   ...scope,
-  actor: GoalActorContextSchema,
+  actor: GoalCommandActorSchema,
   requestId: RequestIdSchema,
   contentRoot: z.string().min(1).optional(),
 };
@@ -619,7 +627,10 @@ function authorizeGoalCommand(
   row: GoalRow,
   command: Change,
   nowMs: number,
-  options: { readonly verifyRuntime?: boolean | undefined } = {}
+  options: {
+    readonly verifyRuntime?: boolean | undefined;
+    readonly authority?: GoalAuthorityReadContext | undefined;
+  } = {}
 ): GoalCommandAuthorization {
   const verifyRuntime = options.verifyRuntime !== false;
   const { goal } = row;
@@ -666,13 +677,13 @@ function authorizeGoalCommand(
       };
     }
     const { input } = action;
-    const grant = resolveCurrentGoalDelegation(row, nowMs);
-    if (!grant) {
+    const delegation = approvedDomain(tx, row, nowMs, options.authority);
+    if (!delegation) {
       return command.operation === BOARD_CHANGE_APPROVAL
         ? { allowed: true, mode: 'propose', coordinatorOutput }
         : { allowed: false, check: 'goal-board-authority' };
     }
-    const { rootCardId } = grant.delegation.source;
+    const { rootCardId } = delegation.source;
     const allowedDirect =
       input.operation === 'goal.entry.add'
         ? bindingEntryAllowedInScope(tx, row, input, { rootCardId, exactCardOnly: false })
@@ -703,7 +714,7 @@ function authorizeGoalCommand(
       return { allowed: false, check: 'goal-worker-authority' };
     }
     if (verifyRuntime) {
-      requireTaskGrant(tx, row, link.cardId, worker.agentId, nowMs);
+      requireTaskGrant(tx, row, link.cardId, worker.agentId, nowMs, options.authority);
     }
     if (command.operation === 'goal.card.create') {
       return action.kind === 'open'
@@ -1035,7 +1046,10 @@ function effects(ctx: StorageReadContext, input: Change): LifecycleEffect[] {
     return [{ object: 'Goal', subjectKey, expectedVersion, endsIn: ['Active'] }];
   if (input.operation === BOARD_CHANGE_APPROVAL) {
     const { pendingRequestId, turnId, createNewTurn, itemId } = boardChangeIds(ctx.tx, input);
-    const auth = authorizeGoalCommand(ctx.tx, row, input, Date.now(), { verifyRuntime: false });
+    const auth = authorizeGoalCommand(ctx.tx, row, input, Date.now(), {
+      verifyRuntime: false,
+      authority: { coreTx: ctx.coreTx, dataRoot: ctx.dataRoot, coreMode: ctx.coreMode },
+    });
     if (auth.allowed && auth.mode === 'direct') {
       const cancels = input.operations.flatMap((op) =>
         op.op === 'card.cut'
@@ -1192,7 +1206,7 @@ function create(ctx: StorageWriteContext, input: Creation) {
     workspaceId,
     threadId,
     responsibleUserId: actor.userId,
-    responsibleActorContext: actor,
+    responsibleActorContext: GoalActorContextSchema.parse(actor),
     goalMode: input.goalMode ?? 'convergent',
     intent,
     intentRevision: 0,
@@ -1486,7 +1500,9 @@ function apply(ctx: StorageWriteContext, input: Change): CascadeAffectedSummary 
   const { tx, now, generation } = ctx;
   const row = current(tx, input);
   const { goal } = row;
-  const auth = authorizeGoalCommand(tx, row, input, Date.parse(now));
+  const auth = authorizeGoalCommand(tx, row, input, Date.parse(now), {
+    authority: { coreTx: ctx.coreTx, dataRoot: ctx.dataRoot, coreMode: ctx.coreMode },
+  });
   if (!auth.allowed) {
     throw new StorageOperationRefusalError('forbidden', {
       owner: 'History',
@@ -2194,6 +2210,7 @@ function write<K extends GoalCommand>(operation: K) {
     kind: 'write' as const,
     op: `history.${operation}` as const,
     families: ['workspace'] as const,
+    readsCore: true as const,
     lifecycleObjects: ['Goal', 'Agent', 'Task', 'Turn', 'Item', 'Gate'] as const,
     bindSubject: (input: Change) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => {
@@ -2294,11 +2311,28 @@ function write<K extends GoalCommand>(operation: K) {
               : input.delegation === null
                 ? null
                 : (committedEntry?.delegation ?? null);
+        const authActor = {
+          userId: input.actor.userId,
+          kind: input.actor.kind,
+          ...(input.actor.tokenId !== undefined ? { tokenId: input.actor.tokenId } : {}),
+          ...(input.actor.tokenScope !== undefined ? { tokenScope: input.actor.tokenScope } : {}),
+          ...(input.actor.tokenWorkspaceIds !== undefined
+            ? { tokenWorkspaceIds: input.actor.tokenWorkspaceIds }
+            : {}),
+          ...(input.actor.adminTokenId !== undefined
+            ? { adminTokenId: input.actor.adminTokenId }
+            : {}),
+          ...(input.actor.sessionId !== undefined ? { sessionId: input.actor.sessionId } : {}),
+        };
         syncGoalDelegationWorkGrantInTx(ctx.tx, {
           workspaceId,
           goalId,
           responsibleUserId: committedGoal.goal.responsibleUserId,
           actor: { kind: 'user', id: input.actor.userId },
+          authActor,
+          coreTx: ctx.coreTx,
+          deploymentId: resolveGoalDeploymentId({ dataRoot: ctx.dataRoot }),
+          coreMode: ctx.coreMode,
           commandAuditEventId: auditEvent.id,
           commandRequestId: input.requestId,
           now: ctx.now,
@@ -2316,12 +2350,14 @@ function goalReadOp<I extends z.ZodType<{ workspaceId: string; caller: StorageCa
   op: `history.goal.${string}`,
   inputSchema: I,
   validateOutput: (value: unknown) => O,
-  handler: (ctx: StorageReadContext, input: z.output<I>) => O
+  handler: (ctx: StorageReadContext, input: z.output<I>) => O,
+  options?: { readonly readsCore?: true | undefined }
 ) {
   return {
     kind: 'read' as const,
     op,
     families: ['workspace'] as const,
+    ...(options?.readsCore ? { readsCore: true as const } : {}),
     bindSubject: (input: z.output<I>) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => inputSchema.parse(payload),
     validateOutput,
@@ -2403,8 +2439,13 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       if (input.caller.kind !== 'user') return false;
       const row = visibleGoalInTx(ctx.tx, input, input.caller);
       if (!row) return false;
-      const grant = resolveCurrentGoalDelegation(row, Date.now());
-      return grant !== null && grant.grantorUserId === input.caller.userId;
-    }
+      const delegation = approvedDomain(ctx.tx, row, Date.now(), {
+        coreTx: ctx.coreTx,
+        dataRoot: ctx.dataRoot,
+        coreMode: ctx.coreMode,
+      });
+      return delegation !== null && row.goal.responsibleUserId === input.caller.userId;
+    },
+    { readsCore: true }
   ),
 });

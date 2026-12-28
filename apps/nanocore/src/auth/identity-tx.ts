@@ -1,5 +1,8 @@
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
+  AccessTokenIdSchema,
+  AuthenticationSessionIdSchema,
+  DeploymentIdSchema,
   type PolicyDocumentV1,
   readRetainedV1,
   WorkspaceIdSchema,
@@ -595,16 +598,18 @@ export function setDefaultServerAdminTokenIdInTx(
   tokenId: string,
   now = new Date()
 ): boolean {
+  const reader = txAuthorityReader(tx);
   const token = getOpenKitAccessTokenRecordInTx(tx, tokenId);
   if (
     !token ||
     token.ownerUserId !== ownerUserId ||
     token.scope !== 'server-admin' ||
     !evaluateOpenKitAccessTokenUsability(token, now).usable ||
-    !readTokenLineage(txAuthorityReader(tx), token, now)
+    !readTokenLineage(reader, token, now)
   ) {
     return false;
   }
+  const previousEffectiveTokenId = resolveSessionAdminToken(reader, ownerUserId, now);
   readDefaultServerAdminTokenIdInTx(tx, ownerUserId);
   tx.run(
     `INSERT INTO server_settings (key, value, updated_at, schema_version)
@@ -615,6 +620,269 @@ export function setDefaultServerAdminTokenIdInTx(
     now.toISOString(),
     writeRetainedV1({}).schemaVersion
   );
+  // Record an explicit Audit transition ONLY when the effective session admin token actually
+  // changes so unchanged same-token selection preserves continuity while A -> B -> A is detected.
+  if (previousEffectiveTokenId !== null && previousEffectiveTokenId !== tokenId) {
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        workspaceId: null,
+        action: 'auth.token.default-admin-change',
+        category: 'system',
+        actor: { kind: 'system', id: 'openkit-identity', responsibleUserId: ownerUserId },
+        subject: { kind: 'user', id: ownerUserId },
+        outcome: 'succeeded',
+        resource: `user:${ownerUserId}`,
+        severity: 'info',
+        now,
+        occurredAt: now,
+        summary: 'Default server-admin token changed.',
+      })
+    );
+  }
+  return true;
+}
+
+/** Closed administrator authority occurrences persisted on Workspace work-policy grants (9004/9005). */
+export type AdminGrantAuthorityOccurrence =
+  | {
+      readonly kind: 'administrator-access-token';
+      readonly credentialId: string;
+    }
+  | {
+      readonly kind: 'administrator-auth-session';
+      readonly authSessionId: string;
+      readonly credentialId: string;
+    }
+  | {
+      readonly kind: 'local-deployment-administrator';
+      readonly deploymentId: string;
+    };
+
+function hasAuditAtOrAfterInTx(
+  coreTx: StorageReadTx,
+  action: string,
+  sinceMs: number,
+  resource?: string
+): boolean {
+  const rows =
+    resource !== undefined
+      ? coreTx.all<{ readonly occurredAt: string }>(
+          `SELECT occurred_at AS occurredAt FROM audit_events WHERE action = ? AND resource = ?`,
+          action,
+          resource
+        )
+      : coreTx.all<{ readonly occurredAt: string }>(
+          `SELECT occurred_at AS occurredAt FROM audit_events WHERE action = ?`,
+          action
+        );
+  for (const row of rows) {
+    const occurredMs = Date.parse(row.occurredAt);
+    if (!Number.isFinite(occurredMs) || occurredMs >= sinceMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Returns true when Core Audit shows `user.disable` for `userId` at or after `since`. */
+export function hasInterveningUserDisableInTx(
+  coreTx: StorageReadTx,
+  userId: string,
+  since: string
+): boolean {
+  const sinceMs = Date.parse(since);
+  if (!Number.isFinite(sinceMs)) return true;
+  return hasAuditAtOrAfterInTx(coreTx, 'user.disable', sinceMs, `user:${userId}`);
+}
+
+/** Returns true when Core Audit shows a `server`-mode startup at or after `since`. */
+export function hasInterveningServerModeBootInTx(coreTx: StorageReadTx, since: string): boolean {
+  const sinceMs = Date.parse(since);
+  if (!Number.isFinite(sinceMs)) return true;
+  return hasAuditAtOrAfterInTx(coreTx, 'deployment.mode.server-started', sinceMs);
+}
+
+/**
+ * Resolves the exact current deployment-administrator occurrence for `actor` inside an ordered
+ * Core read transaction, or `null` when `actor` is not acting under a valid administrator
+ * occurrence (SUP-ADMIN-GRANT-OCCURRENCE-1228 / 9004, 9005).
+ */
+export function resolveGoalAdminAuthorityOccurrenceInTx(
+  coreTx: StorageReadTx,
+  input: {
+    readonly actor: Actor;
+    readonly deploymentId: string | null;
+    readonly coreMode: 'local' | 'server' | undefined;
+    readonly now?: Date | undefined;
+  }
+): AdminGrantAuthorityOccurrence | null {
+  const now = input.now ?? new Date();
+  if (!Number.isFinite(now.getTime())) return null;
+  const reader = txAuthorityReader(coreTx);
+  const { actor } = input;
+  if (!reader.isUserActive(actor.userId)) return null;
+
+  if (actor.kind === 'local') {
+    if (input.coreMode !== 'local') return null;
+    if (!input.deploymentId || !DeploymentIdSchema.safeParse(input.deploymentId).success) {
+      return null;
+    }
+    const localRows = coreTx.all<{ readonly id: string }>(
+      `SELECT id FROM users WHERE kind = 'local' AND status = 'active'`
+    );
+    if (localRows.length !== 1 || localRows[0]?.id !== actor.userId) return null;
+    return {
+      kind: 'local-deployment-administrator',
+      deploymentId: input.deploymentId,
+    };
+  }
+
+  if (actor.kind === 'token') {
+    if (
+      actor.tokenScope !== 'server-admin' ||
+      !actor.tokenId ||
+      !AccessTokenIdSchema.safeParse(actor.tokenId).success
+    ) {
+      return null;
+    }
+    if (!isDeploymentAdministrator(reader, actor, now)) return null;
+    return {
+      kind: 'administrator-access-token',
+      credentialId: actor.tokenId,
+    };
+  }
+
+  if (
+    !actor.sessionId ||
+    !AuthenticationSessionIdSchema.safeParse(actor.sessionId).success ||
+    !actor.adminTokenId ||
+    !AccessTokenIdSchema.safeParse(actor.adminTokenId).success
+  ) {
+    return null;
+  }
+  if (!isCredentialUsable(reader, actor, now)) return null;
+  const selectedTokenId = resolveSessionAdminToken(reader, actor.userId, now);
+  if (selectedTokenId !== actor.adminTokenId) return null;
+  return {
+    kind: 'administrator-auth-session',
+    authSessionId: actor.sessionId,
+    credentialId: actor.adminTokenId,
+  };
+}
+
+/**
+ * Verifies uninterrupted continuity of one persisted administrator authority occurrence inside an
+ * ordered Core read transaction (SUP-ADMIN-GRANT-OCCURRENCE-1228 / 9004, 9005).
+ */
+export function verifyGoalAdminAuthorityOccurrenceInTx(
+  coreTx: StorageReadTx,
+  input: {
+    readonly responsibleUserId: string;
+    readonly occurrence: AdminGrantAuthorityOccurrence;
+    readonly since: string;
+    readonly deploymentId: string | null;
+    readonly coreMode: 'local' | 'server' | undefined;
+    readonly now?: Date | undefined;
+  }
+): boolean {
+  const now = input.now ?? new Date();
+  const sinceMs = Date.parse(input.since);
+  if (!Number.isFinite(now.getTime()) || !Number.isFinite(sinceMs)) return false;
+  const reader = txAuthorityReader(coreTx);
+  if (!reader.isUserActive(input.responsibleUserId)) return false;
+  if (hasInterveningUserDisableInTx(coreTx, input.responsibleUserId, input.since)) return false;
+
+  const { occurrence } = input;
+  if (occurrence.kind === 'local-deployment-administrator') {
+    if (input.coreMode !== 'local') return false;
+    if (
+      !input.deploymentId ||
+      !DeploymentIdSchema.safeParse(occurrence.deploymentId).success ||
+      input.deploymentId !== occurrence.deploymentId
+    ) {
+      return false;
+    }
+    const localRows = coreTx.all<{ readonly id: string }>(
+      `SELECT id FROM users WHERE kind = 'local' AND status = 'active'`
+    );
+    if (localRows.length !== 1 || localRows[0]?.id !== input.responsibleUserId) return false;
+    if (hasInterveningServerModeBootInTx(coreTx, input.since)) return false;
+    return true;
+  }
+
+  if (occurrence.kind === 'administrator-access-token') {
+    if (!AccessTokenIdSchema.safeParse(occurrence.credentialId).success) return false;
+    const token = reader.readToken(occurrence.credentialId);
+    return (
+      token !== null &&
+      token.ownerUserId === input.responsibleUserId &&
+      token.scope === 'server-admin' &&
+      evaluateOpenKitAccessTokenUsability(token, now).usable &&
+      readTokenLineage(reader, token, now) !== null
+    );
+  }
+
+  if (
+    !AuthenticationSessionIdSchema.safeParse(occurrence.authSessionId).success ||
+    !AccessTokenIdSchema.safeParse(occurrence.credentialId).success
+  ) {
+    return false;
+  }
+  const session = reader.readSession(occurrence.authSessionId);
+  if (
+    !session ||
+    session.userId !== input.responsibleUserId ||
+    session.expiresAt <= now.getTime()
+  ) {
+    return false;
+  }
+  const token = reader.readToken(occurrence.credentialId);
+  if (
+    !token ||
+    token.ownerUserId !== input.responsibleUserId ||
+    token.scope !== 'server-admin' ||
+    !evaluateOpenKitAccessTokenUsability(token, now).usable ||
+    readTokenLineage(reader, token, now) === null
+  ) {
+    return false;
+  }
+  if (resolveSessionAdminToken(reader, input.responsibleUserId, now) !== occurrence.credentialId) {
+    return false;
+  }
+  // Explicit A -> B -> A default switch leaves a durable system Audit; unchanged A -> A does not.
+  if (
+    hasAuditAtOrAfterInTx(
+      coreTx,
+      'auth.token.default-admin-change',
+      sinceMs,
+      `user:${input.responsibleUserId}`
+    )
+  ) {
+    return false;
+  }
+  // Implicit fallback A -> B -> A: without an explicit default pinned to this token, any newer
+  // owned server-admin token that was usable at/after `since` preempted newest-first selection.
+  const explicitDefault = readDefaultServerAdminTokenIdInTx(coreTx, input.responsibleUserId);
+  if (explicitDefault === null) {
+    const owned = listOwnedServerAdminTokenRecordsInTx(coreTx, input.responsibleUserId);
+    for (const other of owned) {
+      if (other.tokenId === token.tokenId) continue;
+      const newerThanGrantToken =
+        other.issuedAt > token.issuedAt ||
+        (other.issuedAt === token.issuedAt && other.tokenId > token.tokenId);
+      if (!newerThanGrantToken) continue;
+      const otherRevokedMs = other.revokedAt
+        ? Date.parse(other.revokedAt)
+        : Number.POSITIVE_INFINITY;
+      const otherExpiresMs = other.expiresAt
+        ? Date.parse(other.expiresAt)
+        : Number.POSITIVE_INFINITY;
+      if (otherRevokedMs >= sinceMs && otherExpiresMs > sinceMs) {
+        return false;
+      }
+    }
+  }
   return true;
 }
 

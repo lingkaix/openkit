@@ -633,6 +633,7 @@ export class CoreStorageClient {
       assertTargetNotHeld(this.dataRoot, target);
       this.assertPreSendAvailable(options.signal, deadline);
       try {
+        const coreMode = coreModeByRoot.get(this.dataRoot);
         return await this.send(
           {
             id: this.allocateId(),
@@ -641,6 +642,9 @@ export class CoreStorageClient {
             scope: target.scope,
             ...(target.generation !== undefined ? { generation: target.generation } : {}),
             ...call,
+            ...(call.kind !== 'open' && call.kind !== 'checkpoint' && coreMode !== undefined
+              ? { coreMode }
+              : {}),
             ...(call.kind === 'open' || call.kind === 'checkpoint'
               ? {}
               : { deadlineAtMs: deadline.deadlineMs, originBudgetMs: deadline.originBudgetMs }),
@@ -987,6 +991,15 @@ function spawnStorageWorker(dataRoot: string): Worker {
 }
 
 const clientsByRoot = new Map<string, CoreStorageClient>();
+const coreModeByRoot = new Map<string, 'local' | 'server'>();
+
+/**
+ * Registers the authoritative running Core mode (`local` | `server`) for one data root at boot so
+ * off-Main storage operations can verify local-deployment authority without trusting caller inputs.
+ */
+export function configureCoreStorageMode(dataRoot: string, mode: 'local' | 'server'): void {
+  coreModeByRoot.set(resolve(dataRoot), mode);
+}
 
 /** Returns the single off-Main `CoreStorageClient` owning one data root. */
 export function getCoreStorageClient(dataRoot: string): CoreStorageClient {
@@ -1016,6 +1029,7 @@ export async function shutdownCoreStorageClient(
     if (clientsByRoot.get(key) === client) {
       clientsByRoot.delete(key);
     }
+    coreModeByRoot.delete(key);
   }
 }
 
@@ -1031,6 +1045,7 @@ export async function shutdownAllCoreStorageClients(
       if (clientsByRoot.get(key) === client) {
         clientsByRoot.delete(key);
       }
+      coreModeByRoot.delete(key);
     }
   }
 }
