@@ -532,6 +532,12 @@ export type FileWorkerRequest =
       readonly id: number;
       readonly kind: 'list-workspace-restore-slots';
       readonly dataRoot: string;
+      readonly workspaceId: string;
+    }
+  | {
+      readonly id: number;
+      readonly kind: 'scan-workspace-restore-slots';
+      readonly dataRoot: string;
     }
   | {
       readonly id: number;
@@ -763,6 +769,15 @@ export interface FileWorkerReverseWorkspaceRestoreResult {
   readonly outcome: 'predecessor-at-live' | 'reversible';
   readonly hasCandidateStage: boolean;
 }
+
+/** Boot can identify a held Workspace even when it cannot read a single revision. */
+export interface FileWorkerWorkspaceRestoreScan {
+  readonly failures: readonly { readonly workspaceId: string; readonly message: string }[];
+  readonly slots: readonly FileWorkerWorkspaceRestoreSlotEntry[];
+}
+
+/** A null list means the selected Workspace's restore directory could not be inspected. */
+export type FileWorkerWorkspaceRestoreSlots = readonly FileWorkerWorkspaceRestoreSlotEntry[] | null;
 
 /** One leftover restore slot discovered under `workspaces/.restore/` on boot. */
 export interface FileWorkerWorkspaceRestoreSlotEntry {

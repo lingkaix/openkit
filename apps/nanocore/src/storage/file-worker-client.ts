@@ -106,7 +106,8 @@ import type {
   FileWorkerWorkspaceBackupVerifyResult,
   FileWorkerWorkspaceDamage,
   FileWorkerWorkspaceExportVerifyResult,
-  FileWorkerWorkspaceRestoreSlotEntry,
+  FileWorkerWorkspaceRestoreScan,
+  FileWorkerWorkspaceRestoreSlots,
   FileWorkerWriteExportInput,
   SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
@@ -195,6 +196,7 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-kept-workspace' }>, 'id'>
   | ({ readonly kind: 'retire-workspace-restore-slot' } & FileWorkerRetireRestoreSlotInput)
   | Omit<Extract<FileWorkerRequest, { kind: 'list-workspace-restore-slots' }>, 'id'>
+  | Omit<Extract<FileWorkerRequest, { kind: 'scan-workspace-restore-slots' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'verify-placed-workspace-restore' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'find-unsupported-workspace-record' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-workspace-config-files' }>, 'id'>
@@ -1353,12 +1355,22 @@ export function fileWorkerRetireWorkspaceRestoreSlot(
     .then(() => undefined);
 }
 
+/** Only boot needs to discover restore slots outside the selected Workspace. */
+export function fileWorkerScanWorkspaceRestoreSlots(
+  dataRoot: string
+): Promise<FileWorkerWorkspaceRestoreScan> {
+  return sharedFileWorker.call<FileWorkerWorkspaceRestoreScan>({
+    kind: 'scan-workspace-restore-slots',
+    dataRoot,
+  });
+}
+
 export async function fileWorkerListWorkspaceRestoreSlots(
-  input: { readonly dataRoot: string },
+  input: { readonly dataRoot: string; readonly workspaceId: string },
   signal?: AbortSignal
-): Promise<readonly FileWorkerWorkspaceRestoreSlotEntry[]> {
+): Promise<FileWorkerWorkspaceRestoreSlots> {
   try {
-    return await sharedFileWorker.call<readonly FileWorkerWorkspaceRestoreSlotEntry[]>(
+    return await sharedFileWorker.call<FileWorkerWorkspaceRestoreSlots>(
       { kind: 'list-workspace-restore-slots', ...input },
       signal
     );

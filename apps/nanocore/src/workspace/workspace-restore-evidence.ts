@@ -36,6 +36,7 @@ import { DATABASE_CHECK } from './workspace-backup-bundle.js';
 import {
   abandonWorkspaceRestoreAttemptCore,
   finishWorkspaceRestoreAttemptCore,
+  restoreAttemptNotFound,
 } from './workspace-recovery-service.js';
 import type {
   InspectedRestoreCopy,
@@ -1017,13 +1018,7 @@ export async function inspectWorkspaceRestoreAttempt(
     if (!lookup.record) {
       throw new OperationError('not_found', 'Workspace was not found.', 404);
     }
-    if (!lookup.w7) {
-      throw new OperationError(
-        'not_found',
-        'No matching Workspace restore attempt was recorded for this selector.',
-        404
-      );
-    }
+    if (!lookup.w7) throw restoreAttemptNotFound(lookup.stoppedRequestId);
     const { w7, w1, w2 } = lookup;
     const sourceBackupId = w1?.sourceBackupId ?? w7.sourceBackupId;
     let verifiedSourceManifest: {
@@ -1053,7 +1048,8 @@ export async function inspectWorkspaceRestoreAttempt(
     }
 
     signal?.throwIfAborted();
-    const slots = w1 || w2 ? [] : await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, signal);
+    const slots =
+      w1 || w2 ? [] : await fileWorkerListWorkspaceRestoreSlots({ dataRoot, workspaceId }, signal);
     await input.recheck();
     if (!isDeepStrictEqual(lookup, await readAttempt()))
       throw new OperationError('conflict', 'The restore changed during inspection.', 409);
@@ -1120,7 +1116,7 @@ export async function inspectWorkspaceRestoreAttempt(
       };
     }
 
-    const slot = slots.find(
+    const slot = slots?.find(
       (entry) => entry.workspaceId === workspaceId && entry.w7Revision === w7.toRevision
     );
     const isCurrentStopped =
@@ -1158,8 +1154,8 @@ export async function inspectWorkspaceRestoreAttempt(
         reason: isCurrentStopped
           ? 'Restore stopped after W7 and before W1 or W2 committed; inspect, finish, or abandon explicitly.'
           : 'The recorded result disagrees with the request receipt. Recovery is required.',
-        hasCandidateStage: slot ? slot.hasCandidate : false,
-        hasPredecessorStage: slot ? slot.hasPredecessor : false,
+        hasCandidateStage: slots === null ? null : slot ? slot.hasCandidate : false,
+        hasPredecessorStage: slots === null ? null : slot ? slot.hasPredecessor : false,
         needsNewReview,
       },
     };
@@ -1444,21 +1440,29 @@ export async function inspectWorkspaceCurrentHolds(
   requireAdministratorCaller(input.caller);
   try {
     const sampledAt = new Date().toISOString();
-    const readHolds = () =>
-      getCoreStorageClient(dataRoot).read(
-        coreTarget(dataRoot),
-        workspaceStorageOperations.ops.restoreCurrentHoldsRead,
-        {
-          ...restorePrincipal(input),
-          query: { dataRoot, workspaceId: input.workspaceId },
-        },
-        { signal: input.signal }
-      );
     input.signal?.throwIfAborted();
-    const slots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }, input.signal);
+    const slots = await fileWorkerListWorkspaceRestoreSlots(
+      { dataRoot, workspaceId: input.workspaceId },
+      input.signal
+    );
     await input.recheck();
-    const holds = await readHolds();
-    const workspaceSlots = slots
+    const unreadableSlots =
+      slots === null ||
+      slots.some((slot) => slot.hasCandidate === null || slot.hasPredecessor === null);
+    // Even a query-only open can create SQLite sidecars beside a held generation.
+    const omitLive =
+      unreadableSlots ||
+      scopeAuthorityFailure(dataRoot, 'workspace', input.workspaceId)?.check === 'recovery';
+    const holds = await getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.restoreCurrentHoldsRead,
+      {
+        ...restorePrincipal(input),
+        query: { dataRoot, workspaceId: input.workspaceId, omitLive },
+      },
+      { signal: input.signal }
+    );
+    const workspaceSlots = (slots ?? [])
       .filter((slot) => slot.workspaceId === input.workspaceId)
       .map(({ w7Revision, hasCandidate, hasPredecessor }) => ({
         w7Revision,
@@ -1487,9 +1491,7 @@ export async function inspectWorkspaceCurrentHolds(
       pendingVaultConfirmations: holds.pendingVaultConfirmations,
       activeRestoringRequestId: holds.activeRestoringRequestId,
       leftoverRestoreSlots: workspaceSlots,
-      unreadableState: workspaceSlots.some(
-        (slot) => slot.hasCandidate === null || slot.hasPredecessor === null
-      )
+      unreadableState: unreadableSlots
         ? [...holds.unreadableState, 'Restore slot contents']
         : holds.unreadableState,
     };

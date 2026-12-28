@@ -1819,6 +1819,54 @@ function readRestoreProof(
   return { originalKey, w7, w1: { originalKey: w1Key, ...closed }, w2: null, record };
 }
 
+function projectRestoreStart(
+  tx: StorageReadTx,
+  workspaceId: string,
+  proof: ReturnType<typeof readRestoreProof>
+) {
+  const { w7 } = proof;
+  const latest = tx.get<{ readonly revision: number | null }>(
+    `SELECT json_extract(intent_json, '$.toRevision') AS revision
+         FROM lifecycle_original_commits
+         WHERE object_name = 'Workspace' AND edge_id = 'W7' AND json_extract(intent_json,'$.subjectId') = ?
+         ORDER BY revision DESC
+         LIMIT 1`,
+    workspaceId
+  );
+  return {
+    isLatest: latest?.revision === w7.toRevision,
+    w7: {
+      originalKey: proof.originalKey,
+      fromGeneration: w7.fromGeneration,
+      fromRevision: w7.fromRevision,
+      toRevision: w7.toRevision,
+      requestId: w7.requestId,
+      requestedBy: w7.actor.id,
+      sourceBackupId: w7.sourceBackupId,
+      sourceManifestDigest: w7.sourceManifestDigest,
+      preservationBackupId: w7.preservationBackupId,
+      request: {
+        requestId: w7.requestId,
+        requestedBy: w7.actor.id,
+        inputHash: w7.inputHash,
+        sourceManifestDigest: w7.sourceManifestDigest,
+        ...(w7.acceptDamagedState ? { acceptDamagedState: w7.acceptDamagedState } : {}),
+      },
+    },
+  };
+}
+
+/** The same exact start and ending, before the storage worker exists. Only expose the slot evidence. */
+export function readRestoreSlotForBoot(tx: StorageReadTx, workspaceId: string, w7Revision: number) {
+  const proof = readRestoreProof(tx, workspaceId, undefined, w7Revision);
+  return {
+    ...projectRestoreStart(tx, workspaceId, proof),
+    record: projectRegistryRow(proof.record),
+    w1: proof.w1 && { preservationManifestDigest: proof.w1.preservationManifestDigest },
+    w2: proof.w2 && { originalKey: proof.w2.originalKey },
+  };
+}
+
 const WorkspaceRestoreStartCommitSchema = z.strictObject({
   ...WORKSPACE_RESTORE_COMMAND,
   dataRoot: z.string().min(1).optional(),
@@ -1872,7 +1920,6 @@ const WorkspaceRestoreActivateCommitSchema = z.strictObject({
 
 const WorkspaceRecoveryRequestSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
-  selection: WorkspaceSnapshotSelectionSchema.optional(),
   requestId: RequestIdSchema,
   /** Exact W7 attempt identity bound by this recovery request. */
   restoreOriginalKey: z.string().min(1),
@@ -2127,16 +2174,11 @@ function createRecoveryRequestSpec<TOp extends string>(
       key: (result: { readonly restoreOriginalKey: string }) => result.restoreOriginalKey,
       project: (
         tx: StorageReadTx,
-        { workspaceId, restoreOriginalKey, w7Revision, selection }: Input,
+        { workspaceId, restoreOriginalKey, w7Revision }: Input,
         context?: { readonly receipt?: StoredIdempotencyReceipt | null | undefined }
       ) => {
         const boundKey = context?.receipt?.responseId ?? restoreOriginalKey;
-        const { w7: restore } = readRestoreProof(
-          tx,
-          workspaceId,
-          boundKey,
-          selection === undefined ? w7Revision : undefined
-        );
+        const { w7: restore } = readRestoreProof(tx, workspaceId, boundKey, w7Revision);
         return { restoreOriginalKey: boundKey, w7Revision: restore.toRevision };
       },
     },
@@ -2146,17 +2188,13 @@ function createRecoveryRequestSpec<TOp extends string>(
       keyFromInput: ({
         caller,
         workspaceId,
-        selection,
         requestId,
         restoreOriginalKey,
         w7Revision,
       }: Input) => ({
         requestId,
         scope: { workspaceId, actorId: caller.userId },
-        semanticInput:
-          selection !== undefined
-            ? { workspaceId, selection }
-            : { workspaceId, restoreOriginalKey, w7Revision },
+        semanticInput: { workspaceId, restoreOriginalKey, w7Revision },
         responseKind: 'workspace_restore',
         responseId: restoreOriginalKey,
       }),
@@ -7157,7 +7195,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             })
             .nullable(),
           unconfirmedPreservationDigest: SealedBackupDigestSchema.nullable(),
-          /** The request of the restore that is stopped now. */
+          /** Only a stale revision of this exact stopped restore can carry a request hint. */
           stoppedRequestId: RequestIdSchema.nullable(),
           /** Whether the Workspace had no later restore. */
           isLatest: z.boolean(),
@@ -7202,6 +7240,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     handler: (
       ctx,
       input: {
+        readonly caller: StorageCaller;
         readonly query: z.infer<typeof WorkspaceRestoreOriginalLookupSchema>;
       }
     ) => {
@@ -7266,24 +7305,35 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const w7 = proof?.w7;
       const w1 = proof?.w1;
       const w2 = proof?.w2;
-      if (
-        w7 &&
-        ((w7Revision !== undefined && w7.toRevision !== w7Revision) ||
-          (actorUserId !== undefined && w7.actor.id !== actorUserId))
-      )
+      if (w7 && actorUserId !== undefined && w7.actor.id !== actorUserId)
         throw refusal('not_found', 'workspace-restore-selector', 'read');
-      const latest = ctx.tx.get<{
-        readonly revision: number | null;
-        readonly requestId: string | null;
-      }>(
-        `SELECT json_extract(intent_json, '$.toRevision') AS revision,
-                json_extract(intent_json, '$.requestId') AS requestId
-         FROM lifecycle_original_commits
-         WHERE object_name = 'Workspace' AND edge_id = 'W7' AND json_extract(intent_json,'$.subjectId') = ?
-         ORDER BY revision DESC
-         LIMIT 1`,
-        workspaceId
-      );
+      if (!proof || !w7 || (w7Revision !== undefined && w7.toRevision !== w7Revision)) {
+        // A stale revision can identify the stopped request only through this exact W7.
+        const stoppedRequestId =
+          proof &&
+          w7 &&
+          input.caller.kind === 'user' &&
+          restoreOriginalKey === proof.originalKey &&
+          selection === undefined &&
+          !w1 &&
+          !w2 &&
+          row?.lifecycle_state === 'restoring' &&
+          row.revision === w7.toRevision
+            ? w7.requestId
+            : null;
+        if (w7 && !stoppedRequestId)
+          throw refusal('not_found', 'workspace-restore-selector', 'read');
+        return {
+          record: row ? projectRegistryRow(row) : null,
+          stoppedRequestId,
+          isLatest: false,
+          unconfirmedPreservationDigest: null,
+          pendingVaultConfirmation: null,
+          w7: null,
+          w1: null,
+          w2: null,
+        };
+      }
       const pendingVaultRow = ctx.tx.get<{
         readonly restore_id: string;
         readonly backup_started_at: string;
@@ -7297,39 +7347,15 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       );
       return {
         record: row ? projectRegistryRow(row) : null,
-        stoppedRequestId:
-          row?.lifecycle_state === 'restoring' && latest?.revision === row.revision
-            ? latest.requestId
-            : null,
-        isLatest: !!w7 && latest?.revision === w7.toRevision,
-        unconfirmedPreservationDigest: proof?.unconfirmedPreservationDigest ?? null,
+        stoppedRequestId: null,
+        ...projectRestoreStart(ctx.tx, workspaceId, proof),
+        unconfirmedPreservationDigest: proof.unconfirmedPreservationDigest ?? null,
         pendingVaultConfirmation: pendingVaultRow
           ? {
               restoreId: pendingVaultRow.restore_id,
               backupStartedAt: pendingVaultRow.backup_started_at,
             }
           : null,
-        w7:
-          proof && w7
-            ? {
-                originalKey: proof.originalKey,
-                fromGeneration: w7.fromGeneration,
-                fromRevision: w7.fromRevision,
-                toRevision: w7.toRevision,
-                requestId: w7.requestId,
-                requestedBy: w7.actor.id,
-                sourceBackupId: w7.sourceBackupId,
-                sourceManifestDigest: w7.sourceManifestDigest,
-                preservationBackupId: w7.preservationBackupId,
-                request: {
-                  requestId: w7.requestId,
-                  requestedBy: w7.actor.id,
-                  inputHash: w7.inputHash,
-                  sourceManifestDigest: w7.sourceManifestDigest,
-                  ...(w7.acceptDamagedState ? { acceptDamagedState: w7.acceptDamagedState } : {}),
-                },
-              }
-            : null,
         w1: w1
           ? {
               originalKey: w1.originalKey,
@@ -7445,6 +7471,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         .strictObject({
           dataRoot: z.string().min(1).optional(),
           workspaceId: WorkspaceIdSchema,
+          omitLive: z.boolean(),
         })
         .safeParse((payload as { query?: unknown } | null)?.query);
       if (!parsed.success) {
@@ -7476,6 +7503,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly query: {
           readonly dataRoot?: string | undefined;
           readonly workspaceId: string;
+          readonly omitLive: boolean;
         };
       }
     ) => {
@@ -7516,7 +7544,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const unreadableState: string[] = [];
       let runningWorkCount: number | null = null;
       let legalHoldRecordIds: string[] | null = null;
-      if (row && row.active_db_generation !== null && row.lifecycle_state !== 'deleted') {
+      if (input.query.omitLive) {
+        unreadableState.push('running-work', 'legal-holds');
+      } else if (row && row.active_db_generation !== null && row.lifecycle_state !== 'deleted') {
         const liveDir = workspaceLiveDir(dataRoot, workspaceId);
         const liveDbPath = workspaceGenerationPath(liveDir, workspaceId, row.active_db_generation);
         try {

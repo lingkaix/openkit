@@ -267,6 +267,8 @@ export async function placeRestore(
     reservation?.release();
   }
 
+  // Staging can outlast the authority that admitted it. Check again before either rename.
+  await recheckRestore(dataRoot, { ...input, workspaceId, signal: budget.signal() });
   await fileWorkerSwapWorkspaceRestoreRoots(
     { ...place, previousGeneration, nextGeneration },
     budget.signal()

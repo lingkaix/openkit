@@ -1,6 +1,15 @@
-import { chmodSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from 'node:fs';
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmdirSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
-import { compareCodeUnits } from '@openkit/protocol';
+import { compareCodeUnits, isEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
 import {
@@ -21,7 +30,9 @@ import type {
   FileWorkerStageWorkspaceRestoreResult,
   FileWorkerSwapWorkspaceRestoreResult,
   FileWorkerVerifyPlacedRestoreResult,
+  FileWorkerWorkspaceRestoreScan,
   FileWorkerWorkspaceRestoreSlotEntry,
+  FileWorkerWorkspaceRestoreSlots,
 } from '../storage/file-worker-protocol.js';
 import {
   ensureWorkspaceLayoutRoot,
@@ -378,9 +389,21 @@ function hasTree(path: string, device: number): boolean {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat) return false;
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== device)
-    throw new WorkerTaskError('recovery_required', `Workspace restore path is unsafe: ${path}`);
+    throw new WorkerTaskError('recovery_required', 'A Workspace restore path is unsafe.');
   assertCanonicalDirectory(path);
   return true;
+}
+
+/** A missing revision is meaningful only below real directories on the Workspace device. */
+function hasRestoreSlot(slot: string, device: number): boolean {
+  const workspace = dirname(slot);
+  const root = dirname(workspace);
+  return (
+    hasTree(dirname(root), device) &&
+    hasTree(root, device) &&
+    hasTree(workspace, device) &&
+    hasTree(slot, device)
+  );
 }
 
 export function swapWorkspaceRestoreRootsSync(input: {
@@ -404,7 +427,7 @@ export function swapWorkspaceRestoreRootsSync(input: {
     input.w7Revision
   );
   const device = lstatSync(workspacesDir).dev;
-  if (!hasTree(slotDir, device) || !hasTree(stageDir, device) || !hasTree(liveDir, device))
+  if (!hasRestoreSlot(slotDir, device) || !hasTree(stageDir, device) || !hasTree(liveDir, device))
     throw new WorkerTaskError('recovery_required', 'A tree of the Workspace restore is missing.');
   if (hasTree(predecessorDir, device))
     throw new WorkerTaskError(
@@ -449,9 +472,9 @@ export function inspectAndReverseWorkspaceRestoreSync(input: {
     input.w7Revision
   );
   const device = lstatSync(workspacesDir).dev;
-  const hasSlot = hasTree(slotDir, device);
+  const hasSlot = hasRestoreSlot(slotDir, device);
   const hasLive = hasTree(liveDir, device);
-  const hasCandidateStage = hasTree(stageDir, device);
+  const hasCandidateStage = hasSlot && hasTree(stageDir, device);
   const candidateDatabase = workspaceGenerationPath(
     liveDir,
     input.workspaceId,
@@ -467,7 +490,7 @@ export function inspectAndReverseWorkspaceRestoreSync(input: {
 
   // Only the swap fills the place of the predecessor, so without one nothing was moved. The place
   // tells which tree it is, also when its database is damaged.
-  if (!hasTree(predecessorDir, device)) {
+  if (!hasSlot || !hasTree(predecessorDir, device)) {
     if (!hasLive || candidateIsLive)
       throw new WorkerTaskError(
         'recovery_required',
@@ -508,7 +531,7 @@ export async function retireWorkspaceRestoreSlot(
       ? workspaceRestorePredecessorDir(input.dataRoot, input.workspaceId, input.w7Revision)
       : workspaceRestoreCandidateDir(input.dataRoot, input.workspaceId, input.w7Revision);
 
-  if (!hasTree(slotDir, wsDev)) return;
+  if (!hasRestoreSlot(slotDir, wsDev)) return;
   if (hasTree(victimDir, wsDev)) {
     if (input.victim === 'predecessor') {
       if (!input.kept.admission || !input.kept.manifestDigest)
@@ -545,43 +568,96 @@ function inspectSlotChild(path: string, device: number): boolean | null {
   }
 }
 
-export function listWorkspaceRestoreSlotsSync(input: {
-  readonly dataRoot: string;
-}): readonly FileWorkerWorkspaceRestoreSlotEntry[] {
-  const restoreRoot = resolveDataRootPath(
-    input.dataRoot,
-    'workspaces',
-    WORKSPACE_RESTORE_NAMESPACE_DIR
-  );
-  const rootStat = lstatSync(restoreRoot, { throwIfNoEntry: false });
-  if (!rootStat) return [];
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+function restoreNamespace(dataRoot: string) {
+  const root = resolveDataRootPath(dataRoot, 'workspaces', WORKSPACE_RESTORE_NAMESPACE_DIR);
+  const workspaces = lstatSync(dirname(root));
+  if (!workspaces.isDirectory())
+    throw new WorkerTaskError('recovery_required', 'The Workspaces directory is unsafe.');
+  if (!hasTree(root, workspaces.dev)) return null;
+  // A shared failure cannot be attributed to the first Workspace below it.
+  accessSync(root, constants.R_OK | constants.X_OK);
+  return { root, device: workspaces.dev };
+}
+
+function readRestoreSlots(
+  { root, device }: { readonly root: string; readonly device: number },
+  workspaceId: string,
+  listed: boolean
+): FileWorkerWorkspaceRestoreSlotEntry[] {
+  const wsDir = join(root, workspaceId);
+  if (!hasTree(wsDir, device)) {
+    if (!listed) return [];
     throw new WorkerTaskError(
       'recovery_required',
-      'workspaces/.restore is not a canonical directory.'
+      'The Workspace restore directory changed during inspection.'
     );
   }
-  assertCanonicalDirectory(restoreRoot);
   const slots: FileWorkerWorkspaceRestoreSlotEntry[] = [];
-  for (const wsEntry of readdirSync(restoreRoot, { withFileTypes: true }).sort((a, b) =>
-    compareCodeUnits(a.name, b.name)
-  )) {
-    if (!wsEntry.isDirectory() || wsEntry.isSymbolicLink()) continue;
-    const wsDir = join(restoreRoot, wsEntry.name);
-    for (const revEntry of readdirSync(wsDir, { withFileTypes: true }).sort((a, b) =>
-      compareCodeUnits(a.name, b.name)
-    )) {
-      if (!revEntry.isDirectory() || revEntry.isSymbolicLink()) continue;
-      if (!/^[1-9]\d*$/.test(revEntry.name)) continue;
-      const w7Revision = Number(revEntry.name);
-      const slotDir = join(wsDir, revEntry.name);
-      slots.push({
-        workspaceId: wsEntry.name,
-        w7Revision,
-        hasCandidate: inspectSlotChild(join(slotDir, 'candidate'), rootStat.dev),
-        hasPredecessor: inspectSlotChild(join(slotDir, 'predecessor'), rootStat.dev),
-      });
-    }
+  for (const revision of readdirSync(wsDir).sort(compareCodeUnits)) {
+    const w7Revision = Number(revision);
+    const slotDir = join(wsDir, revision);
+    if (!/^[1-9]\d*$/.test(revision) || !Number.isSafeInteger(w7Revision))
+      throw new WorkerTaskError('recovery_required', 'The restore slot cannot be inspected.');
+    // The revision name was observed. Never follow an invalid slot to inspect its children.
+    const directory = inspectSlotChild(slotDir, device);
+    slots.push({
+      workspaceId,
+      w7Revision,
+      hasCandidate: directory ? inspectSlotChild(join(slotDir, 'candidate'), device) : null,
+      hasPredecessor: directory ? inspectSlotChild(join(slotDir, 'predecessor'), device) : null,
+    });
   }
   return slots;
+}
+
+export function listWorkspaceRestoreSlotsSync(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+}): FileWorkerWorkspaceRestoreSlots {
+  if (!isEntityId('ws', input.workspaceId))
+    throw new WorkerTaskError('recovery_required', 'The Workspace restore owner is invalid.');
+  const namespace = restoreNamespace(input.dataRoot);
+  if (!namespace) return [];
+  try {
+    return readRestoreSlots(namespace, input.workspaceId, false);
+  } catch {
+    // The shared root and owner are trusted, but no revision list can be asserted.
+    return null;
+  }
+}
+
+/** A-FLT-68. Shared enumeration must succeed, but each Workspace owns its own layout. */
+export function scanWorkspaceRestoreSlotsSync(dataRoot: string): FileWorkerWorkspaceRestoreScan {
+  const failures: { workspaceId: string; message: string }[] = [];
+  const slots: FileWorkerWorkspaceRestoreSlotEntry[] = [];
+  const namespace = restoreNamespace(dataRoot);
+  if (namespace) {
+    for (const workspaceId of readdirSync(namespace.root).sort(compareCodeUnits)) {
+      if (!isEntityId('ws', workspaceId))
+        throw new WorkerTaskError(
+          'recovery_required',
+          'The restore directory contains an unknown owner.'
+        );
+      try {
+        const found = readRestoreSlots(namespace, workspaceId, true);
+        if (found.some((slot) => slot.hasCandidate === null || slot.hasPredecessor === null))
+          failures.push({
+            workspaceId,
+            message: 'The contents of a Workspace restore slot cannot be inspected.',
+          });
+        else {
+          for (const slot of found) slots.push(slot);
+        }
+      } catch (cause) {
+        failures.push({
+          workspaceId,
+          message:
+            cause instanceof WorkerTaskError
+              ? cause.message
+              : 'The Workspace restore directory cannot be inspected.',
+        });
+      }
+    }
+  }
+  return { failures, slots };
 }

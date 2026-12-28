@@ -1,12 +1,16 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
+  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,7 +18,15 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  computeBootReadinessSnapshot,
+  createBootId,
+  isScopeAdmitted,
+  scopeAuthorityFailure,
+  withScopeAdmissionReadiness,
+} from '../bootstrap/readiness.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn } from '../history/work-history-writes.js';
@@ -44,6 +56,7 @@ import {
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
@@ -96,6 +109,10 @@ async function fixture() {
   } finally {
     db.sqlite.close();
   }
+  return workspaceFixture(dataRoot, userId);
+}
+
+async function workspaceFixture(dataRoot: string, userId: string) {
   const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
   const actor = seedRestoreActor(dataRoot, caller);
   const other = seedRestoreActor(dataRoot, caller);
@@ -521,11 +538,19 @@ it('A-FLT-64: a failed restore slot inspection is not an empty directory', async
   });
 });
 
-// A-FLT-64. Only the exact slot is inaccessible. Its name and the W7 record remain readable.
-it('keeps the known slot, refuses both writes and reports unknown children until reinspection', async () => {
-  const { dataRoot, identity, workspaceId, backup, archive, choose } = await fixture();
-  await backup();
-  await archive();
+async function stopped(setup = fixture()) {
+  const fx = await setup;
+  await fx.backup();
+  await fx.archive();
+  return startRestore(fx);
+}
+
+async function startRestore({
+  dataRoot,
+  identity,
+  workspaceId,
+  choose,
+}: Awaited<ReturnType<typeof fixture>>) {
   const reviewed = await choose();
   const { caller, actor } = identity;
   const { requestId, confirmedChoice, backupId } = reviewed;
@@ -565,6 +590,12 @@ it('keeps the known slot, refuses both writes and reports unknown children until
     restoreOriginalKey: `workspace-w7:${workspaceId}:${caller.userId}:${requestId}`,
     w7Revision,
   };
+  return { dataRoot, identity, workspaceId, requestId, w7Revision, selector };
+}
+
+// A-FLT-64. Only the exact slot is inaccessible. Its name and the W7 record remain readable.
+it('keeps the known slot, refuses both writes and reports unknown children until reinspection', async () => {
+  const { dataRoot, identity, workspaceId, requestId, w7Revision, selector } = await stopped();
   const inspect = () => inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector });
   const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
   mkdirSync(join(slot, 'candidate'), { recursive: true });
@@ -610,3 +641,794 @@ it('keeps the known slot, refuses both writes and reports unknown children until
     'Restore slot contents'
   );
 });
+
+function recoveryBindings(dataRoot: string) {
+  return stored(coreDbPath(dataRoot), (db) =>
+    db
+      .prepare(`SELECT request_id, response_id FROM idempotency_requests
+      WHERE command_name IN ('workspace.recovery-finish','workspace.recovery-abandon')`)
+      .all()
+  );
+}
+
+it('A-POL-76: only a stale revision of this stopped key carries its request through the exact lookup', async () => {
+  const { dataRoot, identity, requestId, selector, workspaceId } = await stopped();
+  const stale = { ...selector, w7Revision: selector.w7Revision + 1 };
+  const absent = {
+    ...selector,
+    restoreOriginalKey: selector.restoreOriginalKey.replace(requestId, randomUUID()),
+  };
+  for (const target of [absent, stale]) {
+    const result = await getCoreStorageClient(dataRoot).read(
+      coreTarget(dataRoot),
+      workspaceStorageOperations.ops.restoreOriginalLookup,
+      { caller: identity.caller, actor: identity.actor, query: { workspaceId, ...target } }
+    );
+    expect(result).toMatchObject({ w7: null, w1: null, w2: null });
+    expect.soft(result.stoppedRequestId).toBe(target === stale ? requestId : null);
+    for (const op of [
+      () => inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector: target }),
+      () =>
+        finishWorkspaceRestoreAttempt(dataRoot, {
+          ...identity,
+          ...target,
+          requestId: randomUUID(),
+        }),
+      () =>
+        abandonWorkspaceRestoreAttempt(dataRoot, {
+          ...identity,
+          ...target,
+          requestId: randomUUID(),
+        }),
+    ]) {
+      const response = op();
+      await expect.soft(response).rejects.toMatchObject({
+        status: 404,
+        code: 'not_found',
+        message:
+          target === stale
+            ? expect.stringContaining(requestId)
+            : expect.not.stringContaining(requestId),
+      });
+      if (target === absent)
+        await expect.soft(response).rejects.not.toThrow(/no restore of it is stopped/i);
+    }
+  }
+  expect(recoveryBindings(dataRoot)).toEqual([]);
+  expect(
+    (await inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector })).outcome.kind
+  ).toBe('stopped');
+});
+
+it.each(['Workspace file', 'Workspace link', 'revision file', 'revision link'])(
+  'A-FLT-64: a malformed %s is not an absent restore slot and cannot bind a recovery request',
+  async (component) => {
+    const { dataRoot, identity, workspaceId, w7Revision, selector } = await stopped();
+    const inspect = () => inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector });
+    expect((await inspect()).outcome).toMatchObject({
+      kind: 'stopped',
+      hasCandidateStage: false,
+      hasPredecessorStage: false,
+    });
+    const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+    const path = component.startsWith('Workspace') ? dirname(slot) : slot;
+    mkdirSync(dirname(path), { recursive: true });
+    if (component.endsWith('file')) writeFileSync(path, 'keep');
+    else symlinkSync(workspaceLiveDir(dataRoot, workspaceId), path);
+    const refused = { status: 409, code: 'recovery_required' };
+    await expect.soft(inspect()).resolves.toMatchObject({
+      workspaceId,
+      attempt: selector,
+      outcome: { kind: 'stopped', hasCandidateStage: null, hasPredecessorStage: null },
+    });
+    await expect.soft(inspectWorkspaceCurrentHolds(dataRoot, identity)).resolves.toMatchObject({
+      workspaceId,
+      unreadableState: expect.arrayContaining(['Restore slot contents']),
+    });
+    for (const action of [finishWorkspaceRestoreAttempt, abandonWorkspaceRestoreAttempt]) {
+      await expect
+        .soft(action(dataRoot, { ...identity, ...selector, requestId: randomUUID() }))
+        .rejects.toMatchObject(refused);
+    }
+    expect.soft(recoveryBindings(dataRoot)).toEqual([]);
+    if (component.endsWith('file')) expect(readFileSync(path, 'utf8')).toBe('keep');
+    else expect(lstatSync(path).isSymbolicLink()).toBe(true);
+  }
+);
+
+it.each([true, false])(
+  'A-POL-65, A-FLT-64: finish checks admission at the swap after staging (revoked=%s)',
+  async (revoke) => {
+    const { dataRoot, identity, workspaceId, selector, w7Revision } = await stopped();
+    const live = workspaceLiveDir(dataRoot, workspaceId);
+    const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+    const candidate = join(slot, 'candidate');
+    const predecessor = join(slot, 'predecessor');
+    const previous = lstatSync(live).ino;
+    const fileWorker = await import('./file-worker-client.js');
+    const stage = fileWorker.fileWorkerStageWorkspaceRestoreTree;
+    let staged: number | undefined;
+    const stageSpy = vi
+      .spyOn(fileWorker, 'fileWorkerStageWorkspaceRestoreTree')
+      .mockImplementationOnce(async (...args) => {
+        const result = await stage(...args);
+        staged = lstatSync(candidate).ino;
+        if (revoke) {
+          expect(
+            stored(
+              coreDbPath(dataRoot),
+              (db) =>
+                db
+                  .prepare(
+                    "UPDATE openkit_access_tokens SET status='revoked',revoked_at=? WHERE token_id=?"
+                  )
+                  .run(new Date().toISOString(), identity.actor.tokenId).changes
+            )
+          ).toBe(1);
+        }
+        return result;
+      });
+    const requestId = randomUUID();
+    const lookup = () =>
+      getCoreStorageClient(dataRoot).read(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.restoreOriginalLookup,
+        { caller: CORE_CALLER, query: { workspaceId, ...selector } }
+      );
+    try {
+      const finish = finishWorkspaceRestoreAttempt(dataRoot, {
+        ...identity,
+        ...selector,
+        requestId,
+      });
+      if (revoke) await expect(finish).rejects.toMatchObject({ status: 403 });
+      else await expect(finish).resolves.toMatchObject({ finishedBy: { requestId } });
+    } finally {
+      stageSpy.mockRestore();
+    }
+    expect(staged).toBeDefined();
+    expect(recoveryBindings(dataRoot)).toEqual([
+      { request_id: requestId, response_id: selector.restoreOriginalKey },
+    ]);
+    expect.soft(lstatSync(live).ino).toBe(revoke ? previous : staged);
+    expect.soft(existsSync(predecessor)).toBe(false);
+    expect
+      .soft(lstatSync(candidate, { throwIfNoEntry: false })?.ino)
+      .toBe(revoke ? staged : undefined);
+    const before = await lookup();
+    expect(before.w7?.originalKey).toBe(selector.restoreOriginalKey);
+    expect(before.w2).toBeNull();
+    expect(Boolean(before.w1)).toBe(!revoke);
+    await stop();
+    await recoverRestoringWorkspaces(dataRoot);
+    const after = await lookup();
+    expect(after.w7?.originalKey).toBe(selector.restoreOriginalKey);
+    expect(Boolean(after.w1)).toBe(!revoke);
+    expect(Boolean(after.w2)).toBe(revoke);
+    expect(after.record?.lifecycleState).toBe(revoke ? 'archived' : 'active');
+    expect(after.record?.registryRevision).toBe(w7Revision + 1);
+    expect(lstatSync(live).ino).toBe(revoke ? previous : staged);
+    expect(existsSync(predecessor)).toBe(false);
+    expect(existsSync(candidate)).toBe(false);
+    expect(recoveryBindings(dataRoot)).toEqual([
+      { request_id: requestId, response_id: selector.restoreOriginalKey },
+    ]);
+  }
+);
+
+it.each([false, true])(
+  'A-FLT-64: boot cannot abandon through an invalid Workspace directory (candidate=%s)',
+  async (hasCandidate) => {
+    const { dataRoot, workspaceId, w7Revision } = await stopped();
+    await stop();
+    const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+    mkdirSync(dirname(dirname(slot)), { recursive: true });
+    const live = workspaceLiveDir(dataRoot, workspaceId);
+    const before = lstatSync(live).ino;
+    const other = mkdtempSync(join(dataRoot, 'other-'));
+    const marker = join(other, String(w7Revision), 'candidate', 'keep');
+    if (hasCandidate) {
+      mkdirSync(dirname(marker), { recursive: true });
+      writeFileSync(marker, 'must survive');
+    }
+    symlinkSync(other, dirname(slot));
+    const observeRoots = () =>
+      [live, other].map((path) => ({
+        inode: lstatSync(path).ino,
+        entries: readdirSync(path, { recursive: true }).sort(),
+      }));
+    const rootsBefore = observeRoots();
+    // A-FLT-68: a malformed Workspace path holds only its owner during recovery.
+    await expect.soft(recoverRestoringWorkspaces(dataRoot)).resolves.toBeUndefined();
+    expect.soft(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
+    expect.soft(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toMatchObject({
+      scope: 'workspace',
+      id: workspaceId,
+      check: 'recovery',
+      cause: expect.anything(),
+    });
+    expect(lstatSync(live).ino).toBe(before);
+    expect(observeRoots()).toEqual(rootsBefore);
+    expect(lstatSync(dirname(slot)).isSymbolicLink()).toBe(true);
+    if (hasCandidate) expect(readFileSync(marker, 'utf8')).toBe('must survive');
+    else expect(readdirSync(other)).toEqual([]);
+    expect(
+      stored(coreDbPath(dataRoot), (db) =>
+        db
+          .prepare('SELECT lifecycle_state, revision FROM workspace_registry WHERE workspace_id=?')
+          .get(workspaceId)
+      )
+    ).toEqual({ lifecycle_state: 'restoring', revision: w7Revision });
+  }
+);
+
+function registryState(dataRoot: string, workspaceId: string) {
+  return stored(coreDbPath(dataRoot), (db) =>
+    db
+      .prepare('SELECT lifecycle_state, revision FROM workspace_registry WHERE workspace_id=?')
+      .get(workspaceId)
+  );
+}
+
+it.each(['finish', 'abandon', 'boot'] as const)(
+  'A-FLT-65, A-FLT-68: an unreadable Workspace without a revision cannot stop sibling %s',
+  async (action) => {
+    const { dataRoot, workspaceId, identity, selector, w7Revision } = await stopped();
+    const { id: damaged } = await createWorkspaceOffMain(dataRoot, {
+      caller: identity.caller,
+      requestId: randomUUID(),
+      name: 'Sibling',
+    });
+    const before = registryState(dataRoot, damaged);
+    const path = dirname(workspaceRestoreSlotDir(dataRoot, damaged, 1));
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'preserve');
+    if (action !== 'boot') {
+      await expect
+        .soft(inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector }))
+        .resolves.toMatchObject({
+          outcome: { kind: 'stopped', hasCandidateStage: false, hasPredecessorStage: false },
+        });
+      await expect
+        .soft(inspectWorkspaceCurrentHolds(dataRoot, identity))
+        .resolves.toMatchObject({ leftoverRestoreSlots: [] });
+      const requestId = randomUUID();
+      const input = { ...identity, ...selector, requestId };
+      if (action === 'finish')
+        await expect
+          .soft(finishWorkspaceRestoreAttempt(dataRoot, input))
+          .resolves.toMatchObject({ finishedBy: { requestId } });
+      else
+        await expect
+          .soft(abandonWorkspaceRestoreAttempt(dataRoot, input))
+          .resolves.toMatchObject({ abandonedBy: { requestId } });
+      expect
+        .soft(recoveryBindings(dataRoot))
+        .toEqual([{ request_id: requestId, response_id: selector.restoreOriginalKey }]);
+    }
+    await stop();
+    await expect.soft(recoverRestoringWorkspaces(dataRoot)).resolves.toBeUndefined();
+    expect.soft(registryState(dataRoot, workspaceId)).toEqual({
+      lifecycle_state: action === 'finish' ? 'active' : 'archived',
+      revision: w7Revision + 1,
+    });
+    expect.soft(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toBeUndefined();
+    expect.soft(scopeAuthorityFailure(dataRoot, 'workspace', damaged)).toMatchObject({
+      check: 'recovery',
+      reasonCategory: 'unreadable',
+      cause: expect.any(Error),
+    });
+    const readiness = withScopeAdmissionReadiness(
+      computeBootReadinessSnapshot({ bootId: createBootId() }),
+      dataRoot
+    );
+    expect.soft(readiness.acceptingProductWork).toBe(true);
+    expect.soft(readiness.subsystems.storage).toMatchObject({
+      state: 'degraded',
+      reasons: [
+        {
+          code: 'storage.scope-quarantined',
+          blocks: [`workspace:${damaged}`],
+          message: expect.stringContaining('reason=unreadable'),
+        },
+      ],
+    });
+    expect(registryState(dataRoot, damaged)).toEqual(before);
+    expect(readFileSync(path, 'utf8')).toBe('preserve');
+  }
+);
+
+it('A-FLT-68: a malformed shared restore root stops the recovery walk', async () => {
+  const { dataRoot, workspaceId, w7Revision } = await stopped();
+  const root = dirname(dirname(workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision)));
+  await stop();
+  writeFileSync(root, 'preserve', { flag: 'wx' });
+  await expect(recoverRestoringWorkspaces(dataRoot)).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+  expect(registryState(dataRoot, workspaceId)).toEqual({
+    lifecycle_state: 'restoring',
+    revision: w7Revision,
+  });
+  expect(readFileSync(root, 'utf8')).toBe('preserve');
+});
+
+it('A-FLT-68: boot still inspects an orphan slot without a restoring row', async () => {
+  const { dataRoot, workspaceId } = await fixture();
+  await stop();
+  const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, 1);
+  mkdirSync(join(slot, 'candidate'), { recursive: true });
+  const marker = join(slot, 'candidate', 'keep');
+  writeFileSync(marker, 'preserve');
+  const before = registryState(dataRoot, workspaceId);
+  await recoverRestoringWorkspaces(dataRoot);
+  expect(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toMatchObject({
+    check: 'recovery',
+    cause: expect.any(Error),
+  });
+  expect(registryState(dataRoot, workspaceId)).toEqual(before);
+  expect(readFileSync(marker, 'utf8')).toBe('preserve');
+});
+
+it('A-FLT-68: an unidentifiable restore owner stops boot before a sibling reversal', async () => {
+  const { dataRoot, workspaceId, w7Revision } = await stopped();
+  await stop();
+  const root = dirname(dirname(workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision)));
+  const marker = join(root, 'unattributed', 'keep');
+  mkdirSync(dirname(marker), { recursive: true });
+  writeFileSync(marker, 'preserve');
+  await expect(recoverRestoringWorkspaces(dataRoot)).rejects.toMatchObject({
+    code: 'recovery_required',
+  });
+  expect(registryState(dataRoot, workspaceId)).toEqual({
+    lifecycle_state: 'restoring',
+    revision: w7Revision,
+  });
+  expect(readFileSync(marker, 'utf8')).toBe('preserve');
+});
+
+/** Compare bytes without putting file contents or original payloads in assertion output. */
+function restoreTreeState(root: string) {
+  if (!existsSync(root)) return null;
+  const entries = readdirSync(root, { recursive: true, encoding: 'utf8' });
+  return ['', ...entries.sort()].map((relative) => {
+    const path = join(root, relative);
+    const stat = lstatSync(path);
+    return {
+      relative,
+      inode: stat.ino,
+      mode: stat.mode,
+      digest: stat.isFile() ? createHash('sha256').update(readFileSync(path)).digest('hex') : null,
+    };
+  });
+}
+
+function restoreOriginals(dataRoot: string, workspaceId: string) {
+  return stored(coreDbPath(dataRoot), (db) =>
+    sha256CanonicalJson(
+      db
+        .prepare(
+          `SELECT * FROM lifecycle_original_commits WHERE object_name='Workspace'
+      AND json_extract(intent_json, '$.subjectId')=? ORDER BY original_key`
+        )
+        .all(workspaceId)
+    )
+  );
+}
+
+it.each(
+  (['W7', 'W1', 'W2', 'W1 with preparation'] as const).flatMap((scenario) =>
+    (['before', 'after', 'absent'] as const).map((orphan) => ({ scenario, orphan }))
+  )
+)(
+  'A-FLT-64, A-FLT-68: boot checks all revisions before changing $scenario (orphan $orphan)',
+  async ({ scenario, orphan }) => {
+    const prepare = scenario === 'W1 with preparation';
+    const edge = prepare ? 'W1' : scenario;
+    const a = await stopped();
+    const { dataRoot, identity, workspaceId, w7Revision, selector } = a;
+    const b = await stopped(workspaceFixture(dataRoot, identity.caller.userId));
+    const files = await import('./file-worker-client.js');
+    const request = { ...identity, ...selector, requestId: randomUUID() };
+    if (edge === 'W1') {
+      // Stop retirement after publication, leaving the true predecessor in place.
+      const retire = files.fileWorkerRetireWorkspaceRestoreSlot;
+      const spy = vi
+        .spyOn(files, 'fileWorkerRetireWorkspaceRestoreSlot')
+        .mockImplementation((input, signal) =>
+          input.victim === 'predecessor' ? Promise.resolve() : retire(input, signal)
+        );
+      try {
+        await finishWorkspaceRestoreAttempt(dataRoot, request);
+      } finally {
+        spy.mockRestore();
+      }
+    } else {
+      const spy = vi
+        .spyOn(files, 'fileWorkerSwapWorkspaceRestoreRoots')
+        .mockRejectedValueOnce(
+          new files.FileWorkerError('recovery_required', 'Stop after staging.')
+        );
+      try {
+        await expect(finishWorkspaceRestoreAttempt(dataRoot, request)).rejects.toThrow(
+          'Stop after staging.'
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      if (edge === 'W2') {
+        const retire = vi
+          .spyOn(files, 'fileWorkerRetireWorkspaceRestoreSlot')
+          .mockResolvedValueOnce(undefined);
+        try {
+          await abandonWorkspaceRestoreAttempt(dataRoot, { ...request, requestId: randomUUID() });
+        } finally {
+          retire.mockRestore();
+        }
+      }
+    }
+    await stop();
+    const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+    const victim = join(slot, edge === 'W1' ? 'predecessor' : 'candidate');
+    expect(readdirSync(victim).length).toBeGreaterThan(0);
+    const live = workspaceLiveDir(dataRoot, workspaceId);
+    const marker = join(
+      workspaceRestoreSlotDir(dataRoot, workspaceId, orphan === 'before' ? 1 : w7Revision + 1),
+      'candidate',
+      'keep'
+    );
+    if (orphan !== 'absent') {
+      mkdirSync(dirname(marker), { recursive: true });
+      writeFileSync(marker, 'preserve');
+      expect(readdirSync(dirname(slot)).sort().indexOf(String(w7Revision))).toBe(
+        orphan === 'before' ? 1 : 0
+      );
+    }
+    const observe = () => ({
+      registry: registryState(dataRoot, workspaceId),
+      originals: restoreOriginals(dataRoot, workspaceId),
+      live: restoreTreeState(live),
+      slots: restoreTreeState(dirname(slot)),
+    });
+    const before = observe();
+    expect(before.registry).toEqual({
+      lifecycle_state: edge === 'W7' ? 'restoring' : edge === 'W1' ? 'active' : 'archived',
+      revision: edge === 'W7' ? w7Revision : w7Revision + 1,
+    });
+    if (prepare) {
+      await prepareDatabases(dataRoot, {
+        freshInitialization: true,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
+      expect(isScopeAdmitted(dataRoot, 'workspace', b.workspaceId)).toBe(true);
+      if (orphan === 'absent') {
+        expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+      } else {
+        expect.soft(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toMatchObject({
+          check: 'recovery',
+          cause: expect.anything(),
+        });
+        expect.soft(observe()).toEqual(before);
+      }
+    }
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(registryState(dataRoot, b.workspaceId)).toEqual({
+      lifecycle_state: 'archived',
+      revision: b.w7Revision + 1,
+    });
+    expect(isScopeAdmitted(dataRoot, 'workspace', b.workspaceId)).toBe(true);
+    if (orphan === 'absent') {
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+      expect(existsSync(victim)).toBe(false);
+      expect(registryState(dataRoot, workspaceId)).toEqual({
+        lifecycle_state: edge === 'W1' ? 'active' : 'archived',
+        revision: w7Revision + 1,
+      });
+    } else {
+      expect(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toMatchObject({
+        check: 'recovery',
+        cause: expect.anything(),
+      });
+      const readiness = withScopeAdmissionReadiness(
+        computeBootReadinessSnapshot({ bootId: createBootId() }),
+        dataRoot
+      );
+      expect(readiness.acceptingProductWork).toBe(true);
+      expect(readiness.subsystems.storage.reasons).toMatchObject([
+        { blocks: [`workspace:${workspaceId}`] },
+      ]);
+      expect(readFileSync(marker, 'utf8')).toBe('preserve');
+      const after = observe();
+      expect.soft(after.registry).toEqual(before.registry);
+      expect.soft(after.originals).toBe(before.originals);
+      expect.soft(after.live).toEqual(before.live);
+      expect.soft(after.slots).toEqual(before.slots);
+    }
+  }
+);
+
+it.each(['W1', 'W2'])(
+  'A-FLT-68: a previous %s leftover permits the next genuine reversal',
+  async (edge) => {
+    const fx = await fixture();
+    const { dataRoot, workspaceId, identity, selector, w7Revision } = await stopped(
+      Promise.resolve(fx)
+    );
+    const input = { ...identity, ...selector, requestId: randomUUID() };
+    if (edge === 'W1') {
+      await finishWorkspaceRestoreAttempt(dataRoot, input);
+      await fx.archive();
+    } else {
+      await abandonWorkspaceRestoreAttempt(dataRoot, input);
+    }
+    const next = await startRestore(fx);
+    expect(next.w7Revision).toBeGreaterThan(w7Revision);
+    await stop();
+    const victim = join(
+      workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision),
+      edge === 'W1' ? 'predecessor' : 'candidate'
+    );
+    mkdirSync(victim, { recursive: true });
+    writeFileSync(join(victim, 'previous'), 'previous');
+    await recoverRestoringWorkspaces(dataRoot);
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+    expect(registryState(dataRoot, workspaceId)).toEqual({
+      lifecycle_state: 'archived',
+      revision: next.w7Revision + 1,
+    });
+    expect(existsSync(victim)).toBe(false);
+  }
+);
+
+it.each(['finish', 'abandon'] as const)(
+  'A-FLT-64: a different orphan prevents manual %s before binding',
+  async (action) => {
+    const { dataRoot, workspaceId, identity, w7Revision, selector } = await stopped();
+    const marker = join(
+      workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision + 1),
+      'candidate',
+      'keep'
+    );
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, 'preserve');
+    const before = restoreOriginals(dataRoot, workspaceId);
+    const decide =
+      action === 'finish' ? finishWorkspaceRestoreAttempt : abandonWorkspaceRestoreAttempt;
+    await expect
+      .soft(decide(dataRoot, { ...identity, ...selector, requestId: randomUUID() }))
+      .rejects.toMatchObject({
+        status: 409,
+        code: 'recovery_required',
+      });
+    expect.soft(recoveryBindings(dataRoot)).toHaveLength(0);
+    expect
+      .soft(registryState(dataRoot, workspaceId))
+      .toEqual({ lifecycle_state: 'restoring', revision: w7Revision });
+    expect.soft(restoreOriginals(dataRoot, workspaceId)).toBe(before);
+    expect(readFileSync(marker, 'utf8')).toBe('preserve');
+  }
+);
+
+// A-FLT-64. A read-only SQLite query can create sidecars, and a freeze can checkpoint them.
+it.each(['inspect', 'finish', 'abandon', 'intact'] as const)(
+  'A-FLT-64: preserve the stopped Workspace WAL on damaged slot refusal (%s)',
+  async (action) => {
+    const { dataRoot, workspaceId, identity, selector, w7Revision } = await stopped();
+    await stop();
+    const live = workspaceLiveDir(dataRoot, workspaceId);
+    const dbPath = workspaceGenerationPath(live, workspaceId, 1);
+    const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+    const wal = dbPath + '-wal';
+    const shm = dbPath + '-shm';
+    // Like workspace-freeze.test.ts, preserve the committed WAL across a clean fixture close.
+    const cold = stored(dbPath, (db) => {
+      expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+      if (action === 'inspect') return null;
+      const version = db.pragma('user_version', { simple: true });
+      db.pragma(`user_version = ${version}`);
+      return { base: readFileSync(dbPath), log: readFileSync(wal) };
+    });
+    if (cold) {
+      expect(cold.log.length).toBeGreaterThan(32);
+      writeFileSync(dbPath, cold.base);
+      writeFileSync(wal, cold.log);
+    }
+    if (action !== 'intact') {
+      mkdirSync(dirname(slot), { recursive: true });
+      writeFileSync(slot, 'preserve');
+      await recoverRestoringWorkspaces(dataRoot);
+      expect(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)?.check).toBe('recovery');
+    }
+    const snapshot = () => ({
+      live: restoreTreeState(live),
+      slots: restoreTreeState(dirname(slot)),
+    });
+    expect(existsSync(wal)).toBe(action !== 'inspect');
+    expect(existsSync(shm)).toBe(false);
+    const before = snapshot();
+    const requestId = randomUUID();
+    const input = { ...identity, ...selector, requestId };
+    if (action === 'intact') {
+      await expect(abandonWorkspaceRestoreAttempt(dataRoot, input)).resolves.toMatchObject({
+        abandonedBy: { requestId },
+      });
+      expect(existsSync(wal)).toBe(false);
+      expect(existsSync(shm)).toBe(false);
+      expect(registryState(dataRoot, workspaceId)).toEqual({
+        lifecycle_state: 'archived',
+        revision: w7Revision + 1,
+      });
+      return;
+    }
+    if (action === 'inspect') {
+      await expect(
+        inspectWorkspaceRestoreAttempt(dataRoot, { ...identity, selector })
+      ).resolves.toMatchObject({
+        attempt: selector,
+        outcome: { kind: 'stopped', hasCandidateStage: null, hasPredecessorStage: null },
+      });
+      expect.soft(snapshot()).toEqual(before);
+      const holds = await inspectWorkspaceCurrentHolds(dataRoot, identity);
+      expect.soft(snapshot()).toEqual(before);
+      expect(holds).toMatchObject({
+        workspaceId,
+        scopeAdmitted: false,
+        unreadableState: expect.arrayContaining(['Restore slot contents']),
+      });
+    } else {
+      const act =
+        action === 'finish' ? finishWorkspaceRestoreAttempt : abandonWorkspaceRestoreAttempt;
+      await expect(act(dataRoot, input)).rejects.toMatchObject({
+        status: 409,
+        code: 'recovery_required',
+      });
+      expect.soft(snapshot()).toEqual(before);
+    }
+    expect(recoveryBindings(dataRoot)).toEqual([]);
+    expect(registryState(dataRoot, workspaceId)).toEqual({
+      lifecycle_state: 'restoring',
+      revision: w7Revision,
+    });
+  }
+);
+
+// A-FLT-64/68, A-STO-37. Keep the real W1 predecessor, without a prior recovery binding.
+async function publishedWithPredecessor() {
+  const files = await import('./file-worker-client.js');
+  const retire = files.fileWorkerRetireWorkspaceRestoreSlot;
+  const spy = vi
+    .spyOn(files, 'fileWorkerRetireWorkspaceRestoreSlot')
+    .mockImplementation((input, signal) =>
+      input.victim === 'predecessor' ? Promise.resolve() : retire(input, signal)
+    );
+  try {
+    return await published();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+it.each(['finish', 'abandon', 'repair', 'intact'] as const)(
+  'A-FLT-64, A-PRT-104: selected W1 predecessor and cold WAL with a kept copy (%s)',
+  async (action) => {
+    const { dataRoot, workspaceId, identity, command, done, core } =
+      await publishedWithPredecessor();
+    const { w7Revision, restoreOriginalKey } = done.attemptKey;
+    const selector = { w7Revision, restoreOriginalKey };
+    expect(done.attempt.outcome).toMatchObject({
+      kind: 'completed',
+      toGeneration: 2,
+      toRevision: w7Revision + 1,
+    });
+    const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+    const predecessor = join(slot, 'predecessor');
+    expect(readdirSync(slot)).toEqual(['predecessor']);
+    expect(readdirSync(predecessor).length).toBeGreaterThan(0);
+    const keptId = done.attempt.predecessor.preservationBackupId;
+    expect(keptId).toBeTruthy();
+    const kept = join(workspaceBackupDir(dataRoot, workspaceId, keptId!), 'db', 'workspace.sqlite');
+    const aside = join(dataRoot, 'aside.sqlite');
+    expect(lstatSync(kept).isFile()).toBe(true);
+    const live = workspaceLiveDir(dataRoot, workspaceId);
+    const database = workspaceGenerationPath(live, workspaceId, 2);
+    const wal = `${database}-wal`;
+    const shm = `${database}-shm`;
+    const cold = stored(database, (db) => {
+      expect(db.pragma('journal_mode = WAL', { simple: true })).toBe('wal');
+      const version = db.pragma('user_version', { simple: true });
+      db.pragma(`user_version = ${version}`);
+      return { main: readFileSync(database), log: readFileSync(wal) };
+    });
+    // A complete last frame with a nonzero database size marks a committed transaction.
+    const frameSize = 24 + cold.log.readUInt32BE(8);
+    expect(cold.log.length).toBeGreaterThanOrEqual(32 + frameSize);
+    expect((cold.log.length - 32) % frameSize).toBe(0);
+    expect(cold.log.readUInt32BE(cold.log.length - frameSize + 4)).toBeGreaterThan(0);
+    writeFileSync(database, cold.main);
+    writeFileSync(wal, cold.log);
+    if (action !== 'intact') renameSync(kept, aside);
+    expect(existsSync(kept)).toBe(action === 'intact');
+    const observe = () => ({
+      live: restoreTreeState(live),
+      slots: restoreTreeState(dirname(slot)),
+      originals: restoreOriginals(dataRoot, workspaceId),
+      registry: stored(core, (db) =>
+        sha256CanonicalJson(
+          db.prepare('SELECT * FROM workspace_registry WHERE workspace_id=?').get(workspaceId)
+        )
+      ),
+      bindings: recoveryBindings(dataRoot).length,
+    });
+    const beforeBoot = observe();
+    expect(beforeBoot.bindings).toBe(0);
+    expect(registryState(dataRoot, workspaceId)).toEqual({
+      lifecycle_state: 'active',
+      revision: w7Revision + 1,
+    });
+    await recoverRestoringWorkspaces(dataRoot);
+    const inspect = () =>
+      inspectWorkspaceRecovery(dataRoot, {
+        ...identity,
+        selection: { kind: 'admission', requestId: command.requestId },
+        w7Revision,
+      });
+    if (action === 'intact') {
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+      expect(existsSync(predecessor)).toBe(false);
+    } else {
+      expect(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toMatchObject({
+        check: 'recovery',
+        cause: expect.anything(),
+      });
+      expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
+      expect(await inspect()).toMatchObject({ disposition: 'quarantined', nextAction: 'inspect' });
+      const before = observe();
+      expect(before).toEqual(beforeBoot);
+      expect(readFileSync(database).equals(cold.main)).toBe(true);
+      expect(readFileSync(wal).equals(cold.log)).toBe(true);
+      expect(existsSync(shm)).toBe(false);
+      expect(existsSync(kept)).toBe(false);
+      if (action !== 'repair') {
+        const act =
+          action === 'finish' ? finishWorkspaceRestoreAttempt : abandonWorkspaceRestoreAttempt;
+        const input = { ...identity, ...selector, requestId: randomUUID() };
+        const result = await act(dataRoot, input).then(
+          () => null,
+          (error: unknown) => error
+        );
+        // Take both snapshots before any further inspection, repair or successful retry.
+        const after = observe();
+        expect.soft(result).toMatchObject({ status: 409 });
+        expect.soft(after.live).toEqual(before.live);
+        expect.soft(readFileSync(database).equals(cold.main)).toBe(true);
+        expect.soft(existsSync(wal) && readFileSync(wal).equals(cold.log)).toBe(true);
+        expect.soft(existsSync(shm)).toBe(false);
+        expect.soft(after.slots).toEqual(before.slots);
+        expect.soft(after.originals).toBe(before.originals);
+        expect.soft(after.registry).toBe(before.registry);
+        expect.soft(after.bindings).toBe(0);
+        expect.soft(existsSync(kept)).toBe(false);
+        expect.soft(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
+      }
+      renameSync(aside, kept);
+      expect(await inspect()).toMatchObject({ nextAction: 'finish' });
+    }
+    const requestId = randomUUID();
+    const finished = await finishWorkspaceRestoreAttempt(dataRoot, {
+      ...identity,
+      ...selector,
+      requestId,
+    });
+    expect(finished.report.disposition).toBe('restored');
+    expect(finished.finishedBy.requestId).toBe(requestId);
+    expect(finished.attemptKey).toMatchObject(selector);
+    expect(existsSync(slot)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+    expect(restoreOriginals(dataRoot, workspaceId)).toBe(beforeBoot.originals);
+    expect(restoreTreeState(live)).not.toBeNull();
+    expect(recoveryBindings(dataRoot)).toContainEqual({
+      request_id: requestId,
+      response_id: restoreOriginalKey,
+    });
+  }
+);

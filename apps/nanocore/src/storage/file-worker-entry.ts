@@ -156,6 +156,7 @@ import {
   inspectAndReverseWorkspaceRestoreSync,
   listWorkspaceRestoreSlotsSync,
   retireWorkspaceRestoreSlot,
+  scanWorkspaceRestoreSlotsSync,
   stageWorkspaceRestoreTreeAsync,
   swapWorkspaceRestoreRootsSync,
   verifyPlacedWorkspaceRestore,
@@ -1951,6 +1952,10 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
     case 'retire-workspace-restore-slot': {
       await retireWorkspaceRestoreSlot(request);
       return { ok: true };
+    }
+
+    case 'scan-workspace-restore-slots': {
+      return scanWorkspaceRestoreSlotsSync(request.dataRoot);
     }
 
     case 'list-workspace-restore-slots': {
