@@ -240,6 +240,136 @@ function vaultKeyProviderText(id: string, displayName: string, secretRef: string
   );
 }
 
+/**
+ * Shared targeted SQLite damage helper for `config_revisions.document_digest` on one selected head
+ * revision. Drops/restores immutability triggers around the exact selected-row update and proves
+ * `changes === 1` plus persisted digest and head identity before calling production owners.
+ */
+function tamperConfigRevisionDigest(
+  dataRoot: string,
+  key: ConfigEntityKey,
+  revisionId: string,
+  newDigest: string
+): { readonly previousDigest: string; readonly persistedDigest: string } {
+  const db = new Database(coreDbPath(dataRoot));
+  try {
+    const headRow = db
+      .prepare(
+        `SELECT revision_id FROM config_heads
+         WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`
+      )
+      .get(key.scopeKind, key.ownerId, key.kind, key.instanceId) as
+      | { readonly revision_id: string }
+      | undefined;
+    expect(headRow?.revision_id).toBe(revisionId);
+    const beforeRow = db
+      .prepare(
+        `SELECT document_digest FROM config_revisions
+         WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`
+      )
+      .get(key.scopeKind, key.ownerId, key.kind, key.instanceId, revisionId) as
+      | { readonly document_digest: string }
+      | undefined;
+    expect(beforeRow?.document_digest).toBeTruthy();
+
+    const updateTriggers = db
+      .prepare(
+        `SELECT name, sql FROM sqlite_master
+         WHERE type = 'trigger' AND tbl_name = 'config_revisions' AND sql IS NOT NULL`
+      )
+      .all() as { readonly name: string; readonly sql: string }[];
+    for (const trigger of updateTriggers) {
+      db.exec(`DROP TRIGGER "${trigger.name}"`);
+    }
+    try {
+      const updated = db
+        .prepare(
+          `UPDATE config_revisions
+           SET document_digest = ?
+           WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`
+        )
+        .run(newDigest, key.scopeKind, key.ownerId, key.kind, key.instanceId, revisionId);
+      expect(updated.changes).toBe(1);
+    } finally {
+      for (const trigger of updateTriggers) {
+        db.exec(trigger.sql);
+      }
+    }
+
+    const afterRow = db
+      .prepare(
+        `SELECT document_digest FROM config_revisions
+         WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`
+      )
+      .get(key.scopeKind, key.ownerId, key.kind, key.instanceId, revisionId) as
+      | { readonly document_digest: string }
+      | undefined;
+    expect(afterRow?.document_digest).toBe(newDigest);
+    expect(afterRow?.document_digest).not.toBe(beforeRow!.document_digest);
+    return {
+      previousDigest: beforeRow!.document_digest,
+      persistedDigest: afterRow!.document_digest,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Shared targeted SQLite damage helper that rewrites `config_provider_bodies.provider_id` on one
+ * selected revision to a mismatched ID AND updates `config_revisions.document_digest` to the exact
+ * matching recomputed digest so digest verification passes and body-identity refusal is proved
+ * independently.
+ */
+function tamperProviderBodyIdWithMatchingDigest(
+  dataRoot: string,
+  key: ConfigEntityKey,
+  revisionId: string,
+  wrongProviderId: string,
+  displayName: string,
+  secretRef: string
+): { readonly matchingDigest: string } {
+  const wrongDoc = providerKindDescriptor.parseDocument(
+    JSON.parse(vaultKeyProviderText(wrongProviderId, displayName, secretRef)),
+    { ...key, instanceId: wrongProviderId }
+  ).document;
+  const matchingDigest = providerKindDescriptor.computeDocumentDigest(wrongDoc);
+
+  const db = new Database(coreDbPath(dataRoot));
+  try {
+    const bodyUpdate = db
+      .prepare(
+        `UPDATE config_provider_bodies
+         SET provider_id = ?
+         WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`
+      )
+      .run(wrongProviderId, key.scopeKind, key.ownerId, key.kind, key.instanceId, revisionId);
+    expect(bodyUpdate.changes).toBe(1);
+  } finally {
+    db.close();
+  }
+
+  const { persistedDigest } = tamperConfigRevisionDigest(dataRoot, key, revisionId, matchingDigest);
+
+  const verifyDb = new Database(coreDbPath(dataRoot), { readonly: true });
+  try {
+    const storedBody = verifyDb
+      .prepare(
+        `SELECT provider_id FROM config_provider_bodies
+         WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`
+      )
+      .get(key.scopeKind, key.ownerId, key.kind, key.instanceId, revisionId) as
+      | { readonly provider_id: string }
+      | undefined;
+    expect(storedBody?.provider_id).toBe(wrongProviderId);
+    expect(storedBody?.provider_id).not.toBe(key.instanceId);
+    expect(persistedDigest).toBe(matchingDigest);
+  } finally {
+    verifyDb.close();
+  }
+  return { matchingDigest };
+}
+
 describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => {
   it('accepts exact non-secret active, revoked, and absent bindings and refuses unknown or secret fields', () => {
     const refId = allocateEntityId('vault');
@@ -1167,46 +1297,14 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       requestId: randomUUID(),
       targetGeneration: badIdInit.targetGeneration,
     });
-    const badIdDoc = providerKindDescriptor.parseDocument(
-      JSON.parse(vaultKeyProviderText('prov_other_id', 'Bad ID Provider', thirdKey.secretRef)),
-      { ...badIdKey, instanceId: 'prov_other_id' }
-    ).document;
-    const badIdMatchingDigest = providerKindDescriptor.computeDocumentDigest(badIdDoc);
-    const tamperConfigRevisionDigest = (
-      db: Database.Database,
-      revisionId: string,
-      newDigest: string
-    ): void => {
-      const updateTriggers = db
-        .prepare(
-          `SELECT name, sql FROM sqlite_master
-           WHERE type = 'trigger' AND tbl_name = 'config_revisions' AND sql IS NOT NULL`
-        )
-        .all() as { readonly name: string; readonly sql: string }[];
-      for (const trigger of updateTriggers) {
-        db.exec(`DROP TRIGGER "${trigger.name}"`);
-      }
-      try {
-        db.prepare(`UPDATE config_revisions SET document_digest = ? WHERE revision_id = ?`).run(
-          newDigest,
-          revisionId
-        );
-      } finally {
-        for (const trigger of updateTriggers) {
-          db.exec(trigger.sql);
-        }
-      }
-    };
-
-    const tamperIdDb = new Database(coreDbPath(boot.dataRoot));
-    try {
-      tamperIdDb
-        .prepare(`UPDATE config_provider_bodies SET provider_id = ? WHERE revision_id = ?`)
-        .run('prov_other_id', badIdRev.revisionId);
-      tamperConfigRevisionDigest(tamperIdDb, badIdRev.revisionId, badIdMatchingDigest);
-    } finally {
-      tamperIdDb.close();
-    }
+    tamperProviderBodyIdWithMatchingDigest(
+      boot.dataRoot,
+      badIdKey,
+      badIdRev.revisionId,
+      'prov_other_id',
+      'Bad ID Provider',
+      thirdKey.secretRef
+    );
 
     await expect(
       boot.client.operations['vault.provider-api-key-set']({
@@ -1269,15 +1367,28 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       requestId: randomUUID(),
       targetGeneration: badDigestInit.targetGeneration,
     });
-    const tamperDigestDb = new Database(coreDbPath(boot.dataRoot));
+    const intentionalBadDigest =
+      'sha256:0000000000000000000000000000000000000000000000000000000000000000';
+    tamperConfigRevisionDigest(
+      boot.dataRoot,
+      badDigestKey,
+      badDigestRev.revisionId,
+      intentionalBadDigest
+    );
+    const verifyDigestOnlyDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
     try {
-      tamperConfigRevisionDigest(
-        tamperDigestDb,
-        badDigestRev.revisionId,
-        'sha256:0000000000000000000000000000000000000000000000000000000000000000'
-      );
+      const intactBody = verifyDigestOnlyDb
+        .prepare(
+          `SELECT provider_id FROM config_provider_bodies
+           WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'provider'
+             AND instance_id = ? AND revision_id = ?`
+        )
+        .get('prov_bad_digest', badDigestRev.revisionId) as
+        | { readonly provider_id: string }
+        | undefined;
+      expect(intactBody?.provider_id).toBe('prov_bad_digest');
     } finally {
-      tamperDigestDb.close();
+      verifyDigestOnlyDb.close();
     }
 
     await expect(
@@ -1433,56 +1544,19 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       intactKey.secretRef
     );
 
-    const tamperBodyIdWithMatchingDigest = (
-      key: ConfigEntityKey,
-      revisionId: string,
-      displayName: string,
-      secretRef: string
-    ): void => {
-      const wrongDoc = providerKindDescriptor.parseDocument(
-        JSON.parse(vaultKeyProviderText('prov_other_id', displayName, secretRef)),
-        { ...key, instanceId: 'prov_other_id' }
-      ).document;
-      const matchingDigest = providerKindDescriptor.computeDocumentDigest(wrongDoc);
-      const db = new Database(coreDbPath(boot.dataRoot));
-      try {
-        db.prepare(`UPDATE config_provider_bodies SET provider_id = ? WHERE revision_id = ?`).run(
-          'prov_other_id',
-          revisionId
-        );
-        const triggers = db
-          .prepare(
-            `SELECT name, sql FROM sqlite_master
-             WHERE type = 'trigger' AND tbl_name = 'config_revisions' AND sql IS NOT NULL`
-          )
-          .all() as { readonly name: string; readonly sql: string }[];
-        for (const trigger of triggers) {
-          db.exec(`DROP TRIGGER "${trigger.name}"`);
-        }
-        try {
-          db.prepare(`UPDATE config_revisions SET document_digest = ? WHERE revision_id = ?`).run(
-            matchingDigest,
-            revisionId
-          );
-        } finally {
-          for (const trigger of triggers) {
-            db.exec(trigger.sql);
-          }
-        }
-      } finally {
-        db.close();
-      }
-    };
-
-    tamperBodyIdWithMatchingDigest(
+    tamperProviderBodyIdWithMatchingDigest(
+      boot.dataRoot,
       readDamagedProviderKey,
       readDamaged.created.revisionId,
+      'prov_other_id',
       'Bad ID Read Provider',
       readDamagedKey.secretRef
     );
-    tamperBodyIdWithMatchingDigest(
+    tamperProviderBodyIdWithMatchingDigest(
+      boot.dataRoot,
       removeDamagedProviderKey,
       removeDamaged.created.revisionId,
+      'prov_other_id',
       'Bad ID Remove Provider',
       removeDamagedKey.secretRef
     );
