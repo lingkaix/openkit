@@ -2231,6 +2231,11 @@ describe('Supply storage and composition contract', () => {
         command: srvUpdateCmd,
       })
     ).toMatchObject({ replayed: true, value: { revision: 2 } });
+    const serverAfterReplay = await readServerCatalogOffMain(fixture.dataRoot, callerA);
+    expect(serverAfterReplay.revision).toBe(5);
+    expect(
+      serverAfterReplay.mcp.entries.find((item) => item.id === 'srv-bind-check')?.availability
+    ).toBe('removed');
 
     // 2. Workspace scope: same SQLite binding-revision and live progression replay controls on catalog.mcp-binding.
     const createdWs = await runAs(fixture, adminA, (ctx) =>
