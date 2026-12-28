@@ -59,6 +59,7 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 - `docs/audits/20261116-doc_final_closeout.md` — DOC-FINAL Closeout
 - `docs/audits/20261129-resource_release_inventory.md` — NanoCore Resource Release Inventory
+- `docs/audits/20261228-verification_calibration.md` — Verification Calibration Observations
 
 ## Platform References
 
@@ -67,11 +68,13 @@ Decision records are not indexed. Owners link them; list `docs/decisions/` to se
 
 ## User Manuals
 
+- `docs/manual/team-member-guide.en.md` — Accepted — This guide shows a new team member how to sign in to an existing OpenKit server, join a Workspace, start a first chat, Task, or Goal, connect personal…
 - `skills/openkit-ops/references/channel-program.en.md` — Accepted — OpenKit exchanges messages with people through channels.
 - `skills/openkit-ops/references/getting-started.en.md` — Accepted — This procedure requires an authorized, supported host, persistent storage and a selected release or source revision.
 - `skills/openkit-ops/references/nanocore-data-root-config.en.md` — Accepted — This manual describes the authored JSONC configuration loaded by NanoCore from `OPENKITDATAROOT`.
 - `skills/openkit-ops/references/nanocore-deployment-modes.en.md` — Accepted — This manual explains the two supported NanoCore product modes and their shared NanoHost worker-runtime boundary.
 - `skills/openkit-ops/references/nanocore-operations.en.md` — Accepted — In Web, open Settings → Administration → Server operations to inspect current server health, boot subsystem and Policy reasons, process memory, Telemetry…
+- `skills/openkit-ops/references/outside-systems.en.md` — Accepted — Use this reference to author a proposed HTTP-OpenAPI outside system definition from vendor documentation without contacting the system, and to review, turn…
 - `skills/openkit-ops/references/sandbox-container-tests.en.md` — Accepted — A Worker Agent sandbox carries the OpenKit worker baseline and can provision a declared toolchain through mise, and that sandbox cannot start a container of…
 - `skills/openkit-ops/references/using-openkit.en.md` — Accepted — Use Web for ordinary conversation, delegated work, human decisions and outputs.
 

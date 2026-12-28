@@ -318,6 +318,47 @@ export interface UsageRecordRow {
   turnId: string | null;
 }
 
+/** Whitelisted typed Action link attached only to surviving Workspace audit rows. */
+export interface AuditActionLinkDisplay {
+  eventId: string;
+  requestId: string;
+  operation: 'action.read' | 'action.call';
+  threadId: string | null;
+  turnId: string | null;
+  actor: Pick<ActorRef, 'kind' | 'id'>;
+  representedPerson: string;
+  pin?: {
+    keyOrigin: 'connector' | 'app' | 'mcp';
+    entryId: string;
+    actionId: string;
+    version: string;
+    bindingRevision: number;
+  };
+  targetKeys?: readonly string[];
+  gate?: {
+    approvalRequestId: string;
+    state: string;
+    resolution: 'granted' | 'denied' | null;
+    ending: string | null;
+    disposition: string | null;
+    answer?: {
+      eventId: string;
+      actor: Pick<ActorRef, 'kind' | 'id'>;
+    };
+  };
+  call?: {
+    capabilityCallId: string;
+    admitEventId: string;
+    finishEventId?: string;
+    status: string;
+    errorCode: string | null;
+    resultOmittedReason?: 'result_too_large';
+    destinationObservation?: 'http-202-accepted';
+    destinationObservationUnavailable?: true;
+  };
+  incomplete?: 'missing' | 'ambiguous' | 'unavailable';
+}
+
 /** Whitelisted audit metadata shared by the separate Workspace and server surfaces. */
 export interface AuditEventDisplayRow {
   id: string;
@@ -334,6 +375,9 @@ export interface AuditEventDisplayRow {
   threadId: string | null;
   turnId: string | null;
   requestId: string | null;
+  capabilityCallId?: string | null;
+  /** Typed Workspace-only Action link from `audit.workspace-list.actionLinks`; never attached to Server events. */
+  actionLink?: AuditActionLinkDisplay;
   /** occurredAt when recorded, otherwise createdAt; omitted when neither was supplied. */
   recordedAt?: string;
 }
@@ -513,7 +557,7 @@ export function projectUsageAndAudit(
       threadId: recordedId(record.threadId),
       turnId: recordedId(record.turnId),
     })),
-    ...projectAuditAndDecisions(audit, decisions),
+    ...projectAuditAndDecisions(audit, decisions, audit.actionLinks),
   };
 }
 
@@ -553,6 +597,7 @@ function recordedId(value: unknown): string | null {
  * Whitelists and redacts recorded audit identity, lineage and decision metadata before query caching.
  * @param audit Server or Workspace audit response.
  * @param decisions Server or Workspace permission response.
+ * @param actionLinks Typed Workspace-only Action links from `audit.workspace-list`, omitted for Server audit.
  * @returns Only fields displayed by the read-only evidence rows.
  */
 function projectAuditAndDecisions(
@@ -564,32 +609,40 @@ function projectAuditAndDecisions(
       result: string;
       createdAt?: string;
     }[];
-  }
+  },
+  actionLinks?: Awaited<ReturnType<CoreClient['operations']['audit.workspace-list']>>['actionLinks']
 ): Pick<UsageAndAuditProjection, 'auditEvents' | 'permissionDecisions'> {
+  const survivingEventIds = new Set(audit.auditEvents.map((event) => event.id));
+  const actionLinksByEventId = projectActionLinks(actionLinks, survivingEventIds);
   return {
-    auditEvents: audit.auditEvents.map((event) => ({
-      id: projectSafeValue(event.id) as string,
-      category: projectSafeValue(event.category) as string,
-      action: projectSafeValue(event.action) as string,
-      outcome: projectSafeValue(event.outcome) as string,
-      summary: projectSafeValue(event.summary) as string,
-      actor: event.actor
-        ? { kind: event.actor.kind, id: projectSafeValue(event.actor.id) as string }
-        : null,
-      ...(event.delegatedBy && event.delegatedBy.length > 0
-        ? {
-            delegatedBy: event.delegatedBy.map((entry) => ({
-              kind: entry.kind,
-              id: projectSafeValue(entry.id) as string,
-            })),
-          }
-        : {}),
-      workspaceId: projectSafeValue(event.workspaceId ?? null) as string | null,
-      threadId: projectSafeValue(event.threadId ?? null) as string | null,
-      turnId: projectSafeValue(event.turnId ?? null) as string | null,
-      requestId: projectSafeValue(event.requestId ?? null) as string | null,
-      recordedAt: recordedInstant(event.occurredAt) ?? recordedInstant(event.createdAt),
-    })),
+    auditEvents: audit.auditEvents.map((event) => {
+      const actionLink = event.workspaceId ? actionLinksByEventId.get(event.id) : undefined;
+      return {
+        id: projectSafeValue(event.id) as string,
+        category: projectSafeValue(event.category) as string,
+        action: projectSafeValue(event.action) as string,
+        outcome: projectSafeValue(event.outcome) as string,
+        summary: projectSafeValue(event.summary) as string,
+        actor: event.actor
+          ? { kind: event.actor.kind, id: projectSafeValue(event.actor.id) as string }
+          : null,
+        ...(event.delegatedBy && event.delegatedBy.length > 0
+          ? {
+              delegatedBy: event.delegatedBy.map((entry) => ({
+                kind: entry.kind,
+                id: projectSafeValue(entry.id) as string,
+              })),
+            }
+          : {}),
+        workspaceId: projectSafeValue(event.workspaceId ?? null) as string | null,
+        threadId: projectSafeValue(event.threadId ?? null) as string | null,
+        turnId: projectSafeValue(event.turnId ?? null) as string | null,
+        requestId: projectSafeValue(event.requestId ?? null) as string | null,
+        capabilityCallId: recordedId(event.capabilityCallId),
+        ...(actionLink ? { actionLink } : {}),
+        recordedAt: recordedInstant(event.occurredAt) ?? recordedInstant(event.createdAt),
+      };
+    }),
     permissionDecisions: decisions.permissionDecisions.map((decision) => ({
       decisionId: projectSafeValue(decision.decisionId) as string,
       action: projectSafeValue(decision.action) as string,
@@ -597,6 +650,220 @@ function projectAuditAndDecisions(
       createdAt: recordedInstant(decision.createdAt),
     })),
   };
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function projectActor(raw: unknown): Pick<ActorRef, 'kind' | 'id'> | null {
+  const actor = asObject(raw);
+  if (!actor || typeof actor.kind !== 'string' || typeof actor.id !== 'string' || !actor.id) {
+    return null;
+  }
+  const kind = actor.kind as ActorRef['kind'];
+  return { kind, id: projectSafeValue(actor.id) as string };
+}
+
+function projectActionLinkPin(raw: unknown): AuditActionLinkDisplay['pin'] | undefined {
+  const pin = asObject(raw);
+  if (!pin || typeof pin.version !== 'string' || !pin.version) return undefined;
+  if (
+    typeof pin.bindingRevision !== 'number' ||
+    !Number.isSafeInteger(pin.bindingRevision) ||
+    pin.bindingRevision < 0
+  ) {
+    return undefined;
+  }
+  const key = asObject(pin.key);
+  if (!key) return undefined;
+  if (
+    key.origin === 'connector' &&
+    typeof key.entryId === 'string' &&
+    key.entryId &&
+    typeof key.actionId === 'string' &&
+    key.actionId
+  ) {
+    return {
+      keyOrigin: 'connector',
+      entryId: projectSafeValue(key.entryId) as string,
+      actionId: projectSafeValue(key.actionId) as string,
+      version: projectSafeValue(pin.version) as string,
+      bindingRevision: pin.bindingRevision,
+    };
+  }
+  if (
+    key.origin === 'app' &&
+    typeof key.appId === 'string' &&
+    key.appId &&
+    typeof key.actionId === 'string' &&
+    key.actionId
+  ) {
+    return {
+      keyOrigin: 'app',
+      entryId: projectSafeValue(key.appId) as string,
+      actionId: projectSafeValue(key.actionId) as string,
+      version: projectSafeValue(pin.version) as string,
+      bindingRevision: pin.bindingRevision,
+    };
+  }
+  if (
+    key.origin === 'mcp' &&
+    typeof key.serverId === 'string' &&
+    key.serverId &&
+    typeof key.toolName === 'string' &&
+    key.toolName
+  ) {
+    return {
+      keyOrigin: 'mcp',
+      entryId: projectSafeValue(key.serverId) as string,
+      actionId: projectSafeValue(key.toolName) as string,
+      version: projectSafeValue(pin.version) as string,
+      bindingRevision: pin.bindingRevision,
+    };
+  }
+  return undefined;
+}
+
+function projectActionLinkGate(raw: unknown): AuditActionLinkDisplay['gate'] | undefined {
+  const gate = asObject(raw);
+  if (
+    !gate ||
+    typeof gate.approvalRequestId !== 'string' ||
+    !gate.approvalRequestId ||
+    typeof gate.state !== 'string' ||
+    !gate.state
+  ) {
+    return undefined;
+  }
+  const resolution =
+    gate.resolution === 'granted' || gate.resolution === 'denied' ? gate.resolution : null;
+  const ending = typeof gate.ending === 'string' && gate.ending ? gate.ending : null;
+  const disposition =
+    typeof gate.disposition === 'string' && gate.disposition ? gate.disposition : null;
+  let answer: NonNullable<AuditActionLinkDisplay['gate']>['answer'];
+  const rawAnswer = asObject(gate.answer);
+  if (rawAnswer && typeof rawAnswer.eventId === 'string' && rawAnswer.eventId) {
+    const actor = projectActor(rawAnswer.actor);
+    if (actor) {
+      answer = { eventId: projectSafeValue(rawAnswer.eventId) as string, actor };
+    }
+  }
+  return {
+    approvalRequestId: projectSafeValue(gate.approvalRequestId) as string,
+    state: projectSafeValue(gate.state) as string,
+    resolution,
+    ending: ending ? (projectSafeValue(ending) as string) : null,
+    disposition: disposition ? (projectSafeValue(disposition) as string) : null,
+    ...(answer ? { answer } : {}),
+  };
+}
+
+function projectActionLinkCall(raw: unknown): AuditActionLinkDisplay['call'] | undefined {
+  const call = asObject(raw);
+  if (
+    !call ||
+    typeof call.capabilityCallId !== 'string' ||
+    !call.capabilityCallId ||
+    typeof call.admitEventId !== 'string' ||
+    !call.admitEventId ||
+    typeof call.status !== 'string' ||
+    !call.status
+  ) {
+    return undefined;
+  }
+  const finishEventId =
+    typeof call.finishEventId === 'string' && call.finishEventId
+      ? (projectSafeValue(call.finishEventId) as string)
+      : undefined;
+  const errorCode =
+    typeof call.errorCode === 'string' && call.errorCode
+      ? (projectSafeValue(call.errorCode) as string)
+      : null;
+  const resultOmittedReason =
+    call.resultOmittedReason === 'result_too_large' ? 'result_too_large' : undefined;
+  const hasObservation =
+    Object.hasOwn(call, 'destinationObservation') && call.destinationObservation !== undefined;
+  const destinationObservation =
+    call.destinationObservation === 'http-202-accepted' ? 'http-202-accepted' : undefined;
+  const destinationObservationUnavailable =
+    hasObservation && destinationObservation === undefined ? true : undefined;
+  return {
+    capabilityCallId: projectSafeValue(call.capabilityCallId) as string,
+    admitEventId: projectSafeValue(call.admitEventId) as string,
+    ...(finishEventId ? { finishEventId } : {}),
+    status: projectSafeValue(call.status) as string,
+    errorCode,
+    ...(resultOmittedReason ? { resultOmittedReason } : {}),
+    ...(destinationObservation ? { destinationObservation } : {}),
+    ...(destinationObservationUnavailable ? { destinationObservationUnavailable } : {}),
+  };
+}
+
+/**
+ * Whitelists typed Workspace Action links keyed strictly by surviving returned Audit event IDs.
+ * Unknown properties, payloads, endpoints, and secrets are dropped before query caching.
+ */
+function projectActionLinks(
+  rawLinks: unknown,
+  survivingEventIds: ReadonlySet<string>
+): Map<string, AuditActionLinkDisplay> {
+  const byEventId = new Map<string, AuditActionLinkDisplay>();
+  if (!Array.isArray(rawLinks)) return byEventId;
+  for (const raw of rawLinks) {
+    const item = asObject(raw);
+    if (!item) continue;
+    if (
+      typeof item.eventId !== 'string' ||
+      !survivingEventIds.has(item.eventId) ||
+      typeof item.requestId !== 'string' ||
+      !item.requestId ||
+      (item.operation !== 'action.read' && item.operation !== 'action.call') ||
+      typeof item.representedPerson !== 'string' ||
+      !item.representedPerson
+    ) {
+      continue;
+    }
+    const actor = projectActor(item.actor);
+    if (!actor) continue;
+    const existing = byEventId.get(item.eventId);
+    if (existing) {
+      // One link at most per event; duplicate entries mark the row ambiguous instead of choosing one.
+      byEventId.set(item.eventId, { ...existing, incomplete: 'ambiguous' });
+      continue;
+    }
+    const pin = projectActionLinkPin(item.pin);
+    const targetKeys = Array.isArray(item.targetKeys)
+      ? item.targetKeys
+          .filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+          .map((entry) => projectSafeValue(entry) as string)
+      : undefined;
+    const gate = projectActionLinkGate(item.gate);
+    const call = projectActionLinkCall(item.call);
+    const incomplete =
+      item.incomplete === 'missing' ||
+      item.incomplete === 'ambiguous' ||
+      item.incomplete === 'unavailable'
+        ? item.incomplete
+        : undefined;
+    byEventId.set(item.eventId, {
+      eventId: projectSafeValue(item.eventId) as string,
+      requestId: projectSafeValue(item.requestId) as string,
+      operation: item.operation,
+      threadId: recordedId(item.threadId),
+      turnId: recordedId(item.turnId),
+      actor,
+      representedPerson: projectSafeValue(item.representedPerson) as string,
+      ...(pin ? { pin } : {}),
+      ...(targetKeys && targetKeys.length > 0 ? { targetKeys } : {}),
+      ...(gate ? { gate } : {}),
+      ...(call ? { call } : {}),
+      ...(incomplete ? { incomplete } : {}),
+    });
+  }
+  return byEventId;
 }
 
 /**

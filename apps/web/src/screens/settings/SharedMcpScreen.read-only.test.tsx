@@ -56,10 +56,12 @@ async function inspect() {
   await userEvent.click(await screen.findByRole('button', { name: 'Inspect Example' }));
   await screen.findByText(/Catalog revision 7/);
 }
-it('shows current supply without configuration or preview actions', async () => {
+it('shows current supply without configuration, preview, or allowed-without-policy claims', async () => {
   const { operations } = setup();
   await inspect();
-  expect(screen.getByText(/Allowed tools · read/)).toBeVisible();
+  expect(screen.getByText(/Configured tools · read/)).toBeVisible();
+  expect(screen.getByText('https://example.invalid/mcp')).toBeVisible();
+  expect(screen.queryByText(/Allowed tools/i)).not.toBeInTheDocument();
   expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
   expect(
     screen.queryByRole('button', { name: /preview|create|enable|bind|stage|select|remove|add/i })
@@ -67,12 +69,11 @@ it('shows current supply without configuration or preview actions', async () => 
   expect(operations['administration.mcp-discovery-preview']).not.toHaveBeenCalled();
   expect(operations['administration.server-mcp-update-binding']).not.toHaveBeenCalled();
 });
-it('keeps retained declarations inspectable without binding controls', async () => {
+it('omits retired stdio command settings and keeps inspection read-only', async () => {
   setup(true);
   await inspect();
-  expect(screen.getByText('Create a new HTTP entry.')).toBeVisible();
-  expect(screen.getByText('node')).toBeVisible();
-  expect(screen.getByText('["old server.js","--offline"]')).toBeVisible();
+  expect(screen.queryByText(/Retained stdio command/i)).not.toBeInTheDocument();
+  expect(screen.queryByText('["old server.js","--offline"]')).not.toBeInTheDocument();
   expect(
     screen.queryByRole('button', { name: /preview|enable|bind|stage/i })
   ).not.toBeInTheDocument();

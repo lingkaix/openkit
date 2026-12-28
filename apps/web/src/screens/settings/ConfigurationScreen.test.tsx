@@ -111,6 +111,284 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+const WORKSPACE_ALPHA_ID = 'ws_00000000-0000-7000-8000-000000000001';
+const WORKSPACE_BETA_ID = 'ws_00000000-0000-7000-8000-000000000002';
+
+function makeWorkspaceAdmission(id: string, name: string) {
+  return {
+    membershipStatus: 'active' as const,
+    accessCause: 'membership' as const,
+    isOwner: true,
+    membershipRevision: 1,
+    ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+    registryRevision: 1,
+    workspace: {
+      id,
+      name,
+      kind: 'general' as const,
+      status: 'active' as const,
+      counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
+      createdAt: TIMESTAMP,
+      updatedAt: TIMESTAMP,
+    },
+  };
+}
+
+// A-EVO-17, A-SUP-4. Editing a name is not a decision to supply a connector.
+it.each([false, true])(
+  'keeps the original Agent selection on an unrelated edit (confirmed=%s)',
+  async (confirmed) => {
+    const path = 'agents/reports.agent.jsonc';
+    const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+    const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+    const source = JSON.stringify(
+      {
+        schemaVersion: 1,
+        id: 'reports',
+        displayName: 'Reports',
+        models: { preferredLogicalModelId: 'main', allowedLogicalModelIds: ['main'] },
+        runtime: {
+          kind: 'future',
+          adapter: 'future',
+          image: { kind: 'reference', ref: 'fixture:1', pullPolicy: 'if-not-present' },
+          binaries: [{ id: 'node', path: '/usr/local/bin/node' }],
+        },
+        ...(confirmed ? { requiredFeatures: ['openkit.agent-connectors.v1'] } : {}),
+      },
+      null,
+      2
+    ).replace(/^\{/, '{\n  // Keep this list.\n  "connectors": ["ledger"],');
+    vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+    const update = vi.mocked(client.operations['runtime.file-update']);
+    update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+    renderScreen({
+      ...client,
+      operations: {
+        ...client.operations,
+        'workspace.list': vi
+          .fn()
+          .mockResolvedValue({ items: [makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha')] }),
+        'administration.connector-list': vi.fn().mockResolvedValue({ entries: [], revision: 2 }),
+        'administration.connector-worker-check': vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ALPHA_ID,
+          agentId: 'reports',
+          selections: confirmed ? [{ entryId: 'ledger', usable: true }] : [],
+        }),
+      },
+    });
+    const editor = await screen.findByRole('textbox', { name: `${path} source` });
+    const warning = screen.queryByText(/listed but not in use/i);
+    expect(update).not.toHaveBeenCalled();
+    const content = source.replace('Reports', 'Daily reports');
+    fireEvent.change(editor, { target: { value: content } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]?.[0]).toMatchObject({
+      id: path,
+      expectedRevision: file.revision,
+      content,
+    });
+    if (confirmed) expect(warning).toBeNull();
+    else expect(warning).not.toBeNull();
+  }
+);
+
+it('uses live administration.connector-worker-check, preserves JSONC comments on confirmation, and rechecks after apply', async () => {
+  const path = 'agents/ops.agent.jsonc';
+  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+  const source =
+    '{\n  // Preserve operator comment\n  "schemaVersion": 1,\n  "id": "ops",\n  "displayName": "Ops Worker",\n  "connectors": ["stale-system"]\n}\n';
+  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const update = vi.mocked(client.operations['runtime.file-update']);
+  update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+  const workerCheck = vi
+    .fn()
+    .mockResolvedValueOnce({
+      workspaceId: WORKSPACE_ALPHA_ID,
+      agentId: 'ops',
+      selections: [
+        { entryId: 'stale-system', usable: false },
+        { entryId: 'orders', usable: true },
+      ],
+    })
+    .mockResolvedValue({
+      workspaceId: WORKSPACE_ALPHA_ID,
+      agentId: 'ops',
+      selections: [{ entryId: 'orders', usable: true }],
+    });
+  renderScreen({
+    ...client,
+    operations: {
+      ...client.operations,
+      'workspace.list': vi.fn().mockResolvedValue({
+        items: [
+          makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha'),
+          makeWorkspaceAdmission(WORKSPACE_BETA_ID, 'Beta'),
+        ],
+      }),
+      'administration.connector-list': vi.fn().mockResolvedValue({
+        revision: 4,
+        entries: [
+          {
+            id: 'orders',
+            currentDigest: `sha256:${'a'.repeat(64)}`,
+            removed: false,
+            binding: {
+              enabled: true,
+              revision: 1,
+              connection: {
+                kind: 'http-openapi',
+                connectionId: 'orders-main',
+                endpoint: 'https://orders.example.test',
+                accountId: 'team',
+                connectionValues: {},
+                workspaceIds: [WORKSPACE_ALPHA_ID],
+                audiences: { people: true, workers: true },
+                grants: {},
+              },
+            },
+          },
+        ],
+      }),
+      'administration.connector-worker-check': workerCheck,
+    },
+  });
+
+  await screen.findByText('Outside systems for Ops Worker');
+  await waitFor(() =>
+    expect(workerCheck).toHaveBeenCalledWith({
+      workspaceId: WORKSPACE_ALPHA_ID,
+      agentId: 'ops',
+    })
+  );
+  expect(await screen.findByText(/stale-system is unavailable to Workers in Alpha/i)).toBeVisible();
+  expect(screen.getByText('Available to Workers')).toBeVisible();
+  expect(screen.getByText(/These systems are listed but not in use/i)).toBeVisible();
+
+  await userEvent.click(screen.getByRole('switch', { name: 'stale-system' }));
+  await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  const saved = update.mock.calls[0]?.[0]?.content ?? '';
+  expect(saved).toContain('// Preserve operator comment');
+  expect(saved).toContain('"orders"');
+  expect(saved).not.toContain('"stale-system"');
+  expect(saved).toContain('"openkit.agent-connectors.v1"');
+
+  await userEvent.click(screen.getByRole('button', { name: 'Apply saved configuration' }));
+  await waitFor(() => expect(workerCheck).toHaveBeenCalledTimes(2));
+});
+
+it('never guesses Worker availability from connector-list when administration.connector-worker-check fails', async () => {
+  const path = 'agents/ops.agent.jsonc';
+  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+  const source =
+    '{\n  "schemaVersion": 1,\n  "id": "ops",\n  "displayName": "Ops Worker",\n  "connectors": ["orders"],\n  "requiredFeatures": ["openkit.agent-connectors.v1"]\n}\n';
+  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const workerCheck = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
+    .mockResolvedValue({
+      workspaceId: WORKSPACE_ALPHA_ID,
+      agentId: 'ops',
+      selections: [{ entryId: 'orders', usable: false }],
+    });
+  renderScreen({
+    ...client,
+    operations: {
+      ...client.operations,
+      'workspace.list': vi
+        .fn()
+        .mockResolvedValue({ items: [makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha')] }),
+      'administration.connector-list': vi.fn().mockResolvedValue({
+        revision: 4,
+        entries: [
+          {
+            id: 'orders',
+            currentDigest: `sha256:${'a'.repeat(64)}`,
+            removed: false,
+            binding: {
+              enabled: true,
+              revision: 1,
+              connection: {
+                kind: 'http-openapi',
+                connectionId: 'orders-main',
+                endpoint: 'https://orders.example.test',
+                accountId: 'team',
+                connectionValues: {},
+                workspaceIds: [WORKSPACE_ALPHA_ID],
+                audiences: { people: true, workers: true },
+                grants: {},
+              },
+            },
+          },
+        ],
+      }),
+      'administration.connector-worker-check': workerCheck,
+    },
+  });
+
+  expect(
+    await screen.findByText(
+      /We couldn’t check which systems are available\. Your selection hasn’t changed\./i
+    )
+  ).toBeVisible();
+  expect(screen.queryByText('Available to Workers')).not.toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText('Unavailable to Workers')).toBeVisible();
+  expect(screen.getByText(/orders is unavailable to Workers in Alpha/i)).toBeVisible();
+});
+
+it('allows confirming an explicit empty outside-systems list and keeps selection unchanged if connector listing fails', async () => {
+  const path = 'agents/empty.agent.jsonc';
+  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+  const source = '{\n  "schemaVersion": 1,\n  "id": "empty",\n  "displayName": "Empty Agent"\n}\n';
+  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const listConnectors = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
+    .mockResolvedValue({ revision: 2, entries: [] });
+  const update = vi.mocked(client.operations['runtime.file-update']);
+  update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+  renderScreen({
+    ...client,
+    operations: {
+      ...client.operations,
+      'workspace.list': vi
+        .fn()
+        .mockResolvedValue({ items: [makeWorkspaceAdmission(WORKSPACE_ALPHA_ID, 'Alpha')] }),
+      'administration.connector-list': listConnectors,
+      'administration.connector-worker-check': vi.fn().mockResolvedValue({
+        workspaceId: WORKSPACE_ALPHA_ID,
+        agentId: 'empty',
+        selections: [],
+      }),
+    },
+  });
+
+  expect(
+    await screen.findByText(
+      /We couldn’t check which systems are available\. Your selection hasn’t changed\./i
+    )
+  ).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Confirm no systems' })).not.toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm no systems' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  const saved = update.mock.calls[0]?.[0]?.content ?? '';
+  expect(saved).toContain('"connectors": []');
+  expect(saved).toContain('"openkit.agent-connectors.v1"');
+});
+
 describe('Configuration settings', () => {
   it('preserves edits made after a save without replacing them from a background file read', async () => {
     const client = makeClient(vi.fn().mockResolvedValue(FILES));

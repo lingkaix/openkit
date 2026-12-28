@@ -197,6 +197,7 @@ export const timelineCopy = {
   waitingNoHost: 'Waiting · no execution host is connected',
   waitingHostPlaces: 'Waiting for a free place to run',
   waitingEarlierWorker: 'Waiting for the earlier worker to finish',
+  sandboxDrainNotice: 'This run is finishing because its shared Sandbox is closing.',
   waitingForYou: 'Waiting for you · {decisions}',
   oneDecision: '1 decision',
   nDecisions: '{count} decisions',

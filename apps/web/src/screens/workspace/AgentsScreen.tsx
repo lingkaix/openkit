@@ -467,7 +467,7 @@ function mcpPolicySummary(worker: WorkspaceWorkerRow) {
       {worker.packageDetails.mcpServers.map((server) => (
         <li key={server.id} className="min-w-0 break-words">
           <p className="font-bold text-fg">{server.id}</p>
-          <p>Allowed: {namedList(server.allowedTools)}</p>
+          <p>Configured tools: {namedList(server.allowedTools)}</p>
         </li>
       ))}
     </ul>

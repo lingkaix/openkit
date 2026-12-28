@@ -35,6 +35,7 @@ export { GeneralSettingsScreen } from './GeneralSettingsScreen';
 export { HostsScreen } from './HostsScreen';
 export { MyAdminAccessScreen } from './MyAdminAccessScreen';
 export { MyChannelsScreen } from './MyChannelsScreen';
+export { OutsideSystemsScreen } from './OutsideSystemsScreen';
 export { ServerAuditScreen } from './ServerAuditScreen';
 export { ServerOperationsScreen } from './ServerOperationsScreen';
 export { SharedMcpScreen } from './SharedMcpScreen';

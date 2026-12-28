@@ -250,6 +250,9 @@ function AutomationRow({
             Responsible user: {record.responsibleUserId} · Runs for:{' '}
             {record.runsForUserId ?? 'Paused'}
           </p>
+          <p className="text-xs text-fg-muted">
+            Changing who a schedule runs for doesn’t change a run that already started.
+          </p>
         </div>
         <StatusLight tone={record.status === 'active' ? 'positive' : 'neutral'}>
           {record.status}
@@ -453,7 +456,8 @@ function AutomationRow({
         <div className="flex flex-col gap-3">
           <p className="text-xs text-fg-muted">
             Starting this schedule makes you the person it runs for. Its runs use your ordinary
-            Workspace rights.
+            Workspace rights. Changing who a schedule runs for doesn’t change a run that already
+            started.
           </p>
           <TextField
             label="Next nominal instant (UTC)"

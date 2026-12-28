@@ -1601,6 +1601,7 @@ export function ThreadStream({
         : null
     ),
     startWait: dashboardNow?.status === 'pending' ? (dashboardNow.startWait ?? null) : null,
+    sandboxDrain: dashboardNow?.sandboxDrain ?? null,
   });
   const emphasis = planEmphasis({
     needsYou: scoped.length > 0,

@@ -12,7 +12,7 @@ printf '%s\n' '{"query":"feedback","limit":5}' | node scripts/actions.mjs list
 ```
 
 1. Pick a visible entry by purpose. Pass only its `key`, `version` and `bindingRevision` to `node scripts/actions.mjs describe`.
-2. Keep those three values unchanged. Add `arguments` matching the described schema. Use `call` for an authorized change after confirming its effect and any required approval in OpenKit. No Action reads today: an App exports changes only, so the script answers `read` with that reason.
-3. Use only a successful response's `result`. A nonzero exit with `unavailable` means the current selection or request could not be used. If the outcome is `unknown`, inspect the original effect in OpenKit before any new request. Never replay a change automatically.
+2. Keep those three values unchanged. Add `arguments` matching the described schema. Use `read` for an authorized read Action and `call` for an authorized change after confirming its effect and any required approval in OpenKit. Request each page explicitly when reading paginated data; never invent or follow a full URL returned by the outside system.
+3. Use only a successful response's `result`. A read with `incomplete: true` returned partial data; mark your report incomplete instead of presenting it as complete. A write with `resultOmitted: true` succeeded without storing an oversized payload; a write with `destinationObservation: "http-202-accepted"` was accepted without confirmed completion. A nonzero exit with `unavailable` means the current selection or request could not be used. If the outcome is `unknown`, inspect the original request in OpenKit before any new call. Never replay a change automatically.
 
 Do not supply credentials, caller identity or a destination. A saved copy has no Turn binding.

@@ -643,6 +643,9 @@ export const operationCatalog = [
     .map(([id, definition]) => ({
       ...STANDARD,
       ...(definition.scope.kind === 'server' ? DEPLOYMENT_ADMIN_ACCESS : {}),
+      ...(id === 'vault.restore-declare-place'
+        ? { requiredAccess: 'implicit local actor; bundled CLI operation is local-mode only' }
+        : {}),
       ...(id === 'user.lookup'
         ? {
             requiredAccess:

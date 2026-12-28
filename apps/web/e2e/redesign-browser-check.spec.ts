@@ -39,6 +39,10 @@ const VIEWPORTS = [
   { name: 'phone', width: 390, height: 844 },
   { name: 'desktop', width: 1280, height: 800 },
 ] as const;
+const KNOWLEDGE_READINESS_READS = [
+  '/api/app/operations/knowledge.source.list',
+  '/api/app/operations/knowledge.indexes',
+] as const;
 
 let stack: IsolatedWebStack | null = null;
 
@@ -255,17 +259,7 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
 
     await check(`${viewport.name} knowledge list`, async () => {
       const pages = page.getByRole('list', { name: 'Pages' });
-      await proveContinuation(page, {
-        pathname: '/api/app/operations/knowledge.notebook.list',
-        url: `${stack!.webUrl}/knowledge`,
-        ready: async () => {
-          await expect(page.getByRole('heading', { name: 'Knowledge', exact: true })).toBeVisible();
-          await expect(pages.locator('.knowledge-ui-title').first()).toBeVisible();
-        },
-        button: () => page.getByRole('button', { name: 'Load earlier', exact: true }),
-        names: async () =>
-          (await pages.locator('.knowledge-ui-title').allTextContents()).map((name) => name.trim()),
-      });
+      await proveKnowledgeContinuation(page, `${stack!.webUrl}/knowledge`, pages);
       notes.push(`${viewport.name} knowledge: page 2 appended`);
       await shot(`${viewport.name}-knowledge-list`);
     });
@@ -724,6 +718,22 @@ function knowledgePage(workspaceId: string, title: string): string {
   ].join('\n');
 }
 
+async function proveKnowledgeContinuation(page: Page, url: string, pages: Locator) {
+  await proveContinuation(page, {
+    pathname: '/api/app/operations/knowledge.notebook.list',
+    url,
+    awaitInitialData: true,
+    readinessPathnames: KNOWLEDGE_READINESS_READS,
+    ready: async () => {
+      await expect(page.getByRole('heading', { name: 'Knowledge', exact: true })).toBeVisible();
+      await expect(pages.locator('.knowledge-ui-title').first()).toBeVisible();
+    },
+    button: () => page.getByRole('button', { name: 'Load earlier', exact: true }),
+    names: async () =>
+      (await pages.locator('.knowledge-ui-title').allTextContents()).map((name) => name.trim()),
+  });
+}
+
 async function proveContinuation(
   page: Page,
   input: {
@@ -732,6 +742,8 @@ async function proveContinuation(
     ready: () => Promise<void>;
     button: () => Locator;
     names: () => Promise<string[]>;
+    awaitInitialData?: boolean;
+    readinessPathnames?: readonly string[];
   }
 ) {
   // Install response capture before navigating so a fast target-document
@@ -740,11 +752,23 @@ async function proveContinuation(
   let opened!: { nextCursor?: unknown };
   const firstCapture = startNavigationCapture(page, input.url, [
     { pathname: input.pathname, expectNoCursor: true, requireOk: true, timeoutMs: 20_000 },
+    ...(input.readinessPathnames ?? []).map((pathname) => ({
+      pathname,
+      expectNoCursor: true,
+      requireOk: true,
+      timeoutMs: 20_000,
+    })),
   ]);
   try {
     await page.goto(input.url, { waitUntil: 'commit' });
-    const [, [firstBody]] = await Promise.all([input.ready(), firstCapture.results]);
-    opened = firstBody;
+    if (input.awaitInitialData) {
+      const [firstBody] = await firstCapture.results;
+      await input.ready();
+      opened = firstBody;
+    } else {
+      const [, [firstBody]] = await Promise.all([input.ready(), firstCapture.results]);
+      opened = firstBody;
+    }
   } finally {
     firstCapture.dispose();
   }
