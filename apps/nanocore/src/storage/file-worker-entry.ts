@@ -96,7 +96,6 @@ import {
   parseScopeKnowledgeSchema,
 } from '../knowledge/okf.js';
 import { computeSuppressionImpact } from '../knowledge/suppression-impact.js';
-import { runSubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import {
   findAgentEnvironmentPackageSnapshotInWorker,
   listExportableAgentEnvironmentPackageSnapshotsInWorker,
@@ -2068,9 +2067,6 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
 
     case 'inspect-workspace-backup-posture':
       return inspectWorkspaceBackupPosture(request.dataRoot, request.workspaceId);
-
-    case 'subscription-account':
-      return runSubscriptionAccountStep(request.step);
 
     case 'match-history-items': {
       const parsed = parseSearchQuery(request.query);
