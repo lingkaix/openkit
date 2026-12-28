@@ -1,5 +1,6 @@
 import { timelineCopy } from './copy';
 import type { NowModel } from './now';
+import { useSandboxDrainNotice } from './sandbox-drain';
 
 /** The Now line. Hidden leaves the header to say when the run finished. */
 export function NowLine({
@@ -11,13 +12,15 @@ export function NowLine({
   emphasize: boolean;
   reducedMotion?: boolean;
 }) {
-  if (model.kind === 'hidden') return null;
-  const unknown = model.kind === 'unavailable';
-  const accent = model.kind === 'waiting-for-you' && emphasize;
-  const live = !reducedMotion && (model.kind === 'step' || model.kind === 'thinking') && model.live;
+  const drain = useSandboxDrainNotice();
+  if (model.kind === 'hidden' && !drain) return null;
+  const unknown = !drain && model.kind === 'unavailable';
+  const accent = !drain && model.kind === 'waiting-for-you' && emphasize;
+  const live =
+    !drain && !reducedMotion && (model.kind === 'step' || model.kind === 'thinking') && model.live;
   return (
     <p
-      data-now={model.kind}
+      data-now={drain ? 'sandbox-drain' : model.kind}
       className={`ok-meta flex items-center gap-2 ${accent ? 'text-accent' : ''} ${unknown ? 'text-notice-fg' : ''}`}
       {...(accent ? { 'data-emphasis': 'true' } : {})}
     >
@@ -27,7 +30,7 @@ export function NowLine({
           {timelineCopy.unknownMark}
         </span>
       ) : null}
-      <span>{model.text}</span>
+      <span>{drain ?? model.text}</span>
     </p>
   );
 }

@@ -172,6 +172,23 @@ const START_WAIT_LABELS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The live draining fact of the current run. The sentence is the same with or without a cutoff.
+ * Absent when Core omitted `sandboxDrain`, or when the field is not the current run.
+ */
+export function sandboxDrainNotice(
+  now:
+    | {
+        readonly turnId?: string | null;
+        readonly sandboxDrain?: { readonly state: string } | null;
+      }
+    | null
+    | undefined
+): string | null {
+  if (!now?.turnId || now.sandboxDrain?.state !== 'draining') return null;
+  return timelineCopy.sandboxDrainNotice;
+}
+
+/**
  * Plain-language line for a pending run waiting to start on an execution host.
  * Unknown reasons fall back to the general waiting line; missing or unreadable `since` drops the time.
  */

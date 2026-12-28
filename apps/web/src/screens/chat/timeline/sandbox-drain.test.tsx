@@ -1,0 +1,133 @@
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ThreadStream } from '../ThreadStream';
+import {
+  AT,
+  dashboard as baseDashboard,
+  client,
+  Harness,
+  page,
+  queryOwner,
+  THREAD,
+  TURN,
+  USER,
+  WS,
+} from './__fixtures__/tw57fix';
+import { timelineCopy } from './copy';
+
+const NOTICE = timelineCopy.sandboxDrainNotice;
+const NEXT_TURN = 'tu_00000000-0000-7000-8000-000000000099';
+
+const owners: ReturnType<typeof queryOwner>[] = [];
+
+beforeEach(() => {
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  for (const cache of owners.splice(0)) cache.clear();
+  vi.unstubAllGlobals();
+});
+
+function runningDashboard(
+  turnId: string,
+  sandboxDrain?: { readonly state: 'draining'; readonly cutoffAt: string | null }
+) {
+  const base = baseDashboard();
+  return {
+    ...base,
+    turns: [{ ...base.turns[0]!, id: turnId, status: 'running' as const, startedAt: AT }],
+    now: {
+      turnId,
+      status: 'running' as const,
+      step: null,
+      lastEventAt: AT,
+      stepsReportedLive: true,
+      ...(sandboxDrain ? { sandboxDrain } : {}),
+    },
+    workStatus: {
+      selectedAgentId: 'agent_codex_host',
+      activeTurnStatus: 'running',
+      pendingApprovalCount: 0,
+      pendingQuestionCount: 0,
+      latestArtifact: null,
+    },
+    composer: { disabled: false, defaultAgentId: 'agent_codex_host' },
+    itemLog: { href: '/api/app/operations/thread.timeline' },
+    coverage: {
+      turns: 'current-run',
+      participants: 'current-run',
+      artifacts: 'referenced-window',
+      taskInputs: 'unavailable',
+    },
+    attention: { items: [], more: false, restricted: false },
+    environment: {
+      visibility: 'available',
+      observationAvailability: 'unavailable',
+      observation: null,
+      model: null,
+    },
+    latestPlan: null,
+    viewerUserId: USER,
+  };
+}
+
+function renderRun(currentDashboard: ReturnType<typeof runningDashboard>) {
+  const cache = queryOwner();
+  owners.push(cache);
+  let dashboard = currentDashboard;
+  const api = client({
+    'thread.timeline': async () => page('Working', 'runs'),
+    'thread.dashboard': async () => dashboard,
+  });
+  render(
+    <Harness api={api} cache={cache}>
+      <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" />
+    </Harness>
+  );
+  return {
+    cache,
+    setDashboard(next: ReturnType<typeof runningDashboard>) {
+      dashboard = next;
+    },
+  };
+}
+
+describe('sandbox drain notice on a run', () => {
+  it('shows the closing sentence while the current run is draining, with a cutoff', async () => {
+    renderRun(runningDashboard(TURN, { state: 'draining', cutoffAt: AT }));
+    await screen.findByText(NOTICE);
+  });
+
+  it('shows the same sentence when the drain has no cutoff', async () => {
+    renderRun(runningDashboard(TURN, { state: 'draining', cutoffAt: null }));
+    await screen.findByText(NOTICE);
+  });
+
+  it('does not show the sentence when the dashboard omitted the drain field', async () => {
+    renderRun(runningDashboard(TURN));
+    await screen.findByText('Working');
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+
+  it('takes the sentence away when the run changes', async () => {
+    const { cache, setDashboard } = renderRun(
+      runningDashboard(TURN, { state: 'draining', cutoffAt: AT })
+    );
+    await screen.findByText(NOTICE);
+
+    setDashboard(runningDashboard(NEXT_TURN));
+    await act(async () => {
+      await cache.refetchQueries({ type: 'active' });
+    });
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+});
