@@ -825,6 +825,65 @@ export function projectGoalInTx(
       : undefined;
   if (mentions?.withheld) goalDetailsWithheld = true;
 
+  // Narrow public projection: omit internal stopping.completion and stored-only disposition.unresolvedIds.
+  const publicStopping =
+    goal.stopping === undefined || goal.stopping === null
+      ? goal.stopping
+      : typeof (goal.stopping as { actorId?: unknown }).actorId === 'string'
+        ? {
+            reason: goal.stopping.reason,
+            actorId: (goal.stopping as { actorId: string }).actorId,
+            at: goal.stopping.at,
+            ...(goal.stopping.target_terminal !== undefined
+              ? { target_terminal: goal.stopping.target_terminal }
+              : {}),
+          }
+        : {
+            reason: goal.stopping.reason,
+            actor: (
+              goal.stopping as {
+                actor: { kind: 'system'; id: 'openkit-restore'; responsibleUserId: null };
+              }
+            ).actor,
+            at: goal.stopping.at,
+            target_terminal: goal.stopping.target_terminal,
+          };
+  const publicDisposition =
+    projectedDisposition === null
+      ? null
+      : projectedDisposition.kind === 'failed'
+        ? typeof (projectedDisposition as { actorId?: unknown }).actorId === 'string'
+          ? {
+              kind: 'failed' as const,
+              reason: projectedDisposition.reason,
+              actorId: (projectedDisposition as { actorId: string }).actorId,
+              at: projectedDisposition.at,
+            }
+          : {
+              kind: 'failed' as const,
+              reason: projectedDisposition.reason,
+              actor: (
+                projectedDisposition as {
+                  actor: { kind: 'system'; id: 'openkit-restore'; responsibleUserId: null };
+                }
+              ).actor,
+              at: projectedDisposition.at,
+            }
+        : projectedDisposition.kind === 'cancelled'
+          ? {
+              kind: 'cancelled' as const,
+              reason: projectedDisposition.reason,
+              actorId: projectedDisposition.actorId,
+              at: projectedDisposition.at,
+            }
+          : {
+              kind: 'accepted' as const,
+              candidate: projectedDisposition.candidate,
+              pendingRequestId: projectedDisposition.pendingRequestId,
+              actorId: projectedDisposition.actorId,
+              at: projectedDisposition.at,
+            };
+
   return GoalViewSchema.parse({
     goal: {
       goalId: goal.goalId,
@@ -844,8 +903,8 @@ export function projectGoalInTx(
       paused: goal.paused,
       completionEvidence: [...goal.completionEvidence],
       lastCadenceTickAt: goal.lastCadenceTickAt,
-      ...(goal.stopping !== undefined ? { stopping: goal.stopping } : {}),
-      disposition: projectedDisposition,
+      ...(publicStopping !== undefined ? { stopping: publicStopping } : {}),
+      disposition: publicDisposition,
       changeRevision: goal.changeRevision,
       consideredRevision: goal.consideredRevision,
       createdAt: goal.createdAt,

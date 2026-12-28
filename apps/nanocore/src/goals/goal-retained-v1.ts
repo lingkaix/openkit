@@ -37,6 +37,18 @@ const goalTimestamp = TimestampSchema.refine(
 /** Exact stored delegation statement inside Goal intent history (directly reuses PolicyDelegationV1Schema). */
 export const StoredGoalDelegationV1Schema = PolicyDelegationV1Schema;
 
+/** Closed system actor stored only when offline whole-deployment restore ends an open Goal. */
+const StoredGoalRestoreSystemActorSchema = z
+  .object({
+    kind: z.literal('system'),
+    id: z.literal('openkit-restore'),
+    responsibleUserId: z.null(),
+  })
+  .strict();
+
+const hasDefinedField = (value: Record<string, unknown>, field: string) =>
+  field in value && value[field] !== undefined;
+
 /** A human choice, ordered with the reviews on the same Goal. Null cardId covers every card. */
 const allowance = z
   .object({
@@ -45,7 +57,11 @@ const allowance = z
     cardId: id.nullable(),
     maxReturnsBeforeStop: GoalSettingsSchema.shape.maxReturnsBeforeStop,
   })
-  .passthrough();
+  .passthrough()
+  .refine(
+    (value) => !hasDefinedField(value, 'actor'),
+    'Human return allowance must not carry actor.'
+  );
 
 export function returnAllowance(
   goal: { returnAllowanceChanges: readonly z.output<typeof allowance>[] },
@@ -117,6 +133,10 @@ export const StoredGoalV1Schema = z
           delegation: StoredGoalDelegationV1Schema.nullable(),
         })
         .passthrough()
+        .refine(
+          (value) => !hasDefinedField(value, 'actor'),
+          'Human Goal intent history entry must not carry actor.'
+        )
     ),
     delegationRevision: revision.nullable(),
     settings: GoalSettingsSchema.omit({ maxReturnsBeforeStop: true }),
@@ -132,21 +152,40 @@ export const StoredGoalV1Schema = z
     completionEvidence: z.array(text).max(100),
     lastCadenceTickAt: goalTimestamp.nullable(),
     stopping: z
-      .object({
-        reason: text,
-        actorId: UserIdSchema,
-        at: goalTimestamp,
-        target_terminal: z.enum(['Completed', 'Failed', 'Cancelled']).optional(),
-        completion: z
-          .object({ candidate: StoredGoalCompletionCandidateV1Schema, pendingRequestId: id })
-          .strict()
-          .optional(),
-      })
-      .passthrough()
+      .union([
+        z
+          .object({
+            reason: text,
+            actorId: UserIdSchema,
+            at: goalTimestamp,
+            target_terminal: z.enum(['Completed', 'Failed', 'Cancelled']).optional(),
+            completion: z
+              .object({ candidate: StoredGoalCompletionCandidateV1Schema, pendingRequestId: id })
+              .strict()
+              .optional(),
+          })
+          .passthrough()
+          .refine(
+            (value) => !hasDefinedField(value, 'actor'),
+            'Human Goal stopping must not carry a system actor.'
+          ),
+        z
+          .object({
+            reason: z.literal('restored_from_snapshot'),
+            actor: StoredGoalRestoreSystemActorSchema,
+            at: goalTimestamp,
+            target_terminal: z.literal('Failed'),
+          })
+          .passthrough()
+          .refine(
+            (value) => !hasDefinedField(value, 'actorId') && !hasDefinedField(value, 'completion'),
+            'System restore Goal stopping must not carry actorId or completion.'
+          ),
+      ])
       .nullable()
       .optional(),
     disposition: z
-      .discriminatedUnion('kind', [
+      .union([
         z
           .object({
             kind: z.literal('cancelled'),
@@ -154,15 +193,37 @@ export const StoredGoalV1Schema = z
             actorId: UserIdSchema,
             at: goalTimestamp,
           })
-          .passthrough(),
+          .passthrough()
+          .refine(
+            (value) => !hasDefinedField(value, 'actor') && !hasDefinedField(value, 'unresolvedIds'),
+            'Cancelled Goal disposition must carry only human actorId.'
+          ),
         z
           .object({
             kind: z.literal('failed'),
             reason: text,
             actorId: UserIdSchema,
             at: goalTimestamp,
+            unresolvedIds: z.array(id).optional(),
           })
-          .passthrough(),
+          .passthrough()
+          .refine(
+            (value) => !hasDefinedField(value, 'actor'),
+            'Human failed Goal disposition must not carry a system actor.'
+          ),
+        z
+          .object({
+            kind: z.literal('failed'),
+            reason: z.literal('restored_from_snapshot'),
+            actor: StoredGoalRestoreSystemActorSchema,
+            at: goalTimestamp,
+            unresolvedIds: z.array(id).optional(),
+          })
+          .passthrough()
+          .refine(
+            (value) => !hasDefinedField(value, 'actorId'),
+            'System restore failed Goal disposition must not carry actorId.'
+          ),
         z
           .object({
             kind: z.literal('accepted'),
@@ -171,7 +232,11 @@ export const StoredGoalV1Schema = z
             actorId: UserIdSchema,
             at: goalTimestamp,
           })
-          .passthrough(),
+          .passthrough()
+          .refine(
+            (value) => !hasDefinedField(value, 'actor') && !hasDefinedField(value, 'unresolvedIds'),
+            'Accepted Goal disposition must carry only human actorId.'
+          ),
       ])
       .nullable(),
     changeRevision: revision,
@@ -230,6 +295,11 @@ export const StoredGoalCardV1Schema = z
     designatedKnowledgePages: z.array(z.string().trim().min(1).max(512)).max(50),
     stopping: z
       .object({ reason: text, at: goalTimestamp, actorId: UserIdSchema })
+      .passthrough()
+      .refine(
+        (value) => !hasDefinedField(value, 'actor'),
+        'Human card stopping must not carry a system actor.'
+      )
       .nullable()
       .optional(),
     createdAt: goalTimestamp,

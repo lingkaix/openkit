@@ -1290,7 +1290,12 @@ function cancel(
       generation,
     },
     row,
-    { actorId: actor.userId, reason, target: 'Cancelled', originalKey: original(input) }
+    {
+      actor: { kind: 'user', id: actor.userId },
+      reason,
+      target: 'Cancelled',
+      originalKey: original(input),
+    }
   );
   return affected;
 }

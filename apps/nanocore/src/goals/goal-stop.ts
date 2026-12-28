@@ -1,3 +1,4 @@
+import type { ActorRef } from '@openkit/protocol';
 import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
 import {
   type HistoryReader,
@@ -5,7 +6,10 @@ import {
   refuseHistoryConflict,
 } from '../history/history-events.js';
 import { readThreadRow } from '../history/history-records.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import {
+  StorageOperationRefusalError,
+  type StorageReadTx,
+} from '../storage/core-write-operation-table.js';
 import {
   type AgentRow,
   type GoalFact,
@@ -34,11 +38,77 @@ import { settleTask, settleTaskEffects, stopTask, stopTaskEffects } from './goal
  * right after a crash and when it is repeated.
  */
 
-type Completion = NonNullable<NonNullable<GoalFact['stopping']>['completion']>;
-export type GoalEnding = { originalKey: string; actorId: string; reason: string } & (
+type HumanGoalStopping = Extract<NonNullable<GoalFact['stopping']>, { actorId: string }>;
+type SystemGoalStopping = Extract<NonNullable<GoalFact['stopping']>, { actor: RestoreSystemActor }>;
+type Completion = NonNullable<HumanGoalStopping['completion']>;
+type RestoreSystemActor = {
+  readonly kind: 'system';
+  readonly id: 'openkit-restore';
+  readonly responsibleUserId: null;
+};
+export type GoalEnding = { originalKey: string; actor: ActorRef; reason: string } & (
   | { target: 'Cancelled' | 'Failed' }
   | { target: 'Completed'; completion: Completion }
 );
+
+function isHumanStopping(stop: NonNullable<GoalFact['stopping']>): stop is HumanGoalStopping {
+  return typeof (stop as { actorId?: unknown }).actorId === 'string';
+}
+
+function isSystemStopping(stop: NonNullable<GoalFact['stopping']>): stop is SystemGoalStopping {
+  const actor = (stop as { actor?: unknown }).actor;
+  return (
+    typeof actor === 'object' &&
+    actor !== null &&
+    (actor as { kind?: unknown }).kind === 'system' &&
+    (actor as { id?: unknown }).id === 'openkit-restore'
+  );
+}
+
+function requireRestoreSystemActor(actor: ActorRef): RestoreSystemActor {
+  if (
+    actor.kind !== 'system' ||
+    actor.id !== 'openkit-restore' ||
+    (actor.responsibleUserId ?? null) !== null
+  )
+    return refuseHistoryConflict('goal-stop-actor');
+  return { kind: 'system', id: 'openkit-restore', responsibleUserId: null };
+}
+
+function actorOfStopping(stop: NonNullable<GoalFact['stopping']>): ActorRef {
+  if (isSystemStopping(stop)) return stop.actor;
+  if (isHumanStopping(stop)) return { kind: 'user', id: stop.actorId };
+  return refuseHistoryConflict('goal-stop-actor');
+}
+
+function unresolvedChildIds(
+  tx: StorageReadTx,
+  goal: Pick<GoalFact, 'workspaceId' | 'goalId'>
+): string[] {
+  const children = tx.all<{ entry: string | null }>(
+    `SELECT j.value AS entry
+     FROM goal_card_tasks AS link
+     LEFT JOIN control_threads t ON t.id = link.thread_id AND t.workspace_id = ?
+     LEFT JOIN json_each(t.task_instances_json) j ON j.key = link.thread_id
+     WHERE link.goal_id = ?`,
+    goal.workspaceId,
+    goal.goalId
+  );
+  const unresolved: string[] = [];
+  for (const child of children) {
+    if (!child.entry) continue;
+    const parsed = JSON.parse(child.entry) as {
+      cleanup_unresolved?: unknown;
+      unresolvedIds?: unknown;
+    };
+    if (parsed.cleanup_unresolved === true && Array.isArray(parsed.unresolvedIds)) {
+      for (const entryId of parsed.unresolvedIds) {
+        if (typeof entryId === 'string' && entryId.length > 0) unresolved.push(entryId);
+      }
+    }
+  }
+  return unresolved;
+}
 
 const END_EDGES = { Completed: 'G5_', Failed: 'G6_', Cancelled: 'G7_' } as const;
 const ENDS = ['Completed', 'Failed', 'Cancelled'];
@@ -90,19 +160,35 @@ export function stopGoal(writer: HistoryWriter, row: GoalRow, input: GoalEnding)
   const { tx, now } = writer;
   const { goal } = row;
   const coordinator = coordinatorOf(writer, row);
-  if (!goal.stopping)
-    moveGoal(writer, row, goalState(row) === 'Active' ? 'G3_' : 'G4_', input.originalKey, {
-      stopping: {
-        actorId: input.actorId,
+  if (!goal.stopping) {
+    let stopping: NonNullable<GoalFact['stopping']>;
+    if (input.actor.kind === 'system') {
+      if (input.target !== 'Failed' || input.reason !== 'restored_from_snapshot')
+        refuseHistoryConflict('goal-stop-actor');
+      stopping = {
+        actor: requireRestoreSystemActor(input.actor),
+        reason: 'restored_from_snapshot',
+        at: now,
+        target_terminal: 'Failed',
+      };
+    } else if (input.actor.kind === 'user') {
+      stopping = {
+        actorId: input.actor.id,
         reason: input.reason,
         at: now,
         target_terminal: input.target,
         ...(input.target === 'Completed' ? { completion: input.completion } : {}),
-      },
+      };
+    } else {
+      refuseHistoryConflict('goal-stop-actor');
+    }
+    moveGoal(writer, row, goalState(row) === 'Active' ? 'G3_' : 'G4_', input.originalKey, {
+      stopping,
     });
+  }
   stopAgent(writer, coordinator, deadlineOf(now));
   for (const task of openTasks(tx, goal)) stopTask(writer, task, input);
-  endStoppedGoal(writer, goal);
+  endStoppedGoal(writer, goal, { actor: input.actor, reason: input.reason });
 }
 
 /** Lifecycle subjects of the stop of the Tasks of one card. */
@@ -125,7 +211,8 @@ export function cancelCard(
       ? { disposition: 'cut', dispositionReason: reason }
       : { stopping: { reason, actorId, at: writer.now } }
   );
-  for (const task of tasks) stopTask(writer, task, { actorId, reason });
+  const actor: ActorRef = { kind: 'user', id: actorId };
+  for (const task of tasks) stopTask(writer, task, { actor, reason });
 }
 
 /** What `settleGoal` finds. A Task that cannot end yet holds its card and its Goal. */
@@ -167,7 +254,7 @@ export function settleGoalEffects(reader: HistoryReader, row: GoalRow): Lifecycl
  * Ends what waited only for a Worker to stop: Tasks, then their cards, then the Goal. It changes
  * nothing while the Worker still works.
  */
-export function settleGoal(writer: HistoryWriter, row: GoalRow): void {
+export function settleGoal(writer: HistoryWriter, row: GoalRow, drainActor?: ActorRef): void {
   const { tx, now } = writer;
   const { goal } = row;
   if (goal.disposition) return;
@@ -176,8 +263,15 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow): void {
     readCards(tx, goal.goalId).map(({ cardId, stopping }) => [cardId, stopping])
   );
   for (const { task } of tasks) {
-    const stop = goal.stopping ?? stops.get(task.fact.parent.cardId);
-    settleTask(writer, task, stop?.actorId ?? goal.responsibleUserId);
+    const cardStop = stops.get(task.fact.parent.cardId);
+    const taskActor: ActorRef =
+      drainActor ??
+      (goal.stopping
+        ? actorOfStopping(goal.stopping)
+        : cardStop
+          ? { kind: 'user', id: cardStop.actorId }
+          : { kind: 'user', id: goal.responsibleUserId });
+    settleTask(writer, task, taskActor);
   }
   for (const { cardId, stopping, replacedBy } of cards)
     changeCard(tx, readCard(tx, goal.goalId, cardId), now, {
@@ -186,7 +280,15 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow): void {
         ? {}
         : { disposition: 'cut', dispositionReason: stopping?.reason ?? 'Card stopped.' }),
     });
-  if (endStoppedGoal(writer, goal) || cards.length === 0) return;
+  if (
+    endStoppedGoal(
+      writer,
+      goal,
+      drainActor ? { actor: drainActor, reason: 'restored_from_snapshot' } : undefined
+    ) ||
+    cards.length === 0
+  )
+    return;
   // The Coordinator learns that the card has ended.
   runObjectFactWrite(tx, {
     kind: 'fact',
@@ -206,7 +308,8 @@ export function settleGoal(writer: HistoryWriter, row: GoalRow): void {
 /** Ends a stopping Goal for which nothing works any more, and tells whether it did. */
 function endStoppedGoal(
   writer: HistoryWriter,
-  { workspaceId, goalId }: Pick<GoalFact, 'workspaceId' | 'goalId'>
+  { workspaceId, goalId }: Pick<GoalFact, 'workspaceId' | 'goalId'>,
+  forcedDrain?: { readonly actor: ActorRef; readonly reason: string }
 ): boolean {
   const { tx, now } = writer;
   const row = readGoal(tx, { workspaceId, goalId });
@@ -218,14 +321,55 @@ function endStoppedGoal(
     openTasks(tx, row.goal).length > 0
   )
     return false;
-  const { target_terminal: target, completion, actorId, reason } = stop;
-  if (!target || (target === 'Completed' && !completion))
-    return refuseHistoryConflict('goal-stop-target');
-  const ended = { actorId, at: now };
-  const disposition: NonNullable<GoalFact['disposition']> =
-    target === 'Completed' && completion
-      ? { ...ended, ...completion, kind: 'accepted' }
-      : { ...ended, reason, kind: target === 'Failed' ? 'failed' : 'cancelled' };
+  const unresolved = unresolvedChildIds(tx, row.goal);
+  if (unresolved.length > 0) {
+    const failActor = forcedDrain?.actor ?? actorOfStopping(stop);
+    const disposition: NonNullable<GoalFact['disposition']> =
+      failActor.kind === 'system'
+        ? {
+            kind: 'failed',
+            reason: 'restored_from_snapshot',
+            actor: requireRestoreSystemActor(failActor),
+            at: now,
+            unresolvedIds: unresolved,
+          }
+        : failActor.kind === 'user'
+          ? {
+              kind: 'failed',
+              reason: forcedDrain?.reason ?? stop.reason,
+              actorId: failActor.id,
+              at: now,
+              unresolvedIds: unresolved,
+            }
+          : refuseHistoryConflict('goal-stop-actor');
+    moveGoal(writer, row, 'G6_', `goal-failed:${goalId}`, {
+      stopping: null,
+      disposition,
+    });
+    return true;
+  }
+  const target = stop.target_terminal;
+  if (!target) return refuseHistoryConflict('goal-stop-target');
+  let disposition: NonNullable<GoalFact['disposition']>;
+  if (target === 'Completed') {
+    if (!isHumanStopping(stop) || !stop.completion)
+      return refuseHistoryConflict('goal-stop-target');
+    disposition = { actorId: stop.actorId, at: now, ...stop.completion, kind: 'accepted' };
+  } else if (target === 'Cancelled') {
+    if (!isHumanStopping(stop)) return refuseHistoryConflict('goal-stop-actor');
+    disposition = { actorId: stop.actorId, at: now, reason: stop.reason, kind: 'cancelled' };
+  } else if (isSystemStopping(stop)) {
+    disposition = {
+      actor: requireRestoreSystemActor(stop.actor),
+      at: now,
+      reason: 'restored_from_snapshot',
+      kind: 'failed',
+    };
+  } else if (isHumanStopping(stop)) {
+    disposition = { actorId: stop.actorId, at: now, reason: stop.reason, kind: 'failed' };
+  } else {
+    return refuseHistoryConflict('goal-stop-actor');
+  }
   moveGoal(writer, row, END_EDGES[target], `goal-${disposition.kind}:${goalId}`, {
     stopping: null,
     disposition,

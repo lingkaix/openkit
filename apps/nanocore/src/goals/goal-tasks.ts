@@ -1,3 +1,4 @@
+import type { ActorRef } from '@openkit/protocol';
 import { stopAgent, stopAgentEffects } from '../history/agent-stop.js';
 import {
   closeOutRequests,
@@ -155,11 +156,11 @@ export function stopTask(
   writer: HistoryWriter,
   task: TaskRow,
   {
-    actorId,
+    actor,
     reason,
     target = 'Cancelled',
   }: {
-    readonly actorId: string;
+    readonly actor: ActorRef;
     readonly reason: string;
     readonly target?: 'Completed' | 'Failed' | 'Cancelled';
   }
@@ -182,10 +183,16 @@ export function stopTask(
       patch: { target_terminal: target, terminalReason: reason },
     }),
   });
+  const endingActor =
+    actor.kind === 'user'
+      ? { kind: 'user' as const, id: actor.id }
+      : actor.kind === 'system'
+        ? { kind: 'system' as const, id: actor.id }
+        : refuseHistoryConflict('goal-task-stop-actor');
   for (const gate of requests)
     endPendingGate(tx, gate, {
       reason: 'task-stopped',
-      endingActor: { kind: 'user', id: actorId },
+      endingActor,
       now,
     });
   const abortDeadlineAt = new Date(Date.parse(now) + 30_000).toISOString();
@@ -237,7 +244,7 @@ export function settleTaskEffects(reader: HistoryReader, task: TaskRow): Lifecyc
  * ends as failed, whatever was asked. Normal delivery ends via K5 (Completed), failure via K6,
  * cancellation via K7. Ending a Task never automatically accepts the card.
  */
-export function settleTask(writer: HistoryWriter, task: TaskRow, actorId: string): boolean {
+export function settleTask(writer: HistoryWriter, task: TaskRow, actor: ActorRef): boolean {
   const end = endOf(writer, task);
   if (!end) return isTaskEnded(task);
   const { workspaceId, threadId, taskId, revision, target_terminal } = task.fact;
@@ -265,7 +272,7 @@ export function settleTask(writer: HistoryWriter, task: TaskRow, actorId: string
     if (!thread) return refuseHistoryConflict('goal-task-thread');
     closeOutRequests(writer, thread, end.closed, {
       turnId: end.turnId,
-      actor: { kind: 'user', id: actorId },
+      actor,
     });
   }
   return true;

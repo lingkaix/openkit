@@ -160,21 +160,52 @@ export const GoalCompletionCandidateSchema = z.object({
   summary: goalText,
 });
 
-/** Terminal Goal disposition records the actual human decider. */
-export const GoalDispositionSchema = z.discriminatedUnion('kind', [
-  z.object({
+/** Closed system actor used only when offline whole-deployment restore ends an open Goal. */
+export const GoalRestoreSystemActorSchema = z
+  .object({
+    kind: z.literal('system'),
+    id: z.literal('openkit-restore'),
+    responsibleUserId: z.null(),
+  })
+  .strict();
+
+/** Stopping metadata for an open Goal; public answers omit internal completion payloads. */
+export const GoalStoppingSchema = z.union([
+  z.strictObject({
+    reason: goalText,
+    actorId: UserIdSchema,
+    at: goalTimestamp,
+    target_terminal: z.enum(['Completed', 'Failed', 'Cancelled']).optional(),
+  }),
+  z.strictObject({
+    reason: z.literal('restored_from_snapshot'),
+    actor: GoalRestoreSystemActorSchema,
+    at: goalTimestamp,
+    target_terminal: z.literal('Failed'),
+  }),
+]);
+
+/** Terminal Goal disposition records the actual decider, or the closed restore system actor on offline restore failure. */
+export const GoalDispositionSchema = z.union([
+  z.strictObject({
     kind: z.literal('cancelled'),
     reason: goalText,
     actorId: UserIdSchema,
     at: goalTimestamp,
   }),
-  z.object({
+  z.strictObject({
     kind: z.literal('failed'),
     reason: goalText,
     actorId: UserIdSchema,
     at: goalTimestamp,
   }),
-  z.object({
+  z.strictObject({
+    kind: z.literal('failed'),
+    reason: z.literal('restored_from_snapshot'),
+    actor: GoalRestoreSystemActorSchema,
+    at: goalTimestamp,
+  }),
+  z.strictObject({
     kind: z.literal('accepted'),
     candidate: GoalCompletionCandidateSchema,
     pendingRequestId: goalId,
@@ -226,15 +257,7 @@ export const GoalRecordSchema = z.object({
     .nullable(),
   completionEvidence: z.array(goalText).max(100),
   lastCadenceTickAt: goalTimestamp.nullable(),
-  stopping: z
-    .object({
-      reason: goalText,
-      actorId: UserIdSchema,
-      at: goalTimestamp,
-      target_terminal: z.enum(['Completed', 'Failed', 'Cancelled']).optional(),
-    })
-    .nullable()
-    .optional(),
+  stopping: GoalStoppingSchema.nullable().optional(),
   disposition: GoalDispositionSchema.nullable(),
   changeRevision: goalRevision,
   consideredRevision: goalRevision,

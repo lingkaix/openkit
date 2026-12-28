@@ -566,7 +566,7 @@ export function applyGoalDecision(
       requireGoal(tx, gate, intent),
       {
         originalKey,
-        actorId: gate.deciding_actor_id,
+        actor: { kind: 'user', id: gate.deciding_actor_id },
         reason: 'The result was accepted.',
         target: 'Completed',
         completion: { candidate: intent.candidate, pendingRequestId: gate.request_id },

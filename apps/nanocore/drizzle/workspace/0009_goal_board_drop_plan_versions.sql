@@ -104,7 +104,10 @@ SET `state` = 'ended',
     `invalidating_event` = 'goal-cancelled',
     `ending_actor_kind` = 'system',
     `ending_actor_id` = 'openkit-migration',
-    `ended_at` = COALESCE(`ended_at`, `updated_at`)
+    `ended_at` = COALESCE(`ended_at`, `updated_at`),
+    `claim` = 'finished',
+    `disposition` = 'denied-not-executed',
+    `disposition_reason` = 'goal-cancelled'
 WHERE `state` = 'pending'
   AND `kind` = 'approval'
   AND `server_id` IS NULL
