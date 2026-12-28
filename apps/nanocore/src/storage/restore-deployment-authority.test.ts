@@ -1,13 +1,18 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   projectWholeDeploymentRestoreAuthority,
   readWorkspaceMembershipForRestoreInTx,
 } from '../auth/membership-copy.js';
-import { readResourceCatalogAt, resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
+import { readServerCatalogOffMain } from '../catalog/supply-storage.js';
+import { convertA1DataRootInStaging } from '../config/a1-root-converter.js';
+import { legacyMixedServerConfigPath } from '../config/boot-config.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   copyRoot,
   disposeCores,
@@ -20,8 +25,63 @@ import {
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
-import { workspaceDbPath } from './fs-layout.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { coreDbPath, workspaceDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { requireInstallationAuditIdInTx } from './installation-audit.js';
 import { createStagingReadTx } from './migrate.js';
+import { CORE_CALLER } from './storage-caller.js';
+
+const convertedTempDirs: string[] = [];
+
+async function ensureCurrentS2Root(sourceRoot: string): Promise<string> {
+  if (!existsSync(legacyMixedServerConfigPath(sourceRoot))) return sourceRoot;
+  const recoveryCopyRoot = await copyRoot(sourceRoot);
+  const stagingParent = mkdtempSync(join(tmpdir(), 'openkit-restore-auth-s2-'));
+  convertedTempDirs.push(stagingParent);
+  const candidateRoot = join(stagingParent, 'root');
+  const coreDb = new Database(coreDbPath(sourceRoot), { readonly: true, fileMustExist: true });
+  let conversionAuditEventId: string;
+  try {
+    conversionAuditEventId = requireInstallationAuditIdInTx(createStagingReadTx(coreDb));
+  } finally {
+    coreDb.close();
+  }
+  convertA1DataRootInStaging({
+    sourceRoot,
+    recoveryCopyRoot,
+    candidateRoot,
+    sqlRunner: {
+      runInTransaction(dbPath, fn) {
+        mkdirSync(dirname(dbPath), { recursive: true });
+        const db = new Database(dbPath);
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          const handle: ConfigSqlHandle = {
+            get: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+              db.prepare(s).get(...p) as T | undefined,
+            all: <T = Record<string, unknown>>(s: string, ...p: unknown[]) =>
+              db.prepare(s).all(...p) as T[],
+            run: (s: string, ...p: unknown[]) => ({ changes: db.prepare(s).run(...p).changes }),
+          };
+          const out = fn(handle);
+          db.exec('COMMIT');
+          return out;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        } finally {
+          db.close();
+        }
+      },
+      resolveWorkspaceDbPath(root, wsId) {
+        return workspaceGenerationPath(join(root, 'workspaces', wsId), wsId, 1);
+      },
+    },
+    conversionAuditEventId,
+    convertedAt: new Date().toISOString(),
+  });
+  return candidateRoot;
+}
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let backupId: string;
@@ -42,12 +102,18 @@ beforeAll(async () => {
   await core.stop();
 });
 
-afterAll(disposeCores);
+afterAll(async () => {
+  await disposeCores();
+  for (const dir of convertedTempDirs) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 it('keeps an unchanged connector declaration but requires a new human selection after deployment restore (A-FLT-71)', async () => {
-  const { dataRoot, administrator } = await seedTeam();
+  const seeded = await seedTeam();
+  const dataRoot = await ensureCurrentS2Root(seeded.dataRoot);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  const admin = administrator.session;
+  const admin = seeded.administrator.session;
   const workspaceId = ok(await core.call('workspace.create', { name: 'Orders' }, admin)).id;
   const entryId = 'orders';
   const endpoint = 'https://orders.example.test';
@@ -138,10 +204,14 @@ it('keeps an unchanged connector declaration but requires a new human selection 
   );
   const { backupId } = ok(await core.call('backup.create', {}, admin));
   await core.stop();
-  const scope = { kind: 'server' } as const;
-  const read = () =>
-    readResourceCatalogAt(resourceCatalogDocumentPath(dataRoot, scope), scope).connectors;
-  const before = read();
+  const read = async () => {
+    try {
+      return (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).connectors;
+    } finally {
+      await shutdownCoreStorageClient(dataRoot, { drain: true });
+    }
+  };
+  const before = await read();
   expect(before?.entries.find(({ id }) => id === entryId)?.binding?.enabled).toBe(true);
   const run = await runRestoreCommand(
     '--backup-root',
@@ -150,7 +220,7 @@ it('keeps an unchanged connector declaration but requires a new human selection 
     dataRoot
   );
   expect(run.code, run.output).toBe(0);
-  const restored = read();
+  const restored = await read();
   expect(restored?.versions).toEqual(before?.versions);
   expect(restored?.entries.find(({ id }) => id === entryId)).toMatchObject({
     currentDigest: staged.versionDigest,

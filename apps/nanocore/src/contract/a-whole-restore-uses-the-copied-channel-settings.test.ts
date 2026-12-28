@@ -1,8 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { chmod, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { WORKSPACE_RESOURCE_POLICY_FEATURE, WorkspaceConfigSchema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { hashPassword } from 'better-auth/crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -192,37 +191,18 @@ describe('the restore of a whole deployment from a backup', () => {
     );
     expect(databases.length).toBeGreaterThan(0);
     for (const { path } of databases) await writeFile(path, 'not a database');
-    // A Policy that names another Workspace is not valid here. The refusal beside it can be read.
-    const path = join(configOf(dataRoot, 'Refused'), 'workspace.jsonc');
-    const settings = JSON.parse(await readFile(path, 'utf8'));
-    const elsewhere = { kind: 'workspace', workspaceId: ids.Allowed };
-    const boundary = {
-      author: { kind: 'human', id: owner.userId },
-      authority: { kind: 'human', userId: owner.userId },
-      authoredAt: '2026-12-26T00:00:00.000Z',
-      state: 'active',
-      lifetime: { anchor: { owner: elsewhere, kind: 'workspace', id: ids.Allowed } },
-      kind: 'managed-boundary',
-      id: 'private-thread',
-      scope: {
-        subjects: [],
-        actions: [],
-        resources: [
-          {
-            kind: 'container',
-            container: { owner: elsewhere, kind: 'thread', id: allocateEntityId('th') },
-          },
-        ],
-      },
-    };
-    settings.requiredFeatures = [WORKSPACE_RESOURCE_POLICY_FEATURE];
-    settings.workspace.policy = { mediation: { schemaVersion: 1, statements: [boundary] } };
-    WorkspaceConfigSchema.parse(settings);
-    await writeFile(path, JSON.stringify(settings));
+    // Workspace Policy in SQLite is damaged when the database is unreadable, while a damaged
+    // Workspace configuration file makes that Workspace's Policy unreadable without damaging its DB.
+    await writeFile(join(configOf(dataRoot, 'Refused'), 'workspace.jsonc'), 'not settings');
 
-    const owners = [`workspace:${ids['Asked to refuse']}`, `workspace-policy:${ids.Refused}`];
+    const owners = [
+      `workspace:${ids['Asked to refuse']}`,
+      `workspace-policy:${ids['Asked to refuse']}`,
+      `workspace-policy:${ids.Refused}`,
+    ];
     const stopped = await restore(dataRoot);
     for (const unread of owners) expect(stopped.output).toContain(`- ${unread}:`);
+    expect(stopped.output).not.toContain(`- workspace:${ids.Refused}:`);
     const accept = ['--allow-backup-access-for', owners.join(',')];
     const { notices, refused, recorded } = await restore(dataRoot, ...accept);
     expect(refused).toEqual(['Refused in the backup']);

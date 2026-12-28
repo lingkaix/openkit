@@ -37,6 +37,7 @@ import {
   readWorkspaceResourceCatalog,
   replaceWorkspaceEffectiveMcpCatalog,
 } from '../catalog/resource-catalog.js';
+import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
@@ -117,13 +118,15 @@ import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.
 
 const tempRoots: string[] = [];
 
-function createTestRoot(): {
+function createTestRoot(options?: { readonly currentRoot?: boolean }): {
   readonly dataRoot: string;
   readonly seedUser: (userId: string, email: string) => void;
 } {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-w3-reg-'));
   tempRoots.push(dataRoot, `${dataRoot}.backups`);
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, {
+    seedLegacyConfigTemplates: options?.currentRoot !== true,
+  });
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   controlStoreFor(core.sqlite).write((tx) =>
@@ -2072,7 +2075,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
   });
 
   it('review2-n1-93062c5e2 A1: refuses incomplete Light App store and incomplete Skill snapshot at capture and verification', async () => {
-    const { dataRoot, seedUser } = createTestRoot();
+    const { dataRoot, seedUser } = createTestRoot({ currentRoot: true });
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev9306-a1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
@@ -2183,14 +2186,16 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'A1 Skill Closure',
     });
-    const imported = importWorkspaceSkill({
-      dataRoot,
-      workspaceId: skillWs.id,
-      activate: true,
-      displayName: 'Review Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T02:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
+    const { value: imported } = await importSkillOffMain(dataRoot, {
+      caller: admin,
+      sender: { actor: { kind: 'user', id: adminId } },
+      publicInput: {
+        requestId: randomUUID(),
+        workspaceId: skillWs.id,
+        activate: true,
+        displayName: 'Review Skill',
+        expectedRevision: 0,
+      },
       tree: [
         {
           kind: 'file',
@@ -2201,6 +2206,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         },
       ],
     });
+    const skillCatalog = await readWorkspaceCatalogOffMain(dataRoot, skillWs.id, admin);
+    expect(skillCatalog.skills.versions).toContainEqual(
+      expect.objectContaining({
+        entryId: imported.version.entryId,
+        digest: imported.version.digest,
+        contentState: 'retained',
+      })
+    );
     const digestHex = imported.version.digest.slice('sha256:'.length);
     const skillMdRel = `catalog/skill-snapshots/${imported.version.entryId}/${digestHex}/SKILL.md`;
     const skillMdAbs = join(dataRoot, 'workspaces', skillWs.id, ...skillMdRel.split('/'));
