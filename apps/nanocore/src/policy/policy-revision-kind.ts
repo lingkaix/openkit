@@ -29,6 +29,8 @@ import type { Actor } from '../auth/identity.js';
 import {
   evaluateCoreAuthorizationInTx,
   getOpenKitAccessTokenRecordInTx,
+  isCredentialUsableInTx,
+  isCurrentDeploymentAdministratorInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
 } from '../auth/identity-tx.js';
 import {
@@ -52,7 +54,11 @@ import {
   readRevisionGenerationContextInTx,
   writeInstallationAuditIdInTx,
 } from '../storage/installation-audit.js';
-import { authorizeServerCaller, authorizeWorkspaceCaller } from '../storage/storage-caller.js';
+import {
+  authorizeServerCaller,
+  authorizeWorkspaceCaller,
+  CORE_CALLER,
+} from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
   isPolicyRestriction,
@@ -828,6 +834,27 @@ export function buildPolicyInitialSourceIdentity(input: {
  * Handles both Server (`core.sqlite`) and Workspace (`ws_<id>.gen_<n>.sqlite`) scopes over
  * normalized `policy_*` tables without any second discriminator or JSON authority bag.
  */
+function verifyLocalActor(
+  core: StorageReadTx,
+  actor: StoragePolicyActor,
+  serverMode: boolean
+): void {
+  if (
+    actor.kind === 'local' &&
+    (serverMode ||
+      !core.get(
+        "SELECT 1 FROM users WHERE id = ? AND kind = 'local' AND status = 'active'",
+        actor.userId
+      ))
+  ) {
+    throw new StorageOperationRefusalError('deployment_admin_required', {
+      owner: 'Policy',
+      check: 'policy-local-actor',
+      stage: 'authorize',
+    });
+  }
+}
+
 function verifyPublicationProof(
   ctx: StorageReadContext,
   scope: RevisionScope,
@@ -839,10 +866,14 @@ function verifyPublicationProof(
   writtenRevisionId?: string
 ): void {
   const core = coreTxForScope(ctx, scope);
-  const ids = relevantWorkspaces(scope, input, base.document);
+  const current = readRevisionGenerationContextInTx(
+    core,
+    relevantWorkspaces(scope, input),
+    extractReferencedWorkspaceIds(scope, base.document)
+  );
   if (
-    readRevisionGenerationContextInTx(core, ids).generationDigest !== generationDigest ||
-    ids.some((id) => !ctx.workspaceViews?.has(id))
+    current.generationDigest !== generationDigest ||
+    current.workspaces.some(({ workspaceId }) => !ctx.workspaceViews?.has(workspaceId))
   ) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'Policy',
@@ -850,22 +881,8 @@ function verifyPublicationProof(
       stage: 'authorize',
     });
   }
-  for (const actor of [input.actor, input.decidingActor]) {
-    if (
-      actor?.kind === 'local' &&
-      (input.serverMode ||
-        !core.get(
-          "SELECT 1 FROM users WHERE id = ? AND kind = 'local' AND status = 'active'",
-          actor.userId
-        ))
-    ) {
-      throw new StorageOperationRefusalError('deployment_admin_required', {
-        owner: 'Policy',
-        check: 'policy-local-actor',
-        stage: 'authorize',
-      });
-    }
-  }
+  verifyLocalActor(core, input.actor, input.serverMode);
+  if (input.decidingActor) verifyLocalActor(core, input.decidingActor, input.serverMode);
   if (scope.kind === 'workspace')
     verifyResourcePolicyGrantInTx(
       ctx.tx,
@@ -913,11 +930,7 @@ function verifyPublicationProof(
   }
 }
 
-function relevantWorkspaces(
-  scope: RevisionScope,
-  input: PolicyPreviewInput,
-  base?: PolicyDocumentV1
-): readonly string[] {
+function relevantWorkspaces(scope: RevisionScope, input: PolicyPreviewInput): readonly string[] {
   const extras = [
     ...(input.affectedWorkspaces?.map((w) => w.workspaceId) ?? []),
     ...(input.historyWorkspaceId ? [input.historyWorkspaceId] : []),
@@ -925,7 +938,7 @@ function relevantWorkspaces(
   return extractReferencedWorkspaceIds(
     scope,
     resolveProposedDocument(scope, input.proposed),
-    base ? extractReferencedWorkspaceIds(scope, base, extras) : extras
+    extras
   );
 }
 
@@ -1008,7 +1021,7 @@ function createPolicyRevisionKindDefinition(
           ...canonicalInput,
           candidate: input.candidate ?? null,
           historyWorkspaceId: input.historyWorkspaceId ?? null,
-          actor: input.actor,
+          actor: input.actor.userId,
           decidingActor: input.decidingActor ?? null,
           approvalRequestId: input.approvalRequestId ?? null,
           humanConfirmation: input.humanConfirmation ?? null,
@@ -1042,10 +1055,28 @@ function createPolicyRevisionKindDefinition(
 
       readsWorkspacesForPreview: workspaceReads,
       readsWorkspacesForPublish: workspaceReads,
+      predecessorWorkspaceIds: extractReferencedWorkspaceIds,
       relevantWorkspaceIdsForPreview: relevantWorkspaces,
       relevantWorkspaceIdsForPublish: relevantWorkspaces,
 
-      authorizeReadInTx: (ctx, scope, caller, mode) => {
+      authorizeReadInTx: (ctx, scope, caller, mode, publication) => {
+        // The stopped owner holds the lock, but the person retrying must still be eligible.
+        if (publication?.offlineReason) {
+          const core = coreTxForScope(ctx, scope);
+          const actor = toRuntimeActor(publication.actor);
+          const now = new Date();
+          verifyLocalActor(core, publication.actor, publication.serverMode);
+          if (
+            !isCredentialUsableInTx(core, actor, now) ||
+            !isCurrentDeploymentAdministratorInTx(core, actor, now)
+          ) {
+            throw new StorageOperationRefusalError('deployment_admin_required', {
+              owner: 'Policy',
+              check: 'offline-policy-reader',
+              stage: 'authorize',
+            });
+          }
+        }
         if (caller.kind === 'core') return;
         if (scope.kind === 'server') {
           const decision = authorizeServerCaller(caller);
@@ -1653,6 +1684,28 @@ function createPolicyRevisionKindDefinition(
         return { record };
       },
 
+      withOfflineWorkspaceApproval: async (dataRoot, workspaceId, input, publish) => {
+        if (
+          !input.approvalRequestId ||
+          !input.decidingActor ||
+          input.humanConfirmation !== 'APPLY WORKSPACE RESOURCE POLICY'
+        ) {
+          throw new OperationError(
+            'forbidden',
+            'Workspace approval and confirmation are required.',
+            403
+          );
+        }
+        // Stopped execution uses the same History claim and outcome as serving execution.
+        const { runApprovedCommand } = await import('../history/approved-commands.js');
+        const { workspaceHistory } = await import('../history/work-history.js');
+        const { published } = await runApprovedCommand(
+          workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
+          { requestId: input.approvalRequestId, operation: 'workspace.resource-access-change' },
+          async (_request, effect) => ({ published: await effect(publish) })
+        );
+        return published;
+      },
       verifyOfflineConfirmation: (
         dataRoot,
         _scope,
