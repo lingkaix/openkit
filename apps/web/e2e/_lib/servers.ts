@@ -13,6 +13,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import type { Page } from '@playwright/test';
 import type { Core } from '../../../nanocore/src/test-support/core-process.js';
+import { releaseHostPorts } from '../../../nanocore/src/test-support/host-port.js';
 import {
   admitConversations,
   useModelProvider as applyModelProvider,
@@ -187,6 +188,8 @@ export async function startIsolatedWebStack(
   let webUrl = webUrls[0]!;
   let demo: LocalDemoSetup | null = null;
   let workers: StandInWorkers | null = null;
+  let workerProvider: ModelProvider | undefined;
+  let hostPortReserved = false;
   let assistantProvider: Awaited<ReturnType<typeof startFixtureAssistantProvider>> | undefined;
   let administrationProvider: ModelProvider | undefined;
   const prepareWorkers = options.withWorkers === true;
@@ -238,12 +241,20 @@ export async function startIsolatedWebStack(
       }
     }
   } catch (error) {
-    await Promise.allSettled([
-      ...(assistantProvider ? [assistantProvider.stop()] : []),
-      ...(administrationProvider ? [administrationProvider.close()] : []),
-      ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
-    ]);
-    throw error;
+    return await teardownAfterFailure(error, () =>
+      teardownIsolatedWebStack({
+        processStops: [],
+        alwaysCloseHandles: [
+          ...(assistantProvider ? [() => assistantProvider!.stop()] : []),
+          ...(administrationProvider ? [() => administrationProvider!.close()] : []),
+        ],
+        removeRoots: [...cleanupRoots].map(
+          ([root, identity]) =>
+            () =>
+              removeCleanupRoot(root, identity)
+        ),
+      })
+    );
   }
 
   let coreFailureCode: string | undefined;
@@ -351,18 +362,46 @@ export async function startIsolatedWebStack(
 
   /** Stops every spawned process and removes the exact roots owned by this stack. */
   const stop = async (): Promise<void> => {
-    await Promise.all([
-      stopProcess(core),
-      ...(web.child
-        ? [stopProcess(web.child, useWebProcessGroup ? web.child.pid : undefined)]
-        : []),
-    ]);
-    await Promise.all([
-      ...(workers ? [workers.stop()] : []),
-      ...(assistantProvider ? [assistantProvider.stop()] : []),
-      ...(administrationProvider ? [administrationProvider.close()] : []),
-      ...[...cleanupRoots].map(([root, identity]) => removeCleanupRoot(root, identity)),
-    ]);
+    const activeWorkers = workers;
+    const activeWebChild = web.child;
+    const activeWorkerProvider = workerProvider;
+    const activeAssistantProvider = assistantProvider;
+    const activeAdministrationProvider = administrationProvider;
+    await teardownIsolatedWebStack({
+      processStops: [
+        () => stopProcess(core),
+        ...(activeWebChild
+          ? [() => stopProcess(activeWebChild, useWebProcessGroup ? activeWebChild.pid : undefined)]
+          : []),
+      ],
+      alwaysCloseHandles: [
+        ...(activeWorkerProvider ? [() => activeWorkerProvider.close()] : []),
+        ...(activeAssistantProvider ? [() => activeAssistantProvider.stop()] : []),
+        ...(activeAdministrationProvider ? [() => activeAdministrationProvider.close()] : []),
+      ],
+      ...(activeWorkers
+        ? {
+            workers: {
+              stop: () => activeWorkers.stop(),
+              disconnect: () => activeWorkers.host.disconnect(),
+              closeProvider: () => activeWorkers.provider.close(),
+            },
+          }
+        : {}),
+      removeRoots: [...cleanupRoots].map(
+        ([root, identity]) =>
+          () =>
+            removeCleanupRoot(root, identity)
+      ),
+      ...(hostPortReserved
+        ? {
+            releasePreHandoffHostPorts: () => {
+              hostPortReserved = false;
+              releaseHostPorts();
+            },
+          }
+        : {}),
+    });
   };
 
   try {
@@ -386,12 +425,15 @@ export async function startIsolatedWebStack(
     }
     if (prepareWorkers) {
       await stopProcess(core);
-      const provider = await startStandInModel();
-      await seedStandInModel(dataRoot, provider);
+      workerProvider = await startStandInModel();
+      await seedStandInModel(dataRoot, workerProvider);
       const place = await configureStandInHost(dataRoot);
+      hostPortReserved = true;
       core = spawnCore();
       await waitForHttp(`${coreUrl}/api/health`, core, coreInstanceOwnsPort, () => coreFailureCode);
-      workers = await startStandInWorkers(coreUrl, dataRoot, place, provider, webUrls[0]!);
+      workers = await startStandInWorkers(coreUrl, dataRoot, place, workerProvider, webUrls[0]!);
+      workerProvider = undefined;
+      hostPortReserved = false;
       demo = await setupLocalDemo(coreUrl, workers.owner.session);
     }
     if (mode === 'local') {
@@ -421,8 +463,7 @@ export async function startIsolatedWebStack(
       },
     }));
   } catch (error) {
-    await stop();
-    throw error;
+    return await teardownAfterFailure(error, stop);
   }
 
   if (
@@ -431,8 +472,10 @@ export async function startIsolatedWebStack(
     web.child?.pid === undefined ||
     web.child.pid <= 0
   ) {
-    await stop();
-    throw new Error('Isolated Web stack could not record positive Core and Web child process ids.');
+    return await teardownAfterFailure(
+      new Error('Isolated Web stack could not record positive Core and Web child process ids.'),
+      stop
+    );
   }
   return {
     corePid: core.pid,
@@ -477,10 +520,11 @@ export async function startIsolatedWebDevServer(options: {
       stop: () => stopProcess(started.child, useWebProcessGroup ? webPid : undefined),
     };
   } catch (error) {
-    if (spawned.child) {
-      await stopProcess(spawned.child, useWebProcessGroup ? spawned.child.pid : undefined);
-    }
-    throw error;
+    return await teardownAfterFailure(error, async () => {
+      if (spawned.child) {
+        await stopProcess(spawned.child, useWebProcessGroup ? spawned.child.pid : undefined);
+      }
+    });
   }
 }
 
@@ -960,37 +1004,197 @@ async function waitForHttp(
   }
 }
 
+/** Minimal child-process handle required for process teardown. */
+export interface StoppableChildProcess {
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  kill(signal?: NodeJS.Signals | number): boolean;
+  once(event: 'exit', listener: (...args: unknown[]) => void): this;
+  off?(event: 'exit', listener: (...args: unknown[]) => void): this;
+}
+
+/** Injectable process-control hooks for deterministic, inert teardown testing. */
+export interface StopProcessOps {
+  readonly kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Owned resources released during isolated Web stack teardown.
+ *
+ * Pre-handoff (`workers` absent, `web.child` absent) owns `workerProvider` and `releasePreHandoffHostPorts`.
+ * Post-handoff (`workers` present, before or after `web.child`) transfers provider and host-port ownership to `workers`.
+ */
+export interface IsolatedWebStackTeardownOwners {
+  readonly processStops: readonly (() => Promise<void>)[];
+  readonly alwaysCloseHandles?: readonly (() => Promise<void>)[];
+  readonly workers?: {
+    readonly stop: () => Promise<void>;
+    readonly disconnect: () => Promise<void>;
+    readonly closeProvider: () => Promise<void>;
+  };
+  readonly removeRoots?: readonly (() => Promise<void>)[];
+  readonly releasePreHandoffHostPorts?: () => void;
+}
+
+function formatTeardownError(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
+/**
+ * Combines an originating failure with a teardown failure so neither error is lost.
+ */
+export function combineFailureWithTeardownError(
+  originalError: unknown,
+  teardownError: unknown
+): AggregateError {
+  const teardownErrors =
+    teardownError instanceof AggregateError ? teardownError.errors : [teardownError];
+  const errors = [originalError, ...teardownErrors];
+  return new AggregateError(
+    errors,
+    `${formatTeardownError(originalError)}; teardown failed: ${teardownErrors.map(formatTeardownError).join('; ')}`
+  );
+}
+
+/**
+ * Runs isolated Web stack teardown: settles every process stop before touching handles, closes
+ * independent handles even when a process stop is uncertain, and removes roots or releases Host
+ * ports only when every process owner is positively confirmed stopped.
+ */
+export async function teardownIsolatedWebStack(
+  owners: IsolatedWebStackTeardownOwners
+): Promise<void> {
+  const processResults = await Promise.allSettled(owners.processStops.map((stopOne) => stopOne()));
+  const processErrors = processResults
+    .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    .map((result) => result.reason);
+  const allProcessesStopped = processErrors.length === 0;
+
+  const handleClosers: (() => Promise<void>)[] = [...(owners.alwaysCloseHandles ?? [])];
+  if (owners.workers) {
+    if (allProcessesStopped) {
+      handleClosers.push(() => owners.workers!.stop());
+    } else {
+      handleClosers.push(
+        () => owners.workers!.disconnect(),
+        () => owners.workers!.closeProvider()
+      );
+    }
+  }
+  const handleResults = await Promise.allSettled(handleClosers.map((closeOne) => closeOne()));
+  const handleErrors = handleResults
+    .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    .map((result) => result.reason);
+
+  const cleanupErrors: unknown[] = [];
+  if (allProcessesStopped) {
+    const rootResults = await Promise.allSettled(
+      (owners.removeRoots ?? []).map((removeOne) => removeOne())
+    );
+    for (const result of rootResults) {
+      if (result.status === 'rejected') cleanupErrors.push(result.reason);
+    }
+    if (owners.releasePreHandoffHostPorts) {
+      try {
+        owners.releasePreHandoffHostPorts();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+  }
+
+  const allErrors = [...processErrors, ...handleErrors, ...cleanupErrors];
+  if (allErrors.length === 1) {
+    throw allErrors[0];
+  }
+  if (allErrors.length > 1) {
+    throw new AggregateError(
+      allErrors,
+      `Isolated Web stack teardown failed (${allErrors.length} errors): ${allErrors.map(formatTeardownError).join('; ')}`
+    );
+  }
+}
+
+/**
+ * Runs teardown after an originating failure and preserves both errors if teardown also rejects.
+ */
+export async function teardownAfterFailure(
+  originalError: unknown,
+  teardown: () => Promise<void>
+): Promise<never> {
+  let teardownError: unknown;
+  let teardownFailed = false;
+  try {
+    await teardown();
+  } catch (error) {
+    teardownError = error;
+    teardownFailed = true;
+  }
+  if (teardownFailed) {
+    throw combineFailureWithTeardownError(originalError, teardownError);
+  }
+  throw originalError;
+}
+
 /**
  * Stops one spawned child process.
  *
  * @param child Child process to stop.
  * @param processGroupId Detached POSIX process-group id when descendants share cleanup ownership.
- * @throws When a detached process group remains live after the TERM and KILL cleanup deadlines.
+ * @param ops Optional inert process-control hooks for deterministic testing.
+ * @throws When a detached process group remains live or teardown outcome is UNKNOWN.
  */
-async function stopProcess(child: HarnessChildProcess, processGroupId?: number): Promise<void> {
+export async function stopProcess(
+  child: StoppableChildProcess,
+  processGroupId?: number,
+  ops?: StopProcessOps
+): Promise<void> {
+  const kill =
+    ops?.kill ??
+    ((pid: number, signal: NodeJS.Signals | 0) => {
+      process.kill(pid, signal);
+    });
+  const now = ops?.now ?? (() => Date.now());
+  const wait = ops?.sleep ?? sleep;
+
   if (processGroupId !== undefined) {
     for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
       try {
-        process.kill(-processGroupId, signal);
+        kill(-processGroupId, signal);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ESRCH') {
           return;
+        }
+        if (code === 'EPERM') {
+          throw new Error(
+            `Detached Web process group teardown outcome is UNKNOWN: EPERM while delivering ${signal}.`,
+            { cause: error }
+          );
         }
         throw error;
       }
 
-      const deadline = Date.now() + 2_000;
-      while (Date.now() < deadline) {
+      const deadline = now() + 2_000;
+      while (now() < deadline) {
         try {
-          process.kill(-processGroupId, 0);
+          kill(-processGroupId, 0);
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'ESRCH' || code === 'EPERM') {
+          if (code === 'ESRCH') {
             return;
+          }
+          if (code === 'EPERM') {
+            throw new Error(
+              `Detached Web process group teardown outcome is UNKNOWN: EPERM while probing after ${signal}.`,
+              { cause: error }
+            );
           }
           throw error;
         }
-        await sleep(10);
+        await wait(10);
       }
     }
     throw new Error(
@@ -1002,16 +1206,30 @@ async function stopProcess(child: HarnessChildProcess, processGroupId?: number):
     return;
   }
 
-  const exited = new Promise<boolean>((resolve) => child.once('exit', () => resolve(true)));
-  child.kill('SIGTERM');
-  const terminated = await Promise.race([exited, sleep(2_000).then(() => false)]);
+  let onExit: (() => void) | undefined;
+  const exited = new Promise<boolean>((resolve) => {
+    onExit = () => resolve(true);
+    child.once('exit', onExit);
+  });
+  try {
+    child.kill('SIGTERM');
+    const terminated = await Promise.race([exited, wait(2_000).then(() => false)]);
+    if (terminated || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
 
-  if (terminated || child.exitCode !== null || child.signalCode !== null) {
-    return;
+    child.kill('SIGKILL');
+    const killed = await Promise.race([exited, wait(2_000).then(() => false)]);
+    if (killed || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+
+    throw new Error(
+      'Child process teardown outcome is UNKNOWN: process did not confirm exit after the SIGTERM and SIGKILL cleanup deadlines.'
+    );
+  } finally {
+    if (onExit) child.off?.('exit', onExit);
   }
-
-  child.kill('SIGKILL');
-  await Promise.race([exited, sleep(2_000)]);
 }
 
 /**
