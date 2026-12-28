@@ -2557,7 +2557,7 @@ async function pollHarness(client: ClientHttp2Session, binding: string, sandboxB
     JSON.stringify({
       report: {
         contract: 'openkit-worker-v2',
-        adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+        adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] }],
       },
       schemaVersion: 2,
     }),

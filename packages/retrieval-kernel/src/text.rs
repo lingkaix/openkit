@@ -2,6 +2,7 @@
 use crate::model::{Result, error, io_error};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::fmt::Write;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path};
@@ -76,11 +77,21 @@ pub(crate) fn digest_reader(reader: &mut impl Read, budget: &Budget) -> Result<(
         hash.update(&bytes[..n]);
         size += n as u64;
     }
-    Ok((format!("{:x}", hash.finalize()), size))
+    Ok((hex_digest(&hash.finalize()), size))
 }
+
+/// Encode SHA-256 bytes in the lowercase hexadecimal form stored with each source.
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
+
 /// SHA-256 of bounded metadata or serialized identity.
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex_digest(&Sha256::digest(bytes))
 }
 
 /// Open each relative component through a held directory descriptor, refusing symlinks.
@@ -214,7 +225,7 @@ pub(crate) fn inspect(
     }
     file.seek(SeekFrom::Start(0)).map_err(io_error)?;
     Ok((
-        format!("{:x}", hash.finalize()),
+        hex_digest(&hash.finalize()),
         size,
         if kana {
             "ja"

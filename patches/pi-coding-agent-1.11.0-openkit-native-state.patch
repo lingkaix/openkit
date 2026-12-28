@@ -1,15 +1,15 @@
 --- a/dist/extensions/mcp/index.js
 +++ b/dist/extensions/mcp/index.js
-@@ -314,7 +314,7 @@
-                     name: assignName(tool.name, `${server}\0${tool.name}`),
-                     exposure: getMcpToolExposure(entry.config, tool.name),
+@@ -335,7 +335,7 @@
+                         ? "codemode"
+                         : toToolExposure(getMcpToolExposure(entry.config, tool.name)),
                      namespace,
 -                    timeoutMs: connection.timeoutMs,
 +                    timeoutMs: options.toolTimeoutMs?.(server, tool.name) ?? connection.timeoutMs,
                      getClient: async () => {
                          // A prepared call can outlive this definition's connection while the readiness
                          // hook waits for a disable/re-enable. Resolve the replacement at execution time.
-@@ -440,6 +440,7 @@
+@@ -488,6 +488,7 @@
                  tokensAtSignIn.delete(connection);
              else if (!tokensAtSignIn.has(connection))
                  tokensAtSignIn.set(connection, storedTokens(connection));
@@ -19,7 +19,7 @@
          /** Reconnect servers that need a sign-in when their credentials were stored since. */
 --- a/dist/extensions/mcp/index.d.ts
 +++ b/dist/extensions/mcp/index.d.ts
-@@ -52,6 +52,10 @@
+@@ -54,6 +54,10 @@
       * waited for when a script or search needs them. Default: 10000.
       */
      startupWaitMs?: number;
@@ -32,7 +32,7 @@
  export declare const MCP_SERVERS_SECTION = "mcp_servers";
 --- a/dist/extensions/mcp/runtime.js
 +++ b/dist/extensions/mcp/runtime.js
-@@ -48,13 +48,14 @@
+@@ -61,13 +61,14 @@
      }
      return value;
  }

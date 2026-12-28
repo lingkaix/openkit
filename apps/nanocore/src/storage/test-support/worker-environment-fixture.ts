@@ -337,7 +337,7 @@ export function sampleAgentManifestJson(imageRef = 'openkit/codex:latest'): stri
     runtime: {
       kind: 'codex',
       adapter: 'codex',
-      version: '0.169.0',
+      version: '0.180.0',
       image: { kind: 'reference', pullPolicy: 'if-not-present', ref: imageRef },
       binaries: [{ id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' }],
     },

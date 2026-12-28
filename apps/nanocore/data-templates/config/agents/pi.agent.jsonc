@@ -6,7 +6,7 @@
   "runtime": {
     "kind": "pi",
     "adapter": "pi",
-    "version": "1.5.2",
+    "version": "1.11.0",
     "image": {
       "kind": "reference",
       "ref": "openkit/worker-runtimes:dev",

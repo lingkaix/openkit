@@ -42,11 +42,11 @@ test "$(node --version)" = "v26.15.1"
 test "$(pnpm --version)" = "10.34.10"
 # Native worker processes can start with only PATH and their retained HOME.
 test "$(env -i PATH="${PATH}" HOME="${HOME}" pnpm --version)" = "10.34.10"
-test "$(python --version)" = "Python 3.14.6"
-test "$(python3 --version)" = "Python 3.14.6"
-uv --version | grep -Eq '^uv 0[.]11[.]30([[:space:]]|$)'
-gh --version | grep -Fq 'gh version 2.96.0'
-mise --version | grep -Fq '2026.8.14'
+test "$(python --version)" = "Python 3.15.3"
+test "$(python3 --version)" = "Python 3.15.3"
+uv --version | grep -Eq '^uv 0[.]14[.]0([[:space:]]|$)'
+gh --version | grep -Eq '^gh version 2[.]108[.]0([[:space:]]|$)'
+mise --version | grep -Eq '^2026[.]12[.]16([[:space:]]|$)'
 test "$(stat -c '%u' /usr/local/bin/mise)" -eq 0
 test ! -w /usr/local/bin/mise
 pip --version >/dev/null

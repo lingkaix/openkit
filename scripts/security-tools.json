@@ -1,16 +1,16 @@
 {
   "zizmor": {
-    "version": "1.32.0",
-    "publishedAt": "2026-11-02T23:57:55Z",
+    "version": "1.33.1",
+    "publishedAt": "2026-11-22T22:36:57Z",
     "platforms": {
       "amd64": {
-        "url": "https://github.com/zizmorcore/zizmor/releases/download/v1.32.0/zizmor-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b",
+        "url": "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43",
         "member": "zizmor"
       },
       "arm64": {
-        "url": "https://github.com/zizmorcore/zizmor/releases/download/v1.32.0/zizmor-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "cb152b207f815116d7fa1c1ee4614f61578803351395052908095e79adfd9fd0",
+        "url": "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35",
         "member": "zizmor"
       }
     }
@@ -32,47 +32,47 @@
     }
   },
   "osv-scanner": {
-    "version": "2.7.1",
-    "publishedAt": "2026-11-09T04:15:04Z",
+    "version": "2.8.1",
+    "publishedAt": "2026-12-22T06:14:03Z",
     "platforms": {
       "amd64": {
-        "url": "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64",
-        "sha256": "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+        "url": "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64",
+        "sha256": "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
       },
       "arm64": {
-        "url": "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_arm64",
-        "sha256": "983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81"
+        "url": "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_arm64",
+        "sha256": "883a9bd165b837e92a745ec87d7a307d663420009f553d1a78415a399a7d63fc"
       }
     }
   },
   "syft": {
-    "version": "1.57.1",
-    "publishedAt": "2026-11-09T14:39:42Z",
+    "version": "1.58.0",
+    "publishedAt": "2026-12-16T19:39:57Z",
     "platforms": {
       "amd64": {
-        "url": "https://github.com/anchore/syft/releases/download/v1.57.1/syft_1.57.1_linux_amd64.tar.gz",
-        "sha256": "bf52519eb57f675d47c07d43213cb6dff6449f3d6d1147ff6701ed91f44eef0c",
+        "url": "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz",
+        "sha256": "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8",
         "member": "syft"
       },
       "arm64": {
-        "url": "https://github.com/anchore/syft/releases/download/v1.57.1/syft_1.57.1_linux_arm64.tar.gz",
-        "sha256": "aa3d3e07344f590bcce8d31043b752daa76c8a56c2aa34ceeee63c6168152582",
+        "url": "https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_arm64.tar.gz",
+        "sha256": "3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2",
         "member": "syft"
       }
     }
   },
   "cargo-auditable": {
-    "version": "0.7.7",
-    "publishedAt": "2026-10-02T13:14:19Z",
+    "version": "0.7.8",
+    "publishedAt": "2026-11-25T11:53:06Z",
     "platforms": {
       "amd64": {
-        "url": "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.7/cargo-auditable-x86_64-unknown-linux-musl.tar.xz",
-        "sha256": "7676443367c5e33d9fb22acef63cccb5e9202de12dae1b0579995eb3e2bc7a18",
+        "url": "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-x86_64-unknown-linux-musl.tar.xz",
+        "sha256": "6de0005fc0d414551da45d679bca258565d521ff8ee51c9da10ceed6b957a033",
         "member": "cargo-auditable-x86_64-unknown-linux-musl/cargo-auditable"
       },
       "arm64": {
-        "url": "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.7/cargo-auditable-aarch64-unknown-linux-musl.tar.xz",
-        "sha256": "c324af56990601354bbf40080f582ba46f8ec8b807a1388e25bb7e429d285c18",
+        "url": "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-aarch64-unknown-linux-musl.tar.xz",
+        "sha256": "3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5",
         "member": "cargo-auditable-aarch64-unknown-linux-musl/cargo-auditable"
       }
     }

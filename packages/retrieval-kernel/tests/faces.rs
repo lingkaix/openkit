@@ -7,6 +7,14 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
+/// Encode the fixture bytes as a lowercase SHA-256 digest for the wire request.
+fn fixture_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Run the actual shipped executable and parse its finite newline-delimited output.
 fn execute(root: &Path, args: &[&str], frames: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_retrieval-kernel"))
@@ -118,7 +126,7 @@ fn local_service_contract_smoke_and_revocation_after_restart() {
     let store = TempDir::new().unwrap();
     let bytes = b"public marker";
     fs::write(root.path().join("source"), bytes).unwrap();
-    let hash = format!("{:x}", Sha256::digest(bytes));
+    let hash = fixture_digest(bytes);
     let view = json!({"scope":"public","documents":[{"key":{"namespace":"fixture","id":"source"},"revision":"1","digest":hash,"size":bytes.len(),"name":"source","title":"unrelated","media_type":"text/plain","content":{"kind":"text","path":"source"}}]});
     let args = [
         "service",
@@ -230,7 +238,7 @@ fn filesystem_growth_failure_preserves_last_commit() {
     };
     let prior = kernel.publish(empty, None).unwrap();
     fs::write(root.path().join("source"), b"canonical bytes").unwrap();
-    let digest = format!("{:x}", Sha256::digest(b"canonical bytes"));
+    let digest = fixture_digest(b"canonical bytes");
     let metadata: std::collections::BTreeMap<_, _> = (0..64)
         .map(|number| (format!("f{number:02}"), "x".repeat(200)))
         .collect();
@@ -292,7 +300,7 @@ fn local_service_adapter_text_round_trip() {
     let root = TempDir::new().unwrap();
     let store = TempDir::new().unwrap();
     let text = "hello\nworld";
-    let view = json!({"scope":"items","documents":[{"key":{"namespace":"items","id":"item-1"},"revision":"1","digest":format!("{:x}", Sha256::digest(text.as_bytes())),"size":text.len(),"name":"item-1","media_type":"text/plain","content":{"kind":"inline-text","text":text},"locator":"item-1"}]});
+    let view = json!({"scope":"items","documents":[{"key":{"namespace":"items","id":"item-1"},"revision":"1","digest":fixture_digest(text.as_bytes()),"size":text.len(),"name":"item-1","media_type":"text/plain","content":{"kind":"inline-text","text":text},"locator":"item-1"}]});
     let frames = [
         json!({"version":1,"id":1,"op":"publish","view":view,"expected_generation":null}),
         json!({"version":1,"id":2,"op":"search","request":{"mode":"lexical","query":"world","scopes":[view],"limit":20}}),
@@ -331,7 +339,7 @@ fn digest_window_service_is_bounded_and_confined() {
     fs::write(root.path().join("source"), &bytes).unwrap();
     let request = json!({"version":1,"id":1,"op":"digest-windows","request":{
         "path":"source","source_bytes":bytes.len(),"start":0,"end":bytes.len(),
-        "patterns":[{"window_bytes":6,"encoding":"bytes","digests":[format!("{:x}",Sha256::digest(b"needle"))]}],
+        "patterns":[{"window_bytes":6,"encoding":"bytes","digests":[fixture_digest(b"needle")]}],
         "bounds":{"max_bytes":bytes.len(),"max_matches":2,"timeout_ms":10000}
     }});
     let mut overflow = request.clone();

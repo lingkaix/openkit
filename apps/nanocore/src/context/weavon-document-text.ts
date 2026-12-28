@@ -28,13 +28,13 @@ export type WeavonDocumentFormat = (typeof WEAVON_DOCUMENT_MEDIA_TYPES)[WeavonDo
 
 /** Pinned Weavon release and extracted static binary SHA-256 digests; mirrored with scripts/document-reader-tools.json. */
 export const WEAVON_PINNED_RELEASE = Object.freeze({
-  version: '0.3.0',
+  version: '0.3.2',
   platforms: Object.freeze({
     amd64: Object.freeze({
-      binarySha256: '777f5d3cc8f58614df42bc9ed81cb7940c7430478fefcaac673bd27024b680aa',
+      binarySha256: 'e2fdf6f2621d96b0085faca521a90a36ab2efad7262a0b7ba6267d14b0ddf590',
     }),
     arm64: Object.freeze({
-      binarySha256: 'cd563ef2b11164009c198395adffa8e5f22a79a447344fb32c83cb69f46ce396',
+      binarySha256: 'e46c54f60a66d646a95fa5e72ee90bc0aead7f8e30c3f64d1fa183c69a822c3a',
     }),
   }),
 } as const);

@@ -18,7 +18,7 @@ import {
 
 const REPORT = {
   contract: 'openkit-worker-v2',
-  adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+  adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] }],
 };
 const CLOSED = { childState: 'absent', privateState: 'absent', state: 'closed' };
 
@@ -225,8 +225,8 @@ it('isolates a 400 bad result to the faulted Harness so its caller gets a defini
   const MULTI_REPORT = {
     contract: 'openkit-worker-v2',
     adapters: [
-      { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-      { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+      { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+      { kind: 'pi', nativeVersion: '1.11.0', features: [] },
     ],
   };
   const broker = createWorkerHarnessBroker({
@@ -355,8 +355,8 @@ it('dispatches and settles multiple Harnesses concurrently on one Sandbox withou
   const MULTI_REPORT = {
     contract: 'openkit-worker-v2',
     adapters: [
-      { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-      { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+      { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+      { kind: 'pi', nativeVersion: '1.11.0', features: [] },
     ],
   };
   const broker = createWorkerHarnessBroker({
@@ -543,7 +543,7 @@ it('dispatches and settles multiple Harnesses concurrently on one Sandbox withou
   const drifted = await post('poll', {
     report: {
       contract: 'openkit-worker-v2',
-      adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: [] }],
+      adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: [] }],
     },
     harnesses: [{ harnessInstanceId: 'hinst_b', nextSequence: 4 }],
   });
@@ -558,8 +558,8 @@ it('serves a ready sibling immediately while another Harness is preparing an asy
   const MULTI_REPORT = {
     contract: 'openkit-worker-v2',
     adapters: [
-      { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-      { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+      { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+      { kind: 'pi', nativeVersion: '1.11.0', features: [] },
     ],
   };
   const broker = createWorkerHarnessBroker({
@@ -826,8 +826,8 @@ it('bounds dynamic decision wait so a sibling going busy to ready gets its close
       report: {
         contract: 'openkit-worker-v2',
         adapters: [
-          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+          { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+          { kind: 'pi', nativeVersion: '1.11.0', features: [] },
         ],
       },
       harnesses,
@@ -976,8 +976,8 @@ it('asks concurrent async Harnesses together, drops late positive answers, ends 
       report: {
         contract: 'openkit-worker-v2',
         adapters: [
-          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+          { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+          { kind: 'pi', nativeVersion: '1.11.0', features: [] },
         ],
       },
       harnesses,
