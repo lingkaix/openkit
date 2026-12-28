@@ -744,8 +744,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
           .prepare(`SELECT COUNT(*) AS c FROM audit_events WHERE request_id = ?`)
           .get(badWireReqId) as { readonly c: number }
       ).c;
+      const decisionCount = (
+        wireDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM permission_decisions WHERE context_summary_json LIKE ?`
+          )
+          .get(`%${badWireReqId}%`) as { readonly c: number }
+      ).c;
       expect(receiptCount).toBe(0);
       expect(auditCount).toBe(0);
+      expect(decisionCount).toBe(0);
     } finally {
       wireDb.close();
     }
@@ -1352,6 +1360,283 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     ).toBeUndefined();
   });
 
+  it('refuses public config.read and config.apply removal independently on matching-digest wrong provider_id damage with zero effects vs intact control', async () => {
+    const boot = await bootRealComposedCore('local');
+    const readDamagedKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const removeDamagedKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const intactKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+
+    const readDamagedProviderKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_bad_id_read',
+    };
+    const removeDamagedProviderKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_bad_id_remove',
+    };
+    const intactProviderKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_intact_id',
+    };
+
+    const createAndRead = async (key: ConfigEntityKey, displayName: string, secretRef: string) => {
+      const init = await boot.client.operations['config.read']({ key });
+      const created = await boot.client.operations['config.apply']({
+        key,
+        expectedRevisionId: init.currentRevisionId,
+        text: vaultKeyProviderText(key.instanceId, displayName, secretRef),
+        remove: false,
+        reason: `Create ${key.instanceId}`,
+        requestId: randomUUID(),
+        targetGeneration: init.targetGeneration,
+      });
+      const authorizedRead = await boot.client.operations['config.read']({ key });
+      expect(authorizedRead.providerKeyBinding).toEqual({
+        secretRef,
+        state: 'active',
+        materialVersion: 1,
+      });
+      return { created, authorizedRead };
+    };
+
+    const readDamaged = await createAndRead(
+      readDamagedProviderKey,
+      'Bad ID Read Provider',
+      readDamagedKey.secretRef
+    );
+    const removeDamaged = await createAndRead(
+      removeDamagedProviderKey,
+      'Bad ID Remove Provider',
+      removeDamagedKey.secretRef
+    );
+    const intact = await createAndRead(
+      intactProviderKey,
+      'Intact ID Provider',
+      intactKey.secretRef
+    );
+
+    const tamperBodyIdWithMatchingDigest = (
+      key: ConfigEntityKey,
+      revisionId: string,
+      displayName: string,
+      secretRef: string
+    ): void => {
+      const wrongDoc = providerKindDescriptor.parseDocument(
+        JSON.parse(vaultKeyProviderText('prov_other_id', displayName, secretRef)),
+        { ...key, instanceId: 'prov_other_id' }
+      ).document;
+      const matchingDigest = providerKindDescriptor.computeDocumentDigest(wrongDoc);
+      const db = new Database(coreDbPath(boot.dataRoot));
+      try {
+        db.prepare(`UPDATE config_provider_bodies SET provider_id = ? WHERE revision_id = ?`).run(
+          'prov_other_id',
+          revisionId
+        );
+        const triggers = db
+          .prepare(
+            `SELECT name, sql FROM sqlite_master
+             WHERE type = 'trigger' AND tbl_name = 'config_revisions' AND sql IS NOT NULL`
+          )
+          .all() as { readonly name: string; readonly sql: string }[];
+        for (const trigger of triggers) {
+          db.exec(`DROP TRIGGER "${trigger.name}"`);
+        }
+        try {
+          db.prepare(`UPDATE config_revisions SET document_digest = ? WHERE revision_id = ?`).run(
+            matchingDigest,
+            revisionId
+          );
+        } finally {
+          for (const trigger of triggers) {
+            db.exec(trigger.sql);
+          }
+        }
+      } finally {
+        db.close();
+      }
+    };
+
+    tamperBodyIdWithMatchingDigest(
+      readDamagedProviderKey,
+      readDamaged.created.revisionId,
+      'Bad ID Read Provider',
+      readDamagedKey.secretRef
+    );
+    tamperBodyIdWithMatchingDigest(
+      removeDamagedProviderKey,
+      removeDamaged.created.revisionId,
+      'Bad ID Remove Provider',
+      removeDamagedKey.secretRef
+    );
+
+    // 1. Public config.read refuses matching-digest wrong provider_id with 409 recovery_required and no returned binding.
+    let readOutcome:
+      | { readonly accepted: true; readonly bindingPresent: boolean }
+      | { readonly accepted: false; readonly status?: unknown; readonly code?: unknown };
+    try {
+      const res = await boot.client.operations['config.read']({ key: readDamagedProviderKey });
+      readOutcome = { accepted: true, bindingPresent: Boolean(res.providerKeyBinding) };
+    } catch (error) {
+      readOutcome = {
+        accepted: false,
+        status: (error as { status?: unknown }).status,
+        code: (error as { code?: unknown }).code,
+      };
+    }
+
+    // 2. Public config.apply removal using pre-damage authorized read binding refuses 409 recovery_required with zero effects.
+    const badIdRemoveReqId = randomUUID();
+    let removeOutcome:
+      | { readonly removed: true; readonly externalErasure?: unknown }
+      | { readonly removed: false; readonly status?: unknown; readonly code?: unknown };
+    try {
+      const res = await boot.client.operations['config.apply']({
+        key: removeDamagedProviderKey,
+        expectedRevisionId: removeDamaged.authorizedRead.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Attempt removal of matching-digest wrong provider_id body',
+        requestId: badIdRemoveReqId,
+        targetGeneration: removeDamaged.authorizedRead.targetGeneration,
+        expectedProviderKey: removeDamaged.authorizedRead.providerKeyBinding,
+      });
+      removeOutcome = { removed: true, externalErasure: res.externalErasure };
+    } catch (error) {
+      removeOutcome = {
+        removed: false,
+        status: (error as { status?: unknown }).status,
+        code: (error as { code?: unknown }).code,
+      };
+    }
+
+    console.info(
+      JSON.stringify({
+        probe: '9022-matching-digest-wrong-provider-id-read-and-remove',
+        readOutcome,
+        removeOutcome,
+      })
+    );
+
+    expect(readOutcome).toEqual({
+      accepted: false,
+      status: 409,
+      code: 'recovery_required',
+    });
+    expect(removeOutcome).toEqual({
+      removed: false,
+      status: 409,
+      code: 'recovery_required',
+    });
+
+    // Verify zero head, Vault, decision, Audit, receipt, or external-erasure effects on the damaged remove target.
+    const vaultAfterBadIdRemove = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      removeDamagedKey.referenceId
+    );
+    expect(vaultAfterBadIdRemove?.reference.status).toBe('active');
+    expect(vaultAfterBadIdRemove?.reference.endedAt).toBeNull();
+    expect(vaultAfterBadIdRemove?.reference.currentVersion).toBe(1);
+    expect(vaultAfterBadIdRemove?.materialVersion).toBe(1);
+    expect(await canOpenServerKey(boot.vault, removeDamagedKey.referenceId)).toBe(true);
+    expect(await canOpenServerKey(boot.vault, readDamagedKey.referenceId)).toBe(true);
+
+    const verifyDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const headRow = verifyDb
+        .prepare(
+          `SELECT revision_id FROM config_heads
+           WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'provider' AND instance_id = ?`
+        )
+        .get('prov_bad_id_remove') as { readonly revision_id: string } | undefined;
+      const tombstones = (
+        verifyDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM config_revisions
+             WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'provider'
+               AND instance_id = 'prov_bad_id_remove' AND removed = 1`
+          )
+          .get() as { readonly c: number }
+      ).c;
+      const receipts = (
+        verifyDb
+          .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
+          .get(badIdRemoveReqId) as { readonly c: number }
+      ).c;
+      const audits = (
+        verifyDb
+          .prepare(`SELECT COUNT(*) AS c FROM audit_events WHERE request_id = ?`)
+          .get(badIdRemoveReqId) as { readonly c: number }
+      ).c;
+      const decisions = (
+        verifyDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM permission_decisions WHERE context_summary_json LIKE ?`
+          )
+          .get(`%${badIdRemoveReqId}%`) as { readonly c: number }
+      ).c;
+      const materialRows = (
+        verifyDb
+          .prepare(`SELECT COUNT(*) AS c FROM vault_material WHERE reference_id = ?`)
+          .get(removeDamagedKey.referenceId) as { readonly c: number }
+      ).c;
+      expect(headRow?.revision_id).toBe(removeDamaged.created.revisionId);
+      expect(tombstones).toBe(0);
+      expect(receipts).toBe(0);
+      expect(audits).toBe(0);
+      expect(decisions).toBe(0);
+      expect(materialRows).toBe(1);
+    } finally {
+      verifyDb.close();
+    }
+
+    // 3. Intact control: config.read returns active binding and config.apply removes + erases cleanly.
+    const intactReadAfter = await boot.client.operations['config.read']({
+      key: intactProviderKey,
+    });
+    expect(intactReadAfter.providerKeyBinding).toEqual({
+      secretRef: intactKey.secretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
+    const intactRemoved = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply']({
+        key: intactProviderKey,
+        expectedRevisionId: intact.authorizedRead.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Remove intact control provider',
+        requestId: randomUUID(),
+        targetGeneration: intact.authorizedRead.targetGeneration,
+        expectedProviderKey: intact.authorizedRead.providerKeyBinding,
+      })
+    );
+    expect(intactRemoved.removed).toBe(true);
+    expect(intactRemoved.externalErasure).toEqual({
+      status: 'confirmed',
+      referenceId: intactKey.referenceId,
+    });
+    expect(await canOpenServerKey(boot.vault, intactKey.referenceId)).toBe(false);
+  });
+
   it('binds config.read key version through real config.apply removal, refusing stale revision and completed rotation while withdrawing exact key once', async () => {
     const boot = await bootRealComposedCore('local');
     const { referenceId, secretRef } = await storeServerKeyThroughOwner({
@@ -1570,6 +1855,13 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
           .prepare(`SELECT COUNT(*) AS c FROM audit_events WHERE request_id = ?`)
           .get(missingBindingReqId) as { readonly c: number }
       ).c;
+      const missingBindingDecisions = (
+        winDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM permission_decisions WHERE context_summary_json LIKE ?`
+          )
+          .get(`%${missingBindingReqId}%`) as { readonly c: number }
+      ).c;
       const staleMatReceipts = (
         winDb
           .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
@@ -1611,6 +1903,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       ).c;
       expect(missingBindingReceipts).toBe(0);
       expect(missingBindingAudits).toBe(0);
+      expect(missingBindingDecisions).toBe(0);
       expect(staleMatReceipts).toBe(0);
       expect(staleMatAudits).toBe(0);
       expect(staleMatDecisions).toBe(0);
@@ -1696,12 +1989,52 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     });
 
     const abortReqId = randomUUID();
+    const removeInput = {
+      key: providerKey,
+      expectedRevisionId: readActive.currentRevisionId,
+      text: null,
+      remove: true,
+      reason: 'Remove provider with simulated receipt insert abort',
+      requestId: abortReqId,
+      targetGeneration: readActive.targetGeneration,
+      expectedProviderKey: readActive.providerKeyBinding,
+    } as const;
     const triggerDb = new Database(coreDbPath(boot.dataRoot));
     try {
+      // Trigger fires ONLY when tombstone revision, head, decision, Audit, Vault revocation,
+      // and vault_material deletion ALL already ran inside the SAME SQLite write transaction.
       triggerDb.exec(
         `CREATE TRIGGER test_abort_joined_provider_removal_receipt
          BEFORE INSERT ON idempotency_requests
          WHEN NEW.request_id = '${abortReqId}'
+           AND EXISTS (
+             SELECT 1
+             FROM config_revisions r
+             JOIN config_heads h
+               ON h.scope_kind = r.scope_kind
+              AND h.owner_id = r.owner_id
+              AND h.kind = r.kind
+              AND h.instance_id = r.instance_id
+              AND h.revision_id = r.revision_id
+             JOIN permission_decisions d
+               ON d.decision_id = r.decision_id
+             JOIN audit_events a
+               ON a.audit_event_id = r.audit_event_id
+             JOIN vault_references v
+               ON v.reference_id = '${referenceId}'
+             WHERE r.scope_kind = 'server'
+               AND r.owner_id = 'server'
+               AND r.kind = 'provider'
+               AND r.instance_id = 'prov_joined_rollback'
+               AND r.removed = 1
+               AND r.predecessor_id = '${created.revisionId}'
+               AND a.request_id = '${abortReqId}'
+               AND a.action = 'config.apply'
+               AND v.status = 'revoked'
+               AND NOT EXISTS (
+                 SELECT 1 FROM vault_material vm WHERE vm.reference_id = '${referenceId}'
+               )
+           )
          BEGIN
            SELECT RAISE(ABORT, 'simulated-joined-provider-removal-abort');
          END;`
@@ -1710,18 +2043,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       triggerDb.close();
     }
 
-    await expect(
-      boot.client.operations['config.apply']({
-        key: providerKey,
-        expectedRevisionId: readActive.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove provider with simulated receipt insert abort',
-        requestId: abortReqId,
-        targetGeneration: readActive.targetGeneration,
-        expectedProviderKey: readActive.providerKeyBinding,
-      })
-    ).rejects.toBeInstanceOf(Error);
+    let abortError: { readonly status?: unknown; readonly code?: unknown } | null = null;
+    try {
+      await boot.client.operations['config.apply'](removeInput);
+    } catch (error) {
+      abortError = {
+        status: (error as { status?: unknown }).status,
+        code: (error as { code?: unknown }).code,
+      };
+    }
+    expect(abortError).toMatchObject({ status: 500 });
 
     // Verify full joined rollback: head still active at created revision, zero tombstone/decision/Audit/receipt,
     // and Vault reference + material remain active and openable.
@@ -1786,20 +2117,14 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       checkDb.close();
     }
 
-    // After clearing the fault, removal succeeds cleanly in one joined Core tx.
+    // With ONLY the receipt-stage trigger dropped, the IDENTICAL command (exact same requestId
+    // and reason) commits cleanly as a fresh non-replayed write, proving the prior failure was
+    // strictly the late receipt-stage abort after prior in-tx writes and left zero residue.
     const cleanRemove = ConfigApplyResponseSchema.parse(
-      await boot.client.operations['config.apply']({
-        key: providerKey,
-        expectedRevisionId: headAfterAbort.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove provider cleanly after rollback',
-        requestId: randomUUID(),
-        targetGeneration: headAfterAbort.targetGeneration,
-        expectedProviderKey: headAfterAbort.providerKeyBinding,
-      })
+      await boot.client.operations['config.apply'](removeInput)
     );
     expect(cleanRemove.removed).toBe(true);
+    expect(cleanRemove.replayed).toBe(false);
     expect(cleanRemove.externalErasure).toEqual({ status: 'confirmed', referenceId });
     expect(await canOpenServerKey(boot.vault, referenceId)).toBe(false);
   });
@@ -1993,8 +2318,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
           .prepare(`SELECT COUNT(*) AS c FROM audit_events WHERE request_id = ?`)
           .get(staleAbsentReqId) as { readonly c: number }
       ).c;
+      const staleDecisions = (
+        verifyAbsentDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM permission_decisions WHERE context_summary_json LIKE ?`
+          )
+          .get(`%${staleAbsentReqId}%`) as { readonly c: number }
+      ).c;
       expect(staleReceipts).toBe(0);
       expect(staleAudits).toBe(0);
+      expect(staleDecisions).toBe(0);
     } finally {
       verifyAbsentDb.close();
     }
@@ -2257,6 +2590,40 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     ).rejects.toMatchObject({ status: 409, code: 'conflict' });
     const absentAfter = await boot.client.operations['config.read']({ key: absentKey });
     expect(absentAfter.currentRevisionId).toBeNull();
+    const absentCheckDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const absentRevs = (
+        absentCheckDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM config_revisions
+             WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'provider' AND instance_id = ?`
+          )
+          .get('prov_absent_create') as { readonly c: number }
+      ).c;
+      const absentReceipts = (
+        absentCheckDb
+          .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
+          .get(absentReqId) as { readonly c: number }
+      ).c;
+      const absentAudits = (
+        absentCheckDb
+          .prepare(`SELECT COUNT(*) AS c FROM audit_events WHERE request_id = ?`)
+          .get(absentReqId) as { readonly c: number }
+      ).c;
+      const absentDecisions = (
+        absentCheckDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM permission_decisions WHERE context_summary_json LIKE ?`
+          )
+          .get(`%${absentReqId}%`) as { readonly c: number }
+      ).c;
+      expect(absentRevs).toBe(0);
+      expect(absentReceipts).toBe(0);
+      expect(absentAudits).toBe(0);
+      expect(absentDecisions).toBe(0);
+    } finally {
+      absentCheckDb.close();
+    }
 
     // 2. Subscription profile removal leaves Server provider-subscription-oauth Vault item, standing config, and observation intact.
     const pair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'work' };
