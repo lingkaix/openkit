@@ -354,11 +354,12 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         body: JSON.stringify(body),
       });
     });
+    let includeBlockingAttention = true;
     await page.route('**/api/app/operations/attention.list', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(attention),
+        body: JSON.stringify(includeBlockingAttention ? attention : { items: [] }),
       });
     });
     const readState = { scope: 'window', readItemIds: [] as string[], unreadItemIds: [noteId] };
@@ -395,10 +396,25 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
     ] as const) {
       revealNew = false;
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      // Verify the unblocked running turn shows Thinking without a false stall notice before
+      // blocking attention items take header priority ("Waiting for you · 2 decisions").
+      includeBlockingAttention = false;
       await page.goto(prefix);
       await expect(page.getByText('Live note from Ada').first()).toBeVisible({ timeout: 20_000 });
       await expect(page.getByText(/no activity for/)).toHaveCount(0);
       await expect(page.getByText(/Thinking/).first()).toBeVisible();
+
+      includeBlockingAttention = true;
+      await page.goto(prefix);
+      await expect(page.getByText('Live note from Ada').first()).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByText(/no activity for/)).toHaveCount(0);
+      if (viewport.width < 800) {
+        await expect(
+          page.getByRole('button', { name: /Work is waiting · 2 needs you/ })
+        ).toBeVisible();
+      } else {
+        await expect(page.getByText(/Waiting for you · 2 decisions/).first()).toBeVisible();
+      }
       await expect(page.getByText(questionText).first()).toBeVisible();
 
       const mark = page

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import {
-  arrangeActionRules,
+  arrangePolicy,
   arrangeToolRestriction,
 } from '../../nanocore/src/test-support/conversation-policy.js';
 import { accepted, completeTurn } from '../../nanocore/src/test-support/outside-host.js';
@@ -105,26 +105,70 @@ test('a member reads which App gets which entry, approves it, and sees that it w
     })
   );
   const slow = 'The search is slow.';
+  let finishWorkerTurn!: () => void;
+  const workerFinished = new Promise<void>((resolve) => {
+    finishWorkerTurn = resolve;
+  });
   host.worker = async (turn) => {
     host.worker = completeTurn;
-    await turn.start();
-    accepted(
-      await turn.tool('openkit-generative', 'action_call', { ...action, arguments: { text: slow } })
-    );
-    turn.say('Your feedback waits for your approval.');
-    accepted(await turn.finish());
+    try {
+      await turn.start();
+      accepted(
+        await turn.tool('openkit-generative', 'action_call', {
+          ...action,
+          arguments: { text: slow },
+        })
+      );
+      turn.say('Your feedback waits for your approval.');
+      accepted(await turn.finish());
+    } finally {
+      finishWorkerTurn();
+    }
   };
   await signInStandInOwner(stack, page);
   await page.setViewportSize({ width: 1280, height: 900 });
   await operation('task.start', { workspaceId, threadId, input: `Add my feedback: ${slow}` });
+  await workerFinished;
   await page.goto(`${webUrl}/chat/${workspaceId}/${threadId}`);
   await approve(slow);
   expect(await entries()).toEqual([slow]);
 
   // An agent of the member outside OpenKit calls it, and a rule about Actions asks the member.
+  // Keep the earlier Tool restriction alongside the Action rule so the administrator does not self-widen.
+  const place = {
+    owner: { kind: 'workspace' as const, workspaceId },
+    kind: 'workspace' as const,
+    id: workspaceId,
+  };
   await stack.restartCore(() =>
-    arrangeActionRules(dataRoot, userId, [
-      { workspaceId, userId, right: 'action.execute', effect: 'require_approval' },
+    arrangePolicy(dataRoot, userId, [
+      {
+        id: 'restricted-tool',
+        effect: 'require_approval',
+        scope: {
+          subjects: [{ kind: 'human', id: userId }],
+          actions: ['tool.use'],
+          resources: [
+            {
+              kind: 'mcp-tool',
+              workspaceId,
+              serverId: 'openkit-generative',
+              toolName: 'action_call',
+            },
+          ],
+        },
+        lifetime: { anchor: place },
+      },
+      {
+        id: 'action-rule-0',
+        effect: 'require_approval',
+        scope: {
+          subjects: [{ kind: 'human', id: userId }],
+          actions: ['action.execute'],
+          resources: [{ kind: 'container', container: place }],
+        },
+        lifetime: { anchor: place },
+      },
     ])
   );
   const dark = 'Dark mode is good.';
