@@ -231,7 +231,8 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     const turn: WorkerTurn = await workerTurn(host, task);
 
     // 1. The routine Team Tool allow is proved by the call and its admission Audit (A-EVD-3, A-EVD-8).
-    const allowedReply = await turn.tool(SERVER, 'echo', { message: 'first' }, randomUUID());
+    const allowedRequestId = RequestIdSchema.parse(randomUUID());
+    const allowedReply = await turn.tool(SERVER, 'echo', { message: 'first' }, allowedRequestId);
     expect(allowedReply.status).toBe(200);
     expect(JSON.parse(allowedReply.text).result.isError).not.toBe(true);
 
@@ -404,10 +405,10 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
         enforcementPoint: 'worker.tool-call',
         policySnapshotId: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
         actor: { kind: 'agent', id: turn.package.agent.agentId, responsibleUserId: owner.userId },
+        requestId: allowedRequestId,
         occurredAt: call.started_at,
       });
       if (proof.kind !== 'baseline') throw new Error('Missing Team Tool admission proof.');
-      const requestId = RequestIdSchema.parse(proof.requestId);
       expect(
         tx.all(
           `SELECT audit_event_id, action, resource, request_id, permission_decision_id
@@ -419,7 +420,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
           audit_event_id: proof.auditEventId,
           action: 'capability.admit',
           resource: `capability:${capability}`,
-          request_id: requestId,
+          request_id: allowedRequestId,
           permission_decision_id: null,
         },
       ]);
