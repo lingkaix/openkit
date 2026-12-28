@@ -1,0 +1,916 @@
+import {
+  type ConfigEntityKey,
+  ConfigEntityKeySchema,
+  type ConfigKindId,
+  type ConfigScopeKind,
+} from '@openkit/config-schema';
+import type { ActorRef } from '@openkit/protocol';
+import { canonicalJsonText } from '@openkit/protocol';
+import { OperationError } from '../operation-error-core.js';
+import type { ConfigRevisionOrigin } from '../storage/schema/config-spine.js';
+import {
+  type ConfigKindDescriptor,
+  type ConfigSqlHandle,
+  type ConfigStoredRevision,
+  deriveConfigInitialRevisionId,
+  deriveConfigPublicationRevisionId,
+  deriveRemovedDocumentDigest,
+  requireConfigKindMeta,
+} from './config-spine-contract.js';
+
+/**
+ * DDL for the unified `config_revisions` / `config_heads` spine and relational body tables (S2 §§4.6–4.7).
+ * Enforces immutability triggers, single initial revision per `K`, head advance predecessor checks,
+ * and scope checks. Shared across C (`server`), W (`workspace`), and U (`user`) databases.
+ */
+export function configSpineDdlStatements(scopeKind: ConfigScopeKind): readonly string[] {
+  const scopeCheck = `CHECK (scope_kind = '${scopeKind}')`;
+  const ownerCheck =
+    scopeKind === 'server'
+      ? `CHECK (owner_id = 'server')`
+      : scopeKind === 'workspace'
+        ? `CHECK (owner_id GLOB 'ws_?*')`
+        : `CHECK (owner_id GLOB 'usr_?*')`;
+
+  const statements: string[] = [
+    `CREATE TABLE IF NOT EXISTS config_revisions (
+      scope_kind TEXT NOT NULL ${scopeCheck},
+      owner_id TEXT NOT NULL ${ownerCheck},
+      kind TEXT NOT NULL CHECK (length(kind) > 0),
+      instance_id TEXT NOT NULL CHECK (length(instance_id) > 0),
+      revision_id TEXT NOT NULL CHECK (length(revision_id) = 71 AND revision_id GLOB 'sha256:*'),
+      predecessor_id TEXT,
+      document_digest TEXT NOT NULL CHECK (length(document_digest) = 71 AND document_digest GLOB 'sha256:*'),
+      document_version INTEGER NOT NULL CHECK (document_version > 0),
+      schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+      origin TEXT NOT NULL CHECK (origin IN ('shipped-defaults', 'admitted-import', 'publication')),
+      proposer_kind TEXT,
+      proposer_id TEXT,
+      proposer_responsible_user_id TEXT,
+      reason TEXT,
+      decision_id TEXT,
+      audit_event_id TEXT NOT NULL,
+      published_at TEXT NOT NULL,
+      target_generation TEXT NOT NULL,
+      request_key TEXT,
+      input_hash TEXT,
+      approved_candidate_id TEXT,
+      rollback_source_revision_id TEXT,
+      removed INTEGER NOT NULL CHECK (removed IN (0, 1)),
+      extensions_json TEXT CHECK (extensions_json IS NULL OR (json_valid(extensions_json) AND json_type(extensions_json) = 'object')),
+      PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id),
+      FOREIGN KEY (scope_kind, owner_id, kind, instance_id, predecessor_id)
+        REFERENCES config_revisions(scope_kind, owner_id, kind, instance_id, revision_id)
+    )`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS config_revisions_unique_initial_idx
+      ON config_revisions(scope_kind, owner_id, kind, instance_id)
+      WHERE predecessor_id IS NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS config_revisions_request_key_idx
+      ON config_revisions(scope_kind, owner_id, kind, instance_id, request_key)
+      WHERE request_key IS NOT NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS config_revisions_decision_idx
+      ON config_revisions(decision_id)
+      WHERE decision_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS config_revisions_history_idx
+      ON config_revisions(scope_kind, owner_id, kind, instance_id, published_at, revision_id)`,
+    `CREATE TRIGGER IF NOT EXISTS config_revisions_no_update BEFORE UPDATE ON config_revisions
+      BEGIN SELECT RAISE(ABORT, 'config_revisions rows are immutable.'); END`,
+    `CREATE TRIGGER IF NOT EXISTS config_revisions_no_delete BEFORE DELETE ON config_revisions
+      BEGIN SELECT RAISE(ABORT, 'config_revisions rows are immutable.'); END`,
+    `CREATE TABLE IF NOT EXISTS config_heads (
+      scope_kind TEXT NOT NULL ${scopeCheck},
+      owner_id TEXT NOT NULL ${ownerCheck},
+      kind TEXT NOT NULL CHECK (length(kind) > 0),
+      instance_id TEXT NOT NULL CHECK (length(instance_id) > 0),
+      revision_id TEXT NOT NULL,
+      PRIMARY KEY (scope_kind, owner_id, kind, instance_id),
+      FOREIGN KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+        REFERENCES config_revisions(scope_kind, owner_id, kind, instance_id, revision_id)
+    )`,
+    `CREATE TRIGGER IF NOT EXISTS config_heads_initial_insert_check BEFORE INSERT ON config_heads
+      WHEN NOT EXISTS (
+        SELECT 1 FROM config_revisions
+        WHERE scope_kind = NEW.scope_kind AND owner_id = NEW.owner_id
+          AND kind = NEW.kind AND instance_id = NEW.instance_id
+          AND revision_id = NEW.revision_id AND predecessor_id IS NULL
+      )
+      BEGIN SELECT RAISE(ABORT, 'config_heads must initialize at a scope initial revision.'); END`,
+    `CREATE TRIGGER IF NOT EXISTS config_heads_advance_check BEFORE UPDATE ON config_heads
+      WHEN NEW.scope_kind IS NOT OLD.scope_kind OR NEW.owner_id IS NOT OLD.owner_id
+        OR NEW.kind IS NOT OLD.kind OR NEW.instance_id IS NOT OLD.instance_id
+        OR NOT EXISTS (
+          SELECT 1 FROM config_revisions
+          WHERE scope_kind = NEW.scope_kind AND owner_id = NEW.owner_id
+            AND kind = NEW.kind AND instance_id = NEW.instance_id
+            AND revision_id = NEW.revision_id AND predecessor_id = OLD.revision_id
+        )
+      BEGIN SELECT RAISE(ABORT, 'config_heads may only advance to a revision whose predecessor is current head.'); END`,
+    `CREATE TRIGGER IF NOT EXISTS config_heads_no_delete BEFORE DELETE ON config_heads
+      BEGIN SELECT RAISE(ABORT, 'config_heads rows cannot be deleted.'); END`,
+    `CREATE TABLE IF NOT EXISTS config_knowledge_mounts (
+      scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+      mount_name TEXT NOT NULL, backend TEXT NOT NULL, namespace TEXT NOT NULL, root_path TEXT NOT NULL,
+      is_default INTEGER NOT NULL CHECK (is_default IN (0, 1)),
+      PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+      UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, mount_name)
+    )`,
+  ];
+
+  if (scopeKind === 'server') {
+    statements.push(
+      `CREATE TABLE IF NOT EXISTS config_server_runtime_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        auth_signup_enabled INTEGER, auth_trusted_proxy_hops INTEGER,
+        file_reserve_bytes INTEGER, public_base_url TEXT, default_agent_id TEXT,
+        work_capture_value TEXT, work_capture_native_log_max_bytes INTEGER,
+        nanohost_max_sandboxes INTEGER, nanohost_max_active_turns_per_sandbox INTEGER,
+        app_update_host TEXT, app_update_port INTEGER, app_update_user TEXT,
+        app_update_identity_file TEXT, app_update_known_hosts_file TEXT,
+        security_json TEXT, knowledge_maintenance_json TEXT, required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_server_runtime_cors_origins (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), origin TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, origin)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_gateway_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        default_logical_model_id TEXT, title_logical_model_id TEXT,
+        transcription_auto_failover INTEGER, required_features_json TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_gateway_logical_models (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), logical_model_id TEXT NOT NULL, display_name TEXT NOT NULL,
+        routing_strategy TEXT, routing_pick TEXT, compact_threshold INTEGER NOT NULL, routes_mode TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, logical_model_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_gateway_route_members (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        owner_section TEXT NOT NULL, logical_model_id TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+        member_id TEXT NOT NULL, member_kind TEXT NOT NULL,
+        provider_profile_id TEXT, provider_model TEXT, target_logical_model_id TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, owner_section, logical_model_id, ordinal)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_gateway_access_shapes (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), shape_id TEXT NOT NULL, shape_json TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, shape_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_model_preset_entries (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        tier TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal >= 0), provider TEXT NOT NULL, model TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, tier, ordinal)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_model_catalog_entries (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        provider_key TEXT NOT NULL, model_key TEXT NOT NULL, family TEXT, context_limit INTEGER, output_limit INTEGER, metadata_json TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, provider_key, model_key)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_provider_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        provider_id TEXT NOT NULL, provider_kind TEXT NOT NULL, category TEXT, vendor TEXT, display_name TEXT NOT NULL,
+        base_url TEXT, default_model TEXT, credential_source_kind TEXT NOT NULL,
+        secret_ref TEXT, subscription_provider_id TEXT, subscription_slot_id TEXT, local_backend_id TEXT, required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_provider_models (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), model_id TEXT NOT NULL, metadata_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, model_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_subscription_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        subscription_provider_id TEXT NOT NULL, account_slot_id TEXT NOT NULL, display_name TEXT,
+        codex_auto_use_weekly_reset INTEGER, codex_auto_use_expiring_reset INTEGER, codex_use_credits INTEGER,
+        required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_local_ai_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        backend_id TEXT NOT NULL, enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)), selected_model_id TEXT NOT NULL,
+        threads INTEGER NOT NULL CHECK (threads BETWEEN 1 AND 8),
+        license_accepted_at TEXT NOT NULL, license_accepted_by_user_id TEXT, license_model_id TEXT NOT NULL,
+        license_terms_digest TEXT, required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_agent_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL, display_name TEXT NOT NULL, default_profile_id TEXT,
+        preferred_logical_model_id TEXT NOT NULL, reasoning_effort TEXT, allowed_models_all INTEGER NOT NULL CHECK (allowed_models_all IN (0, 1)),
+        runtime_adapter TEXT NOT NULL, runtime_kind TEXT NOT NULL, runtime_version TEXT,
+        runtime_image_kind TEXT NOT NULL, runtime_image_ref TEXT, runtime_image_pull_policy TEXT,
+        runtime_image_build_json TEXT, runtime_environment_json TEXT, sandbox_json TEXT, workspace_json TEXT, required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_agent_items (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        item_kind TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal >= 0), item_id TEXT NOT NULL, detail_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, item_kind, ordinal)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_internal_roles_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        default_logical_model_id TEXT, required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_internal_role_profiles (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), profile_id TEXT NOT NULL, role_id TEXT NOT NULL,
+        preferred_logical_model_id TEXT, reasoning_effort TEXT,
+        max_model_turns INTEGER NOT NULL, max_tool_calls INTEGER NOT NULL, deadline_ms INTEGER NOT NULL,
+        compatible_models_json TEXT NOT NULL, required_capabilities_json TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, profile_id)
+      )`
+    );
+  }
+
+  if (scopeKind === 'workspace') {
+    statements.push(
+      `CREATE TABLE IF NOT EXISTS config_workspace_settings_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        channels TEXT CHECK (channels IS NULL OR channels = 'off'),
+        has_default_agent_id INTEGER NOT NULL CHECK (has_default_agent_id IN (0, 1)),
+        default_agent_id TEXT, work_capture_value TEXT, work_capture_tasks_json TEXT,
+        knowledge_maintenance_json TEXT, assistant_repo_inspection_enabled INTEGER NOT NULL CHECK (assistant_repo_inspection_enabled IN (0, 1)),
+        required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_workspace_settings_items (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        item_kind TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal >= 0), item_id TEXT NOT NULL, detail_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, item_kind, ordinal)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_workspace_data_sources (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), source_id TEXT NOT NULL, source_kind TEXT NOT NULL,
+        display_name TEXT NOT NULL CHECK (length(trim(display_name)) > 0),
+        access TEXT NOT NULL, sensitivity TEXT NOT NULL, vault_grant_ref TEXT, status TEXT NOT NULL,
+        locator_json TEXT NOT NULL, allowed_slot_kinds_json TEXT NOT NULL,
+        repo_role TEXT, repo_default_branch TEXT, repo_worktree_mode TEXT,
+        sync_options_json TEXT, required_features_json TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, source_id)
+      )`
+    );
+  }
+
+  if (scopeKind === 'user') {
+    statements.push(
+      `CREATE TABLE IF NOT EXISTS config_user_preferences_bodies (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        knowledge_maintenance_json TEXT, required_features_json TEXT,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS config_user_workspace_preferences (
+        scope_kind TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL, instance_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+        ordinal INTEGER NOT NULL CHECK (ordinal >= 0), workspace_id TEXT NOT NULL,
+        agent_id TEXT, profile_id TEXT, logical_model_id TEXT, internal_roles_json TEXT NOT NULL,
+        PRIMARY KEY (scope_kind, owner_id, kind, instance_id, revision_id, ordinal),
+        UNIQUE (scope_kind, owner_id, kind, instance_id, revision_id, workspace_id)
+      )`
+    );
+  }
+
+  if (scopeKind === 'server' || scopeKind === 'workspace') {
+    statements.push(
+      `CREATE TABLE IF NOT EXISTS turn_config_refs (
+        turn_id TEXT NOT NULL,
+        scope_kind TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        instance_id TEXT NOT NULL,
+        revision_id TEXT NOT NULL,
+        document_digest TEXT NOT NULL,
+        PRIMARY KEY (turn_id, scope_kind, owner_id, kind, instance_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS turn_config_refs_key_rev_idx
+        ON turn_config_refs(scope_kind, owner_id, kind, instance_id, revision_id)`
+    );
+  }
+
+  return statements;
+}
+
+/** Applies the config spine DDL statements on a SQLite handle. */
+export function ensureConfigSpineSchema(tx: ConfigSqlHandle, scopeKind: ConfigScopeKind): void {
+  for (const stmt of configSpineDdlStatements(scopeKind)) {
+    tx.run(stmt);
+  }
+}
+
+/** Raw SQLite projection of a `config_revisions` / `config_heads` row. */
+export interface RawRevisionRow {
+  readonly scope_kind: ConfigScopeKind;
+  readonly owner_id: string;
+  readonly kind: ConfigKindId;
+  readonly instance_id: string;
+  readonly revision_id: string;
+  readonly predecessor_id: string | null;
+  readonly document_digest: string;
+  readonly document_version: number;
+  readonly schema_version: number;
+  readonly origin: ConfigRevisionOrigin;
+  readonly proposer_kind: ActorRef['kind'] | null;
+  readonly proposer_id: string | null;
+  readonly proposer_responsible_user_id: string | null;
+  readonly reason: string | null;
+  readonly decision_id: string | null;
+  readonly audit_event_id: string;
+  readonly published_at: string;
+  readonly target_generation: string;
+  readonly request_key: string | null;
+  readonly input_hash: string | null;
+  readonly approved_candidate_id: string | null;
+  readonly rollback_source_revision_id: string | null;
+  readonly removed: number;
+  readonly extensions_json: string | null;
+}
+
+function decodeProposer(row: RawRevisionRow): ActorRef | null {
+  if (!row.proposer_kind || !row.proposer_id) return null;
+  if (row.proposer_kind === 'user') {
+    return { kind: 'user', id: row.proposer_id as `usr_${string}` };
+  }
+  return {
+    kind: row.proposer_kind,
+    id: row.proposer_id,
+    responsibleUserId: (row.proposer_responsible_user_id ?? null) as `usr_${string}` | null,
+  } as ActorRef;
+}
+
+function encodeProposer(proposer: ActorRef | null): {
+  readonly kind: string | null;
+  readonly id: string | null;
+  readonly responsibleUserId: string | null;
+} {
+  if (!proposer) return { kind: null, id: null, responsibleUserId: null };
+  if (proposer.kind === 'user') {
+    return { kind: 'user', id: proposer.id, responsibleUserId: null };
+  }
+  return {
+    kind: proposer.kind,
+    id: proposer.id,
+    responsibleUserId: proposer.responsibleUserId ?? null,
+  };
+}
+
+function hydrateRevisionRow<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  row: RawRevisionRow
+): ConfigStoredRevision<TDoc> {
+  const key: ConfigEntityKey = ConfigEntityKeySchema.parse({
+    scopeKind: row.scope_kind,
+    ownerId: row.owner_id,
+    kind: row.kind,
+    instanceId: row.instance_id,
+  });
+  const removed = row.removed === 1;
+  const extensions =
+    row.extensions_json === null
+      ? null
+      : (JSON.parse(row.extensions_json) as Record<string, unknown>);
+  let document: TDoc | null = null;
+  if (!removed) {
+    document = descriptor.readBodyInTx(tx, key, row.revision_id);
+    const recomputed = descriptor.computeDocumentDigest(document);
+    if (recomputed !== row.document_digest) {
+      throw new OperationError(
+        'recovery_required',
+        `Configuration revision ${row.revision_id} for ${key.kind}/${key.instanceId} failed digest verification.`,
+        503
+      );
+    }
+  }
+  return {
+    key,
+    revisionId: row.revision_id,
+    predecessorId: row.predecessor_id,
+    documentDigest: row.document_digest,
+    documentVersion: row.document_version,
+    schemaVersion: row.schema_version,
+    origin: row.origin,
+    proposer: decodeProposer(row),
+    reason: row.reason,
+    decisionId: row.decision_id,
+    auditEventId: row.audit_event_id,
+    publishedAt: row.published_at,
+    targetGeneration: row.target_generation,
+    requestKey: row.request_key,
+    inputHash: row.input_hash,
+    approvedCandidateId: row.approved_candidate_id,
+    rollbackSourceRevisionId: row.rollback_source_revision_id,
+    removed,
+    document,
+    extensions,
+  };
+}
+
+/** Reads the current active head revision ID for `key`, or null if never created. */
+export function readConfigHeadIdInTx(tx: ConfigSqlHandle, key: ConfigEntityKey): string | null {
+  const row = tx.get<{ revision_id: string }>(
+    `SELECT revision_id FROM config_heads
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId
+  );
+  return row?.revision_id ?? null;
+}
+
+/** Reads one immutable configuration revision (and verifies its digest against its relational body). */
+export function readConfigRevisionInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  key: ConfigEntityKey,
+  revisionId: string
+): ConfigStoredRevision<TDoc> | null {
+  const row = tx.get<RawRevisionRow>(
+    `SELECT * FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId
+  );
+  if (!row) return null;
+  return hydrateRevisionRow(tx, descriptor, row);
+}
+
+/** Reads the current head revision record for `key`, or null if never created. */
+export function readConfigHeadInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  key: ConfigEntityKey
+): ConfigStoredRevision<TDoc> | null {
+  const headId = readConfigHeadIdInTx(tx, key);
+  if (!headId) return null;
+  const rev = readConfigRevisionInTx(tx, descriptor, key, headId);
+  if (!rev) {
+    throw new OperationError(
+      'recovery_required',
+      `Dangling config_heads pointer ${headId} for ${key.kind}/${key.instanceId}.`,
+      503
+    );
+  }
+  return rev;
+}
+
+/** Lists all heads in an owner scope (optionally filtered by kind and removed state). */
+export function listConfigHeadsInTx(
+  tx: ConfigSqlHandle,
+  args: {
+    readonly scopeKind: ConfigScopeKind;
+    readonly ownerId: string;
+    readonly kind?: ConfigKindId | undefined;
+    readonly includeRemoved?: boolean | undefined;
+  }
+): readonly RawRevisionRow[] {
+  const clauses = ['h.scope_kind = ?', 'h.owner_id = ?'];
+  const params: unknown[] = [args.scopeKind, args.ownerId];
+  if (args.kind !== undefined) {
+    clauses.push('h.kind = ?');
+    params.push(args.kind);
+  }
+  if (!args.includeRemoved) {
+    clauses.push('r.removed = 0');
+  }
+  return tx.all<RawRevisionRow>(
+    `SELECT r.* FROM config_heads h
+     JOIN config_revisions r
+       ON r.scope_kind = h.scope_kind AND r.owner_id = h.owner_id
+      AND r.kind = h.kind AND r.instance_id = h.instance_id AND r.revision_id = h.revision_id
+     WHERE ${clauses.join(' AND ')}
+     ORDER BY h.kind ASC, h.instance_id ASC`,
+    ...params
+  );
+}
+
+/** Lists immutable revision history for one key (newest first). */
+export function listConfigRevisionsInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  key: ConfigEntityKey,
+  page: {
+    readonly afterPublishedAt?: string | undefined;
+    readonly afterRevisionId?: string | undefined;
+    readonly limit?: number | undefined;
+  } = {}
+): { readonly items: readonly ConfigStoredRevision<TDoc>[]; readonly more: boolean } {
+  const limit = Math.min(Math.max(page.limit ?? 50, 1), 200);
+  const rows =
+    page.afterPublishedAt && page.afterRevisionId
+      ? tx.all<RawRevisionRow>(
+          `SELECT * FROM config_revisions
+           WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?
+             AND (published_at < ? OR (published_at = ? AND revision_id < ?))
+           ORDER BY published_at DESC, revision_id DESC
+           LIMIT ?`,
+          key.scopeKind,
+          key.ownerId,
+          key.kind,
+          key.instanceId,
+          page.afterPublishedAt,
+          page.afterPublishedAt,
+          page.afterRevisionId,
+          limit + 1
+        )
+      : tx.all<RawRevisionRow>(
+          `SELECT * FROM config_revisions
+           WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?
+           ORDER BY published_at DESC, revision_id DESC
+           LIMIT ?`,
+          key.scopeKind,
+          key.ownerId,
+          key.kind,
+          key.instanceId,
+          limit + 1
+        );
+  const more = rows.length > limit;
+  const slice = more ? rows.slice(0, limit) : rows;
+  return {
+    items: slice.map((row) => hydrateRevisionRow(tx, descriptor, row)),
+    more,
+  };
+}
+
+/** Finds an earlier publication by its unique `(K, request_key)` binding (survives receipt pruning). */
+export function findConfigRevisionByRequestKeyInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  key: ConfigEntityKey,
+  requestKey: string
+): ConfigStoredRevision<TDoc> | null {
+  const row = tx.get<RawRevisionRow>(
+    `SELECT * FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    requestKey
+  );
+  if (!row) return null;
+  return hydrateRevisionRow(tx, descriptor, row);
+}
+
+/** Initializes the first revision and head for a key (shipped defaults or admitted import). */
+export function initializeConfigRevisionInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  args: {
+    readonly key: ConfigEntityKey;
+    readonly origin: 'shipped-defaults' | 'admitted-import';
+    readonly document: TDoc;
+    readonly auditEventId: string;
+    readonly publishedAt: string;
+    readonly targetGeneration: string;
+    readonly reason?: string | undefined;
+    readonly extensions?: Readonly<Record<string, unknown>> | null | undefined;
+  }
+): ConfigStoredRevision<TDoc> {
+  const key = ConfigEntityKeySchema.parse(args.key);
+  const existingHead = readConfigHeadInTx(tx, descriptor, key);
+  if (existingHead) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Configuration key ${key.kind}/${key.instanceId} is already initialized at ${existingHead.revisionId}.`,
+      409
+    );
+  }
+  const documentDigest = descriptor.computeDocumentDigest(args.document);
+  const revisionId = deriveConfigInitialRevisionId({
+    key,
+    origin: args.origin,
+    targetGeneration: args.targetGeneration,
+    documentVersion: descriptor.documentVersion,
+    documentDigest,
+    auditEventId: args.auditEventId,
+  });
+  const extensionsJson = args.extensions ? canonicalJsonText(args.extensions) : null;
+  tx.run(
+    `INSERT INTO config_revisions (
+       scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+       document_digest, document_version, schema_version, origin,
+       proposer_kind, proposer_id, proposer_responsible_user_id, reason,
+       decision_id, audit_event_id, published_at, target_generation,
+       request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
+       removed, extensions_json
+     ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1, ?, NULL, NULL, NULL, ?, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, 0, ?)`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId,
+    documentDigest,
+    descriptor.documentVersion,
+    args.origin,
+    args.reason ?? null,
+    args.auditEventId,
+    args.publishedAt,
+    args.targetGeneration,
+    extensionsJson
+  );
+  descriptor.writeBodyInTx(tx, key, revisionId, args.document);
+  tx.run(
+    `INSERT INTO config_heads (scope_kind, owner_id, kind, instance_id, revision_id)
+     VALUES (?, ?, ?, ?, ?)`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId
+  );
+  return {
+    key,
+    revisionId,
+    predecessorId: null,
+    documentDigest,
+    documentVersion: descriptor.documentVersion,
+    schemaVersion: 1,
+    origin: args.origin,
+    proposer: null,
+    reason: args.reason ?? null,
+    decisionId: null,
+    auditEventId: args.auditEventId,
+    publishedAt: args.publishedAt,
+    targetGeneration: args.targetGeneration,
+    requestKey: null,
+    inputHash: null,
+    approvedCandidateId: null,
+    rollbackSourceRevisionId: null,
+    removed: false,
+    document: args.document,
+    extensions: args.extensions ?? null,
+  };
+}
+
+/**
+ * Publishes a new revision (create, replace, recreate after removal, or removal tombstone) with
+ * strict compare-and-set head advancement and request-key idempotency (S2 §§4.6, 4.8).
+ */
+export function publishConfigRevisionInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  args: {
+    readonly key: ConfigEntityKey;
+    readonly expectedRevisionId: string | null;
+    readonly document: TDoc | null;
+    readonly remove?: boolean | undefined;
+    readonly proposer: ActorRef;
+    readonly reason: string;
+    readonly decisionId: string;
+    readonly auditEventId: string;
+    readonly publishedAt: string;
+    readonly targetGeneration: string;
+    readonly requestKey: string;
+    readonly inputHash: string;
+    readonly approvedCandidateId?: string | null | undefined;
+    readonly rollbackSourceRevisionId?: string | null | undefined;
+    readonly extensions?: Readonly<Record<string, unknown>> | null | undefined;
+  }
+): { readonly revision: ConfigStoredRevision<TDoc>; readonly replayed: boolean } {
+  const key = ConfigEntityKeySchema.parse(args.key);
+  const meta = requireConfigKindMeta(key.kind);
+  const remove = Boolean(args.remove);
+
+  if (remove && !meta.removable) {
+    throw new OperationError(
+      'invalid_request',
+      `Configuration kind "${key.kind}" cannot be removed.`,
+      400
+    );
+  }
+  if (remove && args.document !== null) {
+    throw new OperationError(
+      'invalid_request',
+      'Removal publication must not supply a replacement document body.',
+      400
+    );
+  }
+  if (!remove && args.document === null) {
+    throw new OperationError(
+      'invalid_request',
+      'Non-removal publication requires a validated document body.',
+      400
+    );
+  }
+
+  // Check per-key request idempotency BEFORE checking expected base (S2 §4.8 step 2).
+  const prior = findConfigRevisionByRequestKeyInTx(tx, descriptor, key, args.requestKey);
+  if (prior) {
+    if (prior.inputHash !== args.inputHash) {
+      throw new OperationError(
+        'idempotency_key_conflict',
+        `Request key "${args.requestKey}" was already committed with different input.`,
+        409
+      );
+    }
+    return { revision: prior, replayed: true };
+  }
+
+  const currentHeadId = readConfigHeadIdInTx(tx, key);
+  if (args.expectedRevisionId === null) {
+    if (currentHeadId !== null) {
+      throw new OperationError(
+        'config_revision_conflict',
+        `Configuration key ${key.kind}/${key.instanceId} already exists at revision ${currentHeadId}; explicit absence is only allowed for first creation.`,
+        409
+      );
+    }
+    if (remove) {
+      throw new OperationError(
+        'config_revision_conflict',
+        `Cannot remove ${key.kind}/${key.instanceId} before it exists.`,
+        409
+      );
+    }
+  } else if (currentHeadId !== args.expectedRevisionId) {
+    throw new OperationError(
+      'config_revision_conflict',
+      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHeadId ?? 'absent'}.`,
+      409
+    );
+  }
+
+  const documentDigest = remove
+    ? deriveRemovedDocumentDigest(key)
+    : descriptor.computeDocumentDigest(args.document as TDoc);
+
+  const revisionId = deriveConfigPublicationRevisionId({
+    key,
+    targetGeneration: args.targetGeneration,
+    predecessorId: currentHeadId,
+    decisionId: args.decisionId,
+    documentDigest,
+    removed: remove,
+  });
+
+  const proposerCols = encodeProposer(args.proposer);
+  const extensionsJson = args.extensions ? canonicalJsonText(args.extensions) : null;
+
+  tx.run(
+    `INSERT INTO config_revisions (
+       scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+       document_digest, document_version, schema_version, origin,
+       proposer_kind, proposer_id, proposer_responsible_user_id, reason,
+       decision_id, audit_event_id, published_at, target_generation,
+       request_key, input_hash, approved_candidate_id, rollback_source_revision_id,
+       removed, extensions_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'publication', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId,
+    currentHeadId,
+    documentDigest,
+    descriptor.documentVersion,
+    proposerCols.kind,
+    proposerCols.id,
+    proposerCols.responsibleUserId,
+    args.reason,
+    args.decisionId,
+    args.auditEventId,
+    args.publishedAt,
+    args.targetGeneration,
+    args.requestKey,
+    args.inputHash,
+    args.approvedCandidateId ?? null,
+    args.rollbackSourceRevisionId ?? null,
+    remove ? 1 : 0,
+    extensionsJson
+  );
+
+  if (!remove) {
+    descriptor.writeBodyInTx(tx, key, revisionId, args.document as TDoc);
+  }
+
+  if (currentHeadId === null) {
+    tx.run(
+      `INSERT INTO config_heads (scope_kind, owner_id, kind, instance_id, revision_id)
+       VALUES (?, ?, ?, ?, ?)`,
+      key.scopeKind,
+      key.ownerId,
+      key.kind,
+      key.instanceId,
+      revisionId
+    );
+  } else {
+    const updated = tx.run(
+      `UPDATE config_heads SET revision_id = ?
+       WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
+      revisionId,
+      key.scopeKind,
+      key.ownerId,
+      key.kind,
+      key.instanceId,
+      currentHeadId
+    );
+    if (updated.changes !== 1) {
+      throw new OperationError(
+        'config_revision_conflict',
+        `Concurrent head update detected for ${key.kind}/${key.instanceId}.`,
+        409
+      );
+    }
+  }
+
+  return {
+    revision: {
+      key,
+      revisionId,
+      predecessorId: currentHeadId,
+      documentDigest,
+      documentVersion: descriptor.documentVersion,
+      schemaVersion: 1,
+      origin: 'publication',
+      proposer: args.proposer,
+      reason: args.reason,
+      decisionId: args.decisionId,
+      auditEventId: args.auditEventId,
+      publishedAt: args.publishedAt,
+      targetGeneration: args.targetGeneration,
+      requestKey: args.requestKey,
+      inputHash: args.inputHash,
+      approvedCandidateId: args.approvedCandidateId ?? null,
+      rollbackSourceRevisionId: args.rollbackSourceRevisionId ?? null,
+      removed: remove,
+      document: remove ? null : (args.document as TDoc),
+      extensions: args.extensions ?? null,
+    },
+    replayed: false,
+  };
+}
+
+/** Records the exact standing configuration revisions pinned at Turn admission (S2 §4.8). */
+export function recordTurnConfigRefsInTx(
+  tx: ConfigSqlHandle,
+  turnId: string,
+  refs: readonly {
+    readonly key: ConfigEntityKey;
+    readonly revisionId: string;
+    readonly documentDigest: string;
+  }[]
+): void {
+  for (const ref of refs) {
+    tx.run(
+      `INSERT INTO turn_config_refs (
+         turn_id, scope_kind, owner_id, kind, instance_id, revision_id, document_digest
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (turn_id, scope_kind, owner_id, kind, instance_id) DO NOTHING`,
+      turnId,
+      ref.key.scopeKind,
+      ref.key.ownerId,
+      ref.key.kind,
+      ref.key.instanceId,
+      ref.revisionId,
+      ref.documentDigest
+    );
+  }
+}
+
+/** Reads all pinned configuration references for one admitted Turn. */
+export function readTurnConfigRefsInTx(
+  tx: ConfigSqlHandle,
+  turnId: string
+): readonly {
+  readonly key: ConfigEntityKey;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+}[] {
+  const rows = tx.all<{
+    scope_kind: ConfigScopeKind;
+    owner_id: string;
+    kind: ConfigKindId;
+    instance_id: string;
+    revision_id: string;
+    document_digest: string;
+  }>(
+    `SELECT scope_kind, owner_id, kind, instance_id, revision_id, document_digest
+     FROM turn_config_refs
+     WHERE turn_id = ?
+     ORDER BY scope_kind ASC, owner_id ASC, kind ASC, instance_id ASC`,
+    turnId
+  );
+  return rows.map((row) => ({
+    key: {
+      scopeKind: row.scope_kind,
+      ownerId: row.owner_id,
+      kind: row.kind,
+      instanceId: row.instance_id,
+    },
+    revisionId: row.revision_id,
+    documentDigest: row.document_digest,
+  }));
+}

@@ -520,6 +520,38 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "config.apply": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.bundle-apply": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.bundle-export": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.export": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.list": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.list-revisions": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.read": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "config.validate": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "conversation.navigation": {
       "stability": "settled",
       "state": "active",
@@ -1247,6 +1279,10 @@
       "digest": "sha256:e567b3e24852f954bed57b431fbdc5a628356a0dc0817695a0c573a9bdaa4857"
     },
     "runtime.schemas": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "runtime.tls-renew": {
       "stability": "release-coupled",
       "state": "active"
     },

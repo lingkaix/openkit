@@ -25,6 +25,15 @@
     "channel.pair-close": "release-coupled",
     "channel.send": "release-coupled",
     "channel.receive": "release-coupled",
+    "config.read": "release-coupled",
+    "config.list": "release-coupled",
+    "config.list-revisions": "release-coupled",
+    "config.export": "release-coupled",
+    "config.validate": "release-coupled",
+    "config.apply": "release-coupled",
+    "config.bundle-export": "release-coupled",
+    "config.bundle-apply": "release-coupled",
+    "runtime.tls-renew": "release-coupled",
     "runtime.agent-environment-read": "release-coupled",
     "runtime.agent-environment-update": "release-coupled",
     "runtime.reload": "settled",
@@ -1440,6 +1449,478 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/channel.receive.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.read": {
+      "post": {
+        "operationId": "config.read",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Read one standing configuration entity at its current head or an immutable revision.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.read.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Read one standing configuration entity at its current head or an immutable revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.read.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.list": {
+      "post": {
+        "operationId": "config.list",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "List authorized standing configuration heads within a scope.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.list.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "List authorized standing configuration heads within a scope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.list.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.list-revisions": {
+      "post": {
+        "operationId": "config.list-revisions",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Enumerate immutable revision history for one standing configuration entity.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.list-revisions.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Enumerate immutable revision history for one standing configuration entity.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.list-revisions.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.export": {
+      "post": {
+        "operationId": "config.export",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Export editable text for one exact standing configuration revision.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.export.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Export editable text for one exact standing configuration revision.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.export.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.validate": {
+      "post": {
+        "operationId": "config.validate",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Validate and diff candidate configuration text without writing or activating.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.validate.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validate and diff candidate configuration text without writing or activating.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.validate.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.apply": {
+      "post": {
+        "operationId": "config.apply",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Commit and activate one standing configuration revision or removal atomically.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.apply.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Commit and activate one standing configuration revision or removal atomically.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.apply.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.bundle-export": {
+      "post": {
+        "operationId": "config.bundle-export",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Export one scope as a portable secret-free Setup Bundle v1.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.bundle-export.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Export one scope as a portable secret-free Setup Bundle v1.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.bundle-export.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/config.bundle-apply": {
+      "post": {
+        "operationId": "config.bundle-apply",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "config"
+        ],
+        "summary": "Dry-run or atomically apply a Setup Bundle v1 within one target database.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/config.bundle-apply.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dry-run or atomically apply a Setup Bundle v1 within one target database.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/config.bundle-apply.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/runtime.tls-renew": {
+      "post": {
+        "operationId": "runtime.tls-renew",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "runtime"
+        ],
+        "summary": "Re-read and swap renewed X.509 certificate pair at existing configured TLS paths.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/runtime.tls-renew.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Re-read and swap renewed X.509 certificate pair at existing configured TLS paths.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/runtime.tls-renew.output"
                 }
               }
             }
@@ -9162,6 +9643,17 @@
           },
           {
             "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-openkit-request-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -27335,6 +27827,2146 @@
             "additionalProperties": false
           }
         ]
+      },
+      "config.read.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "revisionId": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "config.read.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "currentRevisionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "selectedRevision": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "key": {
+                    "type": "object",
+                    "properties": {
+                      "scopeKind": {
+                        "type": "string",
+                        "enum": [
+                          "server",
+                          "workspace",
+                          "user"
+                        ]
+                      },
+                      "ownerId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "kind": {
+                        "type": "string",
+                        "enum": [
+                          "policy",
+                          "server.runtime",
+                          "gateway",
+                          "model-presets",
+                          "model-catalog",
+                          "provider",
+                          "subscription",
+                          "local-ai",
+                          "agent",
+                          "internal-roles",
+                          "workspace.settings",
+                          "workspace.data-sources",
+                          "user.preferences",
+                          "supply.catalog"
+                        ]
+                      },
+                      "instanceId": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "scopeKind",
+                      "ownerId",
+                      "kind",
+                      "instanceId"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "revisionId": {
+                    "type": "string",
+                    "pattern": "^sha256:[a-f0-9]{64}$"
+                  },
+                  "predecessorId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^sha256:[a-f0-9]{64}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "documentDigest": {
+                    "type": "string",
+                    "pattern": "^sha256:[a-f0-9]{64}$"
+                  },
+                  "documentVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "schemaVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "origin": {
+                    "type": "string",
+                    "enum": [
+                      "shipped-defaults",
+                      "admitted-import",
+                      "publication"
+                    ]
+                  },
+                  "removed": {
+                    "type": "boolean"
+                  },
+                  "publishedAt": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "decisionId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auditEventId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "reason": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "key",
+                  "revisionId",
+                  "predecessorId",
+                  "documentDigest",
+                  "documentVersion",
+                  "schemaVersion",
+                  "origin",
+                  "removed",
+                  "publishedAt",
+                  "decisionId",
+                  "auditEventId",
+                  "reason"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "document": {
+            "anyOf": [
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {}
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "currentRevisionId",
+          "selectedRevision",
+          "document"
+        ],
+        "additionalProperties": false
+      },
+      "config.list.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "scopeKind": {
+            "type": "string",
+            "enum": [
+              "server",
+              "workspace",
+              "user"
+            ]
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "policy",
+              "server.runtime",
+              "gateway",
+              "model-presets",
+              "model-catalog",
+              "provider",
+              "subscription",
+              "local-ai",
+              "agent",
+              "internal-roles",
+              "workspace.settings",
+              "workspace.data-sources",
+              "user.preferences",
+              "supply.catalog"
+            ]
+          },
+          "includeRemoved": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scopeKind",
+          "ownerId",
+          "includeRemoved"
+        ],
+        "additionalProperties": false
+      },
+      "config.list.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "object",
+                  "properties": {
+                    "scopeKind": {
+                      "type": "string",
+                      "enum": [
+                        "server",
+                        "workspace",
+                        "user"
+                      ]
+                    },
+                    "ownerId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "policy",
+                        "server.runtime",
+                        "gateway",
+                        "model-presets",
+                        "model-catalog",
+                        "provider",
+                        "subscription",
+                        "local-ai",
+                        "agent",
+                        "internal-roles",
+                        "workspace.settings",
+                        "workspace.data-sources",
+                        "user.preferences",
+                        "supply.catalog"
+                      ]
+                    },
+                    "instanceId": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "scopeKind",
+                    "ownerId",
+                    "kind",
+                    "instanceId"
+                  ],
+                  "additionalProperties": false
+                },
+                "revisionId": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "predecessorId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "documentDigest": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "documentVersion": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "schemaVersion": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "origin": {
+                  "type": "string",
+                  "enum": [
+                    "shipped-defaults",
+                    "admitted-import",
+                    "publication"
+                  ]
+                },
+                "removed": {
+                  "type": "boolean"
+                },
+                "publishedAt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "decisionId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "auditEventId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "key",
+                "revisionId",
+                "predecessorId",
+                "documentDigest",
+                "documentVersion",
+                "schemaVersion",
+                "origin",
+                "removed",
+                "publishedAt",
+                "decisionId",
+                "auditEventId",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "config.list-revisions.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "afterPublishedAt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "afterRevisionId": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "config.list-revisions.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "currentRevisionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revisions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "object",
+                  "properties": {
+                    "scopeKind": {
+                      "type": "string",
+                      "enum": [
+                        "server",
+                        "workspace",
+                        "user"
+                      ]
+                    },
+                    "ownerId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "policy",
+                        "server.runtime",
+                        "gateway",
+                        "model-presets",
+                        "model-catalog",
+                        "provider",
+                        "subscription",
+                        "local-ai",
+                        "agent",
+                        "internal-roles",
+                        "workspace.settings",
+                        "workspace.data-sources",
+                        "user.preferences",
+                        "supply.catalog"
+                      ]
+                    },
+                    "instanceId": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "scopeKind",
+                    "ownerId",
+                    "kind",
+                    "instanceId"
+                  ],
+                  "additionalProperties": false
+                },
+                "revisionId": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "predecessorId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "documentDigest": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "documentVersion": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "schemaVersion": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "origin": {
+                  "type": "string",
+                  "enum": [
+                    "shipped-defaults",
+                    "admitted-import",
+                    "publication"
+                  ]
+                },
+                "removed": {
+                  "type": "boolean"
+                },
+                "publishedAt": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "decisionId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "auditEventId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "reason": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "key",
+                "revisionId",
+                "predecessorId",
+                "documentDigest",
+                "documentVersion",
+                "schemaVersion",
+                "origin",
+                "removed",
+                "publishedAt",
+                "decisionId",
+                "auditEventId",
+                "reason"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "more": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "currentRevisionId",
+          "revisions",
+          "more"
+        ],
+        "additionalProperties": false
+      },
+      "config.export.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "revisionId": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "config.export.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "currentRevisionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revisionId": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "documentDigest": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "documentVersion": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "currentRevisionId",
+          "revisionId",
+          "documentDigest",
+          "documentVersion",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "config.validate.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "expectedRevisionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remove": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "expectedRevisionId",
+          "text",
+          "remove"
+        ],
+        "additionalProperties": false
+      },
+      "config.validate.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "valid": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "documentDigest": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "path",
+                "key",
+                "message"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "horizons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fieldPath": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "horizon": {
+                  "type": "string",
+                  "enum": [
+                    "immediate",
+                    "turn-admission",
+                    "sandbox-quiescence",
+                    "process-restart"
+                  ]
+                }
+              },
+              "required": [
+                "fieldPath",
+                "horizon"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "unavailableDependents": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "widening": {
+            "type": "boolean"
+          },
+          "nonLockoutOk": {
+            "type": "boolean"
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "valid",
+          "key",
+          "documentDigest",
+          "warnings",
+          "horizons",
+          "unavailableDependents",
+          "widening",
+          "nonLockoutOk",
+          "errors"
+        ],
+        "additionalProperties": false
+      },
+      "config.apply.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "targetGeneration": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedRevisionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remove": {
+            "default": false,
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "rollbackSourceRevisionId": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "approvedCandidateId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "key",
+          "targetGeneration",
+          "expectedRevisionId",
+          "text",
+          "remove",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "config.apply.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "const": "active"
+          },
+          "key": {
+            "type": "object",
+            "properties": {
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "ownerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "policy",
+                  "server.runtime",
+                  "gateway",
+                  "model-presets",
+                  "model-catalog",
+                  "provider",
+                  "subscription",
+                  "local-ai",
+                  "agent",
+                  "internal-roles",
+                  "workspace.settings",
+                  "workspace.data-sources",
+                  "user.preferences",
+                  "supply.catalog"
+                ]
+              },
+              "instanceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "scopeKind",
+              "ownerId",
+              "kind",
+              "instanceId"
+            ],
+            "additionalProperties": false
+          },
+          "revisionId": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "predecessorId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "documentDigest": {
+            "type": "string",
+            "pattern": "^sha256:[a-f0-9]{64}$"
+          },
+          "removed": {
+            "type": "boolean"
+          },
+          "decisionId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "auditEventId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "publishedAt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "horizons": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fieldPath": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "horizon": {
+                  "type": "string",
+                  "enum": [
+                    "immediate",
+                    "turn-admission",
+                    "sandbox-quiescence",
+                    "process-restart"
+                  ]
+                }
+              },
+              "required": [
+                "fieldPath",
+                "horizon"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "path",
+                "key",
+                "message"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "externalErasure": {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "confirmed",
+                  "failed",
+                  "unknown"
+                ]
+              },
+              "referenceId": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "status",
+              "referenceId"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "outcome",
+          "key",
+          "revisionId",
+          "predecessorId",
+          "documentDigest",
+          "removed",
+          "decisionId",
+          "auditEventId",
+          "publishedAt",
+          "horizons",
+          "warnings",
+          "replayed"
+        ],
+        "additionalProperties": false
+      },
+      "config.bundle-export.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "scopeKind": {
+            "type": "string",
+            "enum": [
+              "server",
+              "workspace",
+              "user"
+            ]
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "policy",
+                    "server.runtime",
+                    "gateway",
+                    "model-presets",
+                    "model-catalog",
+                    "provider",
+                    "subscription",
+                    "local-ai",
+                    "agent",
+                    "internal-roles",
+                    "workspace.settings",
+                    "workspace.data-sources",
+                    "user.preferences",
+                    "supply.catalog"
+                  ]
+                },
+                "instanceId": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "kind",
+                "instanceId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "includeSupplyContent": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "scopeKind",
+          "ownerId",
+          "includeSupplyContent"
+        ],
+        "additionalProperties": false
+      },
+      "config.bundle-export.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "manifest": {
+            "type": "object",
+            "properties": {
+              "schemaVersion": {
+                "type": "number",
+                "const": 1
+              },
+              "requiredFeatures": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "documents": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "policy",
+                        "server.runtime",
+                        "gateway",
+                        "model-presets",
+                        "model-catalog",
+                        "provider",
+                        "subscription",
+                        "local-ai",
+                        "agent",
+                        "internal-roles",
+                        "workspace.settings",
+                        "workspace.data-sources",
+                        "user.preferences",
+                        "supply.catalog"
+                      ]
+                    },
+                    "instanceId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "^(?![/\\\\])(?!.*\\.\\.)(?:[A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)*)$"
+                    },
+                    "documentVersion": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "byteLength": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "instanceId",
+                    "path",
+                    "documentVersion",
+                    "byteLength",
+                    "digest"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "content": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "^(?![/\\\\])(?!.*\\.\\.)(?:[A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)*)$"
+                    },
+                    "byteLength": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "byteLength",
+                    "digest"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "extensions": {
+                "type": "object",
+                "properties": {
+                  "schemaVersion": {
+                    "type": "number",
+                    "const": 1
+                  }
+                },
+                "required": [
+                  "schemaVersion"
+                ],
+                "additionalProperties": false
+              },
+              "backupFormatVersion": {
+                "not": {}
+              },
+              "exportFormatVersion": {
+                "not": {}
+              },
+              "closureVersion": {
+                "not": {}
+              }
+            },
+            "required": [
+              "schemaVersion",
+              "requiredFeatures",
+              "scopeKind",
+              "documents"
+            ],
+            "additionalProperties": false
+          },
+          "files": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "unboundCredentials": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "required": [
+          "manifest",
+          "files",
+          "unboundCredentials"
+        ],
+        "additionalProperties": false
+      },
+      "config.bundle-apply.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "scopeKind": {
+            "type": "string",
+            "enum": [
+              "server",
+              "workspace",
+              "user"
+            ]
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "targetGeneration": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedRevisions": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "manifest": {
+            "type": "object",
+            "properties": {
+              "schemaVersion": {
+                "type": "number",
+                "const": 1
+              },
+              "requiredFeatures": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "scopeKind": {
+                "type": "string",
+                "enum": [
+                  "server",
+                  "workspace",
+                  "user"
+                ]
+              },
+              "documents": {
+                "minItems": 1,
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "policy",
+                        "server.runtime",
+                        "gateway",
+                        "model-presets",
+                        "model-catalog",
+                        "provider",
+                        "subscription",
+                        "local-ai",
+                        "agent",
+                        "internal-roles",
+                        "workspace.settings",
+                        "workspace.data-sources",
+                        "user.preferences",
+                        "supply.catalog"
+                      ]
+                    },
+                    "instanceId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "^(?![/\\\\])(?!.*\\.\\.)(?:[A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)*)$"
+                    },
+                    "documentVersion": {
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "byteLength": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "instanceId",
+                    "path",
+                    "documentVersion",
+                    "byteLength",
+                    "digest"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "content": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512,
+                      "pattern": "^(?![/\\\\])(?!.*\\.\\.)(?:[A-Za-z0-9._-]+(?:\\/[A-Za-z0-9._-]+)*)$"
+                    },
+                    "byteLength": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "digest": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "byteLength",
+                    "digest"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "extensions": {
+                "type": "object",
+                "properties": {
+                  "schemaVersion": {
+                    "type": "number",
+                    "const": 1
+                  }
+                },
+                "required": [
+                  "schemaVersion"
+                ],
+                "additionalProperties": false
+              },
+              "backupFormatVersion": {
+                "not": {}
+              },
+              "exportFormatVersion": {
+                "not": {}
+              },
+              "closureVersion": {
+                "not": {}
+              }
+            },
+            "required": [
+              "schemaVersion",
+              "requiredFeatures",
+              "scopeKind",
+              "documents"
+            ],
+            "additionalProperties": false
+          },
+          "files": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "bindings": {
+            "default": {
+              "credentials": {},
+              "principals": {},
+              "resources": {}
+            },
+            "type": "object",
+            "properties": {
+              "credentials": {
+                "default": {},
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "principals": {
+                "default": {},
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "resources": {
+                "default": {},
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "required": [
+              "credentials",
+              "principals",
+              "resources"
+            ],
+            "additionalProperties": false
+          },
+          "dryRun": {
+            "default": false,
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "scopeKind",
+          "ownerId",
+          "targetGeneration",
+          "expectedRevisions",
+          "manifest",
+          "files",
+          "bindings",
+          "dryRun",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "config.bundle-apply.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "dryRun": {
+            "type": "boolean"
+          },
+          "scopeKind": {
+            "type": "string",
+            "enum": [
+              "server",
+              "workspace",
+              "user"
+            ]
+          },
+          "ownerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "missingBindings": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "object",
+                  "properties": {
+                    "scopeKind": {
+                      "type": "string",
+                      "enum": [
+                        "server",
+                        "workspace",
+                        "user"
+                      ]
+                    },
+                    "ownerId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "policy",
+                        "server.runtime",
+                        "gateway",
+                        "model-presets",
+                        "model-catalog",
+                        "provider",
+                        "subscription",
+                        "local-ai",
+                        "agent",
+                        "internal-roles",
+                        "workspace.settings",
+                        "workspace.data-sources",
+                        "user.preferences",
+                        "supply.catalog"
+                      ]
+                    },
+                    "instanceId": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "scopeKind",
+                    "ownerId",
+                    "kind",
+                    "instanceId"
+                  ],
+                  "additionalProperties": false
+                },
+                "revisionId": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "documentDigest": {
+                  "type": "string",
+                  "pattern": "^sha256:[a-f0-9]{64}$"
+                },
+                "horizons": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "fieldPath": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "horizon": {
+                        "type": "string",
+                        "enum": [
+                          "immediate",
+                          "turn-admission",
+                          "sandbox-quiescence",
+                          "process-restart"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "fieldPath",
+                      "horizon"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "warnings": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "key": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "message": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "key",
+                      "message"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "key",
+                "revisionId",
+                "documentDigest",
+                "horizons",
+                "warnings"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "dryRun",
+          "scopeKind",
+          "ownerId",
+          "missingBindings",
+          "results"
+        ],
+        "additionalProperties": false
+      },
+      "runtime.tls-renew.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "runtime.tls-renew.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "unchanged",
+              "renewed",
+              "restart_required"
+            ]
+          },
+          "certificateNotAfter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "auditEventId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "status",
+          "certificateNotAfter",
+          "auditEventId"
+        ],
+        "additionalProperties": false
       },
       "runtime.agent-environment-read.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -287347,5 +289979,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:7343cbc6e2f498f096630e6c127bf2b62e88506db3eca2de1bb99725270643b6"
+  "x-openkit-source-digest": "sha256:690d79b63732c8e9f9174602e9cce4ab3a50b5ef2ea6497d6f398ab879901ecf"
 }
