@@ -14,6 +14,7 @@ import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
 import { createExecutionModule } from '../composition/execution.js';
 import {
   agentKindDescriptor,
@@ -49,7 +50,11 @@ import {
 } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ProviderRegistry } from '../providers/registry.js';
-import { mutateExecutionSandboxLifecycleOffMain } from '../runtime/execution-turn-storage-ops.js';
+import {
+  claimWorkerTurnOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  updateWorkerAttemptOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
 import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environment-runtime-effects.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
@@ -979,46 +984,23 @@ describe('The preparation of a Worker environment', () => {
       requestId: randomUUID(),
     });
     await endTurn(supHistory, supTurn.id, { outcome: 'completed', completedAt: supNow });
-    const supAttemptId = `att_${randomUUID()}`;
-    const supQueueId = `sched_${randomUUID()}`;
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_admission_entries (
-           backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
-           server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
-           workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
-           enqueued_at, status, schema_version
-         ) VALUES ('nanohost', ?, ?, ?, ?, NULL, NULL, '/workspace', '[]', ?, ?, ?, ?, ?, 'agent_codex_host', ?, 'dispatched', 1)`
-      )
-      .run(
-        'c'.repeat(64),
-        supQueueId,
-        randomUUID(),
-        JSON.stringify({ kind: 'user', id: env.adminUserId }),
-        fixture.workspaceId,
-        workThreadId,
-        supTurn.id,
-        `in_${supTurn.id}`,
-        'd'.repeat(64),
-        supNow
-      );
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_execution_attempts (
-           attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
-           launch_id, input_ref, phase, disposition, created_at, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, 1)`
-      )
-      .run(
-        supAttemptId,
-        supQueueId,
-        fixture.workspaceId,
-        workThreadId,
-        supTurn.id,
-        supLaunchId,
-        `aep_${supTurn.id}`,
-        supNow
-      );
+    const supClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+      backendId: 'nanohost',
+      requestId: randomUUID(),
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      turnId: supTurn.id,
+      inputId: `in_${supTurn.id}`,
+      inputDigest: 'd'.repeat(64),
+      triggerActor: { kind: 'user', id: env.adminUserId },
+      requestedAgentId: 'agent_codex_host',
+      workspaceRoots: [],
+      credentialRef: null,
+      launchId: supLaunchId,
+      othersWaiting: 0,
+    });
+    expect(supClaim.status).toBe('claimed');
+    if (supClaim.status !== 'claimed') throw new Error('Expected claimed Turn.');
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
       sandboxRuntimeId: supSandboxRuntimeId,
@@ -1026,7 +1008,7 @@ describe('The preparation of a Worker environment', () => {
       workspaceId: fixture.workspaceId,
       threadId: workThreadId,
       turnId: supTurn.id,
-      attemptId: supAttemptId,
+      attemptId: supClaim.attemptId,
       launchId: supLaunchId,
       agentId: 'agent_codex_host',
       principalId: env.adminUserId,
@@ -1241,47 +1223,24 @@ describe('The preparation of a Worker environment', () => {
       start: true,
       requestId: randomUUID(),
     });
-    const priorAttemptId = `att_${randomUUID()}`;
-    const priorQueueId = `sched_${randomUUID()}`;
-    const priorNow = new Date().toISOString();
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_admission_entries (
-           backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
-           server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
-           workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
-           enqueued_at, status, schema_version
-         ) VALUES ('nanohost', ?, ?, ?, ?, NULL, NULL, '/workspace', '[]', ?, ?, ?, ?, ?, 'agent_codex_host', ?, 'dispatched', 1)`
-      )
-      .run(
-        'a'.repeat(64),
-        priorQueueId,
-        randomUUID(),
-        JSON.stringify({ kind: 'user', id: env.adminUserId }),
-        fixture.workspaceId,
-        workThreadId,
-        priorTurn.id,
-        `in_${priorTurn.id}`,
-        'b'.repeat(64),
-        priorNow
-      );
-    fixture.core
-      .prepare(
-        `INSERT INTO scheduler_execution_attempts (
-           attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
-           launch_id, input_ref, phase, disposition, created_at, schema_version
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, 1)`
-      )
-      .run(
-        priorAttemptId,
-        priorQueueId,
-        fixture.workspaceId,
-        workThreadId,
-        priorTurn.id,
-        launchId,
-        `aep_${priorTurn.id}`,
-        priorNow
-      );
+    const priorClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+      backendId: 'nanohost',
+      requestId: randomUUID(),
+      workspaceId: fixture.workspaceId,
+      threadId: workThreadId,
+      turnId: priorTurn.id,
+      inputId: `in_${priorTurn.id}`,
+      inputDigest: 'b'.repeat(64),
+      triggerActor: { kind: 'user', id: env.adminUserId },
+      requestedAgentId: 'agent_codex_host',
+      workspaceRoots: [],
+      credentialRef: null,
+      launchId,
+      othersWaiting: 0,
+    });
+    expect(priorClaim.status).toBe('claimed');
+    if (priorClaim.status !== 'claimed') throw new Error('Expected claimed Turn.');
+    const priorAttemptId = priorClaim.attemptId;
     const priorParticipantId = `sp_${randomUUID()}`;
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
@@ -1445,19 +1404,24 @@ describe('The preparation of a Worker environment', () => {
               outcome: 'interrupted',
               completedAt: nowDone,
             });
-            fixture.core
-              .prepare(
-                `UPDATE scheduler_execution_attempts
-                 SET phase = 'closed', disposition = 'not_accepted'
-                 WHERE attempt_id = ?`
-              )
-              .run(priorAttemptId);
+            await updateWorkerAttemptOffMain(fixture.dataRoot, {
+              kind: 'closing',
+              attemptId: priorAttemptId,
+              disposition: 'not_accepted',
+            });
+            await updateWorkerAttemptOffMain(fixture.dataRoot, {
+              kind: 'close',
+              attemptId: priorAttemptId,
+            });
             await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
               kind: 'begin-stop',
               sandboxRuntimeId,
               stopRequestId,
               stopDeadlineAt: futureIso,
             });
+            // Missing owner seam (TA-7 FINDING): mutateNanoHostDesiredObjectsOffMain has no standalone
+            // sandbox exact_stop settlement entry without a live NanoHost runtime spec; matches
+            // storage/test-support/worker-environment-fixture.ts:280.
             fixture.core
               .prepare(
                 `INSERT INTO host_desired_objects (
@@ -1998,47 +1962,23 @@ describe('The preparation of a Worker environment', () => {
           start: true,
           requestId: randomUUID(),
         });
-        const attemptId = `att_${randomUUID()}`;
-        const queueId = `sched_${randomUUID()}`;
-        fixture.core
-          .prepare(
-            `INSERT INTO scheduler_admission_entries (
-               backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
-               server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
-               workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
-               enqueued_at, status, schema_version
-             ) VALUES ('nanohost', ?, ?, ?, ?, NULL, ?, '/workspace', '[]', ?, ?, ?, ?, ?, 'agent_codex_host', ?, 'dispatched', 1)`
-          )
-          .run(
-            createHash('sha256').update(turnId).digest('hex'),
-            queueId,
-            randomUUID(),
-            JSON.stringify(actorRef),
-            JSON.stringify({ kind: 'session', id: env.sessionId }),
-            fixture.workspaceId,
-            threadId,
-            turnId,
-            `in_${turnId}`,
-            createHash('sha256').update(`in_${turnId}`).digest('hex'),
-            ts
-          );
-        fixture.core
-          .prepare(
-            `INSERT INTO scheduler_execution_attempts (
-               attempt_id, queue_entry_id, workspace_id, thread_id, turn_id,
-               launch_id, input_ref, phase, disposition, created_at, schema_version
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', ?, 1)`
-          )
-          .run(
-            attemptId,
-            queueId,
-            fixture.workspaceId,
-            threadId,
-            turnId,
-            memberLaunchId,
-            `aep_${turnId}`,
-            ts
-          );
+        const memberClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+          backendId: 'nanohost',
+          requestId: randomUUID(),
+          workspaceId: fixture.workspaceId,
+          threadId,
+          turnId,
+          inputId: `in_${turnId}`,
+          inputDigest: createHash('sha256').update(`in_${turnId}`).digest('hex'),
+          triggerActor: actorRef,
+          requestedAgentId: 'agent_codex_host',
+          workspaceRoots: [],
+          credentialRef: { kind: 'session', id: env.sessionId },
+          launchId: memberLaunchId,
+          othersWaiting: 0,
+        });
+        expect(memberClaim.status).toBe('claimed');
+        if (memberClaim.status !== 'claimed') throw new Error('Expected claimed Turn.');
         const memberWorkSlotRef =
           currentVol.contributors.find((c) => c.threadId === threadId)?.workSlotRef ??
           activatedVol.currentWorkSlotRef!;
@@ -2049,7 +1989,7 @@ describe('The preparation of a Worker environment', () => {
           workspaceId: fixture.workspaceId,
           threadId,
           turnId,
-          attemptId,
+          attemptId: memberClaim.attemptId,
           launchId: memberLaunchId,
           agentId: 'agent_codex_host',
           principalId: env.adminUserId,
@@ -3380,6 +3320,9 @@ describe('The preparation of a Worker environment', () => {
     expect(auditRow.resource).toBe('server:server:agent:agent_codex_host');
 
     // Real restart: close direct test handles + shut down Core Storage Worker, open a fresh RuntimeConfigManager, hydrate from S2 SQLite, and re-read off-Main.
+    // Missing fixture/owner seam (TA-7 FINDING): createStorageFixture in storage/test-support/storage-fixture.ts:81
+    // seeds control_workspaces.record_json as '{"kind":"general"}', which fails StoredWorkspaceV1Schema so
+    // workspaceUpdate cannot repair it before hydrateRuntimeConfigFromS2Storage.
     const wsNow = new Date().toISOString();
     fixture.workspace.prepare(`UPDATE control_workspaces SET record_json = ? WHERE id = ?`).run(
       JSON.stringify({
@@ -3458,9 +3401,8 @@ describe('The preparation of a Worker environment', () => {
   });
 
   it('publishes automatic Agent image selection under a live standing grant and refuses revocation, expiry, author deactivation, generation drift, head drift, and unknown commit', async () => {
-    const env = await setupAdminFixture();
+    const env = await setupAdminFixture({ userKind: 'human' });
     const { fixture, adminUserId, tokenId } = env;
-    fixture.core.prepare(`UPDATE users SET kind = 'human' WHERE id = ?`).run(adminUserId);
     const oldImage = `sha256:${'1'.repeat(64)}`;
     const nextImage1 = `sha256:${'2'.repeat(64)}`;
     const nextImage2 = `sha256:${'8'.repeat(64)}`;
@@ -3745,7 +3687,7 @@ describe('The preparation of a Worker environment', () => {
     await expect(writeWithExpired()).rejects.toMatchObject({ code: 'conflict' });
     expect(countEvidence()).toEqual(countsBeforeRefusals);
 
-    // 5. Deactivated grant author refuses with zero new rows.
+    // 5. Competing Agent revision change between plan() and write() refuses stale expectedRevisionId.
     const republishedActiveDoc = await publishServerPolicy([activeGrant]);
     const republishedPermission = {
       statementId: activeGrant.id,
@@ -3755,23 +3697,6 @@ describe('The preparation of a Worker environment', () => {
       ),
       responsibleUserId: adminUserId,
     };
-    const writeBeforeDisable = await planWorkerImageSelection({
-      dataRoot: fixture.dataRoot,
-      readSelectedAgentConfig,
-      agent: await currentAgent(),
-      digest: nextImage2,
-      permission: republishedPermission,
-    });
-    fixture.core
-      .prepare(`UPDATE users SET status = 'disabled', disabled_at = ? WHERE id = ?`)
-      .run(new Date().toISOString(), adminUserId);
-    await expect(writeBeforeDisable()).rejects.toMatchObject({ code: 'conflict' });
-    expect(countEvidence()).toEqual(countsBeforeRefusals);
-    fixture.core
-      .prepare(`UPDATE users SET status = 'active', disabled_at = NULL WHERE id = ?`)
-      .run(adminUserId);
-
-    // 6. Competing Agent revision change between plan() and write() refuses stale expectedRevisionId.
     const agentBeforeRace = await currentAgent();
     const writeStaleHead = await planWorkerImageSelection({
       dataRoot: fixture.dataRoot,
@@ -3797,7 +3722,7 @@ describe('The preparation of a Worker environment', () => {
       ref: nextImage2,
     });
 
-    // 7. Unknown storage commit outcome fails closed with recovery_required.
+    // 6. Unknown storage commit outcome fails closed with recovery_required.
     const writeUnknown = await planWorkerImageSelection({
       dataRoot: fixture.dataRoot,
       readSelectedAgentConfig,
@@ -3810,5 +3735,22 @@ describe('The preparation of a Worker environment', () => {
       new ControlStoreWorkerError('commit-unknown', 'unknown')
     );
     await expect(writeUnknown()).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 7. Deactivated grant author (disabled via real User lifecycle owner; deactivation is terminal) refuses with zero new rows.
+    const countsBeforeDisableRefusal = countEvidence();
+    const writeBeforeDisable = await planWorkerImageSelection({
+      dataRoot: fixture.dataRoot,
+      readSelectedAgentConfig,
+      agent: await currentAgent(),
+      digest: nextImage3,
+      permission: republishedPermission,
+    });
+    await disableCanonicalUserOffMain(fixture.dataRoot, {
+      actor: env.actor,
+      targetUserId: adminUserId,
+      requestId: randomUUID(),
+    });
+    await expect(writeBeforeDisable()).rejects.toMatchObject({ code: 'conflict' });
+    expect(countEvidence()).toEqual(countsBeforeDisableRefusal);
   });
 });
