@@ -2,7 +2,6 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { allocateEntityId } from '@openkit/protocol';
@@ -16,6 +15,7 @@ import {
   copyRoot,
   disposeCores,
   fixtureRoot,
+  mergeBootConfig,
   ok,
   seedTeam,
   snapshotDataRoot,
@@ -346,8 +346,7 @@ it('records the administrator Token and its responsible person on provider remov
 // A-VLT-2, A-VLT-7. Only the account that owns the old reference can replace it.
 it('lists, removes and replaces unavailable subscription credentials independently', async () => {
   const dataRoot = join(await fixtureRoot(), 'data');
-  await mkdir(join(dataRoot, 'config'), { recursive: true, mode: 0o700 });
-  await writeFile(join(dataRoot, 'config', 'server.jsonc'), JSON.stringify({ schemaVersion: 1 }));
+  await mergeBootConfig(dataRoot, { mode: 'local' });
   await placeVaultKey(dataRoot);
   let local = await startCore({ dataRoot });
   const provider = { subscriptionProviderId: 'xai' } as const;
