@@ -47,6 +47,8 @@ In `diagnostics.app`, `gateway.modelNotice` carries the message for Models and p
 
 `src/administration.ts` uses the [retained Policy candidate](../protocol/src/models/policy-proposal.ts) to separate the submitted `ValidatedPolicyEdit` from the prepared edit and its review digest. Only [Policy](../../apps/nanocore/src/policy/README.md) verifies that History accepted this exact proposal. A candidate schema is not authorization.
 
+[Policy revision records](src/policy-revisions.ts) use `restore-authority-narrowing` only for a Server successor. Read its `restore` provenance and `auditEventId`. Both `initial` and `publication` are null. Any decision on the restore request is linked through the Audit event.
+
 ## Add or change an operation
 
 1. Define the operation in the table of its family, with schemas that reuse `@openkit/protocol`.

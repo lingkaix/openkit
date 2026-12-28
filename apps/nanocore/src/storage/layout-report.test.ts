@@ -84,6 +84,7 @@ describe('storage layout report', () => {
         'core_0013_policy_revisions',
         'core_0014_s3_storage_formats_and_lifetime',
         'core_0015_s2_runtime_config_spine',
+        'core_0016_policy_restore_narrowing',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -130,6 +131,7 @@ describe('storage layout report', () => {
         'core_0013_policy_revisions',
         'core_0014_s3_storage_formats_and_lifetime',
         'core_0015_s2_runtime_config_spine',
+        'core_0016_policy_restore_narrowing',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
