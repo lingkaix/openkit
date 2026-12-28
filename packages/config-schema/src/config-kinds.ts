@@ -89,6 +89,7 @@ import {
   ResourceInventoryEntrySchema,
   SkillEntryRecordSchema,
   SkillPinRecordSchema,
+  withRetiredStdioMcpRefusal,
 } from './resource-catalog.js';
 import {
   AuthoredConfigRequiredFeaturesSchema,
@@ -1656,15 +1657,16 @@ export const SupplyCatalogConfigV2Schema = z
       })
       .strict()
       .default({ entries: [], versions: [], pins: [] }),
-    mcp: z
-      .object({
-        entries: z.array(McpEntryRecordSchema).default([]),
-        versions: z.array(McpConfigVersionRecordSchema).default([]),
-        bindings: z.array(McpBindingRecordSchema).default([]),
-        disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
-      })
-      .strict()
-      .default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
+    mcp: withRetiredStdioMcpRefusal(
+      z
+        .object({
+          entries: z.array(McpEntryRecordSchema).default([]),
+          versions: z.array(McpConfigVersionRecordSchema).default([]),
+          bindings: z.array(McpBindingRecordSchema).default([]),
+          disabledServerIds: z.array(ResourceCatalogIdSchema).default([]),
+        })
+        .strict()
+    ).default({ entries: [], versions: [], bindings: [], disabledServerIds: [] }),
     plugins: z
       .object({
         entries: z.array(PluginEntryRecordSchema).default([]),

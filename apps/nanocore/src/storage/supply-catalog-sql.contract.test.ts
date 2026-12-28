@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   type ConfigEntityKey,
   digestMcpConfig,
   type SupplyCatalogConfigV2,
+  SupplyCatalogConfigV2Schema,
 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -425,5 +429,101 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
       decidedAt: '2026-12-28T02:06:00.000Z',
     });
     expect(rejected.disposition).toBe('rejected');
+  });
+
+  it('omits retired stdio MCP tables and columns from both fresh SQL spines and stops retired stdio upgrades while HTTP works (A-SUP-22, Decision 9010)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const sqlFiles = [
+      resolve(here, '../../drizzle/core/0015_s2_runtime_config_spine.sql'),
+      resolve(here, '../../drizzle/workspace/0014_s2_runtime_config_spine.sql'),
+    ];
+    for (const sqlPath of sqlFiles) {
+      const db = new Database(':memory:');
+      try {
+        db.exec(readFileSync(sqlPath, 'utf8'));
+        const tables = (
+          db
+            .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`)
+            .all() as Array<{ name: string }>
+        ).map((row) => row.name);
+        expect(tables, sqlPath).not.toContain('supply_mcp_stdio_items');
+        expect(tables, sqlPath).toContain('supply_mcp_headers');
+
+        const versionCols = (
+          db.prepare(`PRAGMA table_info(supply_versions)`).all() as Array<{ name: string }>
+        ).map((row) => row.name);
+        expect(versionCols, sqlPath).not.toContain('mcp_command');
+        expect(versionCols, sqlPath).not.toContain('mcp_cwd');
+        expect(versionCols, sqlPath).toContain('mcp_transport_kind');
+
+        // Fresh schema enforces http-only CHECK on supply_versions.mcp_transport_kind.
+        db.prepare(
+          `INSERT INTO config_revisions (revision_id, scope_kind, owner_id, kind, instance_id, parent_revision_id, origin, document_schema_version, payload_sha256, audit_event_id, published_at, target_generation)
+           VALUES ('rev_1', 'workspace', 'ws_1', 'supply.catalog', 'default', NULL, 'admitted-import', 2, 'sha256:0', 'aud_1', '2026-12-28T00:00:00.000Z', 'gen_1')`
+        ).run();
+        expect(() =>
+          db
+            .prepare(
+              `INSERT INTO supply_versions (revision_id, family, entry_id, digest, format, created_at, mcp_transport_kind)
+               VALUES ('rev_1', 'mcp', 'retired-echo', 'sha256:${'a'.repeat(64)}', 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio')`
+            )
+            .run()
+        ).toThrow(/CHECK constraint failed/i);
+        expect(() =>
+          db
+            .prepare(
+              `INSERT INTO supply_versions (revision_id, family, entry_id, digest, format, created_at, mcp_transport_kind, mcp_endpoint)
+               VALUES ('rev_1', 'mcp', 'healthy-http', 'sha256:${'b'.repeat(64)}', 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'http', 'https://mcp.example.test/mcp')`
+            )
+            .run()
+        ).not.toThrow();
+      } finally {
+        db.close();
+      }
+    }
+
+    // Stopped upgrade schema refuses retired stdio naming the entry and removal step without disclosing commands.
+    const retiredUpgrade = SupplyCatalogConfigV2Schema.safeParse({
+      schemaVersion: 2,
+      scope: 'workspace',
+      skills: { entries: [], versions: [], pins: [] },
+      mcp: {
+        entries: [
+          {
+            id: 'retired-local',
+            displayName: 'Retired Local',
+            availability: 'available',
+            currentVersionDigest: `sha256:${'c'.repeat(64)}`,
+          },
+        ],
+        versions: [
+          {
+            entryId: 'retired-local',
+            digest: `sha256:${'c'.repeat(64)}`,
+            digestFormat: 'openkit-mcp-config-v1',
+            createdAt: '2026-12-28T00:00:00.000Z',
+            declaration: { kind: 'stdio', command: 'node', args: ['old server.js', '--offline'] },
+            packageRootDigest: null,
+            pluginVersionDigest: null,
+            provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
+            publisherLabel: null,
+          },
+        ],
+        bindings: [],
+        disabledServerIds: [],
+      },
+      plugins: { entries: [], versions: [], installations: [] },
+      connectors: { entries: [], versions: [] },
+      lightApps: { entries: [], versions: [], pins: [] },
+    });
+    expect(retiredUpgrade.success).toBe(false);
+    if (!retiredUpgrade.success) {
+      const msg = retiredUpgrade.error.issues.map((i) => i.message).join('\n');
+      expect(msg).toContain('retired-local');
+      expect(msg).toContain('stdio');
+      expect(msg).toMatch(/remove/i);
+      expect(msg).not.toContain('old server.js');
+      expect(msg).not.toContain('--offline');
+    }
   });
 });

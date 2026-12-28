@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { afterAll, describe, expect, it } from 'vitest';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
@@ -622,6 +622,142 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         createReqId
       );
       expect([401, 403]).toContain(revokedServerReplay.status);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('refuses retired stdio on Server MCP public operations without disclosing commands while HTTP siblings work (A-SUP-22)', async () => {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    const localUpstream = await createMcpHttpStub();
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    try {
+      const { workspaceId, administrator } = team;
+      const { token: operatorSecret, record: operatorRecord } = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'server-admin',
+            workspaceIds: [],
+            ownerUserId: administrator.userId,
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          },
+          administrator.session
+        )
+      );
+      ok(
+        await core.call(
+          'token.set-delegation',
+          { tokenId: operatorRecord.tokenId, enabled: true },
+          administrator.session
+        )
+      );
+      const operator = { authorization: `Bearer ${operatorSecret}` };
+
+      // 1. Write refusal: retired stdio declaration is refused on administration.server-mcp-create
+      //    without disclosing the retired command or arguments.
+      const retiredArg = 'old server.js';
+      const writeRefusal = await core.call(
+        'administration.server-mcp-create',
+        {
+          requestId: randomUUID(),
+          displayName: 'Retired Stdio Tool',
+          allowedTools: ['read'],
+          declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+          expectedRevision: 0,
+        },
+        operator
+      );
+      expect(writeRefusal.status, writeRefusal.raw).toBe(400);
+      expect(writeRefusal.raw).not.toContain(retiredArg);
+      expect(writeRefusal.raw).not.toContain('--offline');
+
+      // 2. Unrelated HTTP Server MCP entry and HTTP Workspace MCP entry continue to work cleanly.
+      const httpServer = ok(
+        await core.call(
+          'administration.server-mcp-create',
+          {
+            requestId: randomUUID(),
+            displayName: 'Healthy HTTP Tool',
+            allowedTools: ['ping'],
+            declaration: { kind: 'http', endpoint: localUpstream.url },
+            expectedRevision: 0,
+          },
+          operator
+        )
+      );
+      expect(httpServer.entry.transportKind).toBe('http');
+      const wsHttp = ok(
+        await core.call(
+          'catalog.mcp-create',
+          {
+            workspaceId,
+            requestId: randomUUID(),
+            displayName: 'Workspace HTTP Tool',
+            allowedTools: ['ping'],
+            declaration: { kind: 'http', endpoint: localUpstream.url },
+            expectedRevision: 0,
+          },
+          operator
+        )
+      );
+      expect(wsHttp.entry.transportKind).toBe('http');
+
+      // 3. Retained Server catalog containing a retired stdio MCP version stays unavailable on BOTH
+      //    administration.server-mcp-list and administration.server-mcp-read with zero command/arg disclosure,
+      //    while the unrelated Workspace HTTP catalog continues to work.
+      const serverCatalogPath = resourceCatalogDocumentPath(team.dataRoot, { kind: 'server' });
+      const originalServerCatalog = readFileSync(serverCatalogPath, 'utf8');
+      const mutated = JSON.parse(originalServerCatalog) as {
+        mcp: {
+          entries: Array<Record<string, unknown>>;
+          versions: Array<Record<string, unknown>>;
+        };
+      };
+      const retiredDigest = `sha256:${'f'.repeat(64)}`;
+      mutated.mcp.entries.push({
+        availability: 'available',
+        currentVersionDigest: retiredDigest,
+        displayName: 'Legacy Stdio',
+        id: 'legacy-stdio',
+      });
+      mutated.mcp.versions.push({
+        createdAt: '2026-10-16T12:00:00Z',
+        declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+        digest: retiredDigest,
+        digestFormat: 'openkit-mcp-config-v1',
+        entryId: 'legacy-stdio',
+        packageRootDigest: null,
+        pluginVersionDigest: null,
+        provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
+        publisherLabel: null,
+      });
+      writeFileSync(serverCatalogPath, JSON.stringify(mutated));
+      try {
+        const listResult = await core.call('administration.server-mcp-list', {}, operator);
+        expect(listResult.status, listResult.raw).toBeGreaterThanOrEqual(400);
+        expect(listResult.raw).not.toContain(retiredArg);
+        expect(listResult.raw).not.toContain('--offline');
+
+        const readResult = await core.call(
+          'administration.server-mcp-read',
+          { mcpId: 'legacy-stdio' },
+          operator
+        );
+        expect(readResult.status, readResult.raw).toBeGreaterThanOrEqual(400);
+        expect(readResult.raw).not.toContain(retiredArg);
+        expect(readResult.raw).not.toContain('--offline');
+
+        // Unrelated HTTP Workspace entry continues to work on catalog.read.
+        const wsCatalog = ok(await core.call('catalog.read', { workspaceId }, operator));
+        expect(wsCatalog.mcp.map((entry: { id: string }) => entry.id)).toContain(wsHttp.entry.id);
+        expect(
+          wsCatalog.mcp.every((entry: { transportKind: string }) => entry.transportKind === 'http')
+        ).toBe(true);
+      } finally {
+        writeFileSync(serverCatalogPath, originalServerCatalog);
+      }
     } finally {
       await localUpstream.close();
     }
