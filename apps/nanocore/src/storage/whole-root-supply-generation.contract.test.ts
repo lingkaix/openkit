@@ -12,6 +12,7 @@ import {
   readSupplyCatalogDocumentInTx,
   supplyCatalogKindDescriptor,
 } from '../catalog/supply-catalog-sql.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { publishConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
@@ -22,7 +23,7 @@ import {
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
-import { controlStoreFor } from './control-store.js';
+import { controlStoreFor, type StorageReadTx } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import {
@@ -37,6 +38,18 @@ import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 const roots: string[] = [];
+
+function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Read-only config SQL handle cannot mutate.');
+    },
+  };
+}
 
 afterEach(async () => {
   await shutdownAllCoreStorageClients({ drain: true });
@@ -312,7 +325,11 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
     const stagedCoreDb = new Database(coreDbPath(stagingRoot), { readonly: true });
     try {
       const coreReadTx = createStagingReadTx(stagedCoreDb);
-      const serverHead = readConfigHeadInTx(coreReadTx, supplyCatalogKindDescriptor, serverKey);
+      const serverHead = readConfigHeadInTx(
+        toReadOnlyConfigSql(coreReadTx),
+        supplyCatalogKindDescriptor,
+        serverKey
+      );
       expect(serverHead).not.toBeNull();
       expect(serverHead?.decisionId).toBeNull();
       expect(serverHead?.targetGeneration).toBe(deploymentId);
@@ -353,7 +370,11 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
     const stagedWsDb = new Database(stagedWsDbPath, { readonly: true });
     try {
       const wsReadTx = createStagingReadTx(stagedWsDb);
-      const wsHead = readConfigHeadInTx(wsReadTx, supplyCatalogKindDescriptor, wsKey);
+      const wsHead = readConfigHeadInTx(
+        toReadOnlyConfigSql(wsReadTx),
+        supplyCatalogKindDescriptor,
+        wsKey
+      );
       expect(wsHead).not.toBeNull();
       expect(wsHead?.decisionId).toBeNull();
       expect(wsHead?.targetGeneration).toBe('2');
