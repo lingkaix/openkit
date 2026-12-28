@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -112,34 +112,38 @@ const testSqlRunner: StoppedRootSqlRunner = {
 };
 
 /**
- * Isolated test harness converter conforming to the S2 <-> S3 `ConvertLightAppSqliteForA1Fn`
- * signature. Verifies the staged DB and definition, preserves all business rows and identities,
- * and exercises real SQLite write + `targetKernelFormatVersion` verification.
+ * Isolated test harness converter conforming directly to S3's frozen `convertLightAppSqliteForA1`
+ * signature (`generative-kernel/app-database.ts` blob `a073c830b20a`), including the
+ * `dirname(dirname(sqlitePath)) === appRoot` path invariant for both live and snapshot DBs.
  */
 const makeHarnessAppConverter = (options?: {
   readonly failOnCall?: number | undefined;
   readonly corruptMetadata?: boolean | undefined;
 }): {
   readonly fn: ConvertLightAppSqliteForA1Fn;
-  readonly calls: Array<{ readonly role: 'live' | 'snapshot'; readonly snapshotId: string | null }>;
+  readonly calls: Array<{ readonly sqlitePath: string; readonly appRoot: string }>;
 } => {
-  const calls: Array<{ readonly role: 'live' | 'snapshot'; readonly snapshotId: string | null }> =
-    [];
+  const calls: Array<{ readonly sqlitePath: string; readonly appRoot: string }> = [];
   let count = 0;
   const fn: ConvertLightAppSqliteForA1Fn = (input) => {
     count += 1;
-    calls.push({ role: input.role, snapshotId: input.snapshotId });
+    const appRoot = dirname(dirname(input.sqlitePath));
+    calls.push({ sqlitePath: input.sqlitePath, appRoot });
     if (options?.failOnCall === count) {
       throw new Error(`Simulated conversion interruption on call ${count}`);
+    }
+    // Assert S3's frozen `dirname(dirname(sqlitePath))` path invariant resolves definitions/!
+    const defHex = input.metadata.definitionDigest.slice('sha256:'.length);
+    if (!existsSync(join(appRoot, 'definitions', `${defHex}.json`))) {
+      throw new Error(`Missing definitions/${defHex}.json under resolved appRoot ${appRoot}`);
     }
     const db = new Database(input.sqlitePath);
     try {
       const row = db.prepare<[], AppMetadataRow>(METADATA_SQL).get();
       if (!row) throw new Error('Missing app_metadata row in staged Light App DB');
-      if (row.schemaDigest !== input.expectedDefinitionVersion) {
+      if (row.schemaDigest !== input.metadata.definitionDigest) {
         throw new Error('Definition digest mismatch inside staged Light App DB');
       }
-      // Touch a real committed write (e.g. updated_at / kernel_format_version) while keeping all rows intact.
       if (options?.corruptMetadata) {
         db.prepare(`UPDATE app_metadata SET schema_digest = ?`).run(`sha256:${'0'.repeat(64)}`);
       } else {
@@ -148,10 +152,13 @@ const makeHarnessAppConverter = (options?: {
         );
       }
       return {
-        appRevision: row.appRevision,
-        schemaRevision: row.schemaRevision,
-        definitionVersion: row.schemaDigest,
-        kernelFormatVersion: input.targetKernelFormatVersion,
+        converted: true,
+        alreadyS3: false,
+        appId: row.appId,
+        workspaceId: row.workspaceId,
+        schemaDigest: row.schemaDigest,
+        convertedCollectionTables: 1,
+        convertedRecordCount: 1,
       };
     } finally {
       db.close();

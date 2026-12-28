@@ -103,41 +103,29 @@ export type RetainedLightAppSnapshotMetadata = z.output<typeof PriorLightAppSnap
 /**
  * Shared S2 <-> S3 stopped Light App SQLite conversion input (S2 §§5.4–5.5, A-GEN-20/21).
  *
- * S3 (`generative-kernel/app-database.ts`) owns the implementation; S2 (`a1-root-converter.ts`)
- * invokes it strictly on private staged copies (live App DB and every historic/pre-change snapshot)
- * after verifying original seals, definitions, and protecting originals in `recoveryCopyRoot`.
+ * Matches S3's frozen `convertLightAppSqliteForA1` export in `generative-kernel/app-database.ts`
+ * (blob `a073c830b20a`) directly with zero adapter layer: both live DB staging
+ * (`<appRoot>/.staging/data.sqlite`) and snapshot staging (`<appRoot>/snapshots/.<id>.staging.db`)
+ * sit exactly two levels below `<appRoot>` so `dirname(dirname(sqlitePath)) === appRoot`.
  */
 export interface ConvertLightAppSqliteInput {
-  readonly workspaceId: string;
-  readonly appId: string;
   /** Staged SQLite file path to convert in place (private candidate staging only). */
   readonly sqlitePath: string;
-  /** Directory of the staged Light App containing `definitions/<sha256>.json`. */
-  readonly appRoot: string;
-  /** Whether this staged file is the live app database or a retained snapshot copy. */
-  readonly role: 'live' | 'snapshot';
-  /** Snapshot UUID when `role === 'snapshot'`, otherwise `null`. */
-  readonly snapshotId: string | null;
-  /** Verified retained definition JSON bytes (`sha256:` matches `expectedDefinitionVersion`). */
+  readonly metadata: {
+    readonly workspaceId: string;
+    readonly appId: string;
+    readonly definitionDigest: string;
+    readonly schemaRevision: number;
+    readonly appRevision: number;
+  };
+  /** Verified retained definition JSON bytes (`sha256:` matches `metadata.definitionDigest`). */
   readonly definitionJson: string;
-  /** Expected `sha256:<64hex>` definition digest from snapshot metadata or live `app_metadata`. */
-  readonly expectedDefinitionVersion: string;
   /** Target `kernel_format_version` (current `LIGHT_APP_KERNEL_FORMAT_VERSION`). */
   readonly targetKernelFormatVersion: number;
 }
 
-/** Verified identity & revision facts returned by S3's `convertLightAppSqliteForA1`. */
-export interface ConvertLightAppSqliteResult {
-  readonly appRevision: number;
-  readonly schemaRevision: number;
-  readonly definitionVersion: string;
-  readonly kernelFormatVersion: number;
-}
-
 /** Shared S2 <-> S3 stopped Light App SQLite conversion callback signature. */
-export type ConvertLightAppSqliteForA1Fn = (
-  input: ConvertLightAppSqliteInput
-) => ConvertLightAppSqliteResult;
+export type ConvertLightAppSqliteForA1Fn = (input: ConvertLightAppSqliteInput) => unknown;
 
 /** Conversion evidence binding an original Light App snapshot digest to its resealed counterpart. */
 export interface ResealedLightAppSnapshotProof {
@@ -886,32 +874,22 @@ export function convertAndResealLightApp(args: {
     }
 
     // Build current-format counterpart ONLY in private staging, preserving original snapshot ID.
+    // Two levels below candidateAppDir (`snapshots/.<id>.staging.db`) so `dirname(dirname(sqlitePath)) === candidateAppDir`.
     const stagingSqlitePath = join(candidateSnapshotsDir, `.${snapshotId}.staging.db`);
     try {
       copyFileSync(sourceSqlitePath, stagingSqlitePath);
-      const converted = args.convertLightAppSqlite({
-        workspaceId: args.workspaceId,
-        appId: args.appId,
+      args.convertLightAppSqlite({
         sqlitePath: stagingSqlitePath,
-        appRoot: args.candidateAppDir,
-        role: 'snapshot',
-        snapshotId,
+        metadata: {
+          workspaceId: args.workspaceId,
+          appId: args.appId,
+          definitionDigest: meta.definitionVersion,
+          schemaRevision: meta.schemaRevision,
+          appRevision: meta.appRevision,
+        },
         definitionJson,
-        expectedDefinitionVersion: meta.definitionVersion,
         targetKernelFormatVersion: args.targetKernelFormatVersion,
       });
-      if (
-        converted.appRevision !== meta.appRevision ||
-        converted.schemaRevision !== meta.schemaRevision ||
-        converted.definitionVersion !== meta.definitionVersion ||
-        converted.kernelFormatVersion !== args.targetKernelFormatVersion
-      ) {
-        throw new OperationError(
-          'recovery_required',
-          `Light App snapshot "${snapshotId}" converter returned mismatched revision/definition/kernelFormatVersion.`,
-          409
-        );
-      }
 
       const convertedBytes = readFileSync(stagingSqlitePath);
       const newSqliteSha256 = `sha256:${sha256Hex(convertedBytes)}`;
@@ -919,10 +897,10 @@ export function convertAndResealLightApp(args: {
         snapshotId: meta.snapshotId,
         createdAt: meta.createdAt,
         reason: meta.reason,
-        appRevision: converted.appRevision,
-        schemaRevision: converted.schemaRevision,
-        definitionVersion: converted.definitionVersion,
-        kernelFormatVersion: converted.kernelFormatVersion,
+        appRevision: meta.appRevision,
+        schemaRevision: meta.schemaRevision,
+        definitionVersion: meta.definitionVersion,
+        kernelFormatVersion: args.targetKernelFormatVersion,
         digest: newSqliteSha256,
       });
 
@@ -967,34 +945,27 @@ export function convertAndResealLightApp(args: {
   }
 
   // Step 3: Convert and verify the live App database in private staging from the verified pre-change copy.
+  // Staged at `<candidateAppDir>/.staging/<LIGHT_APP_DB_BASENAME>` so `dirname(dirname(liveStagingPath)) === candidateAppDir`
+  // (matching S3's frozen `convertLightAppSqliteForA1` path invariant).
   const candLiveDbPath = join(args.candidateAppDir, LIGHT_APP_DB_BASENAME);
-  const liveStagingPath = join(args.candidateAppDir, `.${LIGHT_APP_DB_BASENAME}.staging.db`);
+  const liveStagingDir = join(args.candidateAppDir, '.staging');
+  const liveStagingPath = join(liveStagingDir, LIGHT_APP_DB_BASENAME);
+  mkdirSync(liveStagingDir, { recursive: true });
   let newLiveDigest: string;
   try {
     copyFileSync(preChange.snapshotSqlitePath, liveStagingPath);
-    const convertedLive = args.convertLightAppSqlite({
-      workspaceId: args.workspaceId,
-      appId: args.appId,
+    args.convertLightAppSqlite({
       sqlitePath: liveStagingPath,
-      appRoot: args.candidateAppDir,
-      role: 'live',
-      snapshotId: null,
+      metadata: {
+        workspaceId: args.workspaceId,
+        appId: args.appId,
+        definitionDigest: preChange.metadata.definitionVersion,
+        schemaRevision: preChange.metadata.schemaRevision,
+        appRevision: preChange.metadata.appRevision,
+      },
       definitionJson: preChange.definitionJson,
-      expectedDefinitionVersion: preChange.metadata.definitionVersion,
       targetKernelFormatVersion: args.targetKernelFormatVersion,
     });
-    if (
-      convertedLive.appRevision !== preChange.metadata.appRevision ||
-      convertedLive.schemaRevision !== preChange.metadata.schemaRevision ||
-      convertedLive.definitionVersion !== preChange.metadata.definitionVersion ||
-      convertedLive.kernelFormatVersion !== args.targetKernelFormatVersion
-    ) {
-      throw new OperationError(
-        'recovery_required',
-        `Converted live Light App "${args.appId}" returned mismatched revision/definition/kernelFormatVersion.`,
-        409
-      );
-    }
     writeFileAtomic(candLiveDbPath, readFileSync(liveStagingPath));
     newLiveDigest = verifyConvertedLiveLightApp({
       workspaceId: args.workspaceId,
@@ -1011,9 +982,7 @@ export function convertAndResealLightApp(args: {
     rmSync(`${candLiveDbPath}-shm`, { force: true });
     throw error;
   } finally {
-    rmSync(liveStagingPath, { force: true });
-    rmSync(`${liveStagingPath}-wal`, { force: true });
-    rmSync(`${liveStagingPath}-shm`, { force: true });
+    rmSync(liveStagingDir, { recursive: true, force: true });
   }
 
   // Step 4: Verify the full candidate snapshots directory opens cleanly through readLightAppSnapshots.
