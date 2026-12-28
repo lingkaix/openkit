@@ -693,6 +693,8 @@ describe('The deletion of a Worker storage', () => {
       });
       const admitted = hosts.sessionAuthority.admit({
         identityId: targetId,
+        targetId,
+        deploymentId,
         connectionGeneration: 1,
         physicalConnection: physical,
       });
