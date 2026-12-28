@@ -1194,11 +1194,21 @@ describe('Vault rows only the storage owner can arrange', () => {
         expect(replayedNarrow.grant.grantId).toBe(narrowed.grant.grantId);
 
         // Expiring the receipt (exact 7-day default TTL window in the past) refuses 409 recovery_required via subject/audit prior-effect check.
-        coreDb.sqlite
-          .prepare(
-            "UPDATE idempotency_requests SET created_at = '2000-01-01T00:00:00.000Z', expires_at = '2000-01-08T00:00:00.000Z' WHERE request_id = ?"
-          )
-          .run(requestId);
+        await shutdownCoreStorageClient(dataRoot, { drain: true });
+        coreDb.sqlite.close();
+        const stopped = openCoreDb(dataRoot);
+        try {
+          const expired = stopped.sqlite
+            .prepare(
+              "UPDATE idempotency_requests SET created_at = '2000-01-01T00:00:00.000Z', expires_at = '2000-01-08T00:00:00.000Z' WHERE request_id = ? RETURNING request_id, expires_at"
+            )
+            .all(requestId);
+          expect(expired).toEqual([
+            { request_id: requestId, expires_at: '2000-01-08T00:00:00.000Z' },
+          ]);
+        } finally {
+          stopped.sqlite.close();
+        }
         await expect(
           serverMcpOps['vault.server-mcp-grant-create'](
             { referenceId: refA.referenceId, destination, requestId },
