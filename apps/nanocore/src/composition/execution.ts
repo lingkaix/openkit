@@ -11,7 +11,11 @@ import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
+import {
+  captureCoverageOf,
+  resolveDefaultAgentId,
+  selectAdmittedTurnConfigRefs,
+} from '../config/runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
   RuntimeConfigFileService,
@@ -93,6 +97,7 @@ import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-wr
 import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets } from '../storage/workspace-target.js';
+import { collectResolvedProviderIds } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordInputConsumed } from '../turns/turn-commands.js';
 import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
 import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
@@ -975,12 +980,39 @@ export function createExecutionModule(
     if (!setup || diagnostics.length > 0) {
       return { kind: 'refused', reason: 'selection_unavailable' };
     }
+    const usesModelPresets = Boolean(
+      snapshot.gatewayConfig?.logicalModels.some(
+        (m) => m.routes === 'preset' && setup.logicalModels.allowed.some((a) => a.id === m.id)
+      )
+    );
+    const usesModelCatalog =
+      snapshot.modelCatalog !== null &&
+      snapshot.modelCatalog !== undefined &&
+      Object.keys(snapshot.modelCatalog.providers).length > 0;
+    const usesSupplyCatalog =
+      snapshot.workspaceMcpServerCatalogs.some(
+        (c) => c.workspaceId === occurrence.workspaceId && c.catalog.servers.length > 0
+      ) || Boolean(agent.mcp && agent.mcp.length > 0);
+    const usesWorkspaceDataSources = snapshot.workspaceDataSourceCatalogs.some(
+      (c) => c.workspaceId === occurrence.workspaceId && c.catalog.sources.length > 0
+    );
+    const configRefs = selectAdmittedTurnConfigRefs(snapshot, {
+      workspaceId: occurrence.workspaceId,
+      agentId: agent.id,
+      userId: responsibleUserId,
+      providerIds: collectResolvedProviderIds(setup.logicalModels.allowed),
+      usesModelPresets,
+      usesModelCatalog,
+      usesSupplyCatalog,
+      usesWorkspaceDataSources,
+    });
     return {
       kind: 'ready',
       agentId: agent.id,
       profileRef: targetProfileId ?? null,
       modelId: targetModelId ?? null,
       captureCoverage: captureCoverageOf(snapshot, occurrence.workspaceId),
+      configRefs,
       backendId: 'openshell',
       readSource: () =>
         admitWorkerSource(
