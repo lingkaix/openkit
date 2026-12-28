@@ -7,17 +7,14 @@ import {
   PolicyDigestV1Schema,
   PolicyDocumentV1Schema,
   PolicyPrincipalV1Schema,
+  PolicyRevisionScopeSchema,
   RequestIdSchema,
   TimestampSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
 
-/** Closed Policy revision scope selector (Server or Workspace). */
-export const PolicyRevisionScopeSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('server') }),
-  z.strictObject({ kind: z.literal('workspace'), workspaceId: WorkspaceIdSchema }),
-]);
+export { PolicyRevisionScopeSchema };
 
 /** Closed origin branch of an immutable Policy revision. */
 export const PolicyRevisionOriginSchema = z.enum([
