@@ -368,8 +368,19 @@ it('answers a list with the rights that hold after everything was read', async (
   const before = await invoke('channel.list', {}, as);
   expect(before.connections).toMatchObject([{ canManage: true, account: 'account' }]);
   expect(before.connectionOwners).toContainEqual({ kind: 'workspace', id: workspaceId });
-  during('list', withdraw);
+  let withdrew = false;
+  during('list', async () => {
+    if (withdrew) return;
+    withdrew = true;
+    await withdraw();
+  });
   const after = await invoke('channel.list', {}, as);
+  expect(withdrew).toBe(true);
+  const active = await readActiveServerPolicyOffMain(fixture.dataRoot, CORE_CALLER);
+  expect(active.headRevisionId).not.toBeNull();
+  expect(active.document?.statements).toMatchObject([
+    restrictionOf(MEMBER, ['workspace.configure']),
+  ]);
   expect(after.connections).toMatchObject([
     { canManage: false, account: null, problem: null, lastRequestAt: null },
   ]);
