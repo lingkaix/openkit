@@ -30,7 +30,15 @@ import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import {
+  type PinnedTurnConfigResolution,
+  readPinnedTurnConfigOffMain,
+} from '../config/config-turn-continuity.js';
+import {
+  createRuntimeConfigManager,
+  type RuntimeConfigManager,
+  type RuntimeConfigSnapshot,
+} from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
@@ -3962,12 +3970,183 @@ export function createWorkerTurnRunner(deps: {
     const inputText = workerInput.text;
     let deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
 
-    // 2. Resolve Agent setup and pinned/admitted Worker image environment.
-    const snapshot = runtimeConfig.current();
+    /**
+     * Resolves stored `(key, revisionId, documentDigest)` configuration references for a queued or
+     * resumed Turn (S2 §4.7). Definitive refusals return `{ kind: 'resolved', resolution }`
+     * (`blocked`); transient/statusless storage faults retry within `budgetMs`; cancellation checks
+     * our own abort signal first so an aborted read arriving as `ControlStoreWorkerError('unavailable')`
+     * is never retried.
+     */
+    async function resolvePinnedConfigForLaunch(
+      signal: AbortSignal,
+      budgetMs: number
+    ): Promise<
+      | { readonly kind: 'resolved'; readonly resolution: PinnedTurnConfigResolution }
+      | { readonly kind: 'unavailable' }
+      | { readonly kind: 'stopped' }
+    > {
+      const deadline = deadlineFromTimeoutMs(budgetMs);
+      for (;;) {
+        if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+        try {
+          const resolution = await readPinnedTurnConfigOffMain({
+            dataRoot,
+            workspaceId,
+            turnId,
+            signal,
+          });
+          if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+          return { kind: 'resolved', resolution };
+        } catch (cause) {
+          if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+          if (await hasTurnEnded()) return { kind: 'stopped' };
+          const leftMs = remainingTimeMs(deadline);
+          if (leftMs <= 0) {
+            logRedactedErrorCause('worker_pinned_config_unavailable', cause, {
+              workspaceId,
+              threadId,
+              turnId,
+            });
+            return { kind: 'unavailable' };
+          }
+          await delay(Math.min(LAUNCH_AUTHORITY_RETRY_INTERVAL_MS, leftMs), signal);
+          if (shutdown.aborted || signal.aborted) return { kind: 'stopped' };
+          if (await hasTurnEnded()) return { kind: 'stopped' };
+        }
+      }
+    }
+
+    // 2. Resolve pinned Turn configuration (overlay for setup/sources only; live authority, pause,
+    //    Policy, Supply eligibility, and Host capacity remain on runtimeConfig.current()).
+    const pinnedOutcome = await resolvePinnedConfigForLaunch(
+      untilStopped,
+      BEFORE_PLACE_AUTHORITY_RETRY_BUDGET_MS
+    );
+    if (pinnedOutcome.kind === 'stopped') {
+      if (shutdown.aborted) {
+        job.queueWait.finish('unknown');
+        return;
+      }
+      if (await closeIfTurnAlreadyEnded()) return;
+      job.queueWait.finish('cancelled');
+      return;
+    }
+    if (pinnedOutcome.kind === 'unavailable') {
+      job.queueWait.finish('failure');
+      await closeUnplacedAttempt(turn, {
+        kind: 'close',
+        attemptId,
+        terminalCause: 'pinned_config_unavailable',
+      });
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: {
+          code: 'operation_unavailable',
+          message: 'Core could not read pinned configuration for this Turn. Try again.',
+        },
+        requestId: start.requestId,
+      });
+      return;
+    }
+
+    const liveSnapshot = runtimeConfig.current();
+    let setupSnapshot: RuntimeConfigSnapshot = liveSnapshot;
+    const pinnedResolution = pinnedOutcome.resolution;
+    if (pinnedResolution.kind === 'blocked') {
+      job.queueWait.finish('rejected');
+      await closeUnplacedAttempt(turn, {
+        kind: 'close',
+        attemptId,
+        terminalCause: pinnedResolution.code,
+      });
+      await safeEndTurn(workspaceId, turnId, {
+        outcome: 'failed',
+        completedAt: new Date().toISOString(),
+        error: { code: pinnedResolution.code, message: pinnedResolution.message },
+        requestId: start.requestId,
+      });
+      return;
+    }
+    if (pinnedResolution.kind === 'unpinned') {
+      if (runtimeConfig.hasActiveS2Config()) {
+        job.queueWait.finish('rejected');
+        await closeUnplacedAttempt(turn, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'turn_config_ref_missing',
+        });
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'turn_config_ref_missing',
+            message:
+              'Turn has no stored configuration references on a current-format Data Root and cannot substitute live settings.',
+          },
+          requestId: start.requestId,
+        });
+        return;
+      }
+    } else {
+      const overlayManager = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: liveSnapshot,
+        s2ConfigActive: true,
+      });
+      const hasPinnedDataSources = pinnedResolution.refs.some(
+        (ref) =>
+          ref.key.scopeKind === 'workspace' &&
+          ref.key.ownerId === workspaceId &&
+          ref.key.kind === 'workspace.data-sources' &&
+          ref.key.instanceId === 'default'
+      );
+      try {
+        // A pinned Turn with no stored workspace.data-sources reference had no data sources at
+        // admission; clear the overlay catalog so a repository added later in live B cannot leak.
+        if (!hasPinnedDataSources) {
+          overlayManager.publishCommittedConfigRevision(
+            {
+              scopeKind: 'workspace',
+              ownerId: workspaceId,
+              kind: 'workspace.data-sources',
+              instanceId: 'default',
+            },
+            null,
+            true
+          );
+        }
+        pinnedResolution.applyTo(overlayManager);
+      } catch (cause) {
+        logRedactedErrorCause('worker_pinned_config_projection_failed', cause, {
+          workspaceId,
+          threadId,
+          turnId,
+        });
+        job.queueWait.finish('rejected');
+        await closeUnplacedAttempt(turn, {
+          kind: 'close',
+          attemptId,
+          terminalCause: 'turn_config_ref_unreadable',
+        });
+        await safeEndTurn(workspaceId, turnId, {
+          outcome: 'failed',
+          completedAt: new Date().toISOString(),
+          error: {
+            code: 'turn_config_ref_unreadable',
+            message: 'Pinned configuration revisions could not be projected safely for this Turn.',
+          },
+          requestId: start.requestId,
+        });
+        return;
+      }
+      setupSnapshot = overlayManager.current();
+    }
+
     const agent = selectAgent(
       { defaultAgentId: storedTurn.agentId ?? '' },
       storedTurn.agentId ? { agentId: storedTurn.agentId } : {},
-      snapshot.agentManifests
+      setupSnapshot.agentManifests
     );
     if (!('id' in agent)) {
       job.queueWait.finish('rejected');
@@ -3984,14 +4163,14 @@ export function createWorkerTurnRunner(deps: {
       });
       return;
     }
-    const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+    const workspaceConfig = findWorkspaceConfig(setupSnapshot, workspaceId)?.config;
     const responsibleUserId = responsibleUserIdForActor(storedTurn.triggerActor);
     const userConfig = responsibleUserId
-      ? snapshot.userConfigs.find(({ userId }) => userId === responsibleUserId)?.config
+      ? setupSnapshot.userConfigs.find(({ userId }) => userId === responsibleUserId)?.config
       : undefined;
     const supply =
       typeof gateway.observeSupply === 'function'
-        ? await gateway.observeSupply(snapshot)
+        ? await gateway.observeSupply(setupSnapshot)
         : {
             providerCredentialConfigured: gateway.providerCredentialConfigured,
             subscriptionAccounts: gateway.providerSubscriptionAccountManager,
@@ -3999,9 +4178,9 @@ export function createWorkerTurnRunner(deps: {
     const { setup, diagnostics, productRefusal } = resolveAgentSetup(agent, {
       supportedRequiredFeatures: DEFAULT_SUPPORTED_FEATURES,
       releaseWorkerImage,
-      gatewayConfig: snapshot.gatewayConfig,
-      modelPresets: snapshot.modelPresets,
-      providerRegistry: snapshot.providerRegistry,
+      gatewayConfig: setupSnapshot.gatewayConfig,
+      modelPresets: setupSnapshot.modelPresets,
+      providerRegistry: setupSnapshot.providerRegistry,
       providerCredentialConfigured: supply.providerCredentialConfigured,
       subscriptionAccounts: supply.subscriptionAccounts,
       selectedProfileId: storedTurn.agentProfileId ?? null,
@@ -4070,7 +4249,7 @@ export function createWorkerTurnRunner(deps: {
     const imageDefaults = imageEnv.defaults;
     const maxActiveTurnsPerSandbox = Math.max(
       1,
-      snapshot.openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
+      runtimeConfig.current().openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
         NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS
     );
     const allowSharingCandidate =
@@ -4081,7 +4260,7 @@ export function createWorkerTurnRunner(deps: {
 
     // Resolve existing storage before inspecting any Host. Only its owner can supply the files.
     const readSource = () =>
-      readWorkerSource(runtimeConfig.current(), agent, history, { workspaceId, threadId });
+      readWorkerSource(setupSnapshot, agent, history, { workspaceId, threadId });
     const canShareAttachedStorage = (
       storageRef: string,
       attachedBindRef: string,
