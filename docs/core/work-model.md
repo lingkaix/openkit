@@ -247,6 +247,8 @@ An entry may operate Goal Mode. [Remote MCP Loop Projection](#remote-mcp-loop-pr
 
 The Goal is one continuous outcome, its durable living-board cards, human delegations, and change history. Records outside that ownership stay usable.
 
+A Goal has no hidden part inside its Workspace: every active member and eligible administrator sees the same board, while a Worker's view is bounded to its Task scope for clean execution context. Private conversations cannot be linked to a Goal, though a person may discuss a Goal privately and hand over explicitly selected material into Goal work without naming the private conversation on the board. Every attachment linked to a Goal must be readable by the whole Workspace, and an attachment that later becomes unavailable appears in a uniform unavailable state without deriving readiness or results from it, reviving an older result, or reopening a finished Goal. A pending request citing an unavailable attachment stays visible in that state, refuses approval when it depends on what is gone, and can always be declined.
+
 ## Workflow Modes And Recipes
 
 A workflow mode is a named composition of mechanisms.
