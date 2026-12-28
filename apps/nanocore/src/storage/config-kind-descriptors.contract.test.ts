@@ -3,6 +3,7 @@ import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  agentKindDescriptor,
   applyTextConfigChangeInTx,
   gatewayKindDescriptor,
   modelPresetsKindDescriptor,
@@ -327,5 +328,139 @@ describe('S2 config kind descriptors, Policy Kernel per-key checks, and Provider
       authorizer: ALLOW_ALL,
     });
     expect(subRevokeSpy).not.toHaveBeenCalled();
+  });
+
+  it('persists Agent base connector selection in config_agent_items, distinguishes absent vs empty vs ordered IDs, reports widening and turn-admission horizon, and fails closed on unmarked stored connector items', () => {
+    const tx = makeDb('server');
+    const marker = 'openkit.agent-connectors.v1';
+    const agentKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'orders-agent',
+    };
+    const baseAgent = {
+      schemaVersion: 2,
+      id: 'orders-agent',
+      displayName: 'Orders Agent',
+      models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+      runtime: {
+        adapter: 'codex',
+        kind: 'container',
+        binaries: [{ id: 'codex', path: '/usr/local/bin/codex' }],
+        image: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'img:1' },
+      },
+      mcp: [{ id: 'orders' }],
+    };
+
+    // 1. No opt-in: connectors absent, 0 connector item rows.
+    const rev1 = applyTextConfigChangeInTx({
+      tx,
+      descriptor: agentKindDescriptor,
+      key: agentKey,
+      expectedRevisionId: null,
+      text: JSON.stringify(baseAgent),
+      proposer: ADMIN,
+      reason: 'Seed agent without connector opt-in',
+      decisionId: 'dec_a1',
+      auditEventId: 'aud_a1',
+      publishedAt: '2026-12-28T18:45:00.000Z',
+      targetGeneration: 'dep_1',
+      requestKey: 'req_a1',
+      authorizer: ALLOW_ALL,
+    });
+    const head1 = readConfigHeadInTx(tx, agentKindDescriptor, agentKey);
+    expect(head1?.document?.connectors).toBeUndefined();
+    expect(head1?.document?.requiredFeatures).toBeUndefined();
+    expect(
+      tx.all(
+        `SELECT item_id FROM config_agent_items WHERE revision_id = ? AND item_kind = 'connector'`,
+        rev1.revision.revisionId
+      )
+    ).toEqual([]);
+
+    // 2. Explicitly empty opt-in: distinct digest from no opt-in, widening + turn-admission horizon.
+    const rev2 = applyTextConfigChangeInTx({
+      tx,
+      descriptor: agentKindDescriptor,
+      key: agentKey,
+      expectedRevisionId: rev1.revision.revisionId,
+      text: JSON.stringify({
+        ...baseAgent,
+        requiredFeatures: [marker],
+        connectors: [],
+      }),
+      proposer: ADMIN,
+      reason: 'Opt in to explicit empty Server connector selection',
+      decisionId: 'dec_a2',
+      auditEventId: 'aud_a2',
+      publishedAt: '2026-12-28T18:46:00.000Z',
+      targetGeneration: 'dep_1',
+      requestKey: 'req_a2',
+      authorizer: ALLOW_ALL,
+    });
+    expect(rev2.revision.documentDigest).not.toBe(rev1.revision.documentDigest);
+    expect(rev2.diff.changedPaths).toEqual(
+      expect.arrayContaining(['requiredFeatures', 'connectors'])
+    );
+    expect(rev2.diff.widening).toBe(true);
+    expect(rev2.diff.horizons).toContainEqual({
+      fieldPath: 'connectors',
+      horizon: 'turn-admission',
+    });
+    const head2 = readConfigHeadInTx(tx, agentKindDescriptor, agentKey);
+    expect(head2?.document?.requiredFeatures).toEqual([marker]);
+    expect(head2?.document?.connectors).toEqual([]);
+
+    // 3. Complete ordered distinct selection: stored in config_agent_items keeping order and MCP separate.
+    const rev3 = applyTextConfigChangeInTx({
+      tx,
+      descriptor: agentKindDescriptor,
+      key: agentKey,
+      expectedRevisionId: rev2.revision.revisionId,
+      text: JSON.stringify({
+        ...baseAgent,
+        requiredFeatures: [marker],
+        connectors: ['issues', 'orders'],
+      }),
+      proposer: ADMIN,
+      reason: 'Select ordered Server connectors',
+      decisionId: 'dec_a3',
+      auditEventId: 'aud_a3',
+      publishedAt: '2026-12-28T18:47:00.000Z',
+      targetGeneration: 'dep_1',
+      requestKey: 'req_a3',
+      authorizer: ALLOW_ALL,
+    });
+    expect(rev3.diff.changedPaths).toEqual(['connectors']);
+    expect(rev3.diff.widening).toBe(true);
+    expect(rev3.diff.horizons).toContainEqual({
+      fieldPath: 'connectors',
+      horizon: 'turn-admission',
+    });
+    expect(
+      tx.all<{ ordinal: number; item_id: string }>(
+        `SELECT ordinal, item_id FROM config_agent_items
+         WHERE revision_id = ? AND item_kind = 'connector' ORDER BY ordinal ASC`,
+        rev3.revision.revisionId
+      )
+    ).toEqual([
+      { ordinal: 0, item_id: 'issues' },
+      { ordinal: 1, item_id: 'orders' },
+    ]);
+    const head3 = readConfigHeadInTx(tx, agentKindDescriptor, agentKey);
+    expect(head3?.document?.connectors).toEqual(['issues', 'orders']);
+    expect(head3?.document?.mcp).toEqual([{ id: 'orders' }]);
+
+    // 4. Tamper control: stray connector item row on an unmarked revision fails closed recovery_required.
+    tx.run(
+      `INSERT INTO config_agent_items (
+         scope_kind, owner_id, kind, instance_id, revision_id, item_kind, ordinal, item_id, detail_json
+       ) VALUES ('server', 'server', 'agent', 'orders-agent', ?, 'connector', 0, 'orders', NULL)`,
+      rev1.revision.revisionId
+    );
+    expect(() => agentKindDescriptor.readBodyInTx(tx, agentKey, rev1.revision.revisionId)).toThrow(
+      /without required feature openkit\.agent-connectors\.v1/i
+    );
   });
 });

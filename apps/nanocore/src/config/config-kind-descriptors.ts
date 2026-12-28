@@ -1,4 +1,5 @@
 import {
+  AGENT_CONNECTORS_FEATURE,
   type AgentConfigV2,
   AgentConfigV2Schema,
   CONFIG_KIND_METADATA,
@@ -1532,13 +1533,15 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
         profiles: 'turn-admission',
         skills: 'turn-admission',
         mcp: 'turn-admission',
+        connectors: 'turn-admission',
       },
       'turn-admission'
     );
     const widening =
       changedPaths.includes('sandbox') ||
       changedPaths.includes('runtime') ||
-      changedPaths.includes('mcp');
+      changedPaths.includes('mcp') ||
+      changedPaths.includes('connectors');
     return {
       changedPaths,
       horizons,
@@ -1608,6 +1611,8 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
     for (const [ord, skill] of (doc.skills ?? []).entries())
       insertItem('skill', ord, skill.id, skill);
     for (const [ord, mcp] of (doc.mcp ?? []).entries()) insertItem('mcp', ord, mcp.id, mcp);
+    for (const [ord, connectorId] of (doc.connectors ?? []).entries())
+      insertItem('connector', ord, connectorId, null);
   },
   readBodyInTx(tx, key, revisionId) {
     const row = tx.get<Record<string, unknown>>(
@@ -1641,6 +1646,7 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
     const profiles: unknown[] = [];
     const skills: unknown[] = [];
     const mcp: unknown[] = [];
+    const connectors: string[] = [];
     for (const item of items) {
       if (item.item_kind === 'binary' && item.detail_json)
         binaries.push(JSON.parse(item.detail_json));
@@ -1650,8 +1656,21 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
       else if (item.item_kind === 'skill' && item.detail_json)
         skills.push(JSON.parse(item.detail_json));
       else if (item.item_kind === 'mcp' && item.detail_json) mcp.push(JSON.parse(item.detail_json));
+      else if (item.item_kind === 'connector') connectors.push(item.item_id);
     }
     const extensions = readRevisionExtensionsInTx(tx, key, revisionId);
+    const requiredFeatures = row.required_features_json
+      ? (JSON.parse(String(row.required_features_json)) as string[])
+      : undefined;
+    const hasConnectorFeature =
+      Array.isArray(requiredFeatures) && requiredFeatures.includes(AGENT_CONNECTORS_FEATURE);
+    if (!hasConnectorFeature && connectors.length > 0) {
+      throw new OperationError(
+        'recovery_required',
+        `Stored Agent ${key.instanceId} revision ${revisionId} holds connector items without required feature ${AGENT_CONNECTORS_FEATURE}.`,
+        503
+      );
+    }
     const image =
       row.runtime_image_kind === 'build'
         ? JSON.parse(String(row.runtime_image_build_json))
@@ -1662,9 +1681,7 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
           };
     return AgentConfigV2Schema.parse({
       schemaVersion: 2,
-      ...(row.required_features_json
-        ? { requiredFeatures: JSON.parse(String(row.required_features_json)) }
-        : {}),
+      ...(requiredFeatures ? { requiredFeatures } : {}),
       ...(extensions ? { extensions } : {}),
       id: row.agent_id,
       displayName: row.display_name,
@@ -1688,6 +1705,7 @@ export const agentKindDescriptor: ConfigKindDescriptor<'agent', AgentConfigV2> =
       ...(row.sandbox_json ? { sandbox: JSON.parse(String(row.sandbox_json)) } : {}),
       ...(skills.length > 0 ? { skills } : {}),
       ...(mcp.length > 0 ? { mcp } : {}),
+      ...(hasConnectorFeature ? { connectors } : {}),
       ...(row.workspace_json ? { workspace: JSON.parse(String(row.workspace_json)) } : {}),
     });
   },

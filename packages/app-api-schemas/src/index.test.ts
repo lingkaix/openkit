@@ -3220,9 +3220,16 @@ describe('app api schemas', () => {
     ).toBe('data-source');
     expect(
       RuntimeConfigSchemaCatalogResponseSchema.parse({
-        schemas: [{ kind: 'data-source', title: 'Workspace data sources', schema: {} }],
+        schemas: [
+          { kind: 'workspace.data-sources', title: 'OpenKit workspace data sources', schema: {} },
+        ],
       }).schemas[0]?.kind
-    ).toBe('data-source');
+    ).toBe('workspace.data-sources');
+    expect(
+      RuntimeConfigSchemaCatalogResponseSchema.safeParse({
+        schemas: [{ kind: 'data-source', title: 'Workspace data sources', schema: {} }],
+      }).success
+    ).toBe(false);
     expect(
       RuntimeConfigFileWriteRequestSchema.safeParse({
         id: 'workspaces/ws_00000000-0000-7000-8000-000000000001/mcp-servers.jsonc',
