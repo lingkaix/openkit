@@ -239,4 +239,23 @@ it('explains why new-task-worker is unavailable when neither Workspace nor serve
   });
   expect(newTask.unavailableReason).toContain('workspace.defaultAgentId');
   expect(newTask.unavailableReason).toContain('defaults.defaultAgentId');
+  const privateThread = ok(
+    await isolated.call(
+      'thread.create',
+      { workspaceId: noDefault.workspaceId, name: 'Mine' },
+      noDefault.owner.session
+    )
+  );
+  expect(
+    await isolated.call(
+      'conversation.submit',
+      {
+        workspaceId: noDefault.workspaceId,
+        threadId: privateThread.id,
+        input: 'Hello',
+        targetRef: 'new-task-worker',
+      },
+      noDefault.owner.session
+    )
+  ).toMatchObject({ status: 409, body: { code: 'target_unavailable' } });
 });
