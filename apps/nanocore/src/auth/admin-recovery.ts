@@ -132,6 +132,7 @@ interface RecoveryTokenRow {
   token_hash: string;
   owner_user_id: string;
   scope: string;
+  workspace_count: number;
   status: string;
   expires_at: string;
   revoked_at: string | null;
@@ -320,7 +321,7 @@ async function recoverAdminAccess(
     }
 
     if (!token || audits.length !== 1) throw recoveryRequired();
-    assertCompletedRecovery(coreDb, envelope, token, audits[0]!);
+    assertCompletedRecovery(envelope, token, audits[0]!);
     assertRecoveryFileIdentity(fileDescriptor, input.outputPath);
     return recoverySummary(envelope, audits[0]!.audit_event_id);
   } finally {
@@ -356,7 +357,6 @@ async function commitRecovery(
 function assertRecoveryStateAbsent(coreDb: CoreDb, envelope: AdminRecoveryEnvelope): void {
   if (
     readRecoveryToken(coreDb, envelope.tokenId) ||
-    readRecoveryTokenWorkspaceCount(coreDb, envelope.tokenId) > 0 ||
     readRecoveryAudits(coreDb, envelope.requestId).length > 0
   ) {
     throw recoveryRequired();
@@ -365,7 +365,6 @@ function assertRecoveryStateAbsent(coreDb: CoreDb, envelope: AdminRecoveryEnvelo
 
 /** Verifies the exact durable state for a completed same-path retry. */
 function assertCompletedRecovery(
-  coreDb: CoreDb,
   envelope: AdminRecoveryEnvelope,
   token: RecoveryTokenRow,
   audit: RecoveryAuditRow
@@ -375,7 +374,7 @@ function assertCompletedRecovery(
     token.token_hash !== hashOpenKitAccessTokenSecret(envelope.token) ||
     token.owner_user_id !== envelope.ownerUserId ||
     token.scope !== 'server-admin' ||
-    readRecoveryTokenWorkspaceCount(coreDb, token.token_id) !== 0 ||
+    token.workspace_count !== 0 ||
     token.status !== 'active' ||
     token.expires_at !== envelope.expiresAt ||
     token.revoked_at !== null ||
@@ -411,20 +410,13 @@ function assertCompletedRecovery(
 function readRecoveryToken(coreDb: CoreDb, tokenId: string): RecoveryTokenRow | undefined {
   return coreDb.sqlite
     .prepare(
-      `SELECT token_id, token_hash, owner_user_id, scope, status,
-              expires_at, revoked_at, predecessor_token_id, rotated_grace_expires_at
-       FROM openkit_access_tokens
-       WHERE token_id = ?`
+      `SELECT t.token_id, t.token_hash, t.owner_user_id, t.scope,
+              (SELECT count(*) FROM token_workspaces tw WHERE tw.token_id = t.token_id) AS workspace_count,
+              t.status, t.expires_at, t.revoked_at, t.predecessor_token_id, t.rotated_grace_expires_at
+       FROM openkit_access_tokens AS t
+       WHERE t.token_id = ?`
     )
     .get(tokenId) as RecoveryTokenRow | undefined;
-}
-
-/** Counts Workspace bindings stored for one recovery Token in `token_workspaces`. */
-function readRecoveryTokenWorkspaceCount(coreDb: CoreDb, tokenId: string): number {
-  const row = coreDb.sqlite
-    .prepare('SELECT count(*) AS count FROM token_workspaces WHERE token_id = ?')
-    .get(tokenId) as { readonly count: number } | undefined;
-  return row?.count ?? 0;
 }
 
 /** Reads every AuditEvent that claims one recovery request identity. */
