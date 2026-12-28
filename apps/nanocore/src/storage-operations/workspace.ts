@@ -2273,10 +2273,14 @@ function createRecoveryRequestSpec<TOp extends string>(
         { caller, workspaceId, requestId }: Input,
         expired: StoredIdempotencyReceipt | null
       ) => {
-        // The record of the finish (W1) or of the abandon (W2) names its request, but not whether the
-        // person selected the restore by its request or by its backup. So the key is spent. A request
-        // that changed nothing left no such record, and an expired receipt alone proves no outcome.
+        // The record of the finish (W1) or of the abandon (W2) names its request, and request
+        // binding records a durable `*.request` Audit event (`outcome: 'unknown'`) before any
+        // refusal or lifecycle commit. Neither record states whether the caller selected the
+        // restore by admission or by capture, so once verified the key is spent (`key-used`).
+        // Incomplete or contradictory proof refuses with `recovery_required`, and an expired
+        // receipt alone proves no outcome (`unknown`).
         const finish = commandName === 'workspace.recovery-finish';
+        const requestAuditAction = `${commandName}.request`;
         const done = tx.all<{ original_key: string; restoreKey: string | null }>(
           `SELECT original_key, json_extract(intent_json, '$.restoreOriginalKey') AS restoreKey FROM lifecycle_original_commits
            WHERE object_name = 'Workspace' AND edge_id = ? AND json_extract(intent_json, '$.subjectId') = ?
@@ -2290,9 +2294,36 @@ function createRecoveryRequestSpec<TOp extends string>(
           caller.userId
         );
         if (!done.length) {
-          if (
-            hasPriorUserCommandAuditInTx(tx, workspaceId, [commandName], requestId, caller.userId)
-          ) {
+          const priorAudits = tx.all<{ readonly resource: string | null }>(
+            `SELECT DISTINCT resource FROM audit_events
+             WHERE workspace_id = ?
+               AND action IN (?, ?)
+               AND request_id = ?
+               AND json_extract(actor_json, '$.kind') = 'user'
+               AND json_extract(actor_json, '$.id') = ?
+             LIMIT 2`,
+            workspaceId,
+            requestAuditAction,
+            commandName,
+            requestId,
+            caller.userId
+          );
+          if (priorAudits.length > 0) {
+            const resource = priorAudits[0]?.resource;
+            if (
+              priorAudits.length !== 1 ||
+              typeof resource !== 'string' ||
+              !resource.startsWith('workspace_restore:') ||
+              resource.length <= 'workspace_restore:'.length
+            ) {
+              uncertainRestore('recovery-request-evidence');
+            }
+            readRestoreProof(
+              tx,
+              workspaceId,
+              resource.slice('workspace_restore:'.length),
+              undefined
+            );
             return 'key-used' as const;
           }
           return expired ? ('unknown' as const) : ('never-happened' as const);
@@ -2309,21 +2340,23 @@ function createRecoveryRequestSpec<TOp extends string>(
       ctx: StorageWriteContext,
       { caller, workspaceId, requestId, restoreOriginalKey }: Input
     ): void => {
+      // Record durable proof that this request ID was bound to this restore without fabricating
+      // a premature `succeeded` completion event before refusal checks or W1/W2 commit.
       appendAuditEvent(
         ctx.tx,
         prepareAuditEvent({
           workspaceId,
-          action: commandName,
+          action: `${commandName}.request`,
           category: 'command',
           actor: { kind: 'user', id: caller.userId },
           requestId,
-          outcome: 'succeeded',
+          outcome: 'unknown',
           resource: `workspace_restore:${restoreOriginalKey}`,
           severity: 'info',
           summary:
             commandName === 'workspace.recovery-finish'
-              ? 'Workspace recovery finish requested.'
-              : 'Workspace recovery abandon requested.',
+              ? 'Workspace recovery finish requested. A later record tells its result.'
+              : 'Workspace recovery abandon requested. A later record tells its result.',
         })
       );
     },
