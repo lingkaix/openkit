@@ -193,6 +193,9 @@ describe('CascadeImpactList (#978)', () => {
       },
       health: vi.fn().mockResolvedValue({ status: 'ok' }),
       operations: {
+        'caller.read': vi.fn().mockResolvedValue({
+          userId: 'usr_00000000-0000-7609-aed5-db4b5c95e76c',
+        }),
         'work.cascade-preview': cascadePreview,
         'goal.cancel': goalCancel,
         'goal.read': vi.fn().mockResolvedValue({
