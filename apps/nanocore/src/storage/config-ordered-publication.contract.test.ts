@@ -1100,35 +1100,52 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     );
     expect(userReadEmpty.targetGeneration).toBe(serverReadEmpty.targetGeneration);
 
-    // 3. Apply request schemas enforce ResourceDigestSchema on targetGeneration (no arbitrary strings).
+    // 3. Apply request schemas preserve nonempty-string targetGeneration (8440 validation order),
+    // while live Storage Worker comparison refuses non-matching generation with 409 conflict.
     expect(
       ConfigApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         key: serverKey,
         targetGeneration: 'gen_1',
         expectedRevisionId: null,
-        text: sampleAgentText('agent_gen_surface', 'Bad Gen'),
+        text: sampleAgentText('agent_gen_surface', 'Non-Digest Gen'),
         remove: false,
-        reason: 'Bad gen format',
+        reason: 'Preserved nonempty string request shape',
       }).success
-    ).toBe(false);
+    ).toBe(true);
+    const sampleNonDigestBundle = buildBundle('server', [
+      {
+        kind: 'agent',
+        instanceId: 'agent_gen_surface',
+        text: sampleAgentText('agent_gen_surface', 'Non-Digest Bundle'),
+      },
+    ]);
     expect(
       ConfigBundleApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         scopeKind: 'server',
         ownerId: 'server',
         targetGeneration: 'gen_1',
-        expectedRevisions: {},
-        manifest: {
-          schemaVersion: 1,
-          requiredFeatures: [],
-          scopeKind: 'server',
-          documents: [],
-        },
-        files: {},
-        reason: 'Bad bundle gen format',
+        expectedRevisions: { 'agent/agent_gen_surface': null },
+        manifest: sampleNonDigestBundle.manifest,
+        files: sampleNonDigestBundle.files,
+        reason: 'Preserved nonempty string bundle request shape',
       }).success
-    ).toBe(false);
+    ).toBe(true);
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: serverKey,
+          expectedRevisionId: null,
+          text: sampleAgentText('agent_gen_surface', 'Non-Digest Gen'),
+          remove: false,
+          reason: 'Non-digest generation refused at live comparison',
+          requestId: randomUUID(),
+          targetGeneration: 'gen_1',
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
 
     // 4. Generation stays STABLE across ordinary edits (R1 -> R2).
     const wsGen1 = wsReadEmpty.targetGeneration;

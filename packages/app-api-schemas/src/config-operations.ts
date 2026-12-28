@@ -144,7 +144,7 @@ export const ConfigApplyRequestSchema = z
   .object({
     requestId: z.string().min(1),
     key: ConfigEntityKeySchema,
-    targetGeneration: ResourceDigestSchema,
+    targetGeneration: z.string().min(1),
     expectedRevisionId: ResourceDigestSchema.nullable(),
     text: z.string().nullable(),
     remove: z.boolean().default(false),
@@ -202,7 +202,7 @@ export const ConfigBundleApplyRequestSchema = z
     requestId: z.string().min(1),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: ResourceDigestSchema,
+    targetGeneration: z.string().min(1),
     expectedRevisions: z.record(z.string().min(1), ResourceDigestSchema.nullable()),
     manifest: ConfigBundleManifestV1Schema,
     files: z.record(z.string().min(1), z.string()),
