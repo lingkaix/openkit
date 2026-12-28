@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { checkWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
   type ActorRef,
   ApprovalRequestIdSchema,
@@ -272,12 +273,27 @@ function preservesRestriction(
 }
 
 function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
-  const parsedObj = parseStrictRevisionJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+  // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
+  let cause: unknown;
   try {
-    return parsePolicyDocumentForScope(scope, parsedObj);
+    const raw = parseStrictRevisionJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+    if (scope.kind === 'server') return parsePolicyDocumentForScope(scope, raw);
+    const checked = checkWorkspacePolicyDocument(scope.workspaceId, raw);
+    if (!(checked instanceof Error)) return checked;
+    cause = checked;
   } catch (error) {
-    throw new OperationError('invalid_request', 'Invalid Policy document.', 400, { cause: error });
+    if (
+      !(error instanceof z.ZodError) &&
+      !(error instanceof OperationError && error.code === 'invalid_request')
+    )
+      throw error;
+    cause = error;
   }
+  throw new StorageOperationRefusalError(
+    'invalid_request',
+    { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+    { cause }
+  );
 }
 
 function resolveProposedDocument(
