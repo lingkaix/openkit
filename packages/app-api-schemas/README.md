@@ -14,6 +14,7 @@ The provider API-key request requires `expectedSecretRef` alongside `providerId`
 
 ## Boundaries
 
+- [Timeline Policy badges](src/thread-timeline.ts) identify the call. A null decision ID marks a routine allow proved by the call and its admission Audit.
 [Vault operations](src/vault-operations.ts) expose `vault.restore-status`, `vault.restore-confirm` and `vault.restore-declare-place` for [whole-deployment restore review](../../apps/nanocore/src/vault/README.md). The review identifies destinations and earlier places without returning credential values.
 
 - Stable Core records, commands, events, errors and retained formats belong to [`@openkit/protocol`](../protocol/README.md). This package composes them into requests and read models and never defines a second copy.

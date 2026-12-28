@@ -8,6 +8,7 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 
 ## Boundaries
 
+- [History](src/history/thread-timeline-items.ts) checks current Audit access and matches the Tool Item to its admission evidence before showing a Policy result.
 - NanoCore decides; a client only displays and asks. A NanoHost and a Worker report facts, and NanoCore decides what they mean.
 - A signed-in administrator can manage supply. [Identity](src/auth/README.md) explains when a Token needs the operations delegation.
 - The public schemas belong to [`@openkit/protocol`](../../packages/protocol/README.md) and [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md), and the messages between Core and Workers to [`@openkit/worker-protocol`](../../packages/worker-protocol/README.md). NanoCore implements them and defines no shape of its own.

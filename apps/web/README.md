@@ -8,6 +8,7 @@ In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A
 
 ## Boundaries
 
+- The [Thread Policy badge](src/screens/chat/timeline/tb7.tsx) links to a decision only when Core returns its ID. A routine allow appears as text.
 - The app reaches the server only through [`@openkit/core-client`](../../packages/core-client/README.md). Request and response shapes come from [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md). `src/app/core-client.tsx` wires both.
 - Every package that the app imports must run in a browser, through all of its transitive imports. `test/browser-package-boundary.test.ts` rejects Node modules and Node globals. The root entry of `@openkit/config-schema` uses Node modules, so no package on that path may import it.
 - Server state lives in TanStack Query. Zustand holds UI state only, such as the selected Workspace and the theme. The appearance store restores mode and style independently.

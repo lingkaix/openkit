@@ -141,11 +141,19 @@ export const TimelineSteerStateSchema = z.object({
 });
 
 /** What Policy decided about a call to a tool server of the team. Absence is not permission. */
-export const TimelinePolicyBadgeSchema = z.object({
-  outcome: z.enum(['allowed', 'denied']),
-  permissionDecisionId: PermissionDecisionIdSchema,
-  capabilityCallId: CapabilityCallIdSchema,
-});
+export const TimelinePolicyBadgeSchema = z.discriminatedUnion('outcome', [
+  z.object({
+    outcome: z.literal('allowed'),
+    // A routine admission is proved by the call itself and has no decision to open.
+    permissionDecisionId: PermissionDecisionIdSchema.nullable(),
+    capabilityCallId: CapabilityCallIdSchema,
+  }),
+  z.object({
+    outcome: z.literal('denied'),
+    permissionDecisionId: PermissionDecisionIdSchema,
+    capabilityCallId: CapabilityCallIdSchema,
+  }),
+]);
 
 /** One recorded plan-step interval, counted by original publication positions rather than clocks. */
 export const TimelinePlanSegmentsSchema = z.object({

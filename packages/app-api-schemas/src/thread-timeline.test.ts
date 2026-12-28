@@ -1,4 +1,4 @@
-import { ItemTypeSchema } from '@openkit/protocol';
+import { allocateEntityId, ItemTypeSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import {
   THREAD_TIMELINE_PLACEMENT,
@@ -177,6 +177,23 @@ describe('bounded Thread timeline contract', () => {
     ).toBe(false);
     expect(
       TimelinePolicyBadgeSchema.safeParse({ ...badge, permissionDecisionId: 'missing' }).success
+    ).toBe(false);
+  });
+
+  it('requires a call and an explicit null for an allow without a decision', () => {
+    const call = { outcome: 'allowed', capabilityCallId: allocateEntityId('cap') };
+    const baseline = { ...call, permissionDecisionId: null };
+    expect(TimelinePolicyBadgeSchema.parse(baseline)).toEqual(baseline);
+    expect(TimelinePolicyBadgeSchema.safeParse(call).success).toBe(false);
+    expect(TimelinePolicyBadgeSchema.safeParse({ ...baseline, outcome: 'denied' }).success).toBe(
+      false
+    );
+    expect(
+      TimelinePolicyBadgeSchema.safeParse({ ...baseline, capabilityCallId: 'missing' }).success
+    ).toBe(false);
+    expect(
+      TimelinePolicyBadgeSchema.safeParse({ outcome: 'allowed', permissionDecisionId: null })
+        .success
     ).toBe(false);
   });
 

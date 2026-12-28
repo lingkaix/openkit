@@ -77287,30 +77287,61 @@
                       "policy": {
                         "anyOf": [
                           {
-                            "type": "object",
-                            "properties": {
-                              "outcome": {
-                                "type": "string",
-                                "enum": [
-                                  "allowed",
-                                  "denied"
-                                ]
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "outcome": {
+                                    "type": "string",
+                                    "const": "allowed"
+                                  },
+                                  "permissionDecisionId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  },
+                                  "capabilityCallId": {
+                                    "type": "string",
+                                    "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  }
+                                },
+                                "required": [
+                                  "outcome",
+                                  "permissionDecisionId",
+                                  "capabilityCallId"
+                                ],
+                                "additionalProperties": false
                               },
-                              "permissionDecisionId": {
-                                "type": "string",
-                                "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                              },
-                              "capabilityCallId": {
-                                "type": "string",
-                                "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "outcome": {
+                                    "type": "string",
+                                    "const": "denied"
+                                  },
+                                  "permissionDecisionId": {
+                                    "type": "string",
+                                    "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  },
+                                  "capabilityCallId": {
+                                    "type": "string",
+                                    "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  }
+                                },
+                                "required": [
+                                  "outcome",
+                                  "permissionDecisionId",
+                                  "capabilityCallId"
+                                ],
+                                "additionalProperties": false
                               }
-                            },
-                            "required": [
-                              "outcome",
-                              "permissionDecisionId",
-                              "capabilityCallId"
-                            ],
-                            "additionalProperties": false
+                            ]
                           },
                           {
                             "type": "null"
@@ -82578,30 +82609,61 @@
                         "policy": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "outcome": {
-                                  "type": "string",
-                                  "enum": [
-                                    "allowed",
-                                    "denied"
-                                  ]
+                              "oneOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "outcome": {
+                                      "type": "string",
+                                      "const": "allowed"
+                                    },
+                                    "permissionDecisionId": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string",
+                                          "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
+                                    "capabilityCallId": {
+                                      "type": "string",
+                                      "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome",
+                                    "permissionDecisionId",
+                                    "capabilityCallId"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "permissionDecisionId": {
-                                  "type": "string",
-                                  "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                },
-                                "capabilityCallId": {
-                                  "type": "string",
-                                  "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "outcome": {
+                                      "type": "string",
+                                      "const": "denied"
+                                    },
+                                    "permissionDecisionId": {
+                                      "type": "string",
+                                      "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    },
+                                    "capabilityCallId": {
+                                      "type": "string",
+                                      "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome",
+                                    "permissionDecisionId",
+                                    "capabilityCallId"
+                                  ],
+                                  "additionalProperties": false
                                 }
-                              },
-                              "required": [
-                                "outcome",
-                                "permissionDecisionId",
-                                "capabilityCallId"
-                              ],
-                              "additionalProperties": false
+                              ]
                             },
                             {
                               "type": "null"
@@ -88327,30 +88389,61 @@
                 "policy": {
                   "anyOf": [
                     {
-                      "type": "object",
-                      "properties": {
-                        "outcome": {
-                          "type": "string",
-                          "enum": [
-                            "allowed",
-                            "denied"
-                          ]
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "outcome": {
+                              "type": "string",
+                              "const": "allowed"
+                            },
+                            "permissionDecisionId": {
+                              "anyOf": [
+                                {
+                                  "type": "string",
+                                  "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "capabilityCallId": {
+                              "type": "string",
+                              "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "permissionDecisionId",
+                            "capabilityCallId"
+                          ],
+                          "additionalProperties": false
                         },
-                        "permissionDecisionId": {
-                          "type": "string",
-                          "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                        },
-                        "capabilityCallId": {
-                          "type": "string",
-                          "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        {
+                          "type": "object",
+                          "properties": {
+                            "outcome": {
+                              "type": "string",
+                              "const": "denied"
+                            },
+                            "permissionDecisionId": {
+                              "type": "string",
+                              "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                            },
+                            "capabilityCallId": {
+                              "type": "string",
+                              "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                            }
+                          },
+                          "required": [
+                            "outcome",
+                            "permissionDecisionId",
+                            "capabilityCallId"
+                          ],
+                          "additionalProperties": false
                         }
-                      },
-                      "required": [
-                        "outcome",
-                        "permissionDecisionId",
-                        "capabilityCallId"
-                      ],
-                      "additionalProperties": false
+                      ]
                     },
                     {
                       "type": "null"
@@ -93652,30 +93745,61 @@
                         "policy": {
                           "anyOf": [
                             {
-                              "type": "object",
-                              "properties": {
-                                "outcome": {
-                                  "type": "string",
-                                  "enum": [
-                                    "allowed",
-                                    "denied"
-                                  ]
+                              "oneOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "outcome": {
+                                      "type": "string",
+                                      "const": "allowed"
+                                    },
+                                    "permissionDecisionId": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string",
+                                          "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    },
+                                    "capabilityCallId": {
+                                      "type": "string",
+                                      "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome",
+                                    "permissionDecisionId",
+                                    "capabilityCallId"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "permissionDecisionId": {
-                                  "type": "string",
-                                  "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                },
-                                "capabilityCallId": {
-                                  "type": "string",
-                                  "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "outcome": {
+                                      "type": "string",
+                                      "const": "denied"
+                                    },
+                                    "permissionDecisionId": {
+                                      "type": "string",
+                                      "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    },
+                                    "capabilityCallId": {
+                                      "type": "string",
+                                      "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    }
+                                  },
+                                  "required": [
+                                    "outcome",
+                                    "permissionDecisionId",
+                                    "capabilityCallId"
+                                  ],
+                                  "additionalProperties": false
                                 }
-                              },
-                              "required": [
-                                "outcome",
-                                "permissionDecisionId",
-                                "capabilityCallId"
-                              ],
-                              "additionalProperties": false
+                              ]
                             },
                             {
                               "type": "null"
@@ -109569,30 +109693,61 @@
                   "policy": {
                     "anyOf": [
                       {
-                        "type": "object",
-                        "properties": {
-                          "outcome": {
-                            "type": "string",
-                            "enum": [
-                              "allowed",
-                              "denied"
-                            ]
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "outcome": {
+                                "type": "string",
+                                "const": "allowed"
+                              },
+                              "permissionDecisionId": {
+                                "anyOf": [
+                                  {
+                                    "type": "string",
+                                    "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "capabilityCallId": {
+                                "type": "string",
+                                "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            },
+                            "required": [
+                              "outcome",
+                              "permissionDecisionId",
+                              "capabilityCallId"
+                            ],
+                            "additionalProperties": false
                           },
-                          "permissionDecisionId": {
-                            "type": "string",
-                            "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                          },
-                          "capabilityCallId": {
-                            "type": "string",
-                            "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          {
+                            "type": "object",
+                            "properties": {
+                              "outcome": {
+                                "type": "string",
+                                "const": "denied"
+                              },
+                              "permissionDecisionId": {
+                                "type": "string",
+                                "pattern": "^pd_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              },
+                              "capabilityCallId": {
+                                "type": "string",
+                                "pattern": "^cap_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                              }
+                            },
+                            "required": [
+                              "outcome",
+                              "permissionDecisionId",
+                              "capabilityCallId"
+                            ],
+                            "additionalProperties": false
                           }
-                        },
-                        "required": [
-                          "outcome",
-                          "permissionDecisionId",
-                          "capabilityCallId"
-                        ],
-                        "additionalProperties": false
+                        ]
                       },
                       {
                         "type": "null"
@@ -289979,5 +290134,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:690d79b63732c8e9f9174602e9cce4ab3a50b5ef2ea6497d6f398ab879901ecf"
+  "x-openkit-source-digest": "sha256:013880cd62c970f7128ab06cb7ef3921fc1d4f59a759994d7d1be85292539d31"
 }

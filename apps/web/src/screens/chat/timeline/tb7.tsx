@@ -21,6 +21,7 @@ export function PolicyBadge({
   workspaceId: string | null;
 }) {
   if (!policy || !workspaceId) return null;
+  if (policy.permissionDecisionId === null) return <span>{timelineCopy.allowedByPolicy}</span>;
   const href = hrefOf(
     resolve({ kind: 'decision', workspaceId, decisionId: policy.permissionDecisionId })
   );
