@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
@@ -425,7 +425,12 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
       try {
         db.pragma('foreign_keys = ON');
         applyNativeScopeMigrations(db, scope);
-        const sqlText = readFileSync(resolve(process.cwd(), file), 'utf8');
+        const sql = readFileSync(resolve(process.cwd(), file));
+        const hash = createHash('sha256').update(sql).digest('hex');
+        expect(
+          db.prepare('SELECT hash FROM __drizzle_migrations WHERE hash = ?').all(hash),
+          file
+        ).toEqual([{ hash }]);
 
         if (scope === 'workspace') {
           const tx = wrapTx(db);
