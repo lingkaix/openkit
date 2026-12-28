@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { compareCodeUnits, VaultGrantIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
-import { isRegisteredRequiredFeature } from './schema-evolution.js';
+import { AGENT_CONNECTORS_FEATURE, isRegisteredRequiredFeature } from './schema-evolution.js';
 import { WorkspaceSlotKindSchema } from './session-workspace.js';
 
 const SECRET_LIKE_FIELD_NAMES = new Set([
@@ -59,6 +59,21 @@ export const WorkspaceDataSourceLocatorSchema = z
     }
   });
 
+/** Registration for the base Agent does not enable connector selection on a data source. */
+const sourceFeatures = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .superRefine((feature, ctx) => {
+        if (!isRegisteredRequiredFeature(feature))
+          ctx.addIssue({ code: 'custom', message: `Unregistered required feature: ${feature}` });
+        else if (feature === AGENT_CONNECTORS_FEATURE)
+          ctx.addIssue({ code: 'custom', message: `Unsupported required feature: ${feature}` });
+      })
+  )
+  .default([]);
+
 /** Workspace-owned data source record. */
 export const WorkspaceDataSourceSchema = z
   .object({
@@ -75,43 +90,22 @@ export const WorkspaceDataSourceSchema = z
     allowedSlotKinds: z.array(WorkspaceSlotKindSchema).min(1),
     syncHints: z.record(z.string().min(1), z.unknown()).default({}),
     status: z.enum(['active', 'disabled']),
-    requiredFeatures: z.array(z.string().min(1)).default([]),
+    requiredFeatures: sourceFeatures,
     extensions: z.record(z.string().min(1), z.unknown()).default({}),
   })
-  .passthrough()
-  .superRefine((value, ctx) => {
-    for (const [index, feature] of value.requiredFeatures.entries()) {
-      if (!isRegisteredRequiredFeature(feature)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Unregistered required feature: ${feature}`,
-          path: ['requiredFeatures', index],
-        });
-      }
-    }
-  });
+  .passthrough();
 
 /** Workspace-owned data source catalog. */
 export const WorkspaceDataSourceCatalogSchema = z
   .object({
     schemaVersion: z.literal(1),
-    requiredFeatures: z.array(z.string().min(1)).default([]),
+    requiredFeatures: sourceFeatures,
     sources: z.array(WorkspaceDataSourceSchema).default([]),
     extensions: z.record(z.string().min(1), z.unknown()).default({}),
   })
   .passthrough()
   .superRefine((value, ctx) => {
     const ids = new Set<string>();
-
-    for (const [index, feature] of value.requiredFeatures.entries()) {
-      if (!isRegisteredRequiredFeature(feature)) {
-        ctx.addIssue({
-          code: 'custom',
-          message: `Unregistered required feature: ${feature}`,
-          path: ['requiredFeatures', index],
-        });
-      }
-    }
 
     for (const [index, source] of value.sources.entries()) {
       if (ids.has(source.id)) {

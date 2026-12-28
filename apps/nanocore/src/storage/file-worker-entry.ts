@@ -118,6 +118,7 @@ import {
 } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import {
+  verifyServerWorkspaceBackupSealSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_SEAL_FILE,
   workspaceBackupDir,
@@ -155,10 +156,15 @@ import {
   inspectAndReverseWorkspaceRestoreSync,
   listWorkspaceRestoreSlotsSync,
   retireWorkspaceRestoreSlot,
+  scanWorkspaceRestoreSlotsSync,
   stageWorkspaceRestoreTreeAsync,
   swapWorkspaceRestoreRootsSync,
   verifyPlacedWorkspaceRestore,
 } from '../workspace/workspace-restore-files.js';
+import {
+  readClosedWorkspaceInventory,
+  readRestoreCopy,
+} from '../workspace/workspace-restore-inventory.js';
 import { CONTENT_BODY_LIMITS, contentMount } from './content-body.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
@@ -180,7 +186,11 @@ import type {
   FileWorkerSyncWorkspaceConfigResult,
   RawWorkspaceConfigFiles,
 } from './file-worker-protocol.js';
-import { findUnsupportedWorkspaceRecord, workspaceLiveDir } from './fs-layout.js';
+import {
+  findUnsupportedWorkspaceRecord,
+  readDataRootLayoutMarker,
+  workspaceLiveDir,
+} from './fs-layout.js';
 import { readImmutableContentBytes } from './immutable-content-read.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
 import {
@@ -1873,6 +1883,10 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
       return verifyDataRootBackup(request.backupRoot);
     }
 
+    case 'read-workspace-restore-copy':
+      return readRestoreCopy(request.input);
+    case 'read-closed-workspace-inventory':
+      return readClosedWorkspaceInventory(request.input);
     case 'find-workspace-damage': {
       return findWorkspaceDamage(request);
     }
@@ -1898,13 +1912,33 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
     }
 
     case 'verify-kept-workspace': {
-      await verifyKeptWorkspace(request);
-      return { ok: true };
+      const { dataRoot, workspaceId, kept } = request;
+      // Before W1, only a kept copy bound to W7 can supply a temporary verification pin.
+      if (!kept.admission)
+        throw new WorkerTaskError('recovery_required', 'Missing restore admission.');
+      const manifestDigest =
+        kept.manifestDigest ??
+        verifyServerWorkspaceBackupSealSync({
+          bundleDir: workspaceBackupDir(dataRoot, workspaceId, kept.backupId),
+          expectedBackupId: kept.backupId,
+          expectedWorkspaceId: workspaceId,
+          expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+          expectedSourceGeneration: kept.sourceGeneration,
+          expectedRequest: kept.admission.request,
+          expectedPurposes: ['preservation'],
+          mayBeAsFound: true,
+        }).manifestDigest;
+      await verifyKeptWorkspace({ dataRoot, workspaceId, kept: { ...kept, manifestDigest } });
+      return { manifestDigest };
     }
 
     case 'retire-workspace-restore-slot': {
       await retireWorkspaceRestoreSlot(request);
       return { ok: true };
+    }
+
+    case 'scan-workspace-restore-slots': {
+      return scanWorkspaceRestoreSlotsSync(request.dataRoot);
     }
 
     case 'list-workspace-restore-slots': {

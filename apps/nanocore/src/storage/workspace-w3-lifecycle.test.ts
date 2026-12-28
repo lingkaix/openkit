@@ -1,10 +1,12 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   copyRoot,
@@ -199,7 +201,7 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     expect(replayed.deletion).toMatchObject({ workspaceId, status: 'deleted' });
   });
 
-  it('captures, verifies, downloads, restores Workspace backup with live membership reconciliation, rejects damaged bundles, and recovers from interrupted capture staging (RG-TA-6)', async () => {
+  it('captures, verifies, downloads, restores Workspace backup with captured membership, rejects damaged bundles, and recovers from interrupted capture staging (RG-TA-6)', async () => {
     const team = await seedTeam();
     let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
     const { workspaceId, owner, member, administrator } = team;
@@ -263,16 +265,14 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
       )
     );
 
-    // Restore refused while Active (409).
-    const activeRestore = await core.call(
-      'workspace.backup-restore',
-      { workspaceId, backupId, acknowledgeLostSafety: true },
-      administrator.session
-    );
-    expect(activeRestore.status).toBe(409);
+    expect(
+      (await core.call('thread.read', { workspaceId, threadId: content.threadId }, member.session))
+        .status
+    ).toBe(403);
 
     // Archive, then test damaged backup refusal on a copy.
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const input = await reviewedRestore(core, workspaceId, backupId, administrator.session);
     await core.stop();
 
     const damagedRoot = await copyRoot(team.dataRoot);
@@ -312,13 +312,7 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
       ).status
     ).toBeGreaterThanOrEqual(400);
     expect(
-      (
-        await damagedCore.call(
-          'workspace.backup-restore',
-          { workspaceId, backupId, acknowledgeLostSafety: true },
-          administrator.session
-        )
-      ).status
+      (await damagedCore.call('workspace.backup-restore', input, administrator.session)).status
     ).toBeGreaterThanOrEqual(400);
     // Archived Workspace remained untouched after refused restore.
     ok(await damagedCore.call('workspace.unarchive', { workspaceId }, owner.session));
@@ -357,10 +351,10 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
       )
     ).toBe(false);
 
-    // Restore intact backup, crash/restart, verify content restored, post-backup thread gone, removed member still 403.
+    // Restore intact backup, crash/restart, verify content restored, post-backup thread gone, captured membership restored.
     const restoredReply = await core.call(
       'workspace.backup-restore',
-      { workspaceId, backupId, acknowledgeLostSafety: true },
+      await reviewedRestore(core, workspaceId, backupId, administrator.session),
       administrator.session
     );
     expect(restoredReply.status, `${restoredReply.raw}\nCORE OUTPUT:\n${core.output()}`).toBe(200);
@@ -376,7 +370,7 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     expect(
       (await core.call('thread.read', { workspaceId, threadId: content.threadId }, member.session))
         .status
-    ).toBe(403);
+    ).toBe(200);
   });
 
   it('creates, verifies, and restores a whole-deployment backup (RG-TA-10) and isolates damaged Workspace storage', async () => {

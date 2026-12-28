@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -6,6 +7,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -1339,7 +1341,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     const restored = ok(
       await core.call(
         'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, workspaceId, backupId, administrator.session),
         administrator.session
       )
     );

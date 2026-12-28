@@ -47,6 +47,7 @@ A Token never does more than its person may do now, and every issuer before it m
 - `credential-operations.ts` lists, issues, rotates and withdraws credentials.
 - `user-lifecycle.ts` disables a person: the sessions and the Tokens end in the same transaction.
 - `bootstrap-*.ts` own the first setup. Core gives out a setup Token only while no person exists, and stores its hash. The Token works once and expires after a day; when it has expired unused, the next start gives out a new one. After the first setup only `admin-recovery.ts` can repair a lost administrator access. The first owner, their password and their first administrator Token are created in one transaction. The file with the setup Token is removed first, because a file and a transaction do not change together. When the answer is lost, Core shows no secret and does not try again.
+- `membership-copy.ts` owns point-in-time Workspace and whole-deployment restore authority projections (`projectWorkspaceRestoreAuthority`, `enforceWorkspaceRestoreAuthorityInTx`, `projectWholeDeploymentRestoreAuthority`, `membershipCopy`), restoring captured memberships, revoking pending invitation proofs (`code_digest = NULL`), and blocking publication (`RestoreAuthorityBlockedError`) when the current registry owner was not active at capture.
 - `admin-recovery.ts` makes a new administrator credential while the server is stopped. It writes the credential to its file before it stores the hash.
 
 ## The NanoHost

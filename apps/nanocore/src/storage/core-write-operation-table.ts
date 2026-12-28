@@ -13,10 +13,14 @@ import { BootConfigError } from '../config/mode.js';
 import {
   asReadOnlyTx,
   assertSynchronousValue,
+  type ControlStoreBusyCheckpointProgress,
+  type ControlStoreBusyDiagnostic,
   ControlStoreBusyError,
+  type ControlStoreBusyLimitingCondition,
   ControlStoreNoSpaceError,
   type ControlStoreReadOptions,
   type ControlStoreWriteOptions,
+  controlStoreBusyMessage,
   controlStoreDriverFailure,
   controlStoreFor,
   executeRunnerStatement,
@@ -231,7 +235,9 @@ export type StorageReceiptContract<TPayload = unknown, TReplayGrant = unknown> =
         (
           tx: StorageReadTx,
           payload: TPayload,
-          expiredReceipt: StoredIdempotencyReceipt | null
+          expiredReceipt: StoredIdempotencyReceipt | null,
+          /** The instant used to classify the receipt, before any owner reads. */
+          nowMs: number
         ) => SyncValue<EarlierRequest>
       >;
     };
@@ -470,7 +476,8 @@ export type AnyStorageOperationSpec =
             readonly checkPriorEffectOnMiss: (
               tx: StorageReadTx,
               payload: never,
-              expiredReceipt: StoredIdempotencyReceipt | null
+              expiredReceipt: StoredIdempotencyReceipt | null,
+              nowMs: number
             ) => EarlierRequest;
           };
       readonly handler: (ctx: StorageWriteContext, payload: never, grant: never) => unknown;
@@ -725,9 +732,15 @@ export function defineOwnerStorageOperations<
         'vault.grant.create',
         'vault.grant.narrow',
       ].includes(spec.op);
+    const grantCommand =
+      owner === 'Vault' &&
+      spec.kind === 'write' &&
+      spec.receipt.mode === 'required' &&
+      spec.op === 'vault.grant.create-command';
     if (
       spec.readsCore &&
       !isVaultDecision &&
+      !grantCommand &&
       (spec.families.length !== 1 || !['workspace', 'nanohost'].includes(spec.families[0]))
     ) {
       throw new Error(
@@ -740,6 +753,7 @@ export function defineOwnerStorageOperations<
     if (
       spec.readsOwnerOf &&
       !isVaultDecision &&
+      !grantCommand &&
       (spec.families.length !== 1 || spec.families[0] !== 'core')
     ) {
       throw new Error(`Only a Core operation reads a record owner as well, not "${spec.op}".`);
@@ -951,6 +965,7 @@ export type SerializedStorageError =
   | {
       readonly kind: 'ControlStoreBusyError';
       readonly message: string;
+      readonly diagnostic?: ControlStoreBusyDiagnostic | undefined;
     }
   | {
       readonly kind: 'ControlStoreNoSpaceError';
@@ -1331,7 +1346,8 @@ function findEarlierRequest(
   entry: RegisteredWriteEntry,
   readTx: StorageReadTx,
   input: unknown,
-  expired: StoredIdempotencyReceipt | null
+  expired: StoredIdempotencyReceipt | null,
+  nowMs: number
 ):
   | { readonly none: true }
   | { readonly found: Exclude<EarlierRequest, 'never-happened' | 'unknown'> }
@@ -1339,7 +1355,7 @@ function findEarlierRequest(
   if (entry.receipt.mode !== 'required') return { none: true };
   let found: unknown;
   try {
-    found = entry.receipt.checkPriorEffectOnMiss(readTx, input, expired);
+    found = entry.receipt.checkPriorEffectOnMiss(readTx, input, expired, nowMs);
   } catch (refusal) {
     return { refusal };
   }
@@ -1515,7 +1531,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         }
 
         // Without a valid receipt, the records of the owner decide whether this request ran before.
-        const earlier = findEarlierRequest(entry, readTx, input, existing ?? null);
+        const earlier = findEarlierRequest(entry, readTx, input, existing ?? null, nowMs);
         if ('found' in earlier) {
           // Current read authority decides first here too, before anything about the earlier one shows.
           const { found } = earlier;
@@ -1791,6 +1807,59 @@ function codeLocations(error: unknown): readonly string[] {
   ).slice(0, 5);
 }
 
+const BUSY_MODES = new Set<ControlStoreBusyDiagnostic['mode']>(['read', 'write', 'unknown']);
+const BUSY_CONDITIONS = new Set<ControlStoreBusyLimitingCondition>([
+  'read_budget_exceeded',
+  'wal_pressure_bytes',
+  'wal_pressure_age',
+  'deadline_exceeded',
+  'sqlite_lock_busy',
+  'unknown',
+]);
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** Strips any non-closed or unexpected fields so ControlStoreBusyError diagnostics stay content-free. */
+function sanitizeBusyDiagnostic(
+  diagnostic: ControlStoreBusyDiagnostic | undefined,
+  operation: string | undefined
+): ControlStoreBusyDiagnostic {
+  const safeOp = operation ? sanitizeOperationName(operation) : undefined;
+  const mode = diagnostic && BUSY_MODES.has(diagnostic.mode) ? diagnostic.mode : 'unknown';
+  const limitingCondition =
+    diagnostic && BUSY_CONDITIONS.has(diagnostic.limitingCondition)
+      ? diagnostic.limitingCondition
+      : 'unknown';
+  const actualValue = finiteNonNegative(diagnostic?.actualValue);
+  const configuredBound = finiteNonNegative(diagnostic?.configuredBound);
+  const rawProgress = diagnostic?.checkpointProgress;
+  let checkpointProgress: ControlStoreBusyCheckpointProgress = { available: false };
+  if (rawProgress && rawProgress.available === true) {
+    const walBytes = finiteNonNegative(rawProgress.walBytes);
+    const walAgeMs = finiteNonNegative(rawProgress.walAgeMs);
+    if (walBytes !== null && walAgeMs !== null) {
+      checkpointProgress = {
+        available: true,
+        walBytes,
+        walAgeMs,
+        busy: typeof rawProgress.busy === 'boolean' ? rawProgress.busy : null,
+        loggedFrames: finiteNonNegative(rawProgress.loggedFrames),
+        copiedFrames: finiteNonNegative(rawProgress.copiedFrames),
+      };
+    }
+  }
+  return {
+    ...(safeOp ? { operation: safeOp } : {}),
+    mode,
+    limitingCondition,
+    actualValue,
+    configuredBound,
+    checkpointProgress,
+  };
+}
+
 function isApprovedRefusalCode(code: unknown): code is ApprovedStorageRefusalCode {
   return typeof code === 'string' && Object.hasOwn(APPROVED_STORAGE_REFUSALS, code);
 }
@@ -1836,9 +1905,11 @@ export function serializeStorageError(
     };
   }
   if (error instanceof ControlStoreBusyError) {
+    const busyDiag = sanitizeBusyDiagnostic(error.diagnostic, operation);
     return {
       kind: 'ControlStoreBusyError',
-      message: 'Control database admission is blocked by checkpoint pressure.',
+      message: controlStoreBusyMessage(busyDiag.limitingCondition),
+      diagnostic: busyDiag,
     };
   }
   if (error instanceof ControlStoreNoSpaceError) {
@@ -1901,9 +1972,11 @@ export function serializeStorageError(
   }
   const driverCode = controlStoreDriverFailure(error);
   if (driverCode instanceof ControlStoreBusyError) {
+    const busyDiag = sanitizeBusyDiagnostic(driverCode.diagnostic, operation);
     return {
       kind: 'ControlStoreBusyError',
-      message: 'Control database admission is blocked by checkpoint pressure.',
+      message: controlStoreBusyMessage(busyDiag.limitingCondition),
+      diagnostic: busyDiag,
     };
   }
   if (driverCode instanceof ControlStoreNoSpaceError) {
@@ -1955,7 +2028,11 @@ export function deserializeStorageError(
         wire.edgeId
       );
     case 'ControlStoreBusyError':
-      return new ControlStoreBusyError();
+      return new ControlStoreBusyError({
+        diagnostic: wire.diagnostic
+          ? sanitizeBusyDiagnostic(wire.diagnostic, wire.diagnostic.operation)
+          : undefined,
+      });
     case 'ControlStoreNoSpaceError':
       return new ControlStoreNoSpaceError(undefined);
     case 'ControlStoreWorkerError':

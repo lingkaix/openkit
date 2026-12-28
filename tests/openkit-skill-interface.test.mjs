@@ -1137,6 +1137,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'workspace.backup-download',
       'workspace.backup-remove',
       'workspace.backup-restore',
+      'workspace.backup-restore-preview',
       'workspace.backup-verify',
       'workspace.recovery-abandon',
       'workspace.recovery-finish',

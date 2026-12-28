@@ -4,13 +4,15 @@ import type {
   ResolvedWorkspaceMcpServer,
 } from '@openkit/config-schema';
 import type {
-  ConnectorAction,
+  GeneralConnectorAction,
+  LegacyConnectorAction,
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { type ActorRef, type AuditEvent, responsibleUserIdForActor } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { WorkerMcpGatewayCredentials } from '../capability/worker-mcp-gateway.js';
 import { connectorOriginForRegion } from '../catalog/action-http.js';
+import { type ConnectorGrantPin, connectorGrantCheck } from '../catalog/connector-grant.js';
 import { OperationError } from '../operation-error.js';
 import { normalizeExactOrigin, originOfEndpoint } from '../vault/destination.js';
 import { allowsGrantUse } from '../vault/grant-use.js';
@@ -23,6 +25,10 @@ import {
 } from '../vault/server-mcp-authority.js';
 import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';
 import type { VaultGrantRecord } from '../vault/vault-grants.js';
+import {
+  inspectServerConnectorGrant,
+  type ServerConnectorGrantCheck,
+} from '../vault/vault-port.js';
 import type { VaultReferenceRecord } from '../vault/vault-references.js';
 import {
   getGrantedReferenceOffMain,
@@ -155,7 +161,7 @@ export function isPersonActionGrantEligible(
 }
 
 /** Checks current eligibility of every person-Action credential binding without reading secret bytes. */
-export async function arePersonActionGrantsCurrent(
+export async function inspectPersonActionGrants(
   dataRoot: string,
   vault: VaultUnlockState,
   input: {
@@ -164,10 +170,12 @@ export async function arePersonActionGrantsCurrent(
     readonly endpoint: string;
     readonly credentialBindings: McpPersonActions['credentialBindings'];
   }
-): Promise<boolean> {
-  if (input.credentialBindings.length === 0) return true;
+) {
+  const versions: { grantId: string; referenceId: string; field: string; secretVersion: number }[] =
+    [];
+  if (input.credentialBindings.length === 0) return versions;
   const backend = vault.backend();
-  if (backend.health().state !== 'available') return false;
+  if (backend.health().state !== 'available') return null;
   const owner =
     input.scope.kind === 'server'
       ? ({ ownerScope: 'server' } as const)
@@ -190,19 +198,48 @@ export async function arePersonActionGrantsCurrent(
       ) ||
       (input.scope.kind === 'server' && !isActiveServerMcpReference(backend, reference))
     ) {
-      return false;
+      return null;
     }
+    versions.push({
+      grantId: binding.vaultGrantId,
+      referenceId: reference.referenceId,
+      field: binding.slot,
+      secretVersion: reference.currentVersion,
+    });
   }
-  return true;
+  return versions;
 }
 
 /** One Server-scoped HTTP Connector read opening its bound Vault credentials without a Worker. */
 export interface ConnectorActionCredentialUse {
   readonly workspaceId: string;
-  readonly pin: ConnectorAction;
+  readonly pin: LegacyConnectorAction;
   readonly callId: string;
   readonly actor: ActorRef;
   readonly delegatedBy?: AuditEvent['delegatedBy'];
+}
+
+/** One general HTTP-OpenAPI connector call opening its audience-bound Vault credential (or none). */
+export interface GeneralConnectorCredentialUse {
+  readonly workspaceId: string;
+  readonly pin: GeneralConnectorAction;
+  readonly expectedVersion?: number | undefined;
+  readonly audience: 'people' | 'workers';
+  readonly callId: string;
+  readonly actor: ActorRef;
+  readonly delegatedBy?: AuditEvent['delegatedBy'];
+  readonly agentId?: string | null | undefined;
+  readonly launchId?: string | null | undefined;
+}
+
+/** Opened credential for one general HTTP-OpenAPI connector call. */
+export interface GeneralConnectorCredentials {
+  readonly secret: string | null;
+  readonly grantId: string | null;
+  readonly referenceId: string | null;
+  readonly secretVersion: number | null;
+  readonly check: () => Promise<void>;
+  readonly delivered: () => Promise<void>;
 }
 
 /** Opened credentials for one Server-scoped HTTP Connector read. */
@@ -496,7 +533,7 @@ async function openBoundMcpCredentials(
 async function requireCurrentServerConnectorSlot(
   dataRoot: string,
   vault: VaultUnlockState,
-  pin: ConnectorAction,
+  pin: LegacyConnectorAction,
   slot: 'appKey' | 'secretKey'
 ): Promise<{
   readonly grant: VaultGrantRecord;
@@ -550,19 +587,26 @@ async function requireCurrentServerConnectorSlot(
 }
 
 /** Checks current eligibility of both Server-scoped Connector Vault grants without reading secrets. */
-export async function areServerConnectorGrantsCurrent(
+export async function inspectServerConnectorGrants(
   dataRoot: string,
   vault: VaultUnlockState,
-  pin: ConnectorAction
-): Promise<boolean> {
-  if (pin.key.scope.kind !== 'server') return false;
+  pin: LegacyConnectorAction
+) {
+  if (pin.key.scope.kind !== 'server') return null;
+  const versions = [];
   const references = new Set<string>();
   for (const slot of ['appKey', 'secretKey'] as const) {
     const current = await requireCurrentServerConnectorSlot(dataRoot, vault, pin, slot);
-    if (!current) return false;
+    if (!current) return null;
+    versions.push({
+      grantId: pin.connection.grants[slot],
+      referenceId: current.reference.referenceId,
+      field: slot,
+      secretVersion: current.reference.currentVersion,
+    });
     references.add(current.reference.referenceId);
   }
-  return references.size === 2;
+  return references.size === 2 ? versions : null;
 }
 
 /**
@@ -625,6 +669,295 @@ export async function openConnectorActionCredentials(
   return {
     appKey: claimed.values.appKey ?? '',
     secretKey: claimed.values.secretKey ?? '',
+    delivered: claimed.delivered,
+  };
+}
+
+interface ConnectorGrantStatus {
+  readonly field?: string;
+  readonly usable: boolean;
+  readonly reason: string;
+  readonly grantId: string | null;
+  readonly referenceId: string | null;
+  readonly secretVersion: number | null;
+}
+
+/** Checks current eligibility of one general HTTP-OpenAPI connector audience grant without reading secrets. */
+export async function inspectGeneralConnectorGrant(
+  dataRoot: string,
+  vault: VaultUnlockState | undefined,
+  pin: ConnectorGrantPin,
+  audience: 'people' | 'workers',
+  expectedVersion?: number
+): Promise<ConnectorGrantStatus> {
+  const audienceEnabled =
+    audience === 'people' ? pin.connection.audiences.people : pin.connection.audiences.workers;
+  if (!audienceEnabled) {
+    return {
+      usable: false,
+      reason: `audience_${audience}_disabled`,
+      grantId: null,
+      referenceId: null,
+      secretVersion: null,
+    };
+  }
+  if (pin.authentication.kind === 'none') {
+    return {
+      usable: true,
+      reason: 'no_secret_required',
+      grantId: null,
+      referenceId: null,
+      secretVersion: null,
+    };
+  }
+  const check = connectorGrantCheck(pin, audience);
+  if (!check) {
+    return {
+      usable: false,
+      reason: `missing_${audience}_grant`,
+      grantId: null,
+      referenceId: null,
+      secretVersion: null,
+    };
+  }
+  const { grantId } = check;
+  if (!vault) {
+    return {
+      usable: false,
+      reason: 'vault_unavailable',
+      grantId,
+      referenceId: null,
+      secretVersion: null,
+    };
+  }
+  const backend = vault.backend();
+  if (backend.health().state !== 'available') {
+    return {
+      usable: false,
+      reason: 'vault_locked',
+      grantId,
+      referenceId: null,
+      secretVersion: null,
+    };
+  }
+  return inspectConnectorGrantMetadata(dataRoot, pin.key.scope, { ...check, expectedVersion });
+}
+
+/** Approval checks the same grant restrictions without opening a Vault backend. */
+export async function inspectConnectorGrantMetadata(
+  dataRoot: string,
+  scope: ResourceCatalogOwner,
+  check: ServerConnectorGrantCheck
+): Promise<ConnectorGrantStatus> {
+  const { grantId } = check;
+  const owner =
+    scope.kind === 'server'
+      ? ({ ownerScope: 'server' } as const)
+      : ({ ownerScope: 'workspace', workspaceId: scope.workspaceId } as const);
+  const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);
+  if (
+    !grant ||
+    grant.issuance !== 'target' ||
+    grant.status !== 'active' ||
+    grant.targetAgentId !== null ||
+    grant.targetLaunchId !== null
+  ) {
+    return {
+      usable: false,
+      reason: 'grant_inactive_or_missing',
+      grantId,
+      referenceId: grant?.vaultReferenceId ?? null,
+      secretVersion: null,
+    };
+  }
+  if (
+    grant.targetCapabilityId !== check.targetCapabilityId ||
+    !grant.allowedInjectionPaths.includes('gateway-only')
+  ) {
+    return {
+      usable: false,
+      reason: 'grant_target_mismatch',
+      grantId,
+      referenceId: grant.vaultReferenceId,
+      secretVersion: null,
+    };
+  }
+  if (grant.destination == null) {
+    return {
+      usable: false,
+      reason: 'grant_missing_destination',
+      grantId,
+      referenceId: grant.vaultReferenceId,
+      secretVersion: null,
+    };
+  }
+  try {
+    if (normalizeExactOrigin(grant.destination) !== check.destination) {
+      return {
+        usable: false,
+        reason: 'grant_destination_mismatch',
+        grantId,
+        referenceId: grant.vaultReferenceId,
+        secretVersion: null,
+      };
+    }
+  } catch {
+    return {
+      usable: false,
+      reason: 'grant_destination_invalid',
+      grantId,
+      referenceId: grant.vaultReferenceId,
+      secretVersion: null,
+    };
+  }
+  if (grant.expiresAt !== null) {
+    const expiry = Date.parse(grant.expiresAt);
+    if (
+      !Number.isFinite(expiry) ||
+      expiry <= Date.now() ||
+      new Date(expiry).toISOString() !== grant.expiresAt
+    ) {
+      return {
+        usable: false,
+        reason: 'grant_expired',
+        grantId,
+        referenceId: grant.vaultReferenceId,
+        secretVersion: null,
+      };
+    }
+  }
+  if (scope.kind === 'server') {
+    // A grant narrowed to an Agent or launch cannot supply a general audience.
+    // The Vault snapshot must also confirm the exact selection and material version.
+    const verified = await inspectServerConnectorGrant(dataRoot, check);
+    if (!verified || verified.referenceId !== grant.vaultReferenceId) {
+      return {
+        usable: false,
+        reason: 'reference_inactive',
+        grantId,
+        referenceId: grant.vaultReferenceId,
+        secretVersion: null,
+      };
+    }
+    return { usable: true, reason: 'active', grantId, ...verified };
+  }
+  const reference = await getGrantedReferenceOffMain(dataRoot, grant);
+  if (!reference || reference.status !== 'active') {
+    return {
+      usable: false,
+      reason: 'reference_inactive',
+      grantId,
+      referenceId: grant.vaultReferenceId,
+      secretVersion: null,
+    };
+  }
+  return {
+    usable: true,
+    ...(grant.field ? { field: grant.field } : {}),
+    reason: 'active',
+    grantId,
+    referenceId: reference.referenceId,
+    secretVersion: reference.currentVersion,
+  };
+}
+
+/** Opens the audience-bound Vault credential for one general HTTP-OpenAPI connector call. */
+export async function openGeneralConnectorCredentials(
+  dataRoot: string,
+  vault: VaultUnlockState | undefined,
+  use: GeneralConnectorCredentialUse
+): Promise<GeneralConnectorCredentials> {
+  const status = await inspectGeneralConnectorGrant(
+    dataRoot,
+    vault,
+    use.pin,
+    use.audience,
+    use.expectedVersion
+  );
+  if (!status.usable) {
+    throw new OperationError(
+      'not_found',
+      'Action not found. Search again for the Actions that you may call now.',
+      404
+    );
+  }
+  if (use.pin.authentication.kind === 'none') {
+    return {
+      secret: null,
+      grantId: null,
+      referenceId: null,
+      secretVersion: null,
+      check: async () => {
+        const fresh = await inspectGeneralConnectorGrant(dataRoot, vault, use.pin, use.audience);
+        if (!fresh.usable) throw new Error('General connector audience is no longer active.');
+      },
+      delivered: async () => {},
+    };
+  }
+  const check = connectorGrantCheck(use.pin, use.audience);
+  if (!check || status.secretVersion === null || status.grantId !== check.grantId)
+    throw new OperationError('not_found', 'Action not found.', 404);
+  const { grantId } = check;
+  const owner =
+    use.pin.key.scope.kind === 'server'
+      ? ({ ownerScope: 'server' } as const)
+      : ({ ownerScope: 'workspace', workspaceId: use.pin.key.scope.workspaceId } as const);
+  const claimed = await openClaimedVaultGrants(dataRoot, {
+    slots: [
+      {
+        slot: 'secret',
+        grantId,
+        capabilityId: () => check.targetCapabilityId,
+        deliverySummary: `connector-gateway:http-openapi:${use.audience}`,
+      },
+    ],
+    isShared: use.pin.key.scope.kind === 'server',
+    workspaceId: use.workspaceId,
+    callId: use.callId,
+    actor: use.actor,
+    ...(use.delegatedBy === undefined ? {} : { delegatedBy: use.delegatedBy }),
+    agentId: use.agentId ?? null,
+    launchId: use.launchId ?? null,
+    destination: check.destination,
+    connectorDigestVerified: true,
+    requireCurrent: async () => {
+      const fresh = await inspectGeneralConnectorGrant(
+        dataRoot,
+        vault,
+        use.pin,
+        use.audience,
+        status.secretVersion ?? undefined
+      );
+      if (
+        !fresh.usable ||
+        fresh.referenceId !== status.referenceId ||
+        fresh.field !== status.field ||
+        !vault
+      ) {
+        throw new Error('The general connector grant is not current.');
+      }
+      const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);
+      const reference = grant && (await getGrantedReferenceOffMain(dataRoot, grant));
+      if (
+        !grant ||
+        !reference ||
+        reference.referenceId !== status.referenceId ||
+        reference.currentVersion !== status.secretVersion
+      )
+        throw new Error('The general connector grant changed.');
+      return { grant, reference, backend: vault.backend() };
+    },
+    logEvent: 'action.general-connector.credential-failure',
+    refusalCode: 'not_found',
+    refusalStatus: 404,
+    refusalMessage: 'Action not found. Search again for the Actions that you may call now.',
+  });
+  return {
+    secret: claimed.values.secret ?? null,
+    grantId,
+    referenceId: status.referenceId,
+    secretVersion: claimed.credentialVersions[0]?.secretVersion ?? status.secretVersion,
+    check: claimed.check,
     delivered: claimed.delivered,
   };
 }

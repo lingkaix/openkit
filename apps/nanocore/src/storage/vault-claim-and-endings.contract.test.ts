@@ -13,6 +13,7 @@ import {
 } from '../providers/vault-credential-resolver.js';
 import { readWorkerHolderEndProofsOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { openWorkerSecrets, readWorkerSecretSupply } from '../runtime/worker-secrets.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   type CredentialHoldersInspection,
@@ -60,15 +61,14 @@ import {
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
-import {
-  captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
-} from '../workspace/workspace-snapshot-service.js';
+import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
+import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { userTarget, workspaceTarget } from './workspace-target.js';
 
 const ADMIN_ACTOR = {
@@ -1086,12 +1086,15 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
         requestId: randomUUID(),
         modelRole: null,
       });
-      const restored = await restoreWorkspaceBackupOffMain(dataRoot, {
-        caller,
-        workspaceId,
-        backupId,
+      const { report: restored } = await restoreWorkspaceWithChoice(dataRoot, {
+        ...(await reviewedStorageRestore(dataRoot, {
+          caller,
+          actor: seedRestoreActor(dataRoot, caller),
+          recheck: async () => {},
+          workspaceId,
+          backupId,
+        })),
         requestId: randomUUID(),
-        acknowledgeLostSafety: true,
       });
       expect(restored.disposition).toBe('restored');
       expect(await getVaultUseRecordOffMain(dataRoot, owner, first.useId)).toMatchObject({

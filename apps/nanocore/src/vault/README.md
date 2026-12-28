@@ -18,9 +18,29 @@ A provider key save and removal reserve the same reference until the write or fi
 
 - `@openkit/app-api-schemas` owns public Vault request and response schemas.
 
+- `vault-port.ts` exposes `inspectServerConnectorGrant` and `inspectServerConnectorGrantInTx` for a single Core snapshot of the grant, target, destination, item limits and material version. This metadata check does not reserve a credential. Recheck the selected grant and pass its original `secretVersion` as `expectedVersion` to the claim.
+
+- Server credential replacement compares the reviewed version and ends unconfirmed HTTP OpenAPI grants in the material transaction. A recovered lost answer can prove the new version without proving the set of grants ended. The existing expired-item rule still ends all grants.
+
 - Secret material must remain inside backend-private values and must never enter logs, diagnostics, durable evidence, or public responses.
 
 - VaultGrant metadata requires immutable `issuance: target | imported-history`. Normal issuance writes `target`. `makeVaultHistoryInert` (`vault-portable.ts`) writes `imported-history` into the portable copy of a Workspace, including when the source record claims `target`; no other path writes it. Canonical readers refuse missing or unknown provenance, and duplicate issuance cannot upgrade imported history. Vault claims, Worker MCP and AEP preparation require target issuance before effects and retain each consuming owner's current-authority predicate. Reference rebind, restart and re-export do not promote a historical grant. Entity IDs use the shared Protocol allocator; their shape grants no authority.
+
+## Retrying a creation
+
+Pass the original caller request ID to the same command. `vault-creation.ts` coordinates overlapping attempts. `vault-storage.ts` commits the creation receipt and result in the same owner transaction. The receipt checks only non-secret inputs. `matchesCreation` compares all supplied values privately against the active first version. A later version cannot answer for the original. A conflict or an uncertain outcome is not permission to create a replacement.
+
+The owner writes `creation_request_json` with each new public Server, Workspace or User reference, Workspace grant and User share. See the Vault reference metadata, Vault grants and Vault shares entries of the [retained format register](../../../../docs/core/retained-format-register.json). A same-deployment restore preserves the two non-secret facts on the surviving record. A portable copy omits them. The reader does not reconstruct an earlier request from Audit. Missing required live receipts and contradictory evidence require inspection. After normal expiry, a proved completed request with unprovable equality conflicts.
+
+A Workspace grant uses the same grant command owner as a Server grant. Only the grant command needs the extra Core and named User views to check a shared item. A personal share uses the User receipt and the current membership view. A repeat cannot grant fresh consent. See `../storage/vault-create-replay.contract.test.ts` and `../contract/worker-connector-delivery.test.ts`.
+
+## Retrying a Server MCP rotation
+
+Use the original request ID and reviewed version. The Server command checks current authority and looks up the original transition before fresh connector checks. Only the unlocked Vault compares submitted fields with the original version. A verified repeat returns current metadata with unknown original grant endings. A new stale request returns the current version with no endings. Investigate an uncertain outcome before acting again.
+
+The stopped upgrade requires known writer provenance, reconciled outstanding requests and a verified backup. Stop earlier clients and use fresh review and new IDs after cutover. Exclude any interval that accepted the versioned request without recording transitions. Keep both histories stopped if ancestry, writer exclusion, authorization or a live receipt cannot be established. Use a matching prior build and backup for rollback only after reconciling later writes. Never apply an older restore tool to a newer replaced root.
+
+The stopped restore owner passes one instant to `assertServerRotationHistory`, `readServerRotationSource` and `reconcileServerRotations`. The source is private to one process and one comparison. The receipt owner verifies and transfers the original still-live rows inside the staged transaction. Call `endRestoredGrants` separately in each authorized staged store. These Vault operations do not establish common ancestry or authorize publication.
 
 ## How a Change Is Decided
 
@@ -36,6 +56,7 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 - `vault-backend.ts` defines the Vault operations. `vault-unlock-state.ts` owns the key and serializes changes and unlocks. A lock invalidates earlier handles.
 - `vault-database.ts` verifies the deployment key and checks erasure after withdrawal.
 - `vault-references.ts` and `vault-grants.ts` own non-secret durable Vault records.
+- `server-mcp-authority.ts` binds a Server connector grant to the confirmed catalog version and connection. For HTTP OpenAPI, `generalConnectorCapability` includes the endpoint, account, connection ID and values, Workspace list, header and one audience. The Gateway checks that target again at use.
 - `vault-claim.ts` owns `claimVaultValue` (the single serialized claim step across all value-opening sites), delivery proof recording, and holder closure after an Epoch change or restart.
 - `destination.ts` owns item destination normalization, tool-server origin validation (`A-VLT-33`), and field/destination grant checks.
 - `program-place.ts` owns Worker and Core program holder places and known holder-end proof codecs.
@@ -46,7 +67,7 @@ The transaction in `vault-storage.ts` changes the reference and its encrypted va
 
 - `ended-credential-uses.ts` is the one step for a change that takes a credential, or its earlier material, out of use: it closes the open uses before anybody gets an answer, also when nobody knows whether the change is stored. A step that fails too stays visible beside the lost answer. Every Server MCP rotation, revocation and narrowing passes it through `changeCredential` in `server-mcp-vault-operations.ts`, which always closes the shared sessions, and so does the removal of a subscription account. Ordinary Workspace withdrawals pass through `withdrawOrdinary` and emergency withdrawals pass through `withdrawEmergency`.
 
-- `credential-holders.ts` owns the single holder finder `findCredentialHolders` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, using the recorded holder kind and filtering visible holder Turns by viewer Thread access.
+- `vault-port.ts` is the native-worker-safe Vault public port (`evaluateVaultAccess` for P9 through `evaluatePolicyKernel`, plus `projectWorkspaceVaultRestoreReset` and `projectWholeDeploymentVaultRestoreReset` re-exported from `vault-restore-merge.ts`). `credential-holders.ts` owns the Main-side holder finder `findCredentialHolders` and redacted M4/M5 release-input projection `inspectVaultHolderReleaseInput` shared by `vault.withdrawal-preview`, ordinary withdrawal, and emergency withdrawal, using the recorded holder kind and filtering visible holder Turns by viewer Thread access.
 
 
 - A change runs under `asFileWriter`, so it waits while a copy of the whole deployment is made. The copy holds all of a change or nothing of it, and a read does not wait for it.

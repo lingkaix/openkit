@@ -5,6 +5,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "action.connector-check": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "action.describe": {
       "stability": "release-coupled",
       "state": "active"
@@ -36,6 +40,10 @@
       "state": "active"
     },
     "administration.connector-inspect": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
+    "administration.connector-list": {
       "stability": "release-coupled",
       "state": "active"
     },
@@ -81,7 +89,7 @@
     "administration.server-mcp-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:f964caa494e9f9cc6c83fd371824494671155669367ce7dd43de3fab7361780f"
+      "digest": "sha256:2784dad8bb7db28138b83fca80235346fe90aa2a721361c6262079ab817b7641"
     },
     "administration.server-mcp-remove": {
       "stability": "release-coupled",
@@ -1555,7 +1563,7 @@
     "vault.server-mcp-grant-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:724ec31a7909d480e25999a1a02c7d0a2ac7227f69b55a3c423a188db03da817"
+      "digest": "sha256:9d5b0a787d833562efd26763739e882729bbea7fa0575ea526036bfeccaa3735"
     },
     "vault.server-mcp-grant-list": {
       "stability": "release-coupled",
@@ -1595,7 +1603,7 @@
     "vault.server-mcp-secret-rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:650c9b9b31ecc20db049da708298db9f5bc6a9c8ad922bd4ef47b9dcc584c50d"
+      "digest": "sha256:35c5568f32fd8422439723bcbcf25b76788fb57756b04a3715de1ae583ebe65d"
     },
     "vault.server-use-list": {
       "stability": "release-coupled",
@@ -1860,7 +1868,7 @@
     "workspace.resource-access-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:bd2ebb3894ba6d52bf6b343451f15a2c47125ae1b1dd686a32c54f4975e999f4"
+      "digest": "sha256:66dc75ed8cfa2136233c64efada5978ec5127d9c149a291f7fe50c1c95550a6a"
     },
     "workspace.resources": {
       "stability": "settled",

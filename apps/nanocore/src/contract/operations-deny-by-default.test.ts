@@ -27,6 +27,37 @@ const DIGEST = `sha256:${'0'.repeat(64)}`;
 
 /** Well-formed members of the inputs whose rules a JSON schema cannot state. */
 const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+  'action.connector-check': {
+    entryId: 'orders',
+    endpoint: 'https://orders.example.test',
+    declaration: {
+      kind: 'http-openapi',
+      authentication: { kind: 'none' },
+      actions: [
+        {
+          id: 'lookup',
+          purpose: 'Find an order.',
+          effect: 'read',
+          objectType: 'order',
+          targets: ['orderId'],
+          dataClass: 'workspace',
+          openapi: {
+            method: 'GET',
+            path: '/orders/{orderId}',
+            parameters: [
+              {
+                name: 'orderId',
+                in: 'path',
+                required: true,
+                schema: { type: 'string', maxLength: 20 },
+              },
+            ],
+            response: { successStatus: [204], emptyBody: true },
+          },
+        },
+      ],
+    },
+  },
   'artifact.import-inline': { contentBase64: '', byteLength: 0 },
   'automation.create': { intervalSeconds: 60 },
   'catalog.skill-candidate-submit': {
@@ -65,7 +96,7 @@ const WELL_FORMED: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
   'vault.secret-edit': { displayName: 'Updated' },
   'vault.secret-rotate': { material: randomUUID() },
   'vault.server-mcp-secret-create': { material: randomUUID() },
-  'vault.server-mcp-secret-rotate': { material: randomUUID() },
+  'vault.server-mcp-secret-rotate': { material: randomUUID(), expectedVersion: 1 },
   'vault.withdrawal-preview': { referenceId: `vault_${ZERO}` },
   'workspace.resource-access-request': {
     change: { resource: { family: 'thread', id: `th_${ZERO}` }, replacement: null },

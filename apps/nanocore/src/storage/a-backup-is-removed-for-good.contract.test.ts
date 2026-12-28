@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -183,8 +185,17 @@ describe('a backup stays', () => {
 
     // So the restore can still be finished, and then the backup can go.
     await chmod(slot, 0o700);
-    const selection = { kind: 'admission', requestId };
-    ok(await call(core, 'workspace.recovery-inspect', { selection }));
+    const { attempt } = ok(
+      await call(core, 'workspace.recovery-inspect', {
+        selection: { kind: 'admission', requestId },
+      })
+    );
+    expect(attempt.requestId).toBe(requestId);
+    const selection = {
+      kind: 'attempt',
+      restoreOriginalKey: attempt.restoreOriginalKey,
+      w7Revision: attempt.w7Revision,
+    };
     const finished = ok(await call(core, 'workspace.recovery-finish', { selection }));
     expect(finished.disposition).toBe('restored');
     expect(ok(await remove(core, BACKUP))).toEqual(removed(BACKUP));
@@ -284,7 +295,7 @@ async function stopRestore() {
     const slots = join(core.dataRoot, 'workspaces', '.restore', team.workspaceId);
     const requestId = randomUUID();
     let answered = false;
-    const input = { backupId: BACKUP, acknowledgeLostSafety: true };
+    const input = await reviewedRestore(core, team.workspaceId, BACKUP, team.administrator.session);
     const reply = call(core, 'workspace.backup-restore', input, undefined, requestId)
       .catch(() => undefined)
       .finally(() => {

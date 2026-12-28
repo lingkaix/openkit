@@ -1,19 +1,28 @@
+import { isDeepStrictEqual } from 'node:util';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type {
   WorkspaceRestoreKnowledgeSchemaChange,
   WorkspaceRestoreVault,
 } from '@openkit/protocol/retained';
+import type { Actor } from '../auth/identity.js';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import {
   refuseScope,
   type ScopeAdmissionFailure,
   settleReplacedWorkspaceDatabaseScope,
 } from '../bootstrap/readiness.js';
+import { parseOpenKitConfigWithDiagnosticsFromText } from '../config/openkit-config.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
+import {
+  readAdmittedPolicyDocumentOffMain,
+  resolveLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindUnsupportedWorkspaceRecord,
   fileWorkerInspectAndReverseWorkspaceRestore,
+  fileWorkerReadConfigTree,
   fileWorkerReadWorkspaceConfigFiles,
   fileWorkerRetireWorkspaceRestoreSlot,
   fileWorkerStageWorkspaceRestoreTree,
@@ -33,14 +42,85 @@ import {
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
+  type WorkspaceRestoreCanonicalChoice,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
 
 /**
  * The steps of a Workspace restore that more than one path takes: the restore itself, the start of
  * Core after a crash, and a person who finishes or abandons a restore that stopped.
  */
+
+/** Current caller authority, separate from the user and request recorded at W7. */
+export interface RestoreAdmission {
+  readonly caller: UserStorageCaller;
+  readonly actor: Actor;
+  readonly recheck: () => Promise<void>;
+}
+
+/** Only credential identifiers go to the deciding Core transaction, never the callback. */
+export function restorePrincipal({ caller, actor }: RestoreAdmission) {
+  const { selfMemoryAccess: _selfMemoryAccess, ...identity } = actor;
+  return { caller, actor: identity };
+}
+
+export async function recheckRestore(
+  dataRoot: string,
+  input: RestoreAdmission & {
+    readonly workspaceId: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+) {
+  await input.recheck();
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreInventoryRead,
+    { ...restorePrincipal(input), query: { workspaceId: input.workspaceId } },
+    { signal: input.signal }
+  );
+}
+
+async function admittedServerPolicy(
+  dataRoot: string,
+  caller: UserStorageCaller,
+  signal?: AbortSignal
+): Promise<RestoreServerAuthority['currentServerPolicy']> {
+  try {
+    const loaded = resolveLoadedServerPolicy(dataRoot);
+    if (loaded?.invalidError) return { unreadable: true };
+    if (loaded) return await readAdmittedPolicyDocumentOffMain(dataRoot, loaded.document, loaded);
+    const { server } = await fileWorkerReadConfigTree(
+      { dataRoot, scope: 'scoped', userId: caller.userId, workspaceIds: [] },
+      signal
+    );
+    const document = server
+      ? parseOpenKitConfigWithDiagnosticsFromText(server.content, server.path).config.policy
+          ?.mediation
+      : undefined;
+    return await readAdmittedPolicyDocumentOffMain(dataRoot, document);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { unreadable: true };
+  }
+}
+
+export async function readRestoreServerAuthority(
+  dataRoot: string,
+  caller: UserStorageCaller,
+  ownerUserId: string,
+  users: readonly { userId: string; status: 'active' | 'disabled' }[],
+  signal?: AbortSignal
+): Promise<RestoreServerAuthority> {
+  const currentServerPolicy = await admittedServerPolicy(dataRoot, caller, signal);
+  return {
+    currentRegistryOwnerUserId: ownerUserId,
+    currentServerUsers: new Map(users.map((user) => [user.userId, user.status])),
+    currentServerPolicy,
+    nowIso: new Date().toISOString(),
+  };
+}
 
 const DEFAULT_WORKSPACE_RESTORE_BUDGET_MS = 120_000;
 const RESTORABLE_PURPOSES = ['backup', 'preservation'] as const;
@@ -89,13 +169,13 @@ export function restoreBudget(
  */
 export async function placeRestore(
   dataRoot: string,
-  input: {
-    readonly caller: UserStorageCaller;
+  input: RestoreAdmission & {
     readonly command: {
       readonly workspaceId: string;
       readonly backupId: string;
       readonly acknowledgeLostSafety: true;
       readonly acceptDamagedState?: string | undefined;
+      readonly confirmedChoice?: WorkspaceRestoreCanonicalChoice | undefined;
     };
     readonly requestId: string;
     /** The request that finishes a stopped restore, and who had asked for that restore. */
@@ -130,6 +210,27 @@ export async function placeRestore(
   const nextGeneration = previousGeneration + 1;
   const place = { dataRoot, workspaceId, w7Revision };
   const restoredFor = input.finish?.requestedBy ?? input.caller.userId;
+  const { record, serverUsers } = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreInventoryRead,
+    { ...restorePrincipal(input), query: { workspaceId } },
+    { signal: budget.signal() }
+  );
+  if (
+    !record ||
+    record.registryRevision !== w7Revision ||
+    record.ownerUserId !== replaced.ownerUserId
+  )
+    throw new OperationError('conflict', 'Workspace authority changed before staging.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
+  const server = await readRestoreServerAuthority(
+    dataRoot,
+    input.caller,
+    replaced.ownerUserId,
+    serverUsers,
+    budget.signal()
+  );
 
   // The restore needs room for the backup and for the changes that its owners make.
   budget.check();
@@ -155,6 +256,8 @@ export async function placeRestore(
         nextGeneration,
         restoredBy: { userId: restoredFor, requestId },
         ownerUserId: replaced.ownerUserId,
+        server,
+        accessChangesDigest: command.confirmedChoice?.accessChangesDigest,
         failedChecks: input.failedChecks,
         expectedPurposes: RESTORABLE_PURPOSES,
         channelsBlocked: input.channelsBlocked?.() ?? false,
@@ -167,6 +270,8 @@ export async function placeRestore(
     reservation?.release();
   }
 
+  // Staging can outlast the authority that admitted it. Check again before either rename.
+  await recheckRestore(dataRoot, { ...input, workspaceId, signal: budget.signal() });
   await fileWorkerSwapWorkspaceRestoreRoots(
     { ...place, previousGeneration, nextGeneration },
     budget.signal()
@@ -184,16 +289,28 @@ export async function placeRestore(
     },
     budget.signal()
   );
+  const currentPolicy = await admittedServerPolicy(dataRoot, input.caller, budget.signal());
+  if (
+    !currentPolicy ||
+    'unreadable' in currentPolicy ||
+    !isDeepStrictEqual(currentPolicy, server.currentServerPolicy)
+  )
+    throw new OperationError('conflict', 'Server Policy changed before activation.', 409, {
+      details: { reason: 'restore_choice_changed' },
+    });
+  budget.check();
+  await input.recheck();
   budget.check();
   const activated = await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.restoreActivateCommit,
     {
-      caller: input.caller,
+      ...restorePrincipal(input),
       activate: {
         ...command,
         dataRoot,
         sourceManifestDigest: verified.manifestDigest,
+        authorityDigest: `sha256:${sha256CanonicalJson({ ownerUserId: replaced.ownerUserId, serverUsers })}`,
         preservationBackupId: input.preservationBackupId,
         preservationManifestDigest: input.preservationManifestDigest,
         restoreOriginalKey: workspaceRestoreW7OriginalKey(workspaceId, restoredFor, requestId),
@@ -230,10 +347,21 @@ export function keptWorkspaceOf({
   readonly w7: {
     readonly preservationBackupId: string | null;
     readonly fromGeneration: number;
+    readonly fromRevision: number | null;
+    readonly request: {
+      readonly requestedBy: string;
+      readonly requestId: string;
+      readonly inputHash: string;
+    } | null;
   } | null;
   readonly w1?: { readonly preservationManifestDigest: string | null } | null | undefined;
 }): FileWorkerKeptWorkspace {
-  if (!w7?.preservationBackupId)
+  if (
+    !w7?.preservationBackupId ||
+    !w7.request ||
+    w7.fromRevision === null ||
+    (w1 && !w1.preservationManifestDigest)
+  )
     throw new OperationError(
       'recovery_required',
       'The record of this restore names no kept copy of the replaced Workspace.',
@@ -242,6 +370,15 @@ export function keptWorkspaceOf({
   return {
     backupId: w7.preservationBackupId,
     sourceGeneration: w7.fromGeneration,
+    admission: {
+      revision: w7.fromRevision,
+      request: {
+        command: 'workspace.backup-restore',
+        actorId: w7.request.requestedBy,
+        requestId: w7.request.requestId,
+        inputHash: w7.request.inputHash,
+      },
+    },
     ...(w1?.preservationManifestDigest ? { manifestDigest: w1.preservationManifestDigest } : {}),
   };
 }
@@ -355,8 +492,7 @@ export async function admitReturned(
  */
 export async function reverseRestore(
   dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
+  input: (RestoreAdmission | { readonly caller: Extract<StorageCaller, { kind: 'core' }> }) & {
     readonly requestId?: string | undefined;
     readonly workspaceId: string;
     readonly w7Revision: number;
@@ -365,6 +501,20 @@ export async function reverseRestore(
   }
 ): Promise<ScopeAdmissionFailure | null> {
   const { workspaceId, w7Revision, predecessorGeneration } = input;
+  // Check the original before moving a tree, not only after the files have changed.
+  const principal = 'actor' in input ? restorePrincipal(input) : { caller: input.caller };
+  if ('recheck' in input) await input.recheck();
+  const proof = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreOriginalLookup,
+    { ...principal, query: { workspaceId, w7Revision } }
+  );
+  if (!proof.w7 || proof.w1 || proof.w2 || proof.w7.fromGeneration !== predecessorGeneration)
+    throw new OperationError(
+      'recovery_required',
+      'The stopped restore could not be verified.',
+      409
+    );
   await fileWorkerInspectAndReverseWorkspaceRestore({
     dataRoot,
     workspaceId,
@@ -372,11 +522,12 @@ export async function reverseRestore(
     predecessorGeneration,
     candidateGeneration: predecessorGeneration + 1,
   });
+  if ('recheck' in input) await input.recheck();
   await getCoreStorageClient(dataRoot).write(
     coreTarget(dataRoot),
     workspaceStorageOperations.ops.lifecycleAbortCreate,
     {
-      caller: input.caller,
+      ...principal,
       abort: {
         dataRoot,
         workspaceId,

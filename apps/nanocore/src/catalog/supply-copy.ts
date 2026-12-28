@@ -5,7 +5,10 @@ import {
   digestOpenKitTree,
   type ResourceCatalogDocument,
 } from '@openkit/config-schema';
-import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
+import {
+  isGeneralConnectorConnection,
+  type ResourceCatalogOwner,
+} from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -60,6 +63,133 @@ const switchedOffMcp = (
   return { ...rest, enabled: false, revision: binding.revision + 1 };
 };
 
+/** One enabled tool or connector target evaluated for restore reset projection (`M3 -> M1`). */
+export interface CatalogToolResetTargetProjection {
+  readonly targetKind: 'mcp' | 'connector';
+  readonly targetId: string;
+  readonly targetKey: CatalogTargetKey;
+  readonly digest: string;
+  readonly audiences: {
+    readonly workers: boolean;
+    readonly people: boolean;
+  };
+  readonly action: 'disable' | 'keep';
+}
+
+/**
+ * Pure read-only tool reset projection for restore inspection and activation (`M3 -> M1`).
+ * Uses the exact same `enabledTargets` and `keepTarget` decision as `disableCatalogToolsOnRestore`.
+ */
+export interface CatalogToolResetProjection {
+  readonly available: boolean;
+  readonly reason: 'confirmed' | 'catalog-missing' | 'proof-unverified';
+  readonly catalogRevision: number | null;
+  readonly enabledTargets: readonly CatalogToolResetTargetProjection[];
+  readonly disabledTargets: readonly CatalogToolResetTargetProjection[];
+  readonly keptTargets: readonly CatalogToolResetTargetProjection[];
+}
+
+function audiencesOfTarget(
+  catalog: ResourceCatalogDocument,
+  target: CatalogTargetRef
+): { readonly workers: boolean; readonly people: boolean } {
+  if (target.targetKind === 'mcp') {
+    const binding = catalog.mcp.bindings.find((b) => b.entryId === target.targetId);
+    return {
+      workers: binding?.enabled === true,
+      people: binding?.personActions !== undefined && binding.personActions.tools.length > 0,
+    };
+  }
+  const entry = catalog.connectors?.entries.find((e) => e.id === target.targetId);
+  const conn = entry?.binding?.connection;
+  if (!entry?.binding?.enabled || !conn) return { workers: false, people: false };
+  if (isGeneralConnectorConnection(conn)) {
+    return { workers: conn.audiences.workers, people: conn.audiences.people };
+  }
+  return { workers: false, people: conn.shopIds !== undefined };
+}
+
+/**
+ * Projects the exact tool and connector reset effect of restoring a catalog without mutating it.
+ * Shared by M1 restore inspection (five facts) and activation so both report identical targets.
+ */
+export function projectCatalogToolResetInTx(
+  tx: StorageReadTx,
+  catalogPath: string,
+  owner: ResourceCatalogOwner,
+  options?: {
+    readonly keepTarget?:
+      | ((target: CatalogTargetRef, currentCatalog: ResourceCatalogDocument) => boolean)
+      | undefined;
+  }
+): CatalogToolResetProjection {
+  if (!existsSync(catalogPath)) {
+    return {
+      available: false,
+      reason: 'catalog-missing',
+      catalogRevision: null,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    };
+  }
+  let catalog: ResourceCatalogDocument;
+  try {
+    catalog = readResourceCatalogAt(catalogPath, owner);
+  } catch {
+    return {
+      available: false,
+      reason: 'proof-unverified',
+      catalogRevision: null,
+      enabledTargets: [],
+      disabledTargets: [],
+      keptTargets: [],
+    };
+  }
+  const allEnabled = enabledTargets(catalog);
+  if (allEnabled.length > 0) {
+    try {
+      assertCatalogTargetsConfirmed(tx, {
+        owner,
+        catalog,
+        catalogExists: true,
+        targetKeys: new Set(allEnabled.map((target) => catalogTargetKey(target))),
+        check: 'restore-compare',
+      });
+    } catch {
+      return {
+        available: false,
+        reason: 'proof-unverified',
+        catalogRevision: null,
+        enabledTargets: [],
+        disabledTargets: [],
+        keptTargets: [],
+      };
+    }
+  }
+  const view = prepareCatalogDigestView(catalog);
+  const projected: CatalogToolResetTargetProjection[] = allEnabled.map((target) => {
+    const key = catalogTargetKey(target);
+    const keep = options?.keepTarget ? options.keepTarget(target, catalog) : false;
+    return {
+      targetKind: target.targetKind as 'mcp' | 'connector',
+      targetId: target.targetId,
+      targetKey: key,
+      digest: computeCatalogTargetDigest(catalog, owner, target, view),
+      audiences: audiencesOfTarget(catalog, target),
+      action: keep ? 'keep' : 'disable',
+    };
+  });
+  return {
+    available: true,
+    reason: 'confirmed',
+    catalogRevision: catalog.revision,
+    enabledTargets: projected,
+    disabledTargets: projected.filter((item) => item.action === 'disable'),
+    keptTargets: projected.filter((item) => item.action === 'keep'),
+  };
+}
+
 /**
  * Reads a replaced catalog together with its DB confirmation proof and returns the canonical
  * `computeCatalogTargetDigest` of every currently enabled tool or connector target, or `null` when
@@ -70,30 +200,11 @@ export function inspectConfirmedEnabledSupplyDigestsInTx(
   catalogPath: string,
   owner: ResourceCatalogOwner
 ): ReadonlyMap<CatalogTargetKey, string> | null {
-  if (!existsSync(catalogPath)) return null;
-  let catalog: ResourceCatalogDocument;
-  try {
-    catalog = readResourceCatalogAt(catalogPath, owner);
-  } catch {
-    return null;
-  }
-  const enabled = enabledTargets(catalog);
-  if (enabled.length === 0) return new Map();
-  try {
-    assertCatalogTargetsConfirmed(tx, {
-      owner,
-      catalog,
-      catalogExists: true,
-      targetKeys: new Set(enabled.map((target) => catalogTargetKey(target))),
-      check: 'restore-compare',
-    });
-  } catch {
-    return null;
-  }
-  const view = prepareCatalogDigestView(catalog);
+  const projection = projectCatalogToolResetInTx(tx, catalogPath, owner);
+  if (!projection.available) return null;
   const digests = new Map<CatalogTargetKey, string>();
-  for (const target of enabled) {
-    digests.set(catalogTargetKey(target), computeCatalogTargetDigest(catalog, owner, target, view));
+  for (const target of projection.enabledTargets) {
+    digests.set(target.targetKey, target.digest);
   }
   return digests;
 }

@@ -4,6 +4,10 @@ import {
   CatalogScopeSchema,
   ConnectorDigestSchema,
   ConnectorIdSchema,
+  GeneralConnectorAuthSchema,
+  GeneralConnectorConnectionSchema,
+  GeneralConnectorDeclarationSchema,
+  GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
 import {
   WorkspaceMcpServerIdSchema,
@@ -42,8 +46,50 @@ const summary = pin.extend({
   inputSummary: z.array(z.string().max(128)).max(128),
   externallyInfluenced: z.literal(true).optional(),
 });
+const authority = z
+  .strictObject({
+    operation: z.enum(['discover', 'describe', 'read', 'write']),
+    decision: z.enum(['allow', 'ask', 'deny', 'unknown']),
+    reasons: z.array(
+      z.strictObject({ code: z.string(), message: z.string(), statementId: z.string().optional() })
+    ),
+    requiredApprover: z
+      .strictObject({
+        kind: z.literal('responsible-person-or-admin'),
+        responsibleUserId: z.string(),
+      })
+      .nullable(),
+    policyRevision: z.string().nullable(),
+    policyWrites: z.int().nonnegative().nullable(),
+    matchedExceptionStatementId: z.string().nullable(),
+    matchedConditionIds: z.array(z.string()),
+    exceptionApplied: z.boolean(),
+    defaultOutsideWrite: z.boolean(),
+    unknownReason: z.string().nullable(),
+    invalidatingFacts: z.strictObject({
+      workspaceId: WorkspaceIdSchema,
+      actionOrigin: z.enum(['light-app', 'mcp', 'connector']),
+      connectionId: z.string(),
+      connectionRevision: z.int().nonnegative(),
+      actionId: z.string(),
+      actionVersion: z.string(),
+      effect: z.enum(['read', 'write']),
+      operation: z.enum(['action.discover', 'action.describe', 'action.read', 'action.execute']),
+      policyRevision: z.string().nullable(),
+      policyWrites: z.int().nonnegative().nullable(),
+      responsibleUserId: z.string().nullable(),
+      actualActorId: z.string(),
+      accountId: z.string().nullable(),
+      credentialVersion: z.int().nonnegative().nullable(),
+    }),
+  })
+  .optional();
 const mcpDescribeInputSchema = z.record(z.string(), z.json());
 const mcpDescribeOutputSchema = z.strictObject({ kind: z.literal('mcp-content') });
+const generalConnectorOutputSchema = z.union([
+  z.record(z.string(), z.json()),
+  z.strictObject({ kind: z.literal('empty') }),
+]);
 const target = pin.extend({ workspaceId: WorkspaceIdSchema });
 const invocation = target.extend({ arguments: z.record(z.string(), z.json()) });
 const read = {
@@ -64,6 +110,46 @@ const read = {
 } as const;
 
 export const ACTION_OPERATION_DEFINITIONS = {
+  'action.connector-check': {
+    ...read,
+    credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
+    policyOperation: 'action.discover',
+    description:
+      'Compile and check one general HTTP-OpenAPI connector proposal without storing, contacting the external system, or granting access.',
+    inputSchema: z.strictObject({
+      workspaceId: WorkspaceIdSchema,
+      entryId: ConnectorIdSchema,
+      endpoint: GeneralConnectorEndpointSchema,
+      declaration: GeneralConnectorDeclarationSchema,
+      connection: GeneralConnectorConnectionSchema.optional(),
+    }),
+    outputSchema: z.strictObject({
+      proposalDigest: ConnectorDigestSchema,
+      declarationDigest: ConnectorDigestSchema,
+      entryId: ConnectorIdSchema,
+      endpoint: GeneralConnectorEndpointSchema,
+      authentication: GeneralConnectorAuthSchema,
+      catalogRevision: z.int().nonnegative().nullable(),
+      policyWrites: z.int().nonnegative().nullable(),
+      summary: z.string(),
+      actions: z.array(z.record(z.string(), z.json())),
+      versionHeadersToConfirm: z.array(
+        z.strictObject({
+          actionId: ActionIdSchema,
+          name: z.string(),
+          value: z.string(),
+          endpoint: GeneralConnectorEndpointSchema,
+        })
+      ),
+      currentSelection: z.record(z.string(), z.json()).nullable(),
+      diff: z.array(z.record(z.string(), z.json())),
+      affectedRestrictions: z.array(z.record(z.string(), z.json())),
+      selectionHeld: z.boolean(),
+      usableGrants: z.array(z.record(z.string(), z.json())),
+      activationSteps: z.array(z.record(z.string(), z.json())),
+      reviewChecks: z.array(z.string()),
+    }),
+  },
   'action.search': {
     ...read,
     policyOperation: 'action.discover',
@@ -83,11 +169,23 @@ export const ACTION_OPERATION_DEFINITIONS = {
     inputSchema: target,
     outputSchema: z.union([
       summary.extend({
+        authority,
+        requiresApproval: z.boolean().optional(),
         key: z.discriminatedUnion('origin', [connectorKey, appKey]),
         input: ActionObjectSchema,
         output: ActionObjectSchema,
       }),
       summary.extend({
+        authority,
+        key: connectorKey,
+        input: mcpDescribeInputSchema,
+        output: generalConnectorOutputSchema,
+        externallyInfluenced: z.literal(true),
+        requiresApproval: z.boolean().optional(),
+      }),
+      summary.extend({
+        authority,
+        requiresApproval: z.boolean().optional(),
         key: mcpKey,
         effect: z.literal('read'),
         input: mcpDescribeInputSchema,
@@ -95,16 +193,13 @@ export const ACTION_OPERATION_DEFINITIONS = {
         externallyInfluenced: z.literal(true),
       }),
       summary.extend({
+        authority,
         key: mcpKey,
         effect: z.literal('write'),
         input: mcpDescribeInputSchema,
         output: mcpDescribeOutputSchema,
         externallyInfluenced: z.literal(true),
-        requiresApproval: z
-          .literal(true)
-          .describe(
-            'True for external MCP write Actions, which require a separate human confirmation in OpenKit by default under the shipped Policy. Its absence on an App or Connector Action does not promise that no approval is needed.'
-          ),
+        requiresApproval: z.boolean(),
       }),
     ]),
   },
@@ -112,10 +207,11 @@ export const ACTION_OPERATION_DEFINITIONS = {
     ...read,
     policyOperation: 'action.read',
     description: 'Run one pinned read-only Action.',
-    inputSchema: invocation,
+    inputSchema: invocation.extend({ requestId: RequestIdSchema.optional() }),
     outputSchema: z.strictObject({
       result: z.json(),
       externallyInfluenced: z.literal(true).optional(),
+      incomplete: z.literal(true).optional(),
     }),
   },
   'action.call': {

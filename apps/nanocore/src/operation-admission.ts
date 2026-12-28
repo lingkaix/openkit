@@ -2,6 +2,7 @@ import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
   type OperationId,
+  type OperationInput,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
 import {
@@ -43,7 +44,11 @@ import {
   TurnStartValidationError,
   WORKSPACE_ACCESS_DENIED,
 } from './operation-error.js';
-import { actionConditionsWithDigests } from './policy/action-conditions.js';
+import {
+  type ActionAuthorityCaller,
+  actionConditionsWithDigests,
+  evaluateActionAuthority,
+} from './policy/action-conditions.js';
 import { admittedPolicyWrites } from './policy/admitted-document.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
@@ -194,6 +199,7 @@ const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
 
 /** Reads that show Actions. Only who may call an Action now learns that it exists. */
 const SHOWS_ACTIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'action.connector-check',
   'action.search',
   'action.describe',
 ]);
@@ -564,34 +570,68 @@ export async function prepareOperation(
   return {
     run: (use) =>
       check(async ({ context: admitted }) => {
-        const recheckAdmission = () =>
-          check(
-            ({
-              context: { scope, caller, approvalRequirement, mayReadActions, mayCallActions },
-            }) => {
-              // Storage read with the rights of then, so an answer can hold more than is open now.
-              if (!definition.mutating && mayReadLess(caller, admitted.caller))
-                throw new OperationError(
-                  'access_changed',
-                  'Your access changed while Core answered. Send the request again.',
-                  409
-                );
-              Object.assign(context, {
-                scope,
-                approvalRequirement,
-                mayReadActions,
-                mayCallActions,
-              });
-              // Only schedule mutations consume the refreshed Thread restrictions at their write.
-              if (
-                id === 'automation.create' ||
-                id === 'automation.update' ||
-                id === 'automation.delete'
-              )
-                Object.assign(context, { caller });
-            }
-          );
-        const context: AdmittedOperationContext = { ...admitted, recheckAdmission };
+        const recheck = <T>(project: (current: AdmittedOperationContext) => T) =>
+          check(({ context: current }) => {
+            const { scope, caller, approvalRequirement, mayReadActions, mayCallActions } = current;
+            // Storage read with the rights of then, so an answer can hold more than is open now.
+            if (!definition.mutating && mayReadLess(caller, admitted.caller))
+              throw new OperationError(
+                'access_changed',
+                'Your access changed while Core answered. Send the request again.',
+                409
+              );
+            Object.assign(context, {
+              scope,
+              approvalRequirement,
+              mayReadActions,
+              mayCallActions,
+            });
+            // Only schedule mutations consume the refreshed Thread restrictions at their write.
+            if (
+              id === 'automation.create' ||
+              id === 'automation.update' ||
+              id === 'automation.delete'
+            )
+              Object.assign(context, { caller });
+            return project(current);
+          });
+        const recheckAdmission = () => recheck(() => undefined);
+        const context: AdmittedOperationContext = {
+          ...admitted,
+          recheckAdmission,
+          ...(admitted.appActionDecision ? { recheckActionDiscovery: recheck } : {}),
+          ...(admitted.actionCaller
+            ? {
+                checkAction: ({ target, operation }) =>
+                  check(({ context: current }) => {
+                    if (
+                      !current.actionCaller ||
+                      current.scope.kind !== 'workspace' ||
+                      current.scope.workspaceId !== target.workspaceId
+                    )
+                      throw denied();
+                    if (
+                      current.kind === 'worker' &&
+                      target.origin === 'connector' &&
+                      !current.workerConnectorPins?.some(
+                        (pin) =>
+                          pin.scope.kind === 'server' &&
+                          target.sourceScope === 'server' &&
+                          pin.entryId === target.sourceId &&
+                          pin.version === target.actionVersion &&
+                          pin.bindingRevision === target.connectionRevision
+                      )
+                    )
+                      throw denied();
+                    return evaluateActionAuthority(owner, {
+                      caller: current.actionCaller,
+                      operation,
+                      target,
+                    });
+                  }),
+              }
+            : {}),
+        };
         const answer = await use({ input, context });
         if (!definition.mutating && context.scope.kind === 'workspace')
           await recheckAdmission().catch(async (error: unknown) => {
@@ -735,8 +775,47 @@ async function admit(
     entry.kind === 'worker'
       ? admission.worker?.delegatedBy
       : resolveDelegatedBy({ kind: 'direct', actor: admittedActorRef });
+  let actionCaller: ActionAuthorityCaller | undefined;
+  let workerConnectorPins: WorkerEntry['workerConnectorPins'];
+  if (
+    id === 'action.read' ||
+    id === 'action.call' ||
+    id === 'action.search' ||
+    id === 'action.describe'
+  ) {
+    if (entry.kind === 'public') {
+      actionCaller = {
+        kind: entry.actor.kind === 'token' ? 'delegated' : 'direct',
+        actor: entry.actor,
+        actorRef: admittedActorRef,
+      };
+    } else if (entry.kind === 'worker' && admission.worker) {
+      const starterUserId = responsibleUserIdForActor(entry.actor);
+      if (!starterUserId) throw denied();
+      const workerId = admission.worker.agentId;
+      const manifests = owner.runtimeConfig
+        .current()
+        .agentManifests.filter((item) => item.id === workerId);
+      const selected = manifests.length === 1 ? manifests[0]?.connectors : undefined;
+      workerConnectorPins = (entry.workerConnectorPins ?? []).filter(
+        (pin) => pin.scope.kind === 'server' && selected?.includes(pin.entryId)
+      );
+      actionCaller = {
+        kind: 'worker',
+        actorRef: admittedActorRef,
+        agentId: admission.worker.agentId,
+        starterUserId,
+        issuerUserIds: admission.worker.people,
+        processId: entry.lineage.turnId,
+        // The Gateway resolves only the exact accepted Turn pin with a live Worker audience.
+        workerGrantAllowed: workerConnectorPins.length > 0,
+      };
+    }
+  }
   return {
     ...entry,
+    ...(actionCaller ? { actionCaller } : {}),
+    ...(entry.kind === 'worker' && workerConnectorPins ? { workerConnectorPins } : {}),
     actorRef: admittedActorRef,
     ...(delegatedBy === undefined ? {} : { delegatedBy }),
     caller: admission.caller,
@@ -755,6 +834,12 @@ async function admit(
       : {}),
     ...(SHOWS_ACTIONS.has(id) && admission.scope.kind === 'workspace'
       ? {
+          appActionDecision: appDiscovery(
+            owner,
+            entry,
+            admission.scope.workspaceId,
+            admission.worker
+          ),
           mayReadActions: await mayAlsoCall(
             owner,
             call.entry,
@@ -1118,6 +1203,42 @@ interface WorkspacePermission {
   readonly selfProtectiveFallbackError?: OperationError;
 }
 
+type AppKey = Extract<OperationInput<'action.call'>['key'], { origin: 'app' }>;
+
+function appConditions(
+  owner: OperationAdmissionOwner,
+  entry: OwnedEntry,
+  workspaceId: string,
+  worker: WorkerPermission | undefined,
+  key: AppKey
+) {
+  if (
+    entry.kind === 'worker' &&
+    (!worker?.agentId || !worker.people?.length || worker.people.some((id) => !id))
+  )
+    return null;
+  return actionConditionsWithDigests(owner, entry, workspaceId, 'action.execute', worker?.people, {
+    appId: key.appId,
+    actionId: key.actionId,
+    ...(entry.kind === 'worker' && worker ? { workerAgentId: worker.agentId } : {}),
+  });
+}
+
+function appDiscovery(
+  owner: OperationAdmissionOwner,
+  entry: OwnedEntry,
+  workspaceId: string,
+  worker: WorkerPermission | undefined
+): NonNullable<AdmittedOperationContext['appActionDecision']> {
+  return (key) => {
+    const conditions = appConditions(owner, entry, workspaceId, worker, key);
+    if (!conditions || conditions.some(({ condition }) => condition.effect === 'prohibit'))
+      return 'deny';
+    if (!conditions.length) return 'allow';
+    return entry.kind === 'public' || entry.kind === 'worker' ? 'ask' : 'deny';
+  };
+}
+
 /** Checks the operation in its Workspace. An action also needs the matching Workspace permission. */
 async function permitWorkspace(
   owner: OperationAdmissionOwner,
@@ -1200,26 +1321,33 @@ async function permitWorkspace(
   )
     return null;
   if (!isActionConditionRight(policyOperation)) return permission;
-  const conditions = actionConditionsWithDigests(
-    owner,
-    entry,
-    workspaceId,
-    policyOperation,
-    permission.worker?.people
-  );
+  // The Gateway resolves the exact external target before asking Policy. A Workspace-wide
+  // condition alone cannot decide a versioned Connection or a named-person exception.
+  const key = input?.key as OperationInput<'action.call'>['key'] | undefined;
+  if (key?.origin === 'mcp' || key?.origin === 'connector') {
+    return (await permits(
+      policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'
+    ))
+      ? permission
+      : null;
+  }
+  const conditions =
+    id === 'action.call' && key?.origin === 'app'
+      ? appConditions(owner, entry, workspaceId, permission.worker, key)
+      : actionConditionsWithDigests(
+          owner,
+          entry,
+          workspaceId,
+          policyOperation,
+          permission.worker?.people
+        );
   if (
+    !conditions ||
     conditions.some(({ condition: { effect } }) => effect === 'prohibit') ||
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
   )
     return null;
-  // Shipped default Policy (ENG-POLICY-DEFAULTS-1226, A-POL-102): external MCP writes require
-  // per-call human confirmation by default even when no authored require_approval statement applies.
-  const externalMcpWrite =
-    policyOperation === 'action.execute' &&
-    typeof input?.key === 'object' &&
-    input.key !== null &&
-    (input.key as { readonly origin?: unknown }).origin === 'mcp';
-  return conditions.length === 0 && !externalMcpWrite
+  return conditions.length === 0
     ? permission
     : {
         ...permission,
@@ -1252,8 +1380,10 @@ async function mayAlsoCall(
   )
     return false;
   const permission = await permitWorkspace(owner, definition, caller.entry, workspaceId);
-  // Only a call of the person can ask the person for an approval.
-  return permission !== null && (entry.kind === 'public' || !permission.approvalRequirement);
+  return (
+    permission !== null &&
+    (entry.kind === 'public' || entry.kind === 'worker' || !permission.approvalRequirement)
+  );
 }
 
 /** Finds a Turn among the Workspaces that the caller may use for this operation. */

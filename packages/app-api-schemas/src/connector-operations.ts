@@ -1,11 +1,12 @@
 import {
+  AnyConnectorConnectionSchema,
   CatalogScopeSchema,
-  ConnectorConnectionSchema,
   ConnectorDeclarationSchema,
   ConnectorDigestSchema,
   ConnectorEntrySchema,
   ConnectorIdSchema,
   ConnectorVersionSchema,
+  GeneralConnectorEndpointSchema,
 } from '@openkit/config-schema/action-declaration';
 import { RequestIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
@@ -31,8 +32,21 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
   'administration.connector-stage': {
     ...administration,
     description: 'Validate and retain an HTTP connector without changing the active version.',
-    inputSchema: command.extend({ declaration: ConnectorDeclarationSchema }),
+    inputSchema: command.extend({
+      declaration: ConnectorDeclarationSchema,
+      expectedProposalDigest: ConnectorDigestSchema.optional(),
+      proposedEndpoint: GeneralConnectorEndpointSchema.optional(),
+      expectedPolicyWrites: revision.optional(),
+    }),
     outputSchema: result.extend({ versionDigest: ConnectorDigestSchema }),
+  },
+  'administration.connector-list': {
+    ...administration,
+    description:
+      'List current Server connector entries and the catalog revision for administration.',
+    mutating: false,
+    inputSchema: z.strictObject({}),
+    outputSchema: result.extend({ entries: z.array(ConnectorEntrySchema) }),
   },
   'administration.connector-inspect': {
     ...administration,
@@ -51,7 +65,12 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
       'Select a reviewed version and its authorized Connection together. Requires current grant authority.',
     inputSchema: command.extend({
       versionDigest: ConnectorDigestSchema,
-      connection: ConnectorConnectionSchema,
+      connection: AnyConnectorConnectionSchema,
+      expectedProposalDigest: ConnectorDigestSchema.optional(),
+      expectedPolicyWrites: revision.optional(),
+      confirmedVersionHeaders: z
+        .array(z.strictObject({ name: z.string(), value: z.string() }))
+        .optional(),
     }),
     outputSchema: result,
   },

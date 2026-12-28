@@ -1,4 +1,19 @@
-import { deriveEntityId } from '@openkit/protocol';
+import type { AuditEvent } from '@openkit/protocol';
+import {
+  actionApprovalIds,
+  externalWriteOwner,
+  otherExternalApprovalId,
+} from './action-request.js';
+
+export {
+  ACTION_APPROVAL_NAMESPACES,
+  type ActionKey,
+  actionApprovalIds,
+  otherExternalApprovalId,
+} from './action-request.js';
+
+import { z } from 'zod';
+import { auditEventFromRow } from '../audit-events.js';
 import {
   defineOwnerStorageOperations,
   type StorageReadContext,
@@ -16,6 +31,7 @@ import {
 } from './history-operations.js';
 import { createThread, createTurn, endTurn } from './history-turns.js';
 import {
+  audit,
   parseCommand,
   refuse,
   type ThreadCommandRequest,
@@ -25,45 +41,39 @@ import {
 } from './thread-command-operations.js';
 import { DEFAULT_THREAD_SEGMENTATION } from './thread-segmentation.js';
 
-/** What the request of an Action names. One request key asks for one approval, whoever sends it. */
-export interface ActionKey {
-  readonly workspaceId: string;
-  readonly appId: string;
-  readonly requestId: string;
-}
-
 /** One exact Action that a person has to approve before Core runs it. */
 export interface AskForActionInput extends ThreadCommandRequest {
   readonly userId: string;
   readonly appId: string;
+  readonly operation?: 'action.call' | 'action.read' | undefined;
   readonly title: string;
   readonly description: string;
   readonly serverId: string;
   readonly canonicalArgumentsJson: string;
   readonly argumentsDigest: string;
+  readonly catalogRevision?: string | undefined;
   readonly externallyInfluenced?: boolean | undefined;
   readonly intent: Readonly<Record<string, unknown>>;
 }
 
-/** The records of one approval. They follow from the key, so two equal calls cannot ask twice. */
-export function actionApprovalIds({ workspaceId, appId, requestId }: ActionKey) {
-  const name = ['action.call', workspaceId, appId, requestId];
-  const turnId = deriveEntityId('tu', name);
-  return {
-    threadId: deriveEntityId('th', name),
-    turnId,
-    itemId: deriveEntityId('it', name),
-    approvalId: turnId.replace('tu_', 'ap_'),
-  };
-}
-
-const idsOf = ({ owner: { workspaceId }, appId, requestId }: AskForActionInput) =>
-  actionApprovalIds({ workspaceId, appId, requestId });
+const idsOf = ({ owner: { workspaceId }, appId, requestId, operation }: AskForActionInput) =>
+  actionApprovalIds({ workspaceId, appId, requestId, operation });
 
 function requireApproval(tx: StorageReadTx, approvalId: string): GateRecord {
   const row = selectGateRow(tx, approvalId);
   return row ? rowToGateRecord(row) : refuse('not_found', 'action-approval');
 }
+
+const ReadResult = z.strictObject({
+  result: z.json(),
+  externallyInfluenced: z.literal(true).optional(),
+  incomplete: z.literal(true).optional(),
+});
+
+type ActionGate = GateRecord & {
+  readResult?: z.infer<typeof ReadResult>;
+  requesterAuthentication?: AuditEvent['authentication'];
+};
 
 const shared = {
   families: ['workspace'] as const,
@@ -98,17 +108,24 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
       const userId = text(payload, 'userId');
       if (request.caller.kind !== 'user' || request.caller.userId !== userId)
         refuse('invalid_request', 'user');
-      const { intent, externallyInfluenced } = payload as Partial<AskForActionInput>;
+      const { intent, externallyInfluenced, operation } = payload as Partial<AskForActionInput>;
       if (typeof intent !== 'object') return refuse('invalid_request', 'intent');
+      if (operation !== undefined && operation !== 'action.call' && operation !== 'action.read') {
+        refuse('invalid_request', 'operation');
+      }
       return {
         ...request,
         userId,
         appId: text(payload, 'appId'),
+        ...(operation !== undefined ? { operation } : {}),
         title: text(payload, 'title'),
         description: text(payload, 'description'),
         serverId: text(payload, 'serverId'),
         canonicalArgumentsJson: text(payload, 'canonicalArgumentsJson'),
         argumentsDigest: text(payload, 'argumentsDigest'),
+        ...((payload as Partial<AskForActionInput>).catalogRevision !== undefined
+          ? { catalogRevision: text(payload, 'catalogRevision') }
+          : {}),
         ...(externallyInfluenced === true ? { externallyInfluenced: true } : {}),
         intent,
       };
@@ -125,6 +142,24 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
     receipt: { mode: 'none' as const },
     handler: (ctx: StorageWriteContext, input: AskForActionInput): void => {
       const { approvalId, itemId, threadId, turnId } = idsOf(input);
+      const other = otherExternalApprovalId({
+        workspaceId: input.owner.workspaceId,
+        appId: input.appId,
+        operation: input.operation,
+        requestId: input.requestId,
+      });
+      if (other && input.operation !== 'action.read') {
+        const { gates, call } = externalWriteOwner(
+          ctx.tx,
+          input.owner.workspaceId,
+          input.requestId
+        );
+        if (gates.length > 1 || call) refuse('recovery_required', 'external-write-already-started');
+        if (gates[0]?.request_id === other)
+          refuse('idempotency_key_conflict', 'external-action-request');
+      } else if (other && selectGateRow(ctx.tx, other)) {
+        refuse('idempotency_key_conflict', 'external-action-request');
+      }
       if (selectGateRow(ctx.tx, approvalId)) return;
       const { now } = ctx;
       const { owner, title, userId } = input;
@@ -162,6 +197,9 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
         start: true,
         captureCoverage: null,
       });
+      if (input.catalogRevision)
+        audit(ctx, input, 'turn.start', threadId, 'Started an external Action approval.', turnId);
+      const op = input.operation ?? 'action.call';
       createGateInTx(ctx, {
         requestId: approvalId,
         workspaceId: owner.workspaceId,
@@ -177,7 +215,8 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
         approval: { kind: 'permission', title, description: input.description },
         call: {
           serverId: input.serverId,
-          toolName: 'action.call',
+          toolName: op,
+          catalogRevision: input.catalogRevision,
           canonicalArgumentsJson: input.canonicalArgumentsJson,
           argumentsDigest: input.argumentsDigest,
         },
@@ -198,11 +237,54 @@ export const actionApprovalOperations = defineOwnerStorageOperations('History', 
     validateInput: (payload: unknown) => ({
       ...parseHistoryRequest(payload),
       approvalId: text(payload, 'approvalId'),
+      ...((payload as { otherApprovalId?: string }).otherApprovalId
+        ? { otherApprovalId: text(payload, 'otherApprovalId') }
+        : {}),
+      ...((payload as { requestId?: string }).requestId !== undefined
+        ? { requestId: text(payload, 'requestId') }
+        : {}),
     }),
-    validateOutput: (value: unknown) => value as GateRecord | null,
-    handler: ({ tx }: StorageReadContext, input: { readonly approvalId: string }) => {
-      const row = selectGateRow(tx, input.approvalId);
-      return row ? rowToGateRecord(row) : null;
+    validateOutput: (value: unknown) => value as ActionGate | null,
+    handler: (
+      { tx }: StorageReadContext,
+      input: {
+        readonly approvalId: string;
+        readonly requestId?: string;
+        readonly otherApprovalId?: string;
+      }
+    ): ActionGate | null => {
+      const own = selectGateRow(tx, input.approvalId);
+      const other = input.otherApprovalId ? selectGateRow(tx, input.otherApprovalId) : null;
+      if (own && other) refuse('recovery_required', 'contradictory-external-action-gates');
+      const row = own ?? other;
+      if (!row) return null;
+      const gate: ActionGate = rowToGateRecord(row);
+      // This identifies the signing session; only fresh admission can authorize it.
+      if (input.requestId && gate.catalogRevision) {
+        const rows = tx.all(
+          `SELECT * FROM audit_events WHERE workspace_id=? AND thread_id=? AND turn_id=? AND request_id=? AND action='turn.start' AND category='command' AND outcome='succeeded' LIMIT 2`,
+          gate.workspaceId,
+          gate.threadId,
+          gate.raisingTurnId,
+          input.requestId
+        );
+        if (rows.length === 1) {
+          const event = auditEventFromRow(rows[0]);
+          if (
+            event.actor?.kind === 'user' &&
+            event.actor.id === gate.responsibleUserId &&
+            event.resource === `turn:${gate.raisingTurnId}`
+          )
+            gate.requesterAuthentication = event.authentication;
+        }
+      }
+      if (
+        gate.governedIntent?.operation !== 'action.read' ||
+        gate.disposition !== 'approved-executed' ||
+        !row.held_result_json
+      )
+        return gate;
+      return { ...gate, readResult: ReadResult.parse(JSON.parse(row.held_result_json)) };
     },
   },
 });

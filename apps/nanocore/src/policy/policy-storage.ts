@@ -973,6 +973,11 @@ function listWorkspacePermissionDecisionsInTx(
   });
 }
 
+/** Same Server decisions as admittedPolicyWrites, read inside the switch transaction. */
+export function policyWritesInTx(tx: StorageReadTx): number {
+  return listServerPermissionDecisionsInTx(tx, { kind: 'policy-write' }).length;
+}
+
 function listServerPermissionDecisionsInTx(
   tx: StorageReadTx,
   filter?: ServerPermissionListFilter

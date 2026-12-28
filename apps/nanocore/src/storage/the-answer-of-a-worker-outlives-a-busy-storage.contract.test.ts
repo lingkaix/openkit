@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -169,6 +171,9 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     ok(
       await core.call('workspace.backup-capture', { ...taken, ...capture }, administrator.session)
     );
+    ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+    const restore = await reviewedRestore(core, workspaceId, taken.backupId, administrator.session);
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
     const database = databaseOf(core);
     let isReplaced = false;
     host.answer = ({ operation }) => {
@@ -207,7 +212,7 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     const refusal = { status: 503, body: { code: 'recovery_required' } };
     for (const [operation, input] of [
       ['workspace.backup-capture', { workspaceId, backupId: newBackupId(), ...capture }],
-      ['workspace.backup-restore', { ...taken, acknowledgeLostSafety: true }],
+      ['workspace.backup-restore', restore],
     ] as const) {
       expect(await core.call(operation, input, administrator.session)).toMatchObject(refusal);
       expect(await core.call('turn.read', { ...task }, owner.session)).toMatchObject(refusal);
