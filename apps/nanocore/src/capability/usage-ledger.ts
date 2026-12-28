@@ -2,15 +2,29 @@ import type { CapabilityCall, GatewayRouteLineageEntry } from '@openkit/protocol
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
+  ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+  ADMINISTRATION_POLICY_PROPOSE_TOOL,
+  type AdministrationToolCallStatus,
+  type AdministrationToolCallTerminalStatus,
+  type AdmitBoundAdministrationToolCallInput,
+  type AdmittedBoundAdministrationToolCall,
+  admitBoundAdministrationToolCallInTx,
   assertWorkspaceCapabilityActor,
+  type BoundAdministrationToolCall,
+  type BoundAdministrationToolCallDamageReason,
+  type BoundAdministrationToolCallInspection,
   type CapabilityAdmissionProofRead,
   type CapabilityAuditLineage,
   type CapabilityCallAdmissionProof,
   type CapabilityCallLedgerRecord,
   type CapabilityLedgerOwner,
   type CurrentLaunchLlmUsage,
+  type FinishBoundAdministrationToolCallInput,
+  finishBoundAdministrationToolCallInTx,
   finishCapabilityCallOffMain,
   type GatewayCallContext,
+  type InspectBoundAdministrationToolCallQuery,
+  inspectBoundAdministrationToolCallInTx,
   listCapabilityAdmissionProofsOffMain,
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
@@ -26,6 +40,8 @@ import {
   stampCapabilityCallSchemaSnapshotOffMain,
   startCapabilityCallOffMain,
   type UsageMeasurementInput,
+  type VerifyBoundAdministrationToolCallQuery,
+  verifyBoundAdministrationToolCallInTx,
   writeGatewayRouteLineageOffMain,
 } from './gateway-storage.js';
 
@@ -39,20 +55,35 @@ export {
 } from './gateway-storage.js';
 
 export type {
+  AdministrationToolCallStatus,
+  AdministrationToolCallTerminalStatus,
+  AdmitBoundAdministrationToolCallInput,
+  AdmittedBoundAdministrationToolCall,
+  BoundAdministrationToolCall,
+  BoundAdministrationToolCallDamageReason,
+  BoundAdministrationToolCallInspection,
   CapabilityAdmissionProofRead,
   CapabilityAuditLineage,
   CapabilityCallAdmissionProof,
   CapabilityCallLedgerRecord,
   CapabilityLedgerOwner,
   CurrentLaunchLlmUsage,
+  FinishBoundAdministrationToolCallInput,
   GatewayCallContext,
+  InspectBoundAdministrationToolCallQuery,
   ServerGatewayCallContext,
   StartedCapabilityCall,
   UsageMeasurementInput,
+  VerifyBoundAdministrationToolCallQuery,
 };
 
 export {
+  ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+  ADMINISTRATION_POLICY_PROPOSE_TOOL,
+  admitBoundAdministrationToolCallInTx,
   assertWorkspaceCapabilityActor,
+  finishBoundAdministrationToolCallInTx,
+  inspectBoundAdministrationToolCallInTx,
   listCapabilityAdmissionProofsOffMain,
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
@@ -62,6 +93,7 @@ export {
   readLatestCurrentLaunchLlmUsageOffMain,
   recoverRunningCapabilityCallsOffMain,
   sourceIdsJson,
+  verifyBoundAdministrationToolCallInTx,
 };
 
 /** Optional server-work ledger handle passed by Server LLM callers. */
@@ -149,6 +181,18 @@ export function startCapabilityCall(
 export function startCapabilityCall(
   input: (StartCapabilityCallInput & Record<string, unknown>) | StartServerCapabilityCallInput
 ): Promise<StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>> {
+  if (
+    input.capabilityId === ADMINISTRATION_POLICY_PROPOSE_TOOL ||
+    input.operation === ADMINISTRATION_POLICY_PROPOSE_TOOL
+  ) {
+    return Promise.reject(
+      new OperationError(
+        'invalid_request',
+        'Bound Administration Tool calls require governed Workspace transaction admission.',
+        400
+      )
+    );
+  }
   assertWorkspaceCapabilityActor(input);
   const owner = input.workspaceDb;
   if (owner.scope === 'core') {
