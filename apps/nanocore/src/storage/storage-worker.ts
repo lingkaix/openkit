@@ -120,6 +120,7 @@ export type StorageWorkerReply =
       readonly replayed?: boolean | undefined;
       /** Turns whose event stream grew in the committed write. */
       readonly grownTurnStreams?: readonly string[] | undefined;
+      readonly pendingRequest?: boolean | undefined;
     }
   | {
       readonly id: number;
@@ -1290,6 +1291,7 @@ export function wireStorageWorker(
             value: result.value,
             replayed: result.replayed,
             grownTurnStreams: result.grownTurnStreams,
+            pendingRequest: result.pendingRequest,
           });
           return;
         }

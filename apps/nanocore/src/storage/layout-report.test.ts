@@ -70,6 +70,8 @@ describe('storage layout report', () => {
         'core_0006_drop_unused_fields',
         'core_0007_vault_use_open_stop_wish_idx',
         'core_0008_drop_old_vault_forms',
+        'core_0009_drop_discord_and_notifications',
+        'core_0010_rename_last_used_entry',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -109,6 +111,8 @@ describe('storage layout report', () => {
         'core_0006_drop_unused_fields',
         'core_0007_vault_use_open_stop_wish_idx',
         'core_0008_drop_old_vault_forms',
+        'core_0009_drop_discord_and_notifications',
+        'core_0010_rename_last_used_entry',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([

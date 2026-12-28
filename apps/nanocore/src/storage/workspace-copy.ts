@@ -136,6 +136,10 @@ export interface WorkspaceRestore {
   readonly copy: WorkspaceCopy<StorageWriteTx>;
   /** The live Workspace that the restore replaces, null only when its database cannot be read. */
   readonly replaced: ReplacedWorkspace | null;
+  /** The live Workspace on the disk, also when its database cannot be read. It is frozen by now. */
+  readonly liveRoot: string;
+  /** Whether the running Core refuses Channels although the present settings may not say so yet. */
+  readonly channelsBlocked: boolean;
   /** Who owns the Workspace now. */
   readonly ownerUserId: string;
   readonly now: string;

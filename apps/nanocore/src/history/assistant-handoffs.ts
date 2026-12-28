@@ -7,7 +7,6 @@ import {
   type ProposedHandoff,
   type StartTaskRequest,
 } from './assistant-handoff-operations.js';
-import { announcePendingRequest } from './gate.js';
 import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata } from './history-records.js';
 import type { TurnEnding } from './history-turns.js';
@@ -34,7 +33,6 @@ export async function askForHandoff(
 ): Promise<void> {
   const { client, target, request } = await connect(scope, 'write');
   await client.write(target, ask, { ...request, ...proposal, turnId: turn.id, ending });
-  announcePendingRequest(scope.dataRoot);
   await deliverOutcomes(scope.dataRoot, scope.owner.workspaceId, turn.threadId);
 }
 

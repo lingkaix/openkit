@@ -176,7 +176,7 @@ test('unit-only Vitest owners are admitted without inventing an overlapping cove
 });
 test('root and native suites remain distinct discovered owners', () => {
   const owners = testOwners(process.cwd());
-  assert.equal(owners.filter((o) => o.vitest).length, 11);
+  assert.equal(owners.filter((o) => o.vitest).length, 12);
   assert(owners.some((o) => o.name === '@openkit/storage' && o.vitest));
   assert(owners.some((o) => o.name === '@openkit/knowledge-ui' && !o.vitest));
   assert(owners.some((o) => o.name === '@openkit/nanohost' && !o.vitest));

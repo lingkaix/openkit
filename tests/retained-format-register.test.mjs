@@ -119,6 +119,17 @@ function tablesOf(directory) {
         tables.get(identifier(added[1]).name).push(identifier(added[2]).name);
         continue;
       }
+      const renamedColumn = statement.match(
+        /^ALTER\s+TABLE\s+(\S+)\s+RENAME\s+(?:COLUMN\s+)?(\S+)\s+TO\s+(\S+)/iu
+      );
+      if (renamedColumn) {
+        const columns = tables.get(identifier(renamedColumn[1]).name);
+        const from = identifier(renamedColumn[2]).name;
+        const index = columns.indexOf(from);
+        assert.ok(index >= 0, `${name} renames missing column ${from}`);
+        columns[index] = identifier(renamedColumn[3]).name;
+        continue;
+      }
       const removed = statement.match(/^ALTER\s+TABLE\s+(\S+)\s+DROP\s+COLUMN\s+(\S+)\s*$/iu);
       if (removed) {
         const table = identifier(removed[1]).name;

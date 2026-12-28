@@ -30,7 +30,11 @@ export function restoreRecord(subject: string, version: unknown) {
   checkRestoreVersion(subject, version);
   if (version !== RETAINED_FORMAT_VERSION)
     throw new RestoreSourceUnreadableError(`${subject}: unsupported record version`);
+  function invalid(cause: Error): never {
+    throw new RestoreSourceUnreadableError(`${subject}: invalid record`, { cause });
+  }
   return {
+    invalid,
     json(text: string): unknown {
       try {
         return JSON.parse(text);
@@ -42,16 +46,16 @@ export function restoreRecord(subject: string, version: unknown) {
     },
     parse<T>(schema: z.ZodType<T>, value: unknown): T {
       const result = schema.safeParse(value);
-      if (!result.success)
-        throw new RestoreSourceUnreadableError(`${subject}: invalid record`, {
-          cause: result.error,
-        });
+      if (!result.success) return invalid(result.error);
       return result.data;
     },
   };
 }
 
 export const storedRecord = {
+  invalid(cause: Error): never {
+    throw cause;
+  },
   json: (text: string): unknown => JSON.parse(text),
   parse: <T>(schema: z.ZodType<T>, value: unknown) => schema.parse(value),
 };

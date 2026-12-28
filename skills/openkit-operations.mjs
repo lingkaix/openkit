@@ -533,13 +533,6 @@ export const operationExclusions = [
       'Knowledge package streams have a native HTTP binding; the CLI has no package file input.',
     owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
   },
-  {
-    source: 'app-api',
-    name: 'channel.discord.pair',
-    reason:
-      'A pairing challenge is delivered only in the authenticated Web account flow; it is not an access token or a CLI output.',
-    owner: 'legacy:docs/specs/20260930-pending_requests.md',
-  },
   ...['vault.secret-reveal', 'vault.user-secret-reveal'].map((name) => ({
     source: 'app-api',
     name,

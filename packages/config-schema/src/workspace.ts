@@ -125,6 +125,8 @@ export const WorkspaceConfigWorkspaceSchema = z
       .strict()
       .optional(),
     knowledgeMaintenance: KnowledgeMaintenanceSchema.optional(),
+    /** The Workspace refuses every Channel of its members. Without this member it allows them. */
+    channels: z.literal('off').optional(),
     defaultAgentId: z.string().min(1).nullable().optional(),
     agents: z.array(WorkspaceAgentBindingSchema).default([]),
     internalRoles: z.array(WorkspaceInternalRoleBindingSchema).default([]),

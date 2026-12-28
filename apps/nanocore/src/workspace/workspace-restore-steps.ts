@@ -106,6 +106,8 @@ export async function placeRestore(
     readonly preservationBackupId: string;
     readonly preservationManifestDigest: string;
     readonly failedChecks: readonly string[];
+    /** Reads whether the running Core refuses Channels here. It is asked while the Workspace is frozen. */
+    readonly channelsBlocked: (() => boolean) | undefined;
     readonly fileAdmission: FileStorageAdmission | undefined;
     readonly budget: ReturnType<typeof restoreBudget>;
   }
@@ -155,6 +157,7 @@ export async function placeRestore(
         ownerUserId: replaced.ownerUserId,
         failedChecks: input.failedChecks,
         expectedPurposes: RESTORABLE_PURPOSES,
+        channelsBlocked: input.channelsBlocked?.() ?? false,
         ...(reservation ? { maxAllowedBytes: verified.totalBytes + changesReserve } : {}),
       },
       budget.signal()

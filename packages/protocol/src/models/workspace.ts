@@ -58,6 +58,8 @@ export const WorkspaceRecordSchema = z
     status: z.enum(['active', 'archived']),
     counts: WorkspaceCountsSchema,
     importedFrom: WorkspaceImportedFromSchema.optional(),
+    /** Present while the Workspace refuses Channels. */
+    channels: z.literal('off').optional(),
     createdAt: TimestampSchema,
     updatedAt: TimestampSchema,
   })

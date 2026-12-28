@@ -24,9 +24,13 @@ vi.mock('../storage/workspace-target.js', () => ({
   activeWorkspaceTargets: (...args: unknown[]) => listWorkspaces(...args),
 }));
 
-vi.mock('../auth/identity-storage.js', () => ({
-  readCoreAuthorityOffMain: (...args: unknown[]) => readAuthority(...args),
-}));
+vi.mock('../auth/identity-storage.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../auth/identity-storage.js')>();
+  return {
+    ...original,
+    readCoreAuthorityOffMain: (...args: unknown[]) => readAuthority(...args),
+  };
+});
 
 const { createDailyKnowledgeMaintenance } = await import('./daily-maintenance.js');
 
