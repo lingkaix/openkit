@@ -8,6 +8,10 @@ import type { RetryInterruptedWorkerCheckpointResponse } from '@openkit/protocol
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
+import {
+  readWorkspaceHandoffInTx,
+  type WorkspaceHandoff,
+} from '../files/workspace-handoff-read.js';
 import { readThreadRow, readTurnRow, type TurnRow } from '../history/history-records.js';
 import type { TurnState } from '../history/retained-work-metadata-v1.js';
 import { decodeStoredTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
@@ -116,6 +120,28 @@ interface FindCheckpointByTurnPayload {
   readonly caller: StorageCaller;
   readonly workspaceId: string;
   readonly turnId: string;
+}
+
+const DeliveryLookup = z
+  .object({
+    threadId: z.string().min(1),
+    launchId: LaunchIdSchema,
+    packageSnapshotId: z.string().min(1),
+    workspaceInputSnapshotId: z.string().min(1),
+    workspaceMaterializationRecordId: z.string().min(1),
+  })
+  .strict();
+
+interface FindTakenContextPayload extends FindCheckpointByTurnPayload {
+  readonly delivery?: z.infer<typeof DeliveryLookup> | undefined;
+}
+
+interface TakenContextWithDelivery extends TakenContext {
+  readonly delivery?: {
+    readonly startedAt: string;
+    readonly checkpointRequestId: string | null;
+    readonly handoff: WorkspaceHandoff;
+  };
 }
 
 interface ListThreadCheckpointsPayload {
@@ -896,31 +922,101 @@ function bindCheckpointInTx(
  * The checkpoint names the package once the Worker answered its start. Before 0.2.0 it named the
  * request of a Task there, so for such a Turn, and after a crash around the start, it needs something
  * that came back from the Worker: the end of its work, its transcript, or a call that it made.
- *
- * The Turns of one Thread come with the last one that started first.
  */
-export function listTakenContextsInTx(
+function takenTurnsInTx(
   tx: StorageReadTx,
-  of: { readonly turnId?: string; readonly threadId?: string } = {}
-): TakenContext[] {
+  of: { readonly threadId?: string; readonly turnId?: string },
+  proof?: { readonly workspaceId: string; readonly packageSnapshotId: string }
+) {
   const { turnId, threadId } = of;
-  const rows = tx.all<
+  return tx.all<
     Pick<TakenContext, 'threadId' | 'turnId' | 'digest'> & { readonly isUnfinished: number }
   >(
     `SELECT t.thread_id AS threadId, t.id AS turnId, c.context_digest AS digest,
        t.status NOT IN ('Completed', 'Failed', 'Cancelled') AS isUnfinished
      FROM control_turns t LEFT JOIN worker_turn_checkpoints c
-       ON c.turn_id = t.id AND c.context_digest GLOB 'ctxpkg_sha256_*'
+       ON ${proof ? 'c.workspace_id = ? AND c.thread_id = t.thread_id AND' : ''}
+          c.turn_id = t.id AND c.context_digest GLOB 'ctxpkg_sha256_*'
      WHERE ${turnId === undefined ? '' : 't.id = ? AND'}
        ${threadId === undefined ? '' : 't.thread_id = ? AND'} (
        c.turn_id IS NOT NULL
        OR t.status = 'Completed'
        OR EXISTS (SELECT 1 FROM runtime_evidence e WHERE e.turn_id = t.id
+         ${proof ? 'AND e.workspace_id = ? AND e.thread_id = t.thread_id' : ''}
          AND e.phase = 'transcript-collection' AND e.outcome = 'succeeded')
        OR EXISTS (SELECT 1 FROM capability_calls a WHERE a.turn_id = t.id
-         AND a.package_snapshot_id IS NOT NULL))`,
-    ...[turnId, threadId].filter((value) => value !== undefined)
+         ${proof ? 'AND a.workspace_id = ? AND a.thread_id = t.thread_id AND a.package_snapshot_id = ?' : 'AND a.package_snapshot_id IS NOT NULL'}))`,
+    ...[
+      proof?.workspaceId,
+      turnId,
+      threadId,
+      proof?.workspaceId,
+      proof?.workspaceId,
+      proof?.packageSnapshotId,
+    ].filter((value) => value !== undefined)
   );
+}
+
+/** A dashboard checks only the named delivery, even when the Worker predates package checkpoints. */
+function findTakenContextInTx(
+  tx: StorageReadTx,
+  input: FindTakenContextPayload
+): TakenContextWithDelivery | null {
+  const { workspaceId, turnId, delivery } = input;
+  if (!delivery) return listTakenContextsInTx(tx, { turnId })[0] ?? null;
+  const { threadId, launchId, workspaceInputSnapshotId, workspaceMaterializationRecordId } =
+    delivery;
+  const [taken] = takenTurnsInTx(
+    tx,
+    { turnId, threadId },
+    { workspaceId, packageSnapshotId: delivery.packageSnapshotId }
+  );
+  if (!taken) return null;
+  const turn = readTurnRow(tx, { kind: 'workspace', workspaceId }, turnId)?.turn;
+  if (!turn?.startedAt || turn.threadId !== threadId) return null;
+  const checkpoint = tx.get<{
+    workspace_id: string;
+    thread_id: string;
+    turn_id: string;
+    request_id: string;
+    worker_session_id: string | null;
+  }>(
+    'SELECT workspace_id, thread_id, turn_id, request_id, worker_session_id FROM worker_turn_checkpoints WHERE checkpoint_id = ?',
+    createWorkerCheckpointId(workspaceId, threadId, turnId)
+  );
+  if (
+    checkpoint &&
+    (checkpoint.workspace_id !== workspaceId ||
+      checkpoint.thread_id !== threadId ||
+      checkpoint.turn_id !== turnId ||
+      (checkpoint.worker_session_id !== null && checkpoint.worker_session_id !== launchId))
+  )
+    return null;
+  const handoff = readWorkspaceHandoffInTx(
+    tx,
+    workspaceId,
+    workspaceInputSnapshotId,
+    workspaceMaterializationRecordId
+  );
+  if (!handoff) return null;
+  return {
+    ...taken,
+    isUnfinished: taken.isUnfinished === 1,
+    wasPlaced: true,
+    delivery: {
+      startedAt: turn.startedAt,
+      checkpointRequestId: checkpoint?.request_id ?? null,
+      handoff,
+    },
+  };
+}
+
+/** The Turns of one Thread come with the last one that started first. */
+export function listTakenContextsInTx(
+  tx: StorageReadTx,
+  of: { readonly turnId?: string; readonly threadId?: string } = {}
+): TakenContext[] {
+  const rows = takenTurnsInTx(tx, of);
   // Only the identity of the record names the Turn, so all of them are read once, and only when a start is not on record.
   const placed = new Set(
     rows.some(({ digest }) => !digest)
@@ -1194,20 +1290,24 @@ export const workerCheckpointStorageOperations = defineOwnerStorageOperations('E
     op: 'execution.worker-checkpoint.find-taken-context',
     kind: 'read',
     families: ['workspace'],
-    validateInput: (payload: unknown): FindCheckpointByTurnPayload => {
+    validateInput: (payload: unknown): FindTakenContextPayload => {
       const obj = assertObject(payload, 'execution.worker-checkpoint.find-taken-context');
       return {
         caller: parseStorageCaller(obj.caller),
+        delivery: DeliveryLookup.optional().parse(obj.delivery),
         workspaceId: assertNonEmptyString(obj.workspaceId, 'workspaceId'),
         turnId: assertNonEmptyString(obj.turnId, 'turnId'),
       };
     },
-    bindSubject: (p: FindCheckpointByTurnPayload) => `workspace:${p.workspaceId}`,
-    authorize: (ctx, p: FindCheckpointByTurnPayload) =>
-      authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
-    validateOutput: (value: unknown): TakenContext | null => value as TakenContext | null,
-    handler: ({ tx }, p: FindCheckpointByTurnPayload): TakenContext | null =>
-      listTakenContextsInTx(tx, { turnId: p.turnId })[0] ?? null,
+    bindSubject: (p: FindTakenContextPayload) => `workspace:${p.workspaceId}`,
+    authorize: (ctx, p: FindTakenContextPayload) =>
+      p.delivery
+        ? authorizeCoreOnly(ctx, p)
+        : authorizeWorkspaceCaller(ctx, p.workspaceId, p.caller),
+    validateOutput: (value: unknown): TakenContextWithDelivery | null =>
+      value as TakenContextWithDelivery | null,
+    handler: ({ tx }, p: FindTakenContextPayload): TakenContextWithDelivery | null =>
+      findTakenContextInTx(tx, p),
   },
 
   'execution.worker-checkpoint.list-taken-contexts': {
@@ -1593,14 +1693,15 @@ export async function recordTakenContextOffMain(
 /** Tells whether the Worker of one Turn took what was placed for it. Null when nothing shows it. */
 export async function findTakenContextOffMain(
   dataRoot: string,
-  { workspaceId, turnId }: { readonly workspaceId: string; readonly turnId: string },
+  input: Omit<FindTakenContextPayload, 'caller'>,
   signal?: AbortSignal
-): Promise<TakenContext | null> {
+): Promise<TakenContextWithDelivery | null> {
+  const { workspaceId, turnId, delivery } = input;
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
   return getCoreStorageClient(dataRoot).read(
     target,
     workerCheckpointStorageOps.findTakenContext,
-    { caller: CORE_CALLER, workspaceId, turnId },
+    { caller: CORE_CALLER, workspaceId, turnId, delivery },
     signal ? { signal } : undefined
   );
 }
