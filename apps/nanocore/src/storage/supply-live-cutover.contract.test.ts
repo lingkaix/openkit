@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import {
@@ -14,7 +14,7 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
 import {
@@ -72,6 +72,12 @@ import {
   updateServerMcpBindingOffMain,
   withdrawSkillCandidateOffMain,
 } from '../catalog/supply-storage.js';
+import {
+  bootConfigPath,
+  legacyMixedServerConfigPath,
+  loadBootConfig,
+} from '../config/boot-config.js';
+import { hasPersistedS2ConfigHeadsInExistingDbs } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   initializeConfigRevisionInTx,
@@ -83,7 +89,9 @@ import { createDefinitionOperations } from '../generative-kernel/light-app-comma
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { StorageOperationRefusalError } from './core-write-operation-table.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import type { StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -1071,13 +1079,17 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         expectedCurrentDigest: v4Digest,
       },
     });
-    const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString();
+    const oldCreatedAtMs = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    const oldCreatedAt = new Date(oldCreatedAtMs).toISOString();
+    const oldExpiresAt = new Date(oldCreatedAtMs + 7 * 24 * 60 * 60 * 1000).toISOString();
     fixture.workspace
-      .prepare(`UPDATE idempotency_requests SET expires_at = ? WHERE request_id = ?`)
-      .run(oldTime, replayReqId);
+      .prepare(
+        `UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?`
+      )
+      .run(oldCreatedAt, oldExpiresAt, replayReqId);
     fixture.workspace
       .prepare(`UPDATE audit_events SET created_at = ? WHERE request_id = ?`)
-      .run(oldTime, replayReqId);
+      .run(oldCreatedAt, replayReqId);
     const replayedAfterExpiry = await selectSkillOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -1545,5 +1557,371 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(workerSkill.version.digest).toBe(succeeded.value.version.digest);
     expect(`sha256:${stagedDigests[0]}`).toBe(succeeded.value.version.digest);
     assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('refuses Server, Workspace, Promotion, and Light App Supply writes on unconverted or mixed roots before admission, file staging, or head creation (P1, S2 §§4.6,5.4)', async () => {
+    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const tokenId = allocateEntityId('tok');
+    const lightAppCaller: AdmittedOperationContext = {
+      kind: 'public',
+      modelRole: null,
+      authentication: { credentialKind: 'token', credentialId: tokenId },
+      actor: { kind: 'token', userId: ownerId, tokenScope: 'server-admin', tokenId },
+      actorRef: { kind: 'user', id: ownerId },
+      caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
+      scope: { kind: 'workspace', workspaceId },
+    };
+    const defOps = createDefinitionOperations(dataRoot);
+    const p1LightAppDefinition = {
+      format: 'openkit.light-app' as const,
+      schemaVersion: 1 as const,
+      title: 'P1 Notes',
+      purpose: 'P1 root-authority Light App definition.',
+      references: [],
+      collections: [
+        {
+          name: 'notes',
+          type: 'base' as const,
+          description: 'Notes.',
+          fields: [{ name: 'title', type: 'text' as const, required: true, description: 'Title.' }],
+          indexes: [],
+        },
+      ],
+    };
+    const serverJsoncPath = legacyMixedServerConfigPath(dataRoot);
+    const bootJsoncPath = bootConfigPath(dataRoot);
+    const wsCatalogDir = join(dataRoot, 'workspaces', workspaceId, 'catalog');
+
+    const countRows = (db: Database.Database, sql: string, ...params: unknown[]): number =>
+      (db.prepare(sql).get(...params) as { readonly count: number }).count;
+
+    // 1) Unconverted predecessor root: config/server.jsonc present, zero config_heads rows.
+    mkdirSync(join(dataRoot, 'config'), { recursive: true });
+    writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
+
+    const serverReqId = randomUUID();
+    await expect(
+      createServerMcpOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          requestId: serverReqId,
+          expectedRevision: 0,
+          id: 'p1-server-mcp',
+          displayName: 'P1 Server MCP',
+          allowedTools: ['read_item'],
+          declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+        },
+      })
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+
+    const skillReqId = randomUUID();
+    await expect(
+      importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: skillReqId,
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'P1 Unconverted Skill',
+          id: 'p1-skill',
+        },
+        tree: skillTree('p1-skill', 'must not stage on unconverted root'),
+      })
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+
+    const lightAppReqId = randomUUID();
+    await expect(
+      defOps['catalog.light-app-import'](
+        {
+          workspaceId,
+          requestId: lightAppReqId,
+          entryId: 'p1-notes',
+          expectedRevision: 0,
+          selectDefault: true,
+          displayName: 'P1 Notes',
+          definition: p1LightAppDefinition,
+        },
+        lightAppCaller
+      )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'unconverted_root_requires_stopped_conversion',
+    });
+
+    // Zero residual heads, admissions, completions, receipts, or staged files across both scopes.
+    expect(countRows(fixture.core, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(countRows(fixture.workspace, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(
+      countRows(
+        fixture.core,
+        'SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?',
+        serverReqId
+      )
+    ).toBe(0);
+    expect(
+      countRows(
+        fixture.workspace,
+        'SELECT COUNT(*) AS count FROM audit_events WHERE request_id IN (?, ?)',
+        skillReqId,
+        lightAppReqId
+      )
+    ).toBe(0);
+    expect(
+      countRows(
+        fixture.core,
+        'SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?',
+        serverReqId
+      )
+    ).toBe(0);
+    expect(
+      countRows(
+        fixture.workspace,
+        'SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id IN (?, ?)',
+        skillReqId,
+        lightAppReqId
+      )
+    ).toBe(0);
+    expect(existsSync(wsCatalogDir)).toBe(false);
+
+    // 2) Mixed-root boundary with config/boot.jsonc beside config/server.jsonc refuses with 409 unconverted_mixed_root.
+    writeFileSync(bootJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
+    await expect(
+      createServerMcpOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          id: 'p1-mixed-server-mcp',
+          displayName: 'P1 Mixed Server MCP',
+          allowedTools: ['read_item'],
+          declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+        },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    await expect(
+      importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'P1 Mixed Skill',
+          id: 'p1-mixed-skill',
+        },
+        tree: skillTree('p1-mixed-skill', 'must not stage on mixed root'),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    expect(countRows(fixture.core, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(countRows(fixture.workspace, 'SELECT COUNT(*) AS count FROM config_heads')).toBe(0);
+    expect(existsSync(wsCatalogDir)).toBe(false);
+
+    // 3) Ordinary fresh S2 root (config/server.jsonc absent): Server, Workspace, Candidate submit,
+    //    and Light App writes succeed and survive restart cleanly.
+    rmSync(serverJsoncPath);
+    rmSync(bootJsoncPath);
+
+    const serverOk = await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: serverReqId,
+        expectedRevision: 0,
+        id: 'p1-server-mcp',
+        displayName: 'P1 Server MCP',
+        allowedTools: ['read_item'],
+        declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+      },
+    });
+    expect(serverOk.value.revision).toBe(1);
+
+    const skillOk = await importSkillOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      publicInput: {
+        workspaceId,
+        requestId: skillReqId,
+        expectedRevision: 0,
+        activate: true,
+        displayName: 'P1 Fresh Skill',
+        id: 'p1-skill',
+      },
+      tree: skillTree('p1-skill', 'v1 fresh body'),
+    });
+    expect(skillOk.value.revision).toBe(1);
+
+    const lightAppOk = await defOps['catalog.light-app-import'](
+      {
+        workspaceId,
+        requestId: lightAppReqId,
+        entryId: 'p1-notes',
+        expectedRevision: 1,
+        selectDefault: true,
+        displayName: 'P1 Notes',
+        definition: p1LightAppDefinition,
+      },
+      lightAppCaller
+    );
+    expect(lightAppOk.revision).toBe(2);
+
+    const submittedCand = await submitSkillCandidateOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        skillId: 'p1-skill',
+        baseDigest: skillOk.value.version.digest,
+        summary: 'Candidate for promotion root-authority check',
+      },
+      producer: { kind: 'user', id: ownerId },
+      uploadedSourceId: randomUUID(),
+      evidenceRefs: ['ev:p1-promote'],
+      tree: skillTree('p1-skill', 'v2 candidate body'),
+    });
+    expect(submittedCand.value.revision).toBe(3);
+
+    // Restart boundary: close direct test handles before draining the Storage Worker cleanly,
+    // then verify the fresh S2 root boots cleanly and reads persisted Server + Workspace Supply.
+    fixture.workspace.close();
+    fixture.core.close();
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    expect(loadBootConfig({ dataRoot, env: {}, explicitMode: 'local' }).launchView.mode).toBe(
+      'local'
+    );
+    const srvAfterRestart = await readServerCatalogOffMain(dataRoot, adminCaller);
+    expect(srvAfterRestart.revision).toBe(1);
+    const wsAfterRestart = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(wsAfterRestart.revision).toBe(3);
+    const appAfterRestart = await defOps['catalog.light-app-read'](
+      { workspaceId, entryId: 'p1-notes' },
+      lightAppCaller
+    );
+    expect(appAfterRestart.revision).toBe(3);
+
+    // 4) Re-introducing config/server.jsonc beside persisted supply.catalog/default heads (no boot.jsonc)
+    //    prevents startup and new writes, including promotion.
+    writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
+    expect(await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot)).toBe(true);
+    expect(() => loadBootConfig({ dataRoot, env: {}, explicitMode: 'local' })).toThrow(
+      /unconverted mixed/i
+    );
+
+    const promoteReqId = randomUUID();
+    await expect(
+      decideSkillCandidateOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: promoteReqId,
+          expectedRevision: 3,
+          candidateId: submittedCand.value.candidate.id,
+          decision: 'promoted',
+          expectedCurrentDigest: skillOk.value.version.digest,
+        },
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    const wsRead = new Database(
+      workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
+      { readonly: true }
+    );
+    try {
+      expect(
+        countRows(
+          wsRead,
+          'SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?',
+          promoteReqId
+        )
+      ).toBe(0);
+    } finally {
+      wsRead.close();
+    }
+
+    // A-PRT-105. The completed requests still identify their original results under current authority.
+    const replayEvidence = (path: string, owner: ResourceCatalogOwner, requestId: string) => {
+      const db = new Database(path, { readonly: true });
+      try {
+        const head = readSupplyCatalogHeadStateInTx(sqlHandle(db), owner);
+        expect(head.revisionId).not.toBeNull();
+        const audits = countRows(
+          db,
+          'SELECT COUNT(*) AS count FROM audit_events WHERE request_id = ?',
+          requestId
+        );
+        const receipts = countRows(
+          db,
+          'SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?',
+          requestId
+        );
+        expect(audits).toBeGreaterThan(0);
+        expect(receipts).toBe(1);
+        return {
+          head,
+          audits,
+          receipts,
+          payloads: db
+            .prepare(
+              'SELECT entry_id, digest, content_state FROM supply_payload_state ORDER BY entry_id, digest'
+            )
+            .all(),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const serverEvidence = () =>
+      replayEvidence(coreDbPath(dataRoot), { kind: 'server' }, serverReqId);
+    const appEvidence = () =>
+      replayEvidence(
+        workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
+        { kind: 'workspace', workspaceId },
+        lightAppReqId
+      );
+    const beforeServerReplay = serverEvidence();
+    const beforeAppReplay = appEvidence();
+    await expect(
+      createServerMcpOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          requestId: serverReqId,
+          expectedRevision: 0,
+          id: 'p1-server-mcp',
+          displayName: 'P1 Server MCP',
+          allowedTools: ['read_item'],
+          declaration: { kind: 'http', endpoint: 'https://p1.example.com/mcp', headers: {} },
+        },
+      })
+    ).resolves.toStrictEqual({ replayed: true, value: serverOk.value });
+    await expect(
+      defOps['catalog.light-app-import'](
+        {
+          workspaceId,
+          requestId: lightAppReqId,
+          entryId: 'p1-notes',
+          expectedRevision: 1,
+          selectDefault: true,
+          displayName: 'P1 Notes',
+          definition: p1LightAppDefinition,
+        },
+        lightAppCaller
+      )
+    ).resolves.toStrictEqual(lightAppOk);
+    expect(serverEvidence()).toStrictEqual(beforeServerReplay);
+    expect(appEvidence()).toStrictEqual(beforeAppReplay);
   });
 });

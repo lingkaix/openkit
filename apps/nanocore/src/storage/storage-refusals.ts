@@ -525,6 +525,18 @@ export const APPROVED_STORAGE_REFUSALS = {
     message: 'Worker inference is still settling.',
   },
 
+  // Configuration root authority
+  unconverted_mixed_root: {
+    status: 409,
+    message:
+      'Refusing S2 configuration write: unconverted mixed legacy config/server.jsonc coexists with S2 Boot or SQLite configuration authority.',
+  },
+  unconverted_root_requires_stopped_conversion: {
+    status: 409,
+    message:
+      'Refusing S2 configuration write on an unconverted Data Root carrying config/server.jsonc. Complete stopped conversion first.',
+  },
+
   // Supply
   catalog_conflict: {
     status: 409,

@@ -97,11 +97,8 @@ export function createDefinitionOperations(dataRoot: string) {
         { signal: context.signal }
       ),
     'catalog.light-app-import': async (input, context) => {
-      const { entryId, digest } = await write(ops.import, input, context);
-      const { revision, versions } = await read(
-        { workspaceId: input.workspaceId, entryId },
-        context
-      );
+      const { entryId, revision, digest } = await write(ops.import, input, context);
+      const { versions } = await read({ workspaceId: input.workspaceId, entryId }, context);
       const version = versions.find((v) => v.digest === digest);
       if (!version)
         throw new OperationError(
@@ -112,8 +109,8 @@ export function createDefinitionOperations(dataRoot: string) {
       return { revision, version };
     },
     'catalog.light-app-history-import': async (input, context) => {
-      const { entryId } = await write(ops.history, input, context);
-      const { revision, entry } = await read({ workspaceId: input.workspaceId, entryId }, context);
+      const { entryId, revision } = await write(ops.history, input, context);
+      const { entry } = await read({ workspaceId: input.workspaceId, entryId }, context);
       return { revision, entry };
     },
     'catalog.light-app-select': async (input, context) => ({
