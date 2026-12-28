@@ -16,6 +16,14 @@ import {
   VaultInventory,
 } from './vault-choices';
 
+const VERSION_CHANGED = 'The credential changed. Review the current version.';
+
+function isVersionConflict(error: unknown) {
+  return (
+    error instanceof ApiCallError && error.status === 409 && error.code === 'vault_version_conflict'
+  );
+}
+
 /** Preserve only the HTTP status and fixed safe diagnostic, never backend or submitted material. */
 function safeFailure(error: unknown) {
   return new ApiCallError(
@@ -30,7 +38,10 @@ export function ServerVaultSecretsPanel() {
   const { failed: disconnected } = useConnection();
   const [material, setMaterial] = useState('');
   const hold = useRef<string | null>(null);
-  const [rotating, setRotating] = useState<string | null>(null);
+  const [rotating, setRotating] = useState<{
+    referenceId: string;
+    expectedVersion: number;
+  } | null>(null);
   const [agentId, setAgentId] = useState('');
   const [capabilityId, setCapabilityId] = useState<'' | 'mcp.list-tools' | 'mcp.call-tool'>('');
   const [expiresAt, setExpiresAt] = useState('');
@@ -113,21 +124,25 @@ export function ServerVaultSecretsPanel() {
   const mutation = useMutation({
     mutationKey: ['vault-admin-secret', 'server-mcp'],
     retry: false,
-    mutationFn: async (input: {
-      action: 'save' | 'revoke' | 'grant' | 'narrow' | 'revoke-grant';
-      id?: string;
-      constraints?: typeof constraints;
-    }) => {
+    mutationFn: async (
+      input:
+        | { action: 'save'; replacement: typeof rotating }
+        | {
+            action: 'revoke' | 'grant' | 'narrow' | 'revoke-grant';
+            id: string;
+            constraints?: typeof constraints;
+          }
+    ) => {
       const secret = hold.current;
       hold.current = null;
       try {
         const requestId = crypto.randomUUID();
         if (input.action === 'save') {
           if (!secret) throw new Error('Secret input is required.');
-          if (input.id)
+          if (input.replacement)
             await client.operations['vault.server-mcp-secret-rotate']({
               requestId,
-              referenceId: input.id,
+              ...input.replacement,
               material: secret,
             });
           else
@@ -138,31 +153,42 @@ export function ServerVaultSecretsPanel() {
         } else if (input.action === 'revoke')
           await client.operations['vault.server-mcp-secret-revoke']({
             requestId,
-            referenceId: input.id!,
+            referenceId: input.id,
           });
         else if (input.action === 'grant')
           await client.operations['vault.server-mcp-grant-create']({
             requestId,
-            referenceId: input.id!,
+            referenceId: input.id,
             ...input.constraints,
           });
         else if (input.action === 'narrow')
           await client.operations['vault.server-mcp-grant-narrow']({
             requestId,
-            grantId: input.id!,
+            grantId: input.id,
             constraints: input.constraints ?? {},
           });
         else
           await client.operations['vault.server-mcp-grant-revoke']({
             requestId,
-            grantId: input.id!,
+            grantId: input.id,
           });
         // Responses are discarded; only a whitelisted fresh inventory may enter TanStack caches.
       } catch (error) {
+        if (input.action === 'save' && input.replacement && isVersionConflict(error)) {
+          throw new ApiCallError(409, VERSION_CHANGED, {
+            code: 'vault_version_conflict',
+          });
+        }
         throw safeFailure(error);
       }
     },
     onMutate: () => setNotice(null),
+    onError: async (error) => {
+      if (isVersionConflict(error)) {
+        setRotating(null);
+        await inventory.refetch();
+      }
+    },
     onSuccess: async (_, input) => {
       setRotating(null);
       setNotice(
@@ -201,14 +227,19 @@ export function ServerVaultSecretsPanel() {
     redactSecretShapedText(expiresAt) || 'No new expiry',
   ].join(' · ');
   const choices = referenceChoices(inventory.data?.references ?? []);
-  const current = choices.find((choice) => choice.id === rotating);
+  const current = choices.find((choice) => choice.id === rotating?.referenceId);
+  const changed =
+    rotating !== null &&
+    inventory.data?.references.find((item) => item.referenceId === rotating.referenceId)
+      ?.currentVersion !== rotating.expectedVersion;
   const count =
     inventory.data?.grants.filter(
-      (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating
+      (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating?.referenceId
     ).length ?? 0;
   const busy = inventory.isFetching || mutation.isPending;
-  const disabled =
-    !inventory.isFetchedAfterMount || busy || disconnected || inventory.isError || mutation.isError;
+  const conflict = isVersionConflict(mutation.error);
+  const failed = inventory.isError || (mutation.isError && !conflict);
+  const disabled = !inventory.isFetchedAfterMount || busy || disconnected || failed;
   /** Refresh never repeats a material or grant mutation. */
   function refresh() {
     hold.current = null;
@@ -240,8 +271,10 @@ export function ServerVaultSecretsPanel() {
         does not configure delivery.
       </p>
       {inventory.isLoading ? <Skeleton lines={3} /> : null}
-      {inventory.isError || mutation.isError ? (
+      {failed ? (
         <InlineAlert message="Shared MCP Vault request failed. Refresh inventory before another action." />
+      ) : conflict || changed ? (
+        <InlineAlert message={VERSION_CHANGED} />
       ) : null}
       {notice ? <p role="status">{notice}</p> : null}
       <Button variant="secondary" isDisabled={busy} onPress={refresh}>
@@ -267,13 +300,17 @@ export function ServerVaultSecretsPanel() {
             key={JSON.stringify([rotating, current?.label, inventory.dataUpdatedAt])}
             label={rotating ? 'Save replacement' : 'Add shared MCP secret'}
             disabled={
-              disabled || !material || material.length > 65536 || (rotating !== null && !current)
+              disabled ||
+              !material ||
+              material.length > 65536 ||
+              changed ||
+              (rotating !== null && !current)
             }
             onConfirm={() => {
-              if (disabled || !material || (rotating && !current)) return;
+              if (disabled || !material || changed || (rotating && !current)) return;
               hold.current = material;
               setMaterial('');
-              mutation.mutate({ action: 'save', ...(rotating ? { id: rotating } : {}) });
+              mutation.mutate({ action: 'save', replacement: rotating });
             }}
           >
             {rotating ? (
@@ -339,8 +376,11 @@ export function ServerVaultSecretsPanel() {
               restrictions={restrictions}
               restricting={Object.keys(constraints).length > 0}
               onRotate={(id) => {
+                const selected = inventory.data?.references.find((item) => item.referenceId === id);
+                if (!selected) return;
+                mutation.reset();
                 setMaterial('');
-                setRotating(id);
+                setRotating({ referenceId: id, expectedVersion: selected.currentVersion });
               }}
               onRevoke={(id) => mutation.mutate({ action: 'revoke', id })}
               onGrant={(id) => changeGrant('grant', id)}
