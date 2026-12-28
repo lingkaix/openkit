@@ -39,9 +39,6 @@ import { verifyTranscriptRecord } from './worker-transcript-evidence.js';
 
 type StoredPayload = Parameters<typeof readPayload>[0];
 
-/** Tables whose rows name the package that a Worker started with. */
-const NAMES_PACKAGE = ['workspace_materialization_records', 'capability_calls'] as const;
-
 /** The packages that Workers started with, without secrets. */
 const packagesOf = (copy: WorkspaceCopy) =>
   listExportableAgentEnvironmentPackageSnapshotsInWorker({
@@ -88,11 +85,46 @@ const workers: WorkspaceRecords = {
 
     const packages = await packagesOf(copy);
     const known = new Set(packages.map(({ snapshotId }) => snapshotId));
-    for (const table of NAMES_PACKAGE)
-      for (const { id } of copy.tx.all<{ readonly id: string }>(
-        `SELECT DISTINCT package_snapshot_id AS id FROM ${table} WHERE package_snapshot_id IS NOT NULL`
-      ))
-        named.add(id);
+    for (const { id } of copy.tx.all<{ readonly id: string }>(
+      `SELECT DISTINCT package_snapshot_id AS id
+       FROM workspace_materialization_records
+       WHERE package_snapshot_id IS NOT NULL`
+    ))
+      named.add(id);
+    // Carried post-backup capability_calls survive restore (`restoreGatewayHistoryInTx`) even
+    // though their rolled-back Worker launches and AEP snapshot files are not part of this copy.
+    // Keep requiring the package file for every capability call belonging to a Turn/launch in this
+    // copy so corrupted copies remain refused.
+    for (const { id } of copy.tx.all<{ readonly id: string }>(
+      `SELECT DISTINCT c.package_snapshot_id AS id
+       FROM capability_calls c
+       WHERE c.package_snapshot_id IS NOT NULL
+         AND (
+           (c.turn_id IS NULL AND (
+             c.launch_id IS NULL
+             OR EXISTS (
+               SELECT 1 FROM worker_turn_checkpoints w
+               WHERE w.worker_session_id = c.launch_id
+             )
+           ))
+           OR (
+             c.turn_id IS NOT NULL
+             AND EXISTS (SELECT 1 FROM control_turns t WHERE t.id = c.turn_id)
+             AND (
+               c.launch_id IS NULL
+               OR EXISTS (
+                 SELECT 1 FROM worker_turn_checkpoints w
+                 WHERE w.worker_session_id = c.launch_id
+               )
+               OR NOT EXISTS (
+                 SELECT 1 FROM worker_turn_checkpoints w
+                 WHERE w.turn_id = c.turn_id
+               )
+             )
+           )
+         )`
+    ))
+      named.add(id);
     for (const id of named)
       if (!known.has(id)) throw new WorkspaceCopyFileError(`The package ${id} is missing.`);
     const launches = new Set(packages.map(({ launchId }) => launchId));
