@@ -149,38 +149,24 @@ export async function startModelProvider(
 
 export type ModelProvider = Awaited<ReturnType<typeof startModelProvider>>;
 
-/**
- * Makes the shipped default logical model use this provider, through the authored configuration of a stopped Core.
- *
- * @param credential Authored provider fields that name a credential, when the case needs one.
- */
-export async function useModelProvider(
-  dataRoot: string,
-  provider: ModelProvider,
-  credential: Readonly<Record<string, unknown>> = {}
-): Promise<void> {
-  await writeFile(
-    join(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'),
-    JSON.stringify({
-      schemaVersion: 1,
-      id: 'provider_stand_in',
-      displayName: 'Stand-in model provider',
-      kind: 'local',
-      baseUrl: provider.baseUrl,
-      models: ['stand-in-model'],
-      defaultModel: 'stand-in-model',
-      modelMetadata: { 'stand-in-model': { limit: { context: 200_000 }, tool_call: true } },
-      readiness: { status: 'ready' },
-      ...credential,
-    })
-  );
-  const path = join(dataRoot, 'config', 'gateway.jsonc');
-  const gateway = JSON.parse(await readFile(path, 'utf8')) as {
-    defaultLogicalModelId?: string;
-    logicalModels: { id: string }[];
+export function standInProviderFields(provider: ModelProvider) {
+  return {
+    id: 'provider_stand_in',
+    displayName: 'Stand-in model provider',
+    kind: 'local',
+    baseUrl: provider.baseUrl,
+    models: ['stand-in-model'],
+    defaultModel: 'stand-in-model',
+    modelMetadata: { 'stand-in-model': { limit: { context: 200_000 }, tool_call: true } },
   };
+}
+
+export function withStandInRoutes(gateway: {
+  defaultLogicalModelId?: string;
+  logicalModels: { id: string }[];
+}) {
   const targetModelId = gateway.defaultLogicalModelId ?? 'core';
-  gateway.logicalModels = gateway.logicalModels.map((model) =>
+  const logicalModels = gateway.logicalModels.map((model) =>
     model.id === targetModelId || model.id === 'smart'
       ? {
           ...model,
@@ -195,6 +181,30 @@ export async function useModelProvider(
         }
       : model
   );
+  return { ...gateway, logicalModels };
+}
+
+/**
+ * Makes the shipped default logical model use this provider, through the authored configuration of a stopped Core.
+ *
+ * @param credential Authored provider fields that name a credential, when the case needs one.
+ */
+export async function useModelProvider(
+  dataRoot: string,
+  provider: ModelProvider,
+  credential: Readonly<Record<string, unknown>> = {}
+): Promise<void> {
+  await writeFile(
+    join(dataRoot, 'config', 'providers', 'stand-in.provider.jsonc'),
+    JSON.stringify({
+      schemaVersion: 1,
+      ...standInProviderFields(provider),
+      readiness: { status: 'ready' },
+      ...credential,
+    })
+  );
+  const path = join(dataRoot, 'config', 'gateway.jsonc');
+  const gateway = withStandInRoutes(JSON.parse(await readFile(path, 'utf8')));
   await writeFile(path, JSON.stringify(gateway));
 }
 
