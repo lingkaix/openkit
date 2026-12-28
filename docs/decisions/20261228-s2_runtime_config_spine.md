@@ -43,6 +43,7 @@ A-2. Shared Drizzle migration journal numbering (`apps/nanocore/drizzle/{core,wo
 
 ## Effects
 
+- `docs/core/retained-format-register.json` — The entries in `configurationRevisions`, `supplyVersions` and `providerSubscriptionAccounts` identify the readers for configuration heads and revisions, Turn references, Supply and subscription observations at Core 0015, Workspace 0014 and User 0010.
 - **Normative Core clauses:** `docs/core/storage.md` (`A-STO-43`) updated to narrow the file-head exception to read-only `config/boot.jsonc`.
 - **Schemas and API contracts:** `packages/config-schema/src/{boot,config-kinds,config-bundle,index}.ts`, `packages/app-api-schemas/src/{config-operations,index}.ts`.
 - **Relational storage schemas:** `apps/nanocore/src/storage/schema/{config-spine,supply-catalog,provider-subscriptions,turn-config-refs}.ts`.
