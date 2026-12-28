@@ -133,11 +133,17 @@ export function sameSubscriptionAccountPair(
 }
 
 /**
- * Says why the Gateway cannot use an account, from its record and from what a use of each secret would
- * get, or null when it can.
+ * Says why the Gateway cannot use an account, from its operational observation and from what a use
+ * of each active Vault secret would get, or null when it can.
+ *
+ * The live `(provider_id, slot_id)` pair on `vault_references` alone selects the credential
+ * (S2 §4.7); a missing observation row never grants access and a conflicting pair fails closed.
  */
 export function classifyProviderSubscriptionAccountPair(
-  record: ProviderSubscriptionAccountRecord | null,
+  record: Pick<
+    ProviderSubscriptionAccountRecord,
+    'subscriptionProviderId' | 'accountSlotId'
+  > | null,
   known: ReadonlyMap<string, KnownServerSecret>,
   pair: ProviderSubscriptionAccountPair
 ):
@@ -146,21 +152,23 @@ export function classifyProviderSubscriptionAccountPair(
   | 'subscription_account_logged_out'
   | 'subscription_account_integrity_unavailable'
   | 'subscription_vault_unavailable' {
-  const bound = record?.vaultReferenceId;
-  const isContradicted = [...known.values()].some(
-    ({ referenceId, account }) =>
-      referenceId !== bound && sameSubscriptionAccountPair(account, pair)
+  const matches = [...known.values()].filter(({ account }) =>
+    sameSubscriptionAccountPair(account, pair)
   );
-  if (isContradicted) return 'subscription_account_integrity_unavailable';
-  if (!record) return 'subscription_account_absent';
-  if (!bound) return 'subscription_account_logged_out';
-  const secret = known.get(bound);
-  return secret?.refusal === null && sameSubscriptionAccountPair(secret.account, pair)
-    ? null
-    : 'subscription_account_integrity_unavailable';
+  if (matches.length > 1) return 'subscription_account_integrity_unavailable';
+  if (!record) {
+    return matches.length > 0
+      ? 'subscription_account_integrity_unavailable'
+      : 'subscription_account_absent';
+  }
+  if (matches.length === 0) return 'subscription_account_logged_out';
+  return matches[0]?.refusal === null ? null : 'subscription_account_integrity_unavailable';
 }
 
-/** Reads one strict durable account record from disk or returns null for clean absence. */
+/**
+ * Legacy v1 `account.json` reader retained strictly for stopped one-time a1 conversion.
+ * Live runtime and whole-deployment restore read C SQLite `provider_subscription_accounts` instead.
+ */
 export function readProviderSubscriptionAccountRecordFromDisk(
   dataRoot: string,
   pair: ProviderSubscriptionAccountPair

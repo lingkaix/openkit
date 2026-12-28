@@ -50,11 +50,11 @@ export function restoreReview(root: string | undefined, runtime: RuntimeConfigMa
       const accounts: Status['accounts'] = [];
       const store = new SubscriptionAccountStore(dataRoot);
       for (const id of SubscriptionProviderIdSchema.options) {
-        for (const account of await store.readAll(id))
+        for (const view of await store.readAllWithBindings(id))
           accounts.push({
             subscriptionProviderId: id,
-            accountSlotId: account.accountSlotId,
-            referenceId: account.vaultReferenceId ?? null,
+            accountSlotId: view.record.accountSlotId,
+            referenceId: view.activeVaultReferenceId,
           });
       }
       const places = new Map<string, Status['places'][number]>();

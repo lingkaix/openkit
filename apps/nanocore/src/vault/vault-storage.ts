@@ -17,6 +17,10 @@ import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '..
 import type { Actor } from '../auth/identity.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { readThreadRow } from '../history/history-records.js';
+import {
+  readSubscriptionAccountObservationInTx,
+  upsertSubscriptionAccountObservationInTx,
+} from '../llm/provider-subscription-sql.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   readWorkerHolderEndProofsOffMain,
@@ -196,6 +200,21 @@ const ReferenceListInputSchema = VaultOwnerTargetSchema.extend({
   onlyLogin: z.boolean().optional(),
 }).strict();
 
+const SubscriptionObservationUpdateSchema = z
+  .object({
+    pair: SubscriptionPairSchema,
+    status: z.enum(['logged_out', 'pending', 'logged_in', 'unavailable', 'error']),
+    nowIso: z.string().min(1),
+    accountLabel: z.string().min(1).nullable().optional(),
+    planLabel: z.string().min(1).nullable().optional(),
+    message: z.string().min(1).nullable().optional(),
+  })
+  .strict();
+
+export type SubscriptionObservationUpdateInput = z.infer<
+  typeof SubscriptionObservationUpdateSchema
+>;
+
 const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
   actor: ActorRefSchema,
   referenceId: z.string().min(1),
@@ -208,6 +227,7 @@ const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
   destinations: z.array(z.string().min(1)).nullable().optional(),
   expiresAt: z.string().min(1).nullable().optional(),
   login: HarnessLoginMetadataSchema.optional(),
+  subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
@@ -250,6 +270,7 @@ const ReferenceAdvanceInputSchema = VaultOwnerTargetSchema.extend({
   peopleMaySee: z.boolean().optional(),
   destinations: z.array(z.string().min(1)).nullable().optional(),
   expiresAt: z.string().min(1).nullable().optional(),
+  subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
@@ -268,6 +289,7 @@ const ReferenceEditInputSchema = VaultOwnerTargetSchema.extend({
 
 const ReferenceRevokeInputSchema = VaultOwnerTargetSchema.extend({
   providerSubscriptionAccount: SubscriptionPairSchema.optional(),
+  subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
   actor: ActorRefSchema,
   referenceId: z.string().min(1),
   now: z.string().min(1).optional(),
@@ -2495,8 +2517,23 @@ export interface VaultStoredItem {
 function setSubscription(
   tx: StorageWriteTx,
   referenceId: string,
-  pair: NonNullable<VaultStoredItem['pair']>
+  pair: NonNullable<VaultStoredItem['pair']>,
+  requireUniqueActive = true
 ) {
+  if (requireUniqueActive) {
+    const competing = tx.get<{ readonly reference_id: string }>(
+      `SELECT reference_id FROM vault_references
+       WHERE status <> 'revoked'
+         AND subscription_provider_id = ?
+         AND subscription_account_slot_id = ?
+         AND reference_id <> ?
+       LIMIT 1`,
+      pair.subscriptionProviderId,
+      pair.accountSlotId,
+      referenceId
+    );
+    if (competing) refuse('vault_reference_conflict', 'subscription-account-binding-conflict');
+  }
   const result = tx.run(
     `UPDATE vault_references SET subscription_provider_id=?, subscription_account_slot_id=?
           WHERE reference_id=? AND (subscription_provider_id IS NULL OR
@@ -2508,6 +2545,45 @@ function setSubscription(
     pair.accountSlotId
   );
   if (result.changes !== 1) refuse('invalid_request', 'subscription-account-mismatch', 'validate');
+}
+
+function applySubscriptionObservationInTx(
+  ctx: StorageWriteContext,
+  secretKind: string,
+  boundPair: VaultStoredItem['pair'],
+  observation: SubscriptionObservationUpdateInput
+) {
+  if (ctx.scope !== 'core' || secretKind !== 'provider-subscription-oauth') {
+    refuse('invalid_request', 'subscription-account-reference', 'validate');
+  }
+  if (
+    boundPair &&
+    (boundPair.subscriptionProviderId !== observation.pair.subscriptionProviderId ||
+      boundPair.accountSlotId !== observation.pair.accountSlotId)
+  ) {
+    refuse('invalid_request', 'subscription-account-mismatch', 'validate');
+  }
+  const sql = {
+    get: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+      ctx.tx.get<T>(query, ...params),
+    all: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+      ctx.tx.all<T>(query, ...params),
+    run: (query: string, ...params: unknown[]) => ({
+      changes: ctx.tx.run(query, ...params).changes,
+    }),
+  };
+  const existing = readSubscriptionAccountObservationInTx(sql, observation.pair);
+  if (!existing) {
+    refuse('invalid_request', 'subscription-account-missing', 'validate');
+  }
+  upsertSubscriptionAccountObservationInTx(sql, {
+    pair: observation.pair,
+    nowIso: observation.nowIso,
+    status: observation.status,
+    accountLabel: observation.accountLabel ?? null,
+    planLabel: observation.planLabel ?? null,
+    message: observation.message ?? null,
+  });
 }
 
 function putMaterial(
@@ -2960,6 +3036,14 @@ const vaultOperations = {
         payload.creation ? JSON.stringify(payload.creation) : null
       );
       putMaterial(ctx.tx, payload.referenceId, 1, payload.sealed, timestamp);
+      if (payload.subscriptionObservation) {
+        applySubscriptionObservationInTx(
+          ctx,
+          payload.secretKind,
+          payload.sealed.providerSubscriptionAccount,
+          payload.subscriptionObservation
+        );
+      }
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
       }
@@ -3139,6 +3223,14 @@ const vaultOperations = {
         );
       }
       putMaterial(ctx.tx, payload.referenceId, payload.currentVersion, payload.sealed, timestamp);
+      if (payload.subscriptionObservation) {
+        applySubscriptionObservationInTx(
+          ctx,
+          reference.secretKind,
+          payload.sealed.providerSubscriptionAccount,
+          payload.subscriptionObservation
+        );
+      }
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
       }
@@ -3297,7 +3389,7 @@ const vaultOperations = {
       if (payload.providerSubscriptionAccount) {
         if (ctx.scope !== 'core' || reference.secretKind !== 'provider-subscription-oauth')
           refuse('invalid_request', 'subscription-account-reference', 'validate');
-        setSubscription(ctx.tx, payload.referenceId, payload.providerSubscriptionAccount);
+        setSubscription(ctx.tx, payload.referenceId, payload.providerSubscriptionAccount, false);
       }
       const timestamp = payload.now ?? new Date().toISOString();
       const writer = vaultCredentialWriterOf(reference);
@@ -3357,6 +3449,14 @@ const vaultOperations = {
         for (const grantId of revokedGrantIds) {
           cascadeGrantRevocationInTx(ctx.tx, grantId, nowDate);
         }
+      }
+      if (payload.subscriptionObservation) {
+        applySubscriptionObservationInTx(
+          ctx,
+          reference.secretKind,
+          payload.providerSubscriptionAccount,
+          payload.subscriptionObservation
+        );
       }
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
@@ -5925,7 +6025,10 @@ export async function runReferenceCommand(
 
 export async function createVaultReferenceOffMain(
   dataRoot: string,
-  input: CreateVaultReferenceInput & { readonly audit?: PreparedAuditEvent | undefined }
+  input: CreateVaultReferenceInput & {
+    readonly subscriptionObservation?: SubscriptionObservationUpdateInput | undefined;
+    readonly audit?: PreparedAuditEvent | undefined;
+  }
 ): Promise<CreateVaultReferenceResult> {
   const target = await resolveVaultTarget(dataRoot, input, 'write');
   const { value } = await decidedWrite(
@@ -5947,6 +6050,9 @@ export async function createVaultReferenceOffMain(
           : {}),
         ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
         ...(input.login !== undefined ? { login: input.login } : {}),
+        ...(input.subscriptionObservation !== undefined
+          ? { subscriptionObservation: input.subscriptionObservation }
+          : {}),
         ...(input.now !== undefined
           ? { now: typeof input.now === 'function' ? input.now() : input.now }
           : {}),
@@ -6022,6 +6128,7 @@ export async function advanceVaultReferenceOffMain(
     readonly peopleMaySee?: boolean | undefined;
     readonly destinations?: readonly string[] | null | undefined;
     readonly expiresAt?: string | null | undefined;
+    readonly subscriptionObservation?: SubscriptionObservationUpdateInput | undefined;
     readonly audit?: PreparedAuditEvent | undefined;
     readonly onEndingDispatchFailed?: (() => void) | undefined;
   }
@@ -6059,6 +6166,9 @@ export async function advanceVaultReferenceOffMain(
                 ? { destinations: input.destinations === null ? null : [...input.destinations] }
                 : {}),
               ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+              ...(input.subscriptionObservation !== undefined
+                ? { subscriptionObservation: input.subscriptionObservation }
+                : {}),
               ...(nowStr !== undefined ? { now: nowStr } : {}),
               ...(input.audit !== undefined ? { audit: input.audit } : {}),
             }),
@@ -6211,6 +6321,7 @@ export async function revokeVaultReferenceOffMain(
   dataRoot: string,
   input: {
     readonly providerSubscriptionAccount?: StoredMaterial['providerSubscriptionAccount'];
+    readonly subscriptionObservation?: SubscriptionObservationUpdateInput | undefined;
     readonly actor?: ActorRef | undefined;
     readonly referenceId: string;
     readonly owner?: VaultOwnerScopeTarget | undefined;
@@ -6235,6 +6346,9 @@ export async function revokeVaultReferenceOffMain(
       : undefined;
   const request = {
     providerSubscriptionAccount: input.providerSubscriptionAccount,
+    ...(input.subscriptionObservation !== undefined
+      ? { subscriptionObservation: input.subscriptionObservation }
+      : {}),
     actor: changeActor(input),
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
