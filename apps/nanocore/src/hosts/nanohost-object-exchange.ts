@@ -340,6 +340,7 @@ export interface HostSandboxStartRequest extends HostSandboxAdmitRequest {
 /** Request to observe bridge readiness on an existing standing Sandbox incarnation object. */
 export interface HostSandboxBridgeOpenRequest {
   readonly incarnationId: string;
+  readonly targetId?: string | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -347,6 +348,7 @@ export interface HostSandboxBridgeOpenRequest {
 export interface HostSandboxBridgeCloseRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly targetId?: string | undefined;
   readonly originPhysicalEpoch?: string | undefined;
   readonly deleteObligationRegistered?: true | undefined;
   readonly alreadyWithdrawn?: true | undefined;
@@ -357,6 +359,7 @@ export interface HostSandboxBridgeCloseRequest {
 export interface HostSandboxStopRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly targetId?: string | undefined;
   readonly deleteRequestId: string;
   readonly originPhysicalEpoch: string;
   readonly operationLabel?: string | undefined;
@@ -369,6 +372,7 @@ export interface HostSandboxStopRequest {
 export interface HostSandboxRecoveryRequest {
   readonly incarnationId: string;
   readonly sandboxId: string;
+  readonly targetId?: string | undefined;
   readonly operation: 'bridge.close' | 'sandbox.delete';
   readonly originPhysicalEpoch: string;
   readonly deleteRequestId: string;
@@ -490,6 +494,8 @@ interface HostLeaseObservation {
 export interface CreateNanoHostObjectExchangeInput {
   readonly requireExchangeReadiness: (physicalConnection: object) => NanoHostExchangeReadiness;
   readonly readCurrentReadiness: () => NanoHostExchangeReadiness | null;
+  readonly readTargetReadiness?: (targetId: string) => NanoHostExchangeReadiness | null;
+  readonly listReadyTargets?: () => readonly NanoHostExchangeReadiness[];
   readonly readFallbackTargetId: () => string | null;
   readonly readHostLease?: (targetId: string) => HostLeaseObservation | undefined;
   readonly readNativeStorage: () => AdmittedNanoHostTransportStorage | undefined;
@@ -757,8 +763,12 @@ export interface NanoHostObjectExchange {
     predicate: (status: HostObjectStatus, record: StoredNanoHostDesiredObject) => boolean,
     signal?: AbortSignal
   ): Promise<HostObjectStatus>;
-  /** Waits until the current Host session completes its first accepted Sync before recovery reads Host-owned state (R5, 00:54Z/01:43Z). */
-  waitForSessionReady(signal?: AbortSignal): Promise<void>;
+  /** Waits until the requested target (or any live target when omitted) completes its first accepted Sync (R5, 00:54Z/01:43Z). */
+  waitForSessionReady(signal?: AbortSignal, targetId?: string): Promise<void>;
+  /** Tells whether `targetId`'s current live session has completed its first accepted Sync. */
+  isTargetSessionSyncReady(targetId: string): boolean;
+  /** Reads pressure tokens (`host:memory`, `host:disk`) observed in the latest Sync inventory for `targetId`. */
+  readTargetPressureTokens(targetId: string): readonly ('host:memory' | 'host:disk')[];
   /** Durably admits one image object (idempotent by objectId; persists build input blob; never waits). */
   admitImageObject(request: HostImageAdmitRequest): Promise<HostImageAdmitResult>;
   /** Reads durable status for one image object. */
@@ -847,7 +857,17 @@ export function createNanoHostObjectExchange(
       readonly untrackedObjects: readonly HostObjectStatus[];
     }
   >();
-  let lastAcceptedSyncSessionKey: string | null = null;
+  const lastAcceptedSyncSessionKeyByTarget = new Map<string, string>();
+  const lastPressureByTarget = new Map<string, readonly HostPressureReasonToken[]>();
+
+  function resolveReadinessForTarget(targetId?: string): NanoHostExchangeReadiness | null {
+    if (targetId !== undefined) {
+      if (deps.readTargetReadiness) return deps.readTargetReadiness(targetId);
+      const current = deps.readCurrentReadiness();
+      return current?.targetId === targetId ? current : null;
+    }
+    return deps.readCurrentReadiness();
+  }
 
   function notifyDesiredCommit(): void {
     for (const listener of [...commitListeners]) {
@@ -867,21 +887,34 @@ export function createNanoHostObjectExchange(
     return `${readiness.targetId}:${readiness.physicalEpoch}:${readiness.connectionGeneration}`;
   }
 
-  function isCurrentSessionSyncReady(): boolean {
-    if (lastAcceptedSyncSessionKey === null) return false;
-    const currentKey = sessionSyncKey(deps.readCurrentReadiness());
-    return currentKey !== null && currentKey === lastAcceptedSyncSessionKey;
+  function isTargetSessionSyncReady(targetId: string): boolean {
+    const currentKey = sessionSyncKey(resolveReadinessForTarget(targetId));
+    return currentKey !== null && lastAcceptedSyncSessionKeyByTarget.get(targetId) === currentKey;
+  }
+
+  function isAnySessionSyncReady(targetId?: string): boolean {
+    if (targetId !== undefined) return isTargetSessionSyncReady(targetId);
+    if (deps.listReadyTargets) {
+      return deps.listReadyTargets().some((live) => {
+        const key = sessionSyncKey(live);
+        return key !== null && lastAcceptedSyncSessionKeyByTarget.get(live.targetId) === key;
+      });
+    }
+    const current = deps.readCurrentReadiness();
+    return current !== null && isTargetSessionSyncReady(current.targetId);
   }
 
   function notifyAcceptedSyncReady(readiness: NanoHostExchangeReadiness): void {
-    lastAcceptedSyncSessionKey = sessionSyncKey(readiness);
+    const key = sessionSyncKey(readiness);
+    if (key !== null) {
+      lastAcceptedSyncSessionKeyByTarget.set(readiness.targetId, key);
+    }
     if (readyWaiters.size === 0) return;
     for (const resolve of [...readyWaiters]) resolve();
-    readyWaiters.clear();
   }
 
-  function waitForSessionReady(signal?: AbortSignal): Promise<void> {
-    if (isCurrentSessionSyncReady()) return Promise.resolve();
+  function waitForSessionReady(signal?: AbortSignal, targetId?: string): Promise<void> {
+    if (isAnySessionSyncReady(targetId)) return Promise.resolve();
     if (signal?.aborted) {
       return Promise.reject(
         signal.reason instanceof Error ? signal.reason : new Error('Wait for Host ready aborted.')
@@ -890,6 +923,8 @@ export function createNanoHostObjectExchange(
     return new Promise<void>((resolve, reject) => {
       let abortCleanup: Disposable | undefined;
       const onReady = () => {
+        if (!isAnySessionSyncReady(targetId)) return;
+        readyWaiters.delete(onReady);
         abortCleanup?.[Symbol.dispose]();
         resolve();
       };
@@ -906,7 +941,7 @@ export function createNanoHostObjectExchange(
         abortCleanup = addAbortListener(signal, onAbort);
         if (signal.aborted) return onAbort();
       }
-      if (isCurrentSessionSyncReady()) {
+      if (isAnySessionSyncReady(targetId)) {
         readyWaiters.delete(onReady);
         onReady();
       }
@@ -1007,7 +1042,7 @@ export function createNanoHostObjectExchange(
     readonly deliveryDeadlineUnixMs?: number | undefined;
     readonly signal?: AbortSignal | undefined;
   }): FrozenExchangeEntry {
-    const rawReadiness = deps.readCurrentReadiness();
+    const rawReadiness = resolveReadinessForTarget(input?.explicitTargetId);
     const readiness: NanoHostExchangeReadiness | null = rawReadiness
       ? Object.freeze({
           targetId: rawReadiness.targetId,
@@ -1079,7 +1114,8 @@ export function createNanoHostObjectExchange(
   > {
     const effectiveReadiness = options?.readinessFrozen
       ? (options.readiness ?? null)
-      : (options?.readiness ?? deps.readCurrentReadiness());
+      : (options?.readiness ??
+        resolveReadinessForTarget('targetId' in mutation ? mutation.targetId : undefined));
     if (
       'targetId' in mutation &&
       effectiveReadiness !== null &&
@@ -1325,7 +1361,7 @@ export function createNanoHostObjectExchange(
   } | null> {
     const census = lastCensusByTarget.get(targetId);
     if (!census) return null;
-    const current = deps.readCurrentReadiness();
+    const current = resolveReadinessForTarget(targetId);
     if (
       current &&
       current.targetId === targetId &&
@@ -1335,6 +1371,11 @@ export function createNanoHostObjectExchange(
       return null;
     }
     return structuredClone(census);
+  }
+
+  function readTargetPressureTokens(targetId: string): readonly HostPressureReasonToken[] {
+    if (!isTargetSessionSyncReady(targetId)) return [];
+    return lastPressureByTarget.get(targetId) ?? [];
   }
 
   function resolveTargetId(explicitTargetId?: string): string | null {
@@ -2117,6 +2158,15 @@ export function createNanoHostObjectExchange(
         'Host connection tenure changed before object exchange completed.'
       );
     }
+
+    const observedPressure = new Set<HostPressureReasonToken>();
+    for (const object of inventory.objects) {
+      if (object.phase !== 'queued') continue;
+      for (const token of extractHostPressureTokens(object.waitsFor)) {
+        observedPressure.add(token);
+      }
+    }
+    lastPressureByTarget.set(readiness.targetId, [...observedPressure]);
 
     notifyAcceptedSyncReady(readiness);
     return desired;
@@ -3237,7 +3287,7 @@ export function createNanoHostObjectExchange(
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
     const admitted = await admitSandboxObject(request);
-    const readiness = deps.readCurrentReadiness();
+    const readiness = resolveReadinessForTarget(admitted.targetId);
     const spec = request.spec;
     let lastQueuedPressure: HostPressureReasonToken[] = [];
 
@@ -3339,7 +3389,7 @@ export function createNanoHostObjectExchange(
     request: HostSandboxBridgeOpenRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
-    const readiness = deps.readCurrentReadiness();
+    const readiness = resolveReadinessForTarget(request.targetId);
     if (!readiness) {
       throw new NanoHostEffectNotEnqueuedError(
         'bridge.open',
@@ -3475,7 +3525,10 @@ export function createNanoHostObjectExchange(
           ? { originPhysicalEpoch: request.originPhysicalEpoch }
           : {}),
       });
-      const entry = freezeExchangeEntry({ signal: request.signal });
+      const entry = freezeExchangeEntry({
+        explicitTargetId: request.targetId,
+        signal: request.signal,
+      });
       const targetId = await verifyAlreadyWithdrawnIdleSandbox({
         entry,
         action: 'bridge-close',
@@ -3489,6 +3542,7 @@ export function createNanoHostObjectExchange(
     }
     const withdrawn = await withdrawSandboxObject({
       incarnationId: request.incarnationId,
+      ...(request.targetId !== undefined ? { targetId: request.targetId } : {}),
       stopMode: 'live',
       bridgeCloseObligationRegistered: true,
       ...(request.deleteObligationRegistered ? { deleteObligationRegistered: true } : {}),
@@ -3540,6 +3594,7 @@ export function createNanoHostObjectExchange(
     const frozen = freezePlainEntryValue({
       incarnationId: rawRequest.incarnationId,
       sandboxId: rawRequest.sandboxId,
+      ...(rawRequest.targetId !== undefined ? { targetId: rawRequest.targetId } : {}),
       deleteRequestId: rawRequest.deleteRequestId,
       originPhysicalEpoch: rawRequest.originPhysicalEpoch,
       ...(rawRequest.operationLabel !== undefined
@@ -3551,7 +3606,10 @@ export function createNanoHostObjectExchange(
     const signal = rawRequest.signal;
     // WB4 / DB23: Freeze original Ready tenure synchronously BEFORE awaiting retained-proof snapshot read
     // so a delayed stop never adopts a successor Ready connection.
-    const entry = freezeExchangeEntry({ signal });
+    const entry = freezeExchangeEntry({
+      explicitTargetId: frozen.targetId,
+      signal,
+    });
     const stopOpLabel = frozen.operationLabel ?? 'sandbox.stop';
     if (frozen.alreadyWithdrawn) {
       const targetId = await verifyAlreadyWithdrawnIdleSandbox({
@@ -3593,6 +3651,7 @@ export function createNanoHostObjectExchange(
       {
         incarnationId: frozen.incarnationId,
         sandboxId: frozen.sandboxId,
+        ...(frozen.targetId !== undefined ? { targetId: frozen.targetId } : {}),
         originPhysicalEpoch: frozen.originPhysicalEpoch,
         stopMode: 'live',
         ...(frozen.idleDeleteReceiptRequired ? { idleDeleteReceiptRequired: true as const } : {}),
@@ -3643,7 +3702,7 @@ export function createNanoHostObjectExchange(
     request: HostSandboxRecoveryRequest
   ): Promise<Record<string, unknown>> {
     request = freezeEntry(request);
-    const targetId = resolveTargetId();
+    const targetId = resolveTargetId(request.targetId);
     if (!targetId) {
       throw new NanoHostObjectExchangeError(
         409,
@@ -4343,6 +4402,8 @@ export function createNanoHostObjectExchange(
     readDesiredObject,
     readDesiredSet,
     readHostCensus,
+    readTargetPressureTokens,
+    isTargetSessionSyncReady,
     waitForObjectStatus,
     waitForSessionReady,
     admitImageObject,

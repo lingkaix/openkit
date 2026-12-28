@@ -11,6 +11,7 @@ import {
   workerEnvironmentEffectRequestId,
 } from '../hosts/nanohost-effect-identity.js';
 import {
+  listNanoHostRuntimeTargetsOffMain,
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from '../hosts/nanohost-lifecycle.js';
@@ -71,8 +72,9 @@ export interface HostsCoreModule extends CoreModule {
   readonly configured: ReturnType<typeof configuredHost>;
   /** What this process heard of its Hosts. */
   readonly calls: NanoHostCalls;
-  readonly readCurrentReadiness: () => NanoHostLiveReadiness | null;
-  readonly readLastDisconnectedAtMs?: () => number | null;
+  readonly readCurrentReadiness: (targetId?: string) => NanoHostLiveReadiness | null;
+  readonly listReadyTargets: () => readonly NanoHostLiveReadiness[];
+  readonly readLastDisconnectedAtMs?: (targetId?: string) => number | null;
   /**
    * Tells once how the time of this Epoch ended: a new one took its place, or Core gave the Host up. The
    * same Epoch can come back after that, but nothing of its earlier work goes on. Returns how to stop
@@ -307,6 +309,13 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     fileAdmission,
   });
 
+  const readCurrentReadiness = (targetId?: string) =>
+    readinessController?.readCurrentReadiness(targetId) ?? null;
+  const listReadyTargets = () => readinessController?.listReadyTargets() ?? [];
+  const readExchangeReadiness = (targetId?: string) => {
+    const live = readCurrentReadiness(targetId);
+    return live ? toExchangeReadiness(live) : null;
+  };
   const objectExchange = createNanoHostObjectExchange({
     requireExchangeReadiness: (physicalConnection) => {
       calls.heard(physicalConnection);
@@ -320,10 +329,9 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       }
       return toExchangeReadiness(live);
     },
-    readCurrentReadiness: () => {
-      const live = readinessController?.readCurrentReadiness();
-      return live ? toExchangeReadiness(live) : null;
-    },
+    readCurrentReadiness: readExchangeReadiness,
+    readTargetReadiness: readExchangeReadiness,
+    listReadyTargets: () => listReadyTargets().map(toExchangeReadiness),
     readFallbackTargetId: () => nanoHostConfig?.identityId ?? null,
     readHostLease: (targetId) => readinessController?.readHostLease(targetId),
     readNativeStorage: () => (nativeStorage.state === 'ready' ? nativeStorage.value : undefined),
@@ -374,7 +382,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       retirementInspection,
       volumeTarget,
     }) => {
-      const live = readinessController?.readCurrentReadiness();
+      const live = readCurrentReadiness(readiness.targetId);
       if (
         !live ||
         live.targetId !== readiness.targetId ||
@@ -537,8 +545,10 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     objectExchange,
     configured: nanoHostConfig,
     calls,
-    readCurrentReadiness: () => readinessController?.readCurrentReadiness() ?? null,
-    readLastDisconnectedAtMs: () => readinessController?.readLastDisconnectedAtMs() ?? null,
+    readCurrentReadiness,
+    listReadyTargets,
+    readLastDisconnectedAtMs: (targetId) =>
+      readinessController?.readLastDisconnectedAtMs(targetId) ?? null,
     watchEpochEnd: (targetId, physicalEpoch, onEnd) => {
       const lease = readinessController?.readHostLease(targetId);
       if (!lease) return () => {};
@@ -606,9 +616,14 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     start: async () => {
       if (!nanoHostConfig || !readinessController) return;
       try {
-        const target = await readNanoHostRuntimeTargetOffMain(dataRoot, nanoHostConfig.identityId);
-        // A Host that was not ready when Core ended keeps its Epoch, and its time runs from now.
-        if (target?.physicalEpoch) {
+        // A retained Epoch needs a silence deadline even if its Host never reconnects.
+        for (const target of await listNanoHostRuntimeTargetsOffMain(dataRoot)) {
+          if (
+            target.fenced ||
+            !target.physicalEpoch ||
+            target.deploymentId !== nanoHostConfig.deploymentId
+          )
+            continue;
           readinessController.armBootLease({
             targetId: target.targetId,
             deploymentId: target.deploymentId,

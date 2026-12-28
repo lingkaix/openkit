@@ -63,6 +63,8 @@ export interface AdmitNanoHostTransportConnectionInput {
   readonly transportRevision: string | undefined;
   /** Durable RuntimeTarget id selected by deployment configuration. */
   readonly targetId?: string;
+  /** Optional explicit set of permitted Host identity IDs for multi-target deployments. */
+  readonly allowedIdentityIds?: ReadonlySet<string> | undefined;
   /** Optional verification clock. */
   readonly now?: Date;
   /** Cancellation of the original admission request. */
@@ -450,9 +452,13 @@ async function admitTransportConnection(
     return { ok: false, reason: 'nanohost_protocol_mismatch' };
   }
 
-  // The place belongs to the Host that the configuration names. A Token of an earlier one can still be
-  // valid, and its call must not take the place or its record.
-  if (request.targetId && request.targetId !== verified.ownerNanoHostIdentityId) {
+  // The place belongs to the Host(s) that the configuration names. A Token of an unconfigured Host
+  // must not take a place or its record.
+  if (request.allowedIdentityIds) {
+    if (!request.allowedIdentityIds.has(verified.ownerNanoHostIdentityId)) {
+      return { ok: false, reason: 'other_host_configured' };
+    }
+  } else if (request.targetId && request.targetId !== verified.ownerNanoHostIdentityId) {
     return { ok: false, reason: 'other_host_configured' };
   }
 
@@ -484,6 +490,7 @@ export function registerNanoHostTransportAdmissionRoutes({
   app,
   nativeStorage,
   nanoHostConfig,
+  allowedIdentityIds,
   readConfiguredMaxSandboxes,
   sessionAuthority,
   calls,
@@ -491,6 +498,7 @@ export function registerNanoHostTransportAdmissionRoutes({
   readonly app: Hono<{ Variables: AuthVariables }>;
   readonly nativeStorage?: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly nanoHostConfig?: OpenKitNanoHostConfig;
+  readonly allowedIdentityIds?: ReadonlySet<string> | undefined;
   readonly readConfiguredMaxSandboxes?: () => number | undefined;
   readonly sessionAuthority: NanoHostTransportSessionAuthority;
   readonly calls: NanoHostCalls;
@@ -555,7 +563,11 @@ export function registerNanoHostTransportAdmissionRoutes({
       secret,
       source: 'session-admit-http',
       signal: c.req.raw.signal,
-      ...(nanoHostConfig?.identityId ? { targetId: nanoHostConfig.identityId } : {}),
+      ...(allowedIdentityIds
+        ? { allowedIdentityIds }
+        : nanoHostConfig?.identityId
+          ? { targetId: nanoHostConfig.identityId }
+          : {}),
     };
     const admitted = await admitNativeNanoHostTransportConnection(
       nativeStorage.value,
