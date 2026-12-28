@@ -117,7 +117,8 @@ async function assertPagesOpen(
   caller: StorageCaller,
   pagesToCheck: readonly string[] | null,
   signal?: AbortSignal,
-  cardId?: string
+  cardId?: string,
+  forTask?: boolean
 ): Promise<void> {
   if (pagesToCheck !== null && pagesToCheck.length === 0) return;
   const { resolved, pages } = await resolveWithKnowledge(
@@ -126,7 +127,7 @@ async function assertPagesOpen(
     threadId,
     caller,
     signal,
-    { cardId }
+    { cardId, forTask }
   );
   const targetPages = pagesToCheck ?? resolved?.cardPages ?? [];
   if (!resolved || targetPages.length === 0) return;
@@ -165,6 +166,24 @@ export const assertCardKnowledgePagesAvailable = (
   signal?: AbortSignal
 ): Promise<void> =>
   assertPagesOpen(dataRoot, input.workspaceId, input.threadId, caller, null, signal, input.cardId);
+
+/** Checks that every designated Knowledge page on the card of a Goal Task Thread is still available Workspace-wide. */
+export const assertTaskKnowledgePagesAvailable = (
+  dataRoot: string,
+  input: { readonly workspaceId: string; readonly threadId: string },
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<void> =>
+  assertPagesOpen(
+    dataRoot,
+    input.workspaceId,
+    input.threadId,
+    caller,
+    null,
+    signal,
+    undefined,
+    true
+  );
 
 /** Tells whether a Gate record carries a Goal approval intent (`goal.change.propose` / `goal.completion.accept`). */
 export function isGoalApprovalGate(gate: {

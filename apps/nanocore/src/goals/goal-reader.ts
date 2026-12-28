@@ -61,7 +61,6 @@ import {
   assertThreadOpenToWholeWorkspaceInTx,
   goalContentRoot,
   goalEvidenceStatusInTx,
-  isAcceptedDeliveryAvailableInTx,
   isThreadAvailableOnGoalInTx,
   isThreadOpenToWholeWorkspaceInTx,
   verifyUpstreamInputInTx,
@@ -228,13 +227,7 @@ function makeGoalAvailability(
   const acceptedDeliveryOf = (cardId: string) => {
     const result = results.acceptedResult(cardId);
     const verdict = result && results.verdicts.get(result.itemId);
-    if (
-      !result ||
-      !verdict ||
-      !isAcceptedDeliveryAvailableInTx(tx, workspaceId, goalThread, caller, result, verdict)
-    ) {
-      return null;
-    }
+    if (!result || !verdict) return null;
     return {
       itemId: result.itemId,
       threadId: result.threadId,
@@ -474,7 +467,10 @@ export function projectGoalInTx(
   const rawCards = readCards(tx, goalId);
   const rawCardsById = new Map(rawCards.map((card) => [card.cardId, card]));
   const links = readTaskLinks(tx, goalId);
-  const results = goalResults(tx, goal, rawCards, links, undefined, contentRoot);
+  const results = goalResults(tx, goal, rawCards, links, undefined, contentRoot, {
+    goalThread,
+    caller,
+  });
   const availability = makeGoalAvailability(
     tx,
     row,
@@ -817,7 +813,10 @@ function projectGateIntentForRow(
 ) {
   const cards = readCards(ctx.tx, row.goal.goalId);
   const contentRoot = goalContentRoot(ctx.dataRoot, row.goal.workspaceId);
-  const results = goalResults(ctx.tx, row.goal, cards, undefined, undefined, contentRoot);
+  const results = goalResults(ctx.tx, row.goal, cards, undefined, undefined, contentRoot, {
+    goalThread,
+    caller,
+  });
   const availability = makeGoalAvailability(
     ctx.tx,
     row,
@@ -895,18 +894,17 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
     }),
     (v) => resolvedGoalSchema.parse(v),
     (ctx, input) => {
+      const link = input.forTask ? readTaskLink(ctx.tx, input.threadId) : null;
       const row = input.forTask
-        ? (() => {
-            const link = readTaskLink(ctx.tx, input.threadId);
-            return link
-              ? readGoal(ctx.tx, { workspaceId: input.workspaceId, goalId: link.goalId })
-              : null;
-          })()
+        ? link
+          ? readGoal(ctx.tx, { workspaceId: input.workspaceId, goalId: link.goalId })
+          : null
         : visibleGoalInTx(ctx.tx, input, input.caller);
       if (!row) return null;
-      const cardPages = input.cardId
+      const resolvedCardId = input.cardId ?? link?.cardId;
+      const cardPages = resolvedCardId
         ? [
-            ...(tryReadCard(ctx.tx, row.goal.goalId, input.cardId)?.record
+            ...(tryReadCard(ctx.tx, row.goal.goalId, resolvedCardId)?.record
               .designatedKnowledgePages ?? []),
           ]
         : undefined;
@@ -998,8 +996,13 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
 
       const allCards = readCards(tx, link.goalId);
       const allCardsById = new Map(allCards.map((c) => [c.cardId, c]));
+      const allLinks = readTaskLinks(tx, link.goalId);
       const contentRoot = goalContentRoot(dataRoot, input.workspaceId);
-      const results = goalResults(tx, goal, allCards, undefined, undefined, contentRoot);
+      const canonicalResults = goalResults(tx, goal, allCards, allLinks, undefined, contentRoot);
+      const availableResults = goalResults(tx, goal, allCards, allLinks, undefined, contentRoot, {
+        goalThread,
+        caller: input.caller,
+      });
       const availability = makeGoalAvailability(
         tx,
         row,
@@ -1008,7 +1011,7 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
         contentRoot,
         input.readableKnowledgePages,
         allCardsById,
-        results
+        availableResults
       );
       const parent = card.parentCardId
         ? (tryReadCard(tx, link.goalId, card.parentCardId)?.record ?? null)
@@ -1016,9 +1019,7 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
       const parentCard = parent?.disposition === 'proposed' ? null : parent;
       const availableOwnThreads = [
         goal.threadId,
-        ...readTaskLinks(tx, link.goalId)
-          .filter((item) => item.cardId === card.cardId)
-          .map((item) => item.threadId),
+        ...allLinks.filter((item) => item.cardId === card.cardId).map((item) => item.threadId),
       ].filter(availability.isThreadAvailable);
       const summaryItem = latestCardSummaryInTx(
         tx,
@@ -1039,48 +1040,50 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
           .filter((dep) => availability.acceptedDeliveryOf(dep.cardId) === null)
           .map((dep) => dep.deliveryItemId)
       );
-      const upstreamInputs: GoalTaskContextPin[] = results.inputs(card, link).map((pin) => {
-        if (
-          (pin.kind === 'item' && unavailableDepDeliveryIds.has(pin.itemId)) ||
-          (pin.kind === 'artifact' &&
-            pin.sourceDeliveryItemId !== null &&
-            unavailableDepDeliveryIds.has(pin.sourceDeliveryItemId))
-        ) {
-          return {
+      const upstreamInputs: GoalTaskContextPin[] = canonicalResults
+        .inputs(card, link)
+        .map((pin) => {
+          if (
+            (pin.kind === 'item' && unavailableDepDeliveryIds.has(pin.itemId)) ||
+            (pin.kind === 'artifact' &&
+              pin.sourceDeliveryItemId !== null &&
+              unavailableDepDeliveryIds.has(pin.sourceDeliveryItemId))
+          ) {
+            return {
+              kind: 'unavailable',
+              sourceKind: pin.kind,
+              readable: false,
+              exists: false,
+              digestMatches: false,
+            };
+          }
+          const v = verifyUpstreamInputInTx(tx, input.workspaceId, pin, input.caller, {
+            contentRoot,
+            cardsById: allCardsById,
+            goalThread,
+            reviewThreadId: taskThread.id,
+          });
+          const unavailable: GoalTaskContextPin = {
             kind: 'unavailable',
             sourceKind: pin.kind,
             readable: false,
-            exists: false,
-            digestMatches: false,
+            exists: v.exists,
+            digestMatches: v.digestMatches,
           };
-        }
-        const v = verifyUpstreamInputInTx(tx, input.workspaceId, pin, input.caller, {
-          contentRoot,
-          cardsById: allCardsById,
-          goalThread,
-          reviewThreadId: taskThread.id,
+          if (!v.readable || !v.exists || !v.digestMatches) return unavailable;
+          if (pin.kind === 'artifact')
+            return { ...pin, readable: true, exists: true, digestMatches: true };
+          return v.text === null || !v.turn
+            ? unavailable
+            : {
+                ...pin,
+                readable: true,
+                exists: true,
+                digestMatches: true,
+                text: v.text,
+                turn: v.turn,
+              };
         });
-        const unavailable: GoalTaskContextPin = {
-          kind: 'unavailable',
-          sourceKind: pin.kind,
-          readable: false,
-          exists: v.exists,
-          digestMatches: v.digestMatches,
-        };
-        if (!v.readable || !v.exists || !v.digestMatches) return unavailable;
-        if (pin.kind === 'artifact')
-          return { ...pin, readable: true, exists: true, digestMatches: true };
-        return v.text === null || !v.turn
-          ? unavailable
-          : {
-              ...pin,
-              readable: true,
-              exists: true,
-              digestMatches: true,
-              text: v.text,
-              turn: v.turn,
-            };
-      });
 
       return {
         goalId: goal.goalId,

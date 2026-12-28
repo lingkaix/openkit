@@ -19,6 +19,7 @@ import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-conf
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
+import { assertTaskKnowledgePagesAvailable } from '../goals/index.js';
 import type { TurnMetadata } from '../history/history-records.js';
 import {
   type StartCommand,
@@ -330,6 +331,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       isGiven: false,
     });
     if (refusal) throw new OperationError(refusal.code, refusal.message, refusal.status);
+    await assertTaskKnowledgePagesAvailable(dataRoot, { workspaceId, threadId }, caller);
   }
 
   return {

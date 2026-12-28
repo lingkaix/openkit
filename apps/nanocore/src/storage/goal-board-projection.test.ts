@@ -775,9 +775,10 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
       cardA,
       cardB,
       dispatch,
+      completeAndAccept,
     } = await setupGoalWithCards();
 
-    // Add Card C also depending on Card A so Card B tests already-started Worker context and Card C tests fresh dispatch.
+    // Extend the chain by one hop: A -> B -> C (fresh dispatch/board/graph) and A -> B -> D (already-started Worker).
     const { value: withC } = await client.write(target, goalOperations.ops['goal.card.create'], {
       ...address,
       caller: ownerCaller,
@@ -786,11 +787,20 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
       requestId: randomUUID(),
       description: 'Card C',
       disposition: 'selected',
-      dependsOn: [cardA.cardId],
+      dependsOn: [cardB.cardId],
     });
-    const cardC = withC.cards.find(
-      (card) => card.cardId !== cardA.cardId && card.cardId !== cardB.cardId
-    )!;
+    const cardC = withC.cards.find((card) => card.description === 'Card C')!;
+    const { value: withD } = await client.write(target, goalOperations.ops['goal.card.create'], {
+      ...address,
+      caller: ownerCaller,
+      actor: ownerActor,
+      operation: 'goal.card.create',
+      requestId: randomUUID(),
+      description: 'Card D',
+      disposition: 'selected',
+      dependsOn: [cardB.cardId],
+    });
+    const cardD = withD.cards.find((card) => card.description === 'Card D')!;
 
     // 1. Card A produces a text-only delivery on open Worker Task W (no artifacts).
     const taskW = await dispatch(cardA);
@@ -838,10 +848,12 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
     });
     await endTurn(coreHistory, taskR.turnId, { outcome: 'completed' });
 
-    // Start Card B while Reviewer Task R is still open.
+    // Accept Card B (depending on A) on the open Goal Thread, and start Card D (depending only on B) while R is still open.
     const taskB = await dispatch(cardB);
+    await completeAndAccept(cardB, taskB, 'Result B built from A.');
+    const taskD = await dispatch(cardD);
 
-    // 3. Narrow ONLY Reviewer Task R; keep Worker Task W completely open.
+    // 3. Narrow ONLY Reviewer Task R; keep Worker Task W, Task B, and Task D completely open.
     const ownerAfterNarrowR = userCaller(OWNER_ID, false, {
       restrictedThreadIds: [taskR.threadId],
     });
@@ -849,7 +861,7 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
       hiddenThreadIds: [taskR.threadId],
     });
 
-    // Board agrees uniformly: A has no available accepted delivery and C is blocked waiting on A.
+    // Board and graph agree uniformly: A and B lose available acceptance, B is no longer done, and C is blocked waiting on B.
     const ownerBoard = await readProjectedGoal(dataRoot, address, {
       caller: ownerAfterNarrowR,
       toModel: false,
@@ -860,9 +872,17 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
     });
     expect(memberBoard).toEqual(ownerBoard);
     expect(ownerBoard.cards.find((c) => c.cardId === cardA.cardId)?.acceptedDelivery).toBeNull();
+    expect(ownerBoard.cards.find((c) => c.cardId === cardB.cardId)?.acceptedDelivery).toBeNull();
+    expect(ownerBoard.board?.cardStates[cardB.cardId]?.status).not.toBe('done');
     expect(ownerBoard.board?.cardStates[cardC.cardId]?.blockedReasons).toContain(
-      `waiting_dependency:${cardA.cardId}`
+      `waiting_dependency:${cardB.cardId}`
     );
+    const ownerGraphC = await readProjectedGoalGraph(
+      dataRoot,
+      { ...address, cardId: cardC.cardId },
+      { caller: ownerAfterNarrowR, toModel: false }
+    );
+    expect(ownerGraphC.blockers).toContain(cardB.cardId);
 
     // Bump changeRevision so Coordinator wakes cleanly for dispatch(cardC), then assert dispatch MUST refuse.
     await client.write(target, goalOperations.ops['goal.entry.add'], {
@@ -884,29 +904,29 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
       code: 'goal_task_not_allowed',
     });
 
-    // Queued/pending launch and continuation scope check MUST refuse Card B once Reviewer Task R is narrowed.
-    const taskBScope = await client.read(target, goalTaskOperations.ops.scope, {
+    // Queued/pending launch and continuation scope check MUST refuse Card D once Reviewer Task R is narrowed.
+    const taskDScope = await client.read(target, goalTaskOperations.ops.scope, {
       workspaceId,
       caller: CORE_CALLER,
-      threadId: taskB.threadId,
-      turnId: taskB.turnId,
+      threadId: taskD.threadId,
+      turnId: taskD.turnId,
       visibilityCaller: ownerAfterNarrowR,
     });
-    expect(taskBScope?.boundaryRefusal).toMatchObject({ code: 'goal_task_not_allowed' });
+    expect(taskDScope?.boundaryRefusal).toMatchObject({ code: 'goal_task_not_allowed' });
 
-    // Worker Task context for already-started Card B MUST project A's dependency as unavailable.
-    const taskBContext = await readProjectedGoalTaskContext(
+    // Worker Task context for already-started Card D MUST preserve and mark B's dependency as unavailable.
+    const taskDContext = await readProjectedGoalTaskContext(
       dataRoot,
-      { workspaceId, threadId: taskB.threadId, turnId: taskB.turnId },
+      { workspaceId, threadId: taskD.threadId, turnId: taskD.turnId },
       { caller: ownerAfterNarrowR }
     );
-    expect(taskBContext).not.toBeNull();
-    expect(taskBContext!.upstreamInputs).toEqual([
+    expect(taskDContext).not.toBeNull();
+    expect(taskDContext!.upstreamInputs).toEqual([
       expect.objectContaining({ kind: 'unavailable', sourceKind: 'item', readable: false }),
     ]);
-    expect(JSON.stringify(taskBContext)).not.toContain('Open text-only sounding from Worker W.');
+    expect(JSON.stringify(taskDContext)).not.toContain('Result B built from A.');
 
-    // Fresh completion selection MUST exclude Card A from acceptedCards and name it in unresolvedWork.
+    // Fresh completion selection MUST exclude BOTH A and B from acceptedCards and name both in unresolvedWork.
     await client.write(target, goalOperations.ops['goal.entry.add'], {
       ...address,
       caller: ownerAfterNarrowR,
@@ -957,6 +977,7 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
       };
       expect(cand.acceptedCards).toEqual([]);
       expect(cand.unresolvedWork.some((line) => line.includes(cardA.cardId))).toBe(true);
+      expect(cand.unresolvedWork.some((line) => line.includes(cardB.cardId))).toBe(true);
     } finally {
       await endTurn(coreHistory, coordTurnId!, { outcome: 'completed' });
     }

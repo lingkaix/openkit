@@ -4,6 +4,7 @@ import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
+import { assertTaskKnowledgePagesAvailable } from '../goals/index.js';
 import {
   deliverOutcomes,
   deliverWaitingOutcomes,
@@ -14,6 +15,7 @@ import {
 } from '../history/gate-delivery.js';
 import { evaluateTurnStartAuthority, workspaceUserCaller } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
+import { OperationError } from '../operation-error.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -61,19 +63,29 @@ export function createWorkerOutcomeDelivery(
       goalTaskOperations.ops.scope,
       { workspaceId, threadId, turnId: null, caller: CORE_CALLER, visibilityCaller: caller }
     );
-    if (
-      goalTask &&
-      whyGoalTaskEnvelopeRefuses(goalTask, {
-        workspaceId,
-        agentId,
-        responsibleUserId: userId,
-        humanKernel,
-        requiredRights: agentRequiredPlanRights(snapshot, workspaceId, agentId),
-        isGiven: false,
-      })
-    ) {
-      await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
-      return;
+    if (goalTask) {
+      if (
+        whyGoalTaskEnvelopeRefuses(goalTask, {
+          workspaceId,
+          agentId,
+          responsibleUserId: userId,
+          humanKernel,
+          requiredRights: agentRequiredPlanRights(snapshot, workspaceId, agentId),
+          isGiven: false,
+        })
+      ) {
+        await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
+        return;
+      }
+      try {
+        await assertTaskKnowledgePagesAvailable(dataRoot, { workspaceId, threadId }, caller);
+      } catch (error) {
+        if (error instanceof OperationError && error.status < 500) {
+          await deliverOutcomes(dataRoot, workspaceId, threadId, { agentId, userId });
+          return;
+        }
+        throw error;
+      }
     }
     if (held) return;
     const facts = admission.checkSetup('turn.start', userId, workspaceId, {

@@ -1192,6 +1192,61 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       })
     );
 
+    // Card 3b: accepted Task on a card with a designated Knowledge page; masking ONLY that page
+    // MUST refuse owner follow-up (turn.start) without recording a new attempt or clearing acceptance.
+    const withCard3Page = ok(
+      await wCall('goal.card.create', {
+        ...goal.address,
+        description: 'Deliver guidance-backed note',
+        disposition: 'selected',
+        designatedKnowledgePages: ['later-masked-guide'],
+      })
+    );
+    const card3Page = withCard3Page.cards.find(
+      (entry: { description: string }) => entry.description === 'Deliver guidance-backed note'
+    );
+    dispatchCard = {
+      cardId: card3Page.cardId,
+      cardRevision: card3Page.revision,
+      description: 'Guidance-backed pass',
+    };
+    await wCall('goal.entry.add', {
+      ...goal.address,
+      entry: {
+        goalId: goal.address.goalId,
+        kind: 'note',
+        cardId: card3Page.cardId,
+        cardRevision: card3Page.revision,
+        body: 'Trigger guidance-backed Worker.',
+      },
+    });
+    const workerPage = await goal.worker([worker1, worker2]);
+    workerPage.say('Guidance-backed result delivered.');
+    accepted(await workerPage.finish());
+    const deliveryPage = await goal.shows(
+      'delivery on guidance-backed card',
+      ({ tasks }) =>
+        tasks
+          .find((t: { threadId: string }) => t.threadId === workerPage.lineage.threadId)
+          ?.turns.at(-1)?.delivery
+    );
+    ok(
+      await wCall('goal.entry.add', {
+        ...goal.address,
+        entry: {
+          goalId: goal.address.goalId,
+          kind: 'review',
+          cardId: card3Page.cardId,
+          cardRevision: card3Page.revision,
+          outcome: 'accept',
+          category: 'accuracy',
+          deliveryItemId: deliveryPage.itemId,
+          deliveryDigest: deliveryPage.digest,
+          body: 'Accepted guidance-backed delivery.',
+        },
+      })
+    );
+
     // Capture pre-narrowing card2 board-change audit items for turn.read / item-body checks.
     const preNarrowItems = ok(
       await wCall('thread.items', { threadId: goal.address.threadId }, owner)
@@ -1300,6 +1355,27 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
     expect(
       ok(await wCall('thread.items', { threadId: worker2.lineage.threadId }, owner)).items
     ).toHaveLength(task2ItemsBeforeFollowUp);
+
+    // 3b. Masking ONLY a card's designated Knowledge page refuses owner turn.start follow-up
+    //     on its open accepted Task without recording a new attempt or superseding acceptance.
+    const pageTaskItemsBefore = ok(
+      await wCall('thread.items', { threadId: workerPage.lineage.threadId }, owner)
+    ).items.length;
+    const maskedPageFollowUp = await wCall('turn.start', {
+      threadId: workerPage.lineage.threadId,
+      input: 'Follow up after designated page was masked',
+      agentId: WORKER_AGENT,
+    });
+    expect(maskedPageFollowUp.status).toBe(409);
+    expect(JSON.stringify(maskedPageFollowUp.body)).toMatch(/goal_attachment_unavailable/i);
+    expect(
+      ok(await wCall('thread.items', { threadId: workerPage.lineage.threadId }, owner)).items
+    ).toHaveLength(pageTaskItemsBefore);
+    expect(
+      ok(await wCall('goal.read', goal.address, owner)).cards.find(
+        (entry: { cardId: string }) => entry.cardId === card3Page.cardId
+      )?.acceptedDelivery?.itemId
+    ).toBe(deliveryPage.itemId);
 
     // 4. Historical inputAt revision 0 on Card 1 shows unavailable uniformly without leaking laterRestrictedPin.
     const ownerHistory = ok(
@@ -1499,7 +1575,14 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
       })
     );
     let freshCompReq:
-      | { exactIntent: { candidate: { acceptedCards: unknown[]; unresolvedWork: string[] } } }
+      | {
+          exactIntent: {
+            candidate: {
+              acceptedCards: Array<{ cardId: string }>;
+              unresolvedWork: string[];
+            };
+          };
+        }
       | undefined;
     await expect
       .poll(async () => {
@@ -1511,7 +1594,11 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
         return Boolean(freshCompReq);
       }, patient)
       .toBe(true);
-    expect(freshCompReq!.exactIntent.candidate.acceptedCards).toEqual([]);
+    expect(
+      freshCompReq!.exactIntent.candidate.acceptedCards.some(
+        (entry) => entry.cardId === card3.cardId
+      )
+    ).toBe(false);
     expect(
       freshCompReq!.exactIntent.candidate.unresolvedWork.some((line) => line.includes(card3.cardId))
     ).toBe(true);

@@ -2,6 +2,7 @@ import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import { agentRequiredPlanRights } from '../agents/setup-resolver.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
+import { assertTaskKnowledgePagesAvailable } from '../goals/index.js';
 import {
   evaluateTurnStartAuthority,
   type ThreadAccessOwner,
@@ -111,9 +112,11 @@ export async function checkLaunchPermission(
       ),
       isGiven: task.isGiven,
     });
-    return refusal
-      ? { kind: 'refused', refusal: { code: refusal.code, message: refusal.message } }
-      : { kind: 'allowed' };
+    if (refusal) {
+      return { kind: 'refused', refusal: { code: refusal.code, message: refusal.message } };
+    }
+    await assertTaskKnowledgePagesAvailable(dataRoot, { workspaceId, threadId }, visibilityCaller);
+    return { kind: 'allowed' };
   } catch (cause) {
     if (
       (cause instanceof StorageOperationRefusalError || cause instanceof OperationError) &&

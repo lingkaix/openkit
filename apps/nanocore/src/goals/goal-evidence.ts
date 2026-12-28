@@ -655,7 +655,8 @@ export function assertKnowledgePagesAdmissibleInTx(
   workspaceId: string,
   goalThreadId: string,
   pages: readonly string[],
-  caller: StorageCaller
+  caller: StorageCaller,
+  options?: { readonly onSuppressed?: 'goal_attachment_unavailable' | undefined }
 ): void {
   if (pages.length === 0) return;
   assertThreadOpenToWholeWorkspaceInTx(
@@ -672,7 +673,16 @@ export function assertKnowledgePagesAdmissibleInTx(
   );
   for (const pageRef of pages) {
     const id = pageRef.endsWith('.md') ? pageRef.slice(0, -3) : pageRef;
-    if (suppressed.has(id)) throw workspaceVisibilityRefusal('goal-knowledge-suppressed');
+    if (suppressed.has(id)) {
+      if (options?.onSuppressed === 'goal_attachment_unavailable') {
+        throw new StorageOperationRefusalError('goal_attachment_unavailable', {
+          owner: 'History',
+          check: 'goal-knowledge-suppressed',
+          stage: 'execute',
+        });
+      }
+      throw workspaceVisibilityRefusal('goal-knowledge-suppressed');
+    }
   }
 }
 

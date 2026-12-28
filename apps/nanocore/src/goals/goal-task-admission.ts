@@ -18,6 +18,7 @@ import {
 } from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
 import {
+  assertKnowledgePagesAdmissibleInTx,
   assertThreadOpenToWholeWorkspaceInTx,
   assertValidUpstreamInputsInTx,
 } from './goal-evidence.js';
@@ -61,6 +62,14 @@ export function assertGoalTaskVisibilityBoundaryInTx(
         stage: 'execute',
       });
   }
+  assertKnowledgePagesAdmissibleInTx(
+    tx,
+    workspaceId,
+    goalThreadId,
+    card.designatedKnowledgePages,
+    caller,
+    { onSuppressed: 'goal_attachment_unavailable' }
+  );
   if (options.link) {
     assertValidUpstreamInputsInTx(tx, workspaceId, results.inputs(card, options.link), caller, {
       ...(options.contentRoot ? { contentRoot: options.contentRoot } : {}),
