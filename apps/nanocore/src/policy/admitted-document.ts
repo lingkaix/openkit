@@ -69,7 +69,7 @@ export interface PolicyAdmissionSnapshot {
   /** Active Server Policy content digest set (sole active revision). */
   readonly admittedRevisions: ReadonlySet<string>;
   /** Number of committed Server Policy publications in `policy_revisions`. */
-  readonly writes: number;
+  readonly writes?: number;
   /** Active Server Policy loaded with this snapshot.
    * `undefined` means Server Policy was not loaded and must fail closed with 503.
    */
@@ -268,8 +268,11 @@ function requireSnapshot({ dataRoot }: AuthorityDataRoot): PolicyAdmissionSnapsh
 }
 
 /** Counts committed Server Policy publications in the bound snapshot. */
-export const admittedPolicyWrites = (owner: AuthorityDataRoot): number =>
-  requireSnapshot(owner).writes;
+export function admittedPolicyWrites(owner: AuthorityDataRoot): number {
+  const { writes } = requireSnapshot(owner);
+  if (writes === undefined) throw unadmittedPolicyError();
+  return writes;
+}
 
 /**
  * Whether shipped defaults apply (initial `'shipped-defaults'` revision with empty statements).

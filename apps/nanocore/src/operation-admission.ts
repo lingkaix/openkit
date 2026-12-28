@@ -49,7 +49,7 @@ import {
   actionConditionsWithDigests,
   evaluateActionAuthority,
 } from './policy/action-conditions.js';
-import { admittedPolicyWrites } from './policy/admitted-document.js';
+import { admittedPolicyWrites, readAdmittedWorkspacePolicy } from './policy/admitted-document.js';
 import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
 import {
@@ -504,6 +504,12 @@ function selectAuthority(
   const authors = policyAuthorFacts(owner, workspaceId);
   const selection = {
     memberUserIds,
+    ...(entry.kind === 'public' &&
+    (id === 'credential.list' || id === 'credential.revoke' || id === 'turn.interrupt')
+      ? { policyRead: 'self-protection' as const }
+      : entry.kind === 'public' && id === 'permission.decision-read'
+        ? { policyRead: 'decision-comparison' as const }
+        : {}),
     ...(entry.kind === 'worker' ? {} : { actor: authorityActorFromActor(entry.actor) }),
     ...(typeof invitationId === 'string' && invitationId.length > 0 && invitationId.length <= 128
       ? { invitationId }
@@ -565,6 +571,18 @@ export async function prepareOperation(
       try {
         await entry.recheckEntry?.();
         const context = await admit(owner, { id, definition, input, entry, target });
+        if (
+          selection.policyRead === 'decision-comparison' &&
+          target.workspaceId &&
+          !readAdmittedWorkspacePolicy(owner, target.workspaceId) &&
+          (context.caller.kind !== 'user' || !context.caller.isDeploymentAdministrator)
+        ) {
+          throw new OperationError(
+            'policy_admission_unavailable',
+            'Workspace Policy is unavailable.',
+            503
+          );
+        }
         await entry.recheckEntry?.();
         return await use({ input, context });
       } catch (error) {

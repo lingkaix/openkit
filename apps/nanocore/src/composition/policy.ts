@@ -6,7 +6,10 @@ import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
-import { requireScopedPolicy } from '../policy/admitted-document.js';
+import {
+  readAdmittedPolicyDocument,
+  readAdmittedWorkspacePolicy,
+} from '../policy/admitted-document.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import {
   readServerPermissionDecisionsPageOffMain,
@@ -152,8 +155,10 @@ export function createPolicyModule(
           // administrator credential gets the comparison with the present Policy.
           if (caller.kind !== 'user' || !caller.isDeploymentAdministrator)
             return { workspaceId, permissionDecision };
-          const { server, workspace } = requireScopedPolicy(dataRoot, workspaceId);
-          const compared = comparePermissionDecisionRules(decision, { server, workspace });
+          const compared = comparePermissionDecisionRules(decision, {
+            server: readAdmittedPolicyDocument({ dataRoot }, undefined),
+            workspace: readAdmittedWorkspacePolicy({ dataRoot }, workspaceId) ?? null,
+          });
           return {
             workspaceId,
             permissionDecision,

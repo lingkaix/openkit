@@ -25,6 +25,8 @@ import {
 } from './workspace-membership-context.js';
 
 export type WorkspaceMembershipQuerySelector = WorkspaceMembershipSelection & {
+  /** Selected only by operation admission, never from request fields. */
+  readonly policyRead?: 'self-protection' | 'decision-comparison';
   readonly actor?: WorkspaceAuthorityActorInput | undefined;
   readonly extraUserIds?: readonly string[] | undefined;
   readonly extraTokenIds?: readonly string[] | undefined;
@@ -64,14 +66,23 @@ async function fetchWorkerWorkspaceAuthority(
   readonly workspacePolicies: ReadonlyMap<string, PolicyDocumentV1>;
   readonly workspaceHeadRevisionIds: ReadonlyMap<string, string>;
 }> {
-  const { mode, actor, extraUserIds, extraTokenIds, includeAdminTokensForUserIds, ...scope } =
-    selector;
+  const {
+    mode,
+    actor,
+    policyRead,
+    extraUserIds,
+    extraTokenIds,
+    includeAdminTokensForUserIds,
+    ...scope
+  } = selector;
   const { workspaceId, memberUserIds, ...selection } =
     'workspaceId' in scope ? scope : { ...scope, workspaceId: undefined };
 
+  const selfProtection = policyRead === 'self-protection' ? { selfProtection: true as const } : {};
   const coreResult = await readCoreAuthorityOffMain(coreDb.dataRoot, {
     dataRoot: coreDb.dataRoot,
     mode,
+    ...selfProtection,
     ...(workspaceId ? { targetWorkspaceId: workspaceId } : {}),
     ...(actor ? { actor } : {}),
     ...(extraUserIds ? { extraUserIds } : {}),
@@ -97,6 +108,7 @@ async function fetchWorkerWorkspaceAuthority(
         dataRoot: coreDb.dataRoot,
         workspaceId: entry.workspaceId,
         generation: entry.generation,
+        ...(policyRead === 'decision-comparison' ? { compareDecision: true } : {}),
         selection: {
           ...selection,
           memberUserIds: mergedUserIds,
@@ -140,6 +152,7 @@ async function fetchWorkerWorkspaceAuthority(
     const authorResult = await readCoreAuthorityOffMain(coreDb.dataRoot, {
       dataRoot: coreDb.dataRoot,
       mode: 'none',
+      ...selfProtection,
       extraUserIds: missingWsAuthors,
       includeAdminTokensForUserIds: missingWsAuthors,
     });
@@ -185,6 +198,17 @@ export async function withWorkerWorkspaceMembership<T>(
         policyAdmissionFailure
       );
       generation = result.snapshots[0]?.generation ?? null;
+      if (!result.serverPolicy && selector.policyRead === 'self-protection') {
+        // Shadow any outer snapshot. Server Policy reads must still refuse, including administrator expansion.
+        policySnapshot = {
+          dataRoot: coreDb.dataRoot,
+          admittedRevisions: new Set(),
+          policyWriteEffect: 'unknown',
+          workspacePolicies: result.workspacePolicies,
+          workspaceHeadRevisionIds: result.workspaceHeadRevisionIds,
+        };
+        return result;
+      }
       if (!result.serverPolicy) {
         throw new OperationError(
           'policy_admission_unavailable',
