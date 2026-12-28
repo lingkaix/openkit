@@ -2,7 +2,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { disposeCores, ok, readStandingConfig, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   applyOneWorkerPerSandbox,
@@ -16,6 +16,7 @@ import {
   readTask,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
@@ -352,6 +353,15 @@ async function openPair() {
   await enrollHost(single, administrator);
   const a = host.another();
   a.moveTo(b);
+  const { document: agent } = await readStandingConfig(single, administrator.session, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: WORKER_AGENT,
+  });
+  const digest: string = agent.runtime.image.ref;
+  expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+  expect(digest).toBe(seed.host.image.digest);
   const { dataRoot } = single;
   await single.stop();
   const path = join(dataRoot, 'config', 'server.jsonc');
@@ -359,12 +369,6 @@ async function openPair() {
   config.nanohost.additionalIdentityIds = [additional];
   expect(config.nanohost.maxActiveTurnsPerSandbox).toBe(1);
   await writeFile(path, JSON.stringify(config));
-  const agent = JSON.parse(
-    await readFile(join(dataRoot, 'config/agents/codex.agent.jsonc'), 'utf8')
-  );
-  const digest: string = agent.runtime.image.ref;
-  expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-  expect(digest).toBe(seed.host.image.digest);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const cleanup = async () =>
     ok(await core.call('administration.cleanup-read', {}, administrator.session));

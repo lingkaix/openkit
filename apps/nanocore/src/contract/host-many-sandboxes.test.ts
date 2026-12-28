@@ -1,13 +1,20 @@
 // openkit-test-platform: posix
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  ok,
+  type Person,
+  readStandingConfig,
+  SERVER_RUNTIME_KEY,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   applyOneWorkerPerSandbox,
   COMPLETED,
   endOfTask,
+  openBeforeTheHost,
   openWorkers,
   readTask,
   seedWorkers,
@@ -36,19 +43,53 @@ afterAll(async () => {
   await provider?.close();
 });
 
-async function writeMaxSandboxes(core: Core, maxSandboxes?: number): Promise<void> {
-  const path = join(core.dataRoot, 'config', 'server.jsonc');
-  const current = JSON.parse(await readFile(path, 'utf8')) as {
-    nanohost?: Record<string, unknown>;
-    [key: string]: unknown;
+async function applyMaxSandboxes(
+  core: Core,
+  administrator: Person,
+  maxSandboxes?: number,
+  extraNanoHost?: Readonly<Record<string, unknown>>
+): Promise<{
+  readonly outcome: string;
+  readonly horizons: readonly { readonly fieldPath: string; readonly horizon: string }[];
+}> {
+  const current = await readStandingConfig(core, administrator.session, SERVER_RUNTIME_KEY);
+  const nextHost: Record<string, unknown> = {
+    ...((current.document?.nanohost as Record<string, unknown> | undefined) ?? {}),
+    ...(extraNanoHost ?? {}),
   };
-  const nextHost = { ...current.nanohost };
   if (maxSandboxes === undefined) {
     delete nextHost.maxSandboxes;
   } else {
     nextHost.maxSandboxes = maxSandboxes;
   }
-  await writeFile(path, JSON.stringify({ ...current, nanohost: nextHost }));
+  const nextDocument: Record<string, unknown> = { ...current.document };
+  if (Object.keys(nextHost).length === 0) {
+    delete nextDocument.nanohost;
+  } else {
+    nextDocument.nanohost = nextHost;
+  }
+  const requestId = randomUUID();
+  const applied = ok(
+    await core.call(
+      'config.apply',
+      {
+        requestId,
+        key: SERVER_RUNTIME_KEY,
+        targetGeneration: current.targetGeneration,
+        expectedRevisionId: current.currentRevisionId,
+        text: JSON.stringify(nextDocument),
+        remove: false,
+        reason:
+          maxSandboxes === undefined
+            ? 'Clear nanohost.maxSandboxes for Host capacity test.'
+            : `Set nanohost.maxSandboxes = ${maxSandboxes} for Host capacity test.`,
+      },
+      administrator.session,
+      requestId
+    )
+  );
+  expect(applied.outcome).toBe('active');
+  return applied;
 }
 
 describe('many Sandboxes on one NanoHost', () => {
@@ -93,13 +134,9 @@ describe('many Sandboxes on one NanoHost', () => {
     }
 
     // Configure nanohost.maxSandboxes = 3 without restarting Core; reconnect applies it.
-    await writeMaxSandboxes(core, 3);
-    const reload3 = ok(
-      await core.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session)
-    );
-    expect(reload3.plan.requiresRestart).toEqual([]);
-    expect(reload3.plan.deferred).toContainEqual(
-      expect.objectContaining({ path: 'nanohost.maxSandboxes' })
+    const applied3 = await applyMaxSandboxes(core, administrator, 3);
+    expect(applied3.horizons).toContainEqual(
+      expect.objectContaining({ fieldPath: 'nanohost', horizon: 'sandbox-quiescence' })
     );
     await host.disconnect();
     await host.connect();
@@ -130,8 +167,7 @@ describe('many Sandboxes on one NanoHost', () => {
     }
 
     // Configure nanohost.maxSandboxes = 1 and confirm single-slot concurrency works too.
-    await writeMaxSandboxes(core, 1);
-    ok(await core.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session));
+    await applyMaxSandboxes(core, administrator, 1);
     await host.disconnect();
     await host.connect();
     expect(
@@ -139,16 +175,10 @@ describe('many Sandboxes on one NanoHost', () => {
         .nanoHostSandboxCapacity
     ).toEqual({ desired: 1, effective: 1, machineMax: 6 });
 
-    // Configure nanohost.maxSandboxes = 32 above machine ceiling (6): reload names ceiling and Host clamps to 6.
-    await writeMaxSandboxes(core, 32);
-    const reloadCapped = ok(
-      await core.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session)
-    );
-    expect(reloadCapped.plan.deferred).toContainEqual(
-      expect.objectContaining({
-        path: 'nanohost.maxSandboxes',
-        summary: expect.stringContaining('machine limit of 6'),
-      })
+    // Configure nanohost.maxSandboxes = 32 above machine ceiling (6): Host clamps effective capacity to 6.
+    const appliedCapped = await applyMaxSandboxes(core, administrator, 32);
+    expect(appliedCapped.horizons).toContainEqual(
+      expect.objectContaining({ fieldPath: 'nanohost', horizon: 'sandbox-quiescence' })
     );
     await host.disconnect();
     await host.connect();
@@ -158,8 +188,7 @@ describe('many Sandboxes on one NanoHost', () => {
     ).toEqual({ desired: 32, effective: 6, machineMax: 6 });
 
     // Removing nanohost.maxSandboxes restores the Host machine default.
-    await writeMaxSandboxes(core, undefined);
-    ok(await core.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session));
+    await applyMaxSandboxes(core, administrator, undefined);
     await host.disconnect();
     await host.connect();
     expect(
@@ -170,23 +199,10 @@ describe('many Sandboxes on one NanoHost', () => {
   }, 180_000);
 
   it('restores the Host machine default through Ready when an explicit startup nanohost.maxSandboxes is cleared via safe reload', async () => {
-    const { core, host } = await openWorkers(seed, async (dataRoot) => {
-      const path = join(dataRoot, 'config', 'server.jsonc');
-      const current = JSON.parse(await readFile(path, 'utf8')) as {
-        nanohost?: Record<string, unknown>;
-        [key: string]: unknown;
-      };
-      await writeFile(
-        path,
-        JSON.stringify({
-          ...current,
-          nanohost: { ...current.nanohost, maxActiveTurnsPerSandbox: 1, maxSandboxes: 2 },
-        })
-      );
-    });
+    const { core, host } = await openBeforeTheHost(seed);
     const { workspaceId, owner, administrator } = seed.team;
+    await applyMaxSandboxes(core, administrator, 2, { maxActiveTurnsPerSandbox: 1 });
 
-    await host.disconnect();
     host.capacity = 6;
     const ends = new Map<string, () => void>();
     host.worker = async (turn) => {
@@ -205,12 +221,9 @@ describe('many Sandboxes on one NanoHost', () => {
         .nanoHostSandboxCapacity
     ).toEqual({ desired: 2, effective: 2, machineMax: 6 });
 
-    // Clear the explicit startup limit via safe reload without restarting Core, then reconnect.
-    await writeMaxSandboxes(core, undefined);
-    const reloaded = ok(
-      await core.call('runtime.reload', { mode: 'safe', dryRun: false }, administrator.session)
-    );
-    expect(reloaded.plan.requiresRestart).toEqual([]);
+    // Clear the explicit startup limit without restarting Core, then reconnect.
+    const cleared = await applyMaxSandboxes(core, administrator, undefined);
+    expect(cleared.horizons.every((entry) => entry.horizon !== 'restart-required')).toBe(true);
     await host.disconnect();
     await host.connect();
 
