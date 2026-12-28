@@ -13,23 +13,60 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
+import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
+import {
+  managedBoundaryDocument,
+  publishFixtureWorkspacePolicy,
+} from './test-support/workspace-restore-policy.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const owner = 'usr_00000000-0000-7000-8000-000000000001';
+const peer = 'usr_00000000-0000-7000-8000-000000000002';
 let fixture: StorageFixture;
 beforeEach(() => {
-  fixture = createStorageFixture([owner]);
+  fixture = createStorageFixture([owner, peer]);
   fixture.core
     .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
     .run(owner, 'Owner', 'owner@example.test');
+  fixture.core
+    .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
+    .run(peer, 'Peer', 'peer@example.test');
+  initializeFixturePolicy(fixture);
 });
 afterEach(() => {
   vi.restoreAllMocks();
   return fixture.close();
 });
+
+function threadRestriction(requestId: string) {
+  const { workspaceId, workspace } = fixture;
+  const threadId = workspace
+    .prepare('SELECT thread_id FROM pending_requests WHERE request_id = ?')
+    .pluck()
+    .get(requestId);
+  if (typeof threadId !== 'string') throw new Error('Expected the waiting Thread.');
+  const document = managedBoundaryDocument(workspaceId, owner, peer, threadId);
+  const scope = { kind: 'workspace', workspaceId } as const;
+  const current = () =>
+    controlStoreFor(workspace).read((tx) => readActiveCompiledPolicyInTx(tx, scope));
+  const initial = current();
+  return {
+    publish: () => publishFixtureWorkspacePolicy(workspace, workspaceId, owner, document),
+    checkSelected() {
+      const active = current();
+      expect(active.headRevisionId).not.toBe(initial.headRevisionId);
+      expect(active.revision.document).toEqual(document);
+    },
+  };
+}
 
 async function setup(selected = false, shared = false) {
   const { workspaceId, dataRoot } = fixture;
@@ -334,30 +371,21 @@ it.each(['refusal', 'policy'] as const)(
   'checks a change of %s on return from storage without another read',
   async (change) => {
     const { release, attention, runtimeConfig } = await setup(true);
-    await askForApproval();
+    const requestId = await askForApproval();
+    const restriction = change === 'policy' ? threadRestriction(requestId) : undefined;
     const [item] = await attention();
     const original = gates.readInboxWitness;
-    vi.spyOn(gates, 'readInboxWitness').mockImplementationOnce(async (...args) => {
+    const check = vi.spyOn(gates, 'readInboxWitness').mockImplementationOnce(async (...args) => {
       const witness = await original(...args);
       expect(witness).not.toBeNull();
       if (change === 'refusal') runtimeConfig.refusesChannels.mockReturnValue(true);
-      else
-        runtimeConfig.current = () =>
-          ({
-            openKitConfig: {},
-            compiledServerPolicy: compileServerPolicy(null),
-            workspaceConfigs: [
-              {
-                workspaceId: fixture.workspaceId,
-                config: {
-                  workspace: { policy: { mediation: { schemaVersion: 1, statements: [] } } },
-                },
-              },
-            ],
-          }) as never;
+      else restriction?.publish();
       return witness;
     });
-    expect(await release(item!)).toBeNull();
+    const result = await release(item!);
+    expect(check).toHaveBeenCalledOnce();
+    restriction?.checkSelected();
+    expect(result).toBeNull();
   }
 );
 
@@ -373,16 +401,12 @@ it('does not turn the admitted Token into a caller of other Workspace reads', as
 });
 
 it('drops a request when its Thread is not visible to the inbox owner', async () => {
-  const { attention, runtimeConfig } = await setup(true);
-  await askForApproval();
+  const { attention } = await setup(true);
+  const requestId = await askForApproval();
   expect(await attention()).toHaveLength(1);
-  // A Workspace whose resource Policy cannot be read closes its Threads to the caller.
-  runtimeConfig.current = () =>
-    ({
-      openKitConfig: {},
-      workspaceConfigs: [],
-      compiledServerPolicy: compileServerPolicy(null),
-    }) as never;
+  const restriction = threadRestriction(requestId);
+  restriction.publish();
+  restriction.checkSelected();
   expect(await attention()).toEqual([]);
 });
 
