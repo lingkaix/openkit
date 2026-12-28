@@ -586,10 +586,10 @@ class RecordingEffects:
         if argv[:3] == ["docker", "buildx", "imagetools"]:
             reference = argv[4] if len(argv) > 4 else ""
             if ":sha-" in reference:
-                return 0, self.release_sha_digest + "\n", ""
+                return 0, json.dumps(self.release_sha_digest) + "\n", ""
             if reference.endswith(":0.1.0") or reference.rsplit(":", 1)[-1] == RELEASE_SOURCE["tag"][1:]:
-                return 0, self.release_version_digest + "\n", ""
-            return 0, self.release_tag_digest + "\n", ""
+                return 0, json.dumps(self.release_version_digest) + "\n", ""
+            return 0, json.dumps(self.release_tag_digest) + "\n", ""
         if argv[:2] == ["docker", "ps"]:
             names = self.containers if "-a" in argv else self.running
             return 0, "\n".join(sorted(names)) + ("\n" if names else ""), ""
@@ -624,7 +624,7 @@ class RecordingEffects:
                 return 0, "", ""
             if argv[2].endswith("/meta/_journal.json"):
                 container, journal = argv[2].split(":", 1)
-                scope = Path(journal).parents[1].name
+                scope = journal.split("/drizzle/", 1)[1].rsplit("/meta/_journal.json", 1)[0]
                 tags = ["0000_setup"]
                 if container == JOURNAL_CONTAINER_ID:
                     if scope == self.missing_candidate_journal:
@@ -730,8 +730,10 @@ class RecordingEffects:
             payload = {"boot": boot}
             self.diagnostics_payloads.append(payload)
             return 200, payload
-        if url.endswith("/api/diagnostics"):
-            return 200, {"migrations": {"applied": list(self.applied_migrations)}}
+        if url.endswith("/api/app/operations/storage.layout-report"):
+            if method != "POST" or body != {}:
+                raise AssertionError("Layout report must use its canonical empty-input binding.")
+            return 200, {"serverDb": {"appliedMigrations": list(self.applied_migrations)}}
         if url.endswith("/api/app/operations/workspace.list"):
             return 403, None
         if url.endswith("/api/app/operations/token.list"):
@@ -1968,7 +1970,7 @@ def journal_scopes(effects: RecordingEffects) -> List[str]:
     scopes = []
     for call in effects.calls:
         if call[:2] == ["docker", "cp"] and "/drizzle/" in call[2] and call[2].endswith("/meta/_journal.json"):
-            scopes.append(call[2].split("/drizzle/")[1].split("/")[0])
+            scopes.append(call[2].split("/drizzle/")[1].rsplit("/meta/_journal.json", 1)[0])
     return scopes
 
 
@@ -2278,6 +2280,37 @@ class MigrationJournalTests(unittest.TestCase):
             assert_no_replacement(self, effects)
             self.assertEqual(os.readlink(root / "web" / "current"), PREV_COMMIT)
 
+    def test_nested_nanohost_journal_difference_refuses_before_change(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.candidate_journal_entries["extensions/nanohost"] = ["0000_setup", "0006_rename_last_used_entry"]
+            source = pin_series(effects, "v0.2.0-rc.8", "v0.2.0-rc.9")
+            _path, effects, _, result = _prepare(module, root, source=source, effects=effects)
+            error = result.get("error") or {}
+            self.assertEqual(error.get("code"), "app_update_invalid_request", result)
+            self.assertIn("extensions/nanohost migration journal", error.get("message", ""))
+            self.assertIn("stopped-App", error.get("message", ""))
+            self.assertNotIn("fresh Data Root", error.get("message", ""))
+            self.assertEqual(list((root / "receipts").glob("*.json")), [])
+            assert_no_replacement(self, effects)
+
+    def test_rc7_journal_difference_requires_fresh_installation(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.candidate_journal_entries["core"] = ["0000_setup", "0001_append"]
+            source = pin_series(effects, "v0.2.0-rc.7", "v0.2.0-rc.9")
+            _path, effects, _, result = _prepare(module, root, source=source, effects=effects)
+            error = result.get("error") or {}
+            self.assertEqual(error.get("code"), "app_update_invalid_request", result)
+            self.assertIn("fresh Data Root", error.get("message", ""))
+            self.assertNotIn("stopped-App", error.get("message", ""))
+            self.assertEqual(list((root / "receipts").glob("*.json")), [])
+            assert_no_replacement(self, effects)
+
     def test_same_series_prerelease_prepares_after_four_journal_check(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory() as tmp:
@@ -2286,7 +2319,10 @@ class MigrationJournalTests(unittest.TestCase):
             source = pin_series(effects, "v0.2.0-rc.1", "v0.2.0")
             _path, effects, _, prepared = _prepare(module, root, source=source, effects=effects)
             self.assertEqual(prepared.get("stage"), "prepared", prepared)
-            self.assertCountEqual(set(journal_scopes(effects)), {"app", "core", "user", "workspace"})
+            self.assertCountEqual(
+                set(journal_scopes(effects)),
+                {"app", "core", "user", "workspace", "extensions/nanohost", "services/server-knowledge"},
+            )
             self.assertNotIn("fresh Data Root", json.dumps(prepared))
 
     def test_start_and_apply_refuse_legacy_receipt_for_workspace_migration(self) -> None:
@@ -2353,6 +2389,49 @@ class MigrationJournalTests(unittest.TestCase):
             effects.run = reformat_target_journal
             _, _, _, prepared = _prepare(module, Path(tmp), effects=effects)
             self.assertEqual(prepared.get("stage"), "prepared", prepared)
+
+    def test_apply_reads_live_migrations_from_layout_report(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            _config_path, effects, _prepared, body = _start_apply(module, Path(tmp))
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertTrue(
+                any(url.endswith("/api/app/operations/storage.layout-report") for url in effects.http_calls)
+            )
+            self.assertFalse(any(url.endswith("/api/diagnostics") for url in effects.http_calls))
+
+    def test_smoke_failure_keeps_the_real_target_error(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            config_path, effects, _code, prepared = _prepare(module, root, effects=effects)
+            invoke(
+                module,
+                {"maintenanceConsent": True, "op": "start", "requestId": prepared["requestId"]},
+                config_path,
+                effects=effects,
+            )
+            run = effects.run
+
+            def smoke_fail(argv, timeout=None):
+                if argv[:2] == ["docker", "run"] and "openkit-app-smoke" in argv:
+                    return 1, "", "Missing required restore flag: --backup-root\nCaddy failed to bind\n"
+                return run(argv, timeout)
+
+            effects.run = smoke_fail
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertIn("Caddy failed to bind", body.get("error") or body.get("message") or "")
+            self.assertNotIn("Missing required restore flag", json.dumps(body))
+            self.assertEqual(effects.running, {CONTAINER})
 
 
 class PrepareReceiptTests(unittest.TestCase):
@@ -3088,7 +3167,7 @@ class ReceiptLifecycleTests(unittest.TestCase):
                 module, {"op": "start", "requestId": request_id, "maintenanceConsent": True},
                 path, effects, now=lambda: clock["t"],
             )
-            self.assertEqual(clock["t"], 1_000_603.0)
+            self.assertEqual(clock["t"], 1_000_605.0)
             self.assertEqual((started.get("error") or {}).get("code"), "app_update_expired", started)
             self.assertEqual(receipt.read_bytes(), original)
             self.assertFalse(any(call[:1] == ["systemd-run"] for call in effects.calls))
@@ -5766,6 +5845,60 @@ class PrepareBindingEligibilityTests(unittest.TestCase):
             )[1]
             self.assertEqual(body["stage"], "succeeded", body)
             self.assertEqual(body["previousAppRestored"], False, body)
+
+
+class RegistryDigestFormatTests(unittest.TestCase):
+    def _helper(self, stdout: str, code: int = 0):
+        module = load_helper()
+
+        class Effects:
+            def __init__(self) -> None:
+                self.calls: List[List[str]] = []
+
+            def run(self, argv: List[str], timeout: Optional[int] = None) -> Tuple[int, str, str]:
+                self.calls.append(list(argv))
+                return code, stdout, "inspect failed" if code else ""
+
+        helper = module.AppUpdateHelper.__new__(module.AppUpdateHelper)
+        helper.effects = Effects()
+        return module, helper
+
+    def test_registry_digest_accepts_one_json_string_and_keeps_the_format_argument(self) -> None:
+        module, helper = self._helper(json.dumps(DIGEST) + "\n")
+        self.assertEqual(helper._registry_digest("example/openkit-app:v0.2.0-rc.9"), DIGEST)
+        self.assertEqual(
+            helper.effects.calls,
+            [[
+                "docker",
+                "buildx",
+                "imagetools",
+                "inspect",
+                "example/openkit-app:v0.2.0-rc.9",
+                "--format",
+                "{{json .Manifest.Digest}}",
+            ]],
+        )
+
+    def test_registry_digest_refuses_truncated_json_before_effect(self) -> None:
+        module, helper = self._helper('"' + DIGEST + "\n")
+        with self.assertRaises(module.HelperError) as raised:
+            helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
+        self.assertEqual(raised.exception.code, "app_update_unavailable")
+        self.assertEqual(len(helper.effects.calls), 1)
+
+    def test_registry_digest_refuses_doubled_quotes_before_effect(self) -> None:
+        module, helper = self._helper('""' + DIGEST + '""\n')
+        with self.assertRaises(module.HelperError) as raised:
+            helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
+        self.assertEqual(raised.exception.code, "app_update_unavailable")
+        self.assertEqual(len(helper.effects.calls), 1)
+
+    def test_registry_digest_refuses_escaped_lf_inside_the_json_string(self) -> None:
+        module, helper = self._helper(json.dumps(DIGEST + "\n"))
+        with self.assertRaises(module.HelperError) as raised:
+            helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
+        self.assertEqual(raised.exception.code, "app_update_unavailable")
+        self.assertEqual(len(helper.effects.calls), 1)
 
 
 if __name__ == "__main__":

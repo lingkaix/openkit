@@ -144,14 +144,12 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
-        if path == "/api/diagnostics":
-            self._send(200, {"migrations": {"applied": fixture["appliedMigrations"]}})
-        else:
-            self._send(404)
+        self._send(404)
     def do_POST(self):
         if self.path == "/api/app/operations/credential.list":
             self._send(200, fixture["credentials"])
+        elif self.path == "/api/app/operations/storage.layout-report":
+            self._send(200, {"serverDb": {"appliedMigrations": fixture["appliedMigrations"]}})
         elif self.path == "/api/app/operations/diagnostics.app":
             self._send(200, {"boot": fixture["boot"]})
         elif self.path == "/api/app/operations/app-update.preflight":
@@ -301,7 +299,7 @@ def write_source_tree(
     web = root / "web"
     web.mkdir(parents=True, exist_ok=True)
     (web / "index.html").write_text(web_body, encoding="utf-8")
-    for scope in ("app", "core", "user", "workspace"):
+    for scope in ("app", "core", "user", "workspace", "extensions/nanohost", "services/server-knowledge"):
         journal = root / "drizzle" / scope / "meta" / "_journal.json"
         journal.parent.mkdir(parents=True)
         journal.write_text('{"entries":[{"idx":0,"tag":"0000_setup","when":1}]}\n', encoding="utf-8")
