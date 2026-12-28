@@ -33,6 +33,7 @@ import { coreTarget } from '../storage/workspace-target.js';
 import {
   type CoreWorkspaceRegistryRecord,
   readCoreWorkspaceRegistryOffMain,
+  type WorkspaceRestoreCanonicalChoice,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -51,7 +52,10 @@ import {
   openRestored,
   placeRestore,
   type ReloadRestoredWorkspace,
+  type RestoreAdmission,
+  recheckRestore,
   restoreBudget,
+  restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
 
@@ -102,6 +106,12 @@ export function mapBackupWorkerError(error: unknown): never {
     if (error.code === 'invalid_request') {
       throw new OperationError('invalid_request', error.message, 400, { cause: error });
     }
+    if (error.code === 'restore_choice_changed') {
+      throw new OperationError('conflict', error.message, 409, {
+        cause: error,
+        details: { reason: error.code },
+      });
+    }
     if (error.code === 'conflict') {
       throw new OperationError('conflict', error.message, 409, { cause: error });
     }
@@ -148,23 +158,26 @@ export function buildSnapshotReport(input: {
   readonly manifestDigest: string;
   readonly currentRevision?: number | undefined;
   readonly interruptedTurnIds?: readonly string[] | undefined;
+  readonly unknownEffectTurnIds?: readonly string[] | undefined;
   readonly vault?: WorkspaceRestoreVault | undefined;
   readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+  readonly nextAction?: WorkspaceSnapshotReport['nextAction'] | undefined;
 }): WorkspaceSnapshotReport {
-  const totalBytes = input.manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
+  const { manifest } = input;
+  const totalBytes = manifest.inventory.reduce((sum, entry) => sum + entry.bytes, 0);
   const topRoots = new Set<string>(['db']);
-  for (const entry of input.manifest.inventory) {
+  for (const entry of manifest.inventory) {
     const first = entry.path.split('/')[0];
     if (first) topRoots.add(first);
   }
-  for (const dir of input.manifest.directories) {
+  for (const dir of manifest.directories) {
     const first = dir.path.split('/')[0];
     if (first) topRoots.add(first);
   }
-  const omittedProjections = input.manifest.omissions
+  const omittedProjections = manifest.omissions
     .filter((entry) => entry.what.startsWith('projection:'))
     .map((entry) => entry.what.slice('projection:'.length));
-  const omittedVolumes = input.manifest.omissions
+  const omittedVolumes = manifest.omissions
     .filter((entry) => entry.what.startsWith('worker-volume:'))
     .map((entry) => entry.what.slice('worker-volume:'.length));
   const externalDependencies: Array<{
@@ -172,7 +185,7 @@ export function buildSnapshotReport(input: {
     readonly reference: string;
     readonly availability: 'omitted';
   }> = [];
-  for (const omission of input.manifest.omissions) {
+  for (const omission of manifest.omissions) {
     if (omission.what === 'vault-secret-material') {
       externalDependencies.push({
         kind: 'vault',
@@ -190,16 +203,16 @@ export function buildSnapshotReport(input: {
   return WorkspaceSnapshotReportSchema.parse({
     command: input.command,
     disposition: input.disposition,
-    workspaceId: input.manifest.workspaceId,
+    workspaceId: manifest.workspaceId,
     ...(input.currentRevision !== undefined ? { currentRevision: input.currentRevision } : {}),
     capture: {
-      workspaceId: input.manifest.workspaceId,
-      backupId: input.manifest.backupId,
-      sourceDeploymentId: input.manifest.sourceDeploymentId,
-      knowledgeBaseIds: [...(input.manifest.knowledgeBaseIds ?? [])],
-      capturedRevision: input.manifest.capturedRevision,
+      workspaceId: manifest.workspaceId,
+      backupId: manifest.backupId,
+      sourceDeploymentId: manifest.sourceDeploymentId,
+      knowledgeBaseIds: [...(manifest.knowledgeBaseIds ?? [])],
+      capturedRevision: manifest.capturedRevision,
       manifestDigest: input.manifestDigest,
-      fileCount: input.manifest.inventory.length,
+      fileCount: manifest.inventory.length,
       totalBytes,
       coverage: {
         includedAuthorities: ['workspace-db', 'workspace-files'],
@@ -207,11 +220,11 @@ export function buildSnapshotReport(input: {
         omittedProjections,
         omittedVolumes,
         externalDependencies,
-        lostWorkerFiles: lostWorkerFilesOf(input.manifest),
+        lostWorkerFiles: [...lostWorkerFilesOf(manifest)],
       },
       source: { kind: 'live-workspace' },
       interruptedTurnIds: [...(input.interruptedTurnIds ?? [])],
-      unknownEffectTurnIds: [],
+      unknownEffectTurnIds: [...(input.unknownEffectTurnIds ?? [])],
       ...(input.vault ? { vault: input.vault } : {}),
       ...(input.knowledgeSchemaChange !== undefined
         ? { knowledgeSchemaChange: input.knowledgeSchemaChange }
@@ -219,7 +232,7 @@ export function buildSnapshotReport(input: {
     },
     droppedSourceMemberIds: [],
     restrictedRecovery: false,
-    nextAction: 'none',
+    nextAction: input.nextAction ?? 'none',
   });
 }
 
@@ -239,7 +252,10 @@ export async function captureWorkspaceBackupOffMain(
     readonly backupId: string;
     readonly purpose: ServerWorkspaceBackupPurpose;
     readonly requestId?: string | undefined;
+    readonly expectedWorkerLossDigest?: string | null | undefined;
     readonly requestBinding?: ServerWorkspaceBackupRequestBinding | null | undefined;
+    /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
+    readonly replayWithoutSourceBackup?: boolean | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly withinFreeze?: WorkspaceFreeze | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -375,6 +391,7 @@ export async function captureWorkspaceBackupOffMain(
                 capturedRevision,
                 purpose: input.purpose,
                 request: requestBinding,
+                expectedWorkerLossDigest: input.expectedWorkerLossDigest,
                 knowledgeBaseIds: preflight.knowledgeBaseIds,
                 omittedVolumes: preflight.omittedVolumes,
                 createdAt: new Date().toISOString(),
@@ -593,6 +610,7 @@ async function keepReplacedWorkspace(
     readonly request: ServerWorkspaceBackupRequestBinding;
     readonly acceptDamagedState: string | undefined;
     readonly legalHoldsReadable: boolean;
+    readonly expectedWorkerLossDigest: string | null | undefined;
     readonly fileAdmission: FileStorageAdmission | undefined;
     readonly withinFreeze: WorkspaceFreeze;
     readonly signal: AbortSignal;
@@ -607,6 +625,7 @@ async function keepReplacedWorkspace(
       workspaceId,
       backupId,
       purpose: 'preservation',
+      expectedWorkerLossDigest: input.expectedWorkerLossDigest,
       requestBinding: request,
       fileAdmission: input.fileAdmission,
       withinFreeze: input.withinFreeze,
@@ -614,6 +633,13 @@ async function keepReplacedWorkspace(
     });
     if (capture) return { manifestDigest: capture.manifestDigest, failedChecks: [] };
   } catch (error) {
+    // A stale review cannot authorize keeping a damaged original instead.
+    if (
+      error instanceof OperationError &&
+      error.cause instanceof FileWorkerError &&
+      error.cause.code === 'restore_choice_changed'
+    )
+      throw error;
     captureError = error;
   }
 
@@ -676,14 +702,31 @@ async function keepReplacedWorkspace(
  */
 export async function restoreWorkspaceBackupOffMain(
   dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
+  input: RestoreAdmission & {
     readonly workspaceId: string;
     readonly backupId: string;
     readonly requestId: string;
     readonly acknowledgeLostSafety: boolean;
     /** The digest of the damage that a person accepts, when the replaced Workspace is damaged. */
     readonly acceptDamagedState?: string | undefined;
+    /** Canonical choice reviewed by the administrator; bound into the request hash and rechecked under exclusion. */
+    readonly confirmedChoice?: WorkspaceRestoreCanonicalChoice | undefined;
+    /** Optional exclusion-time recomputation supplied by the report owner to verify `confirmedChoice` under writer freeze. */
+    readonly recomputeChoiceUnderExclusion?:
+      | ((context: {
+          readonly workspaceId: string;
+          readonly backupId: string;
+          readonly manifestDigest: string;
+          readonly backupCreatedAt: string;
+          readonly record: CoreWorkspaceRegistryRecord;
+          readonly holdRecordIds: readonly string[] | null;
+        }) => Promise<{
+          readonly choice: WorkspaceRestoreCanonicalChoice;
+          readonly liveWorkerLossDigest: string | null;
+        }>)
+      | undefined;
+    /** When true, completed W1 replay returns proved surviving evidence without reading the source backup. */
+    readonly replayWithoutSourceBackup?: boolean | undefined;
     readonly fileAdmission?: FileStorageAdmission | undefined;
     readonly reloadRecoveredWorkspace?: ReloadRestoredWorkspace | undefined;
     readonly restoreBudgetMs?: number | undefined;
@@ -718,6 +761,7 @@ export async function restoreWorkspaceBackupOffMain(
         backupId: input.backupId,
         acknowledgeLostSafety: true,
         ...(input.acceptDamagedState ? { acceptDamagedState: input.acceptDamagedState } : {}),
+        ...(input.confirmedChoice ? { confirmedChoice: input.confirmedChoice } : {}),
       } as const;
       const client = getCoreStorageClient(dataRoot);
       const core = coreTarget(dataRoot);
@@ -727,7 +771,7 @@ export async function restoreWorkspaceBackupOffMain(
           core,
           workspaceStorageOperations.ops.restoreReceiptRead,
           {
-            caller: restoreCaller,
+            ...restorePrincipal(input),
             query: { ...command, requestId },
           }
         );
@@ -739,39 +783,69 @@ export async function restoreWorkspaceBackupOffMain(
           );
         }
         if (existingReceipt.status === 'match') {
-          if (!isScopeAdmitted(dataRoot, 'workspace', input.workspaceId)) {
+          const scopeOpen = isScopeAdmitted(dataRoot, 'workspace', input.workspaceId);
+          const replayReportWithoutCapture = () =>
+            WorkspaceSnapshotReportSchema.parse({
+              command: 'restore',
+              disposition: 'restored',
+              workspaceId: input.workspaceId,
+              currentRevision:
+                existingReceipt.toRevision ?? existingReceipt.record.registryRevision,
+              selection: { kind: 'admission', requestId },
+              droppedSourceMemberIds: [],
+              restrictedRecovery: false,
+              nextAction: scopeOpen ? 'none' : 'inspect',
+            });
+          // Choice-bound callers read surviving W1/W7 evidence directly without reopening the backup
+          // and return proved completed W1 replay even if post-W1 scope refresh left the scope closed
+          // (so restore-report pairs the proved outcome with separately sampled current holds).
+          if (input.replayWithoutSourceBackup) {
+            return replayReportWithoutCapture();
+          }
+          if (!scopeOpen) {
             throw new OperationError(
               'recovery_required',
               'Workspace was restored, but runtime configuration refresh remains unresolved; scope is fenced until recovery.',
               409
             );
           }
-          const verified = await fileWorkerVerifyWorkspaceBackup(
-            {
-              dataRoot,
-              workspaceId: input.workspaceId,
-              backupId: input.backupId,
-              expectedPurposes: ['backup', 'preservation'],
-            },
-            input.signal
-          );
-          return buildSnapshotReport({
-            command: 'restore',
-            disposition: 'restored',
-            manifest: verified.manifest,
-            manifestDigest: verified.manifestDigest,
-            currentRevision: existingReceipt.record.registryRevision,
-            interruptedTurnIds: existingReceipt.interruptedTurnIds,
-            vault: existingReceipt.vault,
-            knowledgeSchemaChange: existingReceipt.knowledgeSchemaChange,
-          });
+          try {
+            const verified = await fileWorkerVerifyWorkspaceBackup(
+              {
+                dataRoot,
+                workspaceId: input.workspaceId,
+                backupId: input.backupId,
+                expectedPurposes: ['backup', 'preservation'],
+              },
+              input.signal
+            );
+            if (verified.manifestDigest !== existingReceipt.sourceManifestDigest)
+              return replayReportWithoutCapture();
+            return buildSnapshotReport({
+              command: 'restore',
+              disposition: 'restored',
+              manifest: verified.manifest,
+              manifestDigest: verified.manifestDigest,
+              currentRevision:
+                existingReceipt.toRevision ?? existingReceipt.record.registryRevision,
+              interruptedTurnIds: existingReceipt.interruptedTurnIds,
+              vault: existingReceipt.vault,
+              knowledgeSchemaChange: existingReceipt.knowledgeSchemaChange,
+              nextAction: scopeOpen ? 'none' : 'inspect',
+            });
+          } catch {
+            return replayReportWithoutCapture();
+          }
         }
         return null;
       };
 
       // 1. Check completed restore receipt & prior W1 effects BEFORE acquiring freeze or touching files.
       const earlyReplay = await lookupAndReplayRestoreReceipt();
-      if (earlyReplay) return earlyReplay;
+      if (earlyReplay) {
+        await recheckRestore(dataRoot, input);
+        return earlyReplay;
+      }
 
       // 2. Verify the entire source backup off-Main BEFORE freezing the Workspace or making any
       //    preservation backup (rejects incompatible-version, damaged, or non-restorable bundles
@@ -799,7 +873,7 @@ export async function restoreWorkspaceBackupOffMain(
             core,
             workspaceStorageOperations.ops.restorePreflightRead,
             {
-              caller: restoreCaller,
+              ...restorePrincipal(input),
               preflight: { dataRoot, workspaceId: input.workspaceId },
             }
           );
@@ -810,6 +884,44 @@ export async function restoreWorkspaceBackupOffMain(
               409,
               { details: { holdRecordIds: preflight.holdRecordIds } }
             );
+          }
+          let expectedWorkerLossDigest: string | null | undefined;
+          if (input.confirmedChoice) {
+            const c = input.confirmedChoice;
+            if (
+              c.workspaceId !== input.workspaceId ||
+              c.backupId !== input.backupId ||
+              c.sourceManifestDigest !== verified.manifestDigest ||
+              c.backupCapturedAt !== verified.manifest.createdAt ||
+              c.targetGeneration !== preflight.record.activeDbGeneration ||
+              c.targetRegistryRevision !== preflight.record.registryRevision
+            ) {
+              throw new OperationError(
+                'conflict',
+                'The Workspace or backup changed after the restore choice was reviewed. Review the updated comparison before continuing.',
+                409,
+                { details: { reason: 'restore_choice_changed' } }
+              );
+            }
+            if (input.recomputeChoiceUnderExclusion) {
+              const recomputed = await input.recomputeChoiceUnderExclusion({
+                workspaceId: input.workspaceId,
+                backupId: input.backupId,
+                manifestDigest: verified.manifestDigest,
+                backupCreatedAt: verified.manifest.createdAt,
+                record: preflight.record,
+                holdRecordIds: preflight.holdRecordIds,
+              });
+              if (sha256CanonicalJson(recomputed.choice) !== sha256CanonicalJson(c)) {
+                throw new OperationError(
+                  'conflict',
+                  'The Workspace state, access, or unknowns changed after the restore choice was reviewed. Review the updated comparison before continuing.',
+                  409,
+                  { details: { reason: 'restore_choice_changed' } }
+                );
+              }
+              expectedWorkerLossDigest = recomputed.liveWorkerLossDigest;
+            }
           }
 
           const preservationBackupId = allocateEntityId('wsbak');
@@ -831,6 +943,7 @@ export async function restoreWorkspaceBackupOffMain(
             readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
           };
           try {
+            await recheckRestore(dataRoot, input);
             // The replaced Workspace is kept before anything about it changes.
             const { manifestDigest: preservationManifestDigest, failedChecks } =
               await keepReplacedWorkspace(dataRoot, {
@@ -845,6 +958,7 @@ export async function restoreWorkspaceBackupOffMain(
                 },
                 acceptDamagedState: input.acceptDamagedState,
                 legalHoldsReadable: preflight.holdRecordIds !== null,
+                expectedWorkerLossDigest,
                 fileAdmission: input.fileAdmission,
                 withinFreeze: freeze,
                 signal: budget.signal(),
@@ -852,12 +966,14 @@ export async function restoreWorkspaceBackupOffMain(
             budget.check();
             // Transition W7: Archived -> Restoring (retaining predecessor generation n).
             // Inside try/catch so a lost W7 reply triggers ordered Core inspection + live reversal.
+            await input.recheck();
+            budget.check();
             w7Dispatched = true;
             const restoring = await client.write(
               core,
               workspaceStorageOperations.ops.restoreStartCommit,
               {
-                caller: restoreCaller,
+                ...restorePrincipal(input),
                 start: {
                   ...command,
                   dataRoot,
@@ -872,7 +988,8 @@ export async function restoreWorkspaceBackupOffMain(
             const { registryRevision } = restoring.value;
             w7Revision = registryRevision;
             const placed = await placeRestore(dataRoot, {
-              caller: restoreCaller,
+              ...restorePrincipal(input),
+              recheck: input.recheck,
               command,
               requestId,
               replaced: restoring.value,
@@ -969,6 +1086,7 @@ export async function restoreWorkspaceBackupOffMain(
         },
         { ...(input.signal ? { signal: input.signal } : {}), tolerateCorruptCold: true }
       );
+      await recheckRestore(dataRoot, input);
       return report;
     } catch (error) {
       mapBackupWorkerError(error);

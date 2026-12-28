@@ -25,6 +25,15 @@ import {
   writeGatewayRouteLineageOffMain,
 } from './gateway-storage.js';
 
+/** Gateway entry for atomic external Action admission, settlement and replay. */
+export {
+  ACTION_RECEIPT_RESULT_MAX_BYTES,
+  type ActionReceiptExtension,
+  findActionReceiptOffMain,
+  finishCapabilityCallOffMain,
+  startCapabilityCallOffMain,
+} from './gateway-storage.js';
+
 export type {
   CapabilityAuditLineage,
   CapabilityCallLedgerRecord,

@@ -16,6 +16,7 @@ import {
 import {
   refuseScope,
   type ScopeAdmissionFailure,
+  scopeAdmissionFailures,
   scopeAuthorityFailure,
   settleWorkspaceRecoveryScope,
 } from '../bootstrap/readiness.js';
@@ -29,9 +30,15 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
-  fileWorkerListWorkspaceRestoreSlots,
   fileWorkerRetireWorkspaceRestoreSlot,
+  fileWorkerScanWorkspaceRestoreSlots,
+  fileWorkerVerifyKeptWorkspace,
 } from '../storage/file-worker-client.js';
+import type {
+  FileWorkerKeptWorkspace,
+  FileWorkerWorkspaceRestoreScan,
+  FileWorkerWorkspaceRestoreSlotEntry,
+} from '../storage/file-worker-protocol.js';
 import { workspaceGenerationPath, workspaceLiveDir } from '../storage/fs-layout.js';
 import {
   IncompleteWorkspaceGenerationError,
@@ -47,8 +54,10 @@ import {
 } from '../storage-operations/workspace.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import {
+  keptWorkspaceOf,
   type ReloadRestoredWorkspace,
   removeReplacedWorkspace,
+  type restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
 
@@ -503,6 +512,122 @@ export async function createWorkspaceOffMain(
 }
 
 /**
+ * Match the observed revision to the original and its ending before another slot can change.
+ * The storage lookup checks the registry, generation, receipts and exact W7/W1/W2 coordinates.
+ */
+export async function checkWorkspaceRestoreSlot(
+  dataRoot: string,
+  slot: FileWorkerWorkspaceRestoreSlotEntry,
+  principal: ReturnType<typeof restorePrincipal> | { readonly caller: typeof CORE_CALLER },
+  signal?: AbortSignal
+) {
+  const { workspaceId, w7Revision } = slot;
+  const lookup = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    workspaceStorageOperations.ops.restoreOriginalLookup,
+    { ...principal, query: { workspaceId, w7Revision } },
+    { signal }
+  );
+  return validateRestoreSlot(slot, lookup, (kept) =>
+    fileWorkerVerifyKeptWorkspace({ dataRoot, workspaceId, kept }, signal)
+  );
+}
+
+async function validateRestoreSlot(
+  slot: FileWorkerWorkspaceRestoreSlotEntry,
+  lookup: Parameters<typeof keptWorkspaceOf>[0] & {
+    readonly record: CoreWorkspaceRegistryRecord | null;
+    readonly isLatest: boolean;
+    readonly w2: { readonly originalKey: string } | null;
+  },
+  verifyKept: (kept: FileWorkerKeptWorkspace) => Promise<unknown>
+) {
+  const { w7Revision } = slot;
+  if (!lookup.w7 || !lookup.record || slot.hasCandidate === null || slot.hasPredecessor === null)
+    throw new OperationError('recovery_required', 'The restore slot cannot be attributed.', 409);
+  if (lookup.w1) {
+    if (slot.hasCandidate)
+      throw new OperationError(
+        'recovery_required',
+        'An unexplained candidate remains after restore.',
+        409
+      );
+    if (slot.hasPredecessor) await verifyKept(keptWorkspaceOf(lookup));
+    return slot.hasPredecessor ? 'predecessor' : null;
+  }
+  if (lookup.w2) {
+    if (slot.hasPredecessor)
+      throw new OperationError(
+        'recovery_required',
+        'An unexplained predecessor remains after reversal.',
+        409
+      );
+    return slot.hasCandidate ? 'candidate' : null;
+  }
+  if (
+    !lookup.isLatest ||
+    lookup.record.lifecycleState !== 'restoring' ||
+    lookup.record.registryRevision !== w7Revision
+  )
+    throw new OperationError('recovery_required', 'The restore slot has no current start.', 409);
+  return 'open';
+}
+
+async function reconcileRestoreSlots(
+  dataRoot: string,
+  scan: FileWorkerWorkspaceRestoreScan,
+  held: Set<string>,
+  check: (slot: FileWorkerWorkspaceRestoreSlotEntry) => ReturnType<typeof validateRestoreSlot>
+) {
+  for (const { workspaceId, message } of scan.failures) {
+    held.add(workspaceId);
+    refuseScope(dataRoot, {
+      scope: 'workspace',
+      id: workspaceId,
+      check: 'recovery',
+      reasonCategory: 'unreadable',
+      cause: new Error(message),
+    });
+  }
+  // No reversal or retirement until the entire scan has been reconciled.
+  const victims: FileWorkerWorkspaceRestoreSlotEntry[] = [];
+  for (const slot of scan.slots) {
+    if (held.has(slot.workspaceId)) continue;
+    try {
+      const victim = await check(slot);
+      if (victim === 'candidate' || victim === 'predecessor') victims.push(slot);
+    } catch (error) {
+      held.add(slot.workspaceId);
+      refuseScope(dataRoot, {
+        scope: 'workspace',
+        id: slot.workspaceId,
+        check: 'recovery',
+        cause: error,
+      });
+    }
+  }
+  return victims;
+}
+
+/** Hold before migration can configure SQLite or reap files. Recovery rechecks under the workers. */
+export async function preflightWorkspaceRestores(
+  dataRoot: string,
+  scan: FileWorkerWorkspaceRestoreScan,
+  read: (slot: FileWorkerWorkspaceRestoreSlotEntry) => Parameters<typeof validateRestoreSlot>[1],
+  verify: (input: {
+    dataRoot: string;
+    workspaceId: string;
+    kept: FileWorkerKeptWorkspace;
+  }) => Promise<void>
+) {
+  await reconcileRestoreSlots(dataRoot, scan, new Set(), (slot) =>
+    validateRestoreSlot(slot, read(slot), (kept) =>
+      verify({ dataRoot, workspaceId: slot.workspaceId, kept })
+    )
+  );
+}
+
+/**
  * Boot recovery for `Restoring` Workspaces and leftover `workspaces/.restore/` slots left
  * unfinished by a prior crash (`design-ws-restore-1222.md`).
  *
@@ -521,8 +646,42 @@ export async function recoverRestoringWorkspaces(
   const client = getCoreStorageClient(dataRoot);
   const core = coreTarget(dataRoot);
   const listed = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'restoring-list' });
+  // Verify the shared namespace before any reversal. A bad Workspace may have no readable revision.
+  // An unpublished creation may be checked again. Its admission hold stays until verification
+  // and activation succeed. The current slot scan can still block that check.
+  const unpublished = new Set(
+    listed.kind === 'restoring-list'
+      ? listed.records
+          .filter((row) => row.activeDbGeneration === null)
+          .map((row) => row.workspaceId)
+      : []
+  );
+  const held = new Set<string>();
+  for (const failure of scopeAdmissionFailures(dataRoot)) {
+    if (failure.scope !== 'workspace' || failure.check !== 'recovery') continue;
+    if (
+      failure.detail === 'unpublished-candidate-kept' &&
+      failure.stage === undefined &&
+      unpublished.has(failure.id)
+    )
+      continue;
+    held.add(failure.id);
+  }
+  const hold = (workspaceId: string, cause: unknown) => {
+    held.add(workspaceId);
+    refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'recovery', cause });
+  };
+  const inspectSlots = async () =>
+    reconcileRestoreSlots(
+      dataRoot,
+      await fileWorkerScanWorkspaceRestoreSlots(dataRoot),
+      held,
+      (slot) => checkWorkspaceRestoreSlot(dataRoot, slot, { caller: CORE_CALLER })
+    );
+  let remainingSlots = await inspectSlots();
   if (listed.kind === 'restoring-list') {
     for (const row of listed.records) {
+      if (held.has(row.workspaceId)) continue;
       if (row.activeDbGeneration !== null) {
         try {
           await reverseRestore(dataRoot, {
@@ -533,14 +692,7 @@ export async function recoverRestoringWorkspaces(
             reloadRecoveredWorkspace: options?.reloadRecoveredWorkspace,
           });
         } catch (error) {
-          // Contradictory, missing, or unreadable layout: keep ALL remaining bytes intact and
-          // quarantine ONLY this Workspace so sibling scopes still boot.
-          refuseScope(dataRoot, {
-            scope: 'workspace',
-            id: row.workspaceId,
-            check: 'recovery',
-            cause: error,
-          });
+          hold(row.workspaceId, error);
         }
         continue;
       }
@@ -592,6 +744,7 @@ export async function recoverRestoringWorkspaces(
             workspaceGenerationPath(workspaceLiveDir(dataRoot, row.workspaceId), row.workspaceId, 1)
           );
         } else {
+          held.add(row.workspaceId);
           // A-STO-58: an unverifiable candidate keeps its files and reservation; only this Workspace stays closed.
           refuseScope(dataRoot, {
             scope: 'workspace',
@@ -602,6 +755,7 @@ export async function recoverRestoringWorkspaces(
           });
         }
       } catch (error) {
+        held.add(row.workspaceId);
         logRedactedErrorCause('workspace-recovery-unverifiable', error, {
           workspaceId: row.workspaceId,
         });
@@ -618,45 +772,22 @@ export async function recoverRestoringWorkspaces(
   }
 
   // Finish committed victim retirement (P after W1, S after W2) for any leftover .restore slots.
-  const remainingSlots = await fileWorkerListWorkspaceRestoreSlots({ dataRoot }).catch(() => []);
+  if (listed.kind === 'restoring-list' && listed.records.length > 0)
+    remainingSlots = await inspectSlots();
   for (const slot of remainingSlots) {
+    if (held.has(slot.workspaceId)) continue;
     try {
-      const lookup = await client.read(core, workspaceStorageOperations.ops.restoreOriginalLookup, {
-        caller: CORE_CALLER,
-        query: { workspaceId: slot.workspaceId, w7Revision: slot.w7Revision },
-      });
-      if (lookup.w1) {
-        if (slot.hasCandidate) {
-          throw new Error('Unexpected candidate directory left after committed W1.');
-        }
-        if (slot.hasPredecessor) {
-          await removeReplacedWorkspace(dataRoot, {
-            workspaceId: slot.workspaceId,
-            w7Revision: slot.w7Revision,
-          });
-        }
-      } else if (lookup.w2) {
-        if (slot.hasPredecessor) {
-          throw new Error('Unexpected predecessor directory left after committed W2.');
-        }
-        if (slot.hasCandidate) {
-          await fileWorkerRetireWorkspaceRestoreSlot({
-            dataRoot,
-            workspaceId: slot.workspaceId,
-            w7Revision: slot.w7Revision,
-            victim: 'candidate',
-          });
-        }
+      const victim = await checkWorkspaceRestoreSlot(dataRoot, slot, { caller: CORE_CALLER });
+      const { workspaceId, w7Revision } = slot;
+      if (victim === 'predecessor') {
+        await removeReplacedWorkspace(dataRoot, { workspaceId, w7Revision });
+      } else if (victim === 'candidate') {
+        await fileWorkerRetireWorkspaceRestoreSlot({ dataRoot, workspaceId, w7Revision, victim });
       } else {
-        throw new Error('Unattributed Workspace restore slot without matching W1 or W2 original.');
+        throw new Error('The restore ending changed before cleanup.');
       }
     } catch (error) {
-      refuseScope(dataRoot, {
-        scope: 'workspace',
-        id: slot.workspaceId,
-        check: 'recovery',
-        cause: error,
-      });
+      hold(slot.workspaceId, error);
     }
   }
 }

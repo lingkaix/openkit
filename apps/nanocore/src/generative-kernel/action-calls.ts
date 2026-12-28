@@ -1,11 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { isGeneralConnectorAction } from '@openkit/config-schema/action-declaration';
-import { ActorRefSchema, canonicalJsonText, deriveEntityId } from '@openkit/protocol';
+import { ActorRefSchema, canonicalJsonText } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
+import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { connectorOriginForRegion, prepareConnectorRead } from '../catalog/action-http.js';
 import { prepareGeneralConnectorCall } from '../catalog/connector-compiler.js';
 import {
@@ -13,6 +14,7 @@ import {
   type ActionKey,
   actionApprovalIds,
   actionApprovalOperations,
+  otherExternalApprovalId,
 } from '../history/action-approval-operations.js';
 import { type CapturedCall, changedNothing } from '../history/approved-commands.js';
 import type { GateRecord } from '../history/gate.js';
@@ -46,6 +48,7 @@ import {
   findPinnedMcpAction,
   isPersonActionCaller,
   isWorkerConnectorActionCaller,
+  previewExternalAction,
 } from './external-actions.js';
 
 type CallInput = OperationInput<'action.call'>;
@@ -76,19 +79,15 @@ const IntentSchema = z.strictObject({
     .strictObject({
       version: z.string(),
       bindingRevision: z.int().nonnegative(),
-      endpoint: z.string().nullable().optional(),
-      accountId: z.string().nullable().optional(),
-      starterUserId: z.string().nullable().optional(),
-      workerTurnId: z.string().nullable().optional(),
-      credentialVersions: z
-        .array(
-          z.strictObject({
-            grantId: z.string(),
-            field: z.string(),
-            secretVersion: z.int().nonnegative(),
-          })
-        )
-        .optional(),
+      endpoint: z.string().min(1),
+      accountId: z.string().nullable(),
+      credentialVersions: z.array(
+        z.strictObject({
+          grantId: z.string().min(1),
+          field: z.string().min(1),
+          secretVersion: z.int().nonnegative(),
+        })
+      ),
     })
     .optional(),
 });
@@ -124,6 +123,12 @@ const conflict = () =>
     'This requestId was already used for another call.',
     409
   );
+const recovery = () =>
+  new OperationError(
+    'recovery_required',
+    'The original write cannot be proved. Inspect the external system before making a new request.',
+    409
+  );
 const stale = () =>
   new OperationError(
     'policy_changed',
@@ -152,22 +157,14 @@ export const connectorActionApprovalWords = (input: {
   actionId: string;
   purpose: string;
   effect?: 'read' | 'write';
-  endpoint?: string;
-  accountId?: string;
 }) => {
   const read = input.effect === 'read';
-  const where = [
-    input.endpoint ? `at ${quoted(input.endpoint, 256)}` : null,
-    input.accountId ? `for account ${quoted(input.accountId, 128)}` : null,
-  ]
-    .filter(Boolean)
-    .join(' ');
   const note = read
     ? 'Policy requires approval before contacting this external system.'
     : 'OpenKit cannot undo this change.';
   return {
     title: `${read ? 'Read' : 'Run'} Action ${quoted(input.actionId, 80)} on connector ${quoted(input.entryId, 80)}`,
-    description: `An agent asks to ${read ? 'read via' : 'run'} ${quoted(input.actionId, 80)} on connector ${quoted(input.entryId, 80)}${where ? ` ${where}` : ''} once, with exactly the values of this request. ${note} The connector describes it as ${quoted(input.purpose, 512)}`,
+    description: `An agent asks to ${read ? 'read via' : 'run'} ${quoted(input.actionId, 80)} on connector ${quoted(input.entryId, 80)} once, with exactly the values of this request. ${note} The connector describes it as ${quoted(input.purpose, 512)}`,
   };
 };
 
@@ -201,6 +198,98 @@ function approvalKeyFor(
     appId: key.origin === 'app' ? key.appId : ACTION_APPROVAL_NAMESPACES[key.origin],
   };
 }
+/** Authorized detail only. The public request and the Worker Tool have distinct capture owners. */
+export async function previewActionApproval(dataRoot: string, gate: GateRecord) {
+  const { serverId, toolName, canonicalArgumentsJson, argumentsDigest, workspaceId } = gate;
+  if (!canonicalArgumentsJson) return null;
+  const captured = JSON.parse(canonicalArgumentsJson) as CallInput;
+  if (
+    canonicalJsonText(captured) !== canonicalArgumentsJson ||
+    sha256CanonicalJson(captured) !== argumentsDigest
+  )
+    return null;
+  const plain = { serverId, toolName, argumentsDigest, arguments: captured };
+  if (captured.key.origin === 'app') return plain;
+  if (!gate.catalogRevision) return null;
+  const worker = serverId === 'openkit-generative';
+  const operation = worker
+    ? toolName === 'action_read'
+      ? 'action.read'
+      : 'action.call'
+    : toolName;
+  if (operation !== 'action.read' && operation !== 'action.call') return null;
+  const effect = operation === 'action.read' ? 'read' : 'write';
+  const input = { ...captured, workspaceId };
+  let actor:
+    | Intent['requester']['actorRef']
+    | { agentId: string; turnId: string; launchId: string };
+  let binding: Intent['binding'];
+  if (worker) {
+    if (
+      !gate.agentId ||
+      !gate.launchId ||
+      !gate.packageDigest ||
+      !gate.raisingTurnId ||
+      captured.key.origin !== 'connector'
+    )
+      return null;
+    actor = { agentId: gate.agentId, turnId: gate.raisingTurnId, launchId: gate.launchId };
+  } else {
+    const intent = readGovernedIntent(gate.governedIntent, input.key.origin);
+    binding = intent.binding;
+    const ids = actionApprovalIds(approvalKeyFor(input, operation));
+    if (
+      intent.operation !== operation ||
+      !binding ||
+      captured.workspaceId !== workspaceId ||
+      ids.approvalId !== gate.requestId ||
+      ids.threadId !== gate.threadId ||
+      ids.turnId !== gate.raisingTurnId ||
+      intent.requester.credential.userId !== gate.responsibleUserId ||
+      binding.version !== input.version ||
+      binding.bindingRevision !== input.bindingRevision
+    )
+      return null;
+    actor = intent.requester.actorRef;
+    if (intent.requester.credential.kind === 'session') {
+      const original = await getCoreStorageClient(dataRoot).read(
+        await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+        actionApprovalOperations.ops.find,
+        {
+          owner: { kind: 'workspace', workspaceId },
+          caller: CORE_CALLER,
+          approvalId: gate.requestId,
+          requestId: input.requestId,
+        }
+      );
+      if (
+        original?.requesterAuthentication?.credentialKind !== 'session' ||
+        !original.requesterAuthentication.credentialId
+      )
+        return null;
+    }
+  }
+  const destination = await previewExternalAction(dataRoot, input, effect, worker);
+  if (
+    !destination ||
+    (binding &&
+      (binding.endpoint !== destination.endpoint ||
+        (binding.accountId !== null && binding.accountId !== destination.accountId)))
+  )
+    return null;
+  return {
+    ...plain,
+    actor,
+    representedPerson: gate.responsibleUserId,
+    effect,
+    destination,
+    consequence:
+      effect === 'write'
+        ? 'OpenKit cannot undo this change.'
+        : 'The destination receives the supplied values.',
+  };
+}
+
 async function findNamedAction(
   dataRoot: string,
   { workspaceId, key, version, bindingRevision }: OperationInput<'action.describe'>,
@@ -322,13 +411,11 @@ async function proposal(
           actionId: target.actionId,
           purpose: resolved.description.purpose,
           effect,
-          endpoint,
-          ...(target.accountId ? { accountId: target.accountId } : {}),
         })
       : effect === 'read'
         ? {
             title: `Read ${quoted(target.actionId, 80)} on ${quoted(resolved.serverId, 80)}`,
-            description: `Policy requires approval before contacting ${quoted(endpoint, 256)}.`,
+            description: 'Policy requires approval before contacting this external system.',
           }
         : mcpActionApprovalWords(resolved.serverId, target.actionId, resolved.description.purpose);
   return { resolved, requirement, binding, words, decision };
@@ -361,7 +448,12 @@ export function createActionCalls(
     { workspaceId, appId, requestId, operation }: ActionKey,
     run: () => Promise<T>
   ): Promise<T> {
-    const id = JSON.stringify([workspaceId, appId, operation, requestId]);
+    const id = JSON.stringify([
+      workspaceId,
+      appId.startsWith('origin:') ? null : appId,
+      operation,
+      requestId,
+    ]);
     const result = (calls.get(id) ?? Promise.resolve()).then(run, run);
     calls.set(id, result);
     try {
@@ -372,6 +464,7 @@ export function createActionCalls(
   }
   async function findApproval(key: ActionKey) {
     const { workspaceId } = key;
+    const otherApprovalId = otherExternalApprovalId(key);
     return await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       actionApprovalOperations.ops.find,
@@ -379,6 +472,7 @@ export function createActionCalls(
         owner: { kind: 'workspace', workspaceId },
         caller: CORE_CALLER,
         approvalId: actionApprovalIds(key).approvalId,
+        ...(otherApprovalId ? { otherApprovalId } : {}),
         requestId: key.requestId,
       }
     );
@@ -492,25 +586,71 @@ export function createActionCalls(
     );
     if (!found) return null;
     const { receipt, status, callId } = found;
+    // A-PRT-106 takes precedence over a mismatch, including a change of origin.
+    const running =
+      status === 'running' &&
+      activeWrites.has(JSON.stringify([input.workspaceId, input.requestId]));
+    if (!running && status !== 'succeeded' && status !== 'failed' && status !== 'denied')
+      throw recovery();
+    if (status === 'succeeded' && receipt.result === undefined && !receipt.resultOmitted)
+      throw recovery();
+    const { version, bindingRevision, ...key } = receipt.targetKey;
+    const gate = await findApproval(approvalKeyFor(input));
+    if (gate) {
+      if (
+        !gate.canonicalArgumentsJson ||
+        gate.resolution !== 'granted' ||
+        gate.toolName !== 'action.call' ||
+        gate.serverId !== ACTION_SERVER ||
+        (status === 'succeeded' && gate.disposition !== 'approved-executed') ||
+        (running && gate.claim !== 'claimed') ||
+        gate.disposition === 'outcome-unknown'
+      )
+        throw recovery();
+      const original = JSON.parse(gate.canonicalArgumentsJson) as CallInput;
+      const requester = gate.governedIntent?.requester as Intent['requester'] | undefined;
+      if (
+        gate.argumentsDigest !== sha256CanonicalJson(original) ||
+        original.requestId !== input.requestId ||
+        original.workspaceId !== input.workspaceId ||
+        gate.requestId !== actionApprovalIds(approvalKeyFor(original)).approvalId ||
+        !isDeepStrictEqual(key, original.key) ||
+        !isDeepStrictEqual(receipt.actorRef, requester?.actorRef) ||
+        gate.responsibleUserId !== requester?.credential?.userId ||
+        receipt.argumentsDigest !== `sha256:${sha256CanonicalJson(original.arguments)}` ||
+        (version === undefined
+          ? !!gate.catalogRevision || !!gate.governedIntent?.binding
+          : version !== original.version || bindingRevision !== original.bindingRevision)
+      )
+        throw recovery();
+      if (gate.canonicalArgumentsJson !== canonicalJsonText(input)) throw conflict();
+    } else if (version === undefined) {
+      // Pre-pin MCP results cannot prove equality without the original approval.
+      throw conflict();
+    }
     if (
-      !isDeepStrictEqual(receipt.targetKey, input.key) ||
-      receipt.argumentsDigest !== `sha256:${sha256CanonicalJson(input.arguments)}` ||
+      !isDeepStrictEqual(key, input.key) ||
       !isDeepStrictEqual(receipt.actorRef, context.actorRef) ||
-      (receipt.version !== undefined && receipt.version !== input.version) ||
-      (receipt.bindingRevision !== undefined && receipt.bindingRevision !== input.bindingRevision)
+      receipt.argumentsDigest !== `sha256:${sha256CanonicalJson(input.arguments)}` ||
+      (version !== undefined &&
+        (version !== input.version || bindingRevision !== input.bindingRevision))
     )
       throw conflict();
     const details = {
       capabilityCallId: callId,
       ...(found.errorCode ? { reason: found.errorCode } : {}),
     };
-    if (
-      status === 'running' &&
-      activeWrites.has(JSON.stringify([input.workspaceId, input.requestId]))
-    )
+    if (running)
       throw new OperationError(
         'approval_running',
         'OpenKit started the call and has no end of it yet. Send the same call again to read it. If this does not change, inspect the external system before sending a new call.',
+        409,
+        { details }
+      );
+    if (status === 'failed' && found.errorCode === 'precondition_failed')
+      throw new OperationError(
+        'precondition_failed',
+        'The destination rejected the original precondition.',
         409,
         { details }
       );
@@ -520,13 +660,6 @@ export function createActionCalls(
         'The call did not run and never will. A new call needs a new requestId.',
         409,
         { details }
-      );
-    if (status !== 'succeeded')
-      throw new OperationError(
-        'outcome_unknown',
-        'It is not known how this call ended. Inspect the external system before sending a new call.',
-        409,
-        { details: status === 'running' ? { ...details, reason: 'interrupted' } : details }
       );
     await proposal(runtime, input, 'action.call', context);
     return receipt.resultOmitted
@@ -544,7 +677,9 @@ export function createActionCalls(
     input: CallInput,
     operation: Operation,
     context: AdmittedOperationContext,
-    approved?: GateRecord
+    approved?: GateRecord,
+    identified = true,
+    onWriteRecorded?: () => void
   ): Promise<CallOutput | ReadOutput> {
     const { key } = input;
     if (
@@ -564,9 +699,15 @@ export function createActionCalls(
       if (stored) return stored;
     }
     const gate =
-      !approved && context.kind === 'public'
+      !approved && identified && context.kind === 'public'
         ? await findApproval(approvalKeyFor(input, operation))
         : null;
+    // A finished or uncertain approval without its write receipt is not an unused key.
+    if (
+      operation === 'action.call' &&
+      (gate?.disposition === 'outcome-unknown' || gate?.disposition === 'approved-executed')
+    )
+      throw recovery();
     const captured = gate ?? approved;
     const previous = captured ? sameRequest(captured, input, context) : undefined;
     // A refused or failed request stays terminal even if its target no longer exists.
@@ -611,10 +752,11 @@ export function createActionCalls(
           throw stale();
       },
     };
+    let approvalId = approved?.requestId;
     if (context.kind === 'worker') {
       if (!context.reviewAction) throw actionNotFound();
       const { requestId: _transport, ...effect } = input;
-      await context.reviewAction({
+      approvalId = await context.reviewAction({
         digest: sha256CanonicalJson({
           operation,
           effect,
@@ -629,6 +771,12 @@ export function createActionCalls(
         words,
       });
     } else if (!approved && requirement) {
+      if (!identified)
+        throw new OperationError(
+          'invalid_request',
+          'Provide a requestId for a read that requires approval.',
+          400
+        );
       const asked = await ask(
         input,
         operation,
@@ -642,19 +790,56 @@ export function createActionCalls(
       if (asked.catalogRevision !== catalogRevision) throw stale();
       throw withoutResult(asked);
     }
+    const lineage = context.kind === 'worker' ? context.lineage : null;
+    const evidence = {
+      operation,
+      effect: first.resolved.description.effect,
+      key,
+      version: input.version,
+      bindingRevision: input.bindingRevision,
+      approvalId: approvalId ?? null,
+      representedPerson:
+        context.actorRef.kind === 'user' ? context.actorRef.id : context.actorRef.responsibleUserId,
+    };
+    // Only declaration field names belong in Audit. The values stay in authorized detail.
+    const targetKeys = 'pin' in first.resolved ? first.resolved.pin.action.targets : [];
+    const summary = canonicalJsonText({ ...evidence, targetKeys });
+    const audited = {
+      ...current,
+      actionAudit: {
+        summary: Buffer.byteLength(summary) <= 2048 ? summary : canonicalJsonText(evidence),
+        threadId: approved?.threadId ?? lineage?.threadId ?? null,
+        turnId: approved?.raisingTurnId ?? lineage?.turnId ?? null,
+        ...(identified && operation === 'action.read' ? { commandRequestId: input.requestId } : {}),
+        onWriteRecorded,
+      },
+    };
     await current.recheckAdmission();
     const result = await (operation === 'action.read'
       ? key.origin === 'mcp'
-        ? executeMcpActionRead(runtime, { ...input, key }, current)
-        : executeConnectorActionRead(runtime, { ...input, key }, current)
+        ? executeMcpActionRead(runtime, { ...input, key }, audited)
+        : executeConnectorActionRead(runtime, { ...input, key }, audited)
       : key.origin === 'mcp'
-        ? executeMcpActionWrite(runtime, { ...input, key }, current, activeWrites)
-        : executeConnectorActionWrite(runtime, { ...input, key }, current, activeWrites));
+        ? executeMcpActionWrite(
+            runtime,
+            { ...input, key },
+            audited,
+            activeWrites,
+            approved?.requestId
+          )
+        : executeConnectorActionWrite(
+            runtime,
+            { ...input, key },
+            audited,
+            activeWrites,
+            approved?.requestId
+          ));
     await current.recheckAdmission();
     return result;
   }
 
   const runApproved: CapturedCall = async (approval) => {
+    let completedWrite = false;
     try {
       const input = JSON.parse(approval.canonicalArgumentsJson ?? 'null') as CallInput;
       const intent = readGovernedIntent(approval.governedIntent, input.key.origin);
@@ -688,7 +873,9 @@ export function createActionCalls(
             sameRequest(approval, call, ctx);
             return call.key.origin === 'app'
               ? callApp(call, ctx, intent)
-              : external(call, 'action.call', ctx, approval);
+              : external(call, 'action.call', ctx, approval, true, () => {
+                  completedWrite = true;
+                });
           },
           'action.read': async (read: ReadInput, ctx: AdmittedOperationContext) => {
             if (!read.requestId) throw stale();
@@ -715,7 +902,11 @@ export function createActionCalls(
               : null,
       };
     } catch (error) {
-      const unknown = error instanceof OperationError && error.code === 'outcome_unknown';
+      // A refusal to disclose a recorded result cannot undo the external effect.
+      if (completedWrite) return { disposition: 'approved-executed', reason: null, result: null };
+      const unknown =
+        error instanceof OperationError &&
+        (error.code === 'outcome_unknown' || error.code === 'recovery_required');
       return {
         disposition: !unknown && changedNothing(error) ? 'execution-error' : 'outcome-unknown',
         reason: error instanceof OperationError ? error.code : 'effect-unproven',
@@ -727,16 +918,10 @@ export function createActionCalls(
   return {
     externalRuntime: runtime,
     read: async (input: ReadInput, context: AdmittedOperationContext): Promise<ReadOutput> => {
-      const requestId =
-        input.requestId ??
-        deriveEntityId('tu', [
-          'action.read',
-          canonicalJsonText(context.actorRef),
-          sha256CanonicalJson(input),
-        ]).slice(3);
-      const call = { ...input, requestId };
+      const requestId = context.kind === 'worker' ? context.requestId : input.requestId;
+      const call = { ...input, requestId: requestId ?? randomUUID() };
       return inTurn(approvalKeyFor(call, 'action.read'), () =>
-        external(call, 'action.read', context)
+        external(call, 'action.read', context, undefined, requestId !== undefined)
       ).catch(asUnknownAction);
     },
     call: async (input: CallInput, context: AdmittedOperationContext): Promise<CallOutput> => {

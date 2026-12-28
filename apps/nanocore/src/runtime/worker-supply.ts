@@ -7,7 +7,7 @@ import type { PolicyDecision } from '@openkit/policy-kernel';
 import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { readServerCatalogOffMain, readToolServersOffMain } from '../catalog/supply-storage.js';
+import { readServerCatalogOffMain, readToolServersOffMain } from '../catalog/connector-review.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import {

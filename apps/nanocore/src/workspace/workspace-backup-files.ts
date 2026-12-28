@@ -31,6 +31,8 @@ import {
 import {
   atomicWrite,
   ensureDirectoriesTrackingCreated,
+  fileState,
+  type MeasuredTree,
   measureTree,
   removeTree,
   syncInstalledFile,
@@ -577,6 +579,65 @@ const UNREADABLE = new Set([
   'EPERM',
 ]);
 
+/** Only failures to read source bytes can be submitted to the record owners as losses. */
+export function isUnreadableSource(error: unknown): boolean {
+  return UNREADABLE.has((error as NodeJS.ErrnoException).code ?? '');
+}
+
+/** A read failure is tolerable only when the owner independently named that loss. */
+export function requireNamedWorkerLosses(
+  unreadable: ReadonlyMap<string, UnreadableSourceFile>,
+  lost: readonly LostWorkerFile[]
+): void {
+  const named = new Set(lost.map(({ path }) => path));
+  for (const [path, { cause }] of unreadable)
+    if (!named.has(path))
+      throw new WorkerTaskError(
+        'recovery_required',
+        `A file of this Workspace cannot be read: ${path}`,
+        { cause }
+      );
+}
+
+export interface UnreadableSourceFile {
+  readonly state: string;
+  readonly cause: unknown;
+}
+
+/**
+ * Bind the owners' omissions and the evidence behind them. During preservation the bytes
+ * come from the verified copy, but file identities always come from the original Workspace.
+ */
+export function workerLossDigest(
+  root: string,
+  tree: MeasuredTree,
+  unreadable: ReadonlyMap<string, UnreadableSourceFile>,
+  lost: readonly LostWorkerFile[]
+): string | null {
+  if (!lost.length) return null;
+  const losses = [...lost].sort((a, b) => compareCodeUnits(a.path, b.path));
+  const paths = new Set(losses.map(({ path }) => path));
+  // When neither description proves the other, the owner names the whole Context Package.
+  // Keep both descriptions in the comparison without attributing the damage to either.
+  for (const { path } of tree.directories) {
+    if (!paths.has(path)) continue;
+    paths.add(`${path}.json`);
+    paths.add(`${path}/package.json`);
+  }
+  const measured = tree.files
+    .filter(({ path }) => paths.has(path))
+    .map(({ path, sha256 }) => ({
+      path,
+      sha256,
+      state: fileState(lstatSync(join(root, path), { bigint: true })),
+    }));
+  const observations = losses.map((loss) => ({
+    ...loss,
+    unreadable: unreadable.get(loss.path)?.state ?? null,
+  }));
+  return sha256CanonicalJson({ observations, measured });
+}
+
 function keepsValues(purpose: ServerWorkspaceBackupPurpose | 'export') {
   return purpose === 'backup' || purpose === 'preservation';
 }
@@ -590,7 +651,7 @@ function keepsValues(purpose: ServerWorkspaceBackupPurpose | 'export') {
 export async function copyWorkspaceTree(
   walked: WalkedWorkspaceBackupSource,
   stageDir: string,
-  unreadable?: Map<string, unknown>,
+  unreadable?: Map<string, UnreadableSourceFile>,
   purpose: ServerWorkspaceBackupPurpose | 'export' = 'export'
 ): Promise<ReturnType<typeof measureTree>> {
   const target = (path: string) => {
@@ -618,8 +679,10 @@ export async function copyWorkspaceTree(
       // This only reads the source, so its failure says nothing about the destination.
       measured = measureCanonicalFile(sourcePath);
     } catch (error) {
-      if (!unreadable || !UNREADABLE.has((error as NodeJS.ErrnoException).code ?? '')) throw error;
-      unreadable.set(relPath, error);
+      if (!unreadable || !isUnreadableSource(error)) throw error;
+      const stat = lstatSync(sourcePath, { bigint: true });
+      if (!stat.isFile() || Number(stat.size) !== bytes) throw error;
+      unreadable.set(relPath, { state: fileState(stat), cause: error });
       continue;
     }
     if (measured.byteLength !== bytes) {
@@ -661,6 +724,7 @@ export async function copyWorkspaceTree(
 
 export async function captureWorkspaceBackupAsync(
   input: BackupIdentity & {
+    readonly expectedWorkerLossDigest?: string | null | undefined;
     readonly knowledgeBaseIds?: readonly string[] | undefined;
     readonly omittedVolumes?: readonly string[] | undefined;
   }
@@ -682,9 +746,9 @@ export async function captureWorkspaceBackupAsync(
   const verified = await publishWorkspaceBackup(
     input,
     async (stageDir) => {
-      const unreadable = new Map<string, unknown>();
+      const unreadable = new Map<string, UnreadableSourceFile>();
       const staged = await copyWorkspaceTree(walked, stageDir, unreadable, purpose);
-      for (const [path, error] of unreadable)
+      for (const [path, { cause: error }] of unreadable)
         console.warn(`Workspace ${workspaceId}: the disk did not give back ${path}.`, error);
       // The owners read the copy before its manifest is written, so the manifest names every loss.
       const lost = await findLostWorkerFiles(
@@ -695,15 +759,16 @@ export async function captureWorkspaceBackupAsync(
           new Set(unreadable.keys())
         )
       );
-      // Only the owner of a file can say that the Workspace goes on without it.
-      const named = new Set(lost.map(({ path }) => path));
-      for (const [path, cause] of unreadable)
-        if (!named.has(path))
-          throw new WorkerTaskError(
-            'recovery_required',
-            `A file of this Workspace cannot be read: ${path}`,
-            { cause }
-          );
+      requireNamedWorkerLosses(unreadable, lost);
+      if (
+        input.expectedWorkerLossDigest !== undefined &&
+        workerLossDigest(walked.workspaceRoot, staged, unreadable, lost) !==
+          input.expectedWorkerLossDigest
+      )
+        throw new WorkerTaskError(
+          'restore_choice_changed',
+          'The files lost from finished Workers changed after review. Review the updated comparison.'
+        );
       return {
         knowledgeBaseIds: input.knowledgeBaseIds,
         inventory: [...staged.files],

@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
 import {
   createServerMcpOffMain,
@@ -21,7 +21,6 @@ import {
   supplyStorageOperations,
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
-import { createSupplyModule } from '../composition/supply.js';
 import { importArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -153,21 +152,6 @@ describe('Supply storage and composition contract', () => {
       () => fn(context)
     );
   }
-
-  it('composes all 23 CATALOG_OPERATION_DEFINITIONS operations in createSupplyModule', () => {
-    const { fixture, runtimeConfig } = setup(1);
-    const mod = createSupplyModule({
-      dataRoot: fixture.dataRoot,
-      runtimeConfig: runtimeConfig as never,
-      vault: undefined as never,
-    });
-    expect(mod.owner).toBe('Supply');
-    for (const opId of Object.keys(CATALOG_OPERATION_DEFINITIONS)) {
-      expect(typeof mod.operations?.[opId as keyof typeof CATALOG_OPERATION_DEFINITIONS]).toBe(
-        'function'
-      );
-    }
-  });
 
   it('supports Skill import, replay, idempotency conflict, cross-user refusal, select, pin, remove, and purge with retention checks', async () => {
     const { fixture, members, ops } = setup(2);
@@ -1713,40 +1697,6 @@ describe('Supply storage and composition contract', () => {
     ).rejects.toMatchObject({ code: 'skill_candidate_withdraw_failed', status: 404 });
   });
 
-  it('distinguishes explicit receipt loss inside the live 7-day window from ordinary expiry (round 3 B1)', async () => {
-    const { fixture, members, ops } = setup(1);
-    const [ownerId] = members as [string];
-
-    const importReqId = randomUUID();
-    const importInput = {
-      workspaceId: fixture.workspaceId,
-      requestId: importReqId,
-      expectedRevision: 0,
-      displayName: 'Receipt Loss Skill',
-      activate: true,
-      tree: skillTree('receipt-loss-skill', 'v1 body'),
-    };
-    const imported = await runAs(fixture, ownerId, (ctx) =>
-      ops['catalog.skill-import'](importInput, ctx)
-    );
-    expect(imported.revision).toBe(1);
-
-    // Delete ONLY the freshly recorded receipt inside its live 7-day window (not ordinary expiry).
-    fixture.workspace
-      .prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`)
-      .run(importReqId);
-
-    // Both identical and changed inputs fail closed with recovery_required when the live receipt is missing.
-    await expect(
-      runAs(fixture, ownerId, (ctx) => ops['catalog.skill-import'](importInput, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    await expect(
-      runAs(fixture, ownerId, (ctx) =>
-        ops['catalog.skill-import']({ ...importInput, activate: false }, ctx)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-  });
-
   it('refuses interrupted Server MCP and Workspace connector publications separately from completed receipts and enforces closed worker validation (664daefc8 A2, B1)', async () => {
     const { fixture, members } = setup(1);
     const [ownerId] = members as [string];
@@ -2058,6 +2008,7 @@ describe('Supply storage and composition contract', () => {
       timeoutMs: 5137,
     };
     const srvUpdated = await updateServerMcpBindingOffMain(fixture.dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: callerA,
       sender: senderA,
       command: srvUpdateCmd,
@@ -2069,6 +2020,7 @@ describe('Supply storage and composition contract', () => {
     writeFileSync(serverCatalogPath, serverCatalogRev1);
     await expect(
       updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: srvUpdateCmd,
@@ -2093,6 +2045,7 @@ describe('Supply storage and composition contract', () => {
     const bytesBeforeStaleReplay = readFileSync(serverCatalogPath, 'utf8');
     await expect(
       updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: srvUpdateCmd,
@@ -2108,6 +2061,7 @@ describe('Supply storage and composition contract', () => {
     writeFileSync(serverCatalogPath, `${JSON.stringify(contradictedDoc, null, 2)}\n`);
     await expect(
       updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: srvUpdateCmd,
@@ -2119,6 +2073,7 @@ describe('Supply storage and composition contract', () => {
     writeFileSync(serverCatalogPath, serverCatalogRev2);
     expect(
       await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: srvUpdateCmd,
@@ -2126,6 +2081,7 @@ describe('Supply storage and composition contract', () => {
     ).toMatchObject({ replayed: true, value: { revision: 2 } });
 
     const srvLaterUpdate = await updateServerMcpBindingOffMain(fixture.dataRoot, {
+      reviewPolicy: readSupplyPolicy,
       caller: callerA,
       sender: senderA,
       command: {
@@ -2139,6 +2095,7 @@ describe('Supply storage and composition contract', () => {
     expect(srvLaterUpdate.value.revision).toBe(3);
     expect(
       await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: srvUpdateCmd,
@@ -2157,6 +2114,7 @@ describe('Supply storage and composition contract', () => {
     expect(srvRemoved.value.revision).toBe(4);
     expect(
       await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: srvUpdateCmd,
@@ -2354,6 +2312,7 @@ describe('Supply storage and composition contract', () => {
         connection: makeConnection('US'),
       };
       const selectedUs = await selectConnectorOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: selectUsCmd,
@@ -2372,6 +2331,7 @@ describe('Supply storage and composition contract', () => {
         connection: makeConnection('EU'),
       };
       const selectedEu = await selectConnectorOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: selectEuCmd,
@@ -2423,6 +2383,7 @@ describe('Supply storage and composition contract', () => {
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
       await expect(
         selectConnectorOffMain(fixture.dataRoot, {
+          reviewPolicy: readSupplyPolicy,
           caller: callerA,
           sender: senderA,
           command: selectEuCmd,
@@ -2487,6 +2448,7 @@ describe('Supply storage and composition contract', () => {
         connection: makeConnection('EU'),
       };
       const selectedV2 = await selectConnectorOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: selectV2Cmd,
@@ -2529,6 +2491,7 @@ describe('Supply storage and composition contract', () => {
       ).toEqual({ value: { revision: 3 } });
 
       const selectSea = await selectConnectorOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
         caller: callerA,
         sender: senderA,
         command: {

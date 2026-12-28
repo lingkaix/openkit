@@ -255,6 +255,8 @@ Each Agent Manifest declares one reusable Worker Agent and its Harness configura
       "pullPolicy": "if-not-present"
     },
     "binaries": [
+      { "id": "openkit-worker-shim", "path": "/usr/local/bin/openkit-worker-shim" },
+      { "id": "node", "path": "/usr/local/bin/node" },
       { "id": "codex", "path": "/usr/local/bin/codex" }
     ]
   },

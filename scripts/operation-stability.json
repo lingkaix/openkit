@@ -1495,7 +1495,7 @@
     "vault.server-mcp-grant-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:f6dbf4f086af39d44a20f24826a72885c5996bc9ba98237cbdcf3ca6d38f20e9"
+      "digest": "sha256:9d5b0a787d833562efd26763739e882729bbea7fa0575ea526036bfeccaa3735"
     },
     "vault.server-mcp-grant-list": {
       "stability": "release-coupled",
@@ -1535,7 +1535,7 @@
     "vault.server-mcp-secret-rotate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:650c9b9b31ecc20db049da708298db9f5bc6a9c8ad922bd4ef47b9dcc584c50d"
+      "digest": "sha256:35c5568f32fd8422439723bcbcf25b76788fb57756b04a3715de1ae583ebe65d"
     },
     "vault.server-use-list": {
       "stability": "release-coupled",

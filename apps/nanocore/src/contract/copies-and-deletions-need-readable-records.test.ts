@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { chmod, cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
   type Core,
@@ -281,11 +283,11 @@ describe('a backup of a Workspace that Core calls good', () => {
       expect((await taken()).status, names).toBe(200);
       await archive(core);
       const { workspaceId, owner } = team;
-      const restored = await call(core, 'workspace.backup-restore', {
-        workspaceId,
-        backupId,
-        acknowledgeLostSafety: true,
-      });
+      const restored = await call(
+        core,
+        'workspace.backup-restore',
+        await reviewedRestore(core, workspaceId, backupId, team.administrator.session)
+      );
       expect(ok(restored).disposition, names).toBe('restored');
       await core.stop();
       const later = await start(core.dataRoot);
@@ -365,7 +367,7 @@ describe('a backup of a Workspace that Core calls good', () => {
     expect(ok(await capture(core, backupId)).disposition).toBe('sealed');
     expect(await holds('Lost osprey')).toEqual([]);
     await archive(core);
-    const restore = { workspaceId, backupId, acknowledgeLostSafety: true };
+    const restore = await reviewedRestore(core, workspaceId, backupId, team.administrator.session);
     expect(ok(await call(core, 'workspace.backup-restore', restore)).disposition).toBe('restored');
     expect(await holds('Lost osprey')).toEqual([]);
     const listed = JSON.stringify(ok(await asOwner(core, 'artifact.list', {})));
@@ -613,13 +615,17 @@ async function sees(core: Core, person: Caller): Promise<boolean> {
   return JSON.stringify(items).includes(team.workspaceId);
 }
 
-const restore = (core: Core, backupId: string, acceptDamagedState?: string) =>
-  call(core, 'workspace.backup-restore', {
-    workspaceId: team.workspaceId,
-    backupId,
-    acknowledgeLostSafety: true,
-    ...(acceptDamagedState ? { acceptDamagedState } : {}),
-  });
+function preview(core: Core, backupId: string, acceptDamagedState?: string) {
+  return restorePreview(
+    core,
+    {
+      workspaceId: team.workspaceId,
+      backupId,
+      ...(acceptDamagedState ? { acceptDamagedState } : {}),
+    },
+    team.administrator.session
+  );
+}
 
 describe('a damaged Workspace', () => {
   it.each(['a file', 'the database'] as const)(
@@ -637,39 +643,63 @@ describe('a damaged Workspace', () => {
       core = await start(core.dataRoot);
 
       // Core says what is damaged and what happens to it. It changes nothing before a person agrees.
-      const offer = await restore(core, backupId);
-      expect(offer.status, offer.raw).toBe(409);
-      expect(offer.body.code, offer.raw).toBe('workspace_damaged');
-      const { failedChecks, damageDigest } = offer.body.details;
+      const offer = await preview(core, backupId);
+      expect(offer.canRestore).toBe(false);
+      expect(offer.blockers).toContainEqual(
+        expect.objectContaining({ code: 'live_damage_unaccepted' })
+      );
+      const { failedChecks, damageDigest } = offer.kept;
       expect(failedChecks.length).toBeGreaterThan(0);
-      expect(offer.body.message).toMatch(/only as it was found.*nobody can restore/i);
-      const other = await restore(core, backupId, `sha256:${'0'.repeat(64)}`);
-      expect(other.body.code, other.raw).toBe('workspace_damaged');
-      expect(other.body.details).toEqual(offer.body.details);
+      expect(damageDigest).toMatch(/^sha256:/);
+      expect(offer.kept).toMatchObject({
+        kind: 'sealed_damaged_original',
+        requiresDamageAcceptance: true,
+        damageAcceptanceLabel:
+          'I understand that nobody can open, download or restore the damaged original.',
+      });
+      const wrongDigest = `sha256:${'0'.repeat(64)}`;
+      expect(wrongDigest).not.toBe(damageDigest);
+      const other = await preview(core, backupId, wrongDigest);
+      expect(other.canRestore).toBe(false);
+      expect(other.kept).toEqual(offer.kept);
       expect(await filesWithDamage(core)).toEqual([path]);
 
-      expect(ok(await restore(core, backupId, damageDigest)).disposition).toBe('restored');
+      const { workspaceId } = team;
+      const input = await reviewedRestore(
+        core,
+        workspaceId,
+        backupId,
+        team.administrator.session,
+        damageDigest
+      );
+      const refused = await call(
+        core,
+        'workspace.backup-restore',
+        {
+          ...input,
+          acceptDamagedState: wrongDigest,
+        },
+        team.administrator.session,
+        randomUUID()
+      );
+      expect(refused).toMatchObject({
+        status: 409,
+        body: { code: 'workspace_damaged', details: { damageDigest, failedChecks } },
+      });
+      expect(await filesWithDamage(core)).toEqual([path]);
+      const restored = await call(
+        core,
+        'workspace.backup-restore',
+        input,
+        team.administrator.session,
+        randomUUID()
+      );
+      expect(ok(restored).disposition).toBe('restored');
       await core.stop();
       core = await start(core.dataRoot);
-      const { workspaceId } = team;
-      if (what === 'a file') {
-        expect(await readAll(core)).toEqual(original);
-      } else {
-        // When the live database cannot be read, neither masks nor the live notebook can be read,
-        // so all backup Knowledge pages come back masked until an administrator unmasks them (A-KNW-28),
-        // while all other records come back intact.
-        for (const { name, operation, input } of reads) {
-          if (operation.startsWith('knowledge.notebook.')) continue;
-          expect(ok(await call(core, operation, input, team.owner.session)), name).toEqual(
-            original.get(name)
-          );
-        }
-        expect(
-          ok(await call(core, 'knowledge.notebook.list', { workspaceId }, team.owner.session)).pages
-        ).toEqual([]);
-      }
-      // Who belongs to the Workspace now is one of its records. Nobody returns on an old one.
-      expect(await sees(core, team.member.session)).toBe(what === 'a file');
+      // A-KNW-28 and A-POL-35 use the masks and membership of the copy.
+      expect(await readAll(core)).toEqual(original);
+      const memberHasAccess = await sees(core, team.member.session);
 
       // What Core found is kept once, and no operation reads it or restores it.
       const kept = await filesWithDamage(core);
@@ -682,7 +712,47 @@ describe('a damaged Workspace', () => {
         expect(reply.status, `${operation}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
         expect(reply.raw).not.toContain(DAMAGE);
       }
-      expect((await restore(core, keptId!)).status).toBeGreaterThanOrEqual(400);
+      const { candidates } = ok(
+        await call(core, 'workspace.backup-restore-preview', { workspaceId })
+      );
+      expect(candidates.nonRestorableBackupIds).toContain(keptId);
+      expect(candidates.restorable).not.toContainEqual(
+        expect.objectContaining({ backupId: keptId })
+      );
+      const sealed = await call(core, 'workspace.backup-restore-preview', {
+        workspaceId,
+        backupId: keptId,
+      });
+      if (sealed.status === 200) {
+        expect(ok(sealed).selected).toMatchObject({
+          canRestore: false,
+          canonicalChoice: null,
+          blockers: expect.arrayContaining([
+            expect.objectContaining({ code: 'backup_not_restorable' }),
+          ]),
+        });
+      } else {
+        expect(sealed).toMatchObject({ status: 409, body: { code: 'conflict' } });
+        expect(sealed.body.selected).toBeUndefined();
+      }
+
+      // A choice reviewed for the good backup cannot authorize the sealed original.
+      const reviewed = await reviewedRestore(
+        core,
+        workspaceId,
+        backupId,
+        team.administrator.session
+      );
+      const substituted = await call(core, 'workspace.backup-restore', {
+        ...reviewed,
+        backupId: keptId,
+      });
+      expect(substituted).toMatchObject({
+        status: 409,
+        body: { code: 'conflict', details: { reason: 'restore_choice_changed' } },
+      });
+      expect(await filesWithDamage(core)).toEqual(kept);
+      expect(memberHasAccess).toBe(true);
 
       // It is a part of the Workspace, and ends with it.
       ok(await remove(core, revision));
@@ -699,11 +769,28 @@ describe('a damaged Workspace', () => {
     const [first, second] = await neededFiles(core, 2);
     await archive(core);
     await damage(first!);
-    const { details } = (await restore(core, backupId)).body;
+    const { kept } = await preview(core, backupId);
+    expect(kept).toMatchObject({
+      kind: 'sealed_damaged_original',
+      damageDigest: expect.stringMatching(/^sha256:/),
+    });
+    const input = await reviewedRestore(
+      core,
+      team.workspaceId,
+      backupId,
+      team.administrator.session,
+      kept.damageDigest
+    );
     await damage(second!);
-    const later = await restore(core, backupId, details.damageDigest);
-    expect(later.body.code, later.raw).toBe('workspace_damaged');
-    expect(later.body.details.damageDigest).not.toBe(details.damageDigest);
+    const later = await call(core, 'workspace.backup-restore', input);
+    expect(later).toMatchObject({
+      status: 409,
+      body: { code: 'conflict', details: { reason: 'restore_choice_changed' } },
+    });
+    const changed = await preview(core, backupId);
+    expect(changed.canRestore).toBe(false);
+    expect(changed.kept.damageDigest).toMatch(/^sha256:/);
+    expect(changed.kept.damageDigest).not.toBe(kept.damageDigest);
     expect((await filesWithDamage(core)).sort()).toEqual([first!, second!].sort());
   }, 300_000);
 });

@@ -44,6 +44,7 @@ import {
   VaultAdminScreen,
   VaultScreen,
   WorkspaceAccessRecoveryScreen,
+  WorkspaceRestoreScreen,
 } from '../screens/settings';
 import {
   AgentsScreen,
@@ -102,6 +103,7 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   'outside-systems': <OutsideSystemsScreen />,
   'vault-admin': <VaultAdminScreen />,
   'workspace-access-recovery': <WorkspaceAccessRecoveryScreen />,
+  'workspace-restore': <WorkspaceRestoreScreen />,
   'disable-user': <DisableUserScreen />,
   assistant: <AssistantRoute />,
   new: <ChatStarter />,

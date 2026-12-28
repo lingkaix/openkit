@@ -18,6 +18,10 @@ When an administrator saves a provider API key, [Vault](src/vault/README.md) che
 
 Core supplies [provider and Agent files](../../skills/openkit-ops/references/nanocore-data-root-config.en.md#scope-model) only while initializing a new Data Root.
 
+Light App discovery and calls check the App and exported Action against current Policy. Worker calls use the admitted Agent and the people it represents. Search filters prohibited exports before applying the page limit and checks the page again before returning it. A Tool approval alone cannot satisfy a separate approval requirement on an App Action.
+
+`src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. The [catalog](src/catalog/README.md) checks current restrictions when a binding or version changes. For a Server connector that needs a credential, the approval preview checks current Vault metadata without opening the value. The Gateway checks the selected version again at use. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.
@@ -86,6 +90,8 @@ Workers need a prepared NanoHost; follow [the NanoHost host recipe](../../docs/c
 
 The `dev` and `start` scripts give Node a larger thread pool (`UV_THREADPOOL_SIZE`, current default 16) unless you set it. A direct `node` command uses the default of Node.
 
+For one archived Workspace, [restore-report.ts](src/workspace/restore-report.ts) presents the same comparison and result to Web and the administrator command. [Workspace restore evidence](src/workspace/workspace-restore-evidence.ts) supplies verified facts, checks the choice under writer exclusion and identifies the exact attempt. The report uses the permitted Thread IDs of each inventory separately and withholds names and IDs if permission is unknown. It reports the Vault owner's decisions about saved content separately from the end of grants. It uses the activation evidence for historical access, not current membership. It compares historical content only when the source and kept original match the recorded digests for the exact attempt. It never substitutes the current Workspace for either side or opens a sealed original to list later files. If Core cannot read the contents of a known restore slot, the report says **Not known** and recommends inspection rather than finishing or abandoning the restore. The [operator guide](../../skills/openkit-ops/references/using-openkit.en.md) explains confirmation and inspection.
+
 ## Check A Change
 
 ```bash
@@ -133,7 +139,7 @@ A stopped-server command takes the lock of the Data Root, so it refuses while Na
 | Restore a backup of the whole Data Root | `pnpm --filter @openkit/nanocore run data-root:restore -- --backup-root <backup> --data-root <target>` | `openkit-restore` |
 | Give a locked-out administrator access again | `pnpm --filter @openkit/nanocore run operator -- admin recovery-users --data-root <root>`, then `admin recover-access` | `openkit-operator` |
 
-During whole-deployment restore, `openkit-restore` compares access with the deployment being replaced. A refusal names the affected owners when a required file is missing or its contents are invalid. If a read, copy or check fails, correct the reported problem and run the command again. For a newer record, configuration or Policy format, use the release of the deployment being replaced.
+During whole-deployment restore, `openkit-restore` verifies the captured files and migration history. It brings private copies of earlier databases up to date before it compares access with the deployment being replaced. It does not migrate the original backup or the replaced deployment. A refusal names the affected owners when a required file is missing or its contents are invalid. If a read, copy or check fails, correct the reported problem and run the command again. For a newer record, configuration or Policy format, use the release of the deployment being replaced.
 
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 

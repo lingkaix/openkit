@@ -309,7 +309,18 @@ it('waits also after its Tokens were withdrawn, but not for what that machine ca
   // The machine still has its Token and calls without a pause. That cannot hold the decision up for ever.
   await cp(credentials, seed.place.slots, { recursive: true });
   await expect(host.connect()).rejects.toThrow('401');
-  const isCalling = setInterval(() => void host.connect().catch(() => {}), 1_000);
+  // A refused admission closes its connection. Each call needs its own while others are pending.
+  const calls: Promise<void>[] = [];
+  const isCalling = setInterval(() => {
+    const caller = host.secondConnection();
+    caller.transportRevision = host.transportRevision;
+    calls.push(
+      caller
+        .connect()
+        .catch(() => {})
+        .finally(() => caller.disconnect())
+    );
+  }, 1_000);
   try {
     const silent = await untilRefusalIs(core, undefined);
     await expect(host.connect()).rejects.toThrow('401');
@@ -318,6 +329,7 @@ it('waits also after its Tokens were withdrawn, but not for what that machine ca
     ok(await fence(core, silent));
   } finally {
     clearInterval(isCalling);
+    await Promise.all(calls);
   }
   await core.stop();
   const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });

@@ -58,10 +58,13 @@ If you use several Provider accounts, give each Provider file its own `secretRef
 
 Existing app provider entries that still contain inline credential fields such as `apiKey` fail clearly and must be changed to `secretRef`.
 
-For the direct Docker command below, set `server.publicBaseUrl` to `http://127.0.0.1:8080` in `/tmp/openkit-data/config/server.jsonc` first.
+For a direct Docker run, create two private directories on the host, `$HOME/openkit-data` and `$HOME/openkit-data.backups`. Set `server.publicBaseUrl` to `http://127.0.0.1:8080` in `$HOME/openkit-data/config/server.jsonc` first. The second mount keeps deployment backups on the host when Docker removes the container.
 
 ```bash
-docker run --rm -it --env BETTER_AUTH_SECRET -p 127.0.0.1:8080:8080 -v /tmp/openkit-data:/data/openkit openkit/app:dev
+docker run --rm -it --env BETTER_AUTH_SECRET -p 127.0.0.1:8080:8080 \
+  --mount "type=bind,src=$HOME/openkit-data,dst=/data/openkit" \
+  --mount "type=bind,src=$HOME/openkit-data.backups,dst=/data/openkit.backups" \
+  openkit/app:dev
 ```
 
 Explicit local mode confines Caddy to container loopback. Published Docker ports do not expose that listener; use server mode for access from outside the container. TLS does not authorize a non-loopback local NanoCore bind.

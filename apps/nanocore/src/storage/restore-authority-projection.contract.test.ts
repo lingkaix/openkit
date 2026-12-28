@@ -1,8 +1,11 @@
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
+import type { Actor } from '../auth/identity.js';
 import {
   enforceWorkspaceRestoreAuthorityInTx,
+  isCurrentWorkspaceRestoreAdministratorInTx,
   mapWorkspaceRestoreAuthorityToEvidence,
   membershipCopy,
   projectWholeDeploymentRestoreAuthority,
@@ -77,6 +80,104 @@ function createWorkspaceDb(
   };
   return { sqlite, tx, store: controlStoreFor(sqlite) };
 }
+
+it('requires the original restore credential even with another active administrator credential (A-POL-74, A-POL-80)', () => {
+  const db = new Database(':memory:');
+  open.push(db);
+  applyNativeScopeMigrations(db, 'core');
+  const tx = {
+    get: <T>(sql: string, ...params: unknown[]) => db.prepare(sql).get(...params) as T,
+    all: <T>(sql: string, ...params: unknown[]) => db.prepare(sql).all(...params) as T[],
+  };
+  const caller = {
+    kind: 'user',
+    userId: ownerA,
+    isDeploymentAdministrator: true,
+    closed: { threadIds: [threadManaged], restrictedThreadIds: [], workspaceIds: [wsId] },
+  } as const;
+  db.prepare(
+    "INSERT INTO users (id,display_name,email) VALUES (?,'Owner','owner@example.test')"
+  ).run(ownerA);
+  const ids = [allocateEntityId('tok'), allocateEntityId('tok')] as const;
+  const issue = (id: string) =>
+    db
+      .prepare(
+        `INSERT INTO openkit_access_tokens (token_id,token_hash,owner_user_id,scope,workspace_ids_json,status,issued_at,expires_at) VALUES (?,?,?,'server-admin','[]','active',?,'2099-01-01T00:00:00.000Z')`
+      )
+      .run(id, id, ownerA, AT);
+  issue(ids[0]);
+  const original: Actor = {
+    kind: 'token',
+    userId: ownerA,
+    tokenScope: 'server-admin',
+    tokenId: ids[0],
+  };
+  const other: Actor = { ...original, tokenId: ids[1] };
+  db.prepare(
+    `INSERT INTO session (id,user_id,token,expires_at,updated_at) VALUES ('original-session',?,'unused',?,?)`
+  ).run(ownerA, Date.parse(NOW) + 10000, Date.parse(NOW));
+  const session: Actor = {
+    kind: 'session',
+    userId: ownerA,
+    sessionId: 'original-session',
+    adminTokenId: ids[0],
+  };
+  const check = (actor: Actor) =>
+    isCurrentWorkspaceRestoreAdministratorInTx(tx, caller, actor, new Date(NOW));
+  expect(check(original)).toBe(true);
+  expect(check(session)).toBe(true);
+  expect(check({ kind: 'local', userId: ownerA })).toBe(false);
+  expect(check({ kind: 'session', userId: ownerA, adminTokenId: ids[0] })).toBe(false);
+  expect(
+    isCurrentWorkspaceRestoreAdministratorInTx(
+      tx,
+      { ...caller, userId: ownerB },
+      original,
+      new Date(NOW)
+    )
+  ).toBe(false);
+  expect(
+    isCurrentWorkspaceRestoreAdministratorInTx(
+      tx,
+      { ...caller, isDeploymentAdministrator: false },
+      original,
+      new Date(NOW)
+    )
+  ).toBe(false);
+  issue(ids[1]);
+  db.prepare("UPDATE openkit_access_tokens SET status='revoked',revoked_at=? WHERE token_id=?").run(
+    NOW,
+    ids[0]
+  );
+  expect(isCanonicalUserActiveInTx(tx, ownerA)).toBe(true);
+  expect(check(other)).toBe(true);
+  expect.soft(check(original)).toBe(false);
+  expect.soft(check(session)).toBe(false);
+  const current = { ...session, adminTokenId: ids[1] };
+  expect(check(current)).toBe(true);
+  db.prepare('UPDATE session SET expires_at=?').run(Date.parse(NOW));
+  expect.soft(check(current)).toBe(false);
+  expect(check(other)).toBe(true);
+  expect(caller.closed).toEqual({
+    threadIds: [threadManaged],
+    restrictedThreadIds: [],
+    workspaceIds: [wsId],
+  });
+  db.prepare(
+    "INSERT INTO users (id,display_name,email,kind) VALUES (?,'Local','local@example.test','local')"
+  ).run(ownerB);
+  const local = { kind: 'local', userId: ownerB } as const;
+  const checkLocal = () =>
+    isCurrentWorkspaceRestoreAdministratorInTx(
+      tx,
+      { ...caller, userId: ownerB },
+      local,
+      new Date(NOW)
+    );
+  expect(checkLocal()).toBe(true);
+  db.prepare("UPDATE users SET status='disabled',disabled_at=? WHERE id=?").run(NOW, ownerB);
+  expect(checkLocal()).toBe(false);
+});
 
 function managedThreadPolicy(threadId: string, allowedUserId: string): PolicyDocumentV1 {
   const anchor = {

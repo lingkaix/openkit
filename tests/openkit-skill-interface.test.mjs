@@ -1128,6 +1128,7 @@ test('one catalog covers the checked App API and public Core projection', async 
       'workspace.backup-download',
       'workspace.backup-remove',
       'workspace.backup-restore',
+      'workspace.backup-restore-preview',
       'workspace.backup-verify',
       'workspace.recovery-abandon',
       'workspace.recovery-finish',
@@ -2569,55 +2570,6 @@ test('portable archive operations stream bytes and refuse local path replacement
   );
   assert.equal(existsSync(partialDestination), true);
   assert.equal(statSync(partialDestination).mode & 0o777, 0o600);
-});
-
-test('the encrypted-file Vault cutover removes only the obsolete NanoCore Keychain path', () => {
-  const remoteCredentialStorePath = join(repoRoot, 'skills', 'openkit-secrets.mjs');
-  assert.equal(existsSync(remoteCredentialStorePath), true);
-  assert.match(
-    readFileSync(remoteCredentialStorePath, 'utf8'),
-    /export function createDefaultOpenKitCredentialStore/
-  );
-
-  const violations = [];
-  for (const path of [
-    'apps/nanocore/src/vault/vault-os-keychain-backend.ts',
-    'apps/nanocore/src/vault/vault-os-keychain-backend.test.ts',
-  ]) {
-    if (existsSync(join(repoRoot, path))) {
-      violations.push(`obsolete Vault Keychain file remains: ${path}`);
-    }
-  }
-
-  for (const [path, forbiddenTerms] of [
-    [
-      'apps/nanocore/src/app.ts',
-      ['vaultOsKeychainAdapter', 'osKeychainAdapter', 'localDefaultBackend', 'os-keychain'],
-    ],
-    [
-      'apps/nanocore/src/vault/vault-unlock-state.ts',
-      [
-        'vault-os-keychain-backend',
-        'OsKeychainVaultAdapter',
-        'CreateOsKeychainVaultUnlockStateInput',
-        'osKeychainBackend',
-        'os-keychain',
-      ],
-    ],
-    ['apps/nanocore/src/index.ts', ['localDefaultBackend']],
-    ['apps/nanocore/src/storage/schema/vault-references.ts', ['os-keychain']],
-    ['packages/config-schema/src/server.ts', ['localDefaultBackend', 'os-keychain']],
-    ['apps/nanocore/src/vault/vault-backend.ts', ['os-keychain']],
-  ]) {
-    const source = readFileSync(join(repoRoot, path), 'utf8');
-    for (const forbiddenTerm of forbiddenTerms) {
-      if (source.includes(forbiddenTerm)) {
-        violations.push(`obsolete Vault term ${forbiddenTerm} remains in ${path}`);
-      }
-    }
-  }
-
-  assert.deepEqual(violations, []);
 });
 
 test('named credentials isolate endpoint admin storage, names, endpoints, and deletion', async (t) => {

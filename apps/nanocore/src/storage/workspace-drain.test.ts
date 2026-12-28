@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,6 +36,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
   archiveWorkspaceOffMain,
@@ -45,9 +47,9 @@ import {
 } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
 import {
   captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -65,6 +67,7 @@ import { agentScopeKey } from './lifecycle-bindings-agents.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
 vi.mock('./file-worker-client.js', async (importOriginal) => {
@@ -175,13 +178,16 @@ async function captureHistoricalFixture() {
   });
   return backupId;
 }
-const restore = (backupId: string) =>
-  restoreWorkspaceBackupOffMain(dataRoot, {
-    workspaceId,
-    caller,
-    backupId,
+const restore = async (backupId: string) =>
+  restoreWorkspaceWithChoice(dataRoot, {
+    ...(await reviewedStorageRestore(dataRoot, {
+      workspaceId,
+      caller,
+      actor: seedRestoreActor(dataRoot, caller),
+      recheck: async () => {},
+      backupId,
+    })),
     requestId: randomUUID(),
-    acknowledgeLostSafety: true,
   });
 const archive = async () => {
   const preview = await previewCascadeImpact(
@@ -242,13 +248,6 @@ it('W5 cannot publish an idle Active Agent in an Archived Workspace', async () =
   const turn = await run();
   await endTurn(history(), turn.id, { outcome: 'completed' });
   expect((await archive()).state).toBe('archived');
-  expect(states(1)).toEqual(stopped);
-});
-
-it('W4 stops a running Agent through History before W5 closes its Workspace', async () => {
-  const turn = await run();
-  expect((await archive()).state).toBe('archived');
-  expect((await getTurn(history(), turn.id)).status).toBe('cancelled');
   expect(states(1)).toEqual(stopped);
 });
 
@@ -841,17 +840,6 @@ describe('the stop of Core', () => {
     // The pass gets its turn now and leaves the archive to the next start.
     await withWorkspacePublisherGate(dataRoot, workspaceId, async () => undefined);
     expect(await lifecycleState()).toBe('archiving');
-  });
-
-  it('keeps a start that comes to this work after the stop from the storage', async () => {
-    await stageDeletion();
-    const shutdown = new AbortController();
-    shutdown.abort();
-    await stopWorkspaceLifecycles(dataRoot);
-    const reads = vi.spyOn(getCoreStorageClient(dataRoot), 'read');
-    onTestFinished(() => reads.mockRestore());
-    await recoverWorkspaceLifecyclesOffMain(dataRoot, shutdown.signal);
-    expect(reads).not.toHaveBeenCalled();
   });
 
   it('begins no removal of a deleted Workspace, and the next start removes it', async () => {

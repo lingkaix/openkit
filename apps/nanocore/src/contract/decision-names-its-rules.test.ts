@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -24,6 +25,7 @@ import {
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -290,7 +292,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     ok(
       await core.call(
         'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, workspaceId, backupId, administrator.session),
         administrator.session
       )
     );

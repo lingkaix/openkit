@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -282,7 +284,7 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
     ok(
       await core.call(
         'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, workspaceId, backupId, administrator.session),
         administrator.session
       )
     );

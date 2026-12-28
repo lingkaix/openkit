@@ -5,6 +5,10 @@ import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../boot
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
+import { readRestoreSlotForBoot } from '../storage-operations/workspace.js';
+import { verifyKeptWorkspace } from '../workspace/workspace-damage.js';
+import { preflightWorkspaceRestores } from '../workspace/workspace-provisioning.js';
+import { scanWorkspaceRestoreSlotsSync } from '../workspace/workspace-restore-files.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor } from './control-store.js';
 import {
@@ -64,6 +68,15 @@ export async function prepareDatabases(
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
     prepareServerOwnerDatabase(core, 'nanohost', options);
     prepareServerOwnerDatabase(core, 'server-knowledge', { freshInitialization: false });
+    await preflightWorkspaceRestores(
+      dataRoot,
+      scanWorkspaceRestoreSlotsSync(dataRoot),
+      ({ workspaceId, w7Revision }) =>
+        controlStoreFor(core.sqlite).read((tx) =>
+          readRestoreSlotForBoot(tx, workspaceId, w7Revision)
+        ),
+      verifyKeptWorkspace
+    );
     holdUnusableWorkspaces(core);
     for (const userId of knownUsers(core)) {
       const state = userDatabaseState(core.sqlite, dataRoot, userId);

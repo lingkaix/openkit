@@ -8,6 +8,12 @@ import {
   type ProductAccessTarget,
 } from '../policy/workspace-access.js';
 
+export { assertServerRotationHistory } from './server-rotation-history.js';
+export {
+  readServerRotationSource,
+  reconcileServerRotations,
+  type ServerRotationSource,
+} from './server-rotation-restore.js';
 export {
   compareVaultReferenceMetadataSnapshots,
   endRestoredShares,
@@ -15,6 +21,8 @@ export {
   keepCurrentVault,
   keepShareHistory,
   projectWholeDeploymentVaultRestoreReset,
+  projectWorkspaceGrantEndCount,
+  projectWorkspaceSavedSecrets,
   projectWorkspaceVaultRestoreReset,
   readVaultRestoreSideMetadata,
   restoreActor,
@@ -22,8 +30,16 @@ export {
   type VaultRestoreReferenceMetadata,
   type VaultRestoreResetProjection,
   type VaultRestoreSideMetadata,
+  type WorkspaceSavedSecrets,
   workspaceVaultRestoreId,
 } from './vault-restore-merge.js';
+export {
+  endRestoredGrants,
+  inspectServerConnectorGrant,
+  inspectServerConnectorGrantInTx,
+  type ServerConnectorGrantCheck,
+  type ServerConnectorGrantEligibility,
+} from './vault-storage.js';
 
 /** Redacted holder and release input supplied by M2 to M4/M5 (contains no secret values or private places). */
 export interface VaultHolderReleaseInput {

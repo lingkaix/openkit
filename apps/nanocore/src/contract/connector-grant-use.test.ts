@@ -94,7 +94,7 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
       operator
     )
   );
-  const { referenceId } = ok(
+  const { referenceId, currentVersion } = ok(
     await core.call(
       'vault.server-mcp-secret-create',
       { material, destinations: [destination] },
@@ -108,6 +108,7 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
         {
           referenceId,
           connectorTarget: {
+            expectedVersion: currentVersion,
             entryId,
             versionDigest,
             slot: 'secret',
@@ -217,5 +218,118 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
   } finally {
     await shutdownCoreStorageClient(dataRoot);
     vault.lock();
+  }
+}, 120_000);
+
+it('A-VLT-3/32/33: review names only a verified Vault field, independently of the HTTP header', async () => {
+  const { dataRoot, administrator, workspaceId } = await seedTeam();
+  await placeVaultKey(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const operator = await openOperator(core, administrator);
+    const entryId = 'orders';
+    const catalogScope = { kind: 'server' };
+    const target = {
+      kind: 'http-openapi',
+      connectionId: 'orders-east',
+      endpoint: 'https://orders.example.test/api',
+      accountId: 'east',
+      connectionValues: { org: 'shop' },
+      workspaceIds: [workspaceId],
+    };
+    const check = async (grants: GeneralConnectorConnection['grants'], proposed = declaration) =>
+      ok(
+        await core.call(
+          'action.connector-check',
+          {
+            entryId,
+            workspaceId,
+            endpoint: target.endpoint,
+            declaration: proposed,
+            connection: { ...target, audiences: { people: true, workers: false }, grants },
+          },
+          operator
+        )
+      );
+    const withoutSecret = await check({}, { ...declaration, authentication: { kind: 'none' } });
+    expect(withoutSecret.usableGrants).toEqual([
+      {
+        audience: 'people',
+        grantId: null,
+        usable: true,
+        reason: 'no_secret_required',
+        field: 'none',
+        referenceId: null,
+        secretVersion: null,
+      },
+    ]);
+    const empty = await check({});
+    expect(empty.usableGrants).toHaveLength(1);
+    expect(empty.usableGrants[0]).toMatchObject({
+      audience: 'people',
+      grantId: null,
+      usable: false,
+      reason: 'missing_people_grant',
+      referenceId: null,
+      secretVersion: null,
+    });
+    const { versionDigest } = ok(
+      await core.call(
+        'administration.connector-stage',
+        {
+          catalogScope,
+          entryId,
+          expectedRevision: empty.catalogRevision,
+          expectedProposalDigest: empty.proposalDigest,
+          expectedPolicyWrites: empty.policyWrites,
+          declaration,
+          proposedEndpoint: target.endpoint,
+        },
+        operator
+      )
+    );
+    const field = 'credential';
+    const item = ok(
+      await core.call(
+        'vault.server-mcp-secret-create',
+        { fields: [{ id: field, type: 'concealed', value: randomUUID() }] },
+        operator
+      )
+    );
+    expect(item.fields.map((x: { id: string }) => x.id)).toEqual([field]);
+    const grant = ok(
+      await core.call(
+        'vault.server-mcp-grant-create',
+        {
+          referenceId: item.referenceId,
+          field,
+          connectorTarget: {
+            expectedVersion: item.currentVersion,
+            entryId,
+            versionDigest,
+            slot: 'secret',
+            authentication,
+            audience: 'people',
+            connection: target,
+          },
+        },
+        operator
+      )
+    );
+    expect(grant.field).toBe(field);
+    expect(grant.field).not.toBe(authentication.headerName);
+    const review = await check({ people: { secret: grant.grantId } });
+    const [shown] = review.usableGrants;
+    expect(review.usableGrants).toHaveLength(1);
+    expect(shown.usable).toBe(true);
+    expect(shown.audience).toBe('people');
+    expect(shown.grantId === grant.grantId).toBe(true);
+    expect(shown.referenceId === item.referenceId).toBe(true);
+    expect(shown.secretVersion).toBe(item.currentVersion);
+    expect(shown.reason).toBe('active');
+    expect.soft(shown.field).toEqual(grant.field);
+    expect(empty.usableGrants[0].field).toBe('none');
+  } finally {
+    await core.stop();
   }
 }, 120_000);

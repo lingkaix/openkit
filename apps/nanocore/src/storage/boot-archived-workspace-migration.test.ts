@@ -11,9 +11,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { InboundCredentialRecord } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import type { Actor } from '../auth/identity.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import {
   prepareWorkerStorageContributor,
@@ -21,7 +23,9 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { fileWorkerStageWorkspaceRestoreTree } from './file-worker-client.js';
 import {
@@ -486,27 +490,20 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     }
 
     // Overwrite-restore still works against the damaged archived Workspace.
-    const damageOffer = await retryCall(
+    const selected = await restorePreview(
       core,
-      'workspace.backup-restore',
-      { workspaceId: badWorkspaceId, backupId, acknowledgeLostSafety: true },
+      { workspaceId: badWorkspaceId, backupId },
       administrator.session
     );
-    expect(damageOffer.status, damageOffer.raw).toBe(409);
-    expect(damageOffer.body?.code, damageOffer.raw).toBe('workspace_damaged');
-    const damageDigest = damageOffer.body?.details?.damageDigest as string;
+    expect(selected.canRestore).toBe(false);
+    const { damageDigest } = selected.kept;
     expect(damageDigest).toMatch(/^sha256:/);
 
     const restored = ok(
       await retryCall(
         core,
         'workspace.backup-restore',
-        {
-          workspaceId: badWorkspaceId,
-          backupId,
-          acknowledgeLostSafety: true,
-          acceptDamagedState: damageDigest,
-        },
+        await reviewedRestore(core, badWorkspaceId, backupId, administrator.session, damageDigest),
         administrator.session
       )
     );
@@ -569,6 +566,26 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     const manifestDigest = (captured.capture as { readonly manifestDigest: string }).manifestDigest;
 
     ok(await retryCall(core, 'workspace.archive', { workspaceId }, owner.session));
+    const credentials: InboundCredentialRecord[] = ok(
+      await retryCall(core, 'credential.list', {}, administrator.session)
+    ).items;
+    const session = credentials.find(
+      (item) => item.kind === 'auth-session' && item.current && item.status === 'active'
+    );
+    const grant = credentials.find(
+      (item) =>
+        item.kind === 'access-token' &&
+        item.record.ownerUserId === administrator.userId &&
+        item.record.scope === 'server-admin' &&
+        item.record.status === 'active'
+    );
+    if (!session || !grant) throw new Error('Missing current administrator credentials.');
+    const actor: Actor = {
+      kind: 'session',
+      userId: administrator.userId,
+      sessionId: session.id,
+      adminTokenId: grant.id,
+    };
     await core.stop();
 
     // Enter W7 restoring and simulate a crash after the predecessor moved into the restore slot,
@@ -582,11 +599,13 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
     const coreDb = coreTarget(dataRoot);
     const pre = await client.read(coreDb, workspaceStorageOperations.ops.restorePreflightRead, {
       caller: adminCaller,
+      actor,
       preflight: { dataRoot, workspaceId },
     });
     const restoreReqId = randomUUID();
     const w7 = await client.write(coreDb, workspaceStorageOperations.ops.restoreStartCommit, {
       caller: adminCaller,
+      actor,
       start: {
         dataRoot,
         workspaceId,
@@ -600,7 +619,19 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       },
     });
     const w7Rev = w7.value.registryRevision;
+    const { record, serverUsers } = await client.read(
+      coreDb,
+      workspaceStorageOperations.ops.restoreInventoryRead,
+      {
+        caller: adminCaller,
+        actor,
+        query: { workspaceId },
+      }
+    );
+    expect(record).toMatchObject({ registryRevision: w7Rev, ownerUserId: owner.userId });
     await fileWorkerStageWorkspaceRestoreTree({
+      server: await readRestoreServerAuthority(dataRoot, adminCaller, owner.userId, serverUsers),
+      accessChangesDigest: undefined,
       dataRoot,
       workspaceId,
       backupId,

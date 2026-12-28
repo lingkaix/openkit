@@ -6,10 +6,14 @@ import {
   CONTROL_STORE_BUDGET,
   type ControlCheckpoint,
   type ControlStoreBudget,
+  type ControlStoreBusyCheckpointProgress,
+  type ControlStoreBusyDiagnostic,
   ControlStoreBusyError,
+  type ControlStoreBusyLimitingCondition,
   ControlStoreNoSpaceError,
   type ControlStorePressure,
   configureOwnedSqlite,
+  controlStoreBusyMessage,
   controlStoreDriverFailure,
 } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
@@ -23,10 +27,14 @@ export {
   CONTROL_STORE_BUDGET,
   type ControlCheckpoint,
   type ControlStoreBudget,
+  type ControlStoreBusyCheckpointProgress,
+  type ControlStoreBusyDiagnostic,
   ControlStoreBusyError,
+  type ControlStoreBusyLimitingCondition,
   ControlStoreNoSpaceError,
   type ControlStorePressure,
   configureOwnedSqlite,
+  controlStoreBusyMessage,
   controlStoreDriverFailure,
 };
 
@@ -900,24 +908,67 @@ export class ControlStore {
     this.assertIdle();
     const { deadline, localLockCapMs = 5_000, binding } = options;
     if (deadline && !hasRemainingTime(deadline)) {
-      throw new ControlStoreBusyError();
+      throw new ControlStoreBusyError({
+        diagnostic: {
+          mode: 'write',
+          limitingCondition: 'deadline_exceeded',
+          actualValue: 0,
+          // An absolute deadline does not carry the caller's original timeout.
+          configuredBound: null,
+          checkpointProgress: { available: false },
+        },
+      });
     }
 
     let pressure = this.pressure();
+    let lastCheckpoint: ControlCheckpoint | null = null;
     if (
       pressure.walBytes >= this.budget.checkpointBytes ||
       pressure.walAgeMs >= this.budget.checkpointAgeMs
     ) {
-      pressure = this.checkpoint();
+      lastCheckpoint = this.checkpoint();
+      pressure = lastCheckpoint;
     }
+    const writeCheckpointProgress = (): ControlStoreBusyDiagnostic['checkpointProgress'] => ({
+      available: true,
+      walBytes: pressure.walBytes,
+      walAgeMs: Math.round(pressure.walAgeMs),
+      busy: lastCheckpoint ? lastCheckpoint.busy !== 0 : null,
+      loggedFrames: lastCheckpoint ? lastCheckpoint.log : null,
+      copiedFrames: lastCheckpoint ? lastCheckpoint.checkpointed : null,
+    });
     if (deadline && !hasRemainingTime(deadline)) {
-      throw new ControlStoreBusyError();
+      throw new ControlStoreBusyError({
+        diagnostic: {
+          mode: 'write',
+          limitingCondition: 'deadline_exceeded',
+          actualValue: 0,
+          configuredBound: null,
+          checkpointProgress: writeCheckpointProgress(),
+        },
+      });
     }
-    if (
-      pressure.walBytes >= this.budget.maxWalBytes ||
-      pressure.walAgeMs >= this.budget.maxWalAgeMs
-    ) {
-      throw new ControlStoreBusyError();
+    if (pressure.walBytes >= this.budget.maxWalBytes) {
+      throw new ControlStoreBusyError({
+        diagnostic: {
+          mode: 'write',
+          limitingCondition: 'wal_pressure_bytes',
+          actualValue: pressure.walBytes,
+          configuredBound: this.budget.maxWalBytes,
+          checkpointProgress: writeCheckpointProgress(),
+        },
+      });
+    }
+    if (pressure.walAgeMs >= this.budget.maxWalAgeMs) {
+      throw new ControlStoreBusyError({
+        diagnostic: {
+          mode: 'write',
+          limitingCondition: 'wal_pressure_age',
+          actualValue: Math.round(pressure.walAgeMs),
+          configuredBound: this.budget.maxWalAgeMs,
+          checkpointProgress: writeCheckpointProgress(),
+        },
+      });
     }
 
     const busyTimeoutMs = deadline
@@ -935,7 +986,15 @@ export class ControlStore {
       this.sqlite.exec('BEGIN IMMEDIATE');
       enteredTx = true;
       if (deadline && !hasRemainingTime(deadline)) {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({
+          diagnostic: {
+            mode: 'write',
+            limitingCondition: 'deadline_exceeded',
+            actualValue: 0,
+            configuredBound: null,
+            checkpointProgress: writeCheckpointProgress(),
+          },
+        });
       }
 
       const result = apply(tx);
@@ -1007,7 +1066,24 @@ export class ControlStore {
       }
       const driverCode = controlStoreDriverFailure(error);
       if (typeof driverCode === 'string' && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(driverCode)) {
-        throw new ControlStoreBusyError({ cause: error });
+        const currentPressure = this.pressure();
+        throw new ControlStoreBusyError({
+          cause: error,
+          diagnostic: {
+            mode: 'write',
+            limitingCondition: 'sqlite_lock_busy',
+            actualValue: null,
+            configuredBound: busyTimeoutMs,
+            checkpointProgress: {
+              available: true,
+              walBytes: currentPressure.walBytes,
+              walAgeMs: Math.round(currentPressure.walAgeMs),
+              busy: null,
+              loggedFrames: null,
+              copiedFrames: null,
+            },
+          },
+        });
       }
       throw error;
     } finally {
@@ -1032,7 +1108,15 @@ export class ControlStore {
   ): SyncValue<T> {
     this.assertIdle();
     if (options.deadline && !hasRemainingTime(options.deadline)) {
-      throw new ControlStoreBusyError();
+      throw new ControlStoreBusyError({
+        diagnostic: {
+          mode: 'read',
+          limitingCondition: 'deadline_exceeded',
+          actualValue: 0,
+          configuredBound: null,
+          checkpointProgress: { available: false },
+        },
+      });
     }
     const queryOnly = this.sqlite.pragma('query_only', { simple: true });
     const { tx, state } = createReadTx(this.sqlite);
@@ -1042,7 +1126,15 @@ export class ControlStore {
       this.sqlite.pragma('query_only = ON');
       this.sqlite.exec('BEGIN');
       if (options.deadline && !hasRemainingTime(options.deadline)) {
-        throw new ControlStoreBusyError();
+        throw new ControlStoreBusyError({
+          diagnostic: {
+            mode: 'read',
+            limitingCondition: 'deadline_exceeded',
+            actualValue: 0,
+            configuredBound: null,
+            checkpointProgress: { available: false },
+          },
+        });
       }
       const result = select(tx);
       assertSynchronousValue(result);
@@ -1054,9 +1146,17 @@ export class ControlStore {
       ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
-      if (performance.now() - started > this.budget.maxReadMs) {
+      const elapsedMs = performance.now() - started;
+      if (elapsedMs > this.budget.maxReadMs) {
         throw new ControlStoreBusyError({
           cause: new Error('Control database read exceeded its page budget.'),
+          diagnostic: {
+            mode: 'read',
+            limitingCondition: 'read_budget_exceeded',
+            actualValue: Math.round(elapsedMs),
+            configuredBound: this.budget.maxReadMs,
+            checkpointProgress: { available: false },
+          },
         });
       }
       state.expired = true;

@@ -1,5 +1,4 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { ActionAuthorityDecision, ActionAuthorityTarget } from '../policy/policy-port.js';
@@ -112,59 +111,4 @@ export async function decideAction(
       503
     );
   return decision;
-}
-
-export interface ActionAuditLinkView {
-  readonly requestId: string;
-  readonly capabilityCallId: string | null;
-  readonly approvalRequestId: string | null;
-  readonly actor: ActorRef;
-  readonly representedPerson: string | null;
-  readonly decider: ActorRef | null;
-  readonly safeTarget: {
-    readonly origin: 'app' | 'mcp' | 'connector';
-    readonly sourceId: string;
-    readonly actionId: string;
-    readonly endpointOrigin: string | null;
-    readonly accountId: string | null;
-    readonly targetKeys: readonly string[];
-  };
-  readonly version: string;
-  readonly bindingRevision: number;
-  readonly effect: 'read' | 'write';
-  readonly state: 'pending' | 'running' | 'refused' | 'completed' | 'unknown';
-  readonly reason: string | null;
-  readonly auditEventIds: readonly string[];
-}
-
-function auditActor(actor: ActorRef): ActorRef {
-  if (actor.kind === 'user') return { kind: actor.kind, id: actor.id };
-  return { kind: actor.kind, id: actor.id, responsibleUserId: actor.responsibleUserId };
-}
-
-/** Only explicit metadata survives, even if the producer supplies a richer object. */
-export function buildActionAuditLink(input: ActionAuditLinkView): ActionAuditLinkView {
-  const { origin, sourceId, actionId, endpointOrigin, accountId, targetKeys } = input.safeTarget;
-  return {
-    requestId: input.requestId,
-    capabilityCallId: input.capabilityCallId,
-    approvalRequestId: input.approvalRequestId,
-    actor: auditActor(input.actor),
-    representedPerson: input.representedPerson,
-    decider: input.decider && auditActor(input.decider),
-    safeTarget: {
-      origin,
-      sourceId,
-      actionId,
-      endpointOrigin: endpointOrigin && new URL(endpointOrigin).origin,
-      accountId,
-      targetKeys: [...targetKeys],
-    },
-    version: input.version,
-    bindingRevision: input.bindingRevision,
-    effect: input.effect,
-    state: input.state,
-    reason: input.reason,
-    auditEventIds: [...input.auditEventIds],
-  };
 }

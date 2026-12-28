@@ -160398,10 +160398,148 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "confirmedAccounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "grantId": {
+                  "type": "string",
+                  "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                },
+                "connectorTarget": {
+                  "type": "object",
+                  "properties": {
+                    "entryId": {
+                      "type": "string",
+                      "maxLength": 128,
+                      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                    },
+                    "versionDigest": {
+                      "type": "string",
+                      "pattern": "^sha256:[a-f0-9]{64}$"
+                    },
+                    "slot": {
+                      "type": "string",
+                      "const": "secret"
+                    },
+                    "audience": {
+                      "type": "string",
+                      "enum": [
+                        "people",
+                        "workers"
+                      ]
+                    },
+                    "authentication": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "header"
+                        },
+                        "headerName": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128,
+                          "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+                        },
+                        "scheme": {
+                          "type": "string",
+                          "enum": [
+                            "bearer",
+                            "raw"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "headerName",
+                        "scheme"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "connection": {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "http-openapi"
+                        },
+                        "connectionId": {
+                          "type": "string",
+                          "maxLength": 128,
+                          "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                        },
+                        "endpoint": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 512
+                        },
+                        "accountId": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 128
+                        },
+                        "connectionValues": {
+                          "default": {},
+                          "type": "object",
+                          "propertyNames": {
+                            "type": "string",
+                            "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                          },
+                          "additionalProperties": {
+                            "type": "string",
+                            "maxLength": 4096
+                          }
+                        },
+                        "workspaceIds": {
+                          "maxItems": 256,
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          }
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "connectionId",
+                        "endpoint",
+                        "accountId",
+                        "connectionValues",
+                        "workspaceIds"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "entryId",
+                    "versionDigest",
+                    "slot",
+                    "audience",
+                    "authentication",
+                    "connection"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "grantId",
+                "connectorTarget"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
-          "referenceId"
+          "referenceId",
+          "expectedVersion"
         ],
         "additionalProperties": false
       },
@@ -160519,6 +160657,20 @@
                 "type": "null"
               }
             ]
+          },
+          "endedConnectorGrantIds": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^grant_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -160527,7 +160679,8 @@
           "referenceId",
           "secretKind",
           "status",
-          "workspaceId"
+          "workspaceId",
+          "endedConnectorGrantIds"
         ],
         "additionalProperties": false
       },
@@ -161033,6 +161186,11 @@
                       "workspaceIds"
                     ],
                     "additionalProperties": false
+                  },
+                  "expectedVersion": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
                   }
                 },
                 "required": [
@@ -161041,7 +161199,8 @@
                   "slot",
                   "audience",
                   "authentication",
-                  "connection"
+                  "connection",
+                  "expectedVersion"
                 ],
                 "additionalProperties": false
               }
@@ -212761,5 +212920,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2788b122615cb94c3902c0fcf85c20d8fa01ba984517e9e19607efca84a33f26"
+  "x-openkit-source-digest": "sha256:273a38e61b01ac05a391707a6ffb72bb6efc15c7630977d5f71a0d21b17be145"
 }

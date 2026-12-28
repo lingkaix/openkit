@@ -88,6 +88,12 @@ import { removeWorkspaceBackup } from './backup-removal.js';
 import { exportWorkspaceOffMain, streamWorkspaceExportArchiveOffMain } from './export-service.js';
 import { createWorkspaceRepositoryOperations } from './repository-supply.js';
 import {
+  checkChoice as checkWorkspaceRestoreChoice,
+  compare as compareWorkspaceRestore,
+  result as readWorkspaceRestoreResult,
+  recover as recoverWorkspaceRestore,
+} from './restore-report.js';
+import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   unarchiveWorkspaceOffMain,
@@ -102,18 +108,12 @@ import {
   throwWorkspaceError,
   transferWorkspaceOwnershipOffMain,
 } from './workspace-provisioning.js';
-import {
-  abandonWorkspaceRecovery,
-  finishWorkspaceRecovery,
-  inspectWorkspaceRecovery,
-  retireQuarantinedWorkspace,
-} from './workspace-recovery-service.js';
+import { retireQuarantinedWorkspace } from './workspace-recovery-service.js';
 import type { ReloadRestoredWorkspace } from './workspace-restore-steps.js';
 import {
   captureWorkspaceBackupOffMain,
   confirmWorkspaceRestore,
   downloadWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from './workspace-snapshot-service.js';
 
@@ -450,6 +450,20 @@ export function createWorkspaceOperations(
     if (!result.success)
       throw new OperationError('invalid_request', 'Invalid operation input.', 400);
     return result.data;
+  };
+
+  const restoreRequest = (workspaceId: string, context: AdmittedOperationContext) => {
+    if (context.kind !== 'public' || context.caller.kind !== 'user' || !context.recheckAdmission)
+      throw accessDenied();
+    return {
+      workspaceId,
+      workspaceName: findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
+        .name,
+      caller: context.caller,
+      actor: publicOperationActor(context),
+      recheck: context.recheckAdmission,
+      signal: context.signal,
+    };
   };
 
   const requireShareableWorkspace = async (workspaceId: string): Promise<void> => {
@@ -1851,81 +1865,56 @@ export function createWorkspaceOperations(
       }
     },
 
-    'workspace.backup-restore': async (value, context) => {
-      try {
-        const actor = publicOperationActor(context);
-        await context.recheckAdmission?.();
-        return await restoreWorkspaceBackupOffMain(dataRoot, {
-          caller: userCaller(actor, context),
-          workspaceId: value.workspaceId,
-          backupId: value.backupId,
-          requestId: value.requestId,
-          acknowledgeLostSafety: value.acknowledgeLostSafety,
-          acceptDamagedState: value.acceptDamagedState,
-          fileAdmission,
-          reloadRecoveredWorkspace,
-          signal: context.signal,
-        });
-      } catch (error) {
-        throwWorkspaceError(error);
-      }
-    },
+    'workspace.backup-restore-preview': (value, context) =>
+      compareWorkspaceRestore(dataRoot, {
+        ...restoreRequest(value.workspaceId, context),
+        backupId: value.backupId,
+        acceptDamagedState: value.acceptDamagedState,
+      }).catch(throwWorkspaceError),
 
-    'workspace.recovery-inspect': async (value, context) => {
-      try {
-        const actor = publicOperationActor(context);
-        await context.recheckAdmission?.();
-        return await inspectWorkspaceRecovery(dataRoot, {
-          caller: userCaller(actor, context),
-          workspaceId: value.workspaceId,
-          selection: value.selection,
-          signal: context.signal,
-        });
-      } catch (error) {
-        throwWorkspaceError(error);
-      }
-    },
+    'workspace.backup-restore': (value, context) =>
+      checkWorkspaceRestoreChoice(dataRoot, {
+        ...restoreRequest(value.workspaceId, context),
+        backupId: value.backupId,
+        requestId: value.requestId,
+        confirmedChoice: value.confirmedChoice,
+        acceptDamagedState: value.acceptDamagedState,
+        fileAdmission,
+        reloadRecoveredWorkspace,
+      }).catch(throwWorkspaceError),
+
+    'workspace.recovery-inspect': (value, context) =>
+      readWorkspaceRestoreResult(dataRoot, {
+        ...restoreRequest(value.workspaceId, context),
+        command: 'inspect',
+        selector: value.selection,
+      }).catch(throwWorkspaceError),
 
     'workspace.recovery-finish': async (value, context) => {
-      try {
-        if (value.moveTarget || value.targetW1Receipt)
-          throw new OperationError(
-            'invalid_request',
-            'This version of Core does not move Workspaces between deployments. Finish a restore without moveTarget and targetW1Receipt.',
-            400
-          );
-        const actor = publicOperationActor(context);
-        await context.recheckAdmission?.();
-        return await finishWorkspaceRecovery(dataRoot, {
-          caller: userCaller(actor, context),
-          workspaceId: value.workspaceId,
-          selection: value.selection,
-          requestId: lifecycleRequestId(context),
-          fileAdmission,
-          reloadRecoveredWorkspace,
-          signal: context.signal,
-        });
-      } catch (error) {
-        throwWorkspaceError(error);
-      }
+      if (value.moveTarget || value.targetW1Receipt)
+        throw new OperationError(
+          'invalid_request',
+          'This version of OpenKit cannot move a Workspace to another server. Finish the restore without the move fields.',
+          400
+        );
+      return recoverWorkspaceRestore(dataRoot, {
+        ...restoreRequest(value.workspaceId, context),
+        command: 'finish',
+        selection: value.selection,
+        requestId: lifecycleRequestId(context),
+        fileAdmission,
+        reloadRecoveredWorkspace,
+      }).catch(throwWorkspaceError);
     },
 
-    'workspace.recovery-abandon': async (value, context) => {
-      try {
-        const actor = publicOperationActor(context);
-        await context.recheckAdmission?.();
-        return await abandonWorkspaceRecovery(dataRoot, {
-          caller: userCaller(actor, context),
-          workspaceId: value.workspaceId,
-          selection: value.selection,
-          requestId: lifecycleRequestId(context),
-          reloadRecoveredWorkspace,
-          signal: context.signal,
-        });
-      } catch (error) {
-        throwWorkspaceError(error);
-      }
-    },
+    'workspace.recovery-abandon': (value, context) =>
+      recoverWorkspaceRestore(dataRoot, {
+        ...restoreRequest(value.workspaceId, context),
+        command: 'abandon',
+        selection: value.selection,
+        requestId: lifecycleRequestId(context),
+        reloadRecoveredWorkspace,
+      }).catch(throwWorkspaceError),
 
     'workspace.retire-quarantined': async (value, context) => {
       try {

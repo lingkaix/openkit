@@ -747,6 +747,7 @@ export function createWorkerTools(
                     'The approved Worker Action changed. Request a fresh review.',
                     409
                   );
+                return approval.requestId;
               } else if (required || conditions.length) {
                 pendingAction = await requestApproval(
                   worker,
@@ -762,6 +763,7 @@ export function createWorkerTools(
                   409
                 );
               }
+              return undefined;
             },
           }
         : {}),
