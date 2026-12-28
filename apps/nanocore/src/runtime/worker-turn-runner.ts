@@ -209,6 +209,7 @@ import {
   prepareWorkerContext,
   readerOf,
   type WorkerContext,
+  WorkerReaderAccessDeniedError,
 } from './worker-context.js';
 import { WorkerReleaseIncompatibleError } from './worker-contract-check.js';
 import type { WorkerHelperRun } from './worker-credential-helper.js';
@@ -3793,6 +3794,15 @@ export function createWorkerTurnRunner(deps: {
         ready = { storedTurn, workerInput };
         return permission;
       } catch (cause) {
+        if (cause instanceof WorkerReaderAccessDeniedError) {
+          return {
+            kind: 'refused',
+            refusal: {
+              code: WORKSPACE_ACCESS_DENIED.code,
+              message: WORKSPACE_ACCESS_DENIED.message,
+            },
+          };
+        }
         if (isPolicyAdmissionUnavailable(cause)) return { kind: 'unavailable', cause };
         throw cause;
       }
