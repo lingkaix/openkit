@@ -206,7 +206,66 @@ export const serverRuntimeKindDescriptor: ConfigKindDescriptor<
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
-    return { document: parsed.data, warnings };
+    const rawDoc = parsed.data;
+    const auth =
+      rawDoc.auth?.signup?.enabled !== undefined || rawDoc.auth?.trustedProxyHops !== undefined
+        ? {
+            ...(rawDoc.auth.signup?.enabled !== undefined
+              ? { signup: { enabled: rawDoc.auth.signup.enabled } }
+              : {}),
+            ...(rawDoc.auth.trustedProxyHops !== undefined
+              ? { trustedProxyHops: rawDoc.auth.trustedProxyHops }
+              : {}),
+          }
+        : undefined;
+    const corsOrigins = rawDoc.server?.cors?.origins;
+    const server =
+      rawDoc.server?.fileReserveBytes !== undefined ||
+      rawDoc.server?.publicBaseUrl !== undefined ||
+      (corsOrigins !== undefined && corsOrigins.length > 0)
+        ? {
+            ...(rawDoc.server?.fileReserveBytes !== undefined
+              ? { fileReserveBytes: rawDoc.server.fileReserveBytes }
+              : {}),
+            ...(rawDoc.server?.publicBaseUrl !== undefined
+              ? { publicBaseUrl: rawDoc.server.publicBaseUrl }
+              : {}),
+            ...(corsOrigins !== undefined && corsOrigins.length > 0
+              ? { cors: { origins: corsOrigins } }
+              : {}),
+          }
+        : undefined;
+    const defaults =
+      rawDoc.defaults?.defaultAgentId !== undefined
+        ? { defaultAgentId: rawDoc.defaults.defaultAgentId }
+        : undefined;
+    const nanohost =
+      rawDoc.nanohost?.maxSandboxes !== undefined ||
+      rawDoc.nanohost?.maxActiveTurnsPerSandbox !== undefined
+        ? {
+            ...(rawDoc.nanohost.maxSandboxes !== undefined
+              ? { maxSandboxes: rawDoc.nanohost.maxSandboxes }
+              : {}),
+            ...(rawDoc.nanohost.maxActiveTurnsPerSandbox !== undefined
+              ? { maxActiveTurnsPerSandbox: rawDoc.nanohost.maxActiveTurnsPerSandbox }
+              : {}),
+          }
+        : undefined;
+    const {
+      auth: _rawAuth,
+      server: _rawServer,
+      defaults: _rawDefaults,
+      nanohost: _rawNanohost,
+      ...restDoc
+    } = rawDoc;
+    const document: ServerRuntimeConfigV1 = {
+      ...restDoc,
+      ...(auth !== undefined ? { auth } : {}),
+      ...(server !== undefined ? { server } : {}),
+      ...(defaults !== undefined ? { defaults } : {}),
+      ...(nanohost !== undefined ? { nanohost } : {}),
+    };
+    return { document, warnings };
   },
   formatExportText: formatCanonicalConfigExport,
   computeDocumentDigest: (doc) => computeCanonicalDocumentDigest('server.runtime', 1, doc),

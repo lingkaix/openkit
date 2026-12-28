@@ -1436,31 +1436,81 @@ export function createRuntimeConfigManager(
         );
         return;
       }
-      if (key.kind === 'server.runtime' && !removed && document) {
-        const sr = document as ServerRuntimeConfigV1;
+      if (key.kind === 'server.runtime') {
+        const sr = !removed && document ? (document as ServerRuntimeConfigV1) : null;
+        const {
+          auth: _prevAuth,
+          server: prevServer,
+          security: _prevSecurity,
+          defaults: _prevDefaults,
+          appUpdate: _prevAppUpdate,
+          knowledgeMounts: _prevKnowledgeMounts,
+          knowledgeMaintenance: _prevKnowledgeMaintenance,
+          nanohost: prevNanohost,
+          policy: prevPolicy,
+          ...bootPreserved
+        } = current.openKitConfig;
+
+        const bootBind = prevServer?.bind;
+        const nextServer: OpenKitConfig['server'] =
+          bootBind !== undefined ||
+          sr?.server?.fileReserveBytes !== undefined ||
+          sr?.server?.cors !== undefined ||
+          sr?.server?.publicBaseUrl !== undefined
+            ? {
+                ...(bootBind !== undefined ? { bind: bootBind } : {}),
+                ...(sr?.server?.fileReserveBytes !== undefined
+                  ? { fileReserveBytes: sr.server.fileReserveBytes }
+                  : {}),
+                ...(sr?.server?.cors !== undefined ? { cors: sr.server.cors } : {}),
+                ...(sr?.server?.publicBaseUrl !== undefined
+                  ? { publicBaseUrl: sr.server.publicBaseUrl }
+                  : {}),
+              }
+            : undefined;
+
+        const nextNanohost: OpenKitConfig['nanohost'] = prevNanohost
+          ? (() => {
+              const {
+                maxSandboxes: _prevMaxSandboxes,
+                maxActiveTurnsPerSandbox: _prevMaxActiveTurnsPerSandbox,
+                ...bootNanohost
+              } = prevNanohost;
+              return {
+                ...bootNanohost,
+                ...(sr?.nanohost?.maxSandboxes !== undefined
+                  ? { maxSandboxes: sr.nanohost.maxSandboxes }
+                  : {}),
+                ...(sr?.nanohost?.maxActiveTurnsPerSandbox !== undefined
+                  ? { maxActiveTurnsPerSandbox: sr.nanohost.maxActiveTurnsPerSandbox }
+                  : {}),
+              };
+            })()
+          : undefined;
+
+        const nextPolicy: OpenKitConfig['policy'] =
+          prevPolicy?.mediation !== undefined || sr?.workDataCapture !== undefined
+            ? {
+                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
+                ...(sr?.workDataCapture !== undefined
+                  ? { workDataCapture: sr.workDataCapture }
+                  : {}),
+              }
+            : undefined;
+
         const nextOpenKitConfig: OpenKitConfig = {
-          ...current.openKitConfig,
-          ...(sr.security !== undefined ? { security: sr.security } : {}),
-          ...(sr.defaults !== undefined ? { defaults: sr.defaults } : {}),
-          ...(sr.workDataCapture !== undefined ? { workDataCapture: sr.workDataCapture } : {}),
-          ...(sr.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
-          ...(sr.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
-          ...(sr.knowledgeMaintenance !== undefined
+          ...bootPreserved,
+          ...(sr?.auth !== undefined ? { auth: sr.auth } : {}),
+          ...(nextServer !== undefined ? { server: nextServer } : {}),
+          ...(sr?.security !== undefined ? { security: sr.security } : {}),
+          ...(sr?.defaults !== undefined ? { defaults: sr.defaults } : {}),
+          ...(nextPolicy !== undefined ? { policy: nextPolicy } : {}),
+          ...(sr?.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
+          ...(sr?.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
+          ...(sr?.knowledgeMaintenance !== undefined
             ? { knowledgeMaintenance: sr.knowledgeMaintenance }
             : {}),
-          ...(sr.nanohost !== undefined && current.openKitConfig.nanohost
-            ? {
-                nanohost: {
-                  ...current.openKitConfig.nanohost,
-                  ...(sr.nanohost.maxSandboxes !== undefined
-                    ? { maxSandboxes: sr.nanohost.maxSandboxes }
-                    : {}),
-                  ...(sr.nanohost.maxActiveTurnsPerSandbox !== undefined
-                    ? { maxActiveTurnsPerSandbox: sr.nanohost.maxActiveTurnsPerSandbox }
-                    : {}),
-                },
-              }
-            : {}),
+          ...(nextNanohost !== undefined ? { nanohost: nextNanohost } : {}),
         };
         installSnapshot(
           createRuntimeConfigSnapshot({
