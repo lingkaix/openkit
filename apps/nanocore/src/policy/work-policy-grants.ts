@@ -544,14 +544,22 @@ export function verifyPolicyConsumptionIntegrityInTx(
     policyIntegrityError('consumption-cardinality');
   }
 
-  const mismatchedWorkEdge = tx.get<{ readonly decisionId: string }>(
-    `SELECT u.decision_id AS decisionId
-     FROM policy_statement_uses u
-     LEFT JOIN work_policy_statements s ON s.grant_id = u.grant_id
-     WHERE u.grant_id IS NOT NULL
-       AND (s.grant_id IS NULL OR s.statement_id <> u.statement_id OR s.statement_digest <> u.statement_digest)
-     LIMIT 1`
-  );
+  const hasWorkTables = hasWorkPolicyTablesInTx(tx);
+  const mismatchedWorkEdge = hasWorkTables
+    ? tx.get<{ readonly decisionId: string }>(
+        `SELECT u.decision_id AS decisionId
+         FROM policy_statement_uses u
+         LEFT JOIN work_policy_statements s ON s.grant_id = u.grant_id
+         WHERE u.grant_id IS NOT NULL
+           AND (s.grant_id IS NULL OR s.statement_id <> u.statement_id OR s.statement_digest <> u.statement_digest)
+         LIMIT 1`
+      )
+    : tx.get<{ readonly decisionId: string }>(
+        `SELECT decision_id AS decisionId
+         FROM policy_statement_uses
+         WHERE grant_id IS NOT NULL
+         LIMIT 1`
+      );
   if (mismatchedWorkEdge) {
     policyIntegrityError('consumption-work-statement-mismatch');
   }
@@ -568,16 +576,18 @@ export function verifyPolicyConsumptionIntegrityInTx(
     policyIntegrityError('consumption-standing-sequence-gap');
   }
 
-  const workGap = tx.get<{ readonly grantId: string }>(
-    `SELECT grant_id AS grantId
-     FROM policy_statement_uses
-     WHERE grant_id IS NOT NULL
-     GROUP BY grant_id
-     HAVING min(use_no) <> 1 OR max(use_no) <> count(*)
-     LIMIT 1`
-  );
-  if (workGap) {
-    policyIntegrityError('consumption-work-sequence-gap');
+  if (hasWorkTables) {
+    const workGap = tx.get<{ readonly grantId: string }>(
+      `SELECT grant_id AS grantId
+       FROM policy_statement_uses
+       WHERE grant_id IS NOT NULL
+       GROUP BY grant_id
+       HAVING min(use_no) <> 1 OR max(use_no) <> count(*)
+       LIMIT 1`
+    );
+    if (workGap) {
+      policyIntegrityError('consumption-work-sequence-gap');
+    }
   }
 }
 
@@ -1115,14 +1125,25 @@ export function restorePolicyHistoryInTx(
     ) !== undefined;
 
   const copyHasUses = hasUsesTable(copyTx);
+  const copyHasWork = hasWorkPolicyTablesInTx(copyTx);
   if (copyHasUses) {
     verifyPolicyConsumptionIntegrityInTx(copyTx);
   }
 
   if (replacedTx) {
     const replacedHasUses = hasUsesTable(replacedTx);
+    const replacedHasWork = hasWorkPolicyTablesInTx(replacedTx);
     if (replacedHasUses) {
       verifyPolicyConsumptionIntegrityInTx(replacedTx);
+    }
+    if (!copyHasWork && replacedHasWork) {
+      const anyReplacedWork =
+        replacedTx.get('SELECT 1 FROM work_policy_statements LIMIT 1') ??
+        replacedTx.get('SELECT 1 FROM scoped_policy_grants LIMIT 1') ??
+        replacedTx.get('SELECT 1 FROM work_policy_grant_closures LIMIT 1');
+      if (anyReplacedWork) {
+        policyIntegrityError('restore-work-tables-missing');
+      }
     }
 
     // 1. Carry forward later `audit_events` through the single Audit owner (`appendAuditEvent`),
@@ -1202,59 +1223,62 @@ export function restorePolicyHistoryInTx(
     }
 
     if (copyHasUses && replacedHasUses) {
-      // 3. Carry forward `work_policy_statements` + selector children referenced by replaced uses/closures.
-      const copyStatementIds = new Set(
-        copyTx
-          .all<{ readonly grant_id: string }>('SELECT grant_id FROM work_policy_statements')
-          .map((r) => r.grant_id)
-      );
-      for (const stmtRow of replacedTx.all<Record<string, unknown>>(
-        'SELECT * FROM work_policy_statements'
-      )) {
-        const grantId = String(stmtRow.grant_id);
-        if (copyStatementIds.has(grantId)) {
-          const existing = copyTx.get<{
-            readonly statement_id: string;
-            readonly statement_digest: string;
-            readonly effect: string;
-          }>(
-            `SELECT statement_id, statement_digest, effect FROM work_policy_statements WHERE grant_id = ?`,
-            grantId
-          );
-          if (
-            !existing ||
-            existing.statement_id !== stmtRow.statement_id ||
-            existing.statement_digest !== stmtRow.statement_digest ||
-            existing.effect !== stmtRow.effect
-          ) {
-            policyIntegrityError('restore-work-statement-contradiction');
-          }
-          continue;
-        }
-        const columns = Object.keys(stmtRow);
-        const placeholders = columns.map(() => '?').join(', ');
-        copyTx.run(
-          `INSERT INTO work_policy_statements (${columns.join(', ')}) VALUES (${placeholders})`,
-          ...columns.map((col) => stmtRow[col])
+      // 3. Carry forward `work_policy_statements` + selector children on owners that have work
+      //    grant tables (W and U; Core 0014 holds standing `policy_statement_uses` only).
+      if (copyHasWork && replacedHasWork) {
+        const copyStatementIds = new Set(
+          copyTx
+            .all<{ readonly grant_id: string }>('SELECT grant_id FROM work_policy_statements')
+            .map((r) => r.grant_id)
         );
-        for (const childTable of [
-          'work_policy_statement_subjects',
-          'work_policy_statement_actions',
-          'work_policy_statement_resources',
-        ] as const) {
-          for (const childRow of replacedTx.all<Record<string, unknown>>(
-            `SELECT * FROM ${childTable} WHERE grant_id = ? ORDER BY ordinal ASC`,
-            grantId
-          )) {
-            const cCols = Object.keys(childRow);
-            const cPh = cCols.map(() => '?').join(', ');
-            copyTx.run(
-              `INSERT INTO ${childTable} (${cCols.join(', ')}) VALUES (${cPh})`,
-              ...cCols.map((col) => childRow[col])
+        for (const stmtRow of replacedTx.all<Record<string, unknown>>(
+          'SELECT * FROM work_policy_statements'
+        )) {
+          const grantId = String(stmtRow.grant_id);
+          if (copyStatementIds.has(grantId)) {
+            const existing = copyTx.get<{
+              readonly statement_id: string;
+              readonly statement_digest: string;
+              readonly effect: string;
+            }>(
+              `SELECT statement_id, statement_digest, effect FROM work_policy_statements WHERE grant_id = ?`,
+              grantId
             );
+            if (
+              !existing ||
+              existing.statement_id !== stmtRow.statement_id ||
+              existing.statement_digest !== stmtRow.statement_digest ||
+              existing.effect !== stmtRow.effect
+            ) {
+              policyIntegrityError('restore-work-statement-contradiction');
+            }
+            continue;
           }
+          const columns = Object.keys(stmtRow);
+          const placeholders = columns.map(() => '?').join(', ');
+          copyTx.run(
+            `INSERT INTO work_policy_statements (${columns.join(', ')}) VALUES (${placeholders})`,
+            ...columns.map((col) => stmtRow[col])
+          );
+          for (const childTable of [
+            'work_policy_statement_subjects',
+            'work_policy_statement_actions',
+            'work_policy_statement_resources',
+          ] as const) {
+            for (const childRow of replacedTx.all<Record<string, unknown>>(
+              `SELECT * FROM ${childTable} WHERE grant_id = ? ORDER BY ordinal ASC`,
+              grantId
+            )) {
+              const cCols = Object.keys(childRow);
+              const cPh = cCols.map(() => '?').join(', ');
+              copyTx.run(
+                `INSERT INTO ${childTable} (${cCols.join(', ')}) VALUES (${cPh})`,
+                ...cCols.map((col) => childRow[col])
+              );
+            }
+          }
+          copyStatementIds.add(grantId);
         }
-        copyStatementIds.add(grantId);
       }
 
       // 4. Verify exact prefix equality of `policy_statement_uses` for every standing and work
@@ -1333,52 +1357,54 @@ export function restorePolicyHistoryInTx(
         }
       }
 
-      // 5. Carry forward closures and remove any closed grant from `scoped_policy_grants` so a
-      //    backup can never reactivate an ended, expired, or revoked permit.
-      for (const closureRow of replacedTx.all<Record<string, unknown>>(
-        'SELECT * FROM work_policy_grant_closures'
-      )) {
-        const grantId = String(closureRow.grant_id);
-        const existing = copyTx.get<{ readonly audit_event_id: string; readonly cause: string }>(
-          `SELECT audit_event_id, cause FROM work_policy_grant_closures WHERE grant_id = ?`,
-          grantId
-        );
-        if (existing) {
-          if (
-            existing.audit_event_id !== closureRow.audit_event_id ||
-            existing.cause !== closureRow.cause
-          ) {
-            policyIntegrityError('restore-closure-contradiction');
+      // 5. Carry forward closures and remove any closed grant from `scoped_policy_grants` on
+      //    owners that have work grant tables so a backup can never reactivate an ended permit.
+      if (copyHasWork && replacedHasWork) {
+        for (const closureRow of replacedTx.all<Record<string, unknown>>(
+          'SELECT * FROM work_policy_grant_closures'
+        )) {
+          const grantId = String(closureRow.grant_id);
+          const existing = copyTx.get<{ readonly audit_event_id: string; readonly cause: string }>(
+            `SELECT audit_event_id, cause FROM work_policy_grant_closures WHERE grant_id = ?`,
+            grantId
+          );
+          if (existing) {
+            if (
+              existing.audit_event_id !== closureRow.audit_event_id ||
+              existing.cause !== closureRow.cause
+            ) {
+              policyIntegrityError('restore-closure-contradiction');
+            }
+          } else {
+            const columns = Object.keys(closureRow);
+            const placeholders = columns.map(() => '?').join(', ');
+            copyTx.run(
+              `INSERT INTO work_policy_grant_closures (${columns.join(', ')}) VALUES (${placeholders})`,
+              ...columns.map((col) => closureRow[col])
+            );
           }
-        } else {
-          const columns = Object.keys(closureRow);
-          const placeholders = columns.map(() => '?').join(', ');
+          copyTx.run('DELETE FROM scoped_policy_grants WHERE grant_id = ?', grantId);
+        }
+
+        // Preserve live restriction grants from replaced even if added after backup.
+        for (const liveRestriction of replacedTx.all<{ readonly grant_id: string }>(
+          `SELECT g.grant_id
+           FROM scoped_policy_grants g
+           JOIN work_policy_statements s ON s.grant_id = g.grant_id
+           WHERE s.effect <> 'allow'`
+        )) {
           copyTx.run(
-            `INSERT INTO work_policy_grant_closures (${columns.join(', ')}) VALUES (${placeholders})`,
-            ...columns.map((col) => closureRow[col])
+            'INSERT OR IGNORE INTO scoped_policy_grants (grant_id) VALUES (?)',
+            liveRestriction.grant_id
           );
         }
-        copyTx.run('DELETE FROM scoped_policy_grants WHERE grant_id = ?', grantId);
-      }
-
-      // Preserve live restriction grants from replaced even if added after backup.
-      for (const liveRestriction of replacedTx.all<{ readonly grant_id: string }>(
-        `SELECT g.grant_id
-         FROM scoped_policy_grants g
-         JOIN work_policy_statements s ON s.grant_id = g.grant_id
-         WHERE s.effect <> 'allow'`
-      )) {
-        copyTx.run(
-          'INSERT OR IGNORE INTO scoped_policy_grants (grant_id) VALUES (?)',
-          liveRestriction.grant_id
-        );
       }
     }
   }
 
   // 6. On MOVE: exclude ALL live permits (`effect = 'allow'`), preserving restrictions, closures,
   //    and spent consumption edges (S3 §4.5 #4, Verdict R1 finding 1).
-  if (options.mode === 'move' && copyHasUses) {
+  if (options.mode === 'move' && copyHasUses && copyHasWork) {
     copyTx.run(
       `DELETE FROM scoped_policy_grants
        WHERE grant_id IN (

@@ -1460,22 +1460,78 @@ export function readCapabilityAdmissionProofInTx(
   return { kind: 'missing', callId, reason: 'no-proof' };
 }
 
+interface CallRouteEntryRow {
+  readonly call_id: string;
+  readonly ordinal: number;
+  readonly kind: 'attempt' | 'unavailable';
+  readonly route_member_id: string;
+  readonly outcome: string | null;
+  readonly source_ref: string | null;
+}
+
+function readValidatedCallRouteEntriesInTx(
+  tx: StorageReadTx
+): Map<string, readonly CallRouteEntryRow[]> {
+  const byCall = new Map<string, CallRouteEntryRow[]>();
+  for (const raw of tx.all<Record<string, unknown>>(
+    `SELECT call_id, ordinal, kind, route_member_id, outcome, source_ref
+     FROM call_route_entries
+     ORDER BY call_id ASC, ordinal ASC`
+  )) {
+    if (
+      typeof raw.call_id !== 'string' ||
+      raw.call_id.length === 0 ||
+      typeof raw.ordinal !== 'number' ||
+      !Number.isSafeInteger(raw.ordinal) ||
+      raw.ordinal < 0 ||
+      (raw.kind !== 'attempt' && raw.kind !== 'unavailable') ||
+      typeof raw.route_member_id !== 'string' ||
+      raw.route_member_id.length === 0 ||
+      (raw.outcome !== null && typeof raw.outcome !== 'string') ||
+      (raw.source_ref !== null && typeof raw.source_ref !== 'string')
+    ) {
+      throw new Error('Invalid call_route_entries row.');
+    }
+    const row: CallRouteEntryRow = {
+      call_id: raw.call_id,
+      ordinal: raw.ordinal,
+      kind: raw.kind,
+      route_member_id: raw.route_member_id,
+      outcome: raw.outcome,
+      source_ref: raw.source_ref,
+    };
+    const entries = byCall.get(row.call_id) ?? [];
+    if (row.ordinal !== entries.length) {
+      throw new Error(`Non-contiguous call_route_entries ordinal for ${row.call_id}.`);
+    }
+    entries.push(row);
+    byCall.set(row.call_id, entries);
+  }
+  return byCall;
+}
+
 /**
  * Carries forward surviving and uncertain capability calls (including external Action calls,
- * exact inputs/targets, and replay receipts) and their usage from the replaced Workspace into
- * the staged restore copy so restoring a pre-effect backup can never erase a delivered or
- * uncertain effect (S3 §4.5, Verdict R1 finding 1).
+ * exact inputs/targets, and replay receipts), their ordered `call_route_entries`, and their usage
+ * from the replaced owner database into the staged restore copy so restoring a pre-effect backup
+ * can never erase a delivered or uncertain effect or its route lineage (S3 §4.5, Verdict R1 finding 1).
  *
- * Lives in `gateway-storage.ts` as the single writer of `capability_calls` and `usage_records`.
+ * Lives in `gateway-storage.ts` as the single writer of `capability_calls`, `call_route_entries`,
+ * and `usage_records`.
  */
-export function restoreGatewayHistoryInTx(copyTx: StorageWriteTx, replacedTx: StorageReadTx): void {
+export function restoreGatewayHistoryInTx(
+  copyTx: StorageWriteTx,
+  replacedTx: StorageReadTx,
+  options?: { readonly server?: boolean | undefined }
+): void {
+  const server = options?.server ?? false;
   const copyCalls = new Map<string, CapabilityCallRow>();
   for (const row of copyTx.all<CapabilityCallRow>('SELECT * FROM capability_calls')) {
     copyCalls.set(row.call_id, row);
   }
 
   for (const row of replacedTx.all<CapabilityCallRow>('SELECT * FROM capability_calls')) {
-    capabilityCallFromRow(row);
+    capabilityCallFromRow(row, server);
     const existing = copyCalls.get(row.call_id);
     if (existing) {
       if (
@@ -1515,11 +1571,80 @@ export function restoreGatewayHistoryInTx(copyTx: StorageWriteTx, replacedTx: St
     );
   }
 
+  const copyHasRoutes = hasCallRouteEntriesTableInTx(copyTx);
+  const replacedHasRoutes = hasCallRouteEntriesTableInTx(replacedTx);
+  if (!copyHasRoutes && replacedHasRoutes) {
+    const anyReplacedRoute = replacedTx.get('SELECT 1 FROM call_route_entries LIMIT 1');
+    if (anyReplacedRoute) {
+      throw new Error(
+        'Restored database is missing call_route_entries required by replaced history.'
+      );
+    }
+  } else if (copyHasRoutes) {
+    const copyRoutes = readValidatedCallRouteEntriesInTx(copyTx);
+    if (replacedHasRoutes) {
+      const replacedRoutes = readValidatedCallRouteEntriesInTx(replacedTx);
+      for (const [callId, copyEntries] of copyRoutes) {
+        const replacedEntries = replacedRoutes.get(callId);
+        if (!replacedEntries || replacedEntries.length < copyEntries.length) {
+          throw new Error(
+            `Restored call_route_entries for ${callId} contradicts replaced history.`
+          );
+        }
+        const existingCall = copyCalls.get(callId);
+        for (let i = 0; i < copyEntries.length; i += 1) {
+          const c = copyEntries[i]!;
+          const r = replacedEntries[i]!;
+          if (
+            c.ordinal !== r.ordinal ||
+            c.kind !== r.kind ||
+            c.route_member_id !== r.route_member_id ||
+            c.source_ref !== r.source_ref
+          ) {
+            throw new Error(
+              `Restored call_route_entries for ${callId} contradicts replaced history.`
+            );
+          }
+          if (c.outcome !== r.outcome) {
+            if (existingCall?.status !== 'running') {
+              throw new Error(
+                `Restored call_route_entries for ${callId} contradicts replaced history.`
+              );
+            }
+            copyTx.run(
+              'UPDATE call_route_entries SET outcome = ? WHERE call_id = ? AND ordinal = ?',
+              r.outcome,
+              callId,
+              r.ordinal
+            );
+          }
+        }
+      }
+      for (const [callId, replacedEntries] of replacedRoutes) {
+        const prefixLen = copyRoutes.get(callId)?.length ?? 0;
+        for (let i = prefixLen; i < replacedEntries.length; i += 1) {
+          const entry = replacedEntries[i]!;
+          copyTx.run(
+            `INSERT INTO call_route_entries (
+               call_id, ordinal, kind, route_member_id, outcome, source_ref
+             ) VALUES (?, ?, ?, ?, ?, ?)`,
+            entry.call_id,
+            entry.ordinal,
+            entry.kind,
+            entry.route_member_id,
+            entry.outcome,
+            entry.source_ref
+          );
+        }
+      }
+    }
+  }
+
   const existingUsageIds = new Set(
     copyTx.all<{ readonly id: string }>('SELECT usage_id AS id FROM usage_records').map((r) => r.id)
   );
   for (const row of replacedTx.all<Record<string, unknown>>('SELECT * FROM usage_records')) {
-    usageRecordFromRow(row);
+    usageRecordFromRow(row, server);
     const id = String(row.usage_id);
     if (existingUsageIds.has(id)) continue;
     const columns = Object.keys(row);
