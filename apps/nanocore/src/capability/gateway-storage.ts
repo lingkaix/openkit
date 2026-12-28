@@ -807,6 +807,7 @@ const CallStartInputSchema = ScopeTargetSchema.extend({
   context: CallContextInputSchema,
   decision: PreparedControlPermissionDecisionSchema.optional(),
   admissionProof: CapabilityCallAdmissionProofSchema.optional(),
+  requireAdmissionProof: z.boolean().optional(),
   auditLineage: AuditLineageSchema.optional(),
   systemPromptDigest: z.string().min(1).optional(),
   initializeRaw: z.boolean().optional(),
@@ -1858,6 +1859,8 @@ export function startCapabilityCallInTx(
     readonly decision?: PreparedControlPermissionDecision | undefined;
     /** S3 §4.4 XOR admission proof: direct baseline snapshot OR governed decision ID, never both. */
     readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+    /** When true, refuse starting the call unless a complete baseline or decision proof is supplied. */
+    readonly requireAdmissionProof?: boolean | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
@@ -1888,6 +1891,9 @@ export function startCapabilityCallInTx(
 
   // S3 §4.4: enforce strict XOR between direct baseline `policy_snapshot_id` and linked
   // governed `admission_decision_id`, and refuse missing required actor/proof before dispatch.
+  if (input.requireAdmissionProof && !input.admissionProof && !input.decision) {
+    refuse('invalid_request', 'admit-proof-required', 'validate');
+  }
   let resolvedPolicySnapshotId: string | null = null;
   let resolvedAdmissionDecisionId: string | null = null;
   if (input.admissionProof) {
@@ -1911,6 +1917,15 @@ export function startCapabilityCallInTx(
       }
       if (!input.admissionProof.admissionDecisionId) {
         refuse('invalid_request', 'admit-proof-decision-missing', 'validate');
+      }
+      if (
+        !input.decision &&
+        !tx.get(
+          'SELECT 1 FROM permission_decisions WHERE decision_id = ?',
+          input.admissionProof.admissionDecisionId
+        )
+      ) {
+        refuse('invalid_request', 'admit-proof-decision-not-found', 'validate');
       }
       resolvedAdmissionDecisionId = input.admissionProof.admissionDecisionId;
     }
@@ -4704,6 +4719,9 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
         context: payload.context as GatewayCallContext | ServerGatewayCallContext,
         ...(payload.decision !== undefined ? { decision: payload.decision } : {}),
         ...(payload.admissionProof !== undefined ? { admissionProof: payload.admissionProof } : {}),
+        ...(payload.requireAdmissionProof !== undefined
+          ? { requireAdmissionProof: payload.requireAdmissionProof }
+          : {}),
         ...(payload.auditLineage !== undefined ? { auditLineage: payload.auditLineage } : {}),
         ...(payload.systemPromptDigest !== undefined
           ? { systemPromptDigest: payload.systemPromptDigest }
@@ -5800,6 +5818,8 @@ export async function startCapabilityCallOffMain(
     readonly decision?: PreparedControlPermissionDecision | undefined;
     /** S3 §4.4 XOR admission proof: direct baseline snapshot OR governed decision ID, never both. */
     readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+    /** When true, refuse starting the call unless a complete baseline or decision proof is supplied. */
+    readonly requireAdmissionProof?: boolean | undefined;
     readonly auditLineage?: CapabilityAuditLineage | undefined;
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
@@ -5821,6 +5841,9 @@ export async function startCapabilityCallOffMain(
         context: input.context as z.infer<typeof CallContextInputSchema>,
         ...(input.decision !== undefined ? { decision: input.decision } : {}),
         ...(input.admissionProof !== undefined ? { admissionProof: input.admissionProof } : {}),
+        ...(input.requireAdmissionProof !== undefined
+          ? { requireAdmissionProof: input.requireAdmissionProof }
+          : {}),
         ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
         ...(input.systemPromptDigest !== undefined
           ? { systemPromptDigest: input.systemPromptDigest }

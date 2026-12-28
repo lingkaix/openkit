@@ -6,16 +6,19 @@ import {
   type ProviderProfile,
   WORKER_RUNTIME_PROVENANCE_FEATURE,
 } from '@openkit/config-schema';
+import type { PolicyDecision } from '@openkit/policy-kernel';
 import {
   type ActorRef,
   type AuditEvent,
   allocateEntityId,
   type GatewayRouteLineageEntry,
+  type PolicyEvaluatedRulesV1,
+  type PolicyEvaluatedRuleV1,
   REASONING_EFFORT_LEVELS,
   type ReasoningEffort,
   ReasoningEffortSchema,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
@@ -52,22 +55,32 @@ import {
 import { createWorkerRuntimeOriginRef } from '../capability/worker-runtime-provenance.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import { mayUseThread } from '../history/thread-access.js';
+import { mayUseThread, workspaceResourcePolicy } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { OperationError } from '../operation-error-core.js';
+import { isRoutineBaselineCallAllow } from '../policy/interception.js';
 import {
   type AuthorityDataRoot,
   currentWorkspaceAuthority,
   isPublicGatewayUserAuthorized,
+  type PublicGatewayUserEvaluation,
+  type WorkspaceAuthorityEvaluation,
 } from '../policy/operation-authorizer.js';
-import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
-import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
+import {
+  type PreparedControlPermissionDecision,
+  recordGatewayPolicyDecision,
+  recordProductPermissionDecision,
+} from '../policy/permission-decisions.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
   selectorForSchedulerAdmission,
 } from '../policy/worker-lineage-authorizer.js';
+import {
+  buildEvaluatedRulesOrUndefined,
+  evaluatedRulesOfKernelDecision,
+} from '../policy/workspace-access.js';
 import {
   type RegistryGatewayProviderResolver,
   type ResolvedLLMProviderConfig,
@@ -249,8 +262,14 @@ async function startPublicLlmGatewayCall(input: {
   assertAuthority: () => void | Promise<void>;
   /** Gateway endpoint family. */
   endpoint: 'chat_completions' | 'responses';
-  /** S3 §4.4 XOR baseline admission proof when admitted without a governed PermissionDecision. */
+  /** Request identifier shared across admission evidence and capability ledger. */
+  requestId?: string | undefined;
+  /** S3 §4.4 XOR baseline or decision admission proof from the actual Policy evaluation. */
   admissionProof?: CapabilityCallAdmissionProof | undefined;
+  /** Governed winning PermissionDecision stored atomically with the call when not baseline. */
+  decision?: PreparedControlPermissionDecision | undefined;
+  /** Require complete baseline or decision proof before opening the call for dispatch. */
+  requireAdmissionProof?: boolean | undefined;
   /** OpenAI-compatible request metadata. */
   metadata: unknown;
   /** Pre-adapter Chat Completions or Responses request. */
@@ -265,6 +284,11 @@ async function startPublicLlmGatewayCall(input: {
     const serverWorkCall = await openServerGatewayCall(input.serverWork, {
       logicalModelId: input.logicalModelId,
       assertAuthority: input.assertAuthority,
+      ...(input.decision !== undefined ? { decision: input.decision } : {}),
+      ...(input.admissionProof !== undefined ? { admissionProof: input.admissionProof } : {}),
+      ...(input.requireAdmissionProof !== undefined
+        ? { requireAdmissionProof: input.requireAdmissionProof }
+        : {}),
       systemPromptDigest: digestLlmSystemPrompt({
         endpoint: input.endpoint,
         request: input.request,
@@ -278,7 +302,7 @@ async function startPublicLlmGatewayCall(input: {
         operation: input.endpoint,
         providerRef: null,
         redactionClass: 'metadata-only',
-        requestId: randomUUID(),
+        requestId: input.requestId ?? readPublicGatewayRequestId(input.metadata) ?? randomUUID(),
         serviceRef: 'llm-gateway',
         summary: `Public ${input.endpoint} LLM gateway call. Model capture unavailable: no Turn admission.`,
       },
@@ -318,7 +342,14 @@ async function startPublicLlmGatewayCallOnOwner(
   workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>,
   input: Pick<
     Parameters<typeof startPublicLlmGatewayCall>[0],
-    'authorityActor' | 'authentication' | 'endpoint' | 'admissionProof' | 'request'
+    | 'authorityActor'
+    | 'authentication'
+    | 'endpoint'
+    | 'requestId'
+    | 'admissionProof'
+    | 'decision'
+    | 'requireAdmissionProof'
+    | 'request'
   > & {
     readonly lineage: NonNullable<ReturnType<typeof readPublicLlmGatewayLineage>>;
   }
@@ -335,7 +366,7 @@ async function startPublicLlmGatewayCallOnOwner(
     operation: input.endpoint,
     providerRef: null,
     redactionClass: 'metadata-only',
-    requestId: lineage?.requestId ?? randomUUID(),
+    requestId: lineage?.requestId ?? input.requestId ?? randomUUID(),
     serviceRef: 'llm-gateway',
     sourceIds: lineage?.sourceIds ?? [],
     summary:
@@ -354,7 +385,11 @@ async function startPublicLlmGatewayCallOnOwner(
     family: 'llm',
     workspaceDb,
     workspaceId: workspaceDb.workspaceId,
+    ...(input.decision !== undefined ? { decision: input.decision } : {}),
     ...(input.admissionProof !== undefined ? { admissionProof: input.admissionProof } : {}),
+    ...(input.requireAdmissionProof !== undefined
+      ? { requireAdmissionProof: input.requireAdmissionProof }
+      : {}),
     freshSystemPromptDigest: systemPromptDigest,
     singleUseRequestId: true,
   });
@@ -720,7 +755,138 @@ function resolvePublicLlmGatewayLineage(
   return metadataLineage;
 }
 
-async function publicGatewayAuthorityDenied(input: {
+/** Reads optional caller-supplied `metadata.openkit.requestId` without requiring `workspaceId`. */
+function readPublicGatewayRequestId(metadata: unknown): string | undefined {
+  if (!metadata || typeof metadata !== 'object') return undefined;
+  const openkit = (metadata as Record<string, unknown>).openkit;
+  if (!openkit || typeof openkit !== 'object') return undefined;
+  return readPublicGatewayString((openkit as Record<string, unknown>).requestId);
+}
+
+interface PublicGatewayAdmissionResult {
+  readonly allowed: boolean;
+  readonly ownerScope: 'server' | 'workspace';
+  readonly workspaceId: string | null;
+  readonly lineage: PublicLlmGatewayLineage | null;
+  readonly proofUnavailable?: boolean | undefined;
+  readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+  readonly decision?: PreparedControlPermissionDecision | undefined;
+  readonly denialDecision?: PreparedControlPermissionDecision | undefined;
+}
+
+function mergeKernelEvaluatedRules(
+  decisions: readonly PolicyDecision[],
+  extraRules: readonly PolicyEvaluatedRuleV1[] = []
+): PolicyEvaluatedRulesV1 | undefined {
+  const entries: PolicyEvaluatedRuleV1[] = [...extraRules];
+  for (const decision of decisions) {
+    const rules = evaluatedRulesOfKernelDecision(decision);
+    if (rules === undefined) return undefined;
+    entries.push(...rules);
+  }
+  return buildEvaluatedRulesOrUndefined(entries);
+}
+
+function buildPublicGatewayPreparedDecision(input: {
+  readonly endpoint: 'chat_completions' | 'responses';
+  readonly result: 'allow' | 'deny';
+  readonly reasonCode: string;
+  readonly policySnapshotId: string;
+  readonly actor: ActorRef;
+  readonly ownerScope: 'server' | 'workspace';
+  readonly workspaceId: string | null;
+  readonly logicalModelId?: string | undefined;
+  readonly requestId?: string | undefined;
+  readonly lineage?: PublicLlmGatewayLineage | null | undefined;
+  readonly decidingUserId?: string | undefined;
+  readonly evaluatedRules?: PolicyEvaluatedRulesV1 | undefined;
+  readonly decisions: readonly PolicyDecision[];
+}): PreparedControlPermissionDecision {
+  const action = `llm.gateway.${input.endpoint}`;
+  const route = input.endpoint === 'responses' ? '/v1/responses' : '/v1/chat/completions';
+  const matchedAssociations = [
+    ...new Set(input.decisions.flatMap((d) => d.trace.matchedAssociations)),
+  ];
+  const matchedProhibitions = [
+    ...new Set(input.decisions.flatMap((d) => d.trace.matchedProhibitions)),
+  ];
+  return {
+    decisionId: allocateEntityId('pd'),
+    policyEngineVersion: 'nanocore-policy:v1',
+    policySnapshotId: input.policySnapshotId,
+    subjectSummary: {
+      actor: input.actor,
+      ...(input.decidingUserId ? { decidingUserId: input.decidingUserId } : {}),
+    },
+    action,
+    resourceSummary:
+      input.ownerScope === 'workspace' && input.workspaceId
+        ? {
+            kind: 'workspace',
+            workspaceId: input.workspaceId,
+            route,
+            ...(input.logicalModelId ? { logicalModelId: input.logicalModelId } : {}),
+          }
+        : {
+            kind: 'server',
+            route,
+            ...(input.logicalModelId ? { logicalModelId: input.logicalModelId } : {}),
+          },
+    contextSummary: {
+      route,
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+      ...(input.lineage?.threadId ? { threadId: input.lineage.threadId } : {}),
+      ...(input.lineage?.turnId ? { turnId: input.lineage.turnId } : {}),
+      kernelTrace: { matchedAssociations, matchedProhibitions },
+    },
+    result: input.result,
+    reasonCode: input.reasonCode,
+    enforcementPoint: action,
+    ...(input.evaluatedRules !== undefined ? { evaluatedRules: input.evaluatedRules } : {}),
+    auditActor: input.actor,
+    now: new Date().toISOString(),
+  };
+}
+
+async function recordPublicGatewayDenialDecision(
+  coreDb: AuthorityDataRoot,
+  ownerScope: 'server' | 'workspace',
+  workspaceId: string | null,
+  decision: PreparedControlPermissionDecision
+): Promise<void> {
+  const base = {
+    decisionId: decision.decisionId,
+    policyEngineVersion: decision.policyEngineVersion,
+    policySnapshotId: decision.policySnapshotId,
+    subjectSummary: decision.subjectSummary,
+    action: decision.action,
+    resourceSummary: decision.resourceSummary,
+    contextSummary: decision.contextSummary,
+    result: decision.result,
+    reasonCode: decision.reasonCode,
+    enforcementPoint: decision.enforcementPoint,
+    ...(decision.evaluatedRules !== undefined ? { evaluatedRules: decision.evaluatedRules } : {}),
+    ...(decision.auditActor !== undefined ? { auditActor: decision.auditActor } : {}),
+    now: new Date(decision.now),
+  };
+  if (ownerScope === 'workspace' && workspaceId) {
+    await recordProductPermissionDecision({
+      ...base,
+      ownerScope: 'workspace',
+      workspaceId,
+      workspaceDb: { scope: 'workspace', dataRoot: coreDb.dataRoot, workspaceId },
+    });
+    return;
+  }
+  await recordProductPermissionDecision({
+    ...base,
+    ownerScope: 'server',
+    workspaceId: null,
+    coreDb,
+  });
+}
+
+async function evaluatePublicGatewayAdmission(input: {
   /** Fresh authenticated actor responsible for the pending provider effect. */
   actor: ActorRef;
   /** Actual authenticated credential, preserved for every live authority recheck. */
@@ -731,8 +897,16 @@ async function publicGatewayAuthorityDenied(input: {
   runtimeConfig: () => RuntimeConfigSnapshot;
   /** OpenAI-compatible request metadata. */
   metadata: unknown;
-}): Promise<boolean> {
+  /** Public Gateway endpoint when evaluating a model call (omitted on discovery `/v1/models`). */
+  endpoint?: 'chat_completions' | 'responses' | undefined;
+  /** Requested logical model ID for deciding evidence when known. */
+  logicalModelId?: string | undefined;
+  /** Request identifier shared with the call ledger when known. */
+  requestId?: string | undefined;
+}): Promise<PublicGatewayAdmissionResult> {
   const lineage = resolvePublicLlmGatewayLineage(input.requestActor, input.metadata);
+  const ownerScope = lineage ? 'workspace' : 'server';
+  const workspaceId = lineage?.workspaceId ?? null;
   const selectorActor =
     input.requestActor.kind === 'token'
       ? {
@@ -751,22 +925,135 @@ async function publicGatewayAuthorityDenied(input: {
           }
         : undefined;
 
+  if (!input.coreDb) {
+    return { allowed: false, ownerScope, workspaceId, lineage };
+  }
+  const { coreDb } = input;
+
   if (!lineage) {
-    if (!input.coreDb) return true;
-    const { coreDb } = input;
-    return withWorkerWorkspaceMembership(
+    let serverEval: PublicGatewayUserEvaluation | undefined;
+    const allowed = await withWorkerWorkspaceMembership(
       coreDb,
       {
         mode: 'none',
         ...(selectorActor ? { actor: selectorActor } : {}),
         extraUserIds: [input.requestActor.userId],
       },
-      () => !isPublicGatewayUserAuthorized(coreDb, input.requestActor)
+      () =>
+        isPublicGatewayUserAuthorized(coreDb, input.requestActor, {
+          onEvaluation: (event) => {
+            serverEval = event;
+          },
+        })
     );
+    if (!allowed) {
+      let denialDecision: PreparedControlPermissionDecision | undefined;
+      if (
+        input.endpoint &&
+        serverEval &&
+        serverEval.effect !== 'allow' &&
+        serverEval.policyRevision
+      ) {
+        const decisions = serverEval.decisions.map((d) => d.decision);
+        const evaluatedRules = mergeKernelEvaluatedRules(decisions);
+        const reasonCode = decisions.some((d) => d.reasons.some((r) => r.code === 'restriction'))
+          ? 'prohibited'
+          : 'not_granted';
+        denialDecision = buildPublicGatewayPreparedDecision({
+          endpoint: input.endpoint,
+          result: 'deny',
+          reasonCode,
+          policySnapshotId: serverEval.policyRevision,
+          actor: input.actor,
+          ownerScope: 'server',
+          workspaceId: null,
+          logicalModelId: input.logicalModelId,
+          requestId: input.requestId,
+          lineage: null,
+          decidingUserId: serverEval.decidingUserId,
+          evaluatedRules,
+          decisions,
+        });
+      }
+      return {
+        allowed: false,
+        ownerScope: 'server',
+        workspaceId: null,
+        lineage: null,
+        ...(denialDecision ? { denialDecision } : {}),
+      };
+    }
+    if (!input.endpoint) {
+      return { allowed: true, ownerScope: 'server', workspaceId: null, lineage: null };
+    }
+    if (!serverEval?.policyRevision) {
+      return {
+        allowed: true,
+        ownerScope: 'server',
+        workspaceId: null,
+        lineage: null,
+        proofUnavailable: true,
+      };
+    }
+    const decisions = serverEval.decisions.map((d) => d.decision);
+    const evaluatedRules = mergeKernelEvaluatedRules(decisions);
+    const isBaseline = isRoutineBaselineCallAllow({
+      forAdmittedCall: true,
+      requiresDecisionRow: false,
+      current: true,
+      result: 'allow',
+      kernelEvaluated: decisions.length > 0,
+      evaluatedRules,
+      participantCount: 0,
+      consumedCount: 0,
+      humanApproved: false,
+      hasDelegation: serverEval.hasIssuerLineage,
+      hasApprovalLineage: false,
+    });
+    if (isBaseline) {
+      return {
+        allowed: true,
+        ownerScope: 'server',
+        workspaceId: null,
+        lineage: null,
+        admissionProof: {
+          kind: 'baseline',
+          policySnapshotId: serverEval.policyRevision,
+          enforcementPoint: `llm.gateway.${input.endpoint}`,
+        },
+      };
+    }
+    const decision = buildPublicGatewayPreparedDecision({
+      endpoint: input.endpoint,
+      result: 'allow',
+      reasonCode: 'granted',
+      policySnapshotId: serverEval.policyRevision,
+      actor: input.actor,
+      ownerScope: 'server',
+      workspaceId: null,
+      logicalModelId: input.logicalModelId,
+      requestId: input.requestId,
+      lineage: null,
+      evaluatedRules,
+      decisions,
+    });
+    return {
+      allowed: true,
+      ownerScope: 'server',
+      workspaceId: null,
+      lineage: null,
+      decision,
+      admissionProof: {
+        kind: 'decision',
+        admissionDecisionId: decision.decisionId,
+      },
+    };
   }
-  if (!input.coreDb) return true;
-  const { coreDb } = input;
-  return withWorkerWorkspaceMembership(
+
+  let workspaceEval: WorkspaceAuthorityEvaluation | undefined;
+  const threadEvaluatedRules: PolicyEvaluatedRuleV1[] = [];
+  let threadGoverned = false;
+  const allowed = await withWorkerWorkspaceMembership(
     coreDb,
     {
       mode: 'workspace',
@@ -781,11 +1068,16 @@ async function publicGatewayAuthorityDenied(input: {
         input.actor,
         'llm.gateway.use',
         true,
-        input.requestActor
+        input.requestActor,
+        {
+          onEvaluation: (event) => {
+            workspaceEval = event;
+          },
+        }
       );
-      if (!authority) return true;
+      if (!authority) return false;
       if (lineage.threadId && lineage.turnId) {
-        if (input.actor.kind !== 'user') return true;
+        if (input.actor.kind !== 'user') return false;
         const audience = await getThreadAudience(
           workspaceHistory(coreDb.dataRoot, lineage.workspaceId, CORE_CALLER),
           lineage.threadId
@@ -800,12 +1092,151 @@ async function publicGatewayAuthorityDenied(input: {
             'thread.read'
           )
         ) {
-          return true;
+          return false;
+        }
+        const wsPolicy = workspaceResourcePolicy(coreDb, lineage.workspaceId);
+        if (wsPolicy && wsPolicy.statements.length > 0) {
+          const threadChain = new Set([lineage.threadId, ...audience.ancestorThreadIds]);
+          for (const stmt of wsPolicy.statements) {
+            if (stmt.state === 'inactive') continue;
+            const targetsThread = stmt.scope.resources.some(
+              (r) =>
+                r.kind === 'container' &&
+                r.container.owner.kind === 'workspace' &&
+                r.container.owner.workspaceId === lineage.workspaceId &&
+                (r.container.kind === 'thread' || r.container.kind === 'goal') &&
+                threadChain.has(r.container.id)
+            );
+            if (targetsThread) {
+              threadGoverned = true;
+              threadEvaluatedRules.push({
+                document: 'workspace',
+                statementId: stmt.id,
+                digest: effectivePolicyStatementDigest(stmt, wsPolicy),
+                role: 'decided',
+              });
+            }
+          }
         }
       }
-      return false;
+      return true;
     }
   );
+
+  if (!allowed) {
+    let denialDecision: PreparedControlPermissionDecision | undefined;
+    if (
+      input.endpoint &&
+      workspaceEval &&
+      workspaceEval.decision.effect !== 'allow' &&
+      workspaceEval.policyRevision
+    ) {
+      const evaluatedRules = mergeKernelEvaluatedRules([workspaceEval.decision]);
+      const reasonCode = workspaceEval.decision.reasons.some((r) => r.code === 'restriction')
+        ? 'prohibited'
+        : 'not_granted';
+      denialDecision = buildPublicGatewayPreparedDecision({
+        endpoint: input.endpoint,
+        result: 'deny',
+        reasonCode,
+        policySnapshotId: workspaceEval.policyRevision,
+        actor: input.actor,
+        ownerScope: 'workspace',
+        workspaceId: lineage.workspaceId,
+        logicalModelId: input.logicalModelId,
+        requestId: input.requestId ?? lineage.requestId,
+        lineage,
+        evaluatedRules,
+        decisions: [workspaceEval.decision],
+      });
+    }
+    return {
+      allowed: false,
+      ownerScope: 'workspace',
+      workspaceId: lineage.workspaceId,
+      lineage,
+      ...(denialDecision ? { denialDecision } : {}),
+    };
+  }
+  if (!input.endpoint) {
+    return { allowed: true, ownerScope: 'workspace', workspaceId: lineage.workspaceId, lineage };
+  }
+  if (!workspaceEval?.policyRevision) {
+    return {
+      allowed: true,
+      ownerScope: 'workspace',
+      workspaceId: lineage.workspaceId,
+      lineage,
+      proofUnavailable: true,
+    };
+  }
+  const evaluatedRules = mergeKernelEvaluatedRules([workspaceEval.decision], threadEvaluatedRules);
+  const isBaseline = isRoutineBaselineCallAllow({
+    forAdmittedCall: true,
+    requiresDecisionRow: threadGoverned,
+    current: true,
+    result: 'allow',
+    kernelEvaluated: true,
+    evaluatedRules,
+    participantCount: 0,
+    consumedCount: 0,
+    humanApproved: false,
+    hasDelegation: workspaceEval.hasIssuerLineage === true,
+    hasApprovalLineage: false,
+  });
+  if (isBaseline) {
+    return {
+      allowed: true,
+      ownerScope: 'workspace',
+      workspaceId: lineage.workspaceId,
+      lineage,
+      admissionProof: {
+        kind: 'baseline',
+        policySnapshotId: workspaceEval.policyRevision,
+        enforcementPoint: `llm.gateway.${input.endpoint}`,
+      },
+    };
+  }
+  const decision = buildPublicGatewayPreparedDecision({
+    endpoint: input.endpoint,
+    result: 'allow',
+    reasonCode: 'granted',
+    policySnapshotId: workspaceEval.policyRevision,
+    actor: input.actor,
+    ownerScope: 'workspace',
+    workspaceId: lineage.workspaceId,
+    logicalModelId: input.logicalModelId,
+    requestId: input.requestId ?? lineage.requestId,
+    lineage,
+    evaluatedRules,
+    decisions: [workspaceEval.decision],
+  });
+  return {
+    allowed: true,
+    ownerScope: 'workspace',
+    workspaceId: lineage.workspaceId,
+    lineage,
+    decision,
+    admissionProof: {
+      kind: 'decision',
+      admissionDecisionId: decision.decisionId,
+    },
+  };
+}
+
+async function publicGatewayAuthorityDenied(input: {
+  /** Fresh authenticated actor responsible for the pending provider effect. */
+  actor: ActorRef;
+  /** Actual authenticated credential, preserved for every live authority recheck. */
+  requestActor: Actor;
+  /** Optional Core data root containing current Workspace authority. */
+  coreDb?: AuthorityDataRoot;
+  /** Current loaded runtime configuration snapshot for resource Policy evaluation. */
+  runtimeConfig: () => RuntimeConfigSnapshot;
+  /** OpenAI-compatible request metadata. */
+  metadata: unknown;
+}): Promise<boolean> {
+  return !(await evaluatePublicGatewayAdmission(input)).allowed;
 }
 
 /**
@@ -4153,23 +4584,44 @@ export function registerLlmGatewayRoutes({
   async function assertPublicAuthority(
     context: Context<{ Variables: AuthVariables }>,
     actor: ActorRef,
-    metadata: unknown
+    metadata: unknown,
+    details?: {
+      readonly endpoint?: 'chat_completions' | 'responses' | undefined;
+      readonly logicalModelId?: string | undefined;
+      readonly requestId?: string | undefined;
+    }
   ): Promise<void> {
     assertAgentWorkAvailable();
-    if (
-      !(await isGatewayEnabled()) ||
-      (await publicGatewayAuthorityDenied({
-        actor,
-        requestActor: context.get('actor'),
-        ...(coreDb ? { coreDb } : {}),
-        runtimeConfig,
-        metadata,
-      }))
-    )
+    if (!(await isGatewayEnabled())) {
       throw new OpenAICompatibleProviderError({
         ...WORKSPACE_ACCESS_DENIED,
         type: 'invalid_request_error',
       });
+    }
+    const check = await evaluatePublicGatewayAdmission({
+      actor,
+      requestActor: context.get('actor'),
+      ...(coreDb ? { coreDb } : {}),
+      runtimeConfig,
+      metadata,
+      ...(details?.endpoint ? { endpoint: details.endpoint } : {}),
+      ...(details?.logicalModelId ? { logicalModelId: details.logicalModelId } : {}),
+      ...(details?.requestId ? { requestId: details.requestId } : {}),
+    });
+    if (!check.allowed) {
+      if (coreDb && check.denialDecision) {
+        await recordPublicGatewayDenialDecision(
+          coreDb,
+          check.ownerScope,
+          check.workspaceId,
+          check.denialDecision
+        );
+      }
+      throw new OpenAICompatibleProviderError({
+        ...WORKSPACE_ACCESS_DENIED,
+        type: 'invalid_request_error',
+      });
+    }
   }
 
   /**
@@ -4312,15 +4764,27 @@ export function registerLlmGatewayRoutes({
       const input = GatewayChatCompletionRequestSchema.parse(await c.req.json());
 
       const authorityActor = { kind: 'user', id: c.get('actor').userId } as const;
-      if (
-        await publicGatewayAuthorityDenied({
-          actor: authorityActor,
-          requestActor: c.get('actor'),
-          ...(coreDb ? { coreDb } : {}),
-          runtimeConfig,
-          metadata: (input as { metadata?: unknown }).metadata,
-        })
-      ) {
+      const inputMetadata = (input as { metadata?: unknown }).metadata;
+      const requestId = readPublicGatewayRequestId(inputMetadata) ?? randomUUID();
+      const admission = await evaluatePublicGatewayAdmission({
+        actor: authorityActor,
+        requestActor: c.get('actor'),
+        ...(coreDb ? { coreDb } : {}),
+        runtimeConfig,
+        metadata: inputMetadata,
+        endpoint: 'chat_completions',
+        logicalModelId: input.model,
+        requestId,
+      });
+      if (!admission.allowed) {
+        if (coreDb && admission.denialDecision) {
+          await recordPublicGatewayDenialDecision(
+            coreDb,
+            admission.ownerScope,
+            admission.workspaceId,
+            admission.denialDecision
+          );
+        }
         return asApiError(
           WORKSPACE_ACCESS_DENIED.message,
           WORKSPACE_ACCESS_DENIED.code,
@@ -4387,7 +4851,11 @@ export function registerLlmGatewayRoutes({
       }
 
       const assertAuthority = () =>
-        assertPublicAuthority(c, authorityActor, (input as { metadata?: unknown }).metadata);
+        assertPublicAuthority(c, authorityActor, inputMetadata, {
+          endpoint: 'chat_completions',
+          logicalModelId: input.model,
+          requestId,
+        });
       const { logicalModel, registry } = requireLogicalModel(input.model);
 
       const request = {
@@ -4400,7 +4868,17 @@ export function registerLlmGatewayRoutes({
 
       const metadata = (request as { metadata?: unknown }).metadata;
       const requestActor = c.get('actor');
-      const resolvedLineage = resolvePublicLlmGatewayLineage(requestActor, metadata);
+      const resolvedLineage = admission.lineage;
+      if (
+        coreDb &&
+        (admission.proofUnavailable || (!admission.admissionProof && !admission.decision))
+      ) {
+        throw new OperationError(
+          'policy_admission_unavailable',
+          'Admitted Policy revision snapshot is unavailable.',
+          503
+        );
+      }
       const producer = coreDb && !resolvedLineage ? serverWork : undefined;
       return await withServerGatewayResponseProducer(producer, async (retainProducer) => {
         const durableCall = await startPublicLlmGatewayCall({
@@ -4413,13 +4891,12 @@ export function registerLlmGatewayRoutes({
           logicalModelId: logicalModel.id,
           assertAuthority,
           endpoint: 'chat_completions',
-          admissionProof: {
-            kind: 'baseline',
-            policySnapshotId: policyDigest(
-              runtimeConfig().openKitConfig.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
-            ),
-            enforcementPoint: 'llm.gateway.chat_completions',
-          },
+          requestId,
+          ...(admission.decision !== undefined ? { decision: admission.decision } : {}),
+          ...(admission.admissionProof !== undefined
+            ? { admissionProof: admission.admissionProof }
+            : {}),
+          requireAdmissionProof: true,
           metadata,
           request,
         });
@@ -4576,15 +5053,27 @@ export function registerLlmGatewayRoutes({
       const input = GatewayResponsesRequestSchema.parse(await c.req.json());
 
       const authorityActor = { kind: 'user', id: c.get('actor').userId } as const;
-      if (
-        await publicGatewayAuthorityDenied({
-          actor: authorityActor,
-          requestActor: c.get('actor'),
-          ...(coreDb ? { coreDb } : {}),
-          runtimeConfig,
-          metadata: (input as { metadata?: unknown }).metadata,
-        })
-      ) {
+      const inputMetadata = (input as { metadata?: unknown }).metadata;
+      const requestId = readPublicGatewayRequestId(inputMetadata) ?? randomUUID();
+      const admission = await evaluatePublicGatewayAdmission({
+        actor: authorityActor,
+        requestActor: c.get('actor'),
+        ...(coreDb ? { coreDb } : {}),
+        runtimeConfig,
+        metadata: inputMetadata,
+        endpoint: 'responses',
+        logicalModelId: input.model,
+        requestId,
+      });
+      if (!admission.allowed) {
+        if (coreDb && admission.denialDecision) {
+          await recordPublicGatewayDenialDecision(
+            coreDb,
+            admission.ownerScope,
+            admission.workspaceId,
+            admission.denialDecision
+          );
+        }
         return asApiError(
           WORKSPACE_ACCESS_DENIED.message,
           WORKSPACE_ACCESS_DENIED.code,
@@ -4651,7 +5140,11 @@ export function registerLlmGatewayRoutes({
       }
 
       const assertAuthority = () =>
-        assertPublicAuthority(c, authorityActor, (input as { metadata?: unknown }).metadata);
+        assertPublicAuthority(c, authorityActor, inputMetadata, {
+          endpoint: 'responses',
+          logicalModelId: input.model,
+          requestId,
+        });
       const { logicalModel, registry } = requireLogicalModel(input.model);
 
       const request = {
@@ -4661,7 +5154,17 @@ export function registerLlmGatewayRoutes({
 
       const metadata = (request as { metadata?: unknown }).metadata;
       const requestActor = c.get('actor');
-      const resolvedLineage = resolvePublicLlmGatewayLineage(requestActor, metadata);
+      const resolvedLineage = admission.lineage;
+      if (
+        coreDb &&
+        (admission.proofUnavailable || (!admission.admissionProof && !admission.decision))
+      ) {
+        throw new OperationError(
+          'policy_admission_unavailable',
+          'Admitted Policy revision snapshot is unavailable.',
+          503
+        );
+      }
       const producer = coreDb && !resolvedLineage ? serverWork : undefined;
       return await withServerGatewayResponseProducer(producer, async (retainProducer) => {
         const durableCall = await startPublicLlmGatewayCall({
@@ -4674,13 +5177,12 @@ export function registerLlmGatewayRoutes({
           logicalModelId: logicalModel.id,
           assertAuthority,
           endpoint: 'responses',
-          admissionProof: {
-            kind: 'baseline',
-            policySnapshotId: policyDigest(
-              runtimeConfig().openKitConfig.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
-            ),
-            enforcementPoint: 'llm.gateway.responses',
-          },
+          requestId,
+          ...(admission.decision !== undefined ? { decision: admission.decision } : {}),
+          ...(admission.admissionProof !== undefined
+            ? { admissionProof: admission.admissionProof }
+            : {}),
+          requireAdmissionProof: true,
           metadata,
           request,
         });
