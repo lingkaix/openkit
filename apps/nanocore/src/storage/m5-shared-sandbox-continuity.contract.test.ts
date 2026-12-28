@@ -91,7 +91,6 @@ function makeManifest(workspaceId: string): SandboxStaticManifest {
 function makeRuntimeConfig(
   workspaceId: string,
   options?: {
-    readonly workspacePolicy?: PolicyDocumentV1;
     readonly serverPolicy?: PolicyDocumentV1;
     readonly agentManifests?: readonly AgentManifestStub[];
     readonly workspaceAgents?: ReadonlyArray<{
@@ -136,9 +135,6 @@ function makeRuntimeConfig(
                 id: workspaceId,
                 name: 'M5 Continuity Workspace',
                 ...(options?.workspaceAgents ? { agents: options.workspaceAgents } : {}),
-                ...(options?.workspacePolicy
-                  ? { policy: { mediation: options.workspacePolicy } }
-                  : {}),
               },
             },
           },
@@ -657,12 +653,6 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       f.threadA,
       ['agent-b']
     );
-    const restrictedOwner = {
-      dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: restrictedThreadPolicy,
-      }),
-    };
     expect(
       await evaluateSandboxSharingAdmission({
         owner: restrictedOwner,
@@ -776,12 +766,6 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       f.threadA,
       []
     );
-    const restrictedOwner = {
-      dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: restrictDisposedA,
-      }),
-    };
     expect(
       await evaluateSharedSandboxCallParity({
         owner: restrictedOwner,
@@ -965,14 +949,6 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
     );
 
     // 4. Asymmetric Thread restriction (agent-b cannot read threadA) in both orders.
-    const threadSplitOwner = {
-      dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: makeProhibitThreadReadPolicy(f.fixture.workspaceId, f.userA, f.threadA, [
-          'agent-b',
-        ]),
-      }),
-    };
     await assertRefusedBothOrders(
       threadSplitOwner,
       f.makeWorker({ threadId: f.threadA, agentId: 'agent-a', runtimeKind: 'codex' }),
