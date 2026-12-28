@@ -1,23 +1,24 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
-import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
+import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import {
-  readWorkspaceResourceCatalog,
-  resourceCatalogDocumentPath,
-} from '../catalog/resource-catalog.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
+  readWorkspaceCatalogOffMain,
+  type SupplyCommandSender,
+  selectConnectorOffMain,
+  stageConnectorOffMain,
+} from '../catalog/supply-storage.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
@@ -26,6 +27,7 @@ import {
   captureWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from '../workspace/workspace-snapshot-service.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
@@ -80,18 +82,13 @@ const declaration = {
     },
   ],
 };
-const proposalDigest = computeConnectorProposalDigest({
-  entryId: 'records',
-  endpoint,
-  declaration,
-});
 
-/** One deployment with an administrator who owns one Workspace. */
+/** One deployment with an administrator who owns one Workspace on S2 SQLite storage. */
 async function openWorkspace() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-restored-catalog-'));
   roots.push(dataRoot);
   cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
   const core = openCoreDb(dataRoot);
   applyMigrations(core);
   const userId = allocateEntityId('usr');
@@ -101,75 +98,55 @@ async function openWorkspace() {
        VALUES (?, 'Admin', 'admin@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`
     )
     .run(userId);
+  controlStoreFor(core.sqlite).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
   core.sqlite.close();
   const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
+  const sender: SupplyCommandSender = {
+    actor: { kind: 'user', id: userId },
+    authentication: { credentialKind: 'session', credentialId: null },
+  };
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
     caller,
     requestId: randomUUID(),
     name: 'Records',
   });
-  const operations = createServerMcpOperationImplementations({
-    dataRoot,
-    vaultUnlockState: { backend: () => null } as never,
-    authorizeConnectorSelection: () => true,
-    closeServerMcpSessions: async () => undefined,
-  });
-  const context = {
-    kind: 'public',
-    modelRole: null,
-    delivery: 'human',
-    actor: { kind: 'local', userId, role: 'admin' },
-    actorRef: { kind: 'user', id: userId },
-    caller,
-    scope: { kind: 'workspace', workspaceId },
-  } as AdmittedOperationContext;
-  const connector = <
-    K extends
-      | 'administration.connector-stage'
-      | 'administration.connector-select'
-      | 'administration.connector-disable',
-  >(
-    operation: K,
-    input: Omit<Parameters<(typeof operations)[K]>[0], 'catalogScope' | 'entryId'>
-  ) =>
-    withWorkerWorkspaceMembership(
-      { dataRoot },
-      { mode: 'workspace', workspaceId, memberUserIds: [userId] },
-      () => {
-        const handler = operations[operation] as (
-          payload: Record<string, unknown>,
-          ctx: AdmittedOperationContext
-        ) => ReturnType<(typeof operations)[K]>;
-        return handler(
-          { catalogScope: { kind: 'workspace', workspaceId }, entryId: 'records', ...input },
-          context
-        );
-      }
-    );
-  return { dataRoot, workspaceId, caller, connector };
+  return { dataRoot, workspaceId, caller, sender };
 }
 
 it('a connector that a restore brings back is off until an administrator allows it again', async () => {
   // A-STO-37, A-PRT-104
-  const { dataRoot, workspaceId, caller, connector } = await openWorkspace();
-  const read = () => {
-    const { revision, connectors } = readWorkspaceResourceCatalog(dataRoot, workspaceId);
+  const { dataRoot, workspaceId, caller, sender } = await openWorkspace();
+  const catalogScope = { kind: 'workspace' as const, workspaceId };
+  const read = async () => {
+    const { revision, connectors } = await readWorkspaceCatalogOffMain(
+      dataRoot,
+      workspaceId,
+      caller
+    );
     return { revision, binding: connectors!.entries.find(({ id }) => id === 'records')!.binding };
   };
-  const { revision, versionDigest } = await connector('administration.connector-stage', {
-    requestId: randomUUID(),
-    expectedRevision: 0,
-    declaration,
-    proposedEndpoint: endpoint,
-    expectedProposalDigest: proposalDigest,
-    expectedPolicyWrites: 0,
+
+  // Arrange Workspace connector state directly through the SQLite storage owner (zero catalog.json,
+  // preserving the Server-only public staging guard).
+  const staged = await stageConnectorOffMain(dataRoot, {
+    caller,
+    sender,
+    command: {
+      catalogScope,
+      entryId: 'records',
+      requestId: randomUUID(),
+      expectedRevision: 0,
+      declaration,
+    },
   });
-  const selection = {
+  const selectionCommand = {
+    catalogScope,
+    entryId: 'records',
     requestId: randomUUID(),
-    expectedRevision: revision,
-    expectedProposalDigest: proposalDigest,
-    expectedPolicyWrites: 0,
-    versionDigest,
+    expectedRevision: staged.value.revision,
+    versionDigest: staged.value.versionDigest,
     connection: {
       kind: 'http-openapi' as const,
       connectionId: 'conn-primary',
@@ -181,9 +158,16 @@ it('a connector that a restore brings back is off until an administrator allows 
       grants: {},
     },
   };
-  const selected = await connector('administration.connector-select', selection);
-  const allowed = read();
+  const selected = await selectConnectorOffMain(dataRoot, {
+    caller,
+    sender,
+    command: selectionCommand,
+    authorized: true,
+    reviewPolicy: readSupplyPolicy,
+  });
+  const allowed = await read();
   expect(allowed.binding).toMatchObject({ enabled: true, revision: 1 });
+  expect(existsSync(resourceCatalogDocumentPath(dataRoot, catalogScope))).toBe(false);
 
   const backup = { caller, workspaceId, backupId: allocateEntityId('wsbak') };
   await captureWorkspaceBackupOffMain(dataRoot, {
@@ -209,35 +193,53 @@ it('a connector that a restore brings back is off until an administrator allows 
     disposition: 'restored',
   });
 
-  const restored = read();
+  const restored = await read();
   expect(restored).toEqual({
     revision: allowed.revision + 1,
     binding: { ...allowed.binding, enabled: false, revision: 2 },
   });
+  expect(existsSync(resourceCatalogDocumentPath(dataRoot, catalogScope))).toBe(false);
   // The backup itself did not change.
   expect(await verifyWorkspaceBackupOffMain(dataRoot, backup)).toBeTruthy();
 
   // The command from before the backup returns its old answer and switches nothing on.
-  expect(await connector('administration.connector-select', selection)).toEqual({
-    revision: selected.revision,
+  expect(
+    await selectConnectorOffMain(dataRoot, {
+      caller,
+      sender,
+      command: selectionCommand,
+      authorized: true,
+      reviewPolicy: readSupplyPolicy,
+    })
+  ).toMatchObject({
+    replayed: true,
+    value: { revision: selected.value.revision },
   });
   await expect(
-    connector('administration.connector-select', { ...selection, requestId: randomUUID() })
+    selectConnectorOffMain(dataRoot, {
+      caller,
+      sender,
+      command: { ...selectionCommand, requestId: randomUUID() },
+      authorized: true,
+      reviewPolicy: readSupplyPolicy,
+    })
   ).rejects.toMatchObject({ status: 409 });
-  expect(read()).toEqual(restored);
+  expect(await read()).toEqual(restored);
 
-  await connector('administration.connector-select', {
-    ...selection,
-    requestId: randomUUID(),
-    expectedRevision: restored.revision,
+  await selectConnectorOffMain(dataRoot, {
+    caller,
+    sender,
+    command: {
+      ...selectionCommand,
+      requestId: randomUUID(),
+      expectedRevision: restored.revision,
+    },
+    authorized: true,
+    reviewPolicy: readSupplyPolicy,
   });
-  expect(read()).toMatchObject({ binding: { enabled: true, revision: 3 } });
-  expect(
-    JSON.parse(
-      readFileSync(
-        resourceCatalogDocumentPath(dataRoot, { kind: 'workspace', workspaceId }),
-        'utf8'
-      )
-    ).revision
-  ).toBe(restored.revision + 1);
+  expect(await read()).toEqual({
+    revision: restored.revision + 1,
+    binding: { ...allowed.binding, enabled: true, revision: 3 },
+  });
+  expect(existsSync(resourceCatalogDocumentPath(dataRoot, catalogScope))).toBe(false);
 });

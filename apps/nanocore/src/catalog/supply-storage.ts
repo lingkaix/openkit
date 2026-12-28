@@ -424,9 +424,6 @@ const ServerCatalogScopeSchema = z.strictObject({
 });
 
 const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
-  expectedProposalDigest: digestSchema.optional(),
-  proposedEndpoint: ConnectorEndpointSchema.optional(),
-  expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
@@ -435,11 +432,6 @@ const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
 });
 
 const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
-  expectedProposalDigest: digestSchema.optional(),
-  expectedPolicyWrites: revisionSchema.optional(),
-  confirmedVersionHeaders: z
-    .array(z.strictObject({ name: z.string(), value: z.string() }))
-    .optional(),
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
   expectedRevision: revisionSchema,
@@ -1966,8 +1958,6 @@ function inspectSupplyAdmission(
       const checked = runSupplyCatalog('workspace-connector-stage-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
-          expectedProposalDigest: payload.input.expectedProposalDigest,
-          proposedEndpoint: payload.input.proposedEndpoint,
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
@@ -1982,8 +1972,6 @@ function inspectSupplyAdmission(
       runSupplyCatalog('workspace-connector-select-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
-          expectedProposalDigest: payload.input.expectedProposalDigest,
-          confirmedVersionHeaders: payload.input.confirmedVersionHeaders,
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
@@ -5230,8 +5218,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       const result = runSupplyCatalog('workspace-connector-stage', () =>
         connectorCatalog.publishConnector({
           baseCatalog: current,
-          expectedProposalDigest: input.expectedProposalDigest,
-          proposedEndpoint: input.proposedEndpoint,
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
@@ -5349,8 +5335,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         connectorCatalog.publishConnector({
           baseCatalog: current,
           policyRestrictions: publicationRestrictions(ctx, payload, input.catalogScope),
-          expectedProposalDigest: input.expectedProposalDigest,
-          confirmedVersionHeaders: input.confirmedVersionHeaders,
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,

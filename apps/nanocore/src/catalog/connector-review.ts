@@ -4,7 +4,6 @@ import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import type {
   ConnectorConnection,
   ConnectorDeclaration,
-  ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -31,7 +30,7 @@ import {
   type ReviewSupplyPolicy,
   type SupplyPolicyRestrictionFact,
 } from './restriction-hold.js';
-import { readResourceCatalogOffMain, readServerCatalogOffMain } from './supply-storage.js';
+import { readServerCatalogOffMain } from './supply-storage.js';
 
 /** Confirmed supply reads used by the Gateway and Worker selection. */
 export {
@@ -75,7 +74,6 @@ function currentPolicy(dataRoot: string) {
 /** Selection uses the same inventory and same Policy facts as the review, not client-supplied restrictions. */
 function reviewSwitch(
   catalog: ResourceCatalogDocument,
-  scope: ResourceCatalogOwner,
   entryId: string,
   declaration: ConnectorDeclaration,
   workspaceIds: readonly string[],
@@ -88,7 +86,7 @@ function reviewSwitch(
   const hold = evaluateSupplyRestrictionHold({
     sourceKind: 'connector',
     sourceId: entryId,
-    sourceScope: scope,
+    sourceScope: server,
     affectedWorkspaceIds: workspaceIds,
     previousWorkspaceIds:
       entry?.binding?.enabled && !entry.removed ? entry.binding.connection.workspaceIds : [],
@@ -158,7 +156,6 @@ export async function reviewConnectorProposal(
   const policy = await readSupplyPolicy(dataRoot);
   const { current, entry, versions, hold } = reviewSwitch(
     catalog,
-    server,
     entryId,
     declaration,
     proposed?.workspaceIds ?? [input.workspaceId],
@@ -218,14 +215,15 @@ export async function requireConnectorReview(
     | OperationInput<'administration.connector-stage'>
     | OperationInput<'administration.connector-select'>
 ) {
-  if (!input.expectedProposalDigest || input.expectedPolicyWrites === undefined) throw conflict();
-  const catalog = await readResourceCatalogOffMain(
-    dataRoot,
-    input.catalogScope,
-    context.caller,
-    context.signal,
-    { confirmedTargetKinds: ['connector'] }
-  );
+  if (
+    input.catalogScope.kind !== 'server' ||
+    !input.expectedProposalDigest ||
+    input.expectedPolicyWrites === undefined
+  )
+    throw conflict();
+  const catalog = await readServerCatalogOffMain(dataRoot, context.caller, context.signal, {
+    confirmedTargetKinds: ['connector'],
+  });
   if (catalog.revision !== input.expectedRevision) throw conflict();
   const policy = await readSupplyPolicy(dataRoot);
   if (input.expectedPolicyWrites !== policy.writes) throw conflict();
@@ -246,7 +244,6 @@ export async function requireConnectorReview(
     throw conflict();
   const { hold } = reviewSwitch(
     catalog,
-    input.catalogScope,
     input.entryId,
     version.declaration,
     input.connection.workspaceIds,
