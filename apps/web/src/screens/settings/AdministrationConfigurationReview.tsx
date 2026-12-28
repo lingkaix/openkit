@@ -22,14 +22,18 @@ import { chatKeys } from '../chat/data';
 import { timelineCopy } from '../chat/timeline/copy';
 
 /**
- * Read-only shape for rc.8 Policy candidates prepared before reviewContextDigest and originalEdit
- * existed. Derived directly from the strict current schema without loosening it or adding a second
- * format definition.
+ * An rc.8 Policy candidate, prepared before reviewContextDigest and originalEdit existed. It is only
+ * shown and never applied, so its Policy documents stay stored JSON and need no older Policy form.
  */
 export const PreUpdatePolicyConfigurationCandidateSchema = PolicyConfigurationCandidateSchema.omit({
   reviewContextDigest: true,
   originalEdit: true,
-}).strict();
+})
+  .extend({
+    changes: PolicyConfigurationCandidateSchema.shape.before,
+    policyProposal: PolicyConfigurationCandidateSchema.shape.before,
+  })
+  .strict();
 export type PreUpdatePolicyConfigurationCandidate = ReturnType<
   typeof PreUpdatePolicyConfigurationCandidateSchema.parse
 >;

@@ -1854,6 +1854,18 @@ describe('Administration', () => {
       message:
         'MCP Tool school-sis/delete_record has not been observed in Workspace ws_00000000-0000-7000-8000-000000000001; the statement applies when a Tool with this exact name is exposed.',
     };
+    // rc.8 named a Goal delegation by its Plan. An unrelated change carried that statement along.
+    const olderDelegation = {
+      kind: 'delegation',
+      state: 'inactive',
+      purpose: 'goal-domain',
+      source: {
+        planVersionId: 'plan-from-rc8',
+        planDigest: `sha256:${'f'.repeat(64)}`,
+        approvalRequestId: '00000000-0000-4000-8000-000000000008',
+      },
+    };
+    const rc8Document = { schemaVersion: 1, statements: [olderDelegation] };
     // Genuine v0.2.0-rc.8 candidate shape: omits reviewContextDigest and originalEdit.
     const rc8PolicyPayload = {
       kind: 'administration-configuration-candidate',
@@ -1861,11 +1873,11 @@ describe('Administration', () => {
       targetId: 'server',
       expectedRevision: CONFIG_REVISION,
       changes: {
-        proposed: { schemaVersion: 1, statements: [] },
+        proposed: rc8Document,
         rationale: 'Require approval before external calls.',
       },
-      before: { schemaVersion: 1, statements: [] },
-      after: { schemaVersion: 1, statements: [] },
+      before: rc8Document,
+      after: rc8Document,
       restartRequired: false,
       command: 'administration.configuration.apply',
       operation: 'update',
@@ -1874,7 +1886,7 @@ describe('Administration', () => {
         proposer: { kind: 'human', id: 'usr_00000000-0000-7000-8000-000000000001' },
         rationale: 'Require approval before external calls.',
         baseRevision: CONFIG_REVISION,
-        proposed: { schemaVersion: 1, statements: [] },
+        proposed: rc8Document,
         validation: 'valid' as const,
       },
       warnings: [warning],
@@ -1897,6 +1909,7 @@ describe('Administration', () => {
     expect(screen.getAllByText('Policy server').length).toBeGreaterThan(0);
     expect(screen.getByText(`Base revision ${CONFIG_REVISION}`)).toBeInTheDocument();
     expect(screen.getByText(warning.message)).toBeInTheDocument();
+    expect(screen.getAllByText(/plan-from-rc8/)).toHaveLength(2);
     expect(
       screen.getByText(
         'This Policy change was prepared before the update and can no longer be applied. Prepare the change again.'
