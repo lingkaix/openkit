@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { PairOffers } from './desktop.js';
 import { type Manage, runManagement } from './management.js';
 import { OfficialPrograms } from './official-programs.js';
 import { type ProgramServices, programRequest } from './program-endpoint.js';
@@ -15,6 +16,7 @@ export class ProgramRuntime {
   >();
 
   private readonly stopping = new Map<string, () => void>();
+  private readonly offers = new PairOffers();
   private readonly services: ProgramServices;
 
   constructor(
@@ -43,6 +45,7 @@ export class ProgramRuntime {
         files,
         sessions,
         confirmations: sessions.confirmations,
+        offers: this.offers,
         now: Date.now,
         observe: (id) => this.observations.get(id) ?? { problem: null, lastRequestAt: null },
         isStopped: (id) => this.stopping.has(id),

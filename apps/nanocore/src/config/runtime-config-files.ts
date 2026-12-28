@@ -1293,7 +1293,8 @@ export class RuntimeConfigFileService {
             (diagnostic.severity === 'info' || diagnostic.severity === 'warning') &&
             (diagnostic.code === 'gateway.model_defaulted_output_limit' ||
               diagnostic.code === 'gateway.model_defaulted_text_only_input' ||
-              diagnostic.code === 'gateway.model_incompatible_worker_inputs')
+              diagnostic.code === 'gateway.model_incompatible_worker_inputs' ||
+              diagnostic.code === 'provider.unknown_model_context')
         )
         .map(runtimeDiagnosticToFileDiagnostic);
     } catch {
@@ -1610,7 +1611,7 @@ export class RuntimeConfigFileService {
   "runtime": {
     "kind": "codex",
     "adapter": "codex",
-    "version": "0.169.0",
+    "version": "0.180.0",
     "image": {
       "kind": "reference",
       "ref": ${JSON.stringify(workerImage.reference ?? DEV_WORKER_IMAGE_REF)},

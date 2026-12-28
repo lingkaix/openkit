@@ -745,7 +745,7 @@ export function createExecutionModule(
     const record = await findAdmissionOfWorkerRequestOffMain(dataRoot, scope);
     return record && admissionOfApprovedCall(record);
   };
-  const stoppedWork = createStoppedWorkOperations(dataRoot, hosts.readCurrentReadiness);
+  const stoppedWork = createStoppedWorkOperations(dataRoot, hosts.listReadyTargets);
   const workerHarnessBroker = createWorkerHarnessBroker({
     dataRoot,
     gateway,

@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { ActionField, ConnectorAction } from '@openkit/config-schema/action-declaration';
+import type { ActionField, LegacyConnectorAction } from '@openkit/config-schema/action-declaration';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 
-type Path = ConnectorAction['action']['http']['path'];
+type Path = LegacyConnectorAction['action']['http']['path'];
 
 const origins = {
   CN: 'https://openapi.restosuite.cn',
@@ -161,7 +161,7 @@ interface GatewaySink {
   readonly secretKey: string;
   readonly signal: AbortSignal;
   /** Null means the pin, audience, grant or account is no longer current. */
-  readonly currentShopIds: (pin: ConnectorAction) => ReadonlySet<string> | null;
+  readonly currentShopIds: (pin: LegacyConnectorAction) => ReadonlySet<string> | null;
   readonly exchange: (request: Request) => Promise<Response>;
 }
 
@@ -171,7 +171,7 @@ function shopId(value: unknown): string {
 }
 
 /** Bind the approved mapping before any credential is supplied. Reports use only the account header. */
-export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
+export function prepareConnectorRead(pin: LegacyConnectorAction, args: unknown) {
   const { action, connection, workspaceId, key } = pin;
   const { path, method, response } = action.http;
   const endpoint = connectorEndpoint(path);
@@ -238,8 +238,19 @@ export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
   if (report) delete mapped.corporationId;
   const bytes = Buffer.from(JSON.stringify(mapped), 'utf8');
   if (bytes.length > wireLimit) invalid();
+  const url = origins[connection.region] + path;
+  const headers = Object.freeze({
+    'Content-Type': 'application/json',
+    'Corporation-Id': connection.corporationId,
+    ...(endpoint.target === 'shopId' && { 'Shop-Id': shops[0]! }),
+    'RS-OpenAPI-GrantType': 'signature',
+  });
   let consumed = false;
   return {
+    url,
+    method,
+    headers,
+    body: bytes.toString('utf8'),
     targets: Object.freeze(targets),
     async dispatch(sink: GatewaySink) {
       if (consumed) throw new Error('Connector read already attempted.');
@@ -268,19 +279,16 @@ export function prepareConnectorRead(pin: ConnectorAction, args: unknown) {
           .update(timestamp)
           .update(bytes)
           .digest('hex');
-        const request = new Request(origins[connection.region] + path, {
+        const request = new Request(url, {
           method,
           redirect: 'error',
           signal,
           body: bytes,
           headers: {
-            'Content-Type': 'application/json',
-            'Corporation-Id': connection.corporationId,
-            ...(endpoint.target === 'shopId' && { 'Shop-Id': shops[0]! }),
+            ...headers,
             'RS-OpenAPI-TraceId': traceId,
             'RS-OpenAPI-Timestamp': timestamp,
             'RS-OpenAPI-AppKey': sink.appKey,
-            'RS-OpenAPI-GrantType': 'signature',
             'RS-OpenAPI-Signature': signature,
           },
         });

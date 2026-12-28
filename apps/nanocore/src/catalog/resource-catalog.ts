@@ -38,9 +38,11 @@ import {
   WorkspaceMcpServerSchema,
 } from '@openkit/config-schema';
 import {
-  type ConnectorConnection,
-  ConnectorConnectionSchema,
+  type AnyConnectorConnection,
+  AnyConnectorConnectionSchema,
   type ConnectorSelection,
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId, canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
@@ -59,13 +61,24 @@ import { ZodError, z } from 'zod';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { ensureWorkspaceLayout, resolveDataRootPath } from '../storage/fs-layout.js';
 import { actionRegistry } from './action-registry.js';
-
 import {
   CatalogInputError,
   type CatalogTreeFile,
   treeFilesToEntries,
   validateCatalogTree,
 } from './catalog-tree.js';
+import {
+  compileGeneralConnector,
+  computeConnectorProposalDigest,
+  retainedGeneralConnectorDigest,
+  validateGeneralConnectorConnection,
+} from './connector-compiler.js';
+import {
+  type ActionClassEntry,
+  evaluateSupplyRestrictionHold,
+  mcpRestrictionHold,
+  type SupplyPolicyRestrictionFact,
+} from './restriction-hold.js';
 
 export { CatalogInputError, type CatalogTreeFile, validateCatalogTree } from './catalog-tree.js';
 
@@ -385,7 +398,9 @@ function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCat
     if (
       !entries.has(version.entryId) ||
       history.has(key) ||
-      actionRegistry.compileConnector(version.declaration).digest !== version.digest
+      (isGeneralConnectorDeclaration(version.declaration)
+        ? retainedGeneralConnectorDigest(version.declaration)
+        : actionRegistry.compileConnector(version.declaration).digest) !== version.digest
     )
       throw new CatalogIntegrityError('Invalid retained connector version.');
     history.add(key);
@@ -410,12 +425,27 @@ type ConnectorPublishInput = {
   readonly entryId: string;
   readonly publicationAuditAdmissionId?: string | undefined;
 } & (
-  | { kind: 'stage'; declaration: unknown }
+  | {
+      kind: 'stage';
+      declaration: unknown;
+      /** Optional exact proposal verification (`Design §4.4`): refuses if endpoint or bytes differ. */
+      expectedProposalDigest?: string | undefined;
+      proposedEndpoint?: string | undefined;
+    }
   | {
       kind: 'select';
       versionDigest: string;
-      connection: ConnectorConnection;
+      expectedProposalDigest?: string | undefined;
+      connection: AnyConnectorConnection;
       authorize: (selection: ConnectorSelection) => boolean;
+      /** Optional Policy restriction facts for Answer §6.3 hold enforcement. */
+      policyRestrictions?: readonly SupplyPolicyRestrictionFact[] | undefined;
+      /** Optional confirmed version headers matching compiled declaration (`Answer §9`). */
+      confirmedVersionHeaders?:
+        | readonly { readonly name: string; readonly value: string }[]
+        | undefined;
+      /** Test-only opt-in for synthetic loopback HTTP endpoints; production always enforces public hosts. */
+      allowLoopbackForTest?: boolean | undefined;
     }
   | { kind: 'disable' | 'remove' }
 );
@@ -436,6 +466,26 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
   let versionDigest: string | undefined;
   if (input.kind === 'stage') {
     const version = actionRegistry.compileConnector(input.declaration);
+    if (input.expectedProposalDigest !== undefined) {
+      if (
+        !isGeneralConnectorDeclaration(version.declaration) ||
+        input.proposedEndpoint === undefined
+      ) {
+        throw new CatalogConflictError(
+          'Proposal digest verification requires a general connector declaration and proposedEndpoint.'
+        );
+      }
+      const actualProposalDigest = computeConnectorProposalDigest({
+        entryId,
+        endpoint: input.proposedEndpoint,
+        declaration: version.declaration,
+      });
+      if (actualProposalDigest !== input.expectedProposalDigest) {
+        throw new CatalogConflictError(
+          'Connector proposal digest does not match the reviewed document.'
+        );
+      }
+    }
     versionDigest = version.digest;
     if (!entry) {
       entry = { id: entryId, removed: false, currentDigest: null, binding: null };
@@ -452,7 +502,96 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
       if (!source) throw new CatalogNotFoundError('Missing connector version.');
       const version = actionRegistry.compileConnector(source.declaration);
       versionDigest = version.digest;
-      const connection = ConnectorConnectionSchema.parse(input.connection);
+      const connection = AnyConnectorConnectionSchema.parse(input.connection);
+      if (isGeneralConnectorDeclaration(version.declaration)) {
+        if (!isGeneralConnectorConnection(connection)) {
+          throw new CatalogInputError(
+            'General connector declaration requires a general http-openapi connection.'
+          );
+        }
+        validateGeneralConnectorConnection(version.declaration, connection, {
+          allowLoopbackForTest: input.allowLoopbackForTest,
+        });
+        if (
+          input.expectedProposalDigest !== undefined &&
+          input.expectedProposalDigest !==
+            computeConnectorProposalDigest({
+              entryId,
+              endpoint: connection.endpoint,
+              declaration: version.declaration,
+            })
+        ) {
+          throw new CatalogConflictError(
+            'Connector destination or declaration differs from the reviewed proposal.'
+          );
+        }
+        const compiled = compileGeneralConnector(version.declaration);
+        const requiredVersionHeaders = compiled.actions.flatMap((a) => a.versionHeaders);
+        if (
+          input.expectedProposalDigest !== undefined &&
+          requiredVersionHeaders.length &&
+          !input.confirmedVersionHeaders
+        ) {
+          throw new CatalogForbiddenError(
+            'Confirm the reviewed version headers before activation.'
+          );
+        }
+        if (input.confirmedVersionHeaders !== undefined) {
+          const confirmedSet = new Set(
+            input.confirmedVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+          );
+          const expected = new Set(
+            requiredVersionHeaders.map((h) => `${h.name.toLowerCase()}=${h.value}`)
+          );
+          if (confirmedSet.size !== expected.size)
+            throw new CatalogForbiddenError('Version headers differ from the reviewed proposal.');
+          for (const vh of requiredVersionHeaders) {
+            if (!confirmedSet.has(`${vh.name.toLowerCase()}=${vh.value}`)) {
+              throw new CatalogForbiddenError(
+                `Version header ${vh.name}=${vh.value} requires explicit administrator confirmation.`
+              );
+            }
+          }
+        }
+      } else if (isGeneralConnectorConnection(connection)) {
+        throw new CatalogInputError(
+          'Legacy connector declaration requires a legacy connector connection.'
+        );
+      }
+      if (input.policyRestrictions && input.policyRestrictions.length > 0) {
+        const currentEntry = entry;
+        const previousVersion = currentEntry.currentDigest
+          ? connectors.versions.find(
+              (v) => v.entryId === entryId && v.digest === currentEntry.currentDigest
+            )
+          : undefined;
+        const toClassEntries = (decl: typeof version.declaration): ActionClassEntry[] =>
+          decl.actions.map((a) => ({ id: a.id, effect: a.effect }));
+        const keptHistoricalActions = connectors.versions
+          .filter((v) => v.entryId === entryId)
+          .flatMap((v) => toClassEntries(v.declaration));
+        const previousWorkspaceIds =
+          entry.binding?.enabled && !entry.removed ? entry.binding.connection.workspaceIds : [];
+        const hold = evaluateSupplyRestrictionHold({
+          sourceKind: 'connector',
+          sourceScope: owner,
+          sourceId: entryId,
+          affectedWorkspaceIds: connection.workspaceIds,
+          previousWorkspaceIds,
+          previousActions: previousVersion ? toClassEntries(previousVersion.declaration) : [],
+          keptHistoricalActions,
+          nextActions: toClassEntries(version.declaration),
+          restrictions: input.policyRestrictions,
+        });
+        if (hold.held) {
+          throw new CatalogForbiddenError(
+            `Connector selection held by Policy restrictions: ${hold.affectedRestrictions
+              .filter((r) => r.holdsSelection)
+              .map((r) => r.statementId)
+              .join(', ')}`
+          );
+        }
+      }
       if (
         (owner.kind === 'workspace' &&
           connection.workspaceIds.some((id) => id !== owner.workspaceId)) ||
@@ -464,10 +603,12 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
         }) !== true
       )
         throw new CatalogForbiddenError('Connector selection is not authorized.');
-      // A source-only switch must not invalidate a pending call's unchanged authority.
+      // Any change to version, enabled state, or connection bumps binding revision so switching
+      // A -> B -> A invalidates every pending call or consent.
       const previous = entry.binding;
       if (
         !previous?.enabled ||
+        entry.currentDigest !== version.digest ||
         canonicalJsonText(previous.connection) !== canonicalJsonText(connection)
       )
         entry.binding = { enabled: true, connection, revision: (previous?.revision ?? 0) + 1 };
@@ -1476,21 +1617,6 @@ export async function purgeWorkspaceSkillVersion(input: {
   return finalizeWorkspaceSkillPurgeSync(input, current);
 }
 
-// A replacement gets a fresh identity so an enabled binding and its grants cannot move with it.
-function requireHttpSelection(
-  catalog: ResourceCatalogDocument,
-  id: string,
-  currentDigest: string | null | undefined
-) {
-  if (
-    catalog.mcp.versions.some(
-      (item) =>
-        item.entryId === id && item.digest === currentDigest && item.declaration.kind !== 'http'
-    )
-  )
-    throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
-}
-
 /** Validates MCP create or stage-version preconditions without writing directories or catalog files. */
 export function inspectMcpConfigCreate(input: {
   readonly dataRoot: string;
@@ -1515,7 +1641,6 @@ export function inspectMcpConfigCreate(input: {
     throw new CatalogNotFoundError('MCP entry not found.');
   }
   if (entry?.availability === 'removed') throw new CatalogNotFoundError('MCP entry was removed.');
-  if (input.selectCurrent) requireHttpSelection(current, id, entry?.currentVersionDigest);
   return { current, digest, id };
 }
 
@@ -1548,7 +1673,6 @@ export function createMcpConfig(input: {
   const existingBinding = current.mcp.bindings.find((item) => item.entryId === id);
   const entry = current.mcp.entries.find((item) => item.id === id);
   if (entry?.availability === 'removed') throw new CatalogNotFoundError('MCP entry was removed.');
-  if (input.selectCurrent) requireHttpSelection(current, id, entry?.currentVersionDigest);
   const version: McpConfigVersionRecord = {
     createdAt: input.createdAt,
     declaration,
@@ -1753,8 +1877,6 @@ export function inspectMcpBindingUpdate(input: {
   const version = current.mcp.versions.find(
     (candidate) => candidate.entryId === input.entryId && candidate.digest === currentDigest
   );
-  if (nextBinding.credentialBindings.some((binding) => binding.sink.kind === 'env'))
-    throw new CatalogInputError('MCP requires HTTP credential bindings.');
   if (version) {
     const parsed = WorkspaceMcpServerSchema.safeParse(effectiveMcpServer(nextBinding, version));
     if (!parsed.success) {
@@ -1834,14 +1956,35 @@ export function inspectMcpVersionSelect(input: {
   if (!version) {
     throw new CatalogNotFoundError(`MCP configuration version not found: ${input.digest}`);
   }
-  requireHttpSelection(current, entry.id, entry.currentVersionDigest);
-  if (version.declaration.kind !== 'http')
-    throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
   return current;
+}
+
+export function requireMcpRestrictions(
+  dataRoot: string,
+  owner: ResourceCatalogOwner,
+  entryId: string,
+  previous: McpBindingRecord | undefined,
+  next: McpBindingRecord | undefined,
+  restrictions: readonly SupplyPolicyRestrictionFact[]
+) {
+  if (!next?.enabled) return;
+  const visible = new Map<string, boolean>();
+  const applicable = restrictions.filter((rule) => {
+    if (owner.kind === 'workspace') return rule.workspaceId === owner.workspaceId;
+    if (!visible.has(rule.workspaceId))
+      visible.set(
+        rule.workspaceId,
+        !hiddenServerMcpIds(loadWorkspaceResourceCatalog(dataRoot, rule.workspaceId)).has(entryId)
+      );
+    return visible.get(rule.workspaceId);
+  });
+  if (mcpRestrictionHold(owner, entryId, previous, next, applicable).held)
+    throw new CatalogForbiddenError('MCP selection would lift an Action restriction.');
 }
 
 /** Selects one existing MCP configuration version as current. */
 export function selectMcpVersion(input: {
+  readonly policyRestrictions?: readonly SupplyPolicyRestrictionFact[];
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1862,15 +2005,30 @@ export function selectMcpVersion(input: {
     previousVersion?.declaration.kind === 'http' &&
     nextVersion?.declaration.kind === 'http' &&
     previousVersion.declaration.endpoint !== nextVersion.declaration.endpoint;
-  const bindings = endpointChanged
-    ? current.mcp.bindings.map((binding) => {
-        if (binding.entryId !== input.entryId || binding.personActions === undefined) {
-          return binding;
-        }
-        const { personActions: _cleared, ...rest } = binding;
-        return { ...rest, revision: binding.revision + 1 };
-      })
-    : current.mcp.bindings;
+  // A return to the same digest must not revive approval for an earlier selection.
+  const bindings = current.mcp.bindings.map((binding) => {
+    if (
+      binding.entryId !== input.entryId ||
+      !binding.personActions ||
+      entry?.currentVersionDigest === input.digest
+    )
+      return binding;
+    const selected = { ...binding, revision: binding.revision + 1 };
+    if (endpointChanged) delete selected.personActions;
+    return selected;
+  });
+  if (input.policyRestrictions) {
+    const previous = current.mcp.bindings.find((binding) => binding.entryId === input.entryId);
+    const next = bindings.find((binding) => binding.entryId === input.entryId);
+    requireMcpRestrictions(
+      input.dataRoot,
+      input.owner,
+      input.entryId,
+      previous,
+      next,
+      input.policyRestrictions
+    );
+  }
   return publishResourceCatalog({
     catalog: {
       ...current,
@@ -2270,6 +2428,19 @@ export function composeWorkspaceMcpCatalog(input: {
   );
 }
 
+/** Local identity hides the shared binding even after removal. Disabling is a separate veto. */
+export function hiddenServerMcpIds(
+  local: ResourceCatalogDocument,
+  admitted?: WorkspaceMcpServerCatalog
+): ReadonlySet<string> {
+  return new Set([
+    ...local.mcp.entries.map((entry) => entry.id),
+    ...local.mcp.disabledServerIds,
+    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
+      []),
+  ]);
+}
+
 /**
  * The tool servers that a Workspace can use: its own, and those of the Server that no entry of the
  * Workspace hides or turns off.
@@ -2281,12 +2452,7 @@ export function joinMcpServers(
   server: ResourceCatalogDocument,
   admitted?: WorkspaceMcpServerCatalog
 ): WorkspaceMcpServerCatalog {
-  const shadowed = new Set([
-    ...local.mcp.entries.map((entry) => entry.id),
-    ...local.mcp.disabledServerIds,
-    ...(admitted?.servers.filter((entry) => entry.scope !== 'server').map((entry) => entry.id) ??
-      []),
-  ]);
+  const shadowed = hiddenServerMcpIds(local, admitted);
   return {
     schemaVersion: 1,
     servers: [
@@ -2423,11 +2589,6 @@ export function replaceWorkspaceEffectiveMcpCatalog(input: {
     if (server.id === 'openkit-generative') {
       throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
     }
-    if (
-      server.transport.kind !== 'http' ||
-      server.credentialBindings.some((binding) => binding.sink.kind === 'env')
-    )
-      throw new CatalogInputError('MCP requires HTTP.');
     const declaration: McpValidatedDeclaration = {
       endpoint: server.transport.endpoint,
       headers: { ...server.transport.headers },
@@ -2487,8 +2648,6 @@ export function replaceWorkspaceEffectiveMcpCatalog(input: {
 
 /** Project one canonical declaration at the shared Gateway connection seam without asserting Worker admission. */
 export function mcpTransportFromDeclaration(declaration: McpValidatedDeclaration) {
-  if (declaration.kind !== 'http')
-    throw new CatalogForbiddenError('Retained stdio is inactive. Create a new HTTP entry.');
   return {
     endpoint: declaration.endpoint,
     headers: { ...declaration.headers },
@@ -2740,11 +2899,6 @@ export function skillIdFromDisplayName(value: string): string {
   }
   return normalized;
 }
-
-const inactiveStdio = {
-  reason: 'stdio-inactive',
-  instruction: 'Create a new HTTP entry.',
-} as const;
 
 /** Validates an in-memory Agent Plugin upload tree without touching the filesystem. */
 export function inspectPluginPackageTree(tree: readonly CatalogTreeFile[]): {
@@ -3005,7 +3159,6 @@ export function mcpEntries(catalog: ReturnType<typeof loadResourceCatalog>) {
       currentVersionDigest: entry.currentVersionDigest,
       displayName: entry.displayName,
       enabled: version?.declaration.kind === 'http' && binding?.enabled === true,
-      ...(version?.declaration.kind === 'stdio' ? { inactive: inactiveStdio } : {}),
       id: entry.id,
       schemaPolicy: binding?.schemaPolicy ?? null,
       timeoutMs: binding?.timeoutMs ?? null,
@@ -3016,7 +3169,6 @@ export function mcpEntries(catalog: ReturnType<typeof loadResourceCatalog>) {
           createdAt: item.createdAt,
           digest: item.digest,
           transportKind: item.declaration.kind,
-          ...(item.declaration.kind === 'stdio' ? { inactive: inactiveStdio } : {}),
         })),
     };
   });

@@ -750,7 +750,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const selV1 = await h.runWs(adminA, (ctx) =>
       h.serverOps['administration.connector-select'](selectV1Input, ctx)
     );
-    // Source-only version switch to v2 with exact same connection (binding revision stays 1!).
+    // Source-only version switch to v2 with exact same connection advances binding revision (1 -> 2)
+    // so pending consent and pins from v1 can never survive across a version switch (M3).
     const selV2 = await h.runWs(adminB, (ctx) =>
       h.serverOps['administration.connector-select'](
         {
@@ -768,7 +769,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(
       docAfterSourceOnly.connectors.entries.find((e: { id: string }) => e.id === 'conn-life')
         .binding.revision
-    ).toBe(1);
+    ).toBe(2);
 
     // Disable -> re-enable
     const disableInput = {

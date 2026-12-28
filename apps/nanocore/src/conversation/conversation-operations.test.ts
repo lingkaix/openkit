@@ -1,5 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { parse as parseJsonc } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
@@ -178,4 +181,47 @@ it('offers the Assistant in the private conversation, and no new shared one', as
   expect(await submit({ input: 'Hello' }, randomUUID(), member)).toMatchObject({
     status: expect.toSatisfy((status: number) => status === 403 || status === 404),
   });
+});
+
+it('explains why new-task-worker is unavailable when neither Workspace nor server sets a default Agent', async () => {
+  const noDefault = await seedTeam();
+  const serverPath = join(noDefault.dataRoot, 'config', 'server.jsonc');
+  const serverConfig = parseJsonc(await readFile(serverPath, 'utf8')) as {
+    defaults?: { defaultAgentId?: string };
+  };
+  if (serverConfig.defaults) delete serverConfig.defaults.defaultAgentId;
+  await writeFile(serverPath, JSON.stringify(serverConfig));
+  const wsPath = join(
+    noDefault.dataRoot,
+    'workspaces',
+    noDefault.workspaceId,
+    'config',
+    'workspace.jsonc'
+  );
+  const wsConfig = parseJsonc(await readFile(wsPath, 'utf8')) as {
+    workspace?: { defaultAgentId?: string | null };
+  };
+  if (wsConfig.workspace) delete wsConfig.workspace.defaultAgentId;
+  await writeFile(wsPath, JSON.stringify(wsConfig));
+
+  const isolated = await startCore({ dataRoot: noDefault.dataRoot, mode: 'server' });
+  const catalog = ok(
+    await isolated.call(
+      'conversation.targets',
+      { workspaceId: noDefault.workspaceId },
+      noDefault.owner.session
+    )
+  );
+  const newTask = catalog.targets.find(
+    (target: { kind: string }) => target.kind === 'new-task-worker'
+  );
+  expect(newTask).toMatchObject({
+    targetRef: 'new-task-worker',
+    availability: 'unavailable',
+    logicalModels: [],
+    defaultLogicalModelId: null,
+    unavailableReason: expect.stringContaining('No default Worker is set.'),
+  });
+  expect(newTask.unavailableReason).toContain('workspace.defaultAgentId');
+  expect(newTask.unavailableReason).toContain('defaults.defaultAgentId');
 });

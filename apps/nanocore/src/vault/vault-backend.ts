@@ -166,6 +166,18 @@ export interface VaultBackend {
   openClaimedField?(input: VaultOpenClaimedFieldInput): Buffer;
   /** Opens the complete item for a single confirmed display. */
   openClaimedFields?(input: VaultOpenClaimedFieldInput): ReadonlyMap<string, Buffer>;
+  /** Compares a creation retry privately, only while the original version is current. */
+  matchesCreation?(input: VaultStoreFieldsInput): Promise<boolean>;
+  /** Hold one change turn through the receipt decision, private comparison and possible write. */
+  withServerRotation?<T>(
+    work: (
+      rotate: (
+        input: VaultRotateFieldsInput,
+        commit: CommitVaultVersion
+      ) => Promise<VaultReferenceRecord>,
+      compare: (input: VaultStoreFieldsInput, version: number) => Promise<boolean>
+    ) => Promise<T>
+  ): Promise<T>;
   /** Refuses as `resolve` does, and gives nobody the secret. */
   check(input: VaultResolveInput): Promise<void>;
   /** Commits a new value and its record together. */

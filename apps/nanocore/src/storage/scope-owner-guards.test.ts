@@ -12,6 +12,7 @@ import { prepareAuditEvent } from '../audit-events.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-storage-ops.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { writeLightApp } from '../test-support/workspace-content.js';
 import { createVaultUseRecordOffMain } from '../vault/vault-storage.js';
@@ -1090,12 +1091,13 @@ describe('Real Core operations run with owner-scope triggers in place (scope-mov
         owner.session
       )
     );
+    expect(ok(await call(operation, input, owner.session)).items).toHaveLength(2);
     ok(await call('workspace.archive', { workspaceId }, owner.session));
     expect(
       ok(
         await call(
           'workspace.backup-restore',
-          { ...backup, acknowledgeLostSafety: true },
+          await reviewedRestore(core, workspaceId, backup.backupId, administrator.session),
           administrator.session
         )
       ).disposition

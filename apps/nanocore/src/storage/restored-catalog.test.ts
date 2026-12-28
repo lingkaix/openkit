@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,17 +17,19 @@ import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../policy/admitted-document.js';
+import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
 import {
   captureWorkspaceBackupOffMain,
-  restoreWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from '../workspace/workspace-snapshot-service.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 const roots: string[] = [];
 const cleanups: (() => void)[] = [];
@@ -169,8 +172,15 @@ it('a connector that a restore brings back is off until an administrator allows 
     requestId: randomUUID(),
     modelRole: null,
   });
-  const restore = { ...backup, requestId: randomUUID(), acknowledgeLostSafety: true as const };
-  expect(await restoreWorkspaceBackupOffMain(dataRoot, restore)).toMatchObject({
+  const restore = {
+    ...(await reviewedStorageRestore(dataRoot, {
+      ...backup,
+      actor: seedRestoreActor(dataRoot, caller),
+      recheck: async () => {},
+    })),
+    requestId: randomUUID(),
+  };
+  expect((await restoreWorkspaceWithChoice(dataRoot, restore)).report).toMatchObject({
     disposition: 'restored',
   });
 

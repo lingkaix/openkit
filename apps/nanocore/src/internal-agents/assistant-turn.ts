@@ -7,7 +7,6 @@ import {
 } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { recoverWorkspaces } from '../bootstrap/workspace-recovery-walk.js';
-import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
 import { handoffIds, handoffRequestId } from '../history/assistant-handoff.js';
 import type { ProposedHandoff } from '../history/assistant-handoff-operations.js';
 import { askForHandoff } from '../history/assistant-handoffs.js';
@@ -17,14 +16,15 @@ import {
   listUnfinishedCoreTurns,
   submitConversationTurn,
 } from '../history/conversation-turns.js';
+import { conversationAnswerId } from '../history/core-run-turns.js';
 import {
   CORE_AGENT_NAMES,
-  conversationAnswerId,
-  conversationMessageId,
+  conversationMessageItemId,
   KNOWLEDGE_MANAGER_AGENT_ID,
-  SERVER_STOPPED,
-} from '../history/core-run-turns.js';
-import type { TurnMetadata } from '../history/history-records.js';
+  QUICK_CHAT_AGENT_ID,
+  SERVER_STOPPED_ERROR,
+  type TurnMetadata,
+} from '../history/history-tx.js';
 import {
   getTurn,
   getTurnMetadata,
@@ -132,7 +132,7 @@ export function isTurnRunning({ status }: TurnMetadata): boolean {
 
 /** The initiating person's message Item stored when a Core-answered Turn was admitted. */
 export function assistantMessageItem(turn: Turn): Item {
-  const item = turn.items.find((candidate) => candidate.id === conversationMessageId(turn.id));
+  const item = turn.items.find((candidate) => candidate.id === conversationMessageItemId(turn.id));
   if (!item) throw new Error('An accepted Turn has the message that started it.');
   return item;
 }
@@ -323,7 +323,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
         }
       : shutdown.aborted
         ? {
-            code: SERVER_STOPPED,
+            code: SERVER_STOPPED_ERROR,
             explanation: `${role.name} was interrupted because the server stopped.`,
           }
         : null;
@@ -447,7 +447,7 @@ export function createAssistantTurns(dataRoot: string, shutdown: AbortSignal) {
               : (CORE_AGENT_NAMES.get(turn.agentId ?? '') ?? 'Assistant'),
             {
               kind: 'refused',
-              code: SERVER_STOPPED,
+              code: SERVER_STOPPED_ERROR,
               explanation:
                 turn.agentId === null
                   ? 'The server stopped while the Goal took this message. Read the Goal before you send it again: it can have the new intent already.'

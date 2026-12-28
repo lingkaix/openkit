@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { parse } from 'jsonc-parser';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   copyRoot,
@@ -119,7 +121,7 @@ it('missing material blocks only its own item until a new value is stored', asyn
   expect((await grant(missing)).status).toBe(409);
   expect((await ask(missing)).status).toBe(409);
   expect(await item(missing)).toMatchObject({ status: 'active' });
-  ok(await call('vault.secret-rotate', { referenceId: missing, material: 'replacement' }));
+  ok(await call('vault.secret-rotate', { referenceId: missing, material: randomUUID() }));
   ok(await grant(missing));
   ok(await grant(other));
   ok(await ask(other));
@@ -147,7 +149,12 @@ it('keeps both earlier and recorded withdrawals and the live item through backup
   const backupId = allocateEntityId('wsbak');
   ok(await call('workspace.backup-capture', { backupId, purpose: 'backup' }));
   ok(await call('workspace.archive'));
-  ok(await call('workspace.backup-restore', { backupId, acknowledgeLostSafety: true }));
+  ok(
+    await call(
+      'workspace.backup-restore',
+      await reviewedRestore(copy, workspaceId, backupId, administrator.session)
+    )
+  );
   const { items } = ok(await call('vault.reference-list')) as {
     items: { referenceId: string; status: string }[];
   };
@@ -520,6 +527,7 @@ function createWorkspaceErasureVerifier(context: {
   readonly manualBackupId: string;
   readonly manualRequestId: string;
   readonly restoreRequestId: string;
+  readonly restoreInputHash: string;
   readonly expectedDay: string;
   readonly currentUtcDay: () => string;
   readonly liveGeneration: 2;
@@ -698,11 +706,7 @@ function createWorkspaceErasureVerifier(context: {
           command: 'workspace.backup-restore',
           requestId: restoreRequestId,
           actorId: administratorUserId,
-          inputHash: sha256CanonicalJson({
-            workspaceId,
-            backupId: manualBackupId,
-            acknowledgeLostSafety: true,
-          }),
+          inputHash: context.restoreInputHash,
         };
       } else {
         const day = typeof header.requestId === 'string' ? header.requestId : '';
@@ -1050,10 +1054,11 @@ it('withdraws restored and locked values and waits for a reader before confirmin
   }
   ok(await core.call('workspace.archive', { workspaceId }, administrator.session));
   const restoreRequestId = randomUUID();
+  const restore = await reviewedRestore(core, workspaceId, backupId, administrator.session);
   ok(
     await core.call(
       'workspace.backup-restore',
-      { workspaceId, backupId, acknowledgeLostSafety: true, requestId: restoreRequestId },
+      { ...restore, requestId: restoreRequestId },
       administrator.session,
       restoreRequestId
     )
@@ -1073,6 +1078,7 @@ it('withdraws restored and locked values and waits for a reader before confirmin
     administratorUserId: administrator.userId,
     manualBackupId: backupId,
     manualRequestId: captureRequestId,
+    restoreInputHash: sha256CanonicalJson({ ...restore, acknowledgeLostSafety: true }),
     restoreRequestId,
     expectedDay,
     currentUtcDay,

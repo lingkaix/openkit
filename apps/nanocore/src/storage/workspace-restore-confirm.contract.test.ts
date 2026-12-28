@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { chmod, stat, writeFile } from 'node:fs/promises';
 import { ActorRefSchema, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
+import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { coreDbPath, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
@@ -46,18 +48,19 @@ it('confirms only the named restore and keeps the first confirmation across a re
     await writeFile(file, 'damaged');
     await chmod(file, mode);
     core = await start();
-    const request = { backupId, acknowledgeLostSafety: true };
-    const refused = await call('workspace.backup-restore', request);
-    expect(refused.body.code).toBe('workspace_damaged');
+    const selected = await restorePreview(core, { workspaceId, backupId }, administrator.session);
+    expect(selected.canRestore).toBe(false);
+    expect(selected.kept.damageDigest).toMatch(/^sha256:/);
+    const request = await reviewedRestore(
+      core,
+      workspaceId,
+      backupId,
+      administrator.session,
+      selected.kept.damageDigest
+    );
     const id = randomUUID();
-    const again = () =>
-      core.call(
-        'workspace.backup-restore',
-        { workspaceId, ...request, acceptDamagedState: refused.body.details.damageDigest },
-        administrator.session,
-        id
-      );
-    const report = ok(await again()).capture.vault;
+    const again = () => core.call('workspace.backup-restore', request, administrator.session, id);
+    const report = ok(await again()).outcome.vault;
     expect(report).toBeDefined();
     expect(report.confirmation.warning).toBe(
       `Credential changes after ${report.confirmation.backupStartedAt} are unknown. Check each credential before you give it a permission again.`
@@ -82,7 +85,7 @@ it('confirms only the named restore and keeps the first confirmation across a re
       restored.close();
     }
     core = await start();
-    expect(ok(await again()).capture.vault).toEqual(report);
+    expect(ok(await again()).outcome.vault).toEqual(report);
     return report.confirmation.restoreId as string;
   };
   function receipt(id: string) {

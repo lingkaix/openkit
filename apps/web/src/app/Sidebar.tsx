@@ -12,7 +12,6 @@ import {
 } from '../primitives';
 import { useAccountCredentials, useAccountIdentity } from '../screens/account/session';
 import {
-  type useConversationNavigation,
   useCurrentWorkspaceId,
   useMemberWorkspaces,
   useWorkspaceSummaries,
@@ -85,10 +84,11 @@ export function ConversationLoadMore({
   navigation,
   label = 'Load more',
 }: {
-  navigation: Pick<
-    ReturnType<typeof useConversationNavigation>,
-    'hasNextPage' | 'isFetchingNextPage' | 'fetchNextPage'
-  >;
+  navigation: {
+    hasNextPage: boolean;
+    isFetchingNextPage: boolean;
+    fetchNextPage: () => void;
+  };
   /** Visible label; a screen that lists several Workspaces names the one this page continues. */
   label?: string;
 }) {

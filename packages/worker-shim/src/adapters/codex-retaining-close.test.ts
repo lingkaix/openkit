@@ -17,7 +17,7 @@ const frames = [
   {
     ordinal: 0,
     type: 'session_meta',
-    payload: { id: THREAD, history_mode: 'paginated', cli_version: '0.169.0' },
+    payload: { id: THREAD, history_mode: 'paginated', cli_version: '0.180.0' },
   },
   { ordinal: 1, type: 'turn_context', payload: { turn_id: terminal.id } },
   {
@@ -408,7 +408,7 @@ describe('Codex retaining close context proof', () => {
   });
 });
 
-describe('Codex 0.169.0 retaining close with native usage metadata', () => {
+describe('Codex 0.180.0 retaining close with native usage metadata', () => {
   // One response in the first Turn has equal response, Turn and Thread usage totals.
   const usage = {
     input_tokens: 11,
@@ -427,6 +427,7 @@ describe('Codex 0.169.0 retaining close with native usage metadata', () => {
       session_id: 'bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb',
       root_turn_id: terminal.id,
       response_id: 'resp_synthetic_close_usage',
+      model: 'synthetic-model',
       usage,
       turn_token_usage: usage,
       thread_token_usage: usage,
@@ -436,6 +437,11 @@ describe('Codex 0.169.0 retaining close with native usage metadata', () => {
 
   it.each([
     'exact root Turn',
+    'missing model',
+    'null model',
+    'empty model',
+    'non-string model',
+    'extra usage field',
     'malformed usage counter',
     'foreign Thread',
     'foreign root Turn',
@@ -445,6 +451,11 @@ describe('Codex 0.169.0 retaining close with native usage metadata', () => {
     'reconciles a usage-bearing prefix only with proved text and terminal: %s',
     async (mode) => {
       let payload: unknown = usageRecord.payload;
+      if (mode === 'missing model') payload = { ...usageRecord.payload, model: undefined };
+      if (mode === 'null model') payload = { ...usageRecord.payload, model: null };
+      if (mode === 'empty model') payload = { ...usageRecord.payload, model: '' };
+      if (mode === 'non-string model') payload = { ...usageRecord.payload, model: 1 };
+      if (mode === 'extra usage field') payload = { ...usageRecord.payload, extra: true };
       if (mode === 'malformed usage counter')
         payload = { ...usageRecord.payload, usage: { ...usage, input_tokens: '11' } };
       if (mode === 'foreign Thread')

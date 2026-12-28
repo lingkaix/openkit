@@ -23,7 +23,11 @@ import {
   useCreateThread,
   useSendTurn,
 } from '../screens/chat/data';
-import { classifySendFailure, sendFailureCopy } from '../screens/chat/timeline/degraded';
+import {
+  classifySendFailure,
+  isWorkerSetupRefusal,
+  sendFailureCopy,
+} from '../screens/chat/timeline/degraded';
 import { useCoreClient } from './core-client';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
@@ -147,6 +151,7 @@ export function NewTaskDialog({
   const [createdThreadId, setCreatedThreadId] = useState<string | null>(null);
   const [targetRef, setTargetRef] = useState('');
   const [picked, setPicked] = useState(false);
+  const [pickedLabel, setPickedLabel] = useState('');
   const [logicalModelId, setLogicalModelId] = useState('');
   const [effort, setEffort] = useState<ReasoningEffort | ''>('');
   const [sandboxKey, setSandboxKey] = useState('fresh');
@@ -165,6 +170,7 @@ export function NewTaskDialog({
     setCreatedThreadId(null);
     setTargetRef('');
     setPicked(false);
+    setPickedLabel('');
     setLogicalModelId('');
     setEffort('');
     setSandboxKey('fresh');
@@ -177,10 +183,26 @@ export function NewTaskDialog({
     confirmed.current = null;
   }
   const catalog = targets.data?.targets ?? [];
-  const fallback = catalog.find(
-    (target) => target.kind === 'new-task-worker' && target.availability === 'available'
-  );
-  const selected = catalog.find((target) => target.targetRef === targetRef) ?? fallback;
+  const newTaskTarget = catalog.find((target) => target.kind === 'new-task-worker');
+  const fallback = newTaskTarget?.availability === 'available' ? newTaskTarget : undefined;
+  const matchedTarget = targetRef
+    ? catalog.find((target) => target.targetRef === targetRef)
+    : undefined;
+  const chosen = matchedTarget?.availability === 'available' ? matchedTarget : undefined;
+  // Reserve fallback for initial selection only — never silently retarget a deliberate Worker choice.
+  const selected = picked ? chosen : (chosen ?? fallback);
+  const unavailableNotice =
+    !selected && !submissionHold && targets.data !== undefined
+      ? picked
+        ? matchedTarget
+          ? matchedTarget.unavailableReason
+            ? `${matchedTarget.label} is unavailable: ${matchedTarget.unavailableReason} Choose another Worker to continue.`
+            : `${matchedTarget.label} is unavailable right now. Choose another Worker to continue.`
+          : `${pickedLabel || 'The chosen Worker'} is no longer available. Choose another Worker to continue.`
+        : newTaskTarget?.availability === 'unavailable' && newTaskTarget.unavailableReason
+          ? newTaskTarget.unavailableReason
+          : null
+      : null;
   const model = selected?.logicalModels.find((item) => item.id === logicalModelId);
   const effortLevels = model?.capabilities.includes('reasoning')
     ? REASONING_EFFORT_LEVELS.filter((level) => model.reasoningEffortLevels?.includes(level))
@@ -217,6 +239,7 @@ export function NewTaskDialog({
   function chooseTarget(target: ConversationTarget) {
     setPicked(true);
     setTargetRef(target.targetRef);
+    setPickedLabel(target.kind === 'new-task-worker' ? 'New Task worker' : target.label);
     setLogicalModelId(target.defaultLogicalModelId ?? '');
     setEffort('');
   }
@@ -275,7 +298,7 @@ export function NewTaskDialog({
       const kind = classifySendFailure(error, draft.targetRef);
       setSubmissionHold(kind === 'unknown' ? { kind: 'unknown', draft } : null);
       setError(
-        kind === 'unknown' || kind === 'refused'
+        kind === 'unknown' || kind === 'refused' || isWorkerSetupRefusal(error)
           ? sendFailureCopy(kind, error)
           : "Couldn't start that task. Try again."
       );
@@ -431,6 +454,7 @@ export function NewTaskDialog({
             ))}
           </div>
         </details>
+        {unavailableNotice ? <InlineAlert variant="notice" message={unavailableNotice} /> : null}
         {error ? (
           <InlineAlert
             message={error}

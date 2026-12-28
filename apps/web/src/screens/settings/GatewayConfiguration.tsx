@@ -142,13 +142,19 @@ export function presetEntryStatusText(entry: {
 }
 
 /** User-facing member availability from the admin resolver projection. */
-export function routeAvailabilityText(route: {
-  available?: boolean;
-  unavailableReason?: string | null;
-}): string {
+export function routeAvailabilityText(
+  route: {
+    available?: boolean;
+    unavailableReason?: string | null;
+  },
+  options?: { readonly contextUnknown?: boolean | undefined }
+): string {
   if (typeof route.available !== 'boolean') return 'status unknown';
   if (route.available) return route.unavailableReason == null ? 'available' : 'status unknown';
   if (route.unavailableReason == null) return 'status unknown';
+  if (route.unavailableReason === 'provider_not_dispatchable' && options?.contextUnknown) {
+    return 'unavailable: context limit (limit.context) unknown';
+  }
   const reason = ROUTE_REASON_CLASS[route.unavailableReason];
   return reason ? `unavailable: ${reason}` : 'status unknown';
 }
@@ -2081,6 +2087,9 @@ function LogicalModelCard({
               const profile = concrete
                 ? registry.find((item) => item.id === route.providerProfileId)
                 : undefined;
+              const modelDetail = concrete
+                ? profile?.modelDetails?.find((item) => item.id === route.providerModel)
+                : undefined;
               const slot = slotLabel(profile, slotNames);
               const rotation = accountRotationLabel(routes, registry, index);
               return (
@@ -2102,7 +2111,11 @@ function LogicalModelCard({
                           <>Nested model · {route.logicalModelId}</>
                         )}
                       </p>
-                      <p className="text-sm text-fg">{routeAvailabilityText(route)}</p>
+                      <p className="text-sm text-fg">
+                        {routeAvailabilityText(route, {
+                          contextUnknown: modelDetail?.context.value === null,
+                        })}
+                      </p>
                     </li>
                   </ol>
                 </div>

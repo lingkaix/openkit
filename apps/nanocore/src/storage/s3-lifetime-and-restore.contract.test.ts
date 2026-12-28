@@ -9,6 +9,7 @@ import { gatewayCopy } from '../capability/gateway-copy.js';
 import {
   readCapabilityAdmissionProofInTx,
   startCapabilityCallInTx,
+  writeGatewayRouteLineageInTx,
 } from '../capability/gateway-storage.js';
 import { pruneGoneWorkspaceReadReceiptsInTx } from '../history/thread-read-receipts.js';
 import { isRoutineBaselineCallAllow } from '../policy/interception.js';
@@ -333,9 +334,37 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
       expect(baseProof).toMatchObject({
         kind: 'baseline',
         callId: baseCall.id,
+        family: 'llm',
+        operation: 'chat_completions',
+        capabilityId: 'llm.chat_completions',
+        providerRef: null,
         policySnapshotId: 'policy:sha256:snap1',
+        enforcementPoint: 'llm.gateway.chat_completions',
         actor: { kind: 'user', id: userId },
       });
+
+      // Recording an attempted route updates provider_ref so selected Profile is persisted durably.
+      writeGatewayRouteLineageInTx(tx, {
+        callId: baseCall.id,
+        logicalModelId: 'work',
+        entry: {
+          kind: 'attempt',
+          routeMemberId: 'selected',
+          providerProfileId: 'selected',
+          providerModel: 'gpt-demo',
+          selectionReason: 'order',
+          attemptOrder: 1,
+          retryIndex: 0,
+          outputBegan: true,
+          terminalResult: 'succeeded',
+        },
+      });
+      expect(readCapabilityAdmissionProofInTx(tx, baseCall.id)).toMatchObject({
+        kind: 'baseline',
+        providerRef: 'selected',
+        enforcementPoint: 'llm.gateway.chat_completions',
+      });
+      expect(gatewayCopy[0]?.tables).toContain('call_route_entries');
 
       // 2. Governed decision proof referencing a decision ID reports decisionPresent=false when missing (never invents).
       const missingDecId = allocateEntityId('pd');

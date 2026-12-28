@@ -7,7 +7,7 @@ import {
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { type Confirmations, isLinkCode } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
-import type { Channel } from './records.js';
+import { type ProgramChannel as Channel, isProgramChannel } from './records.js';
 
 type Message = Extract<ChannelRequest, { method: 'message' }>['params'];
 type Outcome = { started: string } | 'refused' | 'busy' | 'later' | 'unknown';
@@ -86,14 +86,16 @@ export class Incoming {
       if (now - arrival > 300_000 || this.replies.has(key)) return completed;
       if (this.files.history.attempts.has(key)) return completed;
     }
-    const channels = this.files.configuration.channels.filter(
-      (c) =>
-        c.state === 'open' &&
-        c.connection === connection &&
-        c.outside?.place === place &&
-        c.outside.sender === sender
-    );
-    const target = channels.find((c) => c.inside.kind === 'agent');
+    const channels = this.files.configuration.channels
+      .filter(isProgramChannel)
+      .filter(
+        (c) =>
+          c.state === 'open' &&
+          c.ends[0].connection === connection &&
+          c.ends[0].outside?.place === place &&
+          c.ends[0].outside.sender === sender
+      );
+    const target = channels.find((c) => c.ends[1].kind === 'agent');
     const reply = (sentence: string, route?: Channel) => {
       this.replies.set(key, {
         connection,
@@ -154,7 +156,9 @@ export class Incoming {
     if (generation === null) return later;
     const current = this.files.configuration.channels.find((c) => c.id === target.id);
     if (
-      current?.state !== 'open' ||
+      !current ||
+      !isProgramChannel(current) ||
+      current.state !== 'open' ||
       current.binding !== target.binding ||
       current.since !== target.since
     )

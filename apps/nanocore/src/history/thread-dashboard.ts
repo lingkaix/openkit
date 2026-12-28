@@ -12,7 +12,6 @@ import { identityStorageOperations } from '../auth/identity-storage.js';
 import { boundedJsonText } from '../bounded-read-text.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { resolveDefaultAgentId } from '../config/runtime-config.js';
-import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
 import {
   type AttentionRequest,
   type AttentionSource,
@@ -22,11 +21,12 @@ import { readArtifact } from '../files/artifacts.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import type { LiveTurnSandboxDrainInput } from '../runtime/execution-turn-storage-ops.js';
+import { readVerifiedWorkerRequest } from '../runtime/worker-context-record.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';
 import { approvalEffect } from './approval-effect.js';
-import { CORE_AGENT_NAMES } from './core-run-turns.js';
+import { coreAgentDisplayName } from './core-agent-ids.js';
 import type { GateRecord } from './gate.js';
 import { type StoredDashboard, threadDashboardOperations } from './thread-dashboard-read.js';
 import { type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
@@ -83,6 +83,12 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
       { owner: scope.owner, caller, threadId, shape: SHAPE },
       { signal }
     );
+    const taskInputs: Dashboard['taskInputs'] = [];
+    for (const { turnId, itemId, digest, objective } of stored.taskInputCandidates) {
+      const verified = await readVerifiedWorkerRequest(scope, { threadId, turnId });
+      if (verified?.itemId === itemId && verified.digest === digest)
+        taskInputs.push({ itemId, objective });
+    }
     const waiting = await readWaiting(stored, { workspaceId, context });
     const { thread, run } = stored;
     const turn = run ? projectProductTurn({ ...run.turn, items: [] }) : null;
@@ -159,13 +165,13 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
       },
       composer: { disabled: !allowed('turn.run'), defaultAgentId },
       itemLog: { href: '/api/app/operations/thread.timeline' },
-      taskInputs: [],
+      taskInputs,
       pendingRequests,
       coverage: {
         turns: 'current-run',
         participants: 'current-run',
         artifacts: allowed('artifact.read') ? 'referenced-window' : 'restricted',
-        taskInputs: 'unavailable',
+        taskInputs: 'available',
       },
       now: {
         turnId: turn?.id ?? null,
@@ -214,7 +220,7 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
   ): Promise<Dashboard['participants']> {
     const nameOf = async ({ kind, id }: ActorRef) => {
       if (kind === 'agent') {
-        const coreName = id === QUICK_CHAT_AGENT_ID ? 'Assistant' : CORE_AGENT_NAMES.get(id);
+        const coreName = coreAgentDisplayName(id);
         if (coreName) return coreName;
         return seesWorkspace
           ? runtimeConfig.current().agentManifests.find((agent) => agent.id === id)?.displayName
@@ -293,12 +299,14 @@ function withinLimit(dashboard: Dashboard): Dashboard {
         reason: 'The complete effect exceeds the limit of this view.',
       };
   }
-  const { attention, artifacts } = dashboard;
+  const { attention, artifacts, taskInputs } = dashboard;
   while (threadDashboardBytes(dashboard) > THREAD_DASHBOARD_MAX_BYTES && attention?.items.length) {
     attention.items.pop();
     attention.more = true;
   }
   while (threadDashboardBytes(dashboard) > THREAD_DASHBOARD_MAX_BYTES && artifacts.length)
     artifacts.pop();
+  while (threadDashboardBytes(dashboard) > THREAD_DASHBOARD_MAX_BYTES && taskInputs.length)
+    taskInputs.shift();
   return dashboard;
 }

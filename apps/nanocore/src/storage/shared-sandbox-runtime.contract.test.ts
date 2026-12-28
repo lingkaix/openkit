@@ -74,8 +74,8 @@ const PI_AGENT = 'agent_pi';
 const MULTI_HARNESS_REPORT = {
   contract: 'openkit-worker-v2',
   adapters: [
-    { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-    { kind: 'pi', nativeVersion: '1.5.2', features: ['turn.steer'] },
+    { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+    { kind: 'pi', nativeVersion: '1.11.0', features: ['turn.steer'] },
   ],
 };
 const PATIENCE = { timeout: 60_000, interval: 100 };
@@ -3340,8 +3340,19 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect(open[0]!.tokenFenced).toBe(false);
 
     ctrl.finish(taskA.turnId);
-    ctrl.finish(taskB.turnId);
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
+    await expect
+      .poll(async () => {
+        const sandboxes = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+        return sandboxes
+          .find((s) => s.sandboxRuntimeId === open[0]!.sandboxRuntimeId)
+          ?.participants.find((p) => p.turnId === taskA.turnId)?.state;
+      }, PATIENCE)
+      .toBe('disposed');
+    expect((await turnB.infer('Continue after A leaves and the SSH grant is gone.')).status).toBe(
+      200
+    );
+    ctrl.finish(taskB.turnId);
     expect((await endOfTask(core, host, taskB, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, sshSeed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();

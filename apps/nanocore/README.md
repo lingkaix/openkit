@@ -11,7 +11,8 @@ NanoCore is the Core server of OpenKit. It keeps every durable record, decides w
 - The public schemas belong to [`@openkit/protocol`](../../packages/protocol/README.md) and [`@openkit/app-api-schemas`](../../packages/app-api-schemas/README.md), and the messages between Core and Workers to [`@openkit/worker-protocol`](../../packages/worker-protocol/README.md). NanoCore implements them and defines no shape of its own.
 - NanoCore starts no container. [NanoHost](../nanohost/README.md) runs the Sandboxes, and the [Worker Shim](../../packages/worker-shim/README.md) runs inside them.
 - The records of the Data Root are the source of truth. An index, a dashboard or a log is not.
-- [Identity](src/auth/README.md) checks Token ownership and scope. A Channel binding does not let an outside program authenticate to the App API.
+- [Identity](src/auth/README.md) checks Token ownership and scope. A Channel binding covers the ordered ends and any agreed send limit, not usage. It neither substitutes for an agent's grant nor lets a program authenticate to the App API.
+- [Desktop Channel pairs](src/composition/channel-desktop-pairs.ts) serialize changes, sends and collection for each pair. Both agents need their own current grants. A person can pause the pair even during archival and can clear only their own pause. To close with text still in an archived Workspace, reopen the Workspace first. A member collecting through `/mcp` reads only messages addressed to that agent. The [extension](../../packages/channels/README.md) keeps the delivery evidence; the Workspace holds the temporary text, excluded from backups.
 - [Inbox discovery](src/composition/channel-inbox.ts) takes selected Workspace IDs from the confirmed Channel or all IDs from ordinary `workspace.list` admission. It invokes `attention.list` separately in each Workspace as the bound Token. Only the responsible person's question and approval identities reach the extension. The Token cannot answer either kind of request. The storage worker signals a pending Gate only after commit, independently of the operation that raised it. The signal carries no data and gives no right.
 - Before releasing an inbox notice, the same port reads `attention.list` again and asks [History](src/history/gate.ts) for one generation-pinned read of the request, Thread audience and current authority. Core checks the live switch, Workspace refusal and Policy against those facts. Only a decision and an optional App link can leave Core.
 - [Channels](src/composition/channel-program.ts) connects the App management operations and `POST /api/channels/program` to one [extension worker](../../packages/channels/README.md). The program address checks a connection key before reading a frame. Core checks the holder and the `channel` switch again before handing out a reply. A client disconnect or the 29-second HTTP deadline cancels a waiting `next` on the worker's command queue before the next request can use that session.
@@ -23,6 +24,12 @@ When an administrator saves a provider API key, [Vault](src/vault/README.md) che
 
 Core supplies [provider and Agent files](../../skills/openkit-ops/references/nanocore-data-root-config.en.md#scope-model) only while initializing a new Data Root.
 
+Light App discovery and calls check the App and exported Action against current Policy. Worker calls use the admitted Agent and the people it represents. Search filters prohibited exports before applying the page limit and checks the page again before returning it. A Tool approval alone cannot satisfy a separate approval requirement on an App Action.
+
+`src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. The [catalog](src/catalog/README.md) checks current restrictions when a binding or version changes. For a Server connector that needs a credential, the approval preview checks current Vault metadata without opening the value. The Gateway checks the selected version again at use. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.
+
+After a lost connector reply, use `audit.workspace-list` without issuing the Action again. History joins visible Gate and Gateway records to the returned events. A Core success does not prove completion at the destination. `administration.connector-worker-check` uses the same selection and grant checks as Worker launch. It describes current setup, not the cause of an earlier failure.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.
@@ -33,6 +40,8 @@ Core supplies [provider and Agent files](../../skills/openkit-ops/references/nan
 The [module map](../../docs/core/module-map.md) lists the modules, their responsibilities and where the code of each one starts. The [source guide](src/README.md) lists the directories.
 
 Execution sends Worker image changes that need judgment to the [administration entry](src/administration/README.md). The [Server Policy](src/policy/README.md) controls which operations that entry can use.
+
+For `knowledge.maintain`, see [Knowledge maintenance](src/knowledge/README.md#boundaries) for the handling of waiting Sources and missing Audit records.
 
 ## Interfaces
 
@@ -50,15 +59,17 @@ Execution sends Worker image changes that need judgment to the [administration e
 
 For a Worker, `turn.read` includes [child activity](src/history/turn-child-activity.ts) from the stored observations. The storage worker counts each helper once and sends only states and observation times to the reader. The list puts running and failed helpers first. A helper whose last known state was running becomes unknown when the Worker Turn ends.
 
+Before claiming a Worker place, Core asks that Host to check the admitted archive digest. Only a definite miss can move an unpinned Turn to another Host. Acquisition and installed inspection still run on the selected Host.
+
 For [image preparation](src/worker-environments/README.md), `turn.read` explains a Host interruption or refusal in both the error message and the displayed summary. An interruption keeps the original candidate available for recovery.
 
-People and tools use one HTTP/1.1 listener. A configured NanoHost gets a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one.
+People and tools use one HTTP/1.1 listener. Configured NanoHosts share a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one. At startup, NanoCore accepts the default `nanohost.identityId` and any `nanohost.additionalIdentityIds`, each with its own valid enrollment in this Data Root. Changing this list on reload fences all previous sessions until restart. Removing an identity cannot prove its machine has stopped.
 
 Every App response carries the policy `script-src 'self'; object-src 'none'; base-uri 'self'`, so the built Web app must not need inline scripts.
 
 For schedules in shared Threads, `src/runtime/automation-operations.ts` checks the starter's ordinary Turn rights and `src/runtime/automation-storage-ops.ts` checks who may change the definition. Run `pnpm --filter @openkit/nanocore exec vitest run src/contract/shared-schedules.test.ts` for the public operations, including Workspace restore.
 
-For setup without a connected Host, the order of shared Sandbox joins and the server-wide limit on waiting Turns, see [Worker placement](src/runtime/README.md#where-a-worker-works). The [placement tests](src/contract/workspace-fairness-and-nonblocking-placement.test.ts) cover Turns that yield during preparation, scheduled work and progress in another Workspace.
+For setup without a connected Host, the preparation deadline, the order of shared Sandbox joins and the server-wide limit on waiting Turns, see [Worker placement](src/runtime/README.md#where-a-worker-works). The [placement tests](src/contract/workspace-fairness-and-nonblocking-placement.test.ts) cover Turns that yield during preparation, scheduled work and progress in another Workspace.
 
 `attention.list` asks for Worker recovery when a start or close exceeds its current limit, loses its runner, or leaves an unconfirmed outcome. The [runtime guide](src/runtime/README.md) describes how Core handles an interrupted Turn.
 
@@ -90,6 +101,8 @@ A new server writes a bootstrap Token for its operator, and `bootstrap.consume` 
 Workers need a prepared NanoHost; follow [the NanoHost host recipe](../../docs/cookbooks/nanohost-real-use-host.md). Without one, NanoCore starts and serves everything except Worker Turns.
 
 The `dev` and `start` scripts give Node a larger thread pool (`UV_THREADPOOL_SIZE`, current default 16) unless you set it. A direct `node` command uses the default of Node.
+
+For one archived Workspace, [restore-report.ts](src/workspace/restore-report.ts) presents the same comparison and result to Web and the administrator command. [Workspace restore evidence](src/workspace/workspace-restore-evidence.ts) supplies verified facts, checks the choice under writer exclusion and identifies the exact attempt. The report uses the permitted Thread IDs of each inventory separately and withholds names and IDs if permission is unknown. It reports the Vault owner's decisions about saved content separately from the end of grants. It uses the activation evidence for historical access, not current membership. It compares historical content only when the source and kept original match the recorded digests for the exact attempt. It never substitutes the current Workspace for either side or opens a sealed original to list later files. If Core cannot read the contents of a known restore slot, the report says **Not known** and recommends inspection rather than finishing or abandoning the restore. The [operator guide](../../skills/openkit-ops/references/using-openkit.en.md) explains confirmation and inspection.
 
 ## Check A Change
 
@@ -130,6 +143,8 @@ These gates use real accounts and are off by default. Without their variables th
 For a server in server mode, the last two gates need both `OPENKIT_NANOCORE_TOKEN` and `OPENKIT_NANOCORE_SESSION_COOKIE`; for local mode set neither. The relay gate proves that a Worker reaches its model through Core. It does not prove calls of tools.
 
 ## Operate
+
+After a whole-deployment restore, follow [Vault restore review](src/vault/README.md) before using provider credentials or showing a value. Reauthorize tools and connectors separately.
 
 A stopped-server command takes the lock of the Data Root, so it refuses while NanoCore runs. The [operations manual](../../skills/openkit-ops/references/nanocore-operations.en.md) owns each procedure with its prerequisites.
 

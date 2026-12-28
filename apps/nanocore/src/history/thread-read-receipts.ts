@@ -176,6 +176,7 @@ export const threadReceiptOperations = defineOwnerStorageOperations('History', {
     ...shared,
     kind: 'write',
     op: 'history.read-receipt.mark',
+    readsCore: true,
     validateInput: parseReceiptItems,
     // Marking a message again changes nothing, so a repeated request needs no receipt of its own.
     receipt: { mode: 'none' },
@@ -200,6 +201,7 @@ export const threadReceiptOperations = defineOwnerStorageOperations('History', {
     ...shared,
     kind: 'write',
     op: 'history.read-receipt.prune-gone',
+    readsCore: true,
     bindSubject: ({ caller }: { readonly caller: StorageCaller }) =>
       `user:${caller.kind === 'user' ? caller.userId : 'none'}`,
     validateInput: (payload: unknown) => ({

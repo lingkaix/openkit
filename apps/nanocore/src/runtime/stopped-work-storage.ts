@@ -182,10 +182,9 @@ const CleanupViewInputSchema = z.strictObject({
   observedAt: z.iso.datetime(),
   /** False when the store of the Host is lost. Its sources are then reported as unavailable. */
   isHostReadable: z.boolean(),
-  /** What the connected Host reports now. Null while no Host is connected. */
-  connectedHost: z
-    .strictObject({ targetId: z.string().min(1), physicalEpoch: z.string().min(1) })
-    .nullable(),
+  connectedHosts: z.array(
+    z.strictObject({ targetId: z.string().min(1), physicalEpoch: z.string().min(1) })
+  ),
   /** Workspaces that this process refused to open, with the check that failed. */
   quarantined: z.array(
     z.strictObject({
@@ -231,15 +230,19 @@ interface CleanupView {
 
 /** How the physical epoch of a record compares with the one that its Host reports now. */
 type EpochRelation = 'same' | 'different' | 'unknown';
-const epochRelation = (
-  { connectedHost }: CleanupViewInput,
+function connectedEpoch(input: CleanupViewInput, targetId: string): string | null {
+  const matches = input.connectedHosts.filter((host) => host.targetId === targetId);
+  return matches.length === 1 ? matches[0]!.physicalEpoch : null;
+}
+
+function epochRelation(
+  input: CleanupViewInput,
   record: { readonly runtimeTargetId: string; readonly originEpoch: string | null }
-): EpochRelation =>
-  !connectedHost || connectedHost.targetId !== record.runtimeTargetId || record.originEpoch === null
-    ? 'unknown'
-    : connectedHost.physicalEpoch === record.originEpoch
-      ? 'same'
-      : 'different';
+): EpochRelation {
+  const epoch = connectedEpoch(input, record.runtimeTargetId);
+  if (!epoch || !record.originEpoch) return 'unknown';
+  return epoch === record.originEpoch ? 'same' : 'different';
+}
 const evidenceOfEpoch = (relation: EpochRelation): UnknownReason =>
   relation === 'same' ? 'missing' : relation === 'different' ? 'stale' : 'unavailable';
 
@@ -529,7 +532,7 @@ function readHostCapacity(
   );
   return rows.map((row) => ({
     runtimeTargetId: row.runtimeTargetId,
-    connected: input.connectedHost?.targetId === row.runtimeTargetId,
+    connected: connectedEpoch(input, row.runtimeTargetId) !== null,
     slotCount: Math.max(1, row.slotCount),
     occupiedSlots: row.occupiedSlots,
     closingSlots: row.closingSlots,

@@ -133,6 +133,12 @@ function encodeWorkGrantResource(
       id: `${resource.workspaceId}:${resource.serverId}:${resource.toolName}`,
     };
   }
+  if (resource.kind === 'external-action') {
+    return {
+      kind: 'external-action',
+      id: `${resource.workspaceId}:${resource.connectionId}:${resource.actionOrigin}:${resource.actionId}:${resource.actionVersion}`,
+    };
+  }
   const container = resource.container;
   const ownerKey =
     container.owner.kind === 'workspace'

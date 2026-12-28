@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import {
   readPosixChildren,
   readPosixProcess,
@@ -30,11 +31,16 @@ export function findRetrievalKernelChildren(
   corePid: number,
   dataRoot: string
 ): PosixProcessIdentity[] {
+  const configured = process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE?.trim();
+  const resolvedConfigured = configured ? resolve(configured) : undefined;
   return (readPosixChildren(corePid) as PosixProcessIdentity[]).filter((identity) => {
     const sources = argumentAfter(identity.argv, '--sources');
     const store = argumentAfter(identity.argv, '--store');
+    const matchesProgram =
+      identity.argv[0]?.endsWith('/retrieval-kernel') === true ||
+      (resolvedConfigured !== undefined && identity.argv[0] === resolvedConfigured);
     return (
-      identity.argv[0]?.endsWith('/retrieval-kernel') === true &&
+      matchesProgram &&
       identity.argv[1] === 'service' &&
       sources === dataRoot &&
       store !== undefined &&

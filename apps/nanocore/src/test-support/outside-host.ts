@@ -19,6 +19,7 @@ import {
   NANOHOST_OBJECT_BYTE_PATHS,
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
+import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
   type Core,
   type CoreStart,
@@ -38,14 +39,14 @@ import { placeVaultKey } from './stored-credentials.js';
 /** The shipped agent whose Workers the stand-in Host runs. */
 export const WORKER_AGENT = 'agent_codex_host';
 const AGENT_FILE = 'agents/codex.agent.jsonc';
-const TRANSPORT_REVISION = '6';
+const TRANSPORT_REVISION = String(transportRevision);
 const IMAGE_DIGEST = `sha256:${'d'.repeat(64)}`;
 /** The identity of the build that Core names when it starts as an identified build. */
 const RELEASE = { sourceCommit: '0'.repeat(40), releaseTag: null };
 /** What the Worker software in the image can do. */
 const LIVE_REPORT = {
   contract: 'openkit-worker-v2',
-  adapters: [{ kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] }],
+  adapters: [{ kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] }],
 };
 
 /** The path under which the Host names the changed files of a Worker. */
@@ -344,6 +345,8 @@ export interface HarnessAnswer {
 /** What the Worker does after Core started its Turn. The ordinary Worker completes at once. */
 export type WorkerScript = (turn: WorkerTurn) => Promise<void>;
 
+type LocalArchive = 'present' | 'unreadable' | 'deadline' | 'unknown';
+
 /** Works, answers and ends. */
 export const completeTurn: WorkerScript = async (turn) => {
   await turn.start();
@@ -454,6 +457,20 @@ export class OutsideHost {
   image: Json = { digest: IMAGE_DIGEST, ...INSPECTED };
   /** Per-reference results for a Host with several images. Null holds just this pull open. */
   readonly imagesByReference = new Map<string, Json | null>();
+  /** Optional local archives for digest-only acquisition. Only this peer knows what it found. */
+  localArchives?: ReadonlyMap<string, LocalArchive>;
+  readonly archiveLookups: { digest: string; outcome: LocalArchive | 'missing' }[] = [];
+  readonly imageRequests: {
+    id: string;
+    operation: 'presence' | 'acquire' | 'inspect';
+    digest: string;
+    session: string;
+  }[] = [];
+  readonly inspectedImages: string[] = [];
+  presenceFault?: 'unsupported' | 'mismatch';
+  get imageSession(): string {
+    return JSON.stringify([this.#epoch, this.#generation, this.#receiptStoreId]);
+  }
   /** Additional per-digest image inspect answers, when a case prepares an updated image. */
   readonly images = new Map<string, Json>();
   /** Digest returned by `image.acquire` (defaults to `IMAGE_DIGEST`). */
@@ -931,11 +948,75 @@ export class OutsideHost {
         result: { requestId: object.id, ...result },
       } as HostObjectStatus);
     if (object.kind === 'image') {
+      const { spec, id } = object;
+      if (spec.operation !== 'build') {
+        this.imageRequests.push({
+          id,
+          operation: spec.operation,
+          digest: spec.operation === 'acquire' ? spec.imageReference : spec.imageDigest,
+          session: this.imageSession,
+        });
+      }
+      if (spec.operation === 'presence') {
+        const digest = spec.imageDigest;
+        const outcome = this.localArchives
+          ? (this.localArchives.get(digest) ?? 'absent')
+          : 'present';
+        if (this.presenceFault === 'unsupported')
+          return this.#fail(object, 'unsupported operation');
+        if (outcome === 'deadline') return this.#fail(object, 'deadline_exceeded_before_start');
+        if (outcome === 'unknown') {
+          await this.#exchange({
+            id,
+            kind: 'image',
+            phase: 'unknown',
+            attempt: 1,
+            what: 'archive check incomplete',
+            inspection: 'inspect_local_image_store',
+          });
+          return;
+        }
+        await this.#exchange({
+          id,
+          kind: 'image',
+          phase: 'succeeded',
+          attempt: 1,
+          result: {
+            digest: this.presenceFault === 'mismatch' ? `sha256:${'e'.repeat(64)}` : digest,
+            presence: outcome,
+          },
+        });
+        return;
+      }
       if (object.spec.operation === 'inspect') {
         if (!this.#hasImage) return this.#fail(object, 'private Docker inspection failed');
         this.#hasImage = true;
         await done(this.images.get(object.spec.imageDigest) ?? this.image);
+        this.inspectedImages.push(id);
       } else {
+        if (
+          this.localArchives &&
+          object.spec.operation === 'acquire' &&
+          /^sha256:[0-9a-f]{64}$/.test(object.spec.imageReference)
+        ) {
+          const digest = object.spec.imageReference;
+          const outcome = this.localArchives.get(digest) ?? 'missing';
+          this.archiveLookups.push({ digest, outcome });
+          if (outcome === 'missing' || outcome === 'unreadable')
+            return this.#fail(object, 'image.acquire import failed');
+          if (outcome === 'deadline') return this.#fail(object, 'image.acquire deadline exceeded');
+          if (outcome === 'unknown') {
+            await this.#exchange({
+              id: object.id,
+              kind: 'image',
+              phase: 'unknown',
+              attempt: 1,
+              what: 'image.acquire import failed after backend contact',
+              inspection: 'inspect_local_image_store',
+            });
+            return;
+          }
+        }
         this.#hasImage = true;
         this.fetchedImages += 1;
         const acquiredDigest =

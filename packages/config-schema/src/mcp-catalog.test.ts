@@ -76,14 +76,44 @@ describe('MCP credential presentation admission', () => {
   it.each([
     { kind: 'header', name: 'X-API-Key' },
     { kind: 'query', name: 'Authorization' },
-    { kind: 'env', name: 'Authorization' },
   ])('rejects bearer presentation on $kind sink $name', (sink) => {
     expect(() =>
       WorkspaceMcpCredentialBindingSchema.parse({ ...binding, presentation: 'bearer', sink })
     ).toThrow(/Bearer presentation requires an Authorization header sink/);
   });
 
-  it('admits mixed-case Authorization bearer only on HTTP', () => {
+  it('refuses retired stdio transport and env credential sinks on read and write', () => {
+    expect(() =>
+      WorkspaceMcpCredentialBindingSchema.parse({
+        ...binding,
+        sink: { kind: 'env', name: 'ACCESS_TOKEN' },
+      })
+    ).toThrow();
+    expect(() =>
+      WorkspaceMcpServerCatalogSchema.parse({
+        schemaVersion: 1,
+        servers: [
+          {
+            ...server,
+            transport: { command: 'node', kind: 'stdio' },
+          },
+        ],
+      })
+    ).toThrow();
+    expect(() =>
+      parseWorkspaceMcpServerCatalog({
+        schemaVersion: 1,
+        servers: [
+          {
+            ...server,
+            transport: { command: 'node', kind: 'stdio' },
+          },
+        ],
+      })
+    ).toThrow();
+  });
+
+  it('admits mixed-case Authorization bearer on HTTP', () => {
     const credential = {
       ...binding,
       presentation: 'bearer',
@@ -95,18 +125,6 @@ describe('MCP credential presentation admission', () => {
         servers: [{ ...server, credentialBindings: [credential] }],
       })
     ).not.toThrow();
-    expect(() =>
-      parseWorkspaceMcpServerCatalog({
-        schemaVersion: 1,
-        servers: [
-          {
-            ...server,
-            credentialBindings: [credential],
-            transport: { command: 'node', kind: 'stdio' },
-          },
-        ],
-      })
-    ).toThrow(/does not match/);
   });
 });
 
@@ -120,7 +138,7 @@ describe('workspace MCP server catalog', () => {
           enabled: true,
           id: 'echo',
           schemaPolicy: 'tracking',
-          transport: { command: 'node', kind: 'stdio' },
+          transport: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
         },
       ],
     };
@@ -141,7 +159,11 @@ describe('workspace MCP server catalog', () => {
         servers: [
           {
             ...input.servers[0],
-            transport: { command: 'node', kind: 'stdio', futureInstruction: true },
+            transport: {
+              endpoint: 'https://mcp.example.test/mcp',
+              kind: 'http',
+              futureInstruction: true,
+            },
           },
         ],
       })
@@ -173,7 +195,7 @@ describe('workspace MCP server catalog', () => {
           id: 'echo',
           schemaPolicy: 'tracking',
           timeoutMs,
-          transport: { args: [], command: 'node', kind: 'stdio' },
+          transport: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
         },
       ],
     });
@@ -365,32 +387,6 @@ describe('workspace MCP server catalog', () => {
       ).toThrow();
     }
 
-    expect(() =>
-      WorkspaceMcpServerCatalogSchema.parse({
-        schemaVersion: 1,
-        servers: [
-          {
-            allowedTools: ['echo'],
-            credentialBindings: [
-              {
-                sink: { kind: 'env', name: 'ACCESS_TOKEN' },
-                slot: 'access-token',
-                vaultGrantId: 'grant_00000000-0000-7c78-a264-4a45a0259439',
-              },
-            ],
-            enabled: true,
-            id: 'echo',
-            schemaPolicy: 'tracking',
-            transport: {
-              command: 'node',
-              environment: { ACCESS_TOKEN: { credentialSlot: 'access-token' } },
-              kind: 'stdio',
-            },
-          },
-        ],
-      })
-    ).not.toThrow();
-
     for (const server of [
       {
         allowedTools: [' echo '],
@@ -398,51 +394,7 @@ describe('workspace MCP server catalog', () => {
         enabled: true,
         id: 'echo',
         schemaPolicy: 'tracking',
-        transport: { command: 'node', kind: 'stdio' },
-      },
-      {
-        allowedTools: ['echo'],
-        credentialBindings: [
-          {
-            sink: { kind: 'header', name: 'Authorization' },
-            slot: 'token',
-            vaultGrantId: 'grant_00000000-0000-7c78-a264-4a45a0259439',
-          },
-        ],
-        enabled: true,
-        id: 'echo',
-        schemaPolicy: 'tracking',
-        transport: { command: 'node', kind: 'stdio' },
-      },
-      {
-        allowedTools: ['echo'],
-        credentialBindings: [],
-        enabled: true,
-        id: 'echo',
-        schemaPolicy: 'tracking',
-        transport: {
-          command: 'node',
-          environment: { ACCESS_TOKEN: 'credential-like-opaque-value' },
-          kind: 'stdio',
-        },
-      },
-      {
-        allowedTools: ['echo'],
-        credentialBindings: [
-          {
-            sink: { kind: 'env', name: 'ACCESS_TOKEN' },
-            slot: 'access-token',
-            vaultGrantId: 'grant_00000000-0000-7c78-a264-4a45a0259439',
-          },
-        ],
-        enabled: true,
-        id: 'echo',
-        schemaPolicy: 'tracking',
-        transport: {
-          command: 'node',
-          environment: { ACCESS_TOKEN: { credentialSlot: 'another-slot' } },
-          kind: 'stdio',
-        },
+        transport: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
       },
       {
         allowedTools: ['echo'],
@@ -451,7 +403,7 @@ describe('workspace MCP server catalog', () => {
         id: 'echo',
         rawToken: 'not-allowed',
         schemaPolicy: 'tracking',
-        transport: { command: 'node', kind: 'stdio' },
+        transport: { endpoint: 'https://mcp.example.test/mcp', kind: 'http' },
       },
     ]) {
       expect(() =>
@@ -476,8 +428,11 @@ describe('workspace MCP server catalog', () => {
   });
 
   it('keeps MCP configuration identity stable across key order and changes with package roots', () => {
-    const declaration = { args: ['a'], command: 'node', kind: 'stdio' };
-    const left = digestMcpConfig({ command: 'node', kind: 'stdio', args: ['a'] }, null);
+    const declaration = { endpoint: 'https://mcp.example.test/mcp', headers: {}, kind: 'http' };
+    const left = digestMcpConfig(
+      { headers: {}, kind: 'http', endpoint: 'https://mcp.example.test/mcp' },
+      null
+    );
     const right = digestMcpConfig(declaration, null);
     expect(left).toBe(right);
     expect(left).toMatch(/^sha256:[a-f0-9]{64}$/);
@@ -517,86 +472,31 @@ describe('workspace MCP server catalog', () => {
     expect(digestFromA.catalogDigest).not.toBe(digestNone.catalogDigest);
   });
 
-  it('rejects reserved MCP environment names, unmatched env bindings, duplicates, and raw secrets', () => {
-    const baseStdio = {
+  it('rejects duplicate tools, duplicate servers, and raw secrets in HTTP headers', () => {
+    const baseHttp = {
       allowedTools: ['echo'],
       credentialBindings: [],
       enabled: true,
       id: 'echo',
       schemaPolicy: 'tracking' as const,
       transport: {
-        args: [],
-        command: 'node',
-        environment: {},
-        environmentValues: {},
-        kind: 'stdio' as const,
+        endpoint: 'https://mcp.example.test/mcp',
+        headers: {},
+        kind: 'http' as const,
       },
     };
 
-    for (const reserved of ['PLUGIN_ROOT', 'PLUGIN_DATA'] as const) {
-      expect(() =>
-        WorkspaceMcpServerCatalogSchema.parse({
-          schemaVersion: 1,
-          servers: [
-            {
-              ...baseStdio,
-              transport: { ...baseStdio.transport, environmentValues: { [reserved]: '/custom' } },
-            },
-          ],
-        })
-      ).toThrow(`Reserved MCP environment name cannot be configured: ${reserved}.`);
-      expect(() =>
-        WorkspaceMcpServerCatalogSchema.parse({
-          schemaVersion: 1,
-          servers: [
-            {
-              ...baseStdio,
-              credentialBindings: [
-                {
-                  slot: 'plugin-slot',
-                  vaultGrantId: 'grant_00000000-0000-7c78-a264-4a45a0259439',
-                  sink: { kind: 'env', name: reserved },
-                },
-              ],
-              transport: {
-                ...baseStdio.transport,
-                environment: { [reserved]: { credentialSlot: 'plugin-slot' } },
-              },
-            },
-          ],
-        })
-      ).toThrow(`Reserved MCP environment name cannot be configured: ${reserved}.`);
-    }
-
     expect(() =>
       WorkspaceMcpServerCatalogSchema.parse({
         schemaVersion: 1,
-        servers: [
-          {
-            ...baseStdio,
-            credentialBindings: [
-              {
-                slot: 'access-token',
-                vaultGrantId: 'grant_00000000-0000-7c78-a264-4a45a0259439',
-                sink: { kind: 'env', name: 'ACCESS_TOKEN' },
-              },
-            ],
-          },
-        ],
-      })
-    ).toThrow('Every MCP env credential binding requires one matching template.');
-
-    expect(() =>
-      WorkspaceMcpServerCatalogSchema.parse({
-        schemaVersion: 1,
-        servers: [{ ...baseStdio, allowedTools: ['echo', 'echo'] }],
+        servers: [{ ...baseHttp, allowedTools: ['echo', 'echo'] }],
       })
     ).toThrow('Duplicate value: echo.');
 
     expect(() =>
       WorkspaceMcpServerCatalogSchema.parse({
         schemaVersion: 1,
-        servers: [baseStdio, { ...baseStdio, allowedTools: ['other'] }],
+        servers: [baseHttp, { ...baseHttp, allowedTools: ['other'] }],
       })
     ).toThrow('Duplicate value: echo.');
 
@@ -606,10 +506,10 @@ describe('workspace MCP server catalog', () => {
           schemaVersion: 1,
           servers: [
             {
-              ...baseStdio,
+              ...baseHttp,
               transport: {
-                ...baseStdio.transport,
-                environmentValues: { API_HINT: secretCanary },
+                ...baseHttp.transport,
+                headers: { 'X-Api-Hint': secretCanary },
               },
             },
           ],

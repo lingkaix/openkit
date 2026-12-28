@@ -129,6 +129,9 @@ async function runningWorker(
       ).reference
   );
   const { shareId } = await vaultStorage.createVaultShareOffMain(dataRoot, {
+    requestId: randomUUID(),
+    caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: false },
+    actor: { kind: 'user', id: ownerId },
     userId: ownerId,
     workspaceId,
     referenceId,
@@ -1782,7 +1785,7 @@ function packageWithLogin(
       profileId: null,
       displayName: 'Codex',
       runtimeKind: 'codex',
-      runtimeVersion: '0.169.0',
+      runtimeVersion: '0.180.0',
       instructions: [],
       capabilityRequests: [],
     },

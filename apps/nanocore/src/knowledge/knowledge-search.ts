@@ -49,11 +49,25 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
         { repoPath: view.repoPath, revision, query, identity: view.identity },
         context.signal
       );
-      const readable = await mayRead(
-        view.scope,
-        pages.map(({ origins }) => origins)
-      );
-      const visible = pages.filter((entry, index) => readable[index] && entry.matched);
+      const matched = pages.filter((entry) => entry.matched);
+      const targetCount = APP_SEARCH_RESULT_LIMIT + 1;
+      const visible: typeof matched = [];
+      for (
+        let offset = 0;
+        offset < matched.length && visible.length < targetCount;
+        offset += targetCount
+      ) {
+        const batch = matched.slice(offset, offset + targetCount);
+        const readable = await mayRead(
+          view.scope,
+          batch.map(({ origins }) => origins)
+        );
+        for (let index = 0; index < batch.length; index += 1) {
+          if (!readable[index]) continue;
+          visible.push(batch[index]!);
+          if (visible.length >= targetCount) break;
+        }
+      }
       const truncated = visible.length > APP_SEARCH_RESULT_LIMIT;
       return {
         items: visible

@@ -33,6 +33,7 @@ import {
   resolveRegisteredKnowledgeSourceReference,
   stringFrontmatterField,
 } from './okf.js';
+import type { WithheldSources } from './pending-tells.js';
 import type { SourcePointer } from './source-pointers.js';
 import {
   decodeWorkspaceSourcePointers,
@@ -109,6 +110,8 @@ export interface NotebookPages {
   readonly sourceTexts: ReadonlyMap<string, string>;
   /** Whether the notebook has Sources that this answer may not use. */
   readonly withholdsSources: boolean;
+  /** Damaged tell Sources excluded from both maintenance reads and the resulting edit. */
+  readonly withheldSources?: WithheldSources | undefined;
   /** Active forgotten or masked page records consulted by this read view. */
   readonly suppressions: ActiveNotebookSuppressions;
   /**
@@ -282,9 +285,10 @@ export async function readStoredNotebook(
  */
 export async function readNotebookPages(
   scope: WorkspaceHistoryScope,
-  outputThreadId: string | null
+  outputThreadId: string | null,
+  withheldSources?: WithheldSources
 ): Promise<NotebookPages> {
-  return readCurrent(scope, outputThreadId, null);
+  return readCurrent(scope, outputThreadId, null, withheldSources);
 }
 
 async function readCurrent(
@@ -294,7 +298,8 @@ async function readCurrent(
     readonly head: NotebookHeadRecord;
     readonly suppressionKey: readonly string[];
     readonly stored: StoredNotebook;
-  } | null
+  } | null,
+  withheldSources?: WithheldSources
 ): Promise<NotebookPages> {
   const { dataRoot, caller, owner, signal } = scope;
   const { workspaceId } = owner;
@@ -322,7 +327,8 @@ async function readCurrent(
         knowledgeBaseId: head.knowledgeBaseId,
         scopeSchemaText,
       },
-      (texts) => decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, texts),
+      (texts) =>
+        decodeWorkspaceSourcePointers(workspaceId, head, scopeSchemaText, texts, withheldSources),
       signal
     );
   }
@@ -344,12 +350,20 @@ async function readCurrent(
     (!originatingTurnId || turnIds.has(originatingTurnId));
   const closed = await closedByEarlierText(scope, outputThreadId, stored);
   const refresh = (nextCaller?: StorageCaller) =>
-    readCurrent(nextCaller ? { ...scope, caller: nextCaller } : scope, outputThreadId, {
-      head,
-      suppressionKey,
-      stored,
-    });
-  return openNotebook(stored, open, isOpenSource, refresh, closed, suppressions, signal);
+    readCurrent(
+      nextCaller ? { ...scope, caller: nextCaller } : scope,
+      outputThreadId,
+      {
+        head,
+        suppressionKey,
+        stored,
+      },
+      withheldSources
+    );
+  return {
+    ...openNotebook(stored, open, isOpenSource, refresh, closed, suppressions, signal),
+    withheldSources,
+  };
 }
 
 /**
@@ -479,7 +493,8 @@ export function openNotebook(
         const { targetId } = resolveRegisteredKnowledgeSourceReference(reference, new Map());
         const cited = parseKnowledgePageSourceReference(reference, pageScopeId);
         if (work && !openWork[work.kind].has(work.id)) withheld.add(page.id);
-        if (targetId && pointers.has(targetId) && !sources.has(targetId)) withheld.add(page.id);
+        if (targetId && Object.hasOwn(pointerTexts, targetId) && !sources.has(targetId))
+          withheld.add(page.id);
         if (cited) {
           const { objectId } = cited.reference;
           citedBy.set(objectId, [...(citedBy.get(objectId) ?? []), page.id]);
@@ -631,7 +646,7 @@ export function openNotebook(
     scopeSchemaText,
     sources,
     sourceTexts: new Map([...sources.keys()].map((id) => [id, pointerTexts[id] as string])),
-    withholdsSources: sources.size < pointers.size,
+    withholdsSources: sources.size < Object.keys(pointerTexts).length,
     suppressions,
     withheldPages,
     exclusionOf,

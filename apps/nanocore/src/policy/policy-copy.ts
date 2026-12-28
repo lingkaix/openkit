@@ -4,6 +4,7 @@ import type {
   WorkspaceRecords,
   WorkspaceRestore,
 } from '../storage/workspace-copy.js';
+import { copyPermissionDecisionRowInTx } from './policy-storage.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
 import {
   hasWorkPolicyTablesInTx,
@@ -28,7 +29,10 @@ function restoreDecisions(restore: WorkspaceRestore): void {
       'Cannot prove continuity of replaced permission and audit history during restore.'
     );
   }
-  restorePolicyHistoryInTx(copy.tx, replaced.tx, { mode: 'restore' });
+  restorePolicyHistoryInTx(copy.tx, replaced.tx, {
+    mode: 'restore',
+    copyDecisionRow: copyPermissionDecisionRowInTx,
+  });
 }
 
 async function exportWorkPolicyTables(

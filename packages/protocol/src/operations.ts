@@ -207,6 +207,28 @@ export const OPERATION_METADATA = deepFreeze({
   'channel.connection-update': channelWrite,
   'channel.connection-retry': channelWrite,
   'channel.connection-remove': channelWrite,
+  'channel.pair-list': channelRead,
+  'channel.pair-propose': channelWrite,
+  'channel.pair-accept': channelWrite,
+  'channel.pair-confirm': channelWrite,
+  'channel.pair-update': channelWrite,
+  'channel.pair-close': channelWrite,
+  'channel.send': {
+    binding: 'json',
+    scope: { kind: 'authorized-workspace-set' },
+    mutating: true,
+    policyOperation: 'workspace.write',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+  },
+  'channel.receive': {
+    binding: 'json',
+    scope: { kind: 'authorized-workspace-set' },
+    mutating: false,
+    policyOperation: 'workspace.read',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
+  },
   'runtime.agent-environment-read': {
     binding: 'json',
     scope: {
@@ -762,6 +784,30 @@ export const OPERATION_METADATA = deepFreeze({
       gateResults: ['allow', 'deny'],
       gateFailures: ['error'],
     },
+  },
+  'vault.restore-status': {
+    binding: 'json',
+    scope: { kind: 'server' },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'independent', owner: 'vault' },
+  },
+  'vault.restore-confirm': {
+    binding: 'json',
+    scope: { kind: 'server' },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'independent', owner: 'vault' },
+  },
+  'vault.restore-declare-place': {
+    binding: 'json',
+    scope: { kind: 'server' },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'independent', owner: 'vault' },
   },
   'vault.status': {
     binding: 'json',
@@ -4260,6 +4306,21 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'catalog',
     },
   },
+  'action.connector-check': {
+    binding: 'json',
+    scope: {
+      kind: 'body-workspace',
+      field: 'workspaceId',
+    },
+    mutating: false,
+    policyOperation: 'action.discover',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'switchable',
+      owner: 'action',
+      group: 'action',
+    },
+  },
   'action.search': {
     binding: 'json',
     scope: {
@@ -4333,6 +4394,22 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'administration',
       group: 'administration',
     },
+  },
+  'administration.connector-list': {
+    binding: 'json',
+    scope: { kind: 'server' },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
+  },
+  'administration.connector-worker-check': {
+    binding: 'json',
+    scope: { kind: 'body-workspace', field: 'workspaceId' },
+    mutating: false,
+    policyOperation: 'workspace.read',
+    usesBootstrapSecret: false,
+    exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
   },
   'administration.connector-inspect': {
     binding: 'json',
@@ -5764,6 +5841,19 @@ export const OPERATION_METADATA = deepFreeze({
       owner: 'workspace',
     },
   },
+  'workspace.backup-restore-preview': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'workspace',
+    },
+  },
   'workspace.backup-restore': {
     binding: 'json',
     scope: {
@@ -6180,6 +6270,9 @@ export const VAULT_OPERATION_IDS = Object.freeze([
   'vault.grant-request',
   'vault.grant-request-list',
   'vault.grant-issue',
+  'vault.restore-status',
+  'vault.restore-confirm',
+  'vault.restore-declare-place',
   'vault.status',
   'vault.unlock',
   'vault.lock',

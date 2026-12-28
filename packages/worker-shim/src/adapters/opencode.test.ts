@@ -2629,7 +2629,7 @@ describe('OpenCode resident adapter', () => {
       },
     });
     await expect(missingClient.openSession(input)).rejects.toThrow(
-      /@opencode\/client@2\.3\.0[\s\S]*worker-runtimes/
+      /@opencode\/client@2\.4\.3[\s\S]*worker-runtimes/
     );
   });
 

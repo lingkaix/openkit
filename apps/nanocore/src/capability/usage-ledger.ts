@@ -3,16 +3,20 @@ import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   assertWorkspaceCapabilityActor,
+  type CapabilityAdmissionProofRead,
   type CapabilityAuditLineage,
+  type CapabilityCallAdmissionProof,
   type CapabilityCallLedgerRecord,
   type CapabilityLedgerOwner,
   type CurrentLaunchLlmUsage,
   finishCapabilityCallOffMain,
   type GatewayCallContext,
+  listCapabilityAdmissionProofsOffMain,
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
   mcpToolContactUsage,
   parseSourceIdsJson,
+  readCapabilityAdmissionProofOffMain,
   readLatestCurrentLaunchLlmUsageOffMain,
   recordUsageOffMain,
   recoverRunningCapabilityCallsOffMain,
@@ -25,8 +29,19 @@ import {
   writeGatewayRouteLineageOffMain,
 } from './gateway-storage.js';
 
+/** Gateway entry for atomic external Action admission, settlement and replay. */
+export {
+  ACTION_RECEIPT_RESULT_MAX_BYTES,
+  type ActionReceiptExtension,
+  findActionReceiptOffMain,
+  finishCapabilityCallOffMain,
+  startCapabilityCallOffMain,
+} from './gateway-storage.js';
+
 export type {
+  CapabilityAdmissionProofRead,
   CapabilityAuditLineage,
+  CapabilityCallAdmissionProof,
   CapabilityCallLedgerRecord,
   CapabilityLedgerOwner,
   CurrentLaunchLlmUsage,
@@ -38,10 +53,12 @@ export type {
 
 export {
   assertWorkspaceCapabilityActor,
+  listCapabilityAdmissionProofsOffMain,
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
   mcpToolContactUsage,
   parseSourceIdsJson,
+  readCapabilityAdmissionProofOffMain,
   readLatestCurrentLaunchLlmUsageOffMain,
   recoverRunningCapabilityCallsOffMain,
   sourceIdsJson,
@@ -64,6 +81,7 @@ export interface ServerGatewayCallLedgerHandle {
 
 /** Server input for the shared capability-call writer. */
 export interface StartServerCapabilityCallInput extends ServerGatewayCallContext {
+  readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
   readonly auditLineage?: CapabilityAuditLineage | undefined;
   readonly workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'core' }>;
   readonly callId?: string | undefined;
@@ -73,6 +91,7 @@ export interface StartServerCapabilityCallInput extends ServerGatewayCallContext
 
 /** Input for starting one capability call. */
 export interface StartCapabilityCallInput extends GatewayCallContext {
+  readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
   readonly auditLineage?: CapabilityAuditLineage | undefined;
   readonly workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>;
   readonly callId?: string | undefined;
@@ -174,6 +193,9 @@ export function startCapabilityCall(
     return startCapabilityCallOffMain(owner, {
       ...(serverInput.callId !== undefined ? { callId: serverInput.callId } : {}),
       context,
+      ...(serverInput.admissionProof !== undefined
+        ? { admissionProof: serverInput.admissionProof }
+        : {}),
       ...(serverInput.auditLineage !== undefined ? { auditLineage: serverInput.auditLineage } : {}),
       ...(serverInput.systemPromptDigest !== undefined
         ? { systemPromptDigest: serverInput.systemPromptDigest }
@@ -213,6 +235,7 @@ export function startCapabilityCall(
   return startCapabilityCallOffMain(owner, {
     ...(wsInput.callId !== undefined ? { callId: wsInput.callId } : {}),
     context,
+    ...(wsInput.admissionProof !== undefined ? { admissionProof: wsInput.admissionProof } : {}),
     ...(wsInput.auditLineage !== undefined ? { auditLineage: wsInput.auditLineage } : {}),
     ...(systemPromptDigest !== undefined ? { systemPromptDigest } : {}),
     ...(wsInput.initializeRaw !== undefined ? { initializeRaw: wsInput.initializeRaw } : {}),

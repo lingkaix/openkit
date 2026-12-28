@@ -57,6 +57,13 @@
       "when": 1798400001000,
       "tag": "0007_drop_old_vault_forms",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798400002000,
+      "tag": "0008_vault_creation_request",
+      "breakpoints": true
     }
   ]
 }

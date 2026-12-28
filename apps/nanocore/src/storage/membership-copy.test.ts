@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { afterEach, expect, it } from 'vitest';
 import {
   membershipCopy,
+  RestoreAuthorityBlockedError,
   readWorkspaceMembershipForRestoreInTx,
   reconcileWorkspaceMembershipOnRestoreInTx,
 } from '../auth/membership-copy.js';
@@ -35,12 +36,20 @@ function people(
     `INSERT INTO workspace_invitations (invitation_id, workspace_id, invitee_user_id,
        inviter_user_id, code_digest, status, expires_at, accepted_at, declined_at, revoked_at,
        revision, created_at, updated_at)
-     VALUES (?, 'ws', ?, 'owner', NULL, ?, ?, ?, NULL, ?, ?, ?, ?)`
+     VALUES (?, 'ws', ?, 'owner', ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
   );
   for (const [id, status, revision] of invitations)
     invitation.run(
-      ...[id, `for-${id}`, status, AT, status === 'accepted' ? AT : null],
-      ...[status === 'revoked' ? AT : null, revision, AT, AT]
+      id,
+      `for-${id}`,
+      status === 'pending' ? `sha256:code-${id}` : null,
+      status,
+      AT,
+      status === 'accepted' ? AT : null,
+      status === 'revoked' ? AT : null,
+      revision,
+      AT,
+      AT
     );
   const list = (table: string, id: string) =>
     sqlite.prepare(`SELECT ${id} AS id, status, revision FROM ${table} ORDER BY ${id}`).all();
@@ -57,7 +66,12 @@ function people(
 
 type People = ReturnType<typeof people>;
 
-function restore(backup: People, now: People | null, unreadableFamilies: readonly string[] = []) {
+function restore(
+  backup: People,
+  now: People | null,
+  ownerUserId = 'owner',
+  unreadableFamilies: readonly string[] = []
+) {
   const store = controlStoreFor(backup.sqlite);
   const unreadable = new Set(unreadableFamilies);
   restoreWorkspaceRecords(membershipCopy, (change) => store.write(change), {
@@ -73,83 +87,165 @@ function restore(backup: People, now: People | null, unreadableFamilies: readonl
       : null,
     liveRoot: '/nowhere-live',
     channelsBlocked: false,
-    ownerUserId: 'owner',
+    ownerUserId,
     now: '2026-12-22T00:00:00.000Z',
     restoredBy: { userId: 'administrator', requestId: 'request' },
     interruptedTurnIds: [],
   });
 }
 
-it('keeps the people and invitations that the Workspace has now, whatever the backup says', () => {
-  // A-POL-26, A-POL-35
+it('restores captured memberships to the capture point and revokes pending invitation proofs without reviving bearers (P0, A-IDN-22, A-POL-35)', () => {
   const backup = people(
     [
       ['owner', 'active', 1],
-      ['removed-since', 'active', 1],
-      ['unknown-now', 'active', 4],
+      ['member-at-capture', 'active', 1],
+      ['removed-at-capture', 'removed', 4],
     ],
     [
-      ['revoked-since', 'pending', 1],
-      ['unknown-now', 'pending', 1],
+      ['open-at-capture', 'pending', 1],
       ['used-long-ago', 'accepted', 2],
     ]
   );
   const now = people(
     [
       ['owner', 'active', 1],
-      ['removed-since', 'removed', 2],
+      ['member-at-capture', 'removed', 2],
       ['joined-since', 'active', 1],
     ],
     [
-      ['revoked-since', 'revoked', 2],
       ['sent-since', 'pending', 1],
       ['used-long-ago', 'accepted', 2],
     ]
   );
+  const stay = (db: People, userId: string) =>
+    db.sqlite
+      .prepare('SELECT membership_id FROM workspace_members WHERE user_id = ?')
+      .pluck()
+      .get(userId) as string;
+  const backupOwnerMembershipId = stay(backup, 'owner');
+  const earlierMemberId = stay(backup, 'member-at-capture');
+  const setStay = now.sqlite.prepare(
+    'UPDATE workspace_members SET membership_id = ? WHERE user_id = ?'
+  );
+  setStay.run(backupOwnerMembershipId, 'owner');
+  setStay.run(earlierMemberId, 'member-at-capture');
+  expect(stay(now, 'owner')).toBe(backupOwnerMembershipId);
+  expect(stay(now, 'member-at-capture')).toBe(earlierMemberId);
+
   restore(backup, now);
 
   expect(backup.members()).toEqual([
-    { id: 'joined-since', status: 'active', revision: 1 },
+    { id: 'member-at-capture', status: 'active', revision: 1 },
     { id: 'owner', status: 'active', revision: 1 },
-    { id: 'removed-since', status: 'removed', revision: 2 },
-    { id: 'unknown-now', status: 'removed', revision: 5 },
+    { id: 'removed-at-capture', status: 'removed', revision: 4 },
   ]);
+  expect(stay(backup, 'owner')).toBe(backupOwnerMembershipId);
+  expect(stay(backup, 'member-at-capture')).toMatch(/\S/);
+  expect(stay(backup, 'member-at-capture')).not.toBe(earlierMemberId);
   expect(backup.invitations()).toEqual([
-    { id: 'revoked-since', status: 'revoked', revision: 2 },
-    { id: 'sent-since', status: 'pending', revision: 1 },
-    { id: 'unknown-now', status: 'revoked', revision: 2 },
+    { id: 'open-at-capture', status: 'revoked', revision: 2 },
     { id: 'used-long-ago', status: 'accepted', revision: 2 },
   ]);
+  expect(
+    backup.sqlite
+      .prepare(
+        "SELECT code_digest FROM workspace_invitations WHERE invitation_id = 'open-at-capture'"
+      )
+      .pluck()
+      .get()
+  ).toBeNull();
 });
 
-it('gives access only to the owner when nobody can read who belongs to the Workspace now', () => {
-  // A-POL-26, A-POL-35
-  const backup = people(
+it.each(['workspace', 'deployment'] as const)(
+  'restores captured rights and revisions with the required membership identities on %s restore (A-IDN-22, A-POL-35, A-FLT-98)',
+  (scope) => {
+    const identities = (db: People) =>
+      db.sqlite
+        .prepare(
+          'SELECT user_id, membership_id, revision, status, joined_at FROM workspace_members ORDER BY user_id'
+        )
+        .all() as {
+        user_id: string;
+        membership_id: string;
+        revision: number;
+        status: string;
+        joined_at: string;
+      }[];
+    for (const readable of [true, false]) {
+      const captured = people(
+        [
+          ['owner', 'active', 3],
+          ['member', 'active', 5],
+        ],
+        []
+      );
+      const later = people(
+        [
+          ['owner', 'active', 7],
+          ['member', 'active', 9],
+        ],
+        []
+      );
+      const before = identities(captured);
+      const current = identities(later);
+      expect(new Set([...before, ...current].map((row) => row.membership_id)).size).toBe(4);
+      if (scope === 'workspace') {
+        restore(captured, later, 'owner', readable ? [] : ['members and invitations']);
+      } else {
+        const snapshot = readable ? readWorkspaceMembershipForRestoreInTx(later.tx, 'ws') : null;
+        controlStoreFor(captured.sqlite).write((tx) => {
+          reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+            workspaceId: 'ws',
+            ownerUserId: 'owner',
+            capturedUsers: new Map([
+              ['owner', 'active'],
+              ['member', 'active'],
+            ]),
+            capturedServerPolicy: { schemaVersion: 1, statements: [] },
+            capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+            now: new Date(AT),
+          });
+        });
+        if (snapshot)
+          expect(readWorkspaceMembershipForRestoreInTx(later.tx, 'ws')).toEqual(snapshot);
+      }
+      const restored = identities(captured);
+      if (scope === 'deployment') {
+        expect(restored).toEqual(before);
+      } else {
+        expect(restored).toEqual(
+          before.map((row) => ({ ...row, membership_id: expect.stringMatching(/\S/) }))
+        );
+        expect(
+          new Set([...before, ...current, ...restored].map((row) => row.membership_id)).size
+        ).toBe(6);
+      }
+      expect(identities(later)).toEqual(current);
+    }
+  }
+);
+
+it('blocks Workspace restore when the current registry owner was removed or absent at capture without fabricating membership (A-IDN-22)', () => {
+  const backupRemovedOwner = people(
     [
       ['owner', 'removed', 3],
       ['member', 'active', 1],
-      ['removed', 'removed', 2],
     ],
-    [
-      ['open', 'pending', 1],
-      ['used', 'accepted', 2],
-    ]
+    [['open', 'pending', 1]]
   );
-  restore(backup, null);
+  expect(() => restore(backupRemovedOwner, null, 'owner')).toThrow(RestoreAuthorityBlockedError);
+  expect(backupRemovedOwner.members()).toEqual([
+    { id: 'member', status: 'active', revision: 1 },
+    { id: 'owner', status: 'removed', revision: 3 },
+  ]);
 
-  expect(backup.members()).toEqual([
-    { id: 'member', status: 'removed', revision: 2 },
-    { id: 'owner', status: 'active', revision: 4 },
-    { id: 'removed', status: 'removed', revision: 2 },
-  ]);
-  expect(backup.invitations()).toEqual([
-    { id: 'open', status: 'revoked', revision: 2 },
-    { id: 'used', status: 'accepted', revision: 2 },
-  ]);
+  const backupAbsentOwner = people([['member', 'active', 1]], []);
+  expect(() => restore(backupAbsentOwner, null, 'transferred-owner')).toThrow(
+    RestoreAuthorityBlockedError
+  );
 });
 
-it('gives access only to the owner when the live database opens but members are unreadable', () => {
-  // A-POL-26, A-POL-35
+it('succeeds when live memberships are unreadable as long as the current registry owner was active at capture', () => {
   const backup = people(
     [
       ['owner', 'active', 1],
@@ -164,39 +260,40 @@ it('gives access only to the owner when the live database opens but members are 
     ],
     [['open', 'pending', 1]]
   );
-  restore(backup, now, ['members and invitations']);
+  // The rows happen to match, but an unreadable family cannot prove continuity.
+  const stays = (db: People) =>
+    db.tx.all<{ user_id: string; membership_id: string }>(
+      'SELECT user_id, membership_id FROM workspace_members ORDER BY user_id'
+    );
+  const captured = stays(backup);
+  for (const row of captured)
+    now.sqlite
+      .prepare('UPDATE workspace_members SET membership_id = ? WHERE user_id = ?')
+      .run(row.membership_id, row.user_id);
+  expect(stays(now)).toEqual(captured);
+  restore(backup, now, 'owner', ['members and invitations']);
+  expect(new Set([...captured, ...stays(backup)].map((row) => row.membership_id)).size).toBe(4);
+  expect(stays(now)).toEqual(captured);
 
   expect(backup.members()).toEqual([
-    { id: 'member', status: 'removed', revision: 2 },
-    { id: 'owner', status: 'active', revision: 2 },
+    { id: 'member', status: 'active', revision: 1 },
+    { id: 'owner', status: 'active', revision: 1 },
   ]);
   expect(backup.invitations()).toEqual([{ id: 'open', status: 'revoked', revision: 2 }]);
 });
 
-it('carries the current membership and starts a new one even for an active owner when membership is lost', () => {
-  const backup = people([['owner', 'active', 1]], []);
-  const live = people([['owner', 'active', 1]], []);
-  const id = (db: People) =>
-    db.sqlite.prepare('SELECT membership_id FROM workspace_members').pluck().get();
-  expect(id(backup)).not.toEqual(id(live));
-  restore(backup, live);
-  expect(id(backup)).toEqual(id(live));
-  restore(backup, live, ['members and invitations']);
-  expect(id(backup)).not.toEqual(id(live));
-});
-
-it('whole-deployment restore carries the present membership_id for members active on both sides and rotates on removed owner return', () => {
+it('whole-deployment restore returns captured memberships without intersecting replaced rows, revokes pending invitations, and blocks absent owners', () => {
   const backup = people(
     [
-      ['owner', 'removed', 2],
-      ['member', 'active', 1],
+      ['owner', 'active', 2],
+      ['member-at-capture', 'active', 1],
     ],
-    []
+    [['pending-inv', 'pending', 1]]
   );
   const live = people(
     [
       ['owner', 'active', 3],
-      ['member', 'active', 4],
+      ['member-at-capture', 'removed', 4],
     ],
     []
   );
@@ -206,41 +303,82 @@ it('whole-deployment restore carries the present membership_id for members activ
       .pluck()
       .get(userId) as string;
 
-  const liveMemberId = memberIdOf(live, 'member');
-  const liveOwnerId = memberIdOf(live, 'owner');
-  expect(memberIdOf(backup, 'member')).not.toBe(liveMemberId);
-  expect(memberIdOf(backup, 'owner')).not.toBe(liveOwnerId);
-
+  const capturedMemberId = memberIdOf(backup, 'member-at-capture');
   const snapshot = readWorkspaceMembershipForRestoreInTx(live.tx, 'ws');
   const store = controlStoreFor(backup.sqlite);
   store.write((tx) => {
     reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-      mode: 'compare',
       workspaceId: 'ws',
-      replaced: snapshot,
-      presentOwnerUserId: 'owner',
-      activeUserIds: new Set(['owner', 'member']),
+      ownerUserId: 'owner',
+      capturedUsers: new Map([
+        ['owner', 'active'],
+        ['member-at-capture', 'active'],
+        ['for-pending-inv', 'active'],
+      ]),
+      capturedServerPolicy: { schemaVersion: 1, statements: [] },
+      capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
       now: new Date('2026-12-26T18:00:00.000Z'),
     });
   });
-
-  expect(memberIdOf(backup, 'member')).toBe(liveMemberId);
-  expect(memberIdOf(backup, 'owner')).toBe(liveOwnerId);
+  expect(readWorkspaceMembershipForRestoreInTx(live.tx, 'ws')).toEqual(snapshot);
+  // Captured active member survives without later-state intersection and keeps its captured membership_id.
+  expect(memberIdOf(backup, 'member-at-capture')).toBe(capturedMemberId);
   expect(backup.members()).toEqual([
-    { id: 'member', status: 'active', revision: 5 },
-    { id: 'owner', status: 'active', revision: 3 },
+    { id: 'member-at-capture', status: 'active', revision: 1 },
+    { id: 'owner', status: 'active', revision: 2 },
   ]);
+  expect(backup.invitations()).toEqual([{ id: 'pending-inv', status: 'revoked', revision: 2 }]);
 
   const backupRemovedOwner = people([['owner', 'removed', 2]], []);
-  const oldOwnerId = memberIdOf(backupRemovedOwner, 'owner');
-  controlStoreFor(backupRemovedOwner.sqlite).write((tx) => {
-    reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-      mode: 'deleted',
+  expect(() =>
+    controlStoreFor(backupRemovedOwner.sqlite).write((tx) => {
+      reconcileWorkspaceMembershipOnRestoreInTx(tx, {
+        workspaceId: 'ws',
+        ownerUserId: 'owner',
+        capturedUsers: new Map([['owner', 'active']]),
+        capturedServerPolicy: { schemaVersion: 1, statements: [] },
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
+        now: new Date('2026-12-26T18:00:00.000Z'),
+      });
+    })
+  ).toThrow(RestoreAuthorityBlockedError);
+
+  // Later deletion cannot strip captured memberships or revive invitation proofs.
+  const deletedWs = people(
+    [
+      ['owner', 'active', 1],
+      ['other', 'active', 1],
+    ],
+    [['inv-del', 'pending', 1]]
+  );
+  const otherId = memberIdOf(deletedWs, 'other');
+  const ownerId = memberIdOf(deletedWs, 'owner');
+  const restored = controlStoreFor(deletedWs.sqlite).write((tx) => {
+    return reconcileWorkspaceMembershipOnRestoreInTx(tx, {
       workspaceId: 'ws',
-      presentOwnerUserId: 'owner',
-      activeUserIds: new Set(['owner']),
+      ownerUserId: 'owner',
+      capturedUsers: new Map([
+        ['owner', 'active'],
+        ['other', 'active'],
+        ['for-inv-del', 'active'],
+      ]),
+      capturedServerPolicy: { schemaVersion: 1, statements: [] },
+      capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
       now: new Date('2026-12-26T18:00:00.000Z'),
     });
   });
-  expect(memberIdOf(backupRemovedOwner, 'owner')).not.toBe(oldOwnerId);
+  expect(restored).toEqual({ removedWorkspaceMembers: 0, revokedWorkspaceInvitations: 1 });
+  expect(memberIdOf(deletedWs, 'other')).toBe(otherId);
+  expect(memberIdOf(deletedWs, 'owner')).toBe(ownerId);
+  expect(deletedWs.members()).toEqual([
+    { id: 'other', status: 'active', revision: 1 },
+    { id: 'owner', status: 'active', revision: 1 },
+  ]);
+  expect(deletedWs.invitations()).toEqual([{ id: 'inv-del', status: 'revoked', revision: 2 }]);
+  expect(
+    deletedWs.sqlite
+      .prepare("SELECT code_digest FROM workspace_invitations WHERE invitation_id = 'inv-del'")
+      .pluck()
+      .get()
+  ).toBeNull();
 });

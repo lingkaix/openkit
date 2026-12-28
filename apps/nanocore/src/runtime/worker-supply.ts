@@ -1,9 +1,13 @@
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
+import {
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
+} from '@openkit/config-schema/action-declaration';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { readToolServersOffMain } from '../catalog/supply-storage.js';
+import { readServerCatalogOffMain, readToolServersOffMain } from '../catalog/connector-review.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import {
@@ -29,7 +33,9 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import type { VaultUnlockState } from '../vault/vault-unlock-state.js';
 import { type ImageEnvironment, resolveNativeEnvironment } from './native-environment.js';
+import { inspectGeneralConnectorGrant } from './team-tool-credentials.js';
 import { readTeamToolSupply } from './team-tools.js';
 import { type WorkerSandboxPolicy, workerSandboxPolicy } from './worker-sandbox-policy.js';
 import {
@@ -44,11 +50,92 @@ export interface WorkerSupply {
   readonly environment: ImageEnvironment;
   readonly skills: WorkerSkills;
   readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
+  /** Exact Server connector bindings enabled for Workers in this Workspace (`Design §11`). */
+  readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
   readonly secrets: WorkerSecretSupply;
   /** The secret files that the Host prepares when it makes the Sandbox. */
   readonly secretFiles: readonly WorkerCredentialFileBinding[];
   readonly policy: WorkerSandboxPolicy;
   readonly observability: AgentEnvironmentPackage['observability'];
+}
+
+/**
+ * Resolves the exact Server general connector pins authorized for Workers in `workspaceId`
+ * at Turn start (`Design §11`). Never widens to people-only connectors or unconfirmed entries.
+ */
+export async function readWorkerConnectorSupply(
+  dataRoot: string,
+  workspaceId: string,
+  selected: readonly string[],
+  vault: VaultUnlockState | undefined,
+  signal?: AbortSignal
+): Promise<NonNullable<AgentEnvironmentPackage['supply']['connectors']>> {
+  const selections = await checkWorkerConnectors(dataRoot, workspaceId, selected, vault, signal);
+  return selections.map(({ pin }) => {
+    if (!pin)
+      throw new OperationError(
+        'worker_connector_unavailable',
+        'The Agent cannot use its selected Server connectors. Ask an administrator to review the setup.',
+        409
+      );
+    return pin;
+  });
+}
+
+/** Administration sees which selected ID lacks a launch pin, never why a hidden target failed. */
+export async function checkWorkerConnectors(
+  dataRoot: string,
+  workspaceId: string,
+  selected: readonly string[],
+  vault: VaultUnlockState | undefined,
+  signal?: AbortSignal
+) {
+  if (!selected.length) return [];
+  const catalog = await readServerCatalogOffMain(dataRoot, CORE_CALLER, signal, {
+    confirmedTargetKinds: ['connector'],
+  });
+  const entries = catalog.connectors?.entries ?? [];
+  const versions = catalog.connectors?.versions ?? [];
+  async function resolvePin(id: string) {
+    if (selected.indexOf(id) !== selected.lastIndexOf(id)) return null;
+    const matching = entries.filter((entry) => entry.id === id);
+    const entry = matching[0];
+    if (matching.length !== 1 || !entry || entry.removed || !entry.currentDigest) return null;
+    const binding = entry.binding;
+    if (
+      !binding?.enabled ||
+      !isGeneralConnectorConnection(binding.connection) ||
+      !binding.connection.workspaceIds.includes(workspaceId)
+    )
+      return null;
+    const records = versions.filter(
+      (version) => version.entryId === id && version.digest === entry.currentDigest
+    );
+    const record = records[0];
+    if (records.length !== 1 || !record || !isGeneralConnectorDeclaration(record.declaration))
+      return null;
+    const grant = await inspectGeneralConnectorGrant(
+      dataRoot,
+      vault,
+      {
+        key: { scope: { kind: 'server' }, entryId: id },
+        version: entry.currentDigest,
+        connection: binding.connection,
+        authentication: record.declaration.authentication,
+      },
+      'workers'
+    );
+    if (!grant.usable) return null;
+    return {
+      scope: 'server' as const,
+      entryId: entry.id,
+      version: entry.currentDigest,
+      bindingRevision: binding.revision,
+    };
+  }
+  const selections = [];
+  for (const entryId of selected) selections.push({ entryId, pin: await resolvePin(entryId) });
+  return selections;
 }
 
 /**
@@ -61,6 +148,7 @@ export async function readWorkerSupply(
   owner: {
     readonly dataRoot: string;
     readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
+    readonly vault?: VaultUnlockState | undefined;
   },
   run: {
     readonly workspaceId: string;
@@ -91,9 +179,10 @@ export async function readWorkerSupply(
   const person = selectorForSchedulerAdmission(run.authority);
   const authors = policyAuthorFacts(owner, workspaceId);
   const goal = await getCoreStorageClient(dataRoot).read(
-    await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
     goalTaskOperations.ops.scope,
-    { workspaceId, threadId: turn.threadId, turnId: turn.id, caller: CORE_CALLER }
+    { workspaceId, threadId: turn.threadId, turnId: turn.id, caller: CORE_CALLER },
+    { signal }
   );
   const may = await withWorkerWorkspaceMembership(
     { dataRoot },
@@ -158,6 +247,13 @@ export async function readWorkerSupply(
 
   const selected = (manifest.mcp ?? []).map(({ id }) => id);
   const teamServers = await readTeamToolSupply(dataRoot, workspaceId, selected, signal);
+  const connectors = await readWorkerConnectorSupply(
+    dataRoot,
+    workspaceId,
+    manifest.connectors ?? [],
+    owner.vault,
+    signal
+  );
   const config = owner.runtimeConfig.current();
   const policy = workerSandboxPolicy(
     manifest,
@@ -190,6 +286,7 @@ export async function readWorkerSupply(
     environment,
     policy,
     teamServers,
+    ...(connectors.length > 0 ? { connectors } : {}),
     skills: await readWorkerSkills(
       dataRoot,
       { workspaceId, launchId, skillSelections: turn.skillSelections },

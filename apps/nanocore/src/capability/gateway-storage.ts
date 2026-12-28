@@ -1,6 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { TimelineRunEntry } from '@openkit/app-api-schemas';
-import { CatalogScopeSchema } from '@openkit/config-schema/action-declaration';
+import {
+  ActionIdSchema,
+  CatalogScopeSchema,
+  ConnectorDigestSchema,
+  ConnectorIdSchema,
+} from '@openkit/config-schema/action-declaration';
 import {
   WorkspaceMcpServerIdSchema,
   WorkspaceMcpToolNameSchema,
@@ -33,6 +38,11 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import { MAX_WORKER_RAW_OUTPUT_BYTES } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import {
+  ACTION_APPROVAL_NAMESPACES,
+  actionApprovalIds,
+  externalWriteOwner,
+} from '../history/action-request.js';
 import { putItems } from '../history/history-items.js';
 import { readThreadRow, readTurnRow } from '../history/history-records.js';
 import { retainedItemState } from '../history/retained-work-items-v1.js';
@@ -81,22 +91,44 @@ export const ACTION_RECEIPT_EXTENSION_KEY = 'openkit.action/receipt' as const;
 /** Maximum UTF-8 serialized bytes kept for an external MCP Action write result inside the receipt. */
 export const ACTION_RECEIPT_RESULT_MAX_BYTES = 16 * 1024;
 
-/** Exact MCP Action target key recorded in a unified write receipt. */
-export const ActionReceiptTargetKeySchema = z.strictObject({
-  origin: z.literal('mcp'),
-  scope: CatalogScopeSchema,
-  serverId: WorkspaceMcpServerIdSchema,
-  toolName: WorkspaceMcpToolNameSchema,
-});
+/** Pins belong in the closed target so readers that cannot check them refuse the target. */
+const receiptPins = {
+  version: ConnectorDigestSchema.optional(),
+  bindingRevision: z.int().nonnegative().optional(),
+};
+export const ActionReceiptTargetKeySchema = z.discriminatedUnion('origin', [
+  z.strictObject({
+    ...receiptPins,
+    origin: z.literal('mcp'),
+    scope: CatalogScopeSchema,
+    serverId: WorkspaceMcpServerIdSchema,
+    toolName: WorkspaceMcpToolNameSchema,
+  }),
+  z.strictObject({
+    ...receiptPins,
+    origin: z.literal('connector'),
+    scope: CatalogScopeSchema,
+    entryId: ConnectorIdSchema,
+    actionId: ActionIdSchema,
+  }),
+]);
 
 function checkActionReceiptResultInvariants(
   receipt: {
+    targetKey: z.infer<typeof ActionReceiptTargetKeySchema>;
     readonly result?: unknown;
     readonly resultOmitted?: true | undefined;
     readonly resultOmittedReason?: 'result_too_large' | undefined;
   },
   context: z.RefinementCtx
 ): void {
+  if (
+    (receipt.targetKey.version === undefined) !==
+      (receipt.targetKey.bindingRevision === undefined) ||
+    (receipt.targetKey.origin === 'connector' && receipt.targetKey.version === undefined)
+  ) {
+    context.addIssue({ code: 'custom', message: 'Incomplete external Action binding evidence.' });
+  }
   if (receipt.result !== undefined && receipt.resultOmitted) {
     context.addIssue({
       code: 'custom',
@@ -123,6 +155,11 @@ export const ActionReceiptExtensionSchema = z
   })
   .superRefine((receipt, context) => {
     checkActionReceiptResultInvariants(receipt, context);
+    if (receipt.targetKey.version === undefined && receipt.targetKey.origin === 'mcp')
+      context.addIssue({
+        code: 'custom',
+        message: 'New MCP Action receipts require binding evidence.',
+      });
     if (
       receipt.result !== undefined &&
       Buffer.byteLength(JSON.stringify(receipt.result), 'utf8') > ACTION_RECEIPT_RESULT_MAX_BYTES
@@ -141,6 +178,9 @@ const ActionReceiptExtensionReaderSchema = z
     actorRef: ActorRefSchema,
     argumentsDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     targetKey: ActionReceiptTargetKeySchema,
+    // Do not strip an unsupported authority-bearing layout into a pinless legacy record.
+    version: z.never().optional(),
+    bindingRevision: z.never().optional(),
     result: z.json().optional(),
     resultOmitted: z.literal(true).optional(),
     resultOmittedReason: z.literal('result_too_large').optional(),
@@ -301,7 +341,14 @@ export type CapabilityAdmissionProofRead =
   | {
       readonly kind: 'baseline';
       readonly callId: string;
+      readonly family: CapabilityCallFamily;
+      readonly operation: string;
+      readonly capabilityId: string;
+      readonly providerRef: string | null;
+      readonly serviceRef: string | null;
+      readonly status: string;
       readonly policySnapshotId: string;
+      readonly enforcementPoint: string | null;
       readonly auditEventId: string;
       readonly actor: AuditEvent['actor'];
       readonly delegatedBy?: AuditEvent['delegatedBy'];
@@ -311,6 +358,12 @@ export type CapabilityAdmissionProofRead =
   | {
       readonly kind: 'decision';
       readonly callId: string;
+      readonly family: CapabilityCallFamily;
+      readonly operation: string;
+      readonly capabilityId: string;
+      readonly providerRef: string | null;
+      readonly serviceRef: string | null;
+      readonly status: string;
       readonly admissionDecisionId: string;
       readonly decisionPresent: boolean;
       readonly decisionResult: string | null;
@@ -326,6 +379,15 @@ export type CapabilityAdmissionProofRead =
       readonly reason: 'call-not-found' | 'conflicting-proof' | 'no-proof' | 'missing-admit-audit';
     };
 
+const ADMISSION_PROOF_EXTENSION_KEY = 'openkit.admission/proof' as const;
+
+const AdmissionProofExtensionSchema = z
+  .object({
+    policySnapshotId: z.string().min(1),
+    enforcementPoint: z.string().min(1),
+  })
+  .strict();
+
 function hasCapabilityAdmissionProofColumnsInTx(tx: StorageReadTx): boolean {
   const row = tx.get<{ readonly count: number }>(
     `SELECT count(*) AS count FROM pragma_table_info('capability_calls')
@@ -334,9 +396,18 @@ function hasCapabilityAdmissionProofColumnsInTx(tx: StorageReadTx): boolean {
   return row?.count === 2;
 }
 
+/** Returns true when `call_route_entries` table exists in this database. */
+export function hasCallRouteEntriesTableInTx(tx: StorageReadTx): boolean {
+  return (
+    tx.get(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'call_route_entries'`) !==
+    undefined
+  );
+}
+
 /** Storage/export-only validation preserves other canonical namespaces; live projections strip them. */
 export const CanonicalCapabilityCallExtensionsSchema = CapabilityCallExtensionsSchema.extend({
   'openkit.worker/rawOutput': WorkerRawOutputStateSchema.optional(),
+  [ADMISSION_PROOF_EXTENSION_KEY]: AdmissionProofExtensionSchema.optional(),
 }).catchall(z.unknown());
 
 /** Exportable capability call ledger record. */
@@ -544,15 +615,38 @@ const ScopeTargetSchema = z
   })
   .strict();
 
+const CapabilityCallAdmissionProofSchema = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('baseline'),
+      policySnapshotId: z.string().min(1),
+      enforcementPoint: z.string().min(1),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('decision'),
+      admissionDecisionId: z.string().min(1),
+    })
+    .strict(),
+]);
+
 const CallStartInputSchema = ScopeTargetSchema.extend({
   callId: z.string().min(1).optional(),
   context: CallContextInputSchema,
   decision: PreparedControlPermissionDecisionSchema.optional(),
+  admissionProof: CapabilityCallAdmissionProofSchema.optional(),
   auditLineage: AuditLineageSchema.optional(),
   systemPromptDigest: z.string().min(1).optional(),
   initializeRaw: z.boolean().optional(),
+  actionApprovalId: z.string().min(1).optional(),
+  actionSummary: z.string().min(1).max(2048).optional(),
   actionReceipt: ActionReceiptExtensionSchema.optional(),
   now: z.string().min(1).optional(),
+}).strict();
+
+const AdmissionProofReadInputSchema = ScopeTargetSchema.extend({
+  callId: z.string().min(1),
 }).strict();
 
 const CallFinishInputSchema = ScopeTargetSchema.extend({
@@ -1060,9 +1154,9 @@ export function readCapabilityAdmissionAttributionInTx(
 /**
  * Reads the exact admission proof branch for one capability call (`readAdmission`, S3 §§4.4, 5.1).
  *
- * Distinguishes direct baseline snapshot proof (`policy_snapshot_id`) from a linked governed
- * decision (`admission_decision_id` / `capability.admit.permission_decision_id`), reports missing
- * links as missing without inventing a decision, and never depends on OTel telemetry.
+ * Distinguishes direct baseline snapshot proof (`policy_snapshot_id` / `openkit.admission/proof`)
+ * from a linked governed decision (`admission_decision_id` / `capability.admit.permission_decision_id`),
+ * reports missing links as missing without inventing a decision, and never depends on OTel telemetry.
  */
 export function readCapabilityAdmissionProofInTx(
   tx: StorageReadTx,
@@ -1077,21 +1171,52 @@ export function readCapabilityAdmissionProofInTx(
     callId
   );
   const admitEvent = auditRow ? readAuditEventRowV1(auditRow) : undefined;
-  const policySnapshotId = call.policy_snapshot_id ?? null;
+  let extensionProof: z.infer<typeof AdmissionProofExtensionSchema> | undefined;
+  if (call.extensions_json) {
+    try {
+      const parsed = CanonicalCapabilityCallExtensionsSchema.safeParse(
+        JSON.parse(call.extensions_json)
+      );
+      if (parsed.success) {
+        extensionProof = parsed.data[ADMISSION_PROOF_EXTENSION_KEY];
+      }
+    } catch {
+      // Malformed extensions are caught by row validation; never invent a proof here.
+    }
+  }
+  const colSnapshotId = call.policy_snapshot_id ?? null;
+  if (
+    colSnapshotId !== null &&
+    extensionProof !== undefined &&
+    colSnapshotId !== extensionProof.policySnapshotId
+  ) {
+    return { kind: 'missing', callId, reason: 'conflicting-proof' };
+  }
+  const policySnapshotId = colSnapshotId ?? extensionProof?.policySnapshotId ?? null;
   const admissionDecisionId =
     call.admission_decision_id ?? admitEvent?.permissionDecisionId ?? null;
 
   if (policySnapshotId !== null && admissionDecisionId !== null) {
     return { kind: 'missing', callId, reason: 'conflicting-proof' };
   }
+  const callMeta = {
+    callId,
+    family: call.family as CapabilityCallFamily,
+    operation: call.operation,
+    capabilityId: call.capability_id,
+    providerRef: call.provider_ref,
+    serviceRef: call.service_ref,
+    status: call.status,
+  };
   if (policySnapshotId !== null) {
     if (!admitEvent || !admitEvent.actor) {
       return { kind: 'missing', callId, reason: 'missing-admit-audit' };
     }
     return {
       kind: 'baseline',
-      callId,
+      ...callMeta,
       policySnapshotId,
+      enforcementPoint: extensionProof?.enforcementPoint ?? null,
       auditEventId: admitEvent.id,
       actor: admitEvent.actor,
       ...(admitEvent.delegatedBy ? { delegatedBy: admitEvent.delegatedBy } : {}),
@@ -1106,7 +1231,7 @@ export function readCapabilityAdmissionProofInTx(
     );
     return {
       kind: 'decision',
-      callId,
+      ...callMeta,
       admissionDecisionId,
       decisionPresent: decisionRow !== undefined,
       decisionResult: decisionRow?.result ?? null,
@@ -1184,6 +1309,16 @@ export function restoreGatewayHistoryInTx(copyTx: StorageWriteTx, replacedTx: St
   }
 }
 
+/** A descriptive observation is not part of replay proof. Unverified roots cannot attest its origin. */
+export function storedActionReceipt(row: CapabilityCallRow) {
+  const extensions = CanonicalCapabilityCallExtensionsSchema.parse(
+    JSON.parse(row.extensions_json ?? '{}')
+  );
+  const raw = extensions[ACTION_RECEIPT_EXTENSION_KEY];
+  const receipt = validateActionReceiptExtension(raw, 'read');
+  return { receipt, unverifiedObservation: Object.hasOwn(raw as object, 'destinationObservation') };
+}
+
 /** Removes any external MCP Action write result from an extensions object without failing on a damaged receipt. */
 export function stripActionReceiptResultFromExtensions(
   extensions: z.infer<typeof CanonicalCapabilityCallExtensionsSchema> | undefined
@@ -1195,8 +1330,9 @@ export function stripActionReceiptResultFromExtensions(
     return withoutDamagedReceipt;
   }
   const record = receipt as Record<string, unknown>;
-  if (!Object.hasOwn(record, 'result')) return extensions;
-  const { result: _omitted, ...sanitizedReceipt } = record;
+  if (!Object.hasOwn(record, 'result') && !Object.hasOwn(record, 'destinationObservation'))
+    return extensions;
+  const { result: _omitted, destinationObservation: _unverified, ...sanitizedReceipt } = record;
   return { ...extensions, [ACTION_RECEIPT_EXTENSION_KEY]: sanitizedReceipt };
 }
 
@@ -1307,7 +1443,7 @@ function capabilityAuditSeverity(
   return status === 'failed' || status === 'timed-out' ? 'error' : 'warning';
 }
 
-function capabilityAuditOutcome(
+export function capabilityAuditOutcome(
   status: z.infer<typeof TerminalStatusSchema>
 ): 'succeeded' | 'denied' | 'unknown' | 'failed' | 'cancelled' {
   if (status === 'succeeded' || status === 'denied' || status === 'unknown') return status;
@@ -1378,6 +1514,8 @@ export function startCapabilityCallInTx(
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
     readonly actionReceipt?: ActionReceiptExtension | undefined;
+    readonly actionApprovalId?: string | undefined;
+    readonly actionSummary?: string | undefined;
     readonly now?: string | undefined;
   }
 ): StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> {
@@ -1477,17 +1615,48 @@ export function startCapabilityCallInTx(
       : {}),
   });
 
+  if (input.actionReceipt) {
+    const { requestId } = protocolCall;
+    if (
+      !workspaceId ||
+      !requestId ||
+      context.operation !== 'action.call' ||
+      context.family !== 'mcp'
+    )
+      refuse('invalid_request', 'external-write-key');
+    const { gates, call } = externalWriteOwner(tx, workspaceId, requestId);
+    if (gates.length > 1 || call?.status === 'unknown')
+      refuse('recovery_required', 'uncertain-external-write');
+    const gate = gates[0];
+    if (!call && (gate || input.actionApprovalId)) {
+      const appId = ACTION_APPROVAL_NAMESPACES[input.actionReceipt.targetKey.origin];
+      if (
+        !gate ||
+        gate.request_id !== input.actionApprovalId ||
+        gate.claim !== 'claimed' ||
+        gate.resolution !== 'granted' ||
+        gate.request_id !== actionApprovalIds({ workspaceId, requestId, appId }).approvalId
+      )
+        refuse('idempotency_key_conflict', 'external-write-gate');
+    }
+  }
+  const initialExtensionsObj: Record<string, unknown> = {};
+  if (input.actionReceipt !== undefined) {
+    initialExtensionsObj[ACTION_RECEIPT_EXTENSION_KEY] = validateActionReceiptExtension(
+      input.actionReceipt,
+      'write'
+    );
+  }
+  if (input.admissionProof?.kind === 'baseline') {
+    initialExtensionsObj[ADMISSION_PROOF_EXTENSION_KEY] = AdmissionProofExtensionSchema.parse({
+      policySnapshotId: input.admissionProof.policySnapshotId,
+      enforcementPoint: input.admissionProof.enforcementPoint,
+    });
+  }
   const initialExtensionsJson =
-    input.actionReceipt === undefined
+    Object.keys(initialExtensionsObj).length === 0
       ? null
-      : JSON.stringify(
-          CanonicalCapabilityCallExtensionsSchema.parse({
-            [ACTION_RECEIPT_EXTENSION_KEY]: validateActionReceiptExtension(
-              input.actionReceipt,
-              'write'
-            ),
-          })
-        );
+      : JSON.stringify(CanonicalCapabilityCallExtensionsSchema.parse(initialExtensionsObj));
 
   const hasProofColumns = hasCapabilityAdmissionProofColumnsInTx(tx);
   const insertion = hasProofColumns
@@ -1649,7 +1818,7 @@ export function startCapabilityCallInTx(
         protocolCall.requestId ??
         (input.auditLineage ? RequestIdSchema.parse(input.auditLineage.commandRequestId) : null),
       resource: `capability:${protocolCall.capabilityId}`,
-      summary: 'Capability call admitted; effect outcome is not yet known.',
+      summary: input.actionSummary ?? 'Capability call admitted; effect outcome is not yet known.',
       threadId: protocolCall.threadId,
       turnId: protocolCall.turnId,
       workspaceId: scope === 'workspace' ? workspaceId : null,
@@ -1998,6 +2167,21 @@ export function finishCapabilityCallInTx(
   if (call.completed_at) {
     return;
   }
+  if (call.family === 'mcp' && call.operation === 'action.call' && input.status === 'succeeded') {
+    const settled = input.actionReceipt;
+    if (!settled || (settled.result === undefined && !settled.resultOmitted))
+      refuse('recovery_required', 'missing-action-result');
+    const initial = validateActionReceiptExtension(
+      JSON.parse(call.extensions_json ?? '{}')[ACTION_RECEIPT_EXTENSION_KEY],
+      'read'
+    );
+    if (
+      initial.argumentsDigest !== settled.argumentsDigest ||
+      !isDeepStrictEqual(initial.targetKey, settled.targetKey) ||
+      !isDeepStrictEqual(initial.actorRef, settled.actorRef)
+    )
+      refuse('recovery_required', 'contradictory-action-result');
+  }
   if (input.clearItem) {
     clearCapabilityCallItemInTx(tx, input.callId);
   }
@@ -2156,11 +2340,39 @@ export function writeGatewayRouteLineageInTx(
   }
   lineage.entries[index] = GatewayRouteLineageEntrySchema.parse(input.entry);
   extensions['openkit.gateway/routeLineage'] = lineage;
+  const selectedProvider =
+    input.entry.kind === 'attempt' && input.entry.providerProfileId
+      ? input.entry.providerProfileId
+      : row.provider_ref;
   tx.run(
-    'UPDATE capability_calls SET extensions_json = ? WHERE call_id = ?',
+    'UPDATE capability_calls SET extensions_json = ?, provider_ref = ? WHERE call_id = ?',
     JSON.stringify(extensions),
+    selectedProvider,
     input.callId
   );
+  if (hasCallRouteEntriesTableInTx(tx)) {
+    const routeEntry = lineage.entries[index]!;
+    const outcome =
+      routeEntry.kind === 'attempt'
+        ? (routeEntry.failureKind ?? 'succeeded')
+        : (routeEntry.unavailableReason ?? routeEntry.failureKind ?? null);
+    const sourceRef = routeEntry.providerProfileId ?? null;
+    tx.run(
+      `INSERT INTO call_route_entries (call_id, ordinal, kind, route_member_id, outcome, source_ref)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(call_id, ordinal) DO UPDATE SET
+         kind = excluded.kind,
+         route_member_id = excluded.route_member_id,
+         outcome = excluded.outcome,
+         source_ref = excluded.source_ref`,
+      input.callId,
+      index,
+      routeEntry.kind,
+      routeEntry.routeMemberId,
+      outcome,
+      sourceRef
+    );
+  }
   return index;
 }
 
@@ -3194,11 +3406,14 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
         ...(payload.callId !== undefined ? { callId: payload.callId } : {}),
         context: payload.context as GatewayCallContext | ServerGatewayCallContext,
         ...(payload.decision !== undefined ? { decision: payload.decision } : {}),
+        ...(payload.admissionProof !== undefined ? { admissionProof: payload.admissionProof } : {}),
         ...(payload.auditLineage !== undefined ? { auditLineage: payload.auditLineage } : {}),
         ...(payload.systemPromptDigest !== undefined
           ? { systemPromptDigest: payload.systemPromptDigest }
           : {}),
         ...(payload.initializeRaw !== undefined ? { initializeRaw: payload.initializeRaw } : {}),
+        ...(payload.actionApprovalId ? { actionApprovalId: payload.actionApprovalId } : {}),
+        ...(payload.actionSummary ? { actionSummary: payload.actionSummary } : {}),
         ...(payload.actionReceipt !== undefined ? { actionReceipt: payload.actionReceipt } : {}),
         ...(payload.now !== undefined ? { now: payload.now } : {}),
       }),
@@ -3244,6 +3459,23 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
           : targetCall.workspace_id !== null)
       ) {
         refuse('capability_call_not_found', 'finish-call-missing');
+      }
+      if (targetCall.completed_at !== null) {
+        // Only a fresh Action finish may authorize disclosure of its local reply.
+        // Equal receipts do not identify the winner, especially for omitted results.
+        if (
+          targetCall.family === 'mcp' &&
+          targetCall.operation === 'action.call' &&
+          payload.status === 'succeeded' &&
+          payload.actionReceipt !== undefined
+        )
+          refuse(
+            'recovery_required',
+            payload.actionReceipt.targetKey.origin === 'connector'
+              ? 'connector-write-already-finished'
+              : 'mcp-write-already-finished'
+          );
+        return;
       }
       if (payload.schemaSnapshotId !== undefined)
         stampCapabilityCallSchemaSnapshotInTx(ctx.tx, payload.callId, payload.schemaSnapshotId);
@@ -3308,13 +3540,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
       let receipt: ActionReceiptExtension;
       try {
-        if (row.extensions_json === null) throw new Error('Missing action receipt extensions.');
-        const extensions = CanonicalCapabilityCallExtensionsSchema.parse(
-          JSON.parse(row.extensions_json)
-        );
-        const parsedReceipt = extensions[ACTION_RECEIPT_EXTENSION_KEY];
-        if (!parsedReceipt) throw new Error('Missing openkit.action/receipt.');
-        receipt = validateActionReceiptExtension(parsedReceipt, 'read');
+        receipt = storedActionReceipt(row).receipt;
       } catch (cause) {
         refuse('recovery_required', 'damaged-action-receipt', 'execute', cause);
       }
@@ -4158,6 +4384,51 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       return (turn.stored.reasoningEffort ?? null) as ReasoningEffort | null;
     },
   },
+
+  capabilityAdmissionProofRead: {
+    kind: 'read',
+    op: 'gateway.capability-call.admission-proof.read',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof AdmissionProofReadInputSchema> =>
+      AdmissionProofReadInputSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof AdmissionProofReadInputSchema>) => scopeDbKey(payload),
+    authorize: (
+      ctx: StorageReadContext,
+      payload: z.infer<typeof AdmissionProofReadInputSchema>
+    ) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => value as CapabilityAdmissionProofRead,
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof AdmissionProofReadInputSchema>) =>
+      readCapabilityAdmissionProofInTx(ctx.tx, payload.callId),
+  },
+
+  capabilityAdmissionProofList: {
+    kind: 'read',
+    op: 'gateway.capability-call.admission-proof.list',
+    families: ['core', 'workspace'],
+    validateInput: (payload: unknown): z.infer<typeof ScopeTargetSchema> =>
+      ScopeTargetSchema.parse(payload),
+    bindSubject: (payload: z.infer<typeof ScopeTargetSchema>) => scopeDbKey(payload),
+    authorize: (ctx: StorageReadContext, payload: z.infer<typeof ScopeTargetSchema>) => {
+      assertScopeMatch(ctx, payload);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => value as readonly CapabilityAdmissionProofRead[],
+    handler: (ctx: StorageReadContext, payload: z.infer<typeof ScopeTargetSchema>) => {
+      const rows =
+        payload.scope === 'workspace'
+          ? ctx.tx.all<{ readonly callId: string }>(
+              'SELECT call_id AS callId FROM capability_calls WHERE workspace_id = ? ORDER BY started_at ASC, call_id ASC',
+              payload.workspaceId!
+            )
+          : ctx.tx.all<{ readonly callId: string }>(
+              'SELECT call_id AS callId FROM capability_calls WHERE workspace_id IS NULL ORDER BY started_at ASC, call_id ASC'
+            );
+      return rows.map(({ callId }) => readCapabilityAdmissionProofInTx(ctx.tx, callId));
+    },
+  },
 });
 
 const gatewayOps = gatewayStorageOperations.ops;
@@ -4169,6 +4440,38 @@ async function resolveOwnerTarget(
   return owner.scope === 'workspace'
     ? workspaceTarget(owner.dataRoot, owner.workspaceId, { access })
     : coreTarget(owner.dataRoot);
+}
+
+/** Off-Main reader for one capability call's admission proof branch (S3 §§4.4, 5.1). */
+export async function readCapabilityAdmissionProofOffMain(
+  owner: CapabilityLedgerOwner,
+  callId: string
+): Promise<CapabilityAdmissionProofRead> {
+  const target = await resolveOwnerTarget(owner, 'read');
+  return getCoreStorageClient(owner.dataRoot).read(
+    target,
+    gatewayOps.capabilityAdmissionProofRead,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+      callId,
+    }
+  );
+}
+
+/** Off-Main reader listing every capability call's admission proof in deterministic start order (S3 §§4.4, 5.2). */
+export async function listCapabilityAdmissionProofsOffMain(
+  owner: CapabilityLedgerOwner
+): Promise<readonly CapabilityAdmissionProofRead[]> {
+  const target = await resolveOwnerTarget(owner, 'read');
+  return getCoreStorageClient(owner.dataRoot).read(
+    target,
+    gatewayOps.capabilityAdmissionProofList,
+    {
+      scope: owner.scope,
+      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
+    }
+  );
 }
 
 /** Off-Main wrapper for starting one capability call. */
@@ -4185,6 +4488,8 @@ export async function startCapabilityCallOffMain(
     readonly systemPromptDigest?: string | undefined;
     readonly initializeRaw?: boolean | undefined;
     readonly actionReceipt?: ActionReceiptExtension | undefined;
+    readonly actionApprovalId?: string | undefined;
+    readonly actionSummary?: string | undefined;
     readonly now?: string | undefined;
   }
 ): Promise<StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext>> {
@@ -4199,11 +4504,14 @@ export async function startCapabilityCallOffMain(
         callId: input.callId ?? allocateEntityId('cap'),
         context: input.context as z.infer<typeof CallContextInputSchema>,
         ...(input.decision !== undefined ? { decision: input.decision } : {}),
+        ...(input.admissionProof !== undefined ? { admissionProof: input.admissionProof } : {}),
         ...(input.auditLineage !== undefined ? { auditLineage: input.auditLineage } : {}),
         ...(input.systemPromptDigest !== undefined
           ? { systemPromptDigest: input.systemPromptDigest }
           : {}),
         ...(input.initializeRaw !== undefined ? { initializeRaw: input.initializeRaw } : {}),
+        ...(input.actionApprovalId ? { actionApprovalId: input.actionApprovalId } : {}),
+        ...(input.actionSummary ? { actionSummary: input.actionSummary } : {}),
         ...(input.actionReceipt !== undefined ? { actionReceipt: input.actionReceipt } : {}),
         ...(input.now !== undefined ? { now: input.now } : {}),
       }

@@ -15,6 +15,7 @@ import {
   type ReasoningEffort,
   ReasoningEffortSchema,
 } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { Context, Hono } from 'hono';
 import { z } from 'zod';
@@ -29,6 +30,7 @@ import {
   writeCapabilityCallCacheOffMain,
 } from '../capability/gateway-storage.js';
 import {
+  type CapabilityCallAdmissionProof,
   type CapabilityLedgerOwner,
   finishCapabilityCall,
   type GatewayCallLedgerBinding,
@@ -60,6 +62,7 @@ import {
   isPublicGatewayUserAuthorized,
 } from '../policy/operation-authorizer.js';
 import { recordGatewayPolicyDecision } from '../policy/permission-decisions.js';
+import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
   type SchedulerAdmissionAuthorityRecord,
@@ -246,6 +249,8 @@ async function startPublicLlmGatewayCall(input: {
   assertAuthority: () => void | Promise<void>;
   /** Gateway endpoint family. */
   endpoint: 'chat_completions' | 'responses';
+  /** S3 §4.4 XOR baseline admission proof when admitted without a governed PermissionDecision. */
+  admissionProof?: CapabilityCallAdmissionProof | undefined;
   /** OpenAI-compatible request metadata. */
   metadata: unknown;
   /** Pre-adapter Chat Completions or Responses request. */
@@ -313,7 +318,7 @@ async function startPublicLlmGatewayCallOnOwner(
   workspaceDb: Extract<CapabilityLedgerOwner, { readonly scope: 'workspace' }>,
   input: Pick<
     Parameters<typeof startPublicLlmGatewayCall>[0],
-    'authorityActor' | 'authentication' | 'endpoint' | 'request'
+    'authorityActor' | 'authentication' | 'endpoint' | 'admissionProof' | 'request'
   > & {
     readonly lineage: NonNullable<ReturnType<typeof readPublicLlmGatewayLineage>>;
   }
@@ -349,6 +354,7 @@ async function startPublicLlmGatewayCallOnOwner(
     family: 'llm',
     workspaceDb,
     workspaceId: workspaceDb.workspaceId,
+    ...(input.admissionProof !== undefined ? { admissionProof: input.admissionProof } : {}),
     freshSystemPromptDigest: systemPromptDigest,
     singleUseRequestId: true,
   });
@@ -4407,6 +4413,13 @@ export function registerLlmGatewayRoutes({
           logicalModelId: logicalModel.id,
           assertAuthority,
           endpoint: 'chat_completions',
+          admissionProof: {
+            kind: 'baseline',
+            policySnapshotId: policyDigest(
+              runtimeConfig().openKitConfig.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
+            ),
+            enforcementPoint: 'llm.gateway.chat_completions',
+          },
           metadata,
           request,
         });
@@ -4661,6 +4674,13 @@ export function registerLlmGatewayRoutes({
           logicalModelId: logicalModel.id,
           assertAuthority,
           endpoint: 'responses',
+          admissionProof: {
+            kind: 'baseline',
+            policySnapshotId: policyDigest(
+              runtimeConfig().openKitConfig.policy?.mediation ?? EMPTY_POLICY_DOCUMENT
+            ),
+            enforcementPoint: 'llm.gateway.responses',
+          },
           metadata,
           request,
         });

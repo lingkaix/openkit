@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -13,6 +14,7 @@ import { recordUnavailableWorkerFiles } from '../files/workspace-snapshot-chain.
 import { recordWorkspaceSyncReview } from '../files/workspace-stage-review-records.js';
 import { executionCaptureKey } from '../runtime/execution-turn-storage-ops.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -1772,7 +1774,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const restored = ok(
       await core.call(
         'workspace.backup-restore',
-        { workspaceId, backupId, acknowledgeLostSafety: true },
+        await reviewedRestore(core, workspaceId, backupId, administrator.session),
         administrator.session
       )
     );

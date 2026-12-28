@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { type Channel, ChannelSchema } from './records.js';
+import { type ProgramChannel as Channel, OutsideSchema } from './records.js';
 
-type Outside = NonNullable<Channel['outside']>;
+type Outside = NonNullable<Channel['ends'][0]['outside']>;
 
 export function isLinkCode(text: string) {
   return /^okc_[\w-]{22}$/u.test(text);
@@ -34,7 +34,7 @@ export class Confirmations {
       channel: channel.id,
       binding: channel.binding,
       owner: channel.owner,
-      connection: channel.connection,
+      connection: channel.ends[0].connection,
       code: `okc_${randomBytes(16).toString('base64url')}`,
       expires: now + 600_000,
       direction: destination === undefined ? 'incoming' : 'outgoing',
@@ -57,7 +57,7 @@ export class Confirmations {
       )
         continue;
       // Only a pair that can become the stored end may occupy the first sender's place.
-      const candidate = ChannelSchema.shape.outside.unwrap().safeParse(outside);
+      const candidate = OutsideSchema.safeParse(outside);
       if (!candidate.success) return false;
       proof.outside = candidate.data;
       return true;
@@ -73,7 +73,7 @@ export class Confirmations {
       channel.state === 'waiting' &&
       proof.binding === channel.binding &&
       proof.owner === channel.owner &&
-      proof.connection === channel.connection
+      proof.connection === channel.ends[0].connection
     )
       return proof;
     return undefined;

@@ -78,6 +78,20 @@
       "when": 1798410001000,
       "tag": "0010_rename_last_used_entry",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798410002000,
+      "tag": "0011_vault_creation_request",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798410003000,
+      "tag": "0012_vault_server_rotations",
+      "breakpoints": true
     }
   ]
 }

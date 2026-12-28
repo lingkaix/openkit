@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { ActionLink } from '@openkit/app-api-schemas';
 import {
   AuditAuthenticationSchema,
   type AuditEvent,
@@ -19,6 +20,7 @@ import { OperationError } from './operation-error-core.js';
 import { readAuditEventRowV1 } from './policy/retained-records-v1.js';
 import { ControlStoreWorkerError } from './storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from './storage/core-write-entry.js';
+import type { StorageReadOperationToken } from './storage/core-write-operation-table.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
@@ -324,6 +326,7 @@ export interface AuditPageRequest {
 }
 
 export interface AuditPage {
+  readonly actionLinks?: readonly ActionLink[];
   readonly events: readonly KernelAuditEvent[];
   readonly more: boolean;
 }
@@ -335,7 +338,7 @@ const AUDIT_PAGE_STEP = 200;
  * Reads one page. An event of a Thread that the caller may not see, or whose Thread cannot be
  * read, is left out. `threads` is the Workspace database when the page is the server database.
  */
-function readPage(
+export function readPage(
   tx: StorageReadTx,
   payload: AuditPagePayload,
   threads: StorageReadTx = tx
@@ -382,6 +385,11 @@ function readPage(
     if (!last || rows.length < AUDIT_PAGE_STEP) return { events, more: false };
     after = { createdAt: last.created_at, id: last.audit_event_id };
   }
+}
+
+export interface WorkspaceAuditPageRequest extends AuditPageRequest {
+  readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
+  readonly caller: StorageCaller;
 }
 
 interface AuditPagePayload extends AuditPageRequest {
@@ -873,7 +881,15 @@ function mergeAuditPages(left: AuditPage, right: AuditPage, limit: number): Audi
       return true;
     });
   const events = merged.slice(0, limit);
-  return { events, more: left.more || right.more || merged.length > events.length };
+  const serverIds = new Set(right.events.map((event) => event.id));
+  const retained = new Set(events.map((event) => event.id).filter((id) => !serverIds.has(id)));
+  return {
+    events,
+    more: left.more || right.more || merged.length > events.length,
+    ...(left.actionLinks
+      ? { actionLinks: left.actionLinks.filter((link) => retained.has(link.eventId)) }
+      : {}),
+  };
 }
 
 /**
@@ -884,7 +900,14 @@ export async function readAuditPage(
   dataRoot: string,
   workspaceId: string | null,
   caller: StorageCaller,
-  request: AuditPageRequest
+  request: AuditPageRequest,
+  workspacePage: StorageReadOperationToken<
+    string,
+    'History',
+    'workspace',
+    WorkspaceAuditPageRequest,
+    AuditPage
+  >
 ): Promise<AuditPage> {
   const client = getCoreStorageClient(dataRoot);
   if (workspaceId === null) {
@@ -910,10 +933,9 @@ export async function readAuditPage(
     return mergeAuditPages(corePage, skPage, request.limit ?? Number.POSITIVE_INFINITY);
   }
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-  const workspace = await client.read(target, auditStorageOperations.ops.page, {
+  const workspace = await client.read(target, workspacePage, {
     ...request,
-    dbKey: target.dbKey,
-    workspaceId,
+    owner: { kind: 'workspace', workspaceId },
     caller,
   });
   const server = await client.read(

@@ -31,7 +31,7 @@ export function actionMcpCapability(
   })}`;
 }
 
-type ServerConnectorTarget = NonNullable<
+export type ServerConnectorTarget = NonNullable<
   OperationInput<'vault.server-mcp-grant-create'>['connectorTarget']
 >;
 
@@ -48,12 +48,53 @@ export function isServerConnectorCapabilityId(
   );
 }
 
+/** The staged version, exact connection and single audience that may use this header. */
+export function generalConnectorCapability(input: {
+  readonly scope: ResourceCatalogOwner;
+  readonly entryId: string;
+  readonly versionDigest: string;
+  readonly connectionId: string;
+  readonly endpoint: string;
+  readonly accountId: string;
+  readonly connectionValues: Readonly<Record<string, string>>;
+  readonly workspaceIds: readonly string[];
+  readonly audience: 'people' | 'workers';
+  readonly headerName: string;
+  readonly scheme: 'bearer' | 'raw';
+}): string {
+  return `${SERVER_CONNECTOR_CAPABILITY_PREFIX}${sha256CanonicalJson({
+    kind: 'http-openapi',
+    scope: input.scope,
+    entryId: input.entryId,
+    versionDigest: input.versionDigest,
+    connectionId: input.connectionId,
+    endpoint: input.endpoint,
+    accountId: input.accountId,
+    connectionValues: input.connectionValues,
+    workspaceIds: input.workspaceIds.toSorted(compareCodeUnits),
+    audience: input.audience,
+    headerName: input.headerName.toLowerCase(),
+    scheme: input.scheme,
+  })}`;
+}
+
 /**
  * Single owner of the Server connector grant capability target.
  * `workspaceIds` and optional `shopIds` are sorted by code unit before hashing; when `shopIds` is
  * absent, the hashed object is identical to pre-shopIds digests.
  */
 export function serverConnectorCapability(target: ServerConnectorTarget): string {
+  if (target.slot === 'secret') {
+    return generalConnectorCapability({
+      scope: { kind: 'server' },
+      entryId: target.entryId,
+      versionDigest: target.versionDigest,
+      ...target.connection,
+      audience: target.audience,
+      headerName: target.authentication.headerName,
+      scheme: target.authentication.scheme,
+    });
+  }
   const { entryId, versionDigest, connection, slot } = target;
   return `${SERVER_CONNECTOR_CAPABILITY_PREFIX}${sha256CanonicalJson({
     entryId,

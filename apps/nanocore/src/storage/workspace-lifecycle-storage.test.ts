@@ -57,6 +57,7 @@ import type { WorkspaceEdgeEvidence } from './lifecycle-bindings-workspace.js';
 import { runObjectFactWrite } from './lifecycle-commit-p03.js';
 import { applyMigrations, stageNewWorkspaceGeneration } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -1024,6 +1025,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     });
     const w7 = await client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
       caller: adminCaller,
+      actor: seedRestoreActor(dataRoot, adminCaller),
       start: {
         dataRoot,
         workspaceId: created.id,
@@ -1944,6 +1946,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     await expect(
       client.write(core, workspaceStorageOperations.ops.restoreStartCommit, {
         caller: adminCaller,
+        actor: seedRestoreActor(dataRoot, adminCaller),
         start: {
           dataRoot,
           workspaceId: delMarkedWs.id,

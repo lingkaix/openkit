@@ -54,7 +54,6 @@ import { OPENKIT_GENERATIVE_MCP_ID, OPENKIT_WORK_MCP_ID } from './built-in-tool-
 import {
   type OpenExecutionSandboxSummary,
   readSandboxTokenFenceOffMain,
-  type SandboxParticipantSummary,
 } from './execution-turn-storage-ops.js';
 import { OPENKIT_WORK_TOOLS } from './openkit-work-supply.js';
 import {
@@ -163,6 +162,16 @@ export interface StoredOpenParticipantRef {
   readonly workspaceId: string;
   readonly threadId: string;
   readonly turnId: string;
+}
+
+/** Stored parity facts for a disposed participant that stay binding until Sandbox end. */
+export interface StoredDisposedParticipantRef {
+  readonly participantId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly sharingGroup: string;
+  readonly exposureDigest: string;
+  readonly exposureVersion: string;
 }
 
 /** Owner dependencies for live off-Main sharing and call-parity evaluation. */
@@ -563,6 +572,7 @@ function resolveLiveAgentSetupLimits(
 ): {
   readonly allowedLogicalModelIds: 'all' | readonly string[];
   readonly liveMcpServerIds: readonly string[];
+  readonly liveConnectorIds: readonly string[];
   readonly liveNetworkGrants: ReturnType<typeof resolveAgentSandboxNetwork>;
 } | null {
   const snapshot = owner.runtimeConfig.current();
@@ -597,7 +607,12 @@ function resolveLiveAgentSetupLimits(
 
   const liveNetworkGrants = resolveAgentSandboxNetwork(manifest.sandbox, workspaceBinding?.sandbox);
 
-  return { allowedLogicalModelIds, liveMcpServerIds, liveNetworkGrants };
+  return {
+    allowedLogicalModelIds,
+    liveMcpServerIds,
+    liveConnectorIds: manifest.connectors ?? [],
+    liveNetworkGrants,
+  };
 }
 
 /**
@@ -676,6 +691,14 @@ function projectEffectivePolicyStatements(
     ) {
       continue;
     }
+    // Compare stable MCP rules on the supplied catalog and literal Tools below, not on namesakes.
+    if (
+      statement.kind === 'permission' &&
+      statement.scope.resources.every(
+        (resource) => resource.kind === 'action' && resource.sourceKind === 'mcp'
+      )
+    )
+      continue;
     const subjects = statement.scope.subjects;
     const applies =
       subjects.length === 0 ||
@@ -701,6 +724,7 @@ type PolicyStatement = PolicyDocumentV1['statements'][number];
 interface IndexedServerPolicyForWorkspace {
   readonly wildcardBindingStatements: PolicyStatement[];
   readonly byExactTool: ReadonlyMap<string, PolicyStatement[]>;
+  readonly byMcpSource: ReadonlyMap<string, PolicyStatement[]>;
   readonly policyProbes: readonly { readonly serverId: string; readonly toolName: string }[];
 }
 
@@ -726,6 +750,7 @@ function indexServerPolicyForWorkspace(
 
   const wildcardBindingStatements: PolicyStatement[] = [];
   const byExactTool = new Map<string, PolicyStatement[]>();
+  const byMcpSource = new Map<string, PolicyStatement[]>();
   const policyProbesMap = new Map<
     string,
     { readonly serverId: string; readonly toolName: string }
@@ -738,6 +763,21 @@ function indexServerPolicyForWorkspace(
 
   for (const statement of serverPolicy.statements) {
     if (statement.state === 'inactive' || !('scope' in statement)) continue;
+    if (statement.kind === 'permission' && statement.scope.resources[0]?.kind === 'action') {
+      const sources = new Set(
+        statement.scope.resources.flatMap((r) =>
+          r.kind === 'action' && r.sourceKind === 'mcp' && r.workspaceId === workspaceId
+            ? [r.sourceId]
+            : []
+        )
+      );
+      for (const id of sources) {
+        const bucket = byMcpSource.get(id);
+        if (bucket) bucket.push(statement);
+        else byMcpSource.set(id, [statement]);
+      }
+      continue;
+    }
     const isToolCondition =
       statement.kind === 'permission' &&
       statement.grant.kind === 'ordinary' &&
@@ -771,6 +811,7 @@ function indexServerPolicyForWorkspace(
   const indexed: IndexedServerPolicyForWorkspace = {
     wildcardBindingStatements,
     byExactTool,
+    byMcpSource,
     policyProbes: [...policyProbesMap.values()],
   };
   if (!byWorkspace) {
@@ -803,7 +844,13 @@ async function projectLiveServerPolicyToolDecisions(input: {
   if (input.serverPolicy.statements.length === 0) return [];
 
   const indexed = indexServerPolicyForWorkspace(input.serverPolicy, input.workspaceId);
-  if (indexed.wildcardBindingStatements.length === 0 && indexed.byExactTool.size === 0) return [];
+  if (
+    indexed.wildcardBindingStatements.length === 0 &&
+    indexed.byExactTool.size === 0 &&
+    indexed.byMcpSource.size === 0
+  )
+    return [];
+  const suppliedById = new Map(input.suppliedServers.map((server) => [server.id, server]));
 
   const probes = new Map<string, { readonly serverId: string; readonly toolName: string }>();
   const addProbe = (serverId: string, toolName: string) => {
@@ -849,7 +896,11 @@ async function projectLiveServerPolicyToolDecisions(input: {
   let evaluatedInSlice = 0;
   for (const { serverId, toolName } of sortedProbes) {
     const bucket = indexed.byExactTool.get(`${serverId}\0${toolName}`);
-    if (!bucket && indexed.wildcardBindingStatements.length === 0) continue;
+    const supplied = suppliedById.get(serverId);
+    const stable = supplied?.allowedTools.includes(toolName)
+      ? indexed.byMcpSource.get(serverId)
+      : undefined;
+    if (!stable && !bucket && indexed.wildcardBindingStatements.length === 0) continue;
     if (evaluatedInSlice >= PROBES_PER_MAIN_LOOP_SLICE) {
       evaluatedInSlice = 0;
       await yieldToEventLoop();
@@ -858,10 +909,7 @@ async function projectLiveServerPolicyToolDecisions(input: {
     const candidateDocument: PolicyDocumentV1 = {
       schemaVersion: 1,
       ...(input.serverPolicy.groups ? { groups: input.serverPolicy.groups } : {}),
-      statements:
-        bucket && indexed.wildcardBindingStatements.length > 0
-          ? [...indexed.wildcardBindingStatements, ...bucket]
-          : (bucket ?? indexed.wildcardBindingStatements),
+      statements: [...indexed.wildcardBindingStatements, ...(bucket ?? []), ...(stable ?? [])],
     };
     const conditions = selectHumanToolConditions({
       document: candidateDocument,
@@ -869,6 +917,7 @@ async function projectLiveServerPolicyToolDecisions(input: {
         workspaceId: input.workspaceId,
         serverId,
         toolName,
+        sourceScope: supplied?.bindingScope ?? undefined,
         subject,
         restrictingPrincipals,
       },
@@ -937,7 +986,14 @@ interface SharedEvaluationContext {
   readonly hasGoalTaskByWorkerKey: ReadonlyMap<string, boolean>;
 }
 
-interface EvaluatedWorkerReach {
+/** Live only: distinguish ordinary grant withdrawal from loss of access to resident data. */
+export interface IncarnationExposure {
+  readonly exposureDigest: string;
+  readonly nonGrantDigest: string;
+  readonly grantUses: ReadonlySet<string>;
+}
+
+interface EvaluatedWorkerReach extends IncarnationExposure {
   readonly worker: SharingWorkerContext;
   readonly admission: SchedulerAdmissionAuthorityRecord;
   readonly aep: AgentEnvironmentPackage;
@@ -945,7 +1001,6 @@ interface EvaluatedWorkerReach {
   readonly entry: ThreadAccessEntry;
   readonly ownThreadAudience: ThreadAudience;
   readonly reachKey: string;
-  readonly exposureDigest: string;
 }
 
 function workerGoalKey(worker: Pick<SharingWorkerContext, 'threadId' | 'turnId'>): string {
@@ -1231,6 +1286,14 @@ async function evaluateWorkerReachInSnapshot(input: {
     nowMs,
   });
 
+  // Operation admission requires both the Turn pin and the Agent's current Server selection.
+  const suppliedConnectors = aep.supply.connectors
+    ?.map((pin) => ({
+      ...pin,
+      selected: pin.scope === 'server' && liveSetup.liveConnectorIds.includes(pin.entryId),
+    }))
+    .sort((a, b) => compareCodeUnits(a.scope, b.scope) || compareCodeUnits(a.entryId, b.entryId));
+
   // Compare everything reachable by the Worker's tokens and Sandbox while leaving Agent-specific
   // default model (`preferredLogicalModelId`) and Harness/adapter choice out so two different
   // Agents of one person with equal rights still share.
@@ -1250,6 +1313,8 @@ async function evaluateWorkerReachInSnapshot(input: {
     ),
     llmMode: aep.llm.mode,
     suppliedMcpServers: canonicalSuppliedMcpServers(aep),
+    // Preserve the v2 exposure digest for participants with no connector pins.
+    ...(suppliedConnectors?.length ? { suppliedConnectors } : {}),
     liveTeamToolAccess: projectLiveTeamToolAccess({
       worker,
       liveServerIds: liveSetup.liveMcpServerIds,
@@ -1280,9 +1345,40 @@ async function evaluateWorkerReachInSnapshot(input: {
       .sort((a, b) => compareCodeUnits(a.id, b.id)),
   };
 
+  // Keep the complete v2 comparison at JOIN. At use, A-VLT-13 permits only subtraction
+  // of mediated grant operations, not a new operation or a change to any other right.
+  const grantUses = new Set<string>();
+  for (const grant of reachableWorkspaceVaultGrants) {
+    for (const use of grant.allowed) {
+      grantUses.add(canonicalJsonText(['workspace', grant.grantId, grant.vaultReferenceId, use]));
+    }
+  }
+  for (const grant of reachableServerMcpGrants) {
+    for (const use of grant.allowedOps) {
+      grantUses.add(canonicalJsonText(['server', grant.grantId, grant.vaultReferenceId, use]));
+    }
+  }
+  const nonGrantDigest = sha256CanonicalJson({
+    ...reachPayload,
+    reachableWorkspaceVaultGrants: [],
+    reachableServerMcpGrants: [],
+    liveTeamToolAccess: reachPayload.liveTeamToolAccess.map((server) => {
+      if (!server.bindings) return server;
+      const bindings = server.bindings.map(({ allowedOps, ...binding }) => {
+        for (const use of allowedOps) {
+          grantUses.add(canonicalJsonText(['tool', server.serverId, binding, use]));
+        }
+        return binding;
+      });
+      return { ...server, bindings };
+    }),
+  });
+
   return {
     ok: true,
     reach: {
+      nonGrantDigest,
+      grantUses,
       worker,
       admission,
       aep,
@@ -1620,6 +1716,7 @@ export async function evaluateCreatorSharingEnvelope(input: {
 }): Promise<{
   readonly sharingGroup: string;
   readonly exposureDigest: string;
+  readonly initialExposure: IncarnationExposure;
   readonly exposureVersion: typeof SHARED_SANDBOX_EXPOSURE_VERSION;
   readonly subject: TurnSharingSubject;
 } | null> {
@@ -1635,6 +1732,11 @@ export async function evaluateCreatorSharingEnvelope(input: {
   return {
     sharingGroup: reach.subject.sharingGroupKey,
     exposureDigest: reach.exposureDigest,
+    initialExposure: {
+      exposureDigest: reach.exposureDigest,
+      nonGrantDigest: reach.nonGrantDigest,
+      grantUses: reach.grantUses,
+    },
     exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
     subject: reach.subject,
   };
@@ -1696,8 +1798,11 @@ export async function evaluateSandboxSharingAdmission(input: {
   if (openParticipantRows.some((p) => p.threadId === candidate.threadId)) {
     return separate('sandbox-duplicate-thread');
   }
+  const exposed = sandbox.participants.filter(
+    (p) => p.state !== 'disposed' || !p.unusedReservation
+  );
   if (
-    sandbox.participants.some((p) => p.exposureVersion !== SHARED_SANDBOX_EXPOSURE_VERSION) ||
+    exposed.some((p) => p.exposureVersion !== SHARED_SANDBOX_EXPOSURE_VERSION) ||
     !sandbox.sandboxCompatibilityKey.startsWith('compat-v2:')
   ) {
     return separate('sandbox-legacy-incompatible');
@@ -1713,9 +1818,7 @@ export async function evaluateSandboxSharingAdmission(input: {
     return separate('stored-participants-mismatch');
   }
 
-  const disposedParticipants: readonly SandboxParticipantSummary[] = sandbox.participants.filter(
-    (p) => p.state === 'disposed'
-  );
+  const disposedParticipants = exposed.filter((p) => p.state === 'disposed');
 
   const result = await evaluateWorkerSetParity({
     owner,
@@ -1728,6 +1831,14 @@ export async function evaluateSandboxSharingAdmission(input: {
     return separate(result.reason, result.firstSubject);
   }
   const candidateReach = result.evaluated[0]!;
+  if (disposedParticipants.length > 0) {
+    if (exposed.some((p) => p.sharingGroup !== candidateReach.subject.sharingGroupKey)) {
+      return separate('person-or-credential-mismatch', candidateReach.subject);
+    }
+    if (exposed.some((p) => p.exposureDigest !== candidateReach.exposureDigest)) {
+      return separate('live-reach-mismatch', candidateReach.subject);
+    }
+  }
   return {
     decision: 'admit',
     sharingGroup: candidateReach.subject.sharingGroupKey,
@@ -1740,22 +1851,25 @@ export async function evaluateSandboxSharingAdmission(input: {
 /**
  * Evaluates call-time sharing parity for a mediated Worker-token request (A-SBX-29, A-SBX-44).
  *
- * - Reads durable token-fence state AND stored open participants from `nanohost.sqlite` first
- *   (unless the caller passes an already-read `storedState` from the same request).
- * - Takes the zero-cost fast path ONLY when unfenced, `storedOpenParticipants.length <= 1`, and
- *   `openWorkers` matches the stored open participant(s) by `(participantId, workspaceId, threadId, turnId)`.
- * - Whenever `storedOpenParticipants.length > 1`, runs the exact same `evaluateWorkerSetParity`
- *   evaluator used at join time.
+ * - Reads durable token-fence state AND stored open/disposed participants from `nanohost.sqlite`
+ *   first (unless the caller passes an already-read `storedState` from the same request).
+ * - Takes the zero-cost fast path ONLY when unfenced, `storedOpenParticipants.length <= 1`,
+ *   `disposedParticipants.length === 0`, and `openWorkers` matches the stored open participant(s).
+ * - Whenever `storedOpenParticipants.length > 1` or any participant has disposed on this Sandbox,
+ *   runs the exact same `evaluateWorkerSetParity` evaluator used at join time (including disposed
+ *   Thread audience and sharing-group parity through actual Sandbox end).
  */
 export async function evaluateSharedSandboxCallParity(input: {
   readonly owner: SharingEvaluationOwner;
   readonly sandboxRuntimeId: string;
-  /** Optional already-read stored fence + open-participant state; if omitted, reads `nanohost.sqlite`. */
+  readonly initialExposure?: IncarnationExposure | undefined;
+  /** Optional already-read stored fence + participant state; if omitted, reads `nanohost.sqlite`. */
   readonly storedState?:
     | {
         readonly fenced: boolean;
         readonly recoveryRequired?: boolean | undefined;
         readonly openParticipants: readonly StoredOpenParticipantRef[];
+        readonly disposedParticipants?: readonly StoredDisposedParticipantRef[] | undefined;
       }
     | undefined;
   readonly openWorkers: readonly OpenSharingWorkerContext[];
@@ -1783,6 +1897,7 @@ export async function evaluateSharedSandboxCallParity(input: {
     readonly fenced: boolean;
     readonly recoveryRequired?: boolean | undefined;
     readonly openParticipants: readonly StoredOpenParticipantRef[];
+    readonly disposedParticipants?: readonly StoredDisposedParticipantRef[] | undefined;
   };
   try {
     stored =
@@ -1801,17 +1916,30 @@ export async function evaluateSharedSandboxCallParity(input: {
     return refuseCallOnly('stored-participants-mismatch');
   }
 
-  // Zero-cost fast path ONLY when the stored rows prove <= 1 unfenced open Worker.
-  if (stored.openParticipants.length <= 1) {
+  const disposedParticipants = stored.disposedParticipants ?? [];
+  if (stored.openParticipants.length === 0) {
+    return { allowed: true, fastPath: disposedParticipants.length === 0 };
+  }
+
+  // Zero-cost fast path ONLY when the stored rows prove <= 1 unfenced open Worker AND zero
+  // disposed participants (a disposed participant's exposure lives until actual Sandbox end).
+  if (stored.openParticipants.length <= 1 && disposedParticipants.length === 0) {
     return { allowed: true, fastPath: true };
   }
 
+  if (disposedParticipants.some((p) => p.exposureVersion !== SHARED_SANDBOX_EXPOSURE_VERSION)) {
+    return refuseAndStop('sandbox-legacy-incompatible');
+  }
+
   const workspaceId = stored.openParticipants[0]!.workspaceId;
+  if (disposedParticipants.some((p) => p.workspaceId !== workspaceId)) {
+    return refuseAndStop('own-thread-access-mismatch');
+  }
   const result = await evaluateWorkerSetParity({
     owner,
     workspaceId,
     workers: openWorkers,
-    disposedThreadIds: [],
+    disposedThreadIds: disposedParticipants.map((p) => p.threadId),
     nowMs,
   });
   if (!result.ok) {
@@ -1819,6 +1947,23 @@ export async function evaluateSharedSandboxCallParity(input: {
       return refuseCallOnly('missing-required-fact');
     }
     return refuseAndStop(result.reason);
+  }
+  const live = result.evaluated[0]!;
+  if (disposedParticipants.some((p) => p.sharingGroup !== live.subject.sharingGroupKey)) {
+    return refuseAndStop('person-or-credential-mismatch');
+  }
+  const initial = input.initialExposure;
+  const expected = initial?.exposureDigest ?? live.exposureDigest;
+  if (disposedParticipants.some((p) => p.exposureDigest !== expected)) {
+    return refuseAndStop('live-reach-mismatch');
+  }
+  if (
+    initial &&
+    live.exposureDigest !== expected &&
+    (live.nonGrantDigest !== initial.nonGrantDigest ||
+      [...live.grantUses].some((use) => !initial.grantUses.has(use)))
+  ) {
+    return refuseAndStop('live-reach-mismatch');
   }
   return { allowed: true, fastPath: false };
 }

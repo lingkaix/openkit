@@ -1,12 +1,8 @@
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import {
-  controlStoreFor,
-  executeRunnerIdempotencyReceiptDelete,
-  executeRunnerStatement,
-  type StorageWriteTx,
-} from './control-store.js';
+import { controlStoreFor, executeRunnerStatement, type StorageWriteTx } from './control-store.js';
+import { executeRunnerIdempotencyReceiptDelete } from './core-write-operation-table.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import {
   pruneExpiredReceiptsInTx,

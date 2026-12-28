@@ -25,6 +25,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { isHolderEndProofKnown } from './program-place.js';
 import type { VaultReferenceRecord, VaultUseRecord } from './vault-native-codecs.js';
+import type { VaultHolderReleaseInput } from './vault-port.js';
 import {
   findVaultReferenceOffMain,
   getVaultGrantOffMain,
@@ -710,5 +711,27 @@ export async function buildWithdrawalPreview(input: {
       summary: targetKind === 'secret' ? SECRET_FILES_IMPACT_SUMMARY : GRANT_FILES_IMPACT_SUMMARY,
     },
     providerRevocationUrl: providerRevocationUrlForSecretKind(reference.secretKind),
+  };
+}
+
+/**
+ * Inspects current Vault credential holders and produces the redacted release input for M4/M5
+ * placement, fencing and cleanup decisions. Unproved or unreadable stores stay `complete: false`.
+ */
+export async function inspectVaultHolderReleaseInput(
+  dataRoot: string,
+  target: CredentialHolderTarget,
+  viewer?: CredentialHolderViewer
+): Promise<VaultHolderReleaseInput> {
+  const inspection = await findCredentialHolders(dataRoot, target, viewer);
+  return {
+    withValueLaunchIds: [...inspection.withValueLaunchIds].sort(),
+    openWithValueLaunchIds: [...inspection.openWithValueLaunchIds].sort(),
+    openSandboxesReadable: inspection.openSandboxesReadable,
+    openSandboxWorkspaceIds: [...inspection.openSandboxWorkspaceIds].sort(),
+    mediatedLaunchIds: [...inspection.mediatedLaunchIds].sort(),
+    programHolderCount: inspection.withValuePrograms.size,
+    gatewayExposure: inspection.gatewayExposure,
+    complete: inspection.unread.length === 0 && inspection.openSandboxesReadable,
   };
 }

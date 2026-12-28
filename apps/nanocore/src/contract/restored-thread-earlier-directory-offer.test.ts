@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -6,6 +7,7 @@ import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../files/workspace-collect-wire.js';
 import { serverStoragePath, workspaceGenerationPath } from '../storage/fs-layout.js';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
   disposeCores,
@@ -158,7 +160,7 @@ async function restoreBackup(core: Core, backupId: string): Promise<void> {
   const restored = ok(
     await core.call(
       'workspace.backup-restore',
-      { workspaceId, backupId, acknowledgeLostSafety: true },
+      await reviewedRestore(core, workspaceId, backupId, administrator.session),
       administrator.session
     )
   );

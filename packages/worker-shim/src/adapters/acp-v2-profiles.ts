@@ -1,6 +1,6 @@
 /**
  * Worker adapter measurements at a0f73c80b (2026-12-12 UTC). These profiles grant no admission.
- * The image pins Codex 0.169.0, OpenCode 2.3.0, patched Pi 1.5.2 and dsh 0.2.1-rc.5.
+ * The measured image pinned Codex 0.169.0, OpenCode 2.3.0, patched Pi 1.5.2 and dsh 0.2.1-rc.5.
  * Lines are relative to this directory except host.ts and outcome.ts in packages/pi-runtime-host/src.
  * Prompt submission and insertion receipts are separate. Updates exclude uninterpreted raw bytes.
  * MCP rows cover Harness supply. Drain blocks new sessions and Turns (../harness.ts:293,574).

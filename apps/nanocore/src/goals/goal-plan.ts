@@ -77,7 +77,7 @@ function requireOwnDomain(tx: StorageReadTx, { goal }: GoalRow, input: Proposal,
     return !!thread && mayReadThreadRecord(thread, input.caller);
   };
   for (const resource of scope.resources) {
-    if (resource.kind === 'mcp-tool') {
+    if (resource.kind === 'mcp-tool' || resource.kind === 'external-action') {
       if (resource.workspaceId !== workspaceId) invalidDomain();
       continue;
     }

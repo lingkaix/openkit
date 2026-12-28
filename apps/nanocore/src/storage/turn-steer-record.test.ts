@@ -384,8 +384,8 @@ it('runs dispatch and holdInstruction twice for the same instruction without cha
       report: {
         contract: 'openkit-worker-v2',
         adapters: [
-          { kind: 'codex', nativeVersion: '0.169.0', features: ['turn.steer'] },
-          { kind: 'pi', nativeVersion: '1.5.2', features: [] },
+          { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
+          { kind: 'pi', nativeVersion: '1.11.0', features: [] },
         ],
       },
       harnesses,

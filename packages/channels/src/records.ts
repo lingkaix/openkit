@@ -26,23 +26,57 @@ export const ConnectionSchema = z.strictObject({
   held: z.string().nullable(),
 });
 
-export const ChannelSchema = z.strictObject({
+export const OutsideSchema = z.strictObject({ place: id, sender: id });
+const program = z.strictObject({
+  kind: z.literal('program'),
+  connection: id,
+  outside: OutsideSchema.nullable(),
+});
+const inside = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('inbox'), workspaces: z.array(id).min(1).nullable() }),
+  z.strictObject({ kind: z.literal('agent'), workspace: id, thread: id, target: id }),
+]);
+const desktop = z.strictObject({
+  kind: z.literal('desktop'),
+  workspace: id,
+  user: id,
+  membership: id,
+  grant: id,
+});
+const pair = z.strictObject({
   id,
   binding: id,
   owner: id,
-  connection: id,
-  outside: z.strictObject({ place: id, sender: id }).nullable(),
-  inside: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('inbox'), workspaces: z.array(id).min(1).nullable() }),
-    z.strictObject({ kind: z.literal('agent'), workspace: id, thread: id, target: id }),
-  ]),
-  state: z.enum(['waiting', 'open', 'paused']),
   since: instant,
 });
+const programChannel = pair.extend({
+  state: z.enum(['waiting', 'open', 'paused']),
+  ends: z.tuple([program, inside]),
+});
+const desktopPair = pair
+  .extend({
+    ends: z.tuple([desktop, desktop]),
+    sendLimit: z.int().positive(),
+    pausedBy: z.enum(['neither', 'first', 'second', 'both']),
+  })
+  .refine(
+    ({ owner, ends: [a, b] }) =>
+      a.user === owner &&
+      a.user !== b.user &&
+      a.membership !== b.membership &&
+      a.grant !== b.grant &&
+      a.workspace === b.workspace,
+    'Invalid desktop Channel ends'
+  );
+export const ChannelSchema = z.union([programChannel, desktopPair]);
+export type ProgramChannel = z.infer<typeof programChannel>;
+export type DesktopPair = z.infer<typeof desktopPair>;
+export const isProgramChannel = (channel: Channel): channel is ProgramChannel =>
+  channel.ends[0].kind === 'program';
 
 export const ConfigurationSchema = z
   .strictObject({
-    version: z.literal(1),
+    version: z.literal(2),
     set: id,
     connections: z.array(ConnectionSchema),
     channels: z.array(ChannelSchema),
@@ -57,7 +91,11 @@ export const ConfigurationSchema = z
     }
     const places = new Set<string>();
     for (const channel of channels) {
-      const { connection, inside, outside, state } = channel;
+      if (!isProgramChannel(channel)) continue;
+      const {
+        ends: [{ connection, outside }, inside],
+        state,
+      } = channel;
       const source = owners.get(connection);
       if (
         !source ||
@@ -85,7 +123,7 @@ export type Connection = z.infer<typeof ConnectionSchema>;
 export type Channel = z.infer<typeof ChannelSchema>;
 
 export const HistoryHeaderSchema = z.strictObject({
-  version: z.literal(1),
+  version: z.literal(2),
   set: id,
   workAfter: instant.nullable(),
 });
@@ -119,6 +157,21 @@ export function occurrence({ workspace, id }: InboxItem) {
 
 // No request text, platform message ID, raw account, key or display diagnostic belongs here.
 export const HistoryEntrySchema = z.union([
+  // The waiting receipt is also the charge against this binding's shared allowance.
+  z.strictObject({
+    message: digest,
+    channel,
+    binding,
+    generation: z.int().nonnegative(),
+    sender: z.enum(['first', 'second']),
+    senderUser: id,
+    senderGrant: id,
+    digest,
+    state: z.literal('waiting'),
+    at,
+  }),
+  z.strictObject({ message: digest, page: digest, state: z.literal('claimed'), at }),
+  z.strictObject({ message: digest, state: z.enum(['received', 'refused']), at }),
   z.strictObject({
     session,
     connection: id,
@@ -192,6 +245,7 @@ export const HistoryEntrySchema = z.union([
 
 export type HistoryEntry = z.infer<typeof HistoryEntrySchema>;
 export type HistoryHeader = z.infer<typeof HistoryHeaderSchema>;
+export type AgentMessage = Extract<HistoryEntry, { state: 'waiting' }>;
 
 /** The start of the present state. It never goes back, also when the clock does. */
 export const sinceNow = ({ since }: Channel, now: number) =>
@@ -201,7 +255,17 @@ export const sinceNow = ({ since }: Channel, now: number) =>
  * Starts the confirmation of a Channel again. While a Channel waits, `since` stands for this one
  * confirmation, so it is always later than every earlier start of this Channel.
  */
-export function waitAgain(channel: Channel, now: number): Channel {
+export function waitAgain(
+  channel: ProgramChannel,
+  now: number,
+  connection = channel.ends[0].connection
+): ProgramChannel {
   const since = sinceNow(channel, Math.max(now, Date.parse(channel.since) + 1));
-  return { ...channel, binding: randomUUID(), outside: null, state: 'waiting', since };
+  return {
+    ...channel,
+    binding: randomUUID(),
+    ends: [{ kind: 'program', connection, outside: null }, channel.ends[1]],
+    state: 'waiting',
+    since,
+  };
 }

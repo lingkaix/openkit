@@ -56,7 +56,7 @@ import {
 } from '../history/history-records.js';
 import { createTurn, endTurn, endTurnEffects, isEndedTurn } from '../history/history-turns.js';
 import { readNanoHostDesiredObject } from '../hosts/nanohost-desired-objects-native.js';
-import { recordProductPermissionDecisionInTx } from '../policy/policy-storage.js';
+import { recordProductPermissionDecisionInTx } from '../policy/permission-decisions.js';
 import { recordWorkerImageSelectionInTx } from '../runtime/execution-turn-storage-ops.js';
 import { SchedulerCredentialRefSchema } from '../runtime/scheduler-records.js';
 import { contentMount } from '../storage/content-body.js';

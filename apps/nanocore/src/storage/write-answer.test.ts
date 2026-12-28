@@ -217,9 +217,10 @@ it('N7-A1: passes no handler value to a receipted write by default, attaches dec
   expect(stored(id3)).toBe(false);
 });
 
-it('N7-A1: only history.goal.cancel and history.goal.card.cancel declare a fresh-write-only field in the real registry', () => {
+it('N7-A1: only Goal cancellations and Server rotation declare a fresh-write-only field in the real registry', () => {
   expect(storageOperationRegistry.receiptedFreshWriteFields).toEqual({
     'history.goal.cancel': 'affected',
     'history.goal.card.cancel': 'affected',
+    'vault.reference.rotate-server-command': 'endedConnectorGrantIds',
   });
 });

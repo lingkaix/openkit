@@ -10,7 +10,7 @@ import { Confirmations } from './confirmation.js';
 import type { ChannelFiles } from './files.js';
 import type { Session } from './history.js';
 import { terminalProblem } from './programs/terminal-problem.js';
-import { type Connection, type InboxItem, waitAgain } from './records.js';
+import { type Connection, type InboxItem, isProgramChannel, waitAgain } from './records.js';
 
 export type Selection = ChannelSend | { retryAt: number } | null;
 
@@ -205,7 +205,9 @@ export class Sessions {
       {
         ...config,
         connections: config.connections.map((c) => (c.id === id ? { ...c, account } : c)),
-        channels: config.channels.map((c) => (c.connection === id ? waitAgain(c, now) : c)),
+        channels: config.channels.map((c) =>
+          isProgramChannel(c) && c.ends[0].connection === id ? waitAgain(c, now) : c
+        ),
       },
       now
     );

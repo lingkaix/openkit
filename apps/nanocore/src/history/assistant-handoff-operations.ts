@@ -1,9 +1,12 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
+  type ActorRef,
   type AssistantHandoff,
   AssistantHandoffSchema,
   type Item,
   ItemSchema,
   responsibleUserIdForActor,
+  type Thread,
 } from '@openkit/protocol';
 import { outcomeTrigger, recordDelivery } from '../runtime/worker-outcomes.js';
 import {
@@ -27,14 +30,19 @@ import { taskThread } from './conversation-worker-turn-operations.js';
 import { createGateInTx, gateCreationEffects } from './gate.js';
 import { decidedGateEffect, showOutcomes, showOutcomesEffects } from './gate-outcomes.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';
-import type { HistoryWriter } from './history-events.js';
+import { decodeStoredItem, type HistoryWriter, readStoredItem } from './history-events.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
   historyDbKey,
   parseHistoryRequest,
 } from './history-operations.js';
-import { readActiveTurnRow, readThreadRow, readTurnRow } from './history-records.js';
+import {
+  readActiveTurnRow,
+  readThreadRow,
+  readTurnRow,
+  type TurnMetadata,
+} from './history-records.js';
 import { createThread, endTurn, endTurnEffects, type TurnEnding } from './history-turns.js';
 import {
   audit,
@@ -50,6 +58,7 @@ import {
   admitWorkerTurnEffects,
   parseWorkerTurnFacts,
   type WorkerTurnFacts,
+  workerInputId,
 } from './turn-command-operations.js';
 
 /** Work that a run of the Assistant proposes to a person. */
@@ -99,6 +108,45 @@ export interface StartTaskRequest extends ThreadCommandRequest {
   /** The conversation, when it is in the same Workspace. A Thread has no parent in another one. */
   readonly parentThreadId: string | null;
   readonly facts: WorkerTurnFacts & { readonly text: string };
+}
+
+/** Compares the first Worker input, never a later message or a newly resolved default. */
+export function handoffTaskProof(
+  expected: {
+    readonly requestId: string;
+    readonly parentThreadId: string | null;
+    readonly actor: ActorRef;
+    readonly text: string;
+    readonly agentId?: string | undefined;
+    readonly modelId?: string | undefined;
+  },
+  thread: Thread | null,
+  turn: TurnMetadata,
+  item: Item | null
+): 'ours' | 'other' | 'unknown' {
+  const { taskThreadId, taskTurnId } = handoffIds(expected.requestId);
+  if (
+    !thread ||
+    thread.id !== taskThreadId ||
+    turn.id !== taskTurnId ||
+    turn.threadId !== thread.id ||
+    !item ||
+    item.id !== workerInputId(turn.id) ||
+    item.type !== 'user-message' ||
+    item.status !== 'completed' ||
+    item.threadId !== thread.id ||
+    item.turnId !== turn.id ||
+    !isDeepStrictEqual(item.actor, turn.triggerActor)
+  )
+    return 'unknown';
+  return thread.parentThreadId === (expected.parentThreadId ?? undefined) &&
+    turn.triggerSource?.kind === 'handoff' &&
+    isDeepStrictEqual(turn.triggerActor, expected.actor) &&
+    (expected.agentId === undefined || turn.agentId === expected.agentId) &&
+    (expected.modelId === undefined || turn.logicalModelId === expected.modelId) &&
+    item.text === expected.text
+    ? 'ours'
+    : 'other';
 }
 
 /** Only Core asks for an Assistant, and only Core records what became of the answer. */
@@ -352,7 +400,7 @@ export const assistantHandoffOperations = defineOwnerStorageOperations('History'
         facts: { ...worker, text: text(facts, 'text') },
       };
     },
-    validateOutput: (value: unknown) => value as null,
+    validateOutput: (value: unknown) => value as boolean,
     effects: ({ tx }: StorageReadContext, input: StartTaskRequest): LifecycleEffect[] => {
       const { taskThreadId, taskTurnId } = handoffIds(input.requestId);
       return readTurnRow(tx, input.owner, taskTurnId)
@@ -363,11 +411,35 @@ export const assistantHandoffOperations = defineOwnerStorageOperations('History'
             input.facts
           );
     },
-    handler: (ctx: StorageWriteContext, input: StartTaskRequest): null => {
+    handler: (ctx: StorageWriteContext, input: StartTaskRequest): boolean => {
       const { tx, now } = ctx;
       const { owner, actor, facts, parentThreadId, requestId } = input;
       const { taskThreadId, taskTurnId } = handoffIds(requestId);
-      if (readTurnRow(tx, owner, taskTurnId)) return null;
+      const existingTurn = readTurnRow(tx, owner, taskTurnId);
+      const existingThread = readThreadRow(tx, owner, taskThreadId);
+      if (existingTurn) {
+        const reader = writerOf(ctx, input);
+        const inputRow = readStoredItem(tx, workerInputId(taskTurnId));
+        const inputItem = inputRow ? decodeStoredItem(reader, inputRow) : null;
+        const proof = handoffTaskProof(
+          {
+            requestId,
+            parentThreadId,
+            actor,
+            text: facts.text,
+            agentId: facts.agentId,
+            modelId: facts.logicalModelId,
+          },
+          existingThread?.thread ?? null,
+          existingTurn.turn,
+          inputItem
+        );
+        if (proof === 'unknown') return refuse('recovery_required', 'assistant-handoff-evidence');
+        if (proof === 'other')
+          return refuse('idempotency_key_conflict', 'assistant-handoff-task-link');
+        return false;
+      }
+      if (existingThread) return refuse('recovery_required', 'assistant-handoff-child-thread');
       if (parentThreadId) visibleThread(tx, input, parentThreadId);
       const writer = writerOf(ctx, input);
       createThread(writer, taskThread(owner, facts.text, parentThreadId, taskThreadId, now));
@@ -382,7 +454,7 @@ export const assistantHandoffOperations = defineOwnerStorageOperations('History'
         facts
       );
       audit(ctx, input, 'task.start', taskThreadId, 'Confirmed work accepted.', taskTurnId);
-      return null;
+      return true;
     },
   },
 });

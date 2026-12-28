@@ -2,14 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
+import * as capture from '../llm/model-capture.js';
 import { modelToolInputSchema } from '../tool-input.js';
+import { answerWithModel } from './assistant-answer.js';
+import * as gateway from './gateway-provider.js';
 import {
   type AgentAssistantMessage,
   type AgentMessage,
   type AgentTool,
   type InternalAgentProviderRequest,
   runInternalAgentLoop,
+  ToolOutcomeUnknown,
 } from './internal-agent-loop.js';
+import * as context from './rolling-context.js';
 
 const model = {
   logicalModelId: 'assistant',
@@ -662,6 +667,140 @@ describe('internal Agent loop', () => {
     expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('secret-value');
     expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('QUARTZ_TOKEN_9Z');
     expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('must stay server-side');
+  });
+});
+
+describe('Assistant Tool calls in one Turn', () => {
+  const propose = (callId: string) => ({
+    type: 'toolCall' as const,
+    callId,
+    name: 'edit.propose',
+    arguments: { text: 'Same edit' },
+  });
+
+  it('counts admitted Tools across a reminder and acknowledges the input once before execution', async () => {
+    const observed: string[] = [];
+    const tool = (name: string, schema: z.ZodType): AgentTool => ({
+      name,
+      description: 'Inspect or propose an edit.',
+      input: schema,
+      async execute(_, { toolOccurrence }) {
+        observed.push(`${name} ${toolOccurrence}`);
+        return { content: [] };
+      },
+    });
+    const tools = [
+      tool('edit.propose', z.strictObject({ text: z.string() })),
+      tool('edit.read', z.strictObject({})),
+    ];
+    const replies = [
+      assistantMessage([propose('first'), { ...propose('invalid'), arguments: {} }]),
+      assistantMessage([propose('incomplete')], true),
+      assistantMessage([{ type: 'toolCall', callId: 'read', name: 'edit.read', arguments: {} }]),
+      assistantMessage([{ type: 'text', text: 'Waiting.' }]),
+      assistantMessage([propose('second')]),
+      assistantMessage([{ type: 'text', text: 'Ready.' }]),
+    ];
+    const provider = vi.fn(async (_: InternalAgentProviderRequest) => {
+      const message = replies.shift();
+      if (!message) throw new Error('Unexpected model call');
+      return { message };
+    });
+    const { systemPrompt, signal } = input();
+    const logicalModel = {
+      id: 'assistant',
+      displayName: 'Assistant',
+      capabilities: ['responses', 'tool-calling'],
+      contextManagement: { type: 'compaction' as const, compactThreshold: 1024 },
+      modelFamilyId: null,
+      routing: { strategy: 'order' as const },
+      routes: [],
+    };
+    // Isolate the real Assistant reminder and Agent loop from storage and model transport.
+    const record = vi.spyOn(capture, 'recordTurnEnvironment').mockResolvedValue(undefined);
+    const supply = vi
+      .spyOn(gateway, 'createInternalAgentGatewayProvider')
+      .mockReturnValue(provider);
+    const prepare = vi
+      .spyOn(context, 'prepareInternalAgentContext')
+      .mockImplementation(async ({ requiredMessages, limits, signal, assertCurrent }) => ({
+        messages: requiredMessages,
+        limits,
+        signal,
+        assertCurrent,
+      }));
+    try {
+      type Args = Parameters<typeof answerWithModel>;
+      const result = await answerWithModel(
+        { runtimeConfig: { current: () => ({ openKitConfig: {} }) } } as Args[0],
+        {} as Args[1],
+        {
+          history: { owner: { kind: 'workspace', workspaceId: 'ws_home' } },
+          turn: { id: 'tu_edit', threadId: 'th_edit' },
+          signal,
+        } as Args[2],
+        {
+          name: 'Assistant',
+          actorRef: { kind: 'user', id: 'user' },
+          authentication: undefined,
+          selection: { profile: null, logicalModel, logicalModels: [logicalModel] },
+          systemPrompt,
+          text: 'Propose the edit.',
+          tools,
+          assertCurrent: async () => {},
+          onInputConsumed: async () => {
+            await Promise.resolve();
+            observed.push('acknowledged');
+          },
+          handedIn: { isDone: () => false, reminder: 'Hand in the result.' },
+          usage: {
+            agentId: 'assistant',
+            operation: 'edit',
+            summary: 'Edit',
+            endpoint: 'responses',
+          },
+        }
+      );
+      expect(result).toEqual({ kind: 'answered', text: 'Ready.' });
+      expect(provider).toHaveBeenCalledTimes(6);
+      expect(provider.mock.calls[4]?.[0].messages.at(-1)).toEqual(
+        userMessage('Hand in the result.')
+      );
+      expect(observed).toEqual(['acknowledged', 'edit.propose 1', 'edit.read 2', 'edit.propose 3']);
+    } finally {
+      prepare.mockRestore();
+      supply.mockRestore();
+      record.mockRestore();
+    }
+  });
+
+  it('stops on an unknown effect before model feedback or another Tool in the same response', async () => {
+    const execute = vi.fn(async () => {
+      throw new ToolOutcomeUnknown();
+    });
+    const initial = input([
+      {
+        name: 'edit.propose',
+        description: 'Propose an edit.',
+        input: z.strictObject({ text: z.string() }),
+        execute,
+      },
+    ]);
+    const message = assistantMessage([propose('first'), propose('second')]);
+    const provider = vi
+      .fn()
+      .mockResolvedValueOnce({ message })
+      .mockResolvedValue({
+        message: assistantMessage([{ type: 'text', text: 'Unexpected retry.' }]),
+      });
+    const result = await runInternalAgentLoop(initial, provider);
+    expect(result).toEqual({
+      kind: 'failed',
+      code: 'recovery_required',
+      messages: [...initial.messages, message],
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(provider).toHaveBeenCalledTimes(1);
   });
 });
 

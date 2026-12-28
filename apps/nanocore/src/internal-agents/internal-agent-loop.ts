@@ -56,6 +56,9 @@ export interface AgentToolResult {
   readonly isError?: boolean;
 }
 
+/** An effect may have started. The caller must inspect it before any further work. */
+export class ToolOutcomeUnknown extends Error {}
+
 /** Canonically named Tool definition bound to one server-side closure; the provider derives its model name. */
 export interface AgentTool<TInput = unknown> {
   readonly name: string;
@@ -96,6 +99,8 @@ export interface InternalAgentLoopInput {
   };
   readonly signal: AbortSignal;
   readonly onTextIncrement?: (text: string) => void;
+  /** Shared only by calls continuing the same Turn, including its reminder. */
+  readonly toolSequence?: { admitted: number };
   /** Whether a Tool has finished the work. The model is not called again after it. */
   readonly isDone?: () => boolean;
 }
@@ -185,7 +190,8 @@ export async function runInternalAgentLoop(
   const tools = new Map(input.tools.map((tool) => [tool.name, tool]));
   const callIds = new Set<string>();
   let modelTurns = 0;
-  let toolCalls = 0;
+  const sequence = input.toolSequence ?? { admitted: 0 };
+  const admittedBeforeRun = sequence.admitted;
 
   const exitForCancellation = (): InternalAgentLoopExit | null => {
     if (!signal.aborted) return null;
@@ -295,16 +301,16 @@ export async function runInternalAgentLoop(
           );
           continue;
         }
-        if (toolCalls >= input.limits.maxToolCalls) {
+        if (sequence.admitted - admittedBeforeRun >= input.limits.maxToolCalls) {
           return { kind: 'limit_reached', messages, limit: 'tool_calls' };
         }
 
-        toolCalls += 1;
+        sequence.admitted += 1;
         try {
           const result = await raceWithSignal(
             tool.execute(parsed.data, {
               callId: call.callId,
-              toolOccurrence: toolCalls,
+              toolOccurrence: sequence.admitted,
               signal,
             }),
             signal
@@ -327,6 +333,10 @@ export async function runInternalAgentLoop(
             isError: result.isError === true,
           });
         } catch (error) {
+          // Feedback could cause the model to issue the same effect as a new call.
+          if (error instanceof ToolOutcomeUnknown) {
+            return exitForCancellation() ?? { kind: 'failed', messages, code: 'recovery_required' };
+          }
           try {
             logRedactedErrorCause('replaced_error', error);
           } catch {
