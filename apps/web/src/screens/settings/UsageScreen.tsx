@@ -23,6 +23,7 @@ import {
   useThreadActivity,
 } from './AuditRows';
 import {
+  type AuditEventDisplayRow,
   type CapabilityUsageCallRow,
   evidenceSelectors,
   type UsageRecordRow,
@@ -33,6 +34,7 @@ import {
 import {
   attentionClause,
   attentionSentence,
+  filterIsActive,
   isAttention,
   LongList,
   matchesLoadedRow,
@@ -117,12 +119,6 @@ export function UsageScreen() {
         }
       />
 
-      {requestedRequestId ? (
-        <p className="break-all text-xs text-fg-muted">
-          Filtering loaded records for request {projectSafeValue(requestedRequestId) as string}.
-        </p>
-      ) : null}
-
       {evidence.isError ? (
         <InlineAlert
           message="Couldn't load usage and audit records."
@@ -141,6 +137,18 @@ export function UsageScreen() {
       ) : null}
     </Page>
   );
+}
+
+function auditEventSearchTitle(event: AuditEventDisplayRow): string {
+  return [event.summary || event.action, event.requestId, event.actionLink?.requestId]
+    .filter(Boolean)
+    .join(' ');
+}
+
+function auditEventAttentionOutcome(event: AuditEventDisplayRow): string {
+  if (isAttention(event.outcome)) return event.outcome;
+  const linkedStatus = event.actionLink?.call?.status;
+  return linkedStatus && isAttention(linkedStatus) ? linkedStatus : event.outcome;
 }
 
 /**
@@ -165,6 +173,9 @@ function UsageRecords({
   isFetchingNextPage: boolean;
   fetchNextPage: () => void;
 }) {
+  const safeRequestedId = requestedRequestId
+    ? (projectSafeValue(requestedRequestId) as string)
+    : null;
   const empty =
     evidence.capabilityCalls.length === 0 &&
     evidence.usageRecords.length === 0 &&
@@ -173,6 +184,9 @@ function UsageRecords({
   if (empty) {
     return (
       <>
+        {safeRequestedId ? (
+          <p className="break-all text-xs text-fg-muted">Opened for request {safeRequestedId}.</p>
+        ) : null}
         <EmptyState
           icon="usage"
           title="No usage recorded"
@@ -198,6 +212,13 @@ function UsageRecords({
         initialQuery={requestedRequestId ?? ''}
         initialOpen={Boolean(requestedRequestId)}
         summary={(filter) => {
+          const requestNotice = safeRequestedId ? (
+            <p key="requested-id-notice" className="break-all text-xs text-fg-muted">
+              {filter.query.trim() === requestedRequestId
+                ? `Filtering for request ${safeRequestedId}.`
+                : `Opened for request ${safeRequestedId}.`}
+            </p>
+          ) : null;
           const lines = [
             ...evidence.capabilityCalls
               .filter(
@@ -215,31 +236,36 @@ function UsageRecords({
                 </p>
               )),
             ...evidence.auditEvents
-              .filter(
-                (event) =>
-                  isAttention(event.outcome) &&
+              .filter((event) => {
+                const outcome = auditEventAttentionOutcome(event);
+                return (
+                  isAttention(outcome) &&
                   matchesLoadedRow(filter, {
-                    outcome: event.outcome,
-                    title: event.summary || event.action,
+                    outcome,
+                    title: auditEventSearchTitle(event),
                     at: event.recordedAt,
                   })
-              )
-              .map((event) => (
-                <div key={event.id} className="flex flex-col gap-1">
-                  <p>
-                    {attentionSentence(
-                      attentionClause(event.outcome),
-                      event.summary || event.action,
-                      event.recordedAt
-                    )}
-                  </p>
-                  <ThreadLink
-                    workspaceId={event.workspaceId}
-                    threadId={event.threadId}
-                    activity={activity.activityFor(event.threadId)}
-                  />
-                </div>
-              )),
+                );
+              })
+              .map((event) => {
+                const outcome = auditEventAttentionOutcome(event);
+                return (
+                  <div key={event.id} className="flex flex-col gap-1">
+                    <p>
+                      {attentionSentence(
+                        attentionClause(outcome),
+                        event.summary || event.action,
+                        event.recordedAt
+                      )}
+                    </p>
+                    <ThreadLink
+                      workspaceId={event.workspaceId}
+                      threadId={event.threadId}
+                      activity={activity.activityFor(event.threadId)}
+                    />
+                  </div>
+                );
+              }),
             ...evidence.permissionDecisions
               .filter(
                 (decision) =>
@@ -260,7 +286,48 @@ function UsageRecords({
                 </p>
               )),
           ];
-          return lines.length > 0 ? lines : <p>Nothing failed, was denied, or needs a decision.</p>;
+          const hasLoadedMatch =
+            lines.length > 0 ||
+            evidence.usageRecords.some((record) =>
+              matchesLoadedRow(filter, {
+                outcome: 'succeeded',
+                title: record.measurement,
+                at: record.recordedAt,
+              })
+            ) ||
+            evidence.capabilityCalls.some((call) =>
+              matchesLoadedRow(filter, {
+                outcome: call.status,
+                title: call.operation,
+                at: call.startedAt,
+              })
+            ) ||
+            evidence.auditEvents.some((event) =>
+              matchesLoadedRow(filter, {
+                outcome: auditEventAttentionOutcome(event),
+                title: auditEventSearchTitle(event),
+                at: event.recordedAt,
+              })
+            ) ||
+            evidence.permissionDecisions.some((decision) =>
+              matchesLoadedRow(filter, {
+                outcome: decision.result,
+                title: decision.action,
+                at: decision.createdAt,
+              })
+            );
+          return (
+            <>
+              {requestNotice}
+              {lines.length > 0 ? (
+                lines
+              ) : filterIsActive(filter) && !hasLoadedMatch ? (
+                <p>No matching records found.</p>
+              ) : (
+                <p>Nothing failed, was denied, or needs a decision.</p>
+              )}
+            </>
+          );
         }}
         records={(filter) => (
           <>
@@ -312,14 +379,8 @@ function UsageRecords({
               {evidence.auditEvents
                 .filter((event) =>
                   matchesLoadedRow(filter, {
-                    outcome: event.outcome,
-                    title: [
-                      event.summary || event.action,
-                      event.requestId,
-                      event.actionLink?.requestId,
-                    ]
-                      .filter(Boolean)
-                      .join(' '),
+                    outcome: auditEventAttentionOutcome(event),
+                    title: auditEventSearchTitle(event),
                     at: event.recordedAt,
                   })
                 )

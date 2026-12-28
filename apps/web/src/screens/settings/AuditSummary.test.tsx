@@ -509,4 +509,113 @@ describe('Usage & audit summaries and long lists (P8)', () => {
     expect(await screen.findByText(/Workspace unavailable/i)).toBeVisible();
     expect(auditList).not.toHaveBeenCalled();
   });
+
+  it.each([
+    {
+      label: 'failed',
+      outcome: 'failed',
+      callStatus: 'failed',
+      summary: 'Read failed',
+      requestId: 'req_lost_failed_1',
+      expectedSummary: /A request failed for Read failed/i,
+      expectedOutcome: /Outcome: The read failed\./i,
+    },
+    {
+      label: 'denied',
+      outcome: 'denied',
+      callStatus: 'denied',
+      summary: 'Read denied',
+      requestId: 'req_lost_denied_1',
+      expectedSummary: /A request was denied for Read denied/i,
+      expectedOutcome: /Outcome: Not sent\./i,
+    },
+  ])(
+    'matches a $label lost read by requestId in both Summary and Records and updates the request notice when Search is cleared',
+    async ({ outcome, callStatus, summary, requestId, expectedSummary, expectedOutcome }) => {
+      const user = userEvent.setup();
+      const secondWorkspaceId = 'ws_00000000-0000-7b10-9af8-12fd37a880e2';
+      const secondWorkspace = { ...WORKSPACE, id: secondWorkspaceId, name: 'Finance audit' };
+      useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_ID });
+      const auditList = vi.fn().mockResolvedValue({
+        workspaceId: secondWorkspaceId,
+        nextCursor: null,
+        auditEvents: [
+          {
+            ...DENIED_AUDIT_EVENT,
+            id: `aud_${requestId}`,
+            workspaceId: secondWorkspaceId,
+            action: 'capability.finish',
+            outcome,
+            summary,
+            requestId,
+            capabilityCallId: `cc_${requestId}`,
+          },
+          {
+            ...DENIED_AUDIT_EVENT,
+            id: 'aud_unrelated_ok',
+            workspaceId: secondWorkspaceId,
+            action: 'capability.finish',
+            outcome: 'succeeded',
+            summary: 'Other unrelated action',
+            requestId: 'req_other_ok',
+          },
+        ],
+        actionLinks: [
+          {
+            eventId: `aud_${requestId}`,
+            requestId,
+            operation: 'action.read',
+            threadId: null,
+            turnId: null,
+            actor: { kind: 'user', id: ACTOR_ID },
+            representedPerson: ACTOR_ID,
+            call: {
+              capabilityCallId: `cc_${requestId}`,
+              admitEventId: `aud_admit_${requestId}`,
+              status: callStatus,
+              errorCode: null,
+            },
+          },
+        ],
+      });
+      const client = makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue({
+            items: [admission(), { ...admission(), workspace: secondWorkspace }],
+          }),
+          'audit.workspace-list': auditList,
+        },
+      });
+
+      renderApp(`/workspace/usage?workspaceId=${secondWorkspaceId}&requestId=${requestId}`, client);
+
+      await screen.findByRole('heading', { level: 1, name: 'Usage & audit' });
+      const main = screen.getByRole('main');
+      expect(await within(main).findByText(expectedSummary)).toBeVisible();
+      expect(
+        within(main).queryByText('Nothing failed, was denied, or needs a decision.')
+      ).not.toBeInTheDocument();
+      expect(within(main).getByText(`Action request: ${requestId}`)).toBeVisible();
+      expect(within(main).getByText(expectedOutcome)).toBeVisible();
+      expect(within(main).getByText(`Filtering for request ${requestId}.`)).toBeVisible();
+
+      const search = within(main).getByRole('textbox', { name: /search/i });
+      await user.clear(search);
+      expect(within(main).queryByText(/Filtering for request/i)).not.toBeInTheDocument();
+      expect(within(main).getByText(`Opened for request ${requestId}.`)).toBeVisible();
+      expect(within(main).getByText('Other unrelated action')).toBeVisible();
+    }
+  );
+
+  it('does not claim nothing failed when a request filter matches no loaded records', async () => {
+    const client = makeClient();
+    renderApp(`/workspace/usage?workspaceId=${WORKSPACE_ID}&requestId=req_unloaded_404`, client);
+
+    await screen.findByRole('heading', { level: 1, name: 'Usage & audit' });
+    const main = screen.getByRole('main');
+    expect(await within(main).findByText('No matching records found.')).toBeVisible();
+    expect(
+      within(main).queryByText('Nothing failed, was denied, or needs a decision.')
+    ).not.toBeInTheDocument();
+  });
 });
