@@ -1052,33 +1052,6 @@ describe('Configuration settings', () => {
     });
   });
 
-  it('checks an unknown save without replaying the write or discarding the draft', async () => {
-    const user = userEvent.setup();
-    const client = makeClient();
-    const apply = vi
-      .mocked(client.operations['config.apply'])
-      .mockRejectedValueOnce(new Error('connection lost'));
-    const read = vi.mocked(client.operations['config.read']);
-    renderScreen(client);
-    const draft = '// My draft\n{"schemaVersion":1}';
-    fireEvent.change(await screen.findByRole('textbox', { name: 'Server runtime source' }), {
-      target: { value: draft },
-    });
-    await user.click(screen.getByRole('button', { name: 'Save settings' }));
-    expect(
-      await screen.findByText(/could not confirm|couldn't confirm|unknown|not sure/i)
-    ).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
-    expect(screen.queryByText('Saved')).not.toBeInTheDocument();
-    read.mockResolvedValue(readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1, defaults: {} }));
-    await user.click(screen.getByRole('button', { name: 'Check settings' }));
-    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
-    expect(await screen.findByText(/setting changed/i)).toBeVisible();
-    expect(screen.getByRole('textbox', { name: 'Server runtime source' })).toHaveValue(draft);
-    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
-    expect(apply).toHaveBeenCalledTimes(1);
-  });
-
   it('loads the server-owned schema on demand and follows the selected setting kind', async () => {
     const user = userEvent.setup();
     const client = makeClient();

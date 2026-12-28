@@ -239,52 +239,6 @@ export function formatProviderKeyBinding(binding: ConfigProviderKeyBinding): str
   }
 }
 
-function canonicalConfigValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalConfigValue(item));
-  }
-  if (value && typeof value === 'object') {
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const entry = (value as Record<string, unknown>)[key];
-      if (entry !== undefined) {
-        sorted[key] = canonicalConfigValue(entry);
-      }
-    }
-    return sorted;
-  }
-  return value;
-}
-
-/** Strict structural equality for config documents (ordered arrays, key-order-independent objects). */
-export function canonicalConfigEquals(left: unknown, right: unknown): boolean {
-  const a = canonicalConfigValue(left);
-  const b = canonicalConfigValue(right);
-  if (Object.is(a, b)) return true;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    return (
-      Array.isArray(a) &&
-      Array.isArray(b) &&
-      a.length === b.length &&
-      a.every((item, index) => canonicalConfigEquals(item, b[index]))
-    );
-  }
-  if (a && b && typeof a === 'object' && typeof b === 'object') {
-    const aKeys = Object.keys(a as Record<string, unknown>);
-    const bKeys = Object.keys(b as Record<string, unknown>);
-    if (aKeys.length !== bKeys.length) return false;
-    return aKeys.every(
-      (key, index) =>
-        key === bKeys[index] &&
-        canonicalConfigEquals(
-          (a as Record<string, unknown>)[key],
-          (b as Record<string, unknown>)[key]
-        )
-    );
-  }
-  return false;
-}
-
 /** Reads one or more standing configuration sources together before review or inspection. */
 export async function readConfigSources(
   client: CoreClient,
@@ -375,83 +329,6 @@ export async function commitReviewedWrite(
     ...(options?.requestId ? { requestId: options.requestId } : {}),
   });
   return { kind: 'bundle', applied };
-}
-
-export interface InspectedWriteEntry {
-  readonly key: ConfigEntityKey;
-  readonly status: 'matches-submitted' | 'unchanged-base' | 'diverged';
-  readonly expectedRevisionId: string | null;
-  readonly currentRevisionId: string | null;
-  readonly submittedDocument: Record<string, unknown> | null;
-  readonly currentDocument: Record<string, unknown> | null;
-  readonly currentSource: ConfigSource;
-}
-
-export interface InspectedWriteResult {
-  readonly outcome: 'completed' | 'not-applied' | 'diverged';
-  readonly entries: readonly InspectedWriteEntry[];
-}
-
-/**
- * Inspects current server state after an unknown write reply. Marks "completed" only when every
- * target changed from its reviewed base and its whole document equals the exact submitted document.
- */
-export async function inspectSubmittedWrite(
-  client: CoreClient,
-  write: ReviewedConfigWrite
-): Promise<InspectedWriteResult> {
-  const currentSources = await readConfigSources(
-    client,
-    write.entries.map((entry) => entry.key)
-  );
-  const entries: InspectedWriteEntry[] = write.entries.map((entry, index) => {
-    const currentSource = currentSources[index]!;
-    const submittedDocument = !entry.remove && entry.text ? tryParseObject(entry.text) : null;
-    if (entry.remove) {
-      const removedNow =
-        !currentSource.exists && currentSource.currentRevisionId !== entry.expectedRevisionId;
-      const unchangedBase =
-        currentSource.currentRevisionId === entry.expectedRevisionId &&
-        currentSource.targetGeneration === write.targetGeneration;
-      return {
-        key: entry.key,
-        status: removedNow ? 'matches-submitted' : unchangedBase ? 'unchanged-base' : 'diverged',
-        expectedRevisionId: entry.expectedRevisionId,
-        currentRevisionId: currentSource.currentRevisionId,
-        submittedDocument: null,
-        currentDocument: currentSource.document,
-        currentSource,
-      };
-    }
-    const matchesSubmitted =
-      currentSource.exists &&
-      currentSource.currentRevisionId !== entry.expectedRevisionId &&
-      submittedDocument !== null &&
-      currentSource.document !== null &&
-      canonicalConfigEquals(submittedDocument, currentSource.document);
-    const unchangedBase =
-      currentSource.currentRevisionId === entry.expectedRevisionId &&
-      currentSource.targetGeneration === write.targetGeneration;
-    return {
-      key: entry.key,
-      status: matchesSubmitted
-        ? 'matches-submitted'
-        : unchangedBase
-          ? 'unchanged-base'
-          : 'diverged',
-      expectedRevisionId: entry.expectedRevisionId,
-      currentRevisionId: currentSource.currentRevisionId,
-      submittedDocument,
-      currentDocument: currentSource.document,
-      currentSource,
-    };
-  });
-  const outcome = entries.every((entry) => entry.status === 'matches-submitted')
-    ? 'completed'
-    : entries.every((entry) => entry.status === 'unchanged-base')
-      ? 'not-applied'
-      : 'diverged';
-  return { outcome, entries };
 }
 
 export interface DraftConfirmationRecord {

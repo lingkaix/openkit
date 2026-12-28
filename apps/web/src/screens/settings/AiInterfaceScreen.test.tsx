@@ -3375,41 +3375,6 @@ describe('Gateway save feedback during verification', () => {
     expect(JSON.parse(apply.mock.calls[1]?.[0].text)).not.toHaveProperty('titleLogicalModelId');
   });
 
-  it('checks an unknown title model save outcome without replaying the write', async () => {
-    const gatewayKey: ConfigEntityKey = {
-      scopeKind: 'server',
-      ownerId: 'server',
-      kind: 'gateway',
-      instanceId: 'default',
-    };
-    const read = vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
-      key.kind === 'gateway'
-        ? configRead(gatewayKey, REV_1, {
-            schemaVersion: 1,
-            requiredFeatures: ['openkit.gateway-routing.v1'],
-            logicalModels: [],
-          })
-        : defaultProviderRead(key)
-    );
-    const apply = vi.fn().mockRejectedValueOnce(new Error('network timeout'));
-    const { user } = setup({
-      'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-      'config.read': read,
-      'config.apply': apply,
-    });
-    await user.click(await screen.findByRole('button', { name: /Title model/ }));
-    await user.click(await screen.findByRole('option', { name: 'Tier' }));
-    await user.click(screen.getByRole('button', { name: 'Save title model' }));
-    expect(await screen.findByRole('button', { name: 'Check settings' })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Save title model' })).toBeDisabled();
-    expect(apply).toHaveBeenCalledTimes(1);
-    await user.click(screen.getByRole('button', { name: 'Check settings' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: /Discard edits and use latest/i })).toBeVisible()
-    );
-    expect(apply).toHaveBeenCalledTimes(1);
-  });
-
   it('shows a refused removal on the original provider after verification', async () => {
     const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
     const { user, verify } = setup({

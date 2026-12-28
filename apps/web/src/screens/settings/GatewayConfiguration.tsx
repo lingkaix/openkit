@@ -35,15 +35,11 @@ import {
 import {
   ActivationNotices,
   type ConfigApplyResult,
-  type ConfigExtensionWarning,
-  type ConfigFieldHorizon,
   type ConfigProviderKeyBinding,
   type ConfigSource,
   commitReviewedWrite,
   formatConfigDocument,
   formatProviderKeyBinding,
-  type InspectedWriteEntry,
-  inspectSubmittedWrite,
   isConfigUnknownOutcome,
   type ReviewedConfigWrite,
   readConfigSources,
@@ -261,19 +257,9 @@ export interface ProviderWriteRefusal {
     | 'The Provider was not removed. Access denied.';
 }
 
-export interface ProviderRemovalNotice {
-  readonly providerId: string;
-  readonly displayName: string;
-  readonly revisionId: string;
-  readonly horizons: readonly ConfigFieldHorizon[];
-  readonly warnings: readonly ConfigExtensionWarning[];
-  readonly externalErasure?: ConfigApplyResult['externalErasure'];
-}
-
 export const ProviderWriteFeedback = createContext<{
   refusals: ProviderWriteRefusal[];
   setRefusal: (providerId: string, message: ProviderWriteRefusal['message'] | null) => void;
-  recordRemoval?: (notice: ProviderRemovalNotice) => void;
 } | null>(null);
 
 function accessDenied(error: unknown): boolean {
@@ -416,23 +402,13 @@ export function ProfileRemoval({
 }) {
   const feedback = useContext(ProviderWriteFeedback);
   const refusal = feedback?.refusals.find((row) => row.providerId === profile.id);
-  const lastSubmittedRef = useRef<ReviewedConfigWrite | null>(null);
-  const [unknownRemoval, setUnknownRemoval] = useState<ReviewedConfigWrite | null>(null);
-  const [inspectingRemoval, setInspectingRemoval] = useState(false);
-  const [removalInspectionNote, setRemovalInspectionNote] = useState<string | null>(null);
   const remove = useMutation({
     onMutate: () => {
       feedback?.setRefusal(profile.id, null);
-      setUnknownRemoval(null);
-      setRemovalInspectionNote(null);
     },
     onError: (error) => {
       if (accessDenied(error)) {
         feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
-        return;
-      }
-      if (isConfigUnknownOutcome(error) && lastSubmittedRef.current) {
-        setUnknownRemoval(lastSubmittedRef.current);
       }
     },
     mutationFn: async (): Promise<
@@ -483,60 +459,13 @@ export function ProfileRemoval({
         ],
         reason: `Remove provider ${profile.id}`,
       };
-      lastSubmittedRef.current = plan;
       const committed = await commitReviewedWrite(client, plan);
       if (committed.kind !== 'single') throw new Error('Unexpected bundle result.');
       const applied = committed.applied;
-      feedback?.recordRemoval?.({
-        providerId: profile.id,
-        displayName: reviewedName,
-        revisionId: applied.revisionId,
-        horizons: applied.horizons,
-        warnings: applied.warnings,
-        ...(applied.externalErasure ? { externalErasure: applied.externalErasure } : {}),
-      });
       onChanged();
       return { cancelled: false, applied };
     },
   });
-
-  async function inspectRemovalOutcome() {
-    if (!unknownRemoval || inspectingRemoval) return;
-    setInspectingRemoval(true);
-    setRemovalInspectionNote(null);
-    try {
-      const inspected = await inspectSubmittedWrite(client, unknownRemoval);
-      const entry = inspected.entries[0]!;
-      if (inspected.outcome === 'completed') {
-        setUnknownRemoval(null);
-        remove.reset();
-        setRemovalInspectionNote(
-          `Observed current state: provider is removed at revision ${entry.currentRevisionId ?? 'unknown'}. Check the Vault for external key erasure.`
-        );
-        onChanged();
-      } else if (inspected.outcome === 'not-applied') {
-        setUnknownRemoval(null);
-        remove.reset();
-        const bindingNote = entry.currentSource.providerKeyBinding
-          ? ` (${formatProviderKeyBinding(entry.currentSource.providerKeyBinding)})`
-          : '';
-        setRemovalInspectionNote(
-          `Observed current state: provider is still present at reviewed revision ${entry.currentRevisionId}${bindingNote}. You may remove it again after fresh review.`
-        );
-      } else {
-        const bindingNote = entry.currentSource.providerKeyBinding
-          ? ` · binding ${formatProviderKeyBinding(entry.currentSource.providerKeyBinding)}`
-          : '';
-        setRemovalInspectionNote(
-          `Observed current state: provider changed from reviewed revision ${entry.expectedRevisionId} to ${entry.currentRevisionId ?? 'absent'}${bindingNote}. Removal remains unresolved.`
-        );
-      }
-    } catch {
-      setRemovalInspectionNote('Could not inspect provider state. Try inspecting again.');
-    } finally {
-      setInspectingRemoval(false);
-    }
-  }
 
   const applied = remove.isSuccess && !remove.data.cancelled ? remove.data.applied : null;
   const erasure = applied?.externalErasure ? externalErasureMessage(applied.externalErasure) : null;
@@ -547,10 +476,7 @@ export function ProfileRemoval({
       ) : remove.isError ? (
         <InlineAlert message={removalFailure(remove.error)} />
       ) : null}
-      {removalInspectionNote ? (
-        <InlineAlert variant="notice" message={removalInspectionNote} />
-      ) : null}
-      {applied && !feedback?.recordRemoval ? (
+      {applied ? (
         <>
           <p role="status" className="text-xs text-fg-muted">
             Provider removed · revision {applied.revisionId}.
@@ -566,26 +492,15 @@ export function ProfileRemoval({
         </>
       ) : null}
       <div className="flex flex-wrap gap-2">
-        {unknownRemoval ? (
-          <Button
-            variant="secondary"
-            size="sm"
-            isDisabled={disconnected || inspectingRemoval}
-            onPress={() => void inspectRemovalOutcome()}
-          >
-            Inspect current state
-          </Button>
-        ) : (
-          <Button
-            variant="negative"
-            fillStyle="outline"
-            size="sm"
-            isDisabled={disconnected || remove.isPending}
-            onPress={() => remove.mutate()}
-          >
-            Remove Provider
-          </Button>
-        )}
+        <Button
+          variant="negative"
+          fillStyle="outline"
+          size="sm"
+          isDisabled={disconnected || remove.isPending}
+          onPress={() => remove.mutate()}
+        >
+          Remove Provider
+        </Button>
       </div>
     </div>
   );
@@ -902,12 +817,7 @@ export function GuidedSubscriptionSetup({
   const [request, setRequest] = useState<SetupRequest | null>(null);
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
-  const [uncertainStep, setUncertainStep] = useState<number | null>(null);
-  const [inspectionNote, setInspectionNote] = useState<string | null>(null);
-  const [divergedProfile, setDivergedProfile] = useState<InspectedWriteEntry | null>(null);
-  const [inspecting, setInspecting] = useState(false);
   const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
-  const submittedProfileWriteRef = useRef<ReviewedConfigWrite | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -918,16 +828,6 @@ export function GuidedSubscriptionSetup({
     : [...settingsKeys.aiInterface, 'status', 'guided-setup', 'none'];
   const nextStep = useRef(0);
   const setup = useMutation({
-    onMutate: () => {
-      setInspectionNote(null);
-      setDivergedProfile(null);
-      setUncertainStep(null);
-    },
-    onError: (error) => {
-      if (isConfigUnknownOutcome(error)) {
-        setUncertainStep(nextStep.current);
-      }
-    },
     mutationFn: async (input: SetupRequest) => {
       for (let step = nextStep.current; step < STEP_NAMES.length; step++) {
         setFailedStep(step);
@@ -960,7 +860,6 @@ export function GuidedSubscriptionSetup({
             ],
             reason: `Create subscription provider ${input.id}`,
           };
-          submittedProfileWriteRef.current = plan;
           const committed = await commitReviewedWrite(client, plan);
           if (committed.kind !== 'single') throw new Error('Unexpected bundle result.');
           setProfile(committed.applied);
@@ -989,109 +888,10 @@ export function GuidedSubscriptionSetup({
         nextStep.current = step + 1;
         setCompleted(step + 1);
         setFailedStep(null);
-        setUncertainStep(null);
         onChanged();
       }
     },
   });
-
-  async function inspectCurrentState() {
-    if (!request || uncertainStep === null || inspecting) return;
-    setInspecting(true);
-    setInspectionNote(null);
-    setDivergedProfile(null);
-    try {
-      onChanged();
-      if (uncertainStep === 0) {
-        const listed = await client.operations['provider-subscription.account-list']({
-          subscriptionProviderId: request.provider,
-        });
-        if (listed.accounts.some((account) => account.accountSlotId === request.slot)) {
-          nextStep.current = 1;
-          setCompleted(1);
-          setFailedStep(null);
-          setUncertainStep(null);
-          setup.reset();
-          setInspectionNote('Account slot already exists. Continue with profile creation.');
-        } else {
-          setUncertainStep(null);
-          setInspectionNote('Account slot was not found. You may retry slot creation explicitly.');
-        }
-      } else if (uncertainStep === 1) {
-        const submittedWrite = submittedProfileWriteRef.current;
-        if (!submittedWrite) {
-          setInspectionNote('No submitted profile write to compare. Start another setup.');
-          return;
-        }
-        const inspected = await inspectSubmittedWrite(client, submittedWrite);
-        const entry = inspected.entries[0]!;
-        if (inspected.outcome === 'completed') {
-          nextStep.current = 2;
-          setCompleted(2);
-          setFailedStep(null);
-          setUncertainStep(null);
-          setDivergedProfile(null);
-          setup.reset();
-          setInspectionNote(
-            `Provider profile matches the submitted settings at revision ${entry.currentRevisionId}. Continue with device login.`
-          );
-        } else if (inspected.outcome === 'not-applied') {
-          setUncertainStep(null);
-          setDivergedProfile(null);
-          setInspectionNote(
-            'Provider profile was not found. You may retry profile creation explicitly.'
-          );
-        } else {
-          // Stay unresolved when the current profile differs from the exact submitted document.
-          setDivergedProfile(entry);
-          setInspectionNote(
-            `Provider "${request.id}" at revision ${entry.currentRevisionId ?? 'Not present'} does not match the submitted profile. Profile creation remains unresolved.`
-          );
-        }
-      } else if (uncertainStep === 2) {
-        const status = await client.operations['provider-subscription.account-status']({
-          subscriptionProviderId: request.provider,
-          accountSlotId: request.slot,
-        });
-        queryClient.setQueryData(
-          [...settingsKeys.aiInterface, 'status', request.provider, request.slot],
-          status
-        );
-        if (status.status === 'pending' || status.status === 'logged_in') {
-          const next = status.status === 'logged_in' ? STEP_NAMES.length : 3;
-          nextStep.current = next;
-          setCompleted(next);
-          setFailedStep(null);
-          setUncertainStep(null);
-          setup.reset();
-          setInspectionNote('Observed current device login status.');
-        } else {
-          setUncertainStep(null);
-          setInspectionNote(
-            'No active device login was found. You may retry device login explicitly.'
-          );
-        }
-      } else {
-        const status = await client.operations['provider-subscription.account-status']({
-          subscriptionProviderId: request.provider,
-          accountSlotId: request.slot,
-        });
-        queryClient.setQueryData(
-          [...settingsKeys.aiInterface, 'status', request.provider, request.slot],
-          status
-        );
-        nextStep.current = STEP_NAMES.length;
-        setCompleted(STEP_NAMES.length);
-        setFailedStep(null);
-        setUncertainStep(null);
-        setup.reset();
-      }
-    } catch {
-      setInspectionNote('Could not inspect current state. Try inspecting again before retrying.');
-    } finally {
-      setInspecting(false);
-    }
-  }
   const loginObservation = useObservedQuery(
     {
       queryKey: loginStatusKey,
@@ -1177,36 +977,12 @@ export function GuidedSubscriptionSetup({
                     ? 'retained slot selected'
                     : 'completed'
                   : failedStep === index && setup.isError
-                    ? isConfigUnknownOutcome(setup.error)
-                      ? index === 1 && divergedProfile
-                        ? 'unresolved (current server profile differs from submitted settings).'
-                        : `outcome unknown. Inspect current state before retrying ${name.toLowerCase()}.`
-                      : failureMessage(setup.error, name.toLowerCase())
+                    ? failureMessage(setup.error, name.toLowerCase())
                     : failedStep === index
                       ? 'pending'
                       : 'not started'}
               </p>
             ))}
-          </div>
-        ) : null}
-        {inspectionNote ? <InlineAlert variant="notice" message={inspectionNote} /> : null}
-        {divergedProfile ? (
-          <div className="flex flex-col gap-1.5 text-xs">
-            <p className="text-fg-muted">Submitted profile:</p>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-ok bg-sunken p-2">
-              {divergedProfile.submittedDocument
-                ? JSON.stringify(divergedProfile.submittedDocument, null, 2)
-                : 'None'}
-            </pre>
-            <p className="text-fg-muted">
-              Current server profile (revision {divergedProfile.currentRevisionId ?? 'Not present'}
-              ):
-            </p>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-ok bg-sunken p-2">
-              {divergedProfile.currentDocument
-                ? JSON.stringify(divergedProfile.currentDocument, null, 2)
-                : 'Not present'}
-            </pre>
           </div>
         ) : null}
         {profile?.revisionId ? (
@@ -1233,16 +1009,7 @@ export function GuidedSubscriptionSetup({
             and enter <code>{projectSafeValue(login.interaction.userCode) as string}</code>
           </p>
         ) : null}
-        {uncertainStep !== null && request ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={disconnected || inspecting}
-            onPress={() => void inspectCurrentState()}
-          >
-            Inspect current state
-          </Button>
-        ) : setup.isError && failedStep !== null && request ? (
+        {setup.isError && failedStep !== null && request ? (
           <Button
             size="sm"
             variant="secondary"
@@ -1250,15 +1017,6 @@ export function GuidedSubscriptionSetup({
             onPress={() => setup.mutate(request)}
           >
             Retry {STEP_NAMES[failedStep]!.toLowerCase()}
-          </Button>
-        ) : request && !setup.isPending && completed < STEP_NAMES.length ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={disconnected}
-            onPress={() => setup.mutate(request)}
-          >
-            Continue setup
           </Button>
         ) : null}
         {!request ? (
@@ -1293,16 +1051,11 @@ export function GuidedSubscriptionSetup({
           <ActionButton
             isQuiet
             size="sm"
-            isDisabled={inspecting}
             onPress={() => {
               setRequest(null);
               setCompleted(0);
               setFailedStep(null);
-              setUncertainStep(null);
-              setInspectionNote(null);
-              setDivergedProfile(null);
               setProfile(null);
-              submittedProfileWriteRef.current = null;
               nextStep.current = 0;
               setup.reset();
               setLoginSubject(null);
