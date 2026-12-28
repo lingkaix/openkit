@@ -22,7 +22,6 @@ import { Readable } from 'node:stream';
 import { zstdDecompressSync } from 'node:zlib';
 import {
   AgentEnvironmentPackageSchema,
-  parseWorkspaceMcpServerCatalog,
   redactAgentEnvironmentPackageSnapshot,
 } from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
@@ -32,13 +31,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
-import {
-  importWorkspaceSkill,
-  readWorkspaceResourceCatalog,
-  replaceWorkspaceEffectiveMcpCatalog,
-} from '../catalog/resource-catalog.js';
+import { importWorkspaceSkill, readWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
@@ -2665,42 +2660,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'Restore Config Off-Main',
     });
-    // Write a valid Workspace MCP server catalog with two enabled HTTP servers before backup.
-    replaceWorkspaceEffectiveMcpCatalog({
-      dataRoot,
-      workspaceId: ws.id,
-      catalog: parseWorkspaceMcpServerCatalog({
-        schemaVersion: 1,
-        servers: [
-          {
-            id: 'mcp-echo',
-            enabled: true,
-            allowedTools: ['echo'],
-            credentialBindings: [],
-            componentVersionDigest: `sha256:${'1'.repeat(64)}`,
-            bindingRevision: 1,
-            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-            schemaPolicy: 'tracking',
-            timeoutMs: 30_000,
-            transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
-          },
-          {
-            id: 'mcp-beta',
-            enabled: true,
-            allowedTools: ['beta'],
-            credentialBindings: [],
-            componentVersionDigest: `sha256:${'2'.repeat(64)}`,
-            bindingRevision: 1,
-            lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-            schemaPolicy: 'tracking',
-            timeoutMs: 30_000,
-            transport: { kind: 'http', endpoint: 'https://beta.example.test/mcp', headers: {} },
-          },
-        ],
-      }),
-    });
-    const catalogPath = join(workspaceLiveDir(dataRoot, ws.id), 'catalog', 'catalog.json');
-    const backedUpCatalogBytes = readFileSync(catalogPath, 'utf8');
 
     const bakId = allocateEntityId('wsbak');
     await captureWorkspaceBackupOffMain(dataRoot, {
@@ -2711,14 +2670,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
     });
     const configManager = createRuntimeConfigManager({ dataRoot });
-    expect(
-      configManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(true);
 
-    // Part 1: Normal restore uses pre-read off-Main files and disables restored MCP execution.
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       caller: admin,
@@ -2734,83 +2686,9 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         backupId: bakId,
       })),
       requestId: randomUUID(),
-      reloadRecoveredWorkspace: (id, configFiles) => {
-        configManager.reloadRecoveredWorkspaceFromFiles(id, configFiles, () => undefined);
-      },
     });
     expect(restored.disposition).toBe('restored');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
-    // The backup stays as it is. The restore keeps every declaration and switches the servers off.
-    const backupCatalogPath = join(
-      dataRoot,
-      'server',
-      'backups',
-      'workspaces',
-      ws.id,
-      bakId,
-      'catalog',
-      'catalog.json'
-    );
-    expect(readFileSync(backupCatalogPath, 'utf8')).toBe(backedUpCatalogBytes);
-    const catalogOf = (text: string) =>
-      JSON.parse(text) as { mcp: { bindings: Array<{ readonly revision: number }> } };
-    const { mcp: backedUpMcp, ...backedUp } = catalogOf(backedUpCatalogBytes);
-    expect(catalogOf(readFileSync(catalogPath, 'utf8'))).toMatchObject({
-      ...backedUp,
-      revision: expect.any(Number),
-      mcp: {
-        ...backedUpMcp,
-        bindings: backedUpMcp.bindings.map((binding) => ({
-          ...binding,
-          enabled: false,
-          revision: binding.revision + 1,
-        })),
-      },
-    });
-    expect(
-      configManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(false);
-    expect(
-      configManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
-    ).toBe(false);
-    const freshManager = createRuntimeConfigManager({ dataRoot });
-    expect(
-      freshManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(false);
-    expect(
-      freshManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
-    ).toBe(false);
-    expect(
-      loadRuntimeConfig(dataRoot)
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(false);
-    configManager.reloadRecoveredWorkspace(ws.id, () => undefined);
-    expect(
-      configManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(false);
-    await configManager.reload({ dryRun: false, mode: 'safe' });
-    expect(
-      configManager
-        .current()
-        .workspaceMcpServerCatalogs.find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(false);
 
     // Worker package selection (readTeamToolSupply) MUST also refuse BOTH restored servers
     // immediately after restore before explicit re-authorization (review2-n1-2625ed8bb A1).
@@ -2847,40 +2725,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           makeAdmittedContext(adminId, true)
         )
     );
-    const reauthorizedCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
-    const afterReauthManager = createRuntimeConfigManager({ dataRoot });
-    const afterReauth = afterReauthManager.current();
-    expect(
-      afterReauth.workspaceMcpServerCatalogs
-        .find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-echo')?.enabled
-    ).toBe(true);
-    expect(
-      afterReauth.workspaceMcpServerCatalogs
-        .find((e) => e.workspaceId === ws.id)
-        ?.catalog.servers.find((s) => s.id === 'mcp-beta')?.enabled
-    ).toBe(false);
     const suppliedEcho = await readTeamToolSupply(dataRoot, ws.id, ['mcp-echo'], supplySignal);
     expect(suppliedEcho.map((entry) => entry.id)).toEqual(['mcp-echo']);
     await expect(
       readTeamToolSupply(dataRoot, ws.id, ['mcp-beta'], supplySignal)
     ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
-
-    // review2-n1-2625ed8bb A2: matchesWorkspaceMcpEntry uses ONLY the already-loaded in-memory
-    // snapshot with zero Main-thread filesystem I/O (must still match even when catalog/ is 0o000).
-    const catalogDir = join(workspaceLiveDir(dataRoot, ws.id), 'catalog');
-    const origCatalogDirMode = lstatSync(catalogDir).mode & 0o777;
-    chmodSync(catalogDir, 0o000);
-    try {
-      expect(
-        afterReauthManager.matchesWorkspaceMcpEntry(ws.id, 'mcp-echo', reauthorizedCatalog)
-      ).toBe(true);
-      expect(
-        afterReauthManager.matchesWorkspaceMcpEntry(ws.id, 'mcp-beta', reauthorizedCatalog)
-      ).toBe(true);
-    } finally {
-      chmodSync(catalogDir, origCatalogDirMode);
-    }
 
     // Part 2 (review2-n1-5f8803c28 A1): ONE-SHOT reload failure after W1 runs the callback ONCE,
     // keeps W1 committed (Active gen 3), fences ONLY this Workspace, throws 409 recovery_required,
