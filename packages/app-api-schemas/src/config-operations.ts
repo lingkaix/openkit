@@ -184,6 +184,7 @@ export const ConfigApplyRequestSchema = z
     rollbackSourceRevisionId: ResourceDigestSchema.optional(),
     approvedCandidateId: z.string().min(1).optional(),
     expectedProviderKey: ConfigProviderKeyBindingSchema.optional(),
+    initialProviderApiKey: z.string().min(1).max(65_536).optional(),
   })
   .strict();
 
@@ -366,6 +367,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
+    inputSensitivity: 'secret stdin',
   },
   'config.bundle-export': {
     stability: 'release-coupled',

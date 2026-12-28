@@ -8420,3 +8420,91 @@ export function withdrawServerProviderKeyInTx(
     revokedGrantIds,
   };
 }
+
+/** Result of provisioning one initial Server `provider-api-key` inside the winning Core tx. */
+export interface ProvisionServerProviderKeyResult {
+  readonly referenceId: string;
+  readonly secretRef: string;
+  readonly materialVersion: 1;
+  readonly reference: VaultReferenceRecord;
+}
+
+/**
+ * Synchronous Core-transaction Vault owner creation for a brand-new Server `provider-api-key`
+ * reference paired with initial `vault-key` Provider creation (Decision 9062).
+ * Refuses existing active or revoked references with `conflict`, refuses damaged or missing Vault
+ * tables with `recovery_required`, and inserts `vault_references` + `vault_material` v1 atomically
+ * inside the caller's Core write transaction without persisting plaintext or digests.
+ */
+export function provisionServerProviderKeyInTx(
+  tx: StorageWriteTx,
+  args: {
+    readonly secretRef: string;
+    readonly sealed: StoredMaterial;
+    readonly actor: ActorRef;
+    readonly now: string;
+  }
+): ProvisionServerProviderKeyResult {
+  const parsedActor = ActorRefSchema.safeParse(args.actor);
+  if (!parsedActor.success) {
+    refuse('invalid_request', 'provider-key-actor-invalid', 'validate');
+  }
+  const parsedSealed = StoredMaterialSchema.safeParse(args.sealed);
+  if (!parsedSealed.success || parsedSealed.data.providerSubscriptionAccount !== undefined) {
+    refuse('invalid_request', 'provider-key-sealed-invalid', 'validate');
+  }
+  const referenceId = parseServerProviderKeySecretRef(args.secretRef);
+
+  const actual = inspectServerProviderKeyBindingInTx(tx, args.secretRef);
+  if (actual.state !== 'absent') {
+    refuse('conflict', 'provider-key-already-exists', 'validate');
+  }
+
+  const inserted = tx.run(
+    `INSERT OR IGNORE INTO vault_references (
+      reference_id,
+      display_name,
+      secret_kind,
+      status,
+      current_version,
+      fields_json,
+      workers_may_hold,
+      people_may_see,
+      destinations_json,
+      expires_at,
+      login_provider,
+      login_account_id,
+      login_quarantined,
+      created_by_json,
+      created_at,
+      updated_at,
+      creation_request_json
+    ) VALUES (?, 'Provider API key', 'provider-api-key', 'active', 1, ?, 0, 0, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, NULL)`,
+    referenceId,
+    JSON.stringify(SINGLE_CONCEALED_VALUE_FIELDS),
+    JSON.stringify(parsedActor.data),
+    args.now,
+    args.now
+  );
+  if (inserted.changes !== 1) {
+    refuse('conflict', 'provider-key-already-exists');
+  }
+
+  putMaterial(tx, referenceId, 1, parsedSealed.data, args.now);
+
+  const verified = inspectServerProviderKeyBindingInTx(tx, args.secretRef);
+  if (verified.state !== 'active' || verified.materialVersion !== 1) {
+    refuse('recovery_required', 'provider-key-provision-incomplete');
+  }
+  const serverOwner: VaultOwnerScopeTarget = { ownerScope: 'server' };
+  const stored = readVaultReferenceInTx(tx, serverOwner, referenceId);
+  if (!stored || stored.status !== 'active' || stored.currentVersion !== 1) {
+    refuse('recovery_required', 'provider-key-provision-incomplete');
+  }
+  return {
+    referenceId,
+    secretRef: args.secretRef,
+    materialVersion: 1,
+    reference: stored,
+  };
+}

@@ -83,8 +83,10 @@ import {
   readWorkspaceIdentityInTx,
   type WorkspaceIdentityFromStorage,
 } from '../storage/workspace-identity-read.js';
+import { StoredMaterialSchema, type VaultReferenceRecord } from '../vault/vault-native-codecs.js';
 import {
   inspectServerProviderKeyBindingInTx,
+  provisionServerProviderKeyInTx,
   withdrawServerProviderKeyInTx,
 } from '../vault/vault-storage.js';
 
@@ -298,6 +300,14 @@ const ApplyPayloadRawSchema = z
     rollbackSourceRevisionId: z.string().min(1).nullable().optional(),
     approvedCandidateId: z.string().min(1).nullable().optional(),
     expectedProviderKey: ServerProviderKeyBindingPayloadSchema.optional(),
+    initialProviderKeyRequested: z.boolean().optional(),
+    initialProviderKey: z
+      .object({
+        secretRef: z.string().regex(SERVER_PROVIDER_KEY_SECRET_REF_RE),
+        sealed: StoredMaterialSchema,
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
@@ -442,6 +452,7 @@ export interface ConfigApplyTextResult {
   readonly horizons: readonly ConfigFieldHorizon[];
   readonly warnings: readonly ConfigExtensionWarning[];
   readonly withdrawnProviderKeyReferenceId?: string | null | undefined;
+  readonly provisionedProviderKeyReference?: VaultReferenceRecord | undefined;
 }
 
 type ReadPayload = z.infer<typeof ReadPayloadSchema>;
@@ -504,6 +515,9 @@ function canonicalSingleSemanticInput(input: ApplyPayload) {
     approvedCandidateId: input.approvedCandidateId ?? null,
     ...(input.expectedProviderKey !== undefined
       ? { expectedProviderKey: input.expectedProviderKey }
+      : {}),
+    ...(input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined
+      ? { initialProviderKeyRequested: true }
       : {}),
   };
 }
@@ -623,7 +637,11 @@ interface StagedResultingEntry {
 interface ResolvedDependencyRecord {
   readonly kind: string;
   readonly target: string;
-  readonly status: 'resolved' | 'retained-unavailable' | 'dependent-unavailable';
+  readonly status:
+    | 'resolved'
+    | 'retained-unavailable'
+    | 'dependent-unavailable'
+    | 'initial-provision';
   readonly revisionId?: string | null | undefined;
   readonly digest?: string | null | undefined;
   readonly detail?: string | undefined;
@@ -727,11 +745,21 @@ function resolveAndValidateDependenciesInTx(args: {
   readonly nextDoc: unknown | null;
   readonly previousDoc: unknown | null;
   readonly remove: boolean;
+  readonly initialProviderKeySecretRef?: string | null | undefined;
 }): {
   readonly resolvedDependencies: readonly ResolvedDependencyRecord[];
   readonly unavailableDependents: readonly string[];
 } {
-  const { sql, coreTx, staged, key, nextDoc, previousDoc, remove } = args;
+  const {
+    sql,
+    coreTx,
+    staged,
+    key,
+    nextDoc,
+    previousDoc,
+    remove,
+    initialProviderKeySecretRef = null,
+  } = args;
   const resolved: ResolvedDependencyRecord[] = [];
   const unavailableDependents: string[] = [];
 
@@ -829,7 +857,24 @@ function resolveAndValidateDependenciesInTx(args: {
           });
         }
         const binding = inspectServerProviderKeyBindingInTx(coreTx, cred.secretRef);
-        if (binding.state === 'active') {
+        if (
+          initialProviderKeySecretRef !== null &&
+          initialProviderKeySecretRef === cred.secretRef
+        ) {
+          if (binding.state !== 'absent') {
+            throw new StorageOperationRefusalError('conflict', {
+              owner: 'Entry',
+              check: 'config-initial-provider-key-already-exists',
+              stage: 'validate',
+            });
+          }
+          resolved.push({
+            kind: 'provider-vault-key',
+            target: cred.secretRef,
+            status: 'initial-provision',
+            detail: 'v1',
+          });
+        } else if (binding.state === 'active') {
           resolved.push({
             kind: 'provider-vault-key',
             target: cred.secretRef,
@@ -1363,6 +1408,28 @@ function executeOrderedSingleApply(
     });
   }
 
+  const provisioningInitialProviderKey =
+    input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined;
+  const rollbackSourceRevisionId = input.rollbackSourceRevisionId ?? null;
+  if (provisioningInitialProviderKey) {
+    if (
+      ctx.scope !== 'core' ||
+      input.key.scopeKind !== 'server' ||
+      input.key.ownerId !== 'server' ||
+      input.key.kind !== 'provider' ||
+      input.remove ||
+      input.expectedRevisionId !== null ||
+      rollbackSourceRevisionId !== null ||
+      input.expectedProviderKey !== undefined
+    ) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-initial-provider-key-not-allowed',
+        stage: 'validate',
+      });
+    }
+  }
+
   const currentHead = readConfigHeadInTx(sql, descriptor, input.key);
   const currentHeadId = currentHead?.revisionId ?? null;
   if (input.expectedRevisionId !== currentHeadId) {
@@ -1373,7 +1440,6 @@ function executeOrderedSingleApply(
     });
   }
 
-  const rollbackSourceRevisionId = input.rollbackSourceRevisionId ?? null;
   if (input.remove && rollbackSourceRevisionId !== null) {
     throw new StorageOperationRefusalError('invalid_request', {
       owner: 'Entry',
@@ -1456,6 +1522,29 @@ function executeOrderedSingleApply(
         ? 'rollback'
         : 'replace';
 
+  let initialProviderKeySecretRef: string | null = null;
+  if (provisioningInitialProviderKey) {
+    const candidateProvider = parsedDoc as ProviderConfigV2 | null;
+    if (!candidateProvider || candidateProvider.credentialSource.kind !== 'vault-key') {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-initial-provider-key-not-allowed',
+        stage: 'validate',
+      });
+    }
+    initialProviderKeySecretRef = candidateProvider.credentialSource.secretRef;
+    if (
+      input.initialProviderKey !== undefined &&
+      input.initialProviderKey.secretRef !== initialProviderKeySecretRef
+    ) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check: 'config-initial-provider-key-mismatch',
+        stage: 'validate',
+      });
+    }
+  }
+
   const singleStaged = new Map<string, StagedResultingEntry>([
     [
       `${input.key.kind}/${input.key.instanceId}`,
@@ -1475,7 +1564,16 @@ function executeOrderedSingleApply(
     nextDoc: parsedDoc,
     previousDoc: currentHead?.document ?? null,
     remove: input.remove,
+    initialProviderKeySecretRef,
   });
+
+  if (initialProviderKeySecretRef !== null && input.initialProviderKey === undefined) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-initial-provider-key-missing-material',
+      stage: 'validate',
+    });
+  }
 
   const currentProviderDoc =
     input.key.scopeKind === 'server' &&
@@ -1592,11 +1690,22 @@ function executeOrderedSingleApply(
         ? withdrawal.referenceId
         : null;
     }
+    let provisionedProviderKeyReference: VaultReferenceRecord | undefined;
+    if (initialProviderKeySecretRef !== null && input.initialProviderKey) {
+      const provisioned = provisionServerProviderKeyInTx(ctx.tx, {
+        secretRef: initialProviderKeySecretRef,
+        sealed: input.initialProviderKey.sealed,
+        actor: input.actorRef as ActorRef,
+        now: ctx.now,
+      });
+      provisionedProviderKeyReference = provisioned.reference;
+    }
     return {
       revision: published.revision,
       horizons: diff.horizons,
       warnings,
       ...(withdrawnProviderKeyReferenceId ? { withdrawnProviderKeyReferenceId } : {}),
+      ...(provisionedProviderKeyReference ? { provisionedProviderKeyReference } : {}),
     };
   } catch (error) {
     rethrowAsStorageRefusal(error, 'config-publish-revision');
@@ -1940,6 +2049,13 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
         throw new StorageOperationRefusalError('invalid_request', {
           owner: 'Entry',
           check: 'config-apply-scope-family-mismatch',
+          stage: 'validate',
+        });
+      }
+      if (parsed.initialProviderKey !== undefined && family !== 'core') {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-initial-provider-key-not-allowed',
           stage: 'validate',
         });
       }
