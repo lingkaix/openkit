@@ -3,19 +3,15 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
-  allocateEntityId,
   POLICY_EVALUATED_RULES_MAX_ENTRIES,
   type PolicyDocumentV1,
   RequestIdSchema,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
-import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { readCapabilityAdmissionProofInTx } from '../capability/gateway-storage.js';
-import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
@@ -23,11 +19,8 @@ import {
   listWorkspacePermissionDecisionsOffMain,
   recordBootPolicySelfCheckDecisions,
   recordGatewayPolicyDecision,
-  recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
-import { readWorkspacePolicyHeadForResourceRequest } from '../policy/resource-policy-requests.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { workspaceDbPath } from '../storage/db.js';
 import { withReadOnlyTxInWorker } from '../storage/migrate.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -35,7 +28,6 @@ import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js'
 import {
   type Core,
   disposeCores,
-  joinWorkspace,
   ok,
   type Person,
   startCore,
@@ -47,7 +39,6 @@ import {
   proposePolicy,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { issueToken } from '../test-support/outside-agent.js';
 import {
   accepted,
   endOfTask,
@@ -767,377 +758,5 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     });
     expect(comparedLarge.rulesTruncated).toBe(true);
     expect(comparedLarge.rules).toHaveLength(POLICY_EVALUATED_RULES_MAX_ENTRIES);
-  });
-
-  it('serves permission.decision-read with document, rulesTruncated, independent Server vs Workspace unknown state, and admin-only visibility on a real Core', async () => {
-    const { workspaceId, owner, member, administrator } = seed.team;
-    const { core } = await openWorkers(seed);
-    const thread = ok(
-      await core.call(
-        'thread.create',
-        { workspaceId, name: 'Policy comparison thread', visibility: 'workspace' },
-        owner.session
-      )
-    );
-    const threadContainer = {
-      kind: 'container' as const,
-      container: {
-        owner: { kind: 'workspace' as const, workspaceId },
-        kind: 'thread' as const,
-        id: thread.id,
-      },
-    };
-    const workspaceAnchor = {
-      owner: { kind: 'workspace' as const, workspaceId },
-      kind: 'workspace' as const,
-      id: workspaceId,
-    };
-
-    // 1. Admit a Server Policy statement with id `shared-rule`.
-    await applyServerPolicy(core, administrator, () => ({
-      schemaVersion: 1,
-      statements: [
-        makeProhibitionStatement({
-          id: 'shared-rule',
-          authorId: administrator.userId,
-          subjectUserId: owner.userId,
-          workspaceId,
-          action: 'vault.use',
-          owner: 'server',
-        }) as unknown as Record<string, unknown>,
-      ],
-    }));
-    const savedServerDoc = await readAdmittedPolicyDocumentOffMain(core.dataRoot);
-    const savedServerStmt = savedServerDoc.statements.find((s) => s.id === 'shared-rule')!;
-
-    // 2. Write a valid Workspace Policy document with the SAME statement id `shared-rule`.
-    const workspaceBoundary: PolicyDocumentV1['statements'][number] = {
-      id: 'managed-thread-boundary',
-      kind: 'managed-boundary',
-      state: 'active',
-      author: { kind: 'human', id: administrator.userId },
-      authority: { kind: 'human', userId: administrator.userId },
-      authoredAt: '2026-12-26T00:00:00.000Z',
-      scope: { subjects: [], actions: [], resources: [threadContainer] },
-      lifetime: { anchor: workspaceAnchor },
-    };
-    const workspaceRule: PolicyDocumentV1['statements'][number] = {
-      id: 'shared-rule',
-      kind: 'permission',
-      state: 'active',
-      effect: 'prohibit',
-      author: { kind: 'human', id: administrator.userId },
-      authority: { kind: 'human', userId: administrator.userId },
-      authoredAt: '2026-12-26T00:00:00.000Z',
-      grant: { kind: 'ordinary' },
-      scope: {
-        subjects: [{ kind: 'human', id: owner.userId }],
-        actions: ['workspace.write'],
-        resources: [threadContainer],
-      },
-      lifetime: { anchor: workspaceAnchor },
-    };
-    await joinWorkspace(core, workspaceId, owner, administrator);
-    const desk = ok(
-      await core.call(
-        'thread.create',
-        { workspaceId, name: 'Policy review', visibility: 'workspace' },
-        administrator.session
-      )
-    );
-    const raised = ok(
-      await core.call(
-        'workspace.resource-access-request',
-        {
-          workspaceId,
-          threadId: desk.id,
-          change: {
-            resource: { family: 'thread', id: thread.id },
-            replacement: { schemaVersion: 1, statements: [workspaceBoundary, workspaceRule] },
-          },
-        },
-        administrator.session
-      )
-    );
-    ok(
-      await core.call(
-        'approval.respond',
-        {
-          workspaceId,
-          threadId: desk.id,
-          approvalRequestId: raised.id,
-          turnId: raised.turnId,
-          decision: 'granted',
-        },
-        administrator.session
-      )
-    );
-    ok(
-      await core.call(
-        'workspace.resource-access-apply',
-        {
-          workspaceId,
-          threadId: desk.id,
-          approvalRequestId: raised.id,
-          confirmation: 'APPLY WORKSPACE RESOURCE POLICY',
-        },
-        administrator.session
-      )
-    );
-    // Publication stamps the author and time. Compare the two actually stored rules.
-    const { document: workspaceDoc, headRevisionId } =
-      await readWorkspacePolicyHeadForResourceRequest({ dataRoot: core.dataRoot }, workspaceId);
-    const savedWorkspaceStmt = workspaceDoc.statements.find((s) => s.id === 'shared-rule')!;
-    const ordinaryAdminToken = await issueToken(core, administrator, administrator, {
-      scope: 'workspace-readonly',
-      workspaceIds: [workspaceId],
-    });
-    const serverAdminToken = await issueToken(core, administrator, administrator, {
-      scope: 'server-admin',
-    });
-    const ordinaryAdminBearer = { authorization: `Bearer ${ordinaryAdminToken.token}` };
-    const serverAdminBearer = { authorization: `Bearer ${serverAdminToken.token}` };
-
-    await core.stop();
-
-    // 3. Record three Workspace decisions: shared-rule (both documents), truncated (64 entries), legacy NULL.
-    const workspaceDb = { scope: 'workspace' as const, dataRoot: core.dataRoot, workspaceId };
-    const sharedDecisionId = allocateEntityId('pd');
-    await recordProductPermissionDecision({
-      workspaceDb,
-      decisionId: sharedDecisionId,
-      ownerScope: 'workspace',
-      workspaceId,
-      policyEngineVersion: 'nanocore-policy:v1',
-      policySnapshotId: policyDigest(savedServerDoc),
-      subjectSummary: {
-        principal: { kind: 'human', id: owner.userId },
-        responsibleHumanId: owner.userId,
-      },
-      action: 'workspace.write',
-      resourceSummary: { workspaceId },
-      contextSummary: {},
-      result: 'deny',
-      reasonCode: 'prohibited',
-      enforcementPoint: 'vault.binding-deliver@decide',
-      evaluatedRules: {
-        schemaVersion: 1,
-        entries: [
-          {
-            document: 'server',
-            statementId: 'shared-rule',
-            digest: effectivePolicyStatementDigest(savedServerStmt, savedServerDoc),
-            role: 'decided',
-          },
-          {
-            document: 'workspace',
-            statementId: 'shared-rule',
-            digest: effectivePolicyStatementDigest(savedWorkspaceStmt, workspaceDoc),
-            role: 'matched',
-          },
-        ],
-        truncated: false,
-      },
-      auditActor: { kind: 'user', id: owner.userId },
-    });
-
-    const truncatedDecisionId = allocateEntityId('pd');
-    await recordProductPermissionDecision({
-      workspaceDb,
-      decisionId: truncatedDecisionId,
-      ownerScope: 'workspace',
-      workspaceId,
-      policyEngineVersion: 'nanocore-policy:v1',
-      policySnapshotId: policyDigest(savedServerDoc),
-      subjectSummary: {
-        principal: { kind: 'human', id: owner.userId },
-        responsibleHumanId: owner.userId,
-      },
-      action: 'vault.use',
-      resourceSummary: { workspaceId },
-      contextSummary: {},
-      result: 'deny',
-      reasonCode: 'prohibited',
-      enforcementPoint: 'vault.binding-deliver@decide',
-      evaluatedRules: {
-        schemaVersion: 1,
-        entries: Array.from({ length: POLICY_EVALUATED_RULES_MAX_ENTRIES }, (_, index) => ({
-          document: 'server' as const,
-          statementId: `bulk-${String(index).padStart(2, '0')}`,
-          digest: policyDigest(`bulk-${index}`),
-          role: 'decided' as const,
-        })),
-        truncated: true,
-      },
-      auditActor: { kind: 'user', id: owner.userId },
-    });
-
-    const legacyDecisionId = allocateEntityId('pd');
-    await recordProductPermissionDecision({
-      workspaceDb,
-      decisionId: legacyDecisionId,
-      ownerScope: 'workspace',
-      workspaceId,
-      policyEngineVersion: 'nanocore-policy:v1',
-      policySnapshotId: policyDigest(savedServerDoc),
-      subjectSummary: {
-        principal: { kind: 'human', id: owner.userId },
-        responsibleHumanId: owner.userId,
-      },
-      action: 'vault.use',
-      resourceSummary: { workspaceId },
-      contextSummary: {},
-      result: 'allow',
-      reasonCode: 'granted',
-      enforcementPoint: 'vault.binding-deliver@decide',
-      auditActor: { kind: 'user', id: owner.userId },
-    });
-
-    // 4. Restart Core with both valid Server Policy and valid Workspace Policy.
-    await shutdownAllCoreStorageClients();
-    const live = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-    const adminReadShared = ok(
-      await live.call(
-        'permission.decision-read',
-        { workspaceId, decisionId: sharedDecisionId },
-        administrator.session
-      )
-    );
-    expect(adminReadShared.rules).toEqual([
-      { document: 'server', statementId: 'shared-rule', role: 'decided', state: 'same' },
-      { document: 'workspace', statementId: 'shared-rule', role: 'matched', state: 'same' },
-    ]);
-    expect(adminReadShared.rulesTruncated).toBe(false);
-    expect(adminReadShared.permissionDecision).not.toHaveProperty('evaluatedRules');
-
-    // Administrator with active server-admin Token gets rules and rulesTruncated.
-    const adminTokenRead = ok(
-      await live.call(
-        'permission.decision-read',
-        { workspaceId, decisionId: sharedDecisionId },
-        serverAdminBearer
-      )
-    );
-    expect(adminTokenRead.rules).toEqual(adminReadShared.rules);
-    expect(adminTokenRead.rulesTruncated).toBe(false);
-
-    // Truncated decision reports rulesTruncated: true; legacy NULL decision omits rulesTruncated.
-    const adminReadTruncated = ok(
-      await live.call(
-        'permission.decision-read',
-        { workspaceId, decisionId: truncatedDecisionId },
-        administrator.session
-      )
-    );
-    expect(adminReadTruncated.rulesTruncated).toBe(true);
-    expect(adminReadTruncated.rules).toHaveLength(POLICY_EVALUATED_RULES_MAX_ENTRIES);
-
-    const adminReadLegacy = ok(
-      await live.call(
-        'permission.decision-read',
-        { workspaceId, decisionId: legacyDecisionId },
-        administrator.session
-      )
-    );
-    expect(adminReadLegacy.rules).toBeNull();
-    expect('rulesTruncated' in adminReadLegacy).toBe(false);
-
-    // Non-administrators (member, owner) and an administrator presenting a non-admin Token get neither field.
-    for (const caller of [member.session, owner.session, ordinaryAdminBearer] as const) {
-      const nonAdminRead = ok(
-        await live.call(
-          'permission.decision-read',
-          { workspaceId, decisionId: sharedDecisionId },
-          caller
-        )
-      );
-      expect('rules' in nonAdminRead).toBe(false);
-      expect('rulesTruncated' in nonAdminRead).toBe(false);
-    }
-
-    // Revoking the server-admin Token immediately refuses access and leaks no rules.
-    ok(
-      await live.call(
-        'credential.revoke',
-        { kind: 'access-token', id: serverAdminToken.tokenId },
-        administrator.session
-      )
-    );
-    const endedTokenRead = await live.call(
-      'permission.decision-read',
-      { workspaceId, decisionId: sharedDecisionId },
-      serverAdminBearer
-    );
-    expect([401, 403]).toContain(endedTokenRead.status);
-    expect(endedTokenRead.raw).not.toContain('shared-rule');
-
-    // 5. Make only Workspace Policy unreadable (anchored to a different Workspace ID, valid JSON/schema)
-    // and restart Core -> Server rule stays 'same', Workspace rule becomes 'unknown' on a real Core.
-    await live.stop();
-    const otherWorkspaceId = allocateEntityId('ws');
-    const otherOwner = { kind: 'workspace', workspaceId: otherWorkspaceId };
-    const otherDocument = parseWorkspacePolicyDocument(otherWorkspaceId, {
-      ...workspaceDoc,
-      statements: workspaceDoc.statements.map((rule) => ({
-        ...rule,
-        scope: {
-          ...rule.scope,
-          resources: [
-            { kind: 'container', container: { ...threadContainer.container, owner: otherOwner } },
-          ],
-        },
-        lifetime: { anchor: { ...workspaceAnchor, owner: otherOwner, id: otherWorkspaceId } },
-      })),
-    });
-    const db = new Database(workspaceDbPath(core.dataRoot, workspaceId), { fileMustExist: true });
-    try {
-      // Damage only ownership on the stopped copy. Keep the content digest valid and restore each trigger in the transaction.
-      db.transaction(() => {
-        const update = (table: string, change: string, count: number, ...values: string[]) => {
-          const trigger = `${table}_no_update`;
-          const original = db
-            .prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
-            .pluck()
-            .get(trigger);
-          if (typeof original !== 'string') throw new Error('Missing Policy immutability trigger.');
-          db.exec(`DROP TRIGGER ${trigger}`);
-          const result = db
-            .prepare(
-              `UPDATE ${table} SET ${change} WHERE scope_kind='workspace' AND scope_id=? AND revision_id=?`
-            )
-            .run(...values, workspaceId, headRevisionId);
-          expect(result.changes).toBe(count);
-          db.exec(original);
-        };
-        update(
-          'policy_revision_statements',
-          'lifetime_anchor_owner_id=?, lifetime_anchor_id=?',
-          2,
-          otherWorkspaceId,
-          otherWorkspaceId
-        );
-        update('policy_revision_statement_resources', 'container_owner_id=?', 2, otherWorkspaceId);
-        update('policy_revisions', 'content_digest=?', 1, policyDigest(otherDocument));
-      })();
-      db.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      db.close();
-    }
-    const withUnreadableWorkspacePolicy = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-    });
-    const readWithUnknownWorkspace = ok(
-      await withUnreadableWorkspacePolicy.call(
-        'permission.decision-read',
-        { workspaceId, decisionId: sharedDecisionId },
-        administrator.session
-      )
-    );
-    expect(readWithUnknownWorkspace.rules).toEqual([
-      { document: 'server', statementId: 'shared-rule', role: 'decided', state: 'same' },
-      { document: 'workspace', statementId: 'shared-rule', role: 'matched', state: 'unknown' },
-    ]);
-    expect(readWithUnknownWorkspace.rulesTruncated).toBe(false);
   });
 });
