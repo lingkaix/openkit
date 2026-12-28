@@ -2747,6 +2747,7 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(1);
     initializeFixturePolicy(fixture);
     const [ownerId] = members as [string];
+    const retiredCommand = 'custom-local-stdio-runner';
     const retiredArg = 'old server.js';
     const serverOps = createServerMcpOperationImplementations({
       dataRoot: fixture.dataRoot,
@@ -2760,7 +2761,7 @@ describe('Supply storage and composition contract', () => {
     };
 
     // 1. Write refusals on both catalog.mcp-create (Workspace) and administration.server-mcp-create (Server)
-    //    without disclosing command/arguments.
+    //    must return exact owner-supported invalid_request (400), save nothing, and omit command/arguments.
     let wsWriteErr: unknown;
     try {
       await runAs(fixture, ownerId, (ctx) =>
@@ -2773,7 +2774,7 @@ describe('Supply storage and composition contract', () => {
             allowedTools: ['echo'],
             declaration: {
               kind: 'stdio',
-              command: 'node',
+              command: retiredCommand,
               args: [retiredArg, '--offline'],
             } as never,
           },
@@ -2783,10 +2784,16 @@ describe('Supply storage and composition contract', () => {
     } catch (error) {
       wsWriteErr = error;
     }
-    expect(wsWriteErr).toBeDefined();
+    expect(wsWriteErr).toMatchObject({ code: 'invalid_request', status: 400 });
     const wsWriteText = wsWriteErr instanceof Error ? wsWriteErr.message : String(wsWriteErr);
+    expect(wsWriteText).not.toContain(retiredCommand);
     expect(wsWriteText).not.toContain(retiredArg);
     expect(wsWriteText).not.toContain('--offline');
+    const wsAfterRefusedWrite = await runAs(fixture, ownerId, (ctx) =>
+      ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx)
+    );
+    expect(wsAfterRefusedWrite.revision).toBe(0);
+    expect(wsAfterRefusedWrite.mcp).toEqual([]);
 
     let srvWriteErr: unknown;
     try {
@@ -2798,7 +2805,7 @@ describe('Supply storage and composition contract', () => {
           allowedTools: ['echo'],
           declaration: {
             kind: 'stdio',
-            command: 'node',
+            command: retiredCommand,
             args: [retiredArg, '--offline'],
           } as never,
         },
@@ -2807,13 +2814,20 @@ describe('Supply storage and composition contract', () => {
     } catch (error) {
       srvWriteErr = error;
     }
-    expect(srvWriteErr).toBeDefined();
+    expect(srvWriteErr).toMatchObject({ code: 'invalid_request', status: 400 });
     const srvWriteText = srvWriteErr instanceof Error ? srvWriteErr.message : String(srvWriteErr);
+    expect(srvWriteText).not.toContain(retiredCommand);
     expect(srvWriteText).not.toContain(retiredArg);
     expect(srvWriteText).not.toContain('--offline');
+    const srvAfterRefusedWrite = await serverOps['administration.server-mcp-list'](
+      {},
+      serverAdminCtx
+    );
+    expect(srvAfterRefusedWrite.revision).toBe(0);
+    expect(srvAfterRefusedWrite.entries).toEqual([]);
 
     // 2. Plugin import with retired stdio + valid HTTP sibling keeps stdio unavailable with zero
-    //    command/argument disclosure on catalog.read while the HTTP sibling continues to work.
+    //    command/argument disclosure on diagnostics and catalog.read while the HTTP sibling works.
     const mixedPlugin = [
       ...pluginTree('mixed-stdio-http-plugin', 'Mixed plugin skill.'),
       {
@@ -2823,7 +2837,11 @@ describe('Supply storage and composition contract', () => {
           JSON.stringify({
             $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
             mcpServers: {
-              'retired-stdio': { type: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
+              'retired-stdio': {
+                type: 'stdio',
+                command: retiredCommand,
+                args: [retiredArg, '--offline'],
+              },
               'healthy-http': { type: 'streamable-http', url: 'https://mcp.example.test/mcp' },
             },
           }),
@@ -2843,12 +2861,14 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
+    expect(JSON.stringify(imported.diagnostics)).not.toContain(retiredCommand);
     expect(JSON.stringify(imported.diagnostics)).not.toContain(retiredArg);
     expect(JSON.stringify(imported.diagnostics)).not.toContain('--offline');
 
     const summary = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx)
     );
+    expect(JSON.stringify(summary)).not.toContain(retiredCommand);
     expect(JSON.stringify(summary)).not.toContain(retiredArg);
     expect(JSON.stringify(summary)).not.toContain('--offline');
     expect(summary.mcp).toHaveLength(1);
