@@ -9255,8 +9255,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       if (finish) {
         const expectedFinishResource = `workspace_restore:${activate.restoreOriginalKey}`;
-        const finishAuditRows = ctx.tx.all<{ readonly resource: string | null }>(
-          `SELECT DISTINCT resource
+        const finishAuditRows = ctx.tx.all<{
+          readonly resource: string | null;
+          readonly created_at: string;
+        }>(
+          `SELECT resource, created_at
            FROM audit_events
            WHERE workspace_id = ?
              AND action = 'workspace.recovery-finish.request'
@@ -9280,10 +9283,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           { workspaceId: activate.workspaceId, actorId: caller.userId }
         );
         const finishReceipt = ctx.tx.get<{
+          readonly command_name: string;
+          readonly request_id: string;
+          readonly scope_json: string;
           readonly input_hash: string;
+          readonly response_kind: string;
           readonly response_id: string;
+          readonly created_at: string;
+          readonly expires_at: string | null;
         }>(
-          `SELECT input_hash, response_id
+          `SELECT command_name, request_id, scope_json, input_hash, response_kind, response_id, created_at, expires_at
            FROM idempotency_requests
            WHERE request_key = ?`,
           finishReceiptKey
@@ -9293,12 +9302,50 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           restoreOriginalKey: activate.restoreOriginalKey,
           w7Revision: row.revision,
         });
-        if (
-          finishReceipt &&
-          (finishReceipt.response_id !== activate.restoreOriginalKey ||
-            finishReceipt.input_hash !== expectedFinishHash)
-        ) {
-          throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+        const auditCreatedMs = Date.parse(finishAuditRows[0].created_at);
+        const nowMs = Date.parse(ctx.now);
+        if (!Number.isFinite(auditCreatedMs) || !Number.isFinite(nowMs)) {
+          throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
+        }
+        if (finishReceipt) {
+          let scope: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(finishReceipt.scope_json) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              scope = parsed as Record<string, unknown>;
+            }
+          } catch {
+            scope = null;
+          }
+          if (
+            finishReceipt.response_id !== activate.restoreOriginalKey ||
+            finishReceipt.input_hash !== expectedFinishHash
+          ) {
+            throw refusal('conflict', 'workspace-restore-finish-unbound', 'execute');
+          }
+          const createdMs = Date.parse(finishReceipt.created_at);
+          const expiresMs =
+            finishReceipt.expires_at === null ? Number.NaN : Date.parse(finishReceipt.expires_at);
+          if (
+            finishReceipt.command_name !== 'workspace.recovery-finish' ||
+            finishReceipt.request_id !== finish.requestId ||
+            !scope ||
+            scope.workspaceId !== activate.workspaceId ||
+            scope.actorId !== caller.userId ||
+            storageIdempotencyKey('workspace.recovery-finish', finish.requestId, scope) !==
+              finishReceiptKey ||
+            finishReceipt.response_kind !== 'workspace_restore' ||
+            !Number.isFinite(createdMs) ||
+            !Number.isFinite(expiresMs) ||
+            expiresMs - createdMs !== DEFAULT_IDEMPOTENCY_TTL_MS
+          ) {
+            throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
+          }
+        } else if (nowMs < auditCreatedMs + DEFAULT_IDEMPOTENCY_TTL_MS) {
+          // A finish receipt is required during its TTL (A-PRT-106/109); early loss is uncertain
+          // evidence and refuses before W1, Policy narrowing, or success Audit. Only a receipt
+          // genuinely pruned after its lifetime has elapsed is ordinary.
+          throw refusal('recovery_required', 'workspace-restore-finish-receipt', 'execute');
         }
       }
 

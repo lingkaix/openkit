@@ -66,6 +66,7 @@ import {
   createStorageOperationRegistry,
   DEFAULT_IDEMPOTENCY_TTL_MS,
   executeRegisteredStorageWrite,
+  storageIdempotencyKey,
 } from './core-write-operation-table.js';
 import { listDataRootEntitiesReadOnly, openCoreDb } from './db.js';
 import {
@@ -2546,5 +2547,323 @@ describe('SUP-RESTORE-HEAD-BINDING-1228 (7604f8d1, 0b7a1991, 58dc0f84)', () => {
       }
     );
     expect(replay2StillOk.status).toBe('match');
+  });
+
+  it('refuses early finish-receipt loss and malformed live intervals before W1/narrowing/Audit while allowing genuinely expired-retained and post-TTL pruned receipts (8ae6bed1, A-PRT-106/109)', async () => {
+    const setupDamagedAttempt = async (label: string) => {
+      const fx = await createConvertedFixture(label);
+      const adminBId = allocateEntityId('usr');
+      await shutdownAllCoreStorageClients({ drain: true });
+      {
+        const coreDb = new Database(coreDbPath(fx.dataRoot));
+        try {
+          coreDb
+            .prepare(
+              `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
+               VALUES (?, 'Admin Two', 'admin2@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`
+            )
+            .run(adminBId);
+        } finally {
+          coreDb.close();
+        }
+      }
+      const callerB = {
+        kind: 'user' as const,
+        userId: adminBId,
+        isDeploymentAdministrator: true,
+        closed: EMPTY_CLOSED_THREADS,
+      };
+      const restoreB = {
+        caller: callerB,
+        actor: seedRestoreActor(fx.dataRoot, callerB),
+        recheck: async () => {},
+      };
+
+      const backupId = await fx.backupNow();
+      await fx.archiveNow();
+      await shutdownAllCoreStorageClients({ drain: true });
+      const revBefore = publishServerPolicyDocument(
+        fx.dataRoot,
+        fx.adminId,
+        makeIsolatedFiniteAllowDoc(fx.workspaceId, fx.adminId, 'ws-finite-receipt')
+      );
+
+      // Damage live Workspace DB so W1 must run Policy narrowing if allowed to commit.
+      writeFileSync(
+        workspaceGenerationPath(workspaceLiveDir(fx.dataRoot, fx.workspaceId), fx.workspaceId, 1),
+        'corrupt-live-db-bytes',
+        'utf8'
+      );
+      const dmgProbe = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+        ...fx.restore,
+        workspaceId: fx.workspaceId,
+        backupId,
+      });
+      const damageDigest = dmgProbe.coverage.liveDamage.damageDigest!;
+      const dmgPreview = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+        ...fx.restore,
+        workspaceId: fx.workspaceId,
+        backupId,
+        acceptDamagedState: damageDigest,
+      });
+      expect(dmgPreview.canRestore).toBe(true);
+      const w7ReqId = randomUUID();
+      const dmgCommand = {
+        workspaceId: fx.workspaceId,
+        backupId,
+        acknowledgeLostSafety: true as const,
+        acceptDamagedState: damageDigest,
+        confirmedChoice: dmgPreview.canonicalChoice!,
+      };
+      const preservationBackupId = allocateEntityId('wsbak');
+      const kept = await fileWorkerKeepWorkspaceAsFound({
+        dataRoot: fx.dataRoot,
+        workspaceId: fx.workspaceId,
+        sourceGeneration: 1,
+        capturedRevision: dmgPreview.live.registryRevision,
+        backupId: preservationBackupId,
+        purpose: 'preservation',
+        request: {
+          command: 'workspace.backup-restore',
+          requestId: w7ReqId,
+          actorId: fx.adminId,
+          inputHash: sha256CanonicalJson(dmgCommand),
+        },
+        createdAt: new Date().toISOString(),
+        damageDigest,
+        failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+      });
+      const loss = {
+        finite: [{ kind: 'workspace' as const, workspaceId: fx.workspaceId }],
+        writes: [{ workspaceId: fx.workspaceId }],
+      };
+      const plan = {
+        removed: dmgPreview.resets.authorityNarrowing!.removedServerPolicyStatements,
+        blocked: [],
+      };
+      const w7 = await getCoreStorageClient(fx.dataRoot).write(
+        coreTarget(fx.dataRoot),
+        workspaceStorageOperations.ops.restoreStartCommit,
+        {
+          caller: fx.caller,
+          actor: fx.restore.actor,
+          start: {
+            ...dmgCommand,
+            dataRoot: fx.dataRoot,
+            expectedRegistryRevision: dmgPreview.live.registryRevision,
+            requestId: w7ReqId,
+            sourceManifestDigest: dmgPreview.backup.manifestDigest,
+            preservationBackupId,
+            preservationManifestDigest: kept.manifestDigest,
+            expectedServerPolicyHeadRevisionId: revBefore,
+            serverPolicyNarrowingDigest: workspaceRestoreServerPolicyNarrowingDigest(loss, plan),
+          },
+        }
+      );
+      const restoreOriginalKey = workspaceRestoreW7OriginalKey(fx.workspaceId, fx.adminId, w7ReqId);
+      const verifiedSource = await fileWorkerVerifyWorkspaceBackup({
+        dataRoot: fx.dataRoot,
+        workspaceId: fx.workspaceId,
+        backupId,
+        expectedPurposes: ['backup', 'preservation'],
+      });
+
+      const bindFinish = async (finishReqId: string) => {
+        await getCoreStorageClient(fx.dataRoot).write(
+          coreTarget(fx.dataRoot),
+          workspaceStorageOperations.ops.recoveryFinishRequest,
+          {
+            caller: callerB,
+            actor: restoreB.actor,
+            workspaceId: fx.workspaceId,
+            requestId: finishReqId,
+            restoreOriginalKey,
+            w7Revision: w7.value.registryRevision,
+          }
+        );
+      };
+
+      const attemptPlace = (finishReqId: string) =>
+        placeRestore(fx.dataRoot, {
+          ...restoreB,
+          command: dmgCommand,
+          requestId: w7ReqId,
+          finish: { requestId: finishReqId, requestedBy: fx.adminId },
+          replaced: w7.value,
+          verified: {
+            manifestDigest: verifiedSource.manifestDigest,
+            totalBytes: verifiedSource.totalBytes,
+          },
+          preservationBackupId,
+          preservationManifestDigest: kept.manifestDigest,
+          failedChecks: dmgPreview.coverage.liveDamage.failedChecks,
+          channelsBlocked: () => false,
+          fileAdmission: undefined,
+          budget: restoreBudget(),
+        });
+
+      return {
+        fx,
+        adminBId,
+        revBefore,
+        restoreOriginalKey,
+        bindFinish,
+        attemptPlace,
+      };
+    };
+
+    const assertNoW1NarrowingOrSuccessAudit = (
+      dataRoot: string,
+      workspaceId: string,
+      revBefore: string,
+      finishReqId: string
+    ) => {
+      const coreDb = new Database(coreDbPath(dataRoot), { readonly: true });
+      try {
+        const readTx = createStagingReadTx(coreDb);
+        expect(readPolicyHeadIdInTx(readTx, { kind: 'server' })).toBe(revBefore);
+        const w1Count = readTx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count FROM lifecycle_original_commits
+           WHERE object_name = 'Workspace' AND edge_id = 'W1'
+             AND original_key LIKE ?`,
+          `workspace-w1-restore:${workspaceId}:%`
+        );
+        expect(w1Count?.count).toBe(0);
+        const successFinishAudit = readTx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count FROM audit_events
+           WHERE workspace_id = ? AND action = 'workspace.recovery-finish'
+             AND request_id = ? AND outcome = 'succeeded'`,
+          workspaceId,
+          finishReqId
+        );
+        expect(successFinishAudit?.count).toBe(0);
+      } finally {
+        coreDb.close();
+      }
+    };
+
+    // 1. Early receipt loss during its TTL -> refuses recovery_required with zero W1/narrowing/Audit!
+    const a1 = await setupDamagedAttempt('Finish Receipt Early Loss Harbor');
+    const earlyLossReqId = randomUUID();
+    await a1.bindFinish(earlyLossReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', earlyLossReqId, {
+        workspaceId: a1.fx.workspaceId,
+        actorId: a1.adminBId,
+      });
+      const coreDb = new Database(coreDbPath(a1.fx.dataRoot));
+      try {
+        coreDb.prepare('DELETE FROM idempotency_requests WHERE request_key = ?').run(key);
+      } finally {
+        coreDb.close();
+      }
+    }
+    await expect(a1.attemptPlace(earlyLossReqId)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await shutdownAllCoreStorageClients({ drain: true });
+    assertNoW1NarrowingOrSuccessAudit(
+      a1.fx.dataRoot,
+      a1.fx.workspaceId,
+      a1.revBefore,
+      earlyLossReqId
+    );
+
+    // 2. Malformed live interval (expires_at - created_at !== DEFAULT_IDEMPOTENCY_TTL_MS) -> refuses recovery_required with zero effects!
+    const a2 = await setupDamagedAttempt('Finish Receipt Malformed Interval Harbor');
+    const badIntervalReqId = randomUUID();
+    await a2.bindFinish(badIntervalReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', badIntervalReqId, {
+        workspaceId: a2.fx.workspaceId,
+        actorId: a2.adminBId,
+      });
+      const coreDb = new Database(coreDbPath(a2.fx.dataRoot));
+      try {
+        const row = coreDb
+          .prepare('SELECT created_at FROM idempotency_requests WHERE request_key = ?')
+          .get(key) as { readonly created_at: string };
+        const bogusExpiresAt = new Date(Date.parse(row.created_at) + 60_000).toISOString();
+        coreDb
+          .prepare('UPDATE idempotency_requests SET expires_at = ? WHERE request_key = ?')
+          .run(bogusExpiresAt, key);
+      } finally {
+        coreDb.close();
+      }
+    }
+    await expect(a2.attemptPlace(badIntervalReqId)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await shutdownAllCoreStorageClients({ drain: true });
+    assertNoW1NarrowingOrSuccessAudit(
+      a2.fx.dataRoot,
+      a2.fx.workspaceId,
+      a2.revBefore,
+      badIntervalReqId
+    );
+
+    // 3. Genuinely expired-and-retained receipt (exact DEFAULT_IDEMPOTENCY_TTL_MS interval, expired in the past) -> succeeds!
+    const a3 = await setupDamagedAttempt('Finish Receipt Expired Retained Harbor');
+    const expiredRetainedReqId = randomUUID();
+    await a3.bindFinish(expiredRetainedReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', expiredRetainedReqId, {
+        workspaceId: a3.fx.workspaceId,
+        actorId: a3.adminBId,
+      });
+      const createdAtMs = Date.now() - DEFAULT_IDEMPOTENCY_TTL_MS - 86_400_000;
+      const createdAtIso = new Date(createdAtMs).toISOString();
+      const expiresAtIso = new Date(createdAtMs + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+      const coreDb = new Database(coreDbPath(a3.fx.dataRoot));
+      try {
+        coreDb
+          .prepare(
+            'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?'
+          )
+          .run(createdAtIso, expiresAtIso, key);
+        coreDb
+          .prepare(
+            `UPDATE audit_events SET created_at = ?
+             WHERE workspace_id = ? AND action = 'workspace.recovery-finish.request' AND request_id = ?`
+          )
+          .run(createdAtIso, a3.fx.workspaceId, expiredRetainedReqId);
+      } finally {
+        coreDb.close();
+      }
+    }
+    const expiredDone = await a3.attemptPlace(expiredRetainedReqId);
+    expect(expiredDone.currentRevision).toBeGreaterThan(0);
+
+    // 4. Genuinely pruned receipt AFTER its TTL elapsed -> succeeds under durable Audit evidence!
+    const a4 = await setupDamagedAttempt('Finish Receipt Pruned Harbor');
+    const prunedReqId = randomUUID();
+    await a4.bindFinish(prunedReqId);
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const key = storageIdempotencyKey('workspace.recovery-finish', prunedReqId, {
+        workspaceId: a4.fx.workspaceId,
+        actorId: a4.adminBId,
+      });
+      const oldCreatedIso = new Date(
+        Date.now() - DEFAULT_IDEMPOTENCY_TTL_MS - 86_400_000
+      ).toISOString();
+      const coreDb = new Database(coreDbPath(a4.fx.dataRoot));
+      try {
+        coreDb.prepare('DELETE FROM idempotency_requests WHERE request_key = ?').run(key);
+        coreDb
+          .prepare(
+            `UPDATE audit_events SET created_at = ?
+             WHERE workspace_id = ? AND action = 'workspace.recovery-finish.request' AND request_id = ?`
+          )
+          .run(oldCreatedIso, a4.fx.workspaceId, prunedReqId);
+      } finally {
+        coreDb.close();
+      }
+    }
+    const prunedDone = await a4.attemptPlace(prunedReqId);
+    expect(prunedDone.currentRevision).toBeGreaterThan(0);
   });
 });
