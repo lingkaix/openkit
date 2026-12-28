@@ -60,6 +60,7 @@ import { useWorkspaceStore } from '../workspace-store';
 import {
   AdministrationConfigurationReview,
   type ConfigurationCandidate,
+  PreUpdatePolicyConfigurationCandidateSchema,
 } from './AdministrationConfigurationReview';
 
 const administrationKeys = {
@@ -1726,6 +1727,18 @@ async function discoverAdministrationCandidates(
     if (catalog.success) {
       if (!configuration) {
         configuration = { candidate: artifactRef, details: catalog.data, outcome: null };
+      }
+      continue;
+    }
+    const preUpdatePolicy = PreUpdatePolicyConfigurationCandidateSchema.safeParse(content);
+    if (preUpdatePolicy.success) {
+      if (!configuration) {
+        configuration = {
+          candidate: artifactRef,
+          details: preUpdatePolicy.data,
+          outcome: null,
+          preparedBeforeUpdate: true,
+        };
       }
       continue;
     }

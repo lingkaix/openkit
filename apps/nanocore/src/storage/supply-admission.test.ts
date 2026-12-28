@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { callableOperations, type PublicEntry, prepareOperation } from '../operation-admission.js';
 import { entryClasses } from '../policy/default-policy.js';
 import { supplyCommands } from '../test-support/supply-commands.js';
-import { createStorageFixture } from './test-support/storage-fixture.js';
+import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
 
 it('checks current supply authority in discovery and again before a write', async () => {
   const userId = allocateEntityId('usr');
@@ -28,6 +28,7 @@ it('checks current supply authority in discovery and again before a write', asyn
       (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
       VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`)
       .run(adminTokenId, userId, time);
+    initializeFixturePolicy(fixture);
     const commands = supplyCommands(workspaceId);
     const ids = [...new Set(commands.map(({ id }) => id))];
     expect(await callableOperations(owner, session, ids)).toEqual(new Set(ids));
