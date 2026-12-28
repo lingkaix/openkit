@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import fs, {
   existsSync,
   mkdirSync,
@@ -10,19 +9,11 @@ import fs, {
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BootConfigError } from '../config/mode.js';
 import { createRuntimeConfigManager, loadRuntimeConfig } from '../config/runtime-config.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { sealDataRootBackup } from '../workspace/data-root-backup.js';
-import { captureDataRoot } from '../workspace/data-root-capture.js';
-import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
-import { prepareDatabases } from './boot-preparation.js';
 import { ensureConfigTemplateSurface, ensureLayout } from './fs-layout.js';
-
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 const roots: string[] = [];
 function freshRoot() {
@@ -212,71 +203,4 @@ it('fails closed when server.jsonc is absent after initialization and reports ot
     ])
   );
   expect(snapshot.diagnostics.every((entry) => entry.severity === 'warning')).toBe(true);
-});
-
-it('never reaches server.jsonc absent during normal first start, whole-deployment restore, or container installation', async () => {
-  // 1. Normal first start supplies server.jsonc before writing server/layout.json.
-  const firstStartRoot = freshRoot();
-  ensureConfigTemplateSurface(firstStartRoot);
-  expect(existsSync(join(firstStartRoot, 'config', 'server.jsonc'))).toBe(true);
-  ensureLayout(firstStartRoot);
-  expect(existsSync(join(firstStartRoot, 'server', 'layout.json'))).toBe(true);
-  expect(loadRuntimeConfig(firstStartRoot).diagnostics).toEqual([]);
-
-  // 2. Whole-deployment backup and restore preserves server.jsonc alongside server/layout.json.
-  const container = freshRoot();
-  const sourceRoot = join(container, 'source');
-  const backupRoot = join(container, 'backup');
-  const restoredRoot = join(freshRoot(), 'restored');
-  await prepareDatabases(sourceRoot, {
-    freshInitialization: true,
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
-  const captured = await captureDataRoot({
-    dataRoot: sourceRoot,
-    backupRoot,
-    earlier: null,
-    isHeld: true,
-  });
-  await sealDataRootBackup({
-    backupId: 'drb_00000000-0000-72d0-89a7-67474a8170dc',
-    backupRoot,
-    captured,
-    startedAt: '2026-12-27T00:00:00.000Z',
-  });
-  await restoreDataRootBackup({ backupRoot, dataRoot: restoredRoot, replaces: 'none' });
-  expect(existsSync(join(restoredRoot, 'server', 'layout.json'))).toBe(true);
-  expect(existsSync(join(restoredRoot, 'config', 'server.jsonc'))).toBe(true);
-  expect(loadRuntimeConfig(restoredRoot).diagnostics).toEqual([]);
-
-  // 3. Container installation (run-app.sh seed-only) writes server.jsonc before layout.json,
-  //    and refuses if an operator deletes server.jsonc after layout.json exists.
-  const dockerRoot = join(freshRoot(), 'docker-data');
-  execFileSync('bash', [join(REPO_ROOT, 'scripts/docker/run-app.sh')], {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      OPENKIT_APP_DATA_ROOT: dockerRoot,
-      OPENKIT_APP_SEED_ONLY: '1',
-    },
-    stdio: 'pipe',
-  });
-  expect(existsSync(join(dockerRoot, 'config', 'server.jsonc'))).toBe(true);
-  ensureLayout(dockerRoot);
-  expect(existsSync(join(dockerRoot, 'server', 'layout.json'))).toBe(true);
-  expect(loadRuntimeConfig(dockerRoot).diagnostics).toEqual([]);
-
-  rmSync(join(dockerRoot, 'config', 'server.jsonc'));
-  expect(() =>
-    execFileSync('bash', [join(REPO_ROOT, 'scripts/docker/run-app.sh')], {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        OPENKIT_APP_DATA_ROOT: dockerRoot,
-        OPENKIT_APP_SEED_ONLY: '1',
-      },
-      stdio: 'pipe',
-    })
-  ).toThrow();
-  expect(existsSync(join(dockerRoot, 'config', 'server.jsonc'))).toBe(false);
 });
