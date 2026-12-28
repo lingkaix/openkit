@@ -516,12 +516,8 @@ describe('a restore that stopped', () => {
             expect(selectAttempt(replay.attempt)).toEqual(first.selection);
             continue;
           }
-          // After seven days only the record of the change tells that its request was used.
-          const code =
-            receipt === 'live' || repeated === request
-              ? 'idempotency_key_conflict'
-              : 'recovery_required';
-          expect([reply.status, reply.body.code]).toEqual([409, code]);
+          // Both spent IDs stay proved after expiry (A-PRT-103); every other repeat conflicts.
+          expect([reply.status, reply.body.code]).toEqual([409, 'idempotency_key_conflict']);
         }
       }
       const ambiguous = await call(core, 'workspace.recovery-inspect', {

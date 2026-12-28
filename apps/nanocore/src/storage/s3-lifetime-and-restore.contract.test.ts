@@ -13,6 +13,7 @@ import {
 } from '../capability/gateway-storage.js';
 import { pruneGoneWorkspaceReadReceiptsInTx } from '../history/thread-read-receipts.js';
 import { isRoutineBaselineCallAllow } from '../policy/interception.js';
+import { prepareControlPermissionDecision } from '../policy/permission-decisions.js';
 import { decisions as policyDecisionsCopy } from '../policy/policy-copy.js';
 import {
   isLaunchEpochClosedAndFencedInTx,
@@ -20,6 +21,7 @@ import {
 } from '../runtime/worker-control-storage-ops.js';
 import type { StorageReadTx, StorageWriteTx } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
+import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import { WorkspaceCopy } from './workspace-copy.js';
 
 function wrapTx(db: Database.Database): StorageWriteTx {
@@ -361,29 +363,84 @@ describe('S3 lifetime and restore preservation contracts (§4.5, §5.2)', () => 
       });
       expect(gatewayCopy[0]?.tables).toContain('call_route_entries');
 
-      // 2. Governed decision proof referencing a decision ID reports decisionPresent=false when missing (never invents).
+      // 2a. Starting a call with a decision proof whose permission_decisions row does not exist
+      // MUST refuse before dispatch (S3 §4.4, admit-proof-decision-not-found) with zero writes.
       const missingDecId = allocateEntityId('pd');
+      const governedContext = {
+        workspaceId: wsId,
+        family: 'mcp' as const,
+        operation: 'tools/call',
+        capabilityId: 'mcp.demo.tool',
+        redactionClass: 'metadata-only' as const,
+        authorityActor: { kind: 'user' as const, id: userId },
+        requestId: randomUUID(),
+      };
+      let missingDecisionError: unknown;
+      try {
+        startCapabilityCallInTx(tx, 'workspace', wsId, {
+          context: governedContext,
+          admissionProof: {
+            kind: 'decision',
+            admissionDecisionId: missingDecId,
+          },
+          now,
+        });
+      } catch (error) {
+        missingDecisionError = error;
+      }
+      expect(missingDecisionError).toBeInstanceOf(StorageOperationRefusalError);
+      expect(missingDecisionError).toMatchObject({
+        code: 'invalid_request',
+        diagnostic: { check: 'admit-proof-decision-not-found', stage: 'validate' },
+      });
+      expect(tx.all('SELECT call_id FROM capability_calls')).toHaveLength(1);
+      expect(tx.all('SELECT decision_id FROM permission_decisions')).toHaveLength(0);
+
+      // 2b. Admit with real linked decision evidence through its owner, verify intact link first,
+      // then remove the decision row post-admission to show honest missing-link reporting (never invents).
+      const decisionId = allocateEntityId('pd');
+      const linkedDecision = prepareControlPermissionDecision({
+        ownerScope: 'workspace',
+        workspaceId: wsId,
+        decisionId,
+        policyEngineVersion: 'policy-kernel-v1',
+        policySnapshotId: 'policy:sha256:snap_dec',
+        subjectSummary: { actorKind: 'user', userId },
+        action: 'mcp.tools/call',
+        resourceSummary: { capabilityId: 'mcp.demo.tool', workspaceId: wsId },
+        contextSummary: { family: 'mcp', operation: 'tools/call' },
+        result: 'allow',
+        reasonCode: 'explicit_allow',
+        enforcementPoint: 'mcp.gateway.tools_call',
+        now: new Date(now),
+      });
       const decCall = startCapabilityCallInTx(tx, 'workspace', wsId, {
-        context: {
-          workspaceId: wsId,
-          family: 'mcp',
-          operation: 'tools/call',
-          capabilityId: 'mcp.demo.tool',
-          redactionClass: 'metadata-only',
-          authorityActor: { kind: 'user', id: userId },
-          requestId: randomUUID(),
-        },
+        context: { ...governedContext, requestId: randomUUID() },
+        decision: linkedDecision,
         admissionProof: {
           kind: 'decision',
-          admissionDecisionId: missingDecId,
+          admissionDecisionId: decisionId,
         },
         now,
       });
+      expect(tx.all('SELECT decision_id FROM permission_decisions')).toHaveLength(1);
+      expect(readCapabilityAdmissionProofInTx(tx, decCall.id)).toMatchObject({
+        kind: 'decision',
+        callId: decCall.id,
+        admissionDecisionId: decisionId,
+        decisionPresent: true,
+        decisionResult: 'allow',
+      });
+
+      const deletedDecision = db
+        .prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`)
+        .run(decisionId);
+      expect(deletedDecision.changes).toBe(1);
       const decProof = readCapabilityAdmissionProofInTx(tx, decCall.id);
       expect(decProof).toMatchObject({
         kind: 'decision',
         callId: decCall.id,
-        admissionDecisionId: missingDecId,
+        admissionDecisionId: decisionId,
         decisionPresent: false,
         decisionResult: null,
       });
