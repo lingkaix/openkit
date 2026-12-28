@@ -10,6 +10,7 @@ import {
   PolicyRevisionScopeSchema,
   RequestIdSchema,
   TimestampSchema,
+  UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
@@ -21,6 +22,7 @@ export const PolicyRevisionOriginSchema = z.enum([
   'shipped-defaults',
   'admitted-import',
   'publication',
+  'restore-authority-narrowing',
 ]);
 
 /** Typed initial-origin provenance projected for history and audit inspection. */
@@ -63,21 +65,48 @@ export const PolicyRevisionPublicationProvenanceSchema = z.strictObject({
 });
 
 /** Immutable Policy revision summary with separate head pointer metadata. */
-export const PolicyRevisionRecordSchema = z.strictObject({
-  scope: PolicyRevisionScopeSchema,
-  revisionId: PolicyDigestV1Schema,
-  predecessorRevisionId: PolicyDigestV1Schema.nullable(),
-  origin: PolicyRevisionOriginSchema,
-  contentDigest: PolicyDigestV1Schema,
-  documentSchemaVersion: z.literal(1),
-  requiredFormatVersion: z.literal(1),
-  document: PolicyDocumentV1Schema,
-  initial: PolicyRevisionInitialProvenanceSchema.nullable(),
-  publication: PolicyRevisionPublicationProvenanceSchema.nullable(),
-  auditEventId: AuditEventIdSchema,
-  publishedAt: TimestampSchema,
-  extensions: z.strictObject({ schemaVersion: z.literal(1) }).nullable(),
-});
+export const PolicyRevisionRecordSchema = z
+  .strictObject({
+    scope: PolicyRevisionScopeSchema,
+    revisionId: PolicyDigestV1Schema,
+    predecessorRevisionId: PolicyDigestV1Schema.nullable(),
+    origin: PolicyRevisionOriginSchema,
+    contentDigest: PolicyDigestV1Schema,
+    documentSchemaVersion: z.literal(1),
+    requiredFormatVersion: z.literal(1),
+    document: PolicyDocumentV1Schema,
+    initial: PolicyRevisionInitialProvenanceSchema.nullable(),
+    publication: PolicyRevisionPublicationProvenanceSchema.nullable(),
+    restore: z
+      .strictObject({
+        decidingActor: z.strictObject({
+          kind: z.literal('system'),
+          id: z.literal('openkit-restore'),
+          responsibleUserId: UserIdSchema.nullable(),
+        }),
+        requestKey: z.string().min(1),
+        originalInputHash: PolicyDigestV1Schema,
+        targetGenerationDigest: PolicyDigestV1Schema,
+      })
+      .optional(),
+    auditEventId: AuditEventIdSchema,
+    publishedAt: TimestampSchema,
+    extensions: z.strictObject({ schemaVersion: z.literal(1) }).nullable(),
+  })
+  .refine((record) => {
+    if (record.origin === 'restore-authority-narrowing')
+      return (
+        record.scope.kind === 'server' &&
+        record.predecessorRevisionId !== null &&
+        !!record.restore &&
+        record.initial === null &&
+        record.publication === null
+      );
+    if (record.restore) return false;
+    return record.origin === 'publication'
+      ? record.predecessorRevisionId !== null && !!record.publication && record.initial === null
+      : record.predecessorRevisionId === null && !!record.initial && record.publication === null;
+  }, 'Policy revision provenance must match its origin.');
 
 /** Semantic Policy diff returned by comparison and dry-run previews. */
 export const PolicyRevisionDiffSchema = z.strictObject({

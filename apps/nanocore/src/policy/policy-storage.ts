@@ -35,6 +35,7 @@ import {
   getOpenKitAccessTokenRecordInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
 } from '../auth/identity-tx.js';
+import type { RevisionOrigin } from '../config/index.js';
 import { readThreadRow } from '../history/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
@@ -1948,7 +1949,7 @@ export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
         readonly initialized: boolean;
         readonly headRevisionId: string | null;
         readonly contentDigest: string | null;
-        readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication' | null;
+        readonly origin: RevisionOrigin | null;
         readonly document: PolicyDocumentV1 | null;
         readonly shippedDefaultsApply: boolean;
         readonly writes: number;
@@ -2521,7 +2522,7 @@ export async function readActiveServerPolicyOffMain(
   readonly initialized: boolean;
   readonly headRevisionId: string | null;
   readonly contentDigest: string | null;
-  readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication' | null;
+  readonly origin: RevisionOrigin | null;
   readonly document: PolicyDocumentV1 | null;
   readonly shippedDefaultsApply: boolean;
   readonly writes: number;
