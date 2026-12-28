@@ -27,6 +27,7 @@ import {
 } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { verifySkillSnapshotAt } from '../catalog/resource-catalog.js';
 import {
   readSupplyCatalogDocumentInTx,
@@ -45,7 +46,7 @@ import {
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { ensureConfigSpineSchema, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { convertLightAppSqliteForA1 } from '../generative-kernel/app-database.js';
 import { openAppDbReadOnly } from '../generative-kernel/app-db.js';
 import {
@@ -61,6 +62,7 @@ import {
   StoredLightAppSnapshotV1Schema,
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { readSubscriptionAccountObservationInTx } from '../llm/provider-subscription-sql.js';
 import { sealKeyCheck, sealMaterial } from '../vault/vault-material.js';
@@ -69,10 +71,12 @@ import {
   getChannelRefusalShutdownFence,
   isChannelReleaseBlockedInSql,
   keepChannelRefusalInSql,
+  WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { applyNativeScopeMigrations, LIGHT_APP_DB_BASENAME } from './migrate.js';
 import { WorkspaceCopy } from './workspace-copy.js';
+import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
 
 const tempDirs: string[] = [];
 const liveDataRoots: string[] = [];
@@ -511,6 +515,55 @@ function seedPopulatedPre0004LightApp(args: {
   return { colId, rev1Digest, rev2Digest, historicOldDigest };
 }
 
+function seedControlWorkspaceRow(
+  dbPath: string,
+  input: {
+    readonly workspaceId: string;
+    readonly kind: 'general' | 'personal' | 'administration';
+    readonly name?: string | undefined;
+    readonly importedFrom?:
+      | {
+          readonly sourceDeploymentId: string;
+          readonly sourceWorkspaceId: string;
+          readonly exportCreatedAt: string;
+          readonly manifestDigest: string;
+        }
+      | undefined;
+    readonly createdAt?: string | undefined;
+    readonly updatedAt?: string | undefined;
+  }
+): void {
+  const db = new Database(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS control_workspaces (
+        id TEXT PRIMARY KEY NOT NULL,
+        schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+        revision INTEGER NOT NULL CHECK (revision > 0),
+        record_json TEXT NOT NULL CHECK (json_valid(record_json) AND json_type(record_json, '$.status') IS NULL)
+      );
+    `);
+    const createdAt = input.createdAt ?? '2026-12-01T00:00:00.000Z';
+    const updatedAt = input.updatedAt ?? '2026-12-10T00:00:00.000Z';
+    const retained = StoredWorkspaceV1Schema.parse(
+      writeRetainedV1({
+        id: input.workspaceId,
+        kind: input.kind,
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.importedFrom !== undefined ? { importedFrom: input.importedFrom } : {}),
+        createdAt,
+        updatedAt,
+      })
+    );
+    db.prepare(
+      `INSERT OR REPLACE INTO control_workspaces (id, schema_version, revision, record_json)
+       VALUES (?, ?, 1, ?)`
+    ).run(input.workspaceId, retained.schemaVersion, JSON.stringify(retained));
+  } finally {
+    db.close();
+  }
+}
+
 function seedBaselineRoots(sourceRoot: string, recoveryRoot: string, deploymentId: string): void {
   mkdirSync(join(sourceRoot, 'server', 'db'), { recursive: true });
   mkdirSync(join(sourceRoot, 'config', 'providers'), { recursive: true });
@@ -520,6 +573,11 @@ function seedBaselineRoots(sourceRoot: string, recoveryRoot: string, deploymentI
   mkdirSync(join(sourceRoot, 'users', USR_ALICE_ID, 'config'), { recursive: true });
   mkdirSync(join(sourceRoot, 'users', USR_ALICE_ID, 'db'), { recursive: true });
   mkdirSync(join(recoveryRoot, 'server'), { recursive: true });
+
+  seedControlWorkspaceRow(testSqlRunner.resolveWorkspaceDbPath(sourceRoot, WS_TEAM_ID), {
+    workspaceId: WS_TEAM_ID,
+    kind: 'general',
+  });
 
   const layout = JSON.stringify({ layoutVersion: 1, deploymentId });
   writeFileSync(join(sourceRoot, 'server', 'layout.json'), layout);
@@ -613,11 +671,22 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     fence.resetForTest();
 
     const stagedDb = new Database(':memory:');
-    stagedDb.exec(
-      `CREATE TABLE audit_events (workspace_id TEXT, action TEXT, summary TEXT, resource_revision INTEGER);`
+    applyNativeScopeMigrations(stagedDb, 'workspace');
+    const stagedWsRow = StoredWorkspaceV1Schema.parse(
+      writeRetainedV1({
+        id: WS_FENCE_ID,
+        kind: 'general',
+        name: 'Fenced WS',
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T00:00:00.000Z',
+      })
     );
+    stagedDb
+      .prepare(
+        `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, ?, 1, ?)`
+      )
+      .run(WS_FENCE_ID, stagedWsRow.schemaVersion, JSON.stringify(stagedWsRow));
     const stagedTx = wrapDb(stagedDb);
-    ensureConfigSpineSchema(stagedTx, 'workspace');
     const { initializeConfigRevisionInTx } = await import('../config/config-spine-sql.js');
     initializeConfigRevisionInTx(stagedTx, workspaceSettingsKindDescriptor, {
       key: {
@@ -636,19 +705,35 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       },
       auditEventId: 'aud_b',
       publishedAt: '2026-12-27T00:00:00.000Z',
-      targetGeneration: 'gen_1',
+      targetGeneration: '1',
     });
 
+    const restoreRequestId = randomUUID();
+    const keepRefusalAudit = prepareAuditEvent({
+      workspaceId: WS_FENCE_ID,
+      action: 'workspace.channels.keep-refusal',
+      category: 'command',
+      actor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
+      requestId: restoreRequestId,
+      outcome: 'succeeded',
+      resource: `workspace:${WS_FENCE_ID}`,
+      severity: 'info',
+      now: new Date('2026-12-28T05:00:00.000Z'),
+      summary: 'Preserved Channel refusal during single-Workspace restore.',
+    });
     const keepRes = keepChannelRefusalInSql({
       stagedTx,
       workspaceId: WS_FENCE_ID,
-      targetGeneration: 'gen_2',
+      targetGeneration: '2',
       actor: { kind: 'user', id: 'usr_admin' },
-      requestId: 'req_restore_1',
-      decisionId: 'dec_restore_1',
-      auditEventId: 'aud_restore_1',
+      requestId: restoreRequestId,
+      decisionId: null,
+      auditEventId: keepRefusalAudit.id,
       publishedAt: '2026-12-28T05:00:00.000Z',
       replacedState: { channels: 'on', hasOpenRefusal: true, liveBlocked: false },
+      onRecordKeepRefusalAudit: () => {
+        appendAuditEvent(stagedTx, keepRefusalAudit);
+      },
     });
     expect(keepRes.addedRefusal).toBe(true);
     expect(
@@ -2096,6 +2181,255 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
       })
     ).toThrow(/Unsupported retained catalog filesystem entry|symbolic link/i);
     expect(snapshotTreeDigests(sourceRoot)).toEqual(symlinkBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+  });
+
+  it('converts Workspace names into control_workspaces atomically across active, archived, personal, and pending-deletion Workspaces and refuses missing or blank sources', () => {
+    const sourceRoot = makeDir('s2-ws-name-src-');
+    const recoveryRoot = makeDir('s2-ws-name-rec-');
+    const candRoot = makeDir('s2-ws-name-cand-');
+    const deploymentId = 'dep_0195f000-0000-7000-8000-000000000022';
+    seedBaselineRoots(sourceRoot, recoveryRoot, deploymentId);
+
+    const wsArchivedId = allocateEntityId('ws');
+    const wsPersonalId = allocateEntityId('ws');
+    const wsPendingDeleteId = allocateEntityId('ws');
+    const wsDeletedId = allocateEntityId('ws');
+    const importedFrom = {
+      sourceDeploymentId: allocateEntityId('dep'),
+      sourceWorkspaceId: allocateEntityId('ws'),
+      exportCreatedAt: '2026-11-01T00:00:00.000Z',
+      manifestDigest: `sha256:${'d'.repeat(64)}`,
+    };
+
+    const extraWorkspaces: Array<{
+      readonly id: string;
+      readonly kind: 'general' | 'personal';
+      readonly name: string;
+      readonly staleRowName?: string;
+      readonly importedFrom?: typeof importedFrom;
+      readonly status: 'active' | 'deleting';
+      readonly lifecycleState: 'active' | 'archived';
+      readonly deleteAfter: number;
+      readonly channels?: 'off';
+    }> = [
+      {
+        id: wsArchivedId,
+        kind: 'general',
+        name: 'Archived Operations',
+        staleRowName: 'Stale Pre-Conversion Name',
+        importedFrom,
+        status: 'active',
+        lifecycleState: 'archived',
+        deleteAfter: 0,
+        channels: 'off',
+      },
+      {
+        id: wsPersonalId,
+        kind: 'personal',
+        name: 'Alice Personal Space',
+        status: 'active',
+        lifecycleState: 'active',
+        deleteAfter: 0,
+      },
+      {
+        id: wsPendingDeleteId,
+        kind: 'general',
+        name: 'Pending Archive Deletion',
+        status: 'deleting',
+        lifecycleState: 'archived',
+        deleteAfter: 1,
+      },
+    ];
+
+    // Seed core.sqlite workspace_registry including an already-deleted tombstone (no files on disk).
+    const coreDb = new Database(join(sourceRoot, 'server', 'db', 'core.sqlite'));
+    try {
+      coreDb.exec(`
+        CREATE TABLE workspace_registry (
+          workspace_id TEXT PRIMARY KEY NOT NULL,
+          owner_user_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          lifecycle_state TEXT NOT NULL,
+          active_db_generation INTEGER DEFAULT 1,
+          delete_after INTEGER DEFAULT 0 NOT NULL,
+          revision INTEGER DEFAULT 1 NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      const insertReg = coreDb.prepare(
+        `INSERT INTO workspace_registry (
+          workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
+          delete_after, revision, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 1, ?, 1, '2026-12-01T00:00:00.000Z', '2026-12-10T00:00:00.000Z')`
+      );
+      insertReg.run(WS_TEAM_ID, USR_ALICE_ID, 'active', 'active', 0);
+      for (const ws of extraWorkspaces) {
+        insertReg.run(ws.id, USR_ALICE_ID, ws.status, ws.lifecycleState, ws.deleteAfter);
+      }
+      insertReg.run(wsDeletedId, USR_ALICE_ID, 'deleted', 'deleted', 1);
+    } finally {
+      coreDb.close();
+    }
+
+    for (const ws of extraWorkspaces) {
+      mkdirSync(join(sourceRoot, 'workspaces', ws.id, 'config'), { recursive: true });
+      mkdirSync(join(sourceRoot, 'workspaces', ws.id, 'db'), { recursive: true });
+      writeFileSync(
+        join(sourceRoot, 'workspaces', ws.id, 'config', 'workspace.jsonc'),
+        JSON.stringify({
+          schemaVersion: 1,
+          workspace: {
+            name: ws.name,
+            ...(ws.channels === 'off' ? { channels: 'off' } : {}),
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          },
+        })
+      );
+      seedControlWorkspaceRow(testSqlRunner.resolveWorkspaceDbPath(sourceRoot, ws.id), {
+        workspaceId: ws.id,
+        kind: ws.kind,
+        ...(ws.staleRowName !== undefined ? { name: ws.staleRowName } : {}),
+        ...(ws.importedFrom !== undefined ? { importedFrom: ws.importedFrom } : {}),
+        createdAt: '2026-11-01T00:00:00.000Z',
+        updatedAt: '2026-12-15T00:00:00.000Z',
+      });
+    }
+
+    const result = convertA1DataRootInStaging({
+      sourceRoot,
+      recoveryCopyRoot: recoveryRoot,
+      candidateRoot: candRoot,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_ws_names_1',
+      convertedAt: '2026-12-28T12:50:00.000Z',
+    });
+
+    expect(result.convertedWorkspaceIds).toEqual(
+      [WS_TEAM_ID, wsArchivedId, wsPersonalId, wsPendingDeleteId].sort()
+    );
+    expect(result.convertedWorkspaceIds).not.toContain(wsDeletedId);
+
+    // Every retained Workspace resolves via M1's single-owner reader with zero workspace.jsonc.
+    for (const check of [
+      {
+        id: WS_TEAM_ID,
+        name: 'Team WS',
+        kind: 'general',
+        channels: 'off' as const,
+        importedFrom: undefined,
+      },
+      {
+        id: wsArchivedId,
+        name: 'Archived Operations',
+        kind: 'general',
+        channels: 'off' as const,
+        importedFrom,
+      },
+      {
+        id: wsPersonalId,
+        name: 'Alice Personal Space',
+        kind: 'personal',
+        channels: undefined,
+        importedFrom: undefined,
+      },
+      {
+        id: wsPendingDeleteId,
+        name: 'Pending Archive Deletion',
+        kind: 'general',
+        channels: undefined,
+        importedFrom: undefined,
+      },
+    ]) {
+      expect(result.retiredObsoleteFiles).toContain(
+        `workspaces/${check.id}/config/workspace.jsonc`
+      );
+      expect(existsSync(join(candRoot, 'workspaces', check.id, 'config', 'workspace.jsonc'))).toBe(
+        false
+      );
+      const candDb = new Database(testSqlRunner.resolveWorkspaceDbPath(candRoot, check.id), {
+        readonly: true,
+      });
+      try {
+        const identity = readWorkspaceIdentityInTx(wrapDb(candDb), check.id);
+        expect(identity).not.toBeNull();
+        expect(identity?.storageOwner).toBe('s2-sqlite');
+        expect(identity?.name).toBe(check.name);
+        expect(identity?.channels).toBe(check.channels);
+        expect(identity?.record.id).toBe(check.id);
+        expect(identity?.record.kind).toBe(check.kind);
+        expect(identity?.record.importedFrom).toEqual(check.importedFrom);
+      } finally {
+        candDb.close();
+      }
+    }
+
+    const recoveryBefore = snapshotTreeDigests(recoveryRoot);
+
+    // Negative 1: Blank Workspace name in workspace.jsonc refuses with source & recovery unchanged.
+    const blankSrc = join(sourceRoot, 'workspaces', wsPersonalId, 'config', 'workspace.jsonc');
+    const origPersonalConfig = readFileSync(blankSrc, 'utf8');
+    writeFileSync(
+      blankSrc,
+      JSON.stringify({
+        schemaVersion: 1,
+        workspace: { name: '   ', agents: [], internalRoles: [], roots: [] },
+      })
+    );
+    const blankBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-ws-name-blank-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_ws_names_blank',
+        convertedAt: '2026-12-28T12:51:00.000Z',
+      })
+    ).toThrow(/invalid config\/workspace\.jsonc|empty workspace name/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(blankBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+    writeFileSync(blankSrc, origPersonalConfig);
+
+    // Negative 2: Missing workspace.jsonc for a retained Workspace refuses with source & recovery unchanged.
+    rmSync(blankSrc);
+    const missingConfigBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-ws-name-missing-cfg-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_ws_names_missing_cfg',
+        convertedAt: '2026-12-28T12:52:00.000Z',
+      })
+    ).toThrow(/missing config\/workspace\.jsonc/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(missingConfigBefore);
+    expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+    writeFileSync(blankSrc, origPersonalConfig);
+
+    // Negative 3: Missing control_workspaces row refuses with source & recovery unchanged.
+    const personalDb = new Database(testSqlRunner.resolveWorkspaceDbPath(sourceRoot, wsPersonalId));
+    try {
+      personalDb.prepare(`DELETE FROM control_workspaces WHERE id = ?`).run(wsPersonalId);
+    } finally {
+      personalDb.close();
+    }
+    const missingRowBefore = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: makeDir('s2-ws-name-missing-row-'),
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_ws_names_missing_row',
+        convertedAt: '2026-12-28T12:53:00.000Z',
+      })
+    ).toThrow(/control_workspaces row is missing or mismatched/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(missingRowBefore);
     expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
   });
 });
