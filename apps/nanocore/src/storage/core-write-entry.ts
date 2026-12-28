@@ -8,7 +8,14 @@ import { Worker } from 'node:worker_threads';
 import type { CoreOwnerModuleId } from '@openkit/protocol';
 import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { type ColdDatabase, findColdDatabases } from './cold-databases.js';
+import {
+  type ColdDatabase,
+  canonicalDatabasesAreAtRest,
+  canonicalPathForDbKey,
+  databasePathIsAtRest,
+  findColdDatabases,
+  workspaceDatabasesAreAtRest,
+} from './cold-databases.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   deserializeStorageError,
@@ -346,6 +353,7 @@ export class CoreStorageClient {
     const release = this.hold(dbKey);
     try {
       await this.closeDb(dbKey);
+      await this.proveDatabaseAtRest(dbKey);
       return await fn();
     } finally {
       release();
@@ -407,6 +415,12 @@ export class CoreStorageClient {
           }
         }
         await take('hold');
+        if (
+          !options.tolerateCorruptCold &&
+          !(await workspaceDatabasesAreAtRest(this.dataRoot, workspaceId))
+        ) {
+          throw atRestUnproved();
+        }
         const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
         this.freezes.set(workspaceId, freeze);
         return await fn(freeze);
@@ -558,6 +572,7 @@ export class CoreStorageClient {
       if (this.keepsRoot()) {
         throw new ControlStoreWorkerError('unavailable', 'unknown');
       }
+      await this.proveRootAtRest();
       return;
     }
 
@@ -575,9 +590,6 @@ export class CoreStorageClient {
         } catch (error) {
           shutdownError ??= error;
         }
-      } else if (slot.failed) {
-        // Error before exit skipped the verified close: at-rest state stays unproved.
-        shutdownError ??= new ControlStoreWorkerError('unavailable', 'unknown');
       }
       let terminateConfirmed = false;
       try {
@@ -602,9 +614,19 @@ export class CoreStorageClient {
     if (this.keepsRoot()) {
       throw shutdownError ?? new ControlStoreWorkerError('unavailable', 'unknown');
     }
-    if (shutdownError !== undefined) {
-      throw shutdownError;
-    }
+    // Confirmed exit ends occupancy. Clean close is proved only from the databases on disk.
+    await this.proveRootAtRest();
+  }
+
+  /** Verify-only: a sidecar or an inspection error leaves the root unproved. */
+  private async proveRootAtRest(): Promise<void> {
+    if (!(await canonicalDatabasesAreAtRest(this.dataRoot))) throw atRestUnproved();
+  }
+
+  private async proveDatabaseAtRest(dbKey: string): Promise<void> {
+    const path = canonicalPathForDbKey(this.dataRoot, dbKey);
+    if (path === undefined) return;
+    if (!(await databasePathIsAtRest(path))) throw atRestUnproved();
   }
 
   /** Bound terminate so a hung stop reports unknown occupancy instead of waiting without end. */
@@ -1099,6 +1121,14 @@ function spawnStorageWorker(dataRoot: string): Worker {
     );
   }
   return new Worker(new URL('./storage-worker-entry.bundle.mjs', import.meta.url), { workerData });
+}
+
+const AT_REST_UNPROVED = 'databases not proved closed at rest; the next start recovers them';
+
+function atRestUnproved(): ControlStoreWorkerError {
+  return new ControlStoreWorkerError('unavailable', 'unknown', undefined, undefined, null, {
+    cause: new Error(AT_REST_UNPROVED),
+  });
 }
 
 const clientsByRoot = new Map<string, CoreStorageClient>();
