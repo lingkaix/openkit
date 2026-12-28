@@ -9,7 +9,9 @@ import { checkDocIndex, generateDocIndex, writeDocIndex } from '../scripts/gener
 import {
   classifyDocuments,
   countRootWords,
+  ROOT_BYTE_LIMIT,
   ROOT_WORD_CEILING,
+  rootByteLimitErrors,
   rootWordCeilingErrors,
   validateDocModel,
 } from '../scripts/validate-doc-model.mjs';
@@ -310,6 +312,25 @@ describe('documentation index generator', () => {
     assert.equal(errors.length, 1);
     assert.match(errors[0], /gov-docs-eval ceiling/u);
     assert.match(errors[0], new RegExp(String(ROOT_WORD_CEILING), 'u'));
+  });
+
+  it('rejects a root rule file at or above 16384 UTF-8 bytes, counting bytes not characters', () => {
+    assert.equal(ROOT_BYTE_LIMIT, 16384);
+    assert.deepEqual(rootByteLimitErrors(repoRoot), []);
+    const root = fixture();
+    const errorsFor = (content) => {
+      write(root, 'AGENTS.md', content);
+      return rootByteLimitErrors(root);
+    };
+    assert.deepEqual(errorsFor('a'.repeat(16383)), []);
+    for (const size of [16384, 16385]) {
+      const errors = errorsFor('a'.repeat(size));
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], new RegExp(`has ${size} UTF-8 bytes; it must stay below 16384`, 'u'));
+    }
+    // 5461 three-byte characters are 16383 bytes; one more ASCII byte reaches the limit at 5462 characters.
+    assert.deepEqual(errorsFor('\u4e2d'.repeat(5461)), []);
+    assert.match(errorsFor(`${'\u4e2d'.repeat(5461)}a`)[0] ?? '', /has 16384 UTF-8 bytes/u);
   });
 
   it('detects index drift and writes the projection', () => {

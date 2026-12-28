@@ -768,10 +768,28 @@ export function rootWordCeilingErrors(repoRoot) {
   return [`AGENTS.md has ${count} words, above the gov-docs-eval ceiling of ${ROOT_WORD_CEILING}`];
 }
 
+/** Root rule-file byte limit: leaves room for nested `AGENTS.md` files and clients with unmeasured load limits. */
+export const ROOT_BYTE_LIMIT = 16384;
+
+/**
+ * Returns the byte-limit failure, or an empty list when the root file is strictly below it.
+ *
+ * @param {string} repoRoot Repository root.
+ * @returns {string[]} Error messages.
+ */
+export function rootByteLimitErrors(repoRoot) {
+  const bytes = readFileSync(join(repoRoot, 'AGENTS.md')).byteLength;
+  if (bytes < ROOT_BYTE_LIMIT) return [];
+  return [
+    `AGENTS.md has ${bytes} UTF-8 bytes; it must stay below ${ROOT_BYTE_LIMIT}. Move text that does not fit to a file that AGENTS.md references or to its owning role or guide file.`,
+  ];
+}
+
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   const repoRoot = resolve(dirname(scriptPath), '..');
   const errors = [
+    ...rootByteLimitErrors(repoRoot),
     ...rootWordCeilingErrors(repoRoot),
     ...validateDocModel(repoRoot, {
       reportUnconverted: process.argv.includes('--report-unconverted')
