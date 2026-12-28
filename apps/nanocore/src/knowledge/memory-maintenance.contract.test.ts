@@ -1,11 +1,16 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import {
+  arrangeConversationPolicy,
+  arrangePersonRestriction,
+} from '../test-support/conversation-policy.js';
 import {
   type Core,
+  copyRoot,
   disposeCores,
   ok,
   type Person,
@@ -13,6 +18,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -340,4 +346,150 @@ it('Personal Memory: publishes on the authority that the person gave, and an edi
   expect(ok(await call('memory.tell', { content: 'I bake rye bread.' }))).toMatchObject({
     outcome: 'review-required',
   });
+});
+
+it('A-KNW-20, A-POL-104: isolates calling and personal Workspaces and enforces real Policy and Thread restrictions', async () => {
+  await core.stop();
+  const isolatedRoot = await copyRoot(team.dataRoot);
+  let isolated: Core | undefined;
+  try {
+    isolated = await startCore({ dataRoot: isolatedRoot, mode: 'server', identified: true });
+    const callIn = (
+      workspaceId: string,
+      operation: string,
+      input: object,
+      person: Person = team.owner
+    ) => isolated!.call(operation, { workspaceId, ...input }, person.session);
+    const selfIsolated = (operation: string, input: object, person: Person = team.owner) =>
+      isolated!.call(operation, input as Readonly<Record<string, unknown>>, person.session);
+    const personalOf = async (person: Person): Promise<string> => {
+      const { items } = ok(await selfIsolated('workspace.list', {}, person));
+      return items.find(({ workspace }: Any) => workspace.kind === 'personal').workspace.id;
+    };
+
+    const ownerPersonal = await personalOf(team.owner);
+    const outsiderPersonal = await personalOf(team.outsider);
+
+    // Outsider with a private Thread in their own personal Workspace cannot call Memory via team.workspaceId.
+    ok(await callIn(outsiderPersonal, 'thread.create', { name: 'Outsider' }, team.outsider));
+    provider.requests.length = 0;
+    const outsiderRefusal = await callIn(
+      team.workspaceId,
+      'memory.maintain',
+      { instruction: 'Outsider attempt.' },
+      team.outsider
+    );
+    expect(outsiderRefusal.status).toBe(403);
+    expect(provider.requests).toHaveLength(0);
+
+    // Calling directly from the person's own personal Workspace succeeds (callingWorkspaceId === personalWorkspaceId).
+    ok(await callIn(ownerPersonal, 'thread.create', { name: 'Personal Mine' }, team.owner));
+    play(() => finish('Personal workspace direct maintain.'));
+    expect(
+      ok(await callIn(ownerPersonal, 'memory.maintain', { instruction: 'Direct personal.' }))
+    ).toMatchObject({ outcome: 'no-change' });
+
+    // Real Workspace Thread restriction stays enforced alongside Memory maintenance in the same Workspace.
+    const restrictedSharedThreadId = await restrictThread(isolated, team.workspaceId, team.owner, {
+      readers: [team.member],
+    });
+    expect(
+      (
+        await callIn(
+          team.workspaceId,
+          'thread.read',
+          { threadId: restrictedSharedThreadId },
+          team.administrator
+        )
+      ).status
+    ).toBe(404);
+    play(() => finish('Owner still allowed with restricted shared Thread present.'));
+    expect(
+      ok(await callIn(team.workspaceId, 'memory.maintain', { instruction: 'Owner unaffected.' }))
+    ).toMatchObject({ outcome: 'no-change' });
+
+    // Member succeeds before restriction, then is denied when Server Policy prohibits turn.run for them.
+    ok(await callIn(team.workspaceId, 'thread.create', { name: 'Member Mine' }, team.member));
+    play(() => finish('Member maintain before restriction.'));
+    expect(
+      ok(
+        await callIn(
+          team.workspaceId,
+          'memory.maintain',
+          { instruction: 'Before restriction.' },
+          team.member
+        )
+      )
+    ).toMatchObject({ outcome: 'no-change' });
+
+    await isolated.stop();
+    await arrangePersonRestriction(isolatedRoot, team.administrator.userId, team.member.userId, [
+      'turn.run',
+    ]);
+    isolated = await startCore({ dataRoot: isolatedRoot, mode: 'server', identified: true });
+
+    provider.requests.length = 0;
+    expect(
+      (
+        await callIn(
+          team.workspaceId,
+          'memory.maintain',
+          { instruction: 'After turn.run restriction.' },
+          team.member
+        )
+      ).status
+    ).toBe(403);
+    expect(provider.requests).toHaveLength(0);
+    // Non-Turn user operations remain available to that member, and unrestricted owner still succeeds.
+    expect((await selfIsolated('memory.list', {}, team.member)).status).toBe(200);
+    play(() => finish('Owner still allowed after member restriction.'));
+    expect(
+      ok(await callIn(team.workspaceId, 'memory.maintain', { instruction: 'Owner still ok.' }))
+    ).toMatchObject({ outcome: 'no-change' });
+  } finally {
+    await isolated?.stop().catch(() => {});
+    await rm(isolatedRoot, { recursive: true, force: true });
+    core = await start();
+  }
+});
+
+it('A-POL-104: fails closed on missing personal Workspace Policy evidence while keeping non-Thread user operations working', async () => {
+  await core.stop();
+  const isolatedRoot = await copyRoot(team.dataRoot);
+  let isolated: Core | undefined;
+  try {
+    isolated = await startCore({ dataRoot: isolatedRoot, mode: 'server', identified: true });
+    const { items } = ok(await isolated.call('workspace.list', {}, team.owner.session));
+    const ownerPersonal = items.find(({ workspace }: Any) => workspace.kind === 'personal')
+      .workspace.id as string;
+    await isolated.stop();
+
+    // Fault injection after valid setup: remove the personal Workspace DB so its Policy cannot be opened.
+    const personalDb = workspaceGenerationPath(
+      join(isolatedRoot, 'workspaces', ownerPersonal),
+      ownerPersonal,
+      1
+    );
+    await rm(personalDb, { force: true });
+    await rm(`${personalDb}-wal`, { force: true });
+    await rm(`${personalDb}-shm`, { force: true });
+
+    isolated = await startCore({ dataRoot: isolatedRoot, mode: 'server', identified: true });
+    provider.requests.length = 0;
+    const missingPolicy = await isolated.call(
+      'memory.maintain',
+      { workspaceId: team.workspaceId, instruction: 'Should fail closed.' },
+      team.owner.session
+    );
+    expect(missingPolicy.status).toBeGreaterThanOrEqual(400);
+    expect(provider.requests).toHaveLength(0);
+
+    // User-scoped operations that need no Thread continue to work without opening the personal Workspace.
+    expect((await isolated.call('memory.list', {}, team.owner.session)).status).toBe(200);
+    expect((await isolated.call('caller.read', {}, team.owner.session)).status).toBe(200);
+  } finally {
+    await isolated?.stop().catch(() => {});
+    await rm(isolatedRoot, { recursive: true, force: true });
+    core = await start();
+  }
 });
