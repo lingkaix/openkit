@@ -28,7 +28,9 @@ import {
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { markItemsSeen, readSeenItemIds } from '../history/thread-read-receipts.js';
 import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-native.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDbWithIntegrityCheck } from './db.js';
 import { coreDbPath, serverStoragePath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
@@ -350,6 +352,9 @@ it('does not provision a NanoHost database on an existing unmarked Core root whe
   });
   try {
     applyMigrations(core);
+    controlStoreFor(core.sqlite).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
   } finally {
     core.sqlite.close();
   }
