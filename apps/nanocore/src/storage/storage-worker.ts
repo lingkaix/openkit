@@ -3,6 +3,7 @@ import { join, relative, resolve, sep } from 'node:path';
 import type { MessagePort } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { BootConfigError } from '../config/mode.js';
 import { withAppPublication } from '../generative-kernel/app-database.js';
 import type { ColdDatabase } from './cold-databases.js';
 import {
@@ -11,6 +12,7 @@ import {
   controlStoreFor,
   type StorageReadTx,
 } from './control-store.js';
+import { controlStoreDriverFailure } from './control-store-config.js';
 import {
   ControlStoreWorkerError,
   WORKSPACE_SELECTION_CHANGED,
@@ -34,6 +36,7 @@ import {
   hasRemainingTime,
   type MonotonicMs,
 } from './core-write-time.js';
+import type { ControlWorkerFailureCode } from './core-write-types.js';
 import {
   coreDbPath,
   lightAppDbPath,
@@ -288,6 +291,72 @@ function resolveOwnedTargetPath(
   return { subjectId, expectedPath, normalizedGeneration };
 }
 
+/**
+ * Closed internal `StorageErrorDiagnostic.check` tokens emitted ONLY when `storage-worker.ts`
+ * proves a local database fault at a Workspace or User target file boundary (after shared Core
+ * selection / registry admission has succeeded). Never stamped for Core reads/writes, shared
+ * worker failures, cancellation, transient busy/no-space, or unknown/catch-all errors.
+ */
+export const SCOPED_TARGET_DB_FAULT_CHECK = {
+  workspace: 'scoped-workspace-db-fault',
+  user: 'scoped-user-db-fault',
+} as const;
+
+export type ScopedTargetDbFaultScope = keyof typeof SCOPED_TARGET_DB_FAULT_CHECK;
+export type ScopedTargetDbFaultCheck =
+  (typeof SCOPED_TARGET_DB_FAULT_CHECK)[ScopedTargetDbFaultScope];
+
+const SCOPED_BOOT_CONFIG_WORKER_CODES = new Set<ControlWorkerFailureCode>([
+  'migration_missing',
+  'migration_failed',
+  'migration_unsupported_core',
+  'migration_unsupported_user',
+  'migration_unsupported_workspace',
+  'migration_unsupported_app',
+]);
+
+function scopedTargetDbFaultCheck(scope: StorageScope): ScopedTargetDbFaultCheck | undefined {
+  if (scope === 'workspace') return SCOPED_TARGET_DB_FAULT_CHECK.workspace;
+  if (scope === 'user') return SCOPED_TARGET_DB_FAULT_CHECK.user;
+  return undefined;
+}
+
+/**
+ * Re-throws `error`, attaching a closed target-scope `diagnostic.check` ONLY for proved local
+ * Workspace/User SQLite corruption (`SQLITE_CORRUPT`/`NOTADB`/`FORMAT`) or open-stage ledger
+ * `BootConfigError`. Leaves all Core, transient, capacity, unknown driver, and unexpected errors
+ * unattributed so callers fail closed on shared/unknown faults (A-FLT-64/65/66/68).
+ */
+function rethrowWithLocalTargetDbAttribution(
+  error: unknown,
+  scope: StorageScope,
+  stage: 'open' | 'execute'
+): never {
+  const scopedCheck = scopedTargetDbFaultCheck(scope);
+  if (!scopedCheck || error instanceof ControlStoreWorkerError) {
+    throw error;
+  }
+  if (stage === 'open' && error instanceof BootConfigError) {
+    const code: ControlWorkerFailureCode = SCOPED_BOOT_CONFIG_WORKER_CODES.has(
+      error.code as ControlWorkerFailureCode
+    )
+      ? (error.code as ControlWorkerFailureCode)
+      : 'migration_failed';
+    throw new ControlStoreWorkerError(code, 'not-committed', undefined, undefined, null, {
+      cause: error,
+      diagnostic: { check: scopedCheck, stage: 'open' },
+    });
+  }
+  const driverCode = controlStoreDriverFailure(error);
+  if (typeof driverCode === 'string' && /^SQLITE_(CORRUPT|NOTADB|FORMAT)(_|$)/.test(driverCode)) {
+    throw new ControlStoreWorkerError('integrity', 'not-committed', undefined, undefined, null, {
+      cause: error,
+      diagnostic: { check: scopedCheck, stage },
+    });
+  }
+  throw error;
+}
+
 function migrationScopeFor(scope: StorageScope) {
   if (scope === 'nanohost') return 'extensions/nanohost' as const;
   if (scope === 'server-knowledge') return 'services/server-knowledge' as const;
@@ -307,15 +376,24 @@ function admitExistingFileReadOnly(
   scope: StorageScope,
   subjectId: string
 ): void {
+  const scopedCheck = scopedTargetDbFaultCheck(scope);
   if (statSync(canonicalPath).size === 0) {
-    throw new ControlStoreWorkerError('not-open', 'not-committed');
+    throw new ControlStoreWorkerError(
+      'not-open',
+      'not-committed',
+      undefined,
+      undefined,
+      null,
+      scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+    );
   }
-  const inspect = new Database(canonicalPath, {
-    fileMustExist: true,
-    readonly: true,
-    timeout: 5,
-  });
+  let inspect: Database.Database | undefined;
   try {
+    inspect = new Database(canonicalPath, {
+      fileMustExist: true,
+      readonly: true,
+      timeout: 5,
+    });
     inspect.pragma('query_only = ON');
     // Force SQLite header + schema page verification before touching journal metadata.
     inspect.prepare(`SELECT name FROM sqlite_master LIMIT 1`).get();
@@ -369,13 +447,22 @@ function admitExistingFileReadOnly(
             .prepare(`SELECT 1 FROM control_workspaces WHERE id = ? LIMIT 1`)
             .get(subjectId);
           if (!matchingRow) {
-            throw new ControlStoreWorkerError('owner-unsupported', 'not-committed');
+            throw new ControlStoreWorkerError(
+              'owner-unsupported',
+              'not-committed',
+              undefined,
+              undefined,
+              null,
+              scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+            );
           }
         }
       }
     }
+  } catch (error) {
+    rethrowWithLocalTargetDbAttribution(error, scope, 'open');
   } finally {
-    if (inspect.open) inspect.close();
+    if (inspect?.open) inspect.close();
   }
 }
 
@@ -835,10 +922,15 @@ export function wireStorageWorker(
       }
       // An emptied file is a lost database. Its open connection would still accept writes, and
       // nothing could read them after it closes.
+      const scopedCheck = scopedTargetDbFaultCheck(scope);
       if (statSync(current.canonicalPath).size === 0) {
         throw new ControlStoreWorkerError(
           scope === 'server-knowledge' ? 'integrity' : 'not-open',
-          'not-committed'
+          'not-committed',
+          undefined,
+          undefined,
+          null,
+          scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
         );
       }
       return existing;
@@ -852,10 +944,22 @@ export function wireStorageWorker(
     if (scope === 'nanohost') admitNanoHostDatabase();
     if (scope === 'server-knowledge') admitServerKnowledgeDatabase(access);
 
+    const scopedCheck = scopedTargetDbFaultCheck(scope);
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {
       existingPhysical = canonicalizeExistingPath(expectedPath);
     } catch (error) {
+      const fsCode =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? (error as { readonly code?: unknown }).code
+          : undefined;
+      const missingTarget = scopedCheck !== undefined && fsCode === 'ENOENT';
+      if (missingTarget) {
+        throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
+          cause: error,
+          diagnostic: { check: scopedCheck, stage: 'open' },
+        });
+      }
       throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
         cause: error,
       });
@@ -869,8 +973,9 @@ export function wireStorageWorker(
     // Non-mutating read-only disk admission BEFORE any writable open or WAL configuration.
     admitExistingFileReadOnly(existingPhysical.canonicalPath, scope, subjectId);
 
-    const sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
+    let sqlite: Database.Database | undefined;
     try {
+      sqlite = new Database(existingPhysical.canonicalPath, { fileMustExist: true });
       // Re-verify physical file identity after writable open to close symlink/rename TOCTOU.
       const reopenedPhysical = canonicalizeExistingPath(expectedPath);
       if (
@@ -885,7 +990,14 @@ export function wireStorageWorker(
       const journalMode = String(sqlite.pragma('journal_mode', { simple: true })).toLowerCase();
       const synchronous = Number(sqlite.pragma('synchronous', { simple: true }));
       if (journalMode !== 'wal' || synchronous !== 2) {
-        throw new ControlStoreWorkerError('integrity', 'not-committed');
+        throw new ControlStoreWorkerError(
+          'integrity',
+          'not-committed',
+          undefined,
+          undefined,
+          null,
+          scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+        );
       }
       controlStoreFor(sqlite);
 
@@ -906,8 +1018,8 @@ export function wireStorageWorker(
       }
       return entry;
     } catch (error) {
-      if (sqlite.open) sqlite.close();
-      throw error;
+      if (sqlite?.open) sqlite.close();
+      rethrowWithLocalTargetDbAttribution(error, scope, 'open');
     }
   };
 
@@ -1562,6 +1674,11 @@ export function wireStorageWorker(
             'read'
           );
           stage = 'execute';
+          const isolatedTargetRead =
+            (entry.scope === 'workspace' || entry.scope === 'user') &&
+            !prepared.entry.readsCore &&
+            !prepared.entry.readsNanoHost &&
+            (prepared.entry.readsOwnerOf?.(prepared.payload) ?? null) === null;
           let value: unknown;
           try {
             value = withOtherView(entry, prepared, (view) =>
@@ -1581,6 +1698,11 @@ export function wireStorageWorker(
                 prepared
               )
             );
+          } catch (error) {
+            if (isolatedTargetRead) {
+              rethrowWithLocalTargetDbAttribution(error, entry.scope, 'execute');
+            }
+            throw error;
           } finally {
             if (!entry.sqlite.open && openDbs.get(entry.dbKey) === entry) {
               openDbs.delete(entry.dbKey);
