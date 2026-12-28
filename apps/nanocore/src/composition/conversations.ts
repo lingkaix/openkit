@@ -1,6 +1,7 @@
 import { createAssistantHandoffs } from '../conversation/assistant-handoffs.js';
 import { createConversationOperations } from '../conversation/conversation-operations.js';
 import type { AttentionSource } from '../entry/attention.js';
+import type { GoalCoordinator } from '../goals/index.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
@@ -14,7 +15,8 @@ export function createConversationsModule(
   turns: AssistantTurns,
   execution: TurnExecution | undefined,
   admission: TurnAdmission,
-  attention: AttentionSource
+  attention: AttentionSource,
+  answerGoalConversation?: GoalCoordinator['answerConversation']
 ): CoreModule {
   const handoffs = createAssistantHandoffs(services, admission, gateway.nameNewThread);
   return {
@@ -26,7 +28,8 @@ export function createConversationsModule(
       execution,
       admission,
       handoffs,
-      attention
+      attention,
+      answerGoalConversation
     ),
     start: handoffs.start,
     stop: handoffs.stop,

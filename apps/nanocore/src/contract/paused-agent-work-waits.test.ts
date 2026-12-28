@@ -3,12 +3,7 @@ import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
-import {
-  type CoordinatorView,
-  dispatchFor,
-  openGoal,
-  planFirst,
-} from '../test-support/goal-work.js';
+import { type CoordinatorView, dispatchFor, openGoal } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   answerQuestion,
@@ -101,17 +96,15 @@ describe('while the work of agents is paused', () => {
     expect(next.input).toContain('Left, exactly');
   }, 240_000);
 
-  it('a Goal waits with its approved Plan, and gives its work after the pause', async () => {
+  it('a Goal keeps the selected card and gives its work only after the pause', async () => {
     const goal = await openGoal(seed, provider, (view: CoordinatorView) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       return view.record.tasks.length + view.results.length === 0
         ? dispatchFor(view.record, 'Write the guide.')
         : { text: 'Given.' };
     });
-    await goal.shows('the request to approve the Plan', ({ requests }) => requests[0]);
     await pauseAgentWork(goal.core(), seed.team.administrator, true);
-    await goal.decide('goal.plan.approve');
+    await goal.selectCard();
+    expect((await goal.read()).cards).toMatchObject([{ disposition: 'selected' }]);
     await moment();
     expect(goal.host.turns).toEqual([]);
     await pauseAgentWork(goal.core(), seed.team.administrator, false);

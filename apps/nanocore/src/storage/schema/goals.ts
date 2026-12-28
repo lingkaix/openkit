@@ -8,7 +8,7 @@ export const goals = sqliteTable('goals', {
   threadId: text('thread_id').notNull().unique(),
   payloadJson: text('payload_json').notNull(),
 });
-/** Work-intent cards contain no execution status. */
+/** Work-intent cards carry board metadata and no independent execution status. */
 export const goalCards = sqliteTable(
   'goal_cards',
   {
@@ -19,18 +19,6 @@ export const goalCards = sqliteTable(
     payloadJson: text('payload_json').notNull(),
   },
   (table) => [index('goal_cards_goal').on(table.goalId)]
-);
-/** Plan versions are append-only exact bytes, never mutable plan Items. */
-export const goalPlanVersions = sqliteTable(
-  'goal_plan_versions',
-  {
-    /** Retained JSON payload format; native DDL versions scalar columns separately. */
-    schemaVersion: integer('schema_version').notNull().default(writeRetainedV1({}).schemaVersion),
-    planVersionId: text('plan_version_id').primaryKey(),
-    goalId: text('goal_id').notNull(),
-    payloadJson: text('payload_json').notNull(),
-  },
-  (table) => [index('goal_versions_goal').on(table.goalId)]
 );
 /** Ordinary Task links record the admission citation rather than a Goal Task lifecycle. */
 export const goalCardTasks = sqliteTable(

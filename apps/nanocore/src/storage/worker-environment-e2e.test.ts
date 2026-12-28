@@ -32,6 +32,7 @@ import { startWorkerEnvironmentActivateOffMain } from '../worker-environments/wo
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openWorkspaceDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 
 afterAll(async () => {
   await disposeCores();
@@ -540,6 +541,7 @@ describe('off-Main worker-environment operations', () => {
           kind: 'user',
           userId: administrator.userId,
           isDeploymentAdministrator: true,
+          closed: EMPTY_CLOSED_THREADS,
         },
         threadId: prepareInput.administrationThreadId,
         request: { ...activateInput, requestId: interruptedReqId },

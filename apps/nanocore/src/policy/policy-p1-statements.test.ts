@@ -48,12 +48,13 @@ const delegation = {
   state: 'inactive',
   delegate: { kind: 'agent', id: 'policy-reviewer' },
   purpose: 'goal-domain',
+  lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'p1-goal' } },
   source: {
     workspaceId,
     goalId: 'p1-goal',
-    planVersionId: 'p1-plan',
-    planDigest: `sha256:${'1'.repeat(64)}`,
-    approvalRequestId: 'p1-approval',
+    intentRevision: 1,
+    commandRequestId: '0193a8b0-0000-7000-8000-000000000001',
+    rootCardId: null,
   },
 };
 const binding = {
@@ -117,7 +118,22 @@ describe('P1 process selectors through the public Policy statement owner', () =>
     expect(
       PolicyDocumentV1Schema.safeParse(document({ ...inactive, author: process })).success
     ).toBe(false);
-    const ordinaryDelegation = { ...delegation, scope: humanScope };
+    const ordinaryDelegation = {
+      ...delegation,
+      scope: { ...scope, subjects: [delegation.delegate] },
+    };
+    expect(() => validatePolicyDocument(document(ordinaryDelegation))).not.toThrow();
+    for (const retired of [
+      { planVersionId: 'p1-plan' },
+      { planDigest: `sha256:${'1'.repeat(64)}` },
+      { approvalRequestId: 'p1-approval' },
+    ]) {
+      const source = { ...ordinaryDelegation.source, ...retired };
+      expect(() => validatePolicyDocument(document({ ...ordinaryDelegation, source }))).toThrow();
+    }
+    expect(() =>
+      validatePolicyDocument(document({ ...ordinaryDelegation, scope: humanScope }))
+    ).toThrow();
     expect(PolicyDocumentV1Schema.safeParse(document(ordinaryDelegation)).success).toBe(true);
     expect(
       PolicyDocumentV1Schema.safeParse(document({ ...ordinaryDelegation, delegate: process }))

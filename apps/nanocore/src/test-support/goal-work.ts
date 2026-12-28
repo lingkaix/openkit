@@ -28,7 +28,7 @@ const call = (name: string, input: object): ModelReply => ({
   toolCalls: [{ name, arguments: input }],
 });
 
-/** The Tool of OpenKit that these Plans give, as Policy names it. */
+/** The exact Tool resource in the person's delegation and the Task request. */
 export const toolResource = (
   workspaceId: string,
   toolName = SUBMIT,
@@ -40,36 +40,24 @@ export const toolResource = (
   toolName,
 });
 
-/** Proposes a Plan that gives one Agent the Tool with which it hands in a file. */
-export function proposal(
-  { goal, cards }: ReturnType<typeof recordOf>,
-  over: { readonly agentId?: string; readonly notAfter?: string } = {}
+/** A human command grants one Agent a start and the Tool to hand in a file. */
+export function workerDelegation(
+  workspaceId: string,
+  goalId: string,
+  over: { agentId?: string; notAfter?: string; actions?: string[]; resources?: object[] } = {}
 ) {
-  const { goalId, workspaceId, intent, intentRevision, changeRevision } = goal;
   const container = { kind: 'goal', id: goalId, owner: { kind: 'workspace', workspaceId } };
   return {
-    expectedRevision: changeRevision,
-    commitment: {
-      intentBasis: { revision: intentRevision, intent },
-      cards: cards.map(({ cardId, revision, description, priority }: Record<string, unknown>) => ({
-        cardId,
-        revision,
-        description,
-        priority,
-      })),
-      permittedAdjustments: 'The order of the work',
-      completionEvidence: ['The finished file'],
-      boundaries: 'One file only',
+    rootCardId: null,
+    scope: {
+      subjects: [{ kind: 'agent', id: over.agentId ?? WORKER_AGENT }],
+      actions: over.actions ?? ['turn.run', 'tool.use'],
+      resources: [
+        { kind: 'container', container },
+        ...(over.resources ?? [toolResource(workspaceId)]),
+      ],
     },
-    goalDomain: {
-      id: 'one-file',
-      scope: {
-        subjects: [{ kind: 'agent', id: over.agentId ?? WORKER_AGENT }],
-        actions: ['tool.use'],
-        resources: [{ kind: 'container', container }, toolResource(workspaceId)],
-      },
-      lifetime: { anchor: container, ...(over.notAfter ? { notAfter: over.notAfter } : {}) },
-    },
+    ...(over.notAfter ? { notAfter: over.notAfter } : {}),
   };
 }
 
@@ -83,13 +71,11 @@ export function dispatchFor(
   return call('goal_task_dispatch', {
     cardId: cards[0].cardId,
     cardRevision: cards[0].revision,
-    planVersionId: goal.activePlanVersionId,
     intentRevision: goal.intentRevision,
     agentId: WORKER_AGENT,
     request: {
       objective,
       acceptanceCriteria: ['The file is complete.'],
-      contextRefs: [{ kind: 'thread', id: goal.threadId }],
       resources: resources.map((resource) => ({
         kind: 'policy',
         resource,
@@ -106,27 +92,15 @@ export function dispatchFor(
 
 /** Hands in a result with one Item as evidence. */
 export function handIn({ goal }: ReturnType<typeof recordOf>, itemId: string) {
-  const { intent, intentRevision, activePlanVersionId: planVersionId } = goal;
   return call('goal_completion_accept', {
     candidate: {
-      ...{ intent, intentRevision, planVersionId },
+      intent: goal.intent,
+      intentRevision: goal.intentRevision,
       evidence: [{ kind: 'item', id: itemId }],
       unresolvedWork: [],
       summary: 'The file is finished.',
     },
   });
-}
-
-/** Makes one card and proposes a Plan for it. Null once a Plan is active. */
-export function planFirst({ record, results }: CoordinatorView): ModelReply | null {
-  if (record.goal.activePlanVersionId !== null) return null;
-  if (record.cards.length === 0)
-    return results.length === 0
-      ? call('goal_card_create', { description: 'Write the file', priority: 1 })
-      : results.length === 1
-        ? call('goal_plan_propose', proposal(results[0]))
-        : { text: 'Proposed.' };
-  return { text: 'The Plan waits.' };
 }
 
 const scripts = new Map<string, CoordinatorScript>();
@@ -135,8 +109,9 @@ const scripts = new Map<string, CoordinatorScript>();
 export async function whenIdle<T extends { body: { code?: string } }>(
   run: () => Promise<T>
 ): Promise<T> {
+  const deadline = Date.now() + 10_000;
   let answer = await run();
-  while (answer.body?.code === 'thread_busy') {
+  while (answer.body?.code === 'thread_busy' && Date.now() < deadline) {
     await setTimeout(50);
     answer = await run();
   }
@@ -148,7 +123,8 @@ export async function openGoal(
   seed: WorkerSeed,
   provider: ModelProvider,
   script: CoordinatorScript,
-  person: Person = seed.team.owner
+  person: Person = seed.team.owner,
+  rights: Parameters<typeof workerDelegation>[2] = {}
 ) {
   const opened = await openWorkers(seed);
   const { host } = opened;
@@ -169,8 +145,20 @@ export async function openGoal(
   // The Coordinator starts at once, so its script has to be there before the Goal is.
   const requestId = randomUUID();
   const goalId = `g_${requestId}`;
-  scripts.set(goalId, script);
-  const { goal } = ok(await own('goal.create', { intent: 'Write one file' }, requestId));
+  scripts.set(goalId, (view) =>
+    view.record.cards.length === 0 ? { text: 'No card selected.' } : script(view)
+  );
+  const { goal } = ok(
+    await own(
+      'goal.create',
+      {
+        intent: 'Write one file',
+        delegation: workerDelegation(workspaceId, goalId, rights),
+        completionEvidence: ['The finished file'],
+      },
+      requestId
+    )
+  );
   const address = { goalId, threadId: goal.threadId as string };
   const read = async () => ok(await own('goal.read', address));
   /** Waits until the Goal shows something. */
@@ -187,6 +175,15 @@ export async function openGoal(
     address,
     workspaceId,
     person,
+    selectCard: async (description = 'Write the file', fields: object = {}) =>
+      ok(
+        await own('goal.card.create', {
+          ...address,
+          description,
+          disposition: 'selected',
+          ...fields,
+        })
+      ),
     as,
     call: own,
     read,

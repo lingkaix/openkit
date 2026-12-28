@@ -1,5 +1,10 @@
-import type { ActorRef } from '@openkit/protocol';
+import type { ActorRef, PolicyDelegationV1Schema } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow } from '../audit-events.js';
+
+type PolicyDelegationV1 = z.output<typeof PolicyDelegationV1Schema>;
+
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import {
   assertAggregateSchemaVersion,
@@ -31,8 +36,6 @@ export interface WorkPolicyResourceSelector {
 export interface WorkAnchorRef {
   readonly kind: WorkPolicyAnchorKind;
   readonly id: string;
-  /** Current active plan version when `kind === 'goal'`, used to reject superseded Plans. */
-  readonly activePlanVersionId?: string | null | undefined;
 }
 
 /** Immutable typed work-scoped Policy statement loaded from SQLite. */
@@ -50,8 +53,6 @@ export interface WorkPolicyStatementRecord {
   readonly effect: WorkPolicyEffect;
   readonly notAfterMs: number | null;
   readonly maxUses: number | null;
-  readonly planVersionId: string | null;
-  readonly approvalId: string | null;
   readonly foundingDecisionId: string | null;
   readonly membershipId: string;
   readonly authorityRevision: string;
@@ -87,8 +88,6 @@ export interface CreateWorkPolicyStatementInput {
   readonly effect: WorkPolicyEffect;
   readonly notAfterMs?: number | null | undefined;
   readonly maxUses?: number | null | undefined;
-  readonly planVersionId?: string | null | undefined;
-  readonly approvalId?: string | null | undefined;
   readonly foundingDecisionId?: string | null | undefined;
   readonly membershipId: string;
   readonly authorityRevision: string;
@@ -160,7 +159,7 @@ export interface ApplicableWorkGrants {
   readonly permits: readonly WorkPolicyStatementRecord[];
   /** Active restrictions (`prohibit` / `require_approval`); survive author/membership loss. */
   readonly restrictions: readonly WorkPolicyStatementRecord[];
-  /** Permits blocked by expired bound, exhausted uses, superseded Plan, or lost continuity. */
+  /** Permits blocked by expired bound, exhausted uses, or lost continuity. */
   readonly blockedPermitIds: readonly string[];
 }
 
@@ -178,8 +177,6 @@ interface RawWorkStatementRow {
   readonly effect: WorkPolicyEffect;
   readonly notAfterMs: number | null;
   readonly maxUses: number | null;
-  readonly planVersionId: string | null;
-  readonly approvalId: string | null;
   readonly foundingDecisionId: string | null;
   readonly membershipId: string;
   readonly authorityRevision: string;
@@ -274,8 +271,6 @@ function loadStatementWithChildrenInTx(
        effect,
        not_after_ms AS notAfterMs,
        max_uses AS maxUses,
-       plan_version_id AS planVersionId,
-       approval_id AS approvalId,
        founding_decision_id AS foundingDecisionId,
        membership_id AS membershipId,
        authority_revision AS authorityRevision,
@@ -339,8 +334,6 @@ function loadStatementWithChildrenInTx(
     effect: row.effect,
     notAfterMs: row.notAfterMs,
     maxUses: row.maxUses,
-    planVersionId: row.planVersionId,
-    approvalId: row.approvalId,
     foundingDecisionId: row.foundingDecisionId,
     membershipId: row.membershipId,
     authorityRevision: row.authorityRevision,
@@ -426,10 +419,10 @@ export function activateWorkPolicyStatementInTx(
        anchor_kind, anchor_id, parent_grant_id,
        author_kind, author_id, responsible_user_id,
        effect, not_after_ms, max_uses,
-       plan_version_id, approval_id, founding_decision_id,
+       founding_decision_id,
        membership_id, authority_revision, credential_id,
        created_at, extensions_json
-     ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     input.grantId,
     input.statementId,
     input.statementDigest,
@@ -442,8 +435,6 @@ export function activateWorkPolicyStatementInTx(
     input.effect,
     input.notAfterMs ?? null,
     input.maxUses ?? null,
-    input.planVersionId ?? null,
-    input.approvalId ?? null,
     input.foundingDecisionId ?? null,
     input.membershipId,
     input.authorityRevision,
@@ -692,14 +683,6 @@ export function readApplicableWorkGrantsInTx(
     if (input.continuity.isAnchorOpen && !input.continuity.isAnchorOpen(anchor)) return false;
     // Elapsed deadline is ineffective at equality.
     if (stmt.notAfterMs !== null && input.nowMs >= stmt.notAfterMs) return false;
-    // Active Plan must still match when bound to a Plan version.
-    if (
-      stmt.planVersionId !== null &&
-      anchor.activePlanVersionId !== undefined &&
-      anchor.activePlanVersionId !== stmt.planVersionId
-    ) {
-      return false;
-    }
     // Check finite-use exhaustion via verified index tail.
     if (stmt.maxUses !== null) {
       const used = readVerifiedStatementUseCountInTx(tx, { kind: 'work', grantId: stmt.grantId });
@@ -1494,4 +1477,294 @@ export function pruneExpiredWorkGrantsInTx(
   }
 
   return { settledGrantIds, deletedLiveRows, hasMoreEligible };
+}
+
+/** Canonical digest of a committed Goal delegation statement including its source revision and root card. */
+export function goalDelegationStatementDigest(delegation: PolicyDelegationV1): string {
+  return `sha256:${sha256CanonicalJson(delegation)}`;
+}
+
+function encodeGoalDelegationSubject(
+  subject: PolicyDelegationV1['scope']['subjects'][number]
+): WorkPolicySubjectSelector {
+  if (subject.kind === 'process') {
+    const id = [subject.workspaceId ?? '*', subject.threadId ?? '*', subject.turnId ?? '*'].join(
+      ':'
+    );
+    return { kind: 'process', id };
+  }
+  return { kind: subject.kind, id: subject.id };
+}
+
+function encodeGoalDelegationResource(
+  workspaceId: string,
+  resource: PolicyDelegationV1['scope']['resources'][number]
+): WorkPolicyResourceSelector {
+  if (resource.kind === 'external-action') {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Policy',
+      check: 'goal-delegation-external-action-forbidden',
+      stage: 'validate',
+    });
+  }
+  if (resource.kind === 'mcp-tool') {
+    if (resource.workspaceId !== workspaceId) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Policy',
+        check: 'goal-delegation-cross-workspace-mcp',
+        stage: 'validate',
+      });
+    }
+    return {
+      kind: 'mcp-tool',
+      id: `${resource.workspaceId}:${resource.serverId}:${resource.toolName}`,
+    };
+  }
+  const container = resource.container;
+  const ownerKey =
+    container.owner.kind === 'workspace'
+      ? `workspace:${container.owner.workspaceId}`
+      : container.owner.kind === 'user'
+        ? `user:${container.owner.userId}`
+        : 'server';
+  return { kind: 'container', id: `${ownerKey}:${container.kind}:${container.id}` };
+}
+
+function readActiveGoalMemberInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  userId: string
+): { readonly membershipId: string; readonly revision: number } | null {
+  return (
+    tx.get<{ readonly membershipId: string; readonly revision: number }>(
+      `SELECT membership_id AS membershipId, revision
+       FROM workspace_members
+       WHERE workspace_id = ? AND user_id = ? AND status = 'active'`,
+      workspaceId,
+      userId
+    ) ?? null
+  );
+}
+
+/** Result of synchronizing one Goal command's work grant inside the Goal Workspace transaction. */
+export type SyncGoalDelegationWorkGrantResult =
+  | { readonly kind: 'skipped-unmigrated'; readonly closedGrantIds: readonly string[] }
+  | { readonly kind: 'none'; readonly closedGrantIds: readonly string[] }
+  | { readonly kind: 'unchanged'; readonly closedGrantIds: readonly string[] }
+  | { readonly kind: 'withdrawn'; readonly closedGrantIds: readonly string[] }
+  | {
+      readonly kind: 'activated';
+      readonly grantId: string;
+      readonly closedGrantIds: readonly string[];
+    };
+
+/**
+ * Single S3 transaction function called by Goal `goal.create` and `goal.intent.revise` on Goal's
+ * existing Workspace transaction (S3 §4.3, SUP-S3-GOAL-COMMAND-ANCHOR-1228).
+ *
+ * Reuses the command's existing Audit event ID as `grant_id` (and closing Audit link on revision):
+ * - On create: only an explicit delegation establishes a grant.
+ * - On revise: `undefined` leaves the existing delegation untouched; `null` closes live permits;
+ *   a new delegation ends any prior permit and activates a distinct occurrence keyed by the new
+ *   command Audit event ID (so identical statement text never shares an allowance or closure).
+ * - Preserves restrictions on replacement/withdrawal and refuses external Actions or finite counts
+ *   on standing Goal delegations (Goal R2).
+ */
+export function syncGoalDelegationWorkGrantInTx(
+  tx: StorageWriteTx,
+  input: {
+    readonly workspaceId: string;
+    readonly goalId: string;
+    readonly responsibleUserId: string;
+    readonly actor: ActorRef;
+    readonly commandAuditEventId: string;
+    readonly commandRequestId: string;
+    readonly now: string;
+    readonly mode: 'create' | 'revise';
+    readonly delegation: PolicyDelegationV1 | null | undefined;
+    readonly credentialId?: string | null | undefined;
+  }
+): SyncGoalDelegationWorkGrantResult {
+  if (!hasWorkPolicyTablesInTx(tx)) {
+    return { kind: 'skipped-unmigrated', closedGrantIds: [] };
+  }
+  if (input.mode === 'create' && !input.delegation) {
+    return { kind: 'none', closedGrantIds: [] };
+  }
+  if (input.mode === 'revise' && input.delegation === undefined) {
+    return { kind: 'unchanged', closedGrantIds: [] };
+  }
+
+  const expectedAction = input.mode === 'create' ? 'goal.create' : 'goal.intent.revise';
+  const foundingAudit = tx.get<{
+    readonly workspaceId: string | null;
+    readonly resource: string;
+    readonly requestId: string | null;
+    readonly action: string;
+    readonly outcome: string;
+  }>(
+    `SELECT workspace_id AS workspaceId, resource, request_id AS requestId, action, outcome
+     FROM audit_events
+     WHERE audit_event_id = ?`,
+    input.commandAuditEventId
+  );
+  if (
+    !foundingAudit ||
+    foundingAudit.workspaceId !== input.workspaceId ||
+    foundingAudit.resource !== input.goalId ||
+    foundingAudit.requestId !== input.commandRequestId ||
+    foundingAudit.action !== expectedAction ||
+    foundingAudit.outcome !== 'succeeded'
+  ) {
+    policyIntegrityError('goal-delegation-founding-audit');
+  }
+
+  const closedGrantIds =
+    input.mode === 'revise'
+      ? endWorkGrantsForOwnerInTx(tx, {
+          anchorKind: 'goal',
+          anchorId: input.goalId,
+          cause: 'withdrawn',
+          effectiveAt: input.now,
+          auditEventId: input.commandAuditEventId,
+          actor: input.actor,
+          preserveRestrictions: true,
+        })
+      : [];
+
+  if (input.delegation === null || input.delegation === undefined) {
+    return { kind: 'withdrawn', closedGrantIds };
+  }
+
+  const delegation = input.delegation;
+  if (
+    delegation.purpose !== 'goal-domain' ||
+    delegation.state !== 'active' ||
+    delegation.lifetime.uses !== undefined ||
+    delegation.author.id !== input.responsibleUserId ||
+    delegation.authority.kind !== 'human' ||
+    delegation.authority.userId !== input.responsibleUserId ||
+    delegation.source.workspaceId !== input.workspaceId ||
+    delegation.source.goalId !== input.goalId ||
+    delegation.source.commandRequestId !== input.commandRequestId ||
+    delegation.lifetime.anchor.owner.kind !== 'workspace' ||
+    delegation.lifetime.anchor.owner.workspaceId !== input.workspaceId ||
+    delegation.lifetime.anchor.kind !== 'goal' ||
+    delegation.lifetime.anchor.id !== input.goalId
+  ) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Policy',
+      check: 'goal-delegation-binding',
+      stage: 'validate',
+    });
+  }
+
+  const member = readActiveGoalMemberInTx(tx, input.workspaceId, input.responsibleUserId);
+  if (!member) {
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Policy',
+      check: 'goal-delegation-member-active',
+      stage: 'authorize',
+    });
+  }
+
+  const resources = delegation.scope.resources.map((resource) =>
+    encodeGoalDelegationResource(input.workspaceId, resource)
+  );
+  const subjects = delegation.scope.subjects.map(encodeGoalDelegationSubject);
+  const notAfterMs =
+    delegation.lifetime.notAfter !== undefined ? Date.parse(delegation.lifetime.notAfter) : null;
+
+  activateWorkPolicyStatementInTx(tx, {
+    grantId: input.commandAuditEventId,
+    statementId: delegation.id,
+    statementDigest: goalDelegationStatementDigest(delegation),
+    anchorKind: 'goal',
+    anchorId: input.goalId,
+    author: input.actor,
+    responsibleUserId: input.responsibleUserId,
+    effect: 'allow',
+    notAfterMs,
+    maxUses: null,
+    foundingDecisionId: null,
+    membershipId: member.membershipId,
+    authorityRevision: String(member.revision),
+    credentialId: input.credentialId ?? null,
+    createdAt: input.now,
+    subjects,
+    actions: [...delegation.scope.actions],
+    resources,
+  });
+
+  return {
+    kind: 'activated',
+    grantId: input.commandAuditEventId,
+    closedGrantIds,
+  };
+}
+
+/**
+ * Verifies that a Goal's current committed delegation agrees unambiguously with an active S3 work
+ * grant and its founding command Audit event (Workspace, Goal, delegation revision, command
+ * request, root card via statement digest, and founding Audit ID; S3 §4.3).
+ */
+export function verifyGoalDelegationWorkGrantInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly workspaceId: string;
+    readonly goalId: string;
+    readonly responsibleUserId: string;
+    readonly delegation: PolicyDelegationV1;
+    readonly nowMs: number;
+  }
+): boolean {
+  if (!hasWorkPolicyTablesInTx(tx)) return true;
+  if (input.delegation.lifetime.uses !== undefined) return false;
+  if (input.delegation.scope.resources.some((resource) => resource.kind === 'external-action')) {
+    return false;
+  }
+  const continuity: WorkAuthorityContinuityCheck = {
+    hasUninterruptedMembership: ({ responsibleUserId, membershipId }) => {
+      const active = readActiveGoalMemberInTx(tx, input.workspaceId, responsibleUserId);
+      return active !== null && active.membershipId === membershipId;
+    },
+    hasUninterruptedAuthority: ({ responsibleUserId }) =>
+      readActiveGoalMemberInTx(tx, input.workspaceId, responsibleUserId) !== null,
+  };
+  const applicable = readApplicableWorkGrantsInTx(tx, {
+    anchorChain: [{ kind: 'goal', id: input.goalId }],
+    nowMs: input.nowMs,
+    continuity,
+  });
+  const expectedDigest = goalDelegationStatementDigest(input.delegation);
+  const matches = applicable.permits.filter((permit) => {
+    if (
+      permit.statementId !== input.delegation.id ||
+      permit.statementDigest !== expectedDigest ||
+      permit.responsibleUserId !== input.responsibleUserId
+    ) {
+      return false;
+    }
+    const audit = tx.get<{
+      readonly workspaceId: string | null;
+      readonly resource: string;
+      readonly requestId: string | null;
+      readonly action: string;
+      readonly outcome: string;
+    }>(
+      `SELECT workspace_id AS workspaceId, resource, request_id AS requestId, action, outcome
+       FROM audit_events
+       WHERE audit_event_id = ?`,
+      permit.grantId
+    );
+    return (
+      audit !== undefined &&
+      audit.workspaceId === input.workspaceId &&
+      audit.resource === input.goalId &&
+      audit.requestId === input.delegation.source.commandRequestId &&
+      (audit.action === 'goal.create' || audit.action === 'goal.intent.revise') &&
+      audit.outcome === 'succeeded'
+    );
+  });
+  return matches.length === 1;
 }

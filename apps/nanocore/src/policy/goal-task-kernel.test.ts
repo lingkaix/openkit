@@ -38,13 +38,13 @@ const domain = PolicyDelegationV1Schema.parse({
   source: {
     workspaceId,
     goalId: 'goal',
-    planVersionId: 'plan',
-    planDigest: `sha256:${'1'.repeat(64)}`,
-    approvalRequestId: 'approval',
+    intentRevision: 2,
+    rootCardId: null,
+    commandRequestId: '0193a8b0-0000-7000-8000-000000000001',
   },
   scope: {
     subjects: [{ kind: 'agent', id: 'design-worker' }],
-    actions: ['tool.use'],
+    actions: ['turn.run', 'tool.use'],
     resources: [resource],
   },
   lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'goal' } },
@@ -64,6 +64,7 @@ const subject: z.infer<typeof PolicySubjectV1Schema> = {
 function input(changes: Partial<GoalTaskAccessInput> = {}): GoalTaskAccessInput {
   return {
     domain,
+    ...(changes.goalRequired === false ? {} : { goalId: 'goal', intentRevision: 2 }),
     subject,
     responsibleHumanId: humanId,
     resources: [resource],
@@ -85,25 +86,27 @@ function input(changes: Partial<GoalTaskAccessInput> = {}): GoalTaskAccessInput 
 }
 
 describe('Goal Task native Kernel projection', () => {
+  // A-POL-91: preparation must match the specific Goal and current human delegation.
+  const prepared = {
+    domain,
+    workspaceId,
+    goalId: 'goal',
+    intentRevision: 2,
+    agentId: 'design-worker',
+    resources: [resource],
+    humanKernel: evaluatePolicyKernel({
+      facts: {
+        userId: humanId,
+        activeUser: true,
+        administrator: false,
+        credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
+      },
+      target: { kind: 'workspace', workspaceId: workspaceId, active: true, membership: 'member' },
+      operation: 'turn.run',
+      mutating: false,
+    }),
+  };
   it('admits prepared bounds without inventing a Worker process or credential', () => {
-    const prepared = {
-      domain,
-      workspaceId,
-      planVersionId: 'plan',
-      agentId: 'design-worker',
-      resources: [resource],
-      humanKernel: evaluatePolicyKernel({
-        facts: {
-          userId: humanId,
-          activeUser: true,
-          administrator: false,
-          credential: { kind: 'session', current: true, workspaceBound: true, readOnly: false },
-        },
-        target: { kind: 'workspace', workspaceId: workspaceId, active: true, membership: 'member' },
-        operation: 'turn.run',
-        mutating: false,
-      }),
-    };
     const result = evaluatePolicyKernel({ operation: 'turn.run', goal: prepared });
     expect(result.effect).toBe('allow');
     expect(result.trace.process).toBeUndefined();
@@ -112,7 +115,6 @@ describe('Goal Task native Kernel projection', () => {
     ).toBe('allow');
     for (const change of [
       { agentId: 'other-worker' },
-      { planVersionId: 'obsolete-plan' },
       { resources: [{ ...resource, toolName: 'write' }] },
       {
         humanKernel: evaluatePolicyKernel({
@@ -136,6 +138,95 @@ describe('Goal Task native Kernel projection', () => {
       expect(
         evaluatePolicyKernel({ operation: 'turn.run', goal: { ...prepared, ...change } }).effect
       ).toBe('deny');
+  });
+  it.each([
+    ['an earlier intent revision of the same Goal', { intentRevision: 1 }],
+    ['the same intent revision of a different Goal', { goalId: 'other-goal' }],
+  ] as const)('refuses a start and a Tool call for %s', (_basis, change) => {
+    expect(evaluatePolicyKernel({ operation: 'turn.run', goal: prepared }).effect).toBe('allow');
+    expect(evaluateGoalTaskAccess(input()).kernel.effect).toBe('allow');
+    expect(
+      evaluatePolicyKernel({ operation: 'turn.run', goal: { ...prepared, ...change } }).effect
+    ).toBe('deny');
+    expect(evaluateGoalTaskAccess(input(change)).kernel.effect).toBe('deny');
+  });
+  it('does not take a missing Task basis from the delegation itself', () => {
+    const linked = input();
+    expect(evaluateGoalTaskAccess(linked).kernel.effect).toBe('allow');
+    for (const key of ['goalId', 'intentRevision'] as const) {
+      const incomplete = { ...linked };
+      delete incomplete[key];
+      expect(evaluateGoalTaskAccess(incomplete).kernel.effect, key).toBe('deny');
+    }
+  });
+  it('does not infer permission to start from permission to use a Tool', () => {
+    const toolsOnly = PolicyDelegationV1Schema.parse({
+      ...domain,
+      scope: { ...domain.scope, actions: ['tool.use'] },
+    });
+    expect(evaluateGoalTaskAccess(input({ domain: toolsOnly })).kernel.effect).toBe('allow');
+    expect(evaluatePolicyKernel({ operation: 'turn.run', goal: prepared }).effect).toBe('allow');
+    expect(
+      evaluatePolicyKernel({ operation: 'turn.run', goal: { ...prepared, domain: toolsOnly } })
+        .effect
+    ).toBe('deny');
+  });
+  // A-POL-91, A-MED-27: only the current path supplied by the Goal owner counts.
+  const maps = PolicyDelegationV1Schema.parse({
+    ...domain,
+    source: { ...domain.source, rootCardId: 'maps' },
+  });
+  function decisions(grant: typeof domain, currentCardPath?: readonly string[]) {
+    const current = { domain: grant, ...(currentCardPath ? { currentCardPath } : {}) };
+    const goal = { ...prepared, ...current };
+    const effect = evaluateGoalTaskAccess(input(current));
+    return {
+      launch: evaluatePolicyKernel({ operation: 'turn.run', goal }).effect,
+      tool: effect.kernel.effect,
+      inside: effect.inGoalEnvelope,
+    };
+  }
+  const allowed = { launch: 'allow', tool: 'allow', inside: true };
+  const denied = { launch: 'deny', tool: 'deny', inside: false };
+  it('never treats a card delegation without a verified tree as a whole-Goal grant', () => {
+    expect(decisions(domain)).toEqual(allowed);
+    expect(decisions(maps)).toEqual(denied);
+    expect(decisions(maps, [])).toEqual(denied);
+  });
+  it('covers the responsible card and its descendants but not a sibling on the same resource', () => {
+    // The owner supplies the actual card first, followed by its ancestors up to the root.
+    expect(decisions(maps, ['maps'])).toEqual(allowed);
+    expect(decisions(maps, ['maps', 'edition'])).toEqual(allowed);
+    expect(decisions(maps, ['coast', 'islands', 'maps', 'edition'])).toEqual(allowed);
+    expect(decisions(maps, ['notes', 'edition'])).toEqual(denied);
+  });
+  it('stops serving the same card after a move out of the delegated part', () => {
+    expect(decisions(maps, ['coast', 'maps', 'edition'])).toEqual(allowed);
+    expect(decisions(maps, ['coast', 'notes', 'edition'])).toEqual(denied);
+  });
+  it('does not infer Tool authority from launch authority', () => {
+    const launchOnly = PolicyDelegationV1Schema.parse({
+      ...domain,
+      scope: { ...domain.scope, actions: ['turn.run'] },
+    });
+    expect(decisions(domain)).toEqual(allowed);
+    expect(decisions(launchOnly)).toEqual({ launch: 'allow', tool: 'deny', inside: false });
+  });
+  it('refuses a delegation whose author is not its human authority', () => {
+    const other = testEntityId('usr', 'other-grantor');
+    expect(decisions(domain)).toEqual(allowed);
+    expect(decisions({ ...domain, author: { kind: 'human', id: other } })).toEqual(denied);
+    expect(decisions({ ...domain, authority: { kind: 'human', userId: other } })).toEqual(denied);
+  });
+  it('refuses an expired delegation even if its statement still says active', () => {
+    const expiring = (notAfter: string) =>
+      PolicyDelegationV1Schema.parse({
+        ...domain,
+        authoredAt: '2020-01-01T00:00:00Z',
+        lifetime: { ...domain.lifetime, notAfter },
+      });
+    expect(decisions(expiring('9999-12-31T00:00:00Z'))).toEqual(allowed);
+    expect(decisions(expiring('2020-01-02T00:00:00Z'))).toEqual(denied);
   });
   it('requires a standalone Task selection, its original human, and no contradictory Goal', () => {
     const standalone = input({
@@ -165,24 +256,6 @@ describe('Goal Task native Kernel projection', () => {
       'goal-task',
     ]);
     expect(result.inGoalEnvelope).toBe(true);
-  });
-  it('keeps a zero-prohibition authorization revision in its prior input shape', () => {
-    const value = input();
-    const result = evaluateGoalTaskAccess(value);
-    expect(result.kernel.effect).toBe('allow');
-    expect(result.authorizationRevision).toBe(
-      policyDigest({
-        domain: value.domain ? { id: value.domain.id, digest: policyDigest(value.domain) } : null,
-        subject: value.subject,
-        responsibleHumanId: value.responsibleHumanId,
-        goalRequired: true,
-        resources: value.resources,
-        permission: null,
-        operation: value.operation,
-        resource: value.resource,
-        humanKernel: value.humanKernel,
-      })
-    );
   });
   it('enforces a delegated prohibition inside the Goal envelope', () => {
     const prohibition = PolicyPermissionV1Schema.parse({
@@ -355,11 +428,12 @@ describe('Goal Task native Kernel projection', () => {
       mutating: true,
     });
     const wsResource = workspaceContainerResource(workspaceId);
+    const basis = { goalId: 'goal', intentRevision: 2, currentCardPath: ['maps'] };
     const domainWithVaultOnly = PolicyDelegationV1Schema.parse({
       ...domain,
       scope: {
         ...domain.scope,
-        actions: ['tool.use', 'vault.use'],
+        actions: ['turn.run', 'tool.use', 'vault.use'],
         resources: [resource, wsResource],
       },
     });
@@ -367,14 +441,15 @@ describe('Goal Task native Kernel projection', () => {
       ...domain,
       scope: {
         ...domain.scope,
-        actions: ['tool.use', 'vault.use', 'network.egress'],
+        actions: ['turn.run', 'tool.use', 'vault.use', 'network.egress'],
         resources: [resource, wsResource],
       },
     });
 
-    // Missing from Plan takes precedence even when Task also omitted the Workspace container.
+    // Missing authority takes precedence over the missing Task resource.
     expect(
       whyPlanRefuses({
+        ...basis,
         domain,
         resources: [resource],
         workspaceId,
@@ -386,11 +461,12 @@ describe('Goal Task native Kernel projection', () => {
       code: 'goal_task_not_allowed',
       status: 403,
       message:
-        'The chosen Agent needs the rights vault.use and network.egress on this Workspace, and the approved Plan does not grant them. Propose a new Plan that grants vault.use and network.egress on this Workspace container, and wait for approval.',
+        'The chosen Agent needs the rights vault.use and network.egress on this Workspace, and the current Goal delegation does not grant them. A person must update the Goal delegation to grant vault.use and network.egress on this Workspace container.',
     });
-    // Names only the right that is actually missing from the Plan.
+    // Identify only the right missing from the delegation.
     expect(
       whyPlanRefuses({
+        ...basis,
         domain: domainWithVaultOnly,
         resources: [resource],
         workspaceId,
@@ -402,11 +478,12 @@ describe('Goal Task native Kernel projection', () => {
       code: 'goal_task_not_allowed',
       status: 403,
       message:
-        'The chosen Agent needs the right network.egress on this Workspace, and the approved Plan does not grant it. Propose a new Plan that grants network.egress on this Workspace container, and wait for approval.',
+        'The chosen Agent needs the right network.egress on this Workspace, and the current Goal delegation does not grant it. A person must update the Goal delegation to grant network.egress on this Workspace container.',
     });
-    // Text 4 appears only when the Plan grants every required setup right and the Task omitted Workspace container.
+    // Both rights are granted, but the Task omits the Workspace container.
     expect(
       whyPlanRefuses({
+        ...basis,
         domain: domainWithBoth,
         resources: [resource],
         workspaceId,
@@ -422,6 +499,7 @@ describe('Goal Task native Kernel projection', () => {
     });
     expect(
       whyPlanRefuses({
+        ...basis,
         domain: domainWithBoth,
         resources: [resource, wsResource],
         workspaceId,
@@ -433,11 +511,14 @@ describe('Goal Task native Kernel projection', () => {
 
     const baseScope = {
       goalId: 'goal',
+      currentIntentRevision: 2,
+      grantIntentRevision: 2,
+      currentCardPath: ['maps'],
       responsibleUserId: humanId,
       domain,
       resources: [resource],
       isGiven: false,
-      changed: null as 'plan' | 'intent' | null,
+      changed: null as 'delegation' | 'intent' | null,
       ended: null as 'task' | 'card' | null,
     };
     // Non-responsible caller refused with exact S-8 text.
@@ -477,19 +558,20 @@ describe('Goal Task native Kernel projection', () => {
         }
       )
     ).toMatchObject({ code: 'task_ended', status: 409 });
-    // Intent revision and Plan change refuse waiting Coordinator-given work, not continuations under a matching Plan.
-    expect(
-      whyGoalTaskEnvelopeRefuses(
-        { ...baseScope, isGiven: true, changed: 'intent' },
-        {
-          workspaceId,
-          agentId: 'design-worker',
-          responsibleUserId: humanId,
-          humanKernel: turnKernel,
-          isGiven: true,
-        }
-      )
-    ).toMatchObject({ code: 'goal_task_not_allowed', status: 403 });
+    // A waiting start needs its original basis. A continuation is evaluated under current rights.
+    for (const changed of ['intent', 'delegation'] as const)
+      expect(
+        whyGoalTaskEnvelopeRefuses(
+          { ...baseScope, isGiven: true, changed },
+          {
+            workspaceId,
+            agentId: 'design-worker',
+            responsibleUserId: humanId,
+            humanKernel: turnKernel,
+            isGiven: true,
+          }
+        )
+      ).toMatchObject({ code: 'goal_task_not_allowed', status: 403 });
     expect(
       whyGoalTaskEnvelopeRefuses(
         { ...baseScope, changed: 'intent' },
@@ -504,7 +586,7 @@ describe('Goal Task native Kernel projection', () => {
     ).toBeNull();
     expect(
       whyGoalTaskEnvelopeRefuses(
-        { ...baseScope, domain: domainWithBoth, changed: 'plan' },
+        { ...baseScope, domain: domainWithBoth, changed: 'delegation' },
         {
           workspaceId,
           agentId: 'design-worker',

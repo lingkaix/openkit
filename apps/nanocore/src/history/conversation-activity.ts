@@ -1,4 +1,5 @@
 import { compareCodeUnits, type Thread } from '@openkit/protocol';
+import { readGoalThreadSummaryInTx } from '../goals/goal-task-state.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -6,7 +7,6 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import { readGoalOfThread } from '../storage/lifecycle-bindings-agents.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
 import { isConversationHandoffTurn } from './core-run-turns.js';
 import {
@@ -150,20 +150,16 @@ function readActivity(
       itemTimes?.completedAt ?? null,
     ]),
   };
-  const work = readGoalOfThread(tx, {
-    workspaceId: workspaceIdOf(request),
-    threadId: thread.id,
-  });
-  const goal = work?.goal ?? null;
-  const open = goal !== null && goal.disposition === null;
+  const work = readGoalThreadSummaryInTx(tx, workspaceIdOf(request), thread.id, request.caller);
+  const open = work !== null && work.open;
   // A Turn that waits in the queue has no time yet. It is newer than a Goal that has ended.
   const turnIsNewer =
-    facts.turnAt === null ? facts.working === 1 : (goal?.updatedAt ?? '') < facts.turnAt;
-  const times = [...(JSON.parse(facts.times) as (string | null)[]), goal?.updatedAt ?? null];
+    facts.turnAt === null ? facts.working === 1 : (work?.updatedAt ?? '') < facts.turnAt;
+  const times = [...(JSON.parse(facts.times) as (string | null)[]), work?.updatedAt ?? null];
   return {
     thread,
     working: facts.working === 1 || open,
-    goal: goal !== null && (open || !turnIsNewer),
+    goal: work !== null && (open || !turnIsNewer),
     agentId: facts.agentId,
     handoff: facts.handoff,
     lastActivityAt:

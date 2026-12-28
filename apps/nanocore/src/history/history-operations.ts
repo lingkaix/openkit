@@ -1,5 +1,5 @@
 import { compareCodeUnits, type Item, type Thread } from '@openkit/protocol';
-import { readTaskLink } from '../goals/goal-cards.js';
+import { isViewerResponsibleForGoalThreadInTx } from '../goals/goal-task-state.js';
 import { type ContentOwner, contentMount } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,
@@ -8,7 +8,6 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import { readGoal } from '../storage/lifecycle-bindings-agents.js';
 import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
@@ -154,19 +153,7 @@ export function isViewerWaitingOnTurnInTx(
 ): boolean {
   if (caller.kind !== 'user') return false;
   if (triggerActor.kind === 'user' && triggerActor.id === caller.userId) return true;
-  const goalRow =
-    tx.get<{ goalId: string }>(
-      'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
-      threadId
-    ) ??
-    (() => {
-      const link = readTaskLink(tx, threadId);
-      return link ? { goalId: link.goalId } : null;
-    })();
-  if (goalRow) {
-    const loaded = readGoal(tx, { workspaceId, goalId: goalRow.goalId });
-    if (loaded?.goal.responsibleUserId === caller.userId) return true;
-  }
+  if (isViewerResponsibleForGoalThreadInTx(tx, workspaceId, threadId, caller.userId)) return true;
   const recentMessages = tx.all<{ readonly identity: string }>(
     `SELECT identity_json AS identity
      FROM control_product_entries INDEXED BY control_items_thread_read_idx

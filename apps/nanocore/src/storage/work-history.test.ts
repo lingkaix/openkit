@@ -24,7 +24,7 @@ import {
 import { findPrivateAssistantTimelineAsync } from '../knowledge/user-memory-service.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { type ContentOwner, contentMount, inlineContentBody } from './content-body.js';
-import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS, type StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -34,7 +34,12 @@ const OUTSIDER = user('usr_00000000-0000-7000-8000-000000000003');
 const ADMINISTRATOR = { ...OUTSIDER, isDeploymentAdministrator: true };
 
 function user(userId: string) {
-  return { kind: 'user' as const, userId, isDeploymentAdministrator: false };
+  return {
+    kind: 'user' as const,
+    userId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
 }
 
 let fixture: StorageFixture;

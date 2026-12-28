@@ -11,7 +11,7 @@ import {
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { recordPermissionDecisionOffMain } from '../policy/policy-storage.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceFixture,
@@ -40,6 +40,7 @@ const caller = (userId: string) => ({
   kind: 'user' as const,
   userId,
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 });
 const as = (userId: string) =>
   workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller(userId));

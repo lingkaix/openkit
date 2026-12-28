@@ -13,10 +13,15 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
-import { readCard, readCards, readTaskLink } from '../goals/goal-cards.js';
 import { endGoalEffects } from '../goals/goal-decisions.js';
-import { visibleGoal } from '../goals/goal-owner.js';
-import { stopCardEffects } from '../goals/goal-stop.js';
+import {
+  hasVisibleGoalInTx,
+  readGoalCascadeCardInTx,
+  readGoalCascadeSummaryInTx,
+  readGoalCascadeTargetInTx,
+  readGoalTaskLinkCardIdInTx,
+  stopCardEffects,
+} from '../goals/goal-stop.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   defineOwnerStorageOperations,
@@ -24,12 +29,7 @@ import {
   type StorageReadContext,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import {
-  type GoalRow,
-  isOpenGoal,
-  readAgent,
-  readGoal,
-} from '../storage/lifecycle-bindings-agents.js';
+import { readAgent } from '../storage/lifecycle-bindings-agents.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import {
   authorizeWorkspaceCaller,
@@ -189,28 +189,6 @@ export interface UnfilteredCascadePlan {
   readonly confirmationDigest: string;
 }
 
-function findGoalUnfiltered(
-  tx: StorageReadTx,
-  input: {
-    readonly workspaceId: string;
-    readonly threadId?: string | undefined;
-    readonly goalId?: string | undefined;
-  }
-): GoalRow | null {
-  if (input.goalId) {
-    const row = readGoal(tx, { workspaceId: input.workspaceId, goalId: input.goalId });
-    if (!row) return null;
-    if (input.threadId && row.goal.threadId !== input.threadId) return null;
-    return row;
-  }
-  if (!input.threadId) return null;
-  const found = tx.get<{ readonly goalId: string }>(
-    'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
-    input.threadId
-  );
-  return found ? readGoal(tx, { workspaceId: input.workspaceId, goalId: found.goalId }) : null;
-}
-
 /**
  * Runs the REAL command effect planner for `input.action` WITHOUT any caller filter (B6 + A5):
  * - `goal.cancel`: `endGoalEffects`
@@ -316,34 +294,32 @@ export function planUnfilteredCascadeInTx(
       if (effect.object === 'Goal') {
         const key = effect.subjectKey as { readonly goalId?: string };
         if (!key.goalId) continue;
-        const goalRow = readGoal(tx, { workspaceId: input.workspaceId, goalId: key.goalId });
-        if (!goalRow || !isOpenGoal(goalRow)) continue;
-        goalsById.set(goalRow.goal.goalId, {
-          goalId: goalRow.goal.goalId,
-          threadId: goalRow.goal.threadId,
-          intent: goalRow.goal.intent,
+        const summary = readGoalCascadeSummaryInTx(tx, input.workspaceId, key.goalId);
+        if (!summary) continue;
+        goalsById.set(summary.goalId, {
+          goalId: summary.goalId,
+          threadId: summary.threadId,
+          intent: summary.intent,
           running: false,
         });
-        if (options.includeThreads) ensureThread(goalRow.goal.threadId);
-        for (const card of readCards(tx, goalRow.goal.goalId)) {
-          if (card.cancelled) continue;
+        if (options.includeThreads) ensureThread(summary.threadId);
+        for (const card of summary.cards) {
           cardsById.set(card.cardId, {
             cardId: card.cardId,
-            goalId: goalRow.goal.goalId,
+            goalId: summary.goalId,
             description: card.description,
             running: false,
           });
-          cardGoalThreadById.set(card.cardId, goalRow.goal.threadId);
+          cardGoalThreadById.set(card.cardId, summary.threadId);
         }
       } else if (effect.object === 'Task') {
         const key = effect.subjectKey as { readonly threadId?: string };
         if (!key.threadId) continue;
         const taskThread = readThreadRow(tx, owner, key.threadId);
-        const link = readTaskLink(tx, key.threadId);
         tasksByThreadId.set(key.threadId, {
           taskId: key.threadId,
           threadId: key.threadId,
-          cardId: link?.cardId ?? null,
+          cardId: readGoalTaskLinkCardIdInTx(tx, key.threadId),
           name: taskThread ? threadDisplayName(taskThread) : key.threadId,
           running: false,
         });
@@ -395,17 +371,17 @@ export function planUnfilteredCascadeInTx(
 
   switch (input.action) {
     case 'goal.cancel': {
-      const goalRow = findGoalUnfiltered(tx, input);
-      if (goalRow && isOpenGoal(goalRow)) {
+      const goalRow = readGoalCascadeTargetInTx(tx, input);
+      if (goalRow) {
         collectEffects(endGoalEffects(reader, goalRow), { includeThreads: true });
       }
       break;
     }
     case 'goal.card.cancel': {
-      const goalRow = findGoalUnfiltered(tx, input);
-      if (goalRow && isOpenGoal(goalRow) && input.cardId) {
-        const card = readCard(tx, goalRow.goal.goalId, input.cardId).record;
-        if (!card.cancelled && !card.stopping) {
+      const goalRow = readGoalCascadeTargetInTx(tx, input);
+      if (goalRow && input.cardId) {
+        const card = readGoalCascadeCardInTx(tx, goalRow.goal.goalId, input.cardId);
+        if (card.active) {
           cardsById.set(card.cardId, {
             cardId: card.cardId,
             goalId: goalRow.goal.goalId,
@@ -664,7 +640,7 @@ export function planAndProjectCascadeInTx(
     }
     const { workspaceId, threadId, goalId } = input;
     // A Thread without a Goal gives null when the request names no Goal.
-    if (!visibleGoal(tx, { workspaceId, threadId, goalId }, caller)) {
+    if (!hasVisibleGoalInTx(tx, { workspaceId, threadId, goalId }, caller)) {
       throw new StorageOperationRefusalError('not_found');
     }
   } else if (input.action === 'thread.archive') {

@@ -126,7 +126,11 @@ export function createPendingRequestOperationImplementations({
           return current;
         };
         const actorAuthority = await authority();
-        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const caller: GateReadCaller = {
+          actorId: actor.userId,
+          actorAuthority,
+          reader: context.caller,
+        };
         const lineage = await readGateLineage(dataRoot, target, input.approvalRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new OperationError(
@@ -144,7 +148,7 @@ export function createPendingRequestOperationImplementations({
               current.responsibleUserId === actor.userId ||
               actorAuthority.isDeploymentAdministrator
             )
-              await requireExactEffect(dataRoot, current);
+              await requireExactEffect(dataRoot, current, context.caller, context.signal);
             // Last, because the write goes out in the same step: a change that completes after these
             // reads, and all work that starts after such a change, comes after this decision.
             await Promise.all([checkCommandIntent(current, actor), context.recheckAdmission?.()]);
@@ -152,6 +156,7 @@ export function createPendingRequestOperationImplementations({
           }
         }
         const { record, replayed } = await respondGate(dataRoot, target, {
+          reader: context.caller,
           approvalRequestId: input.approvalRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
@@ -198,7 +203,11 @@ export function createPendingRequestOperationImplementations({
             WORKSPACE_ACCESS_DENIED.status
           );
         }
-        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const caller: GateReadCaller = {
+          actorId: actor.userId,
+          actorAuthority,
+          reader: context.caller,
+        };
         const lineage = await readGateLineage(dataRoot, target, input.userInputRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new PendingRequestCommandError(
@@ -208,6 +217,7 @@ export function createPendingRequestOperationImplementations({
           );
         }
         const { record } = await answerGate(dataRoot, target, {
+          reader: context.caller,
           userInputRequestId: input.userInputRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,
@@ -243,7 +253,11 @@ export function createPendingRequestOperationImplementations({
             WORKSPACE_ACCESS_DENIED.status
           );
         }
-        const caller: GateReadCaller = { actorId: actor.userId, actorAuthority };
+        const caller: GateReadCaller = {
+          actorId: actor.userId,
+          actorAuthority,
+          reader: context.caller,
+        };
         const lineage = await readGateLineage(dataRoot, target, input.pendingRequestId, caller);
         if (!lineage || lineage.workspaceId !== input.workspaceId) {
           throw new PendingRequestCommandError(
@@ -253,6 +267,7 @@ export function createPendingRequestOperationImplementations({
           );
         }
         const { record } = await withdrawGate(dataRoot, target, {
+          reader: context.caller,
           pendingRequestId: input.pendingRequestId,
           workspaceId: input.workspaceId,
           threadId: input.threadId,

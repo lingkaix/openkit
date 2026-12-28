@@ -20,7 +20,6 @@ export type WorkPolicyEffect = 'allow' | 'prohibit' | 'require_approval';
 export type WorkPolicyClosureCause =
   | 'container_closed'
   | 'cancelled'
-  | 'plan_superseded'
   | 'withdrawn'
   | 'uses_exhausted'
   | 'authority_lost'
@@ -48,8 +47,6 @@ export const workPolicyStatements = sqliteTable(
     effect: text('effect').$type<WorkPolicyEffect>().notNull(),
     notAfterMs: integer('not_after_ms'),
     maxUses: integer('max_uses'),
-    planVersionId: text('plan_version_id'),
-    approvalId: text('approval_id'),
     foundingDecisionId: text('founding_decision_id'),
     membershipId: text('membership_id').notNull(),
     authorityRevision: text('authority_revision').notNull(),
@@ -193,7 +190,7 @@ export const workPolicyGrantClosures = sqliteTable(
     index('idx_work_policy_grant_closures_audit').on(table.auditEventId),
     check(
       'work_policy_grant_closures_cause_check',
-      sql`cause IN ('container_closed', 'cancelled', 'plan_superseded', 'withdrawn', 'uses_exhausted', 'authority_lost', 'expired', 'quarantine_released')`
+      sql`cause IN ('container_closed', 'cancelled', 'withdrawn', 'uses_exhausted', 'authority_lost', 'expired', 'quarantine_released')`
     ),
   ]
 );

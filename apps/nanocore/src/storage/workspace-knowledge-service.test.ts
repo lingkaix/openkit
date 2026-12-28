@@ -37,6 +37,7 @@ import {
   fileWorkerSearchKnowledgePages,
   shutdownFileWorker,
 } from './file-worker-client.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
@@ -97,7 +98,7 @@ function makeContext(
       fresh: true,
     },
     actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator },
+    caller: { kind: 'user', userId, isDeploymentAdministrator, closed: EMPTY_CLOSED_THREADS },
     scope: { kind: 'workspace', workspaceId },
   } as AdmittedOperationContext;
 }

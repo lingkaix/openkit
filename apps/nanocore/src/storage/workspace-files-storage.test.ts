@@ -16,6 +16,7 @@ import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-writ
 import type { StorageReadTx } from './core-write-operation-table.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const tempRoots: string[] = [];
@@ -150,11 +151,13 @@ describe('Files sync storage operations', () => {
       kind: 'user' as const,
       userId: ownerId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const outsiderCaller = {
       kind: 'user' as const,
       userId: outsiderId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
 
     const plan = {
@@ -292,11 +295,13 @@ describe('Files sync storage operations', () => {
       kind: 'user' as const,
       userId: ownerId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const outsiderCaller = {
       kind: 'user' as const,
       userId: outsiderId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
 
     // Outsider is refused off-Main without opening a Main SQLite handle.
@@ -350,6 +355,7 @@ describe('Files sync storage operations', () => {
           sessionId: allocateEntityId('auth'),
         },
         actorRef: { kind: 'user', id: ownerId },
+        caller: ownerCaller,
         requestId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
       } as never
     );
@@ -534,6 +540,7 @@ describe('Files sync storage operations', () => {
         kind: 'user',
         userId: ownerId,
         isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
       });
       expect(filter.canReadMaterialization('wmr_pkg_only')).toBe(true);
       expect(fullControlTurnsScans).toBe(0);

@@ -200,16 +200,24 @@ export function createWorkerProof() {
       true,
       operator
     );
-    const { referenceId } = await asOwner(
+    const { referenceId } = await operation(
       'vault.secret-create',
       { workspaceId, secretKind: 'github-token', material: secret },
-      false
+      false,
+      ownerCredentials,
+      randomUUID()
     );
-    const { grantId } = await asOwner('vault.grant-create', {
-      workspaceId,
-      referenceId,
-      injectionPath: 'runtime-env',
-    });
+    const { grantId } = await operation(
+      'vault.grant-create',
+      {
+        workspaceId,
+        referenceId,
+        injectionPath: 'runtime-env',
+      },
+      true,
+      ownerCredentials,
+      randomUUID()
+    );
 
     const file = path.join(data, 'workspaces', workspaceId, 'config/workspace.jsonc');
     const config = JSON.parse(await fs.readFile(file, 'utf8'));

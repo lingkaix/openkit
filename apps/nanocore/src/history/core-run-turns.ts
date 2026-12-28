@@ -20,6 +20,11 @@ export { CORE_AGENT_NAMES, GOAL_COORDINATOR_AGENT_ID, KNOWLEDGE_MANAGER_AGENT_ID
 /** Error of a Turn that Core ran and that ended only because the server stopped. */
 export const SERVER_STOPPED = 'server_stopped';
 
+/** The Item that holds what a Worker was asked. Execution reads the input of a Turn from it. */
+export function workerInputId(turnId: string): string {
+  return deriveEntityId('it', ['worker-input', turnId]);
+}
+
 /** The Item that holds the message of a conversation Turn. */
 export function conversationMessageId(turnId: string): string {
   return deriveEntityId('it', ['conversation-message', turnId]);

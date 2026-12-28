@@ -1,4 +1,8 @@
-import { requireTaskTakesWork, taskAgentKey } from '../goals/goal-task-state.js';
+import {
+  goalIdOfThreadInTx,
+  requireTaskTakesWork,
+  taskAgentKey,
+} from '../goals/goal-task-state.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import {
   type AgentKey,
@@ -25,9 +29,7 @@ function initialKey(
   const { owner, threadId, agentId } = turn;
   if (owner.kind !== 'workspace' || !requiresAgent(tx, turn.id, agentId)) return null;
   if (!generation) return refuseHistoryConflict('agent-generation');
-  const goalId = isCoordinatorTurn(tx, turn.id)
-    ? tx.get<{ id: string }>('SELECT goal_id AS id FROM goals WHERE thread_id=?', threadId)?.id
-    : undefined;
+  const goalId = isCoordinatorTurn(tx, turn.id) ? goalIdOfThreadInTx(tx, threadId) : undefined;
   if (goalId)
     return { threadId, scopeKey: agentScopeKey(owner.workspaceId, generation, 'goal', goalId) };
   // The Agent of a Task exists since the Task does, and it stops with the Task.

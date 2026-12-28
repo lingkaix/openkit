@@ -1177,41 +1177,20 @@ describe('Needs you (board 07)', () => {
   it('waits for complete exact detail before enabling an attention grant', async () => {
     const detail = createDeferred<unknown>();
     const effectDetail = JSON.stringify({
-      operation: 'goal.plan.approve',
+      operation: 'goal.change.propose',
       goalId: 'goal_report',
-      planVersionId: 'gp_report',
-      digest: `sha256:${'a'.repeat(64)}`,
-      bytes: JSON.stringify({
-        intentBasis: { revision: 0, intent: 'Ship the market report' },
-        cards: [],
-        permittedAdjustments: 'Reorder steps only.',
-        completionEvidence: ['Report Artifact'],
-        boundaries: 'Do not publish externally.',
-      }),
-      goalDomain: {
-        statement: {
-          scope: {
-            subjects: [{ kind: 'agent', id: 'goal-coordinator' }],
-            actions: ['artifact.write'],
-            resources: [
-              {
-                kind: 'mcp-tool',
-                workspaceId: 'ws_report',
-                serverId: 'srv_market',
-                toolName: 'save_report',
-              },
-            ],
-          },
-          lifetime: {
-            uses: 1,
-            anchor: {
-              kind: 'goal',
-              id: 'goal_report',
-              owner: { kind: 'workspace', workspaceId: 'ws_report' },
-            },
-          },
+      intentRevision: 1,
+      summary: 'Update the report',
+      operations: [
+        {
+          op: 'card.edit',
+          cardId: 'report',
+          expectedRevision: 4,
+          description: 'Check the market report',
         },
-      },
+      ],
+      affectedCardRevisions: [{ cardId: 'report', revision: 4 }],
+      proposalDigest: `sha256:${'a'.repeat(64)}`,
     });
     const client = makeClient({
       operations: {
@@ -1241,12 +1220,8 @@ describe('Needs you (board 07)', () => {
         ],
       })
     );
-    expect(
-      await screen.findByText(
-        /This approval includes a scoped grant\. Review who may act, the actions, the resources, and when the grant ends\./
-      )
-    ).toBeInTheDocument();
     const preview = await screen.findByRole('region', { name: 'Complete exact effect' });
+    expect(screen.queryByText(/This approval includes a scoped grant/)).not.toBeInTheDocument();
     const fieldValue = (label: string) => {
       const term = [...preview.querySelectorAll('dt')].find((node) => node.textContent === label);
       expect(term, `missing field ${label}`).toBeTruthy();
@@ -1254,10 +1229,10 @@ describe('Needs you (board 07)', () => {
       expect(definition?.tagName).toBe('DD');
       return definition as HTMLElement;
     };
-    expect(fieldValue('Plan content (bytes)')).toBeTruthy();
-    expect(fieldValue('intent')).toHaveTextContent('Ship the market report');
-    expect(fieldValue('subjects')).toHaveTextContent('1 item');
-    expect(fieldValue('uses')).toHaveTextContent('1');
+    expect(fieldValue('operations')).toHaveTextContent('1 item');
+    expect(fieldValue('description')).toHaveTextContent('Check the market report');
+    expect(fieldValue('expectedRevision')).toHaveTextContent('4');
+    expect(fieldValue('proposalDigest')).toHaveTextContent(`sha256:${'a'.repeat(64)}`);
     expect(screen.queryByText(effectDetail)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
   });

@@ -1,41 +1,69 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { goalOperations } from '../goals/goal-commands.js';
+import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createGoalCoordinator } from '../goals/goal-coordinator.js';
-import { COMPLETION_ACCEPTANCE, PLAN_APPROVAL } from '../goals/goal-decisions.js';
+import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from '../goals/goal-decisions.js';
 import { createGoalOperationImplementations } from '../goals/goal-operation-implementations.js';
+import { isGoalGateApprovable } from '../goals/index.js';
 import { onThreadSettled } from '../history/gate-delivery.js';
 import type { CommandIntentCheck } from '../history/pending-request-operations.js';
+import { closedThreadsOf } from '../history/thread-access.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { workspaceAuthority } from '../operation-admission.js';
+import { isCurrentDeploymentAdministrator } from '../policy/operation-authorizer.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
 
-/** Goal intent, cards and immutable Plans belong to the History of their Workspace. */
+/** Goal intent, living board, delegations, and Task links belong to the History of their Workspace. */
 export function createGoalsModule(
   services: CoreServices,
   gateway: GatewayModule,
   turns: AssistantTurns,
-  admission: TurnAdmission
-): CoreModule {
-  const { dataRoot, runtimeConfig } = services;
+  admission: TurnAdmission,
+  bindGoalScan?: (scan: (() => void) | null) => void
+): CoreModule & {
+  readonly answerConversation: ReturnType<typeof createGoalCoordinator>['answerConversation'];
+} {
+  const { admission: operationAdmission, dataRoot, runtimeConfig } = services;
   const coordinator = createGoalCoordinator(services, gateway, turns, admission);
   let stopListening = () => {};
   // `approval.respond` has admitted the person; only the Goal decides whether the request still fits.
-  const approvable: CommandIntentCheck = async ({ workspaceId, requestId }) => {
-    await getCoreStorageClient(dataRoot).read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-      goalOperations.ops.approvable,
-      { workspaceId, pendingRequestId: requestId, caller: CORE_CALLER }
+  const approvable: CommandIntentCheck = async (
+    { workspaceId, threadId, requestId, governedIntent },
+    actor
+  ) => {
+    const caller = await withWorkerWorkspaceMembership(
+      operationAdmission,
+      workspaceAuthority(operationAdmission, actor, workspaceId),
+      async (): Promise<StorageCaller> => {
+        const closed = await closedThreadsOf(operationAdmission, { kind: 'public', actor }, [
+          workspaceId,
+        ]);
+        return {
+          kind: 'user',
+          closed: closed ?? { threadIds: [], restrictedThreadIds: [], workspaceIds: [] },
+          userId: actor.userId,
+          isDeploymentAdministrator: isCurrentDeploymentAdministrator(operationAdmission, actor),
+        };
+      }
+    );
+    const goalId = typeof governedIntent?.goalId === 'string' ? governedIntent.goalId : null;
+    await isGoalGateApprovable(
+      dataRoot,
+      { workspaceId, threadId, goalId, pendingRequestId: requestId },
+      caller
     );
   };
   return {
     owner: 'Goals',
+    answerConversation: coordinator.answerConversation,
     operations: createGoalOperationImplementations(services, coordinator, gateway.nameNewThread),
     readers: coordinator.readers,
-    commandIntentChecks: { [PLAN_APPROVAL]: approvable, [COMPLETION_ACCEPTANCE]: approvable },
+    commandIntentChecks: {
+      [BOARD_CHANGE_APPROVAL]: approvable,
+      [COMPLETION_ACCEPTANCE]: approvable,
+    },
     start: async () => {
       const stopThreads = onThreadSettled(
         dataRoot,
@@ -48,7 +76,9 @@ export function createGoalsModule(
             .start()
             .catch((error) => logRedactedErrorCause('goals_not_resumed', error))
       );
+      bindGoalScan?.(coordinator.scan);
       stopListening = () => {
+        bindGoalScan?.(null);
         stopThreads();
         stopResumes();
       };

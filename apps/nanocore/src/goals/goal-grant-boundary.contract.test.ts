@@ -1,73 +1,66 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
 import { ok } from '../test-support/core-process.js';
 import { confirmCascade, expectGoalNotCancelling } from '../test-support/goal-work.js';
 import { arrangeGoalResult, disposeGoals } from '../test-support/goals.js';
 
-/*
- * Contract of `A-PRT-59` for the two command intents whose whole effect is in the Goal: the approval
- * of a Plan and the acceptance of a result. The Goal consumes such a grant in the write that stores
- * the decision. So a person never sees a grant without its effect, an effect without its grant, or a
- * grant that waits. An intent whose effect belongs to another owner still waits for that owner.
- */
-
 afterAll(disposeGoals);
 
-type Arranged = Awaited<ReturnType<typeof arrangeGoalResult>>;
-const PLAN = 'goal.plan.approve';
 const RESULT = 'goal.completion.accept';
 
-const requestOf = async ({ read }: Pick<Arranged, 'read'>, requestId: string) =>
-  (await read()).requests.find((request: { requestId: string }) => request.requestId === requestId);
+/** Read the actual completion request, even when another request is also on the board. */
+async function requestOf({ read, result }: Awaited<ReturnType<typeof arrangeGoalResult>>) {
+  return (await read()).requests.find(
+    (request: { requestId: string }) => request.requestId === result.requestId
+  );
+}
 
-/** The request whose decision a case examines, and what the Goal says about its effect. */
-const intents = [
-  {
-    operation: PLAN,
-    raise: ({ proposePlan }: Arranged) => proposePlan(),
-    effect: (goal: Record<string, unknown>) => goal.activePlanVersionId,
-    effectOf: (request: { exactIntent: { planVersionId: string } }) =>
-      request.exactIntent.planVersionId,
-  },
-  {
-    operation: RESULT,
-    raise: async ({ result }: Arranged) => result,
-    effect: (goal: Record<string, unknown>) =>
-      (goal.disposition as { kind: string } | null)?.kind ?? null,
-    effectOf: () => 'accepted',
-  },
-] as const;
-
-describe.each(intents)('A-PRT-59: the grant of $operation', (intent) => {
+describe('A-PRT-59: the grant of goal.completion.accept', () => {
   it('is claimed and executed in the same change that has its effect, also after a crash', async () => {
     const goal = await arrangeGoalResult();
-    const request = await intent.raise(goal);
-    expect(request).toMatchObject({ state: 'pending', claim: 'unclaimed', disposition: null });
-    const before = await goal.read();
-    const decided = ok(await goal.decide(intent.operation, request.requestId));
+    const { requestId: pendingRequestId, exactIntent } = goal.result;
+    expect(await requestOf(goal)).toMatchObject({
+      state: 'pending',
+      claim: 'unclaimed',
+      disposition: null,
+    });
+    expect((await goal.read()).goal.disposition).toBeNull();
+    const command = { ...goal.address, pendingRequestId, decision: 'granted' };
+    const requestId = randomUUID();
+    const accepted = ok(await goal.call(RESULT, command, requestId));
     const granted = {
+      requestId: pendingRequestId,
       state: 'resolved',
       resolution: 'granted',
       decidingActorId: goal.owner.userId,
       claim: 'finished',
       disposition: 'approved-executed',
-      exactIntent: request.exactIntent,
+      exactIntent,
     };
-    // The answer of the decision itself shows both. No later Turn or command adds the effect.
-    expect(
-      decided.requests.find((one: { requestId: string }) => one.requestId === request.requestId)
-    ).toMatchObject(granted);
-    expect(intent.effect(decided.goal)).toBe(intent.effectOf(request));
-    expect(intent.effect(before.goal)).not.toBe(intent.effectOf(request));
+    expect(accepted.requests).toContainEqual(expect.objectContaining(granted));
+    expect(accepted.goal.disposition).toMatchObject({
+      kind: 'accepted',
+      pendingRequestId,
+      actorId: goal.owner.userId,
+    });
+    expect(accepted.goal.disposition.candidate).toEqual(exactIntent.candidate);
 
+    // A-PRT-57: neither exact retry nor a conflicting answer can apply another result.
     await goal.restart();
-    expect(await requestOf(goal, request.requestId)).toMatchObject(granted);
-    expect(intent.effect((await goal.read()).goal)).toBe(intent.effectOf(request));
+    expect(await requestOf(goal)).toMatchObject(granted);
+    const recovered = await goal.read();
+    expect(recovered.goal.disposition).toEqual(accepted.goal.disposition);
+    const replay = ok(await goal.call(RESULT, command, requestId));
+    expect(replay.goal.disposition).toEqual(accepted.goal.disposition);
+    expect((await goal.call(RESULT, { ...command, decision: 'denied' }, requestId)).status).toBe(
+      409
+    );
+    expect(await goal.read()).toEqual(recovered);
   });
 
   it('does not exist when the Goal was cancelled before the decision', async () => {
     const goal = await arrangeGoalResult();
-    const request = await intent.raise(goal);
     const before = await goal.read();
     ok(
       await confirmCascade({
@@ -80,31 +73,28 @@ describe.each(intents)('A-PRT-59: the grant of $operation', (intent) => {
         },
       })
     );
-    expect((await goal.decide(intent.operation, request.requestId)).status).toBe(409);
-    expect(await requestOf(goal, request.requestId)).toMatchObject({
+    expect((await goal.decide(RESULT, goal.result.requestId)).status).toBe(409);
+    expect(await requestOf(goal)).toMatchObject({
       state: 'ended',
       reason: 'goal-cancelled',
       resolution: 'denied',
       disposition: 'denied-not-executed',
     });
-    const { goal: after } = await goal.read();
-    expect(after.disposition).toMatchObject({ kind: 'cancelled' });
-    expect(after.activePlanVersionId).toBe(before.goal.activePlanVersionId);
+    expect((await goal.read()).goal.disposition).toMatchObject({ kind: 'cancelled' });
   });
 
   it('does not exist when the person may not decide', async () => {
     const goal = await arrangeGoalResult();
-    const request = await intent.raise(goal);
     const before = await goal.read();
     const refused = await goal.decide(
-      intent.operation,
-      request.requestId,
+      RESULT,
+      goal.result.requestId,
       'granted',
       goal.member.session
     );
     expect(refused.status).toBe(403);
-    expect(await requestOf(goal, request.requestId)).toEqual(request);
-    expect(intent.effect((await goal.read()).goal)).toBe(intent.effect(before.goal));
+    expect(await requestOf(goal)).toEqual(goal.result);
+    expect((await goal.read()).goal.disposition).toEqual(before.goal.disposition);
   });
 });
 
@@ -117,7 +107,7 @@ it('A-PRT-59: a result that no longer answers the intent gets no grant, and its 
     status: 409,
     body: { code: 'goal_request_stale' },
   });
-  expect(await requestOf(goal, goal.result.requestId)).toMatchObject({
+  expect(await requestOf(goal)).toMatchObject({
     state: 'pending',
     resolution: null,
     claim: 'unclaimed',

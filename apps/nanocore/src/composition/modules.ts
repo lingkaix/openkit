@@ -70,6 +70,13 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     execution.turnExecution.startWait,
     execution.readTurnSandboxDrain
   );
+  const goals = createGoalsModule(
+    services,
+    gateway,
+    assistant.turns,
+    admission,
+    execution.bindGoalScan
+  );
   const channels = createChannelsModule(services);
   const owners: readonly CoreModule[] = [
     createIdentityModule(services, {
@@ -125,7 +132,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     createVaultModule(services, gateway, execution),
     history,
     createAgentsModule(services),
-    createGoalsModule(services, gateway, assistant.turns, admission),
+    goals,
     createFilesModule(services),
     createKnowledgeModule(
       services,
@@ -157,7 +164,8 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
       assistant.turns,
       execution.turnExecution,
       admission,
-      history.attention
+      history.attention,
+      goals.answerConversation
     ),
   ];
   // Entry joins what the other owners offer, so it is the last one.

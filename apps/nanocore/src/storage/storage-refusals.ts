@@ -35,6 +35,15 @@ export const APPROVED_STORAGE_REFUSALS = {
     message:
       'Some evidence is missing, changed, not visible to everybody who can read the Goal, or of a kind that Core cannot check here. Name it as unresolved work.',
   },
+  goal_workspace_visibility_required: {
+    status: 409,
+    message:
+      'Goal work is visible to the whole Workspace. Share the selected material, or work in private and share the result.',
+  },
+  goal_attachment_unavailable: {
+    status: 409,
+    message: 'This attachment is no longer available.',
+  },
   goal_evidence_missing: {
     status: 409,
     message:

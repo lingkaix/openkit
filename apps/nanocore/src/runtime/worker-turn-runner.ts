@@ -1948,7 +1948,7 @@ export function createWorkerTurnRunner(deps: {
   async function stopWholeLiveSandbox(
     target: LiveSharedSandbox,
     options?: { readonly excludeAttemptId?: string | undefined }
-  ): Promise<void> {
+  ): Promise<boolean> {
     target.pendingDrain = null;
     clearDrainCutoffTimer(target.sandboxRuntimeId);
     await Promise.allSettled([...target.closingPromises, ...target.joiningPromises]);
@@ -2070,6 +2070,7 @@ export function createWorkerTurnRunner(deps: {
         scheduleReconcileRetry();
       }
     }
+    return !needsReconcile;
   }
 
   /**
@@ -4000,18 +4001,7 @@ export function createWorkerTurnRunner(deps: {
         },
         signal
       );
-    let place: WorkerWorkPlace;
-    let source: WorkerSource | null;
-    try {
-      source = await readSource();
-      assertAdmittedSource(claim.workspaceRootsJson, source);
-      place = await selectPlace(allowSharingCandidate);
-      clearActiveWaitReason(turnId, 'earlier_worker_ending');
-      assertSourceFitsFiles(source, place.cursor, place);
-    } catch (error) {
-      clearActiveWaitReason(turnId, 'earlier_worker_ending');
-      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-      job.queueWait.finish('failure');
+    const refuseWorkPlace = async (error: unknown): Promise<undefined> => {
       logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
       await closeUnplacedAttempt(turn, {
         kind: 'close',
@@ -4027,7 +4017,20 @@ export function createWorkerTurnRunner(deps: {
         },
         requestId: start.requestId,
       });
-      return;
+    };
+    let place: WorkerWorkPlace;
+    let source: WorkerSource | null;
+    try {
+      source = await readSource();
+      assertAdmittedSource(claim.workspaceRootsJson, source);
+      place = await selectPlace(allowSharingCandidate);
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
+      assertSourceFitsFiles(source, place.cursor, place);
+    } catch (error) {
+      clearActiveWaitReason(turnId, 'earlier_worker_ending');
+      if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
+      job.queueWait.finish('failure');
+      return refuseWorkPlace(error);
     }
 
     const pinnedTargetId = place.runtimeTargetId;
@@ -4652,13 +4655,13 @@ export function createWorkerTurnRunner(deps: {
      * parity drift, own-Turn refusal, or post-join contributor refusal). If this joiner is the
      * last active member in the Sandbox, drives whole-Sandbox stop so no empty Sandbox lingers.
      * Never awaits `stopWholeLiveSandbox` while its own promise is still in `closingPromises` or
-     * `joiningPromises`.
+     * `joiningPromises`. Only a confirmed release or exact absence permits replacement.
      */
     const releaseRefusedJoiner = async (
       target: LiveSharedSandbox,
       rejectedParticipantId: string,
       membership: 'active' | 'inactive' | 'uncertain'
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       refusedJoinerTurnIds.add(turnId);
       if (membership === 'active') {
         target.activeTurnIds.delete(turnId);
@@ -4667,10 +4670,8 @@ export function createWorkerTurnRunner(deps: {
       if (isLast) {
         target.wholeStopping = true;
         target.ready = false;
-        await stopWholeLiveSandbox(target, { excludeAttemptId: attemptId });
-        return;
+        return stopWholeLiveSandbox(target, { excludeAttemptId: attemptId });
       }
-      let escalateWholeStop = false;
       const closeWork = (async () => {
         const preT1CloseRef = `pre-t1:${rejectedParticipantId}:${attemptId}`;
         try {
@@ -4707,15 +4708,10 @@ export function createWorkerTurnRunner(deps: {
           ) {
             target.storedOpenParticipants.delete(rejectedParticipantId);
             target.knownParticipants.delete(rejectedParticipantId);
-            return;
+            return true;
           }
-          // If the last sibling ended concurrently, escalate to whole-Sandbox stop AFTER removing
-          // `closeWork` from `closingPromises` (avoids awaiting ourselves). Otherwise keep this
-          // participant tracked and enter Draining so siblings never see a membership mismatch.
-          if (target.activeTurnIds.size === 0 && !target.wholeStopping) {
-            escalateWholeStop = true;
-            return;
-          }
+          // Escalate only after removing this close from closingPromises.
+          if (target.activeTurnIds.size === 0 && !target.wholeStopping) return false;
           if (!target.wholeStopping) {
             target.draining = true;
             target.ready = false;
@@ -4734,23 +4730,21 @@ export function createWorkerTurnRunner(deps: {
               participantId: rejectedParticipantId,
             });
           }
-          return;
+          return false;
         }
         target.storedOpenParticipants.delete(rejectedParticipantId);
         target.knownParticipants.delete(rejectedParticipantId);
         target.disposedParticipantCount += 1;
+        return true;
       })();
       target.closingPromises.add(closeWork);
-      try {
-        await closeWork;
-      } finally {
-        target.closingPromises.delete(closeWork);
-      }
-      if (escalateWholeStop && !target.wholeStopping) {
+      const released = await closeWork.finally(() => target.closingPromises.delete(closeWork));
+      if (!released && target.activeTurnIds.size === 0 && !target.wholeStopping) {
         target.wholeStopping = true;
         target.ready = false;
-        await stopWholeLiveSandbox(target, { excludeAttemptId: attemptId });
+        return stopWholeLiveSandbox(target, { excludeAttemptId: attemptId });
       }
+      return released;
     };
 
     /**
@@ -4758,7 +4752,14 @@ export function createWorkerTurnRunner(deps: {
      * another Sandbox, so each Sandbox launch retains a globally unique `(attemptId, launchId,
      * packageSnapshotId)` without ever reusing `original_launch_ref`.
      */
-    const replacePreT1AttemptForFallback = async (): Promise<boolean> => {
+    const replacePreT1AttemptForFallback = async (released: boolean): Promise<boolean> => {
+      if (!released) {
+        throw new OperationError(
+          'recovery_required',
+          'Release of the previous Sandbox reservation could not be confirmed.',
+          409
+        );
+      }
       const nextAttemptId = allocateEntityId('attempt');
       const nextLaunchId = allocateEntityId('launch');
       const nextPackageSnapshotId = `aep_${randomUUID()}`;
@@ -5076,9 +5077,9 @@ export function createWorkerTurnRunner(deps: {
             }
             if (needsPostJoinRelease) {
               waitedInStep5a = true;
-              await releaseRefusedJoiner(candidate, joinParticipantId, 'inactive');
+              const released = await releaseRefusedJoiner(candidate, joinParticipantId, 'inactive');
               if (expired() || untilStopped.aborted) return failPreparation(timer.reason);
-              if (!(await replacePreT1AttemptForFallback())) return;
+              if (!(await replacePreT1AttemptForFallback(released))) return;
               continue;
             }
             if (!joinAcceptedInProcess) {
@@ -5144,7 +5145,7 @@ export function createWorkerTurnRunner(deps: {
               preT1TurnEnded
             ) {
               waitedInStep5a = true;
-              await releaseRefusedJoiner(candidate, joinParticipantId, 'active');
+              const released = await releaseRefusedJoiner(candidate, joinParticipantId, 'active');
               if (preT1TurnEnded) {
                 await closeIfTurnAlreadyEnded(closed);
                 return;
@@ -5189,7 +5190,7 @@ export function createWorkerTurnRunner(deps: {
               // Parity drifted between join and start while candidate itself remains authorized:
               // obtain a fresh attempt/launch and fall through to another shared Sandbox or a
               // separate Sandbox of its own.
-              if (!(await replacePreT1AttemptForFallback())) return;
+              if (!(await replacePreT1AttemptForFallback(released))) return;
               continue;
             }
 
@@ -5221,7 +5222,17 @@ export function createWorkerTurnRunner(deps: {
               );
             } catch (error) {
               waitedInStep5a = true;
-              await releaseRefusedJoiner(candidate, joinParticipantId, 'active');
+              // Another candidate cannot satisfy a selected revision that is already stale.
+              const refusal =
+                selectedStorageRevision !== undefined &&
+                error instanceof WorkerStorageBindingError &&
+                error.code === 'revision_conflict' &&
+                !expired() &&
+                !untilStopped.aborted
+                  ? chosenStorageUnavailable()
+                  : null;
+              const released = await releaseRefusedJoiner(candidate, joinParticipantId, 'active');
+              if (refusal) return refuseWorkPlace(refusal);
               if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
                 if (interruptRequested.has(turnId) && (await closeIfTurnAlreadyEnded())) return;
                 throw new OperationError(
@@ -5232,15 +5243,7 @@ export function createWorkerTurnRunner(deps: {
                 );
               }
               if (expired() || untilStopped.aborted) return failPreparation(error);
-              if (
-                selectedStorageRevision !== undefined &&
-                error instanceof WorkerStorageBindingError &&
-                error.code === 'revision_conflict'
-              ) {
-                storageRevisionStale = true;
-                break;
-              }
-              if (!(await replacePreT1AttemptForFallback())) return;
+              if (!(await replacePreT1AttemptForFallback(released))) return;
               continue;
             }
 
@@ -5294,22 +5297,7 @@ export function createWorkerTurnRunner(deps: {
           clearActiveWaitReason(turnId, 'earlier_worker_ending');
           if (expired()) return failPreparation(timer.reason);
           if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
-          logRedactedErrorCause('worker_place_refused', error, { workspaceId, turnId, launchId });
-          await closeUnplacedAttempt(turn, {
-            kind: 'close',
-            attemptId,
-            terminalCause: 'work_place_refused',
-          });
-          await safeEndTurn(workspaceId, turnId, {
-            outcome: 'failed',
-            completedAt: new Date().toISOString(),
-            error: {
-              code: error instanceof OperationError ? error.code : 'worker_storage_unavailable',
-              message: errorMessageOf(error, 'The storage of this Thread could not be read.'),
-            },
-            requestId: start.requestId,
-          });
-          return;
+          return refuseWorkPlace(error);
         }
       }
       if (allowSharingForPackage) {
@@ -7743,7 +7731,29 @@ export function createWorkerTurnRunner(deps: {
       if (isTurnTerminalStatus(storedTurn.status)) {
         return;
       }
-      const input = await readWorkerInput(history, storedTurn);
+      const reader = await readerOf(
+        { dataRoot, runtimeConfig },
+        {
+          workspaceId: turn.workspaceId,
+          turn: storedTurn,
+          agentId: storedTurn.agentId ?? 'agent_codex_host',
+          launchId: start.requestId,
+          packageSnapshotId: start.requestId,
+          requestId: start.requestId,
+          authority: {
+            workspaceId: turn.workspaceId,
+            triggerActor: storedTurn.triggerActor,
+            credentialRef: start.credential,
+            serverAdminTokenId: start.serverAdminTokenId,
+          },
+        }
+      );
+      const readerHistory = workspaceHistory(dataRoot, turn.workspaceId, reader.caller);
+      const input = await readWorkerInput(
+        readerHistory,
+        storedTurn,
+        reader.isOwnOpen ? readerHistory : history
+      );
       if (!input) {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
@@ -8285,7 +8295,35 @@ export function createWorkerTurnRunner(deps: {
                 }
                 const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
                 const storedTurn = await getTurn(history, row.turnId);
-                const input = await readWorkerInput(history, storedTurn);
+                const parsedCredential = attempt.credentialRefJson
+                  ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
+                  : null;
+                const parsedStorageChoice = attempt.workerStorageChoiceJson
+                  ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
+                  : null;
+                const reader = await readerOf(
+                  { dataRoot, runtimeConfig },
+                  {
+                    workspaceId: row.workspaceId,
+                    turn: storedTurn,
+                    agentId: storedTurn.agentId ?? 'agent_codex_host',
+                    launchId: attempt.launchId,
+                    packageSnapshotId: attempt.inputRef,
+                    requestId: attempt.requestId,
+                    authority: {
+                      workspaceId: row.workspaceId,
+                      triggerActor: storedTurn.triggerActor,
+                      credentialRef: parsedCredential,
+                      serverAdminTokenId: attempt.serverAdminTokenId,
+                    },
+                  }
+                );
+                const readerHistory = workspaceHistory(dataRoot, row.workspaceId, reader.caller);
+                const input = await readWorkerInput(
+                  readerHistory,
+                  storedTurn,
+                  reader.isOwnOpen ? readerHistory : history
+                );
                 if (!input) {
                   throw new OperationError(
                     'recovery_required',
@@ -8293,12 +8331,6 @@ export function createWorkerTurnRunner(deps: {
                     409
                   );
                 }
-                const parsedCredential = attempt.credentialRefJson
-                  ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
-                  : null;
-                const parsedStorageChoice = attempt.workerStorageChoiceJson
-                  ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
-                  : null;
                 const claim: WorkerTurnClaim = {
                   status: 'claimed',
                   queueEntryId: attempt.queueEntryId,

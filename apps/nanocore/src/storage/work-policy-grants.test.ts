@@ -1,17 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { allocateEntityId, type PolicyDelegationV1Schema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import {
-  applyGoalDecision,
-  approvedDomain,
-  consumeGoalWorkGrantInTx,
-  goalPlanDigest,
-  PLAN_APPROVAL,
-} from '../goals/goal-decisions.js';
+import type { z } from 'zod';
+
+type PolicyDelegationV1 = z.output<typeof PolicyDelegationV1Schema>;
+
+import { createdGoalIds, goalOperations } from '../goals/goal-commands.js';
+import { approvedDomain } from '../goals/goal-decisions.js';
+import { buildCommittedGoalDelegation } from '../goals/goal-delegation.js';
 import {
   activateWorkPolicyStatementInTx,
   commitPolicyConsumptionEdgesInTx,
@@ -20,10 +19,15 @@ import {
   readApplicableWorkGrantsInTx,
   readVerifiedStatementUseCountInTx,
   restorePolicyHistoryInTx,
+  syncGoalDelegationWorkGrantInTx,
   verifyPolicyConsumptionIntegrityInTx,
   type WorkAuthorityContinuityCheck,
 } from '../policy/work-policy-grants.js';
 import { controlStoreFor, type StorageWriteTx } from './control-store.js';
+import {
+  createStorageOperationRegistry,
+  executeRegisteredStorageWrite,
+} from './core-write-operation-table.js';
 import { readGoal } from './lifecycle-bindings-agents.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 
@@ -63,8 +67,6 @@ function createWorkPolicyTestDb(): { db: Database.Database; tx: StorageWriteTx }
       effect TEXT NOT NULL CHECK (effect IN ('allow', 'prohibit', 'require_approval')),
       not_after_ms INTEGER CHECK (not_after_ms IS NULL OR (typeof(not_after_ms) = 'integer' AND not_after_ms > 0)),
       max_uses INTEGER CHECK (max_uses IS NULL OR (typeof(max_uses) = 'integer' AND max_uses > 0)),
-      plan_version_id TEXT,
-      approval_id TEXT,
       founding_decision_id TEXT,
       membership_id TEXT NOT NULL,
       authority_revision TEXT NOT NULL,
@@ -100,7 +102,7 @@ function createWorkPolicyTestDb(): { db: Database.Database; tx: StorageWriteTx }
     CREATE TABLE work_policy_grant_closures (
       grant_id TEXT PRIMARY KEY NOT NULL REFERENCES work_policy_statements(grant_id) ON DELETE RESTRICT,
       audit_event_id TEXT NOT NULL,
-      cause TEXT NOT NULL CHECK (cause IN ('container_closed', 'cancelled', 'plan_superseded', 'withdrawn', 'uses_exhausted', 'authority_lost', 'expired', 'quarantine_released')),
+      cause TEXT NOT NULL CHECK (cause IN ('container_closed', 'cancelled', 'withdrawn', 'uses_exhausted', 'authority_lost', 'expired', 'quarantine_released')),
       actor_kind TEXT,
       actor_id TEXT,
       responsible_user_id TEXT,
@@ -161,8 +163,6 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
         responsibleUserId: userId,
         effect: 'allow',
         maxUses: 1,
-        planVersionId: 'plan_1',
-        approvalId: 'apr_1',
         membershipId: 'mem_1',
         authorityRevision: 'rev_1',
         createdAt: '2026-12-28T00:00:00.000Z',
@@ -181,8 +181,6 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
         responsibleUserId: userId,
         effect: 'allow',
         maxUses: 1,
-        planVersionId: 'plan_1',
-        approvalId: 'apr_2',
         membershipId: 'mem_1',
         authorityRevision: 'rev_1',
         createdAt: '2026-12-28T00:00:01.000Z',
@@ -339,7 +337,6 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
         responsibleUserId: userId,
         effect: 'allow',
         notAfterMs: deadlineMs,
-        planVersionId: 'plan_1',
         membershipId: 'mem_old',
         authorityRevision: 'rev_1',
         createdAt: '2026-12-28T00:00:00.000Z',
@@ -396,14 +393,14 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       expect(afterReinstate.blockedPermitIds).toEqual([allowId]);
       expect(afterReinstate.restrictions.map((r) => r.grantId)).toEqual([restrictId]);
 
-      // Plan replacement blocks old permit, keeps restriction.
-      const afterPlanChange = readApplicableWorkGrantsInTx(tx, {
-        anchorChain: [{ kind: 'goal', id: goalId, activePlanVersionId: 'plan_2' }],
+      // Closed container anchor blocks old permit, keeps restriction.
+      const afterAnchorClosed = readApplicableWorkGrantsInTx(tx, {
+        anchorChain: [{ kind: 'goal', id: goalId }],
         nowMs: deadlineMs - 10,
-        continuity: allValidContinuity(),
+        continuity: allValidContinuity({ isAnchorOpen: () => false }),
       });
-      expect(afterPlanChange.permits).toHaveLength(0);
-      expect(afterPlanChange.restrictions.map((r) => r.grantId)).toEqual([restrictId]);
+      expect(afterAnchorClosed.permits).toHaveLength(0);
+      expect(afterAnchorClosed.restrictions.map((r) => r.grantId)).toEqual([restrictId]);
 
       // Closing owner with preserveRestrictions=true ends permit, keeps restriction alive.
       const closed = endWorkGrantsForOwnerInTx(tx, {
@@ -643,7 +640,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
     }
   });
 
-  it('wires real Goal Plan approval, finite-use dispatch consumption, membership continuity, and superseding Plan closure on migrated 0013 SQL (S3 §4.3)', () => {
+  it('anchors Goal work grants to committed goal.create/goal.intent.revise commands on migrated 0013 SQL (S3 §4.3, SUP-S3-GOAL-COMMAND-ANCHOR-1228)', () => {
     const db = new Database(':memory:');
     db.pragma('foreign_keys = ON');
     applyNativeScopeMigrations(db, 'workspace');
@@ -652,11 +649,16 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
     try {
       const workspaceId = allocateEntityId('ws');
       const userId = allocateEntityId('usr');
-      const threadId = allocateEntityId('th');
-      const goalId = `goal_${randomUUID()}`;
       const nowIso = '2026-12-28T04:00:00.000Z';
-      const nowMs = Date.parse(nowIso);
-      const expiresAt = '2026-12-28T05:00:00.000Z';
+      const nowMs = Date.now();
+      const expiresAt = '2026-12-28T23:00:00.000Z';
+      const actor = { userId, kind: 'local' as const };
+      const caller = {
+        kind: 'user' as const,
+        userId,
+        isDeploymentAdministrator: false,
+        closed: { workspaceIds: [], threadIds: [], restrictedThreadIds: [] },
+      };
 
       db.prepare(
         `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{}')`
@@ -665,187 +667,383 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
         `INSERT INTO workspace_members (membership_id, workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
          VALUES ('mem_orig_1', ?, ?, 'active', ?, 1, ?, ?)`
       ).run(workspaceId, userId, nowIso, nowIso, nowIso);
-      db.prepare(
-        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
-         VALUES (?, ?, 'active', 1, 1, '{}')`
-      ).run(threadId, workspaceId);
 
-      const plan1Id = 'plan_v1';
-      const plan1Bytes = '# Plan v1\nRun once.';
-      const plan1Digest = goalPlanDigest(plan1Bytes);
-      const req1Id = `ap_${randomUUID()}`;
-      const goalPayload = {
-        goalId,
+      const registry = createStorageOperationRegistry([goalOperations]);
+      const dbKey = `workspace:${workspaceId}`;
+      const runGoalOp = <TOp extends keyof typeof goalOperations.ops>(
+        op: TOp,
+        payload: unknown,
+        atIso = nowIso
+      ) =>
+        executeRegisteredStorageWrite(
+          registry,
+          db,
+          dbKey,
+          'workspace',
+          1,
+          goalOperations.ops[op].op,
+          payload,
+          {
+            dataRoot: '/tmp/openkit-s3-goal-test',
+            now: atIso,
+          }
+        );
+
+      // 1. Creation WITHOUT explicit delegation establishes NO work grant.
+      const noDelReq = randomUUID();
+      const { goalId: noDelGoalId } = createdGoalIds(noDelReq);
+      runGoalOp('goal.create', {
+        operation: 'goal.create',
         workspaceId,
-        threadId,
-        intent: 'Run a finite plan',
-        intentRevision: 1,
-        responsibleUserId: userId,
-        responsibleActorContext: { userId, kind: 'local' as const },
-        intentHistory: [{ revision: 1, intent: 'Run a finite plan', actorId: userId, at: nowIso }],
-        activePlanVersionId: null,
-        proposedPlanVersionId: plan1Id,
-        stopping: null,
-        disposition: null,
-        changeRevision: 1,
-        consideredRevision: 1,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
-      db.prepare(
-        `INSERT INTO goals (goal_id, thread_id, payload_json, schema_version)
-         VALUES (?, ?, ?, 1)`
-      ).run(goalId, threadId, JSON.stringify(writeRetainedV1(goalPayload)));
+        caller,
+        actor,
+        requestId: noDelReq,
+        intent: 'Goal without delegation',
+      });
+      const noDelCount = db
+        .prepare(`SELECT count(*) AS count FROM work_policy_statements WHERE anchor_id = ?`)
+        .get(noDelGoalId) as { count: number };
+      expect(noDelCount.count).toBe(0);
 
-      const plan1Payload = {
-        planVersionId: plan1Id,
-        goalId,
-        sequence: 1,
-        bytes: plan1Bytes,
-        digest: plan1Digest,
-        commitment: {
-          intentBasis: { revision: 1, intent: 'Run a finite plan' },
-          cards: [],
-          permittedAdjustments: 'None',
-          completionEvidence: ['Artifact'],
-          boundaries: 'Workspace only',
-        },
-        pendingRequestId: req1Id,
-        createdAt: nowIso,
-      };
-      db.prepare(
-        `INSERT INTO goal_plan_versions (plan_version_id, goal_id, payload_json, schema_version)
-         VALUES (?, ?, ?, 1)`
-      ).run(plan1Id, goalId, JSON.stringify(writeRetainedV1(plan1Payload)));
-
-      const domain1 = {
-        id: 'goal-domain-v1',
-        kind: 'delegation' as const,
-        state: 'inactive' as const,
-        author: { kind: 'human' as const, id: userId },
-        authority: { kind: 'human' as const, userId },
-        authoredAt: nowIso,
-        delegate: { kind: 'agent' as const, id: 'goal-coordinator' },
-        purpose: 'goal-domain' as const,
-        lifetime: {
-          anchor: {
-            owner: { kind: 'workspace' as const, workspaceId },
-            kind: 'workspace' as const,
-            id: workspaceId,
-          },
-          notAfter: expiresAt,
-          uses: 1,
-        },
+      // 2. Creation WITH explicit delegation activates ONE grant keyed by the founding command Audit ID.
+      const createReq = randomUUID();
+      const { goalId, threadId } = createdGoalIds(createReq);
+      const delegationInput = {
+        id: 'goal-delegation-shared-text',
+        rootCardId: null,
+        notAfter: expiresAt,
         scope: {
-          subjects: [{ kind: 'agent' as const, id: 'goal-coordinator' }],
-          actions: ['tool.use'],
+          subjects: [{ kind: 'agent' as const, id: 'worker-alpha' }],
+          actions: ['tool.use' as const],
           resources: [
             {
-              kind: 'container' as const,
-              container: {
-                owner: { kind: 'workspace' as const, workspaceId },
-                kind: 'workspace' as const,
-                id: workspaceId,
-              },
+              kind: 'mcp-tool' as const,
+              workspaceId,
+              serverId: 'srv_team',
+              toolName: 'search',
             },
           ],
         },
-        source: {
-          workspaceId,
-          goalId,
-          planVersionId: plan1Id,
-          planDigest: plan1Digest,
-          approvalRequestId: req1Id,
-        },
       };
-      const domain1Digest = policyDigest(domain1);
-      const intent1 = {
-        operation: PLAN_APPROVAL,
-        goalId,
-        planVersionId: plan1Id,
-        digest: plan1Digest,
-        bytes: plan1Bytes,
-        goalDomain: { statement: domain1, digest: domain1Digest },
-      };
-      db.prepare(
-        `INSERT INTO pending_requests (
-           request_id, workspace_id, thread_id, raising_turn_id, request_item_id,
-           kind, requester_kind, responsible_user_id, state, resolution,
-           deciding_actor_kind, deciding_actor_id,
-           governed_intent_json, authorization_context_json,
-           claim, delivery, created_at, updated_at
-         ) VALUES (?, ?, ?, 'tu_seed', 'it_seed', 'approval', 'coordinator', ?, 'resolved', 'granted', 'user', ?, ?, ?, 'unclaimed', 'delivered', ?, ?)`
-      ).run(
-        req1Id,
+      runGoalOp('goal.create', {
+        operation: 'goal.create',
         workspaceId,
-        threadId,
-        userId,
-        userId,
-        JSON.stringify(intent1),
-        JSON.stringify({ expiresAt }),
-        nowIso,
-        nowIso
-      );
-
-      const gate1 = db
-        .prepare(`SELECT * FROM pending_requests WHERE request_id = ?`)
-        .get(req1Id) as Parameters<typeof applyGoalDecision>[1];
-      store.write((tx) => {
-        applyGoalDecision(tx, gate1, {
-          approved: true,
-          now: nowIso,
-          requestId: randomUUID(),
-          generation: 1,
-        });
+        caller,
+        actor,
+        requestId: createReq,
+        intent: 'Goal with explicit delegation',
+        delegation: delegationInput,
       });
 
-      // Plan 1 activated a real work grant with max_uses = 1; approvedDomain returns it before use and expires at equality.
-      const rowAfterPlan1 = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
-      expect(store.read((tx) => approvedDomain(tx, rowAfterPlan1, nowMs))).not.toBeNull();
+      const createAudit = db
+        .prepare(
+          `SELECT audit_event_id AS auditEventId, request_id AS requestId, resource
+           FROM audit_events WHERE action = 'goal.create' AND resource = ?`
+        )
+        .get(goalId) as { auditEventId: string; requestId: string; resource: string };
+      expect(createAudit.requestId).toBe(createReq);
+
+      const liveAfterCreate = db
+        .prepare(
+          `SELECT s.grant_id AS grantId, s.statement_id AS statementId
+           FROM scoped_policy_grants g
+           JOIN work_policy_statements s ON s.grant_id = g.grant_id
+           WHERE s.anchor_kind = 'goal' AND s.anchor_id = ?`
+        )
+        .all(goalId) as { grantId: string; statementId: string }[];
+      expect(liveAfterCreate).toEqual([
+        { grantId: createAudit.auditEventId, statementId: 'goal-delegation-shared-text' },
+      ]);
+
+      // approvedDomain returns the committed delegation before expiry and null at deadline equality.
+      const rowAfterCreate = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
+      expect(store.read((tx) => approvedDomain(tx, rowAfterCreate, nowMs))).not.toBeNull();
       expect(
-        store.read((tx) => approvedDomain(tx, rowAfterPlan1, Date.parse(expiresAt)))
+        store.read((tx) => approvedDomain(tx, rowAfterCreate, Date.parse(expiresAt)))
       ).toBeNull();
 
-      // Remove + re-admit member with a fresh membership_id blocks the old work grant immediately!
+      // 3. Replay of goal.create with the same requestId creates NO additional grant.
+      runGoalOp('goal.create', {
+        operation: 'goal.create',
+        workspaceId,
+        caller,
+        actor,
+        requestId: createReq,
+        intent: 'Goal with explicit delegation',
+        delegation: delegationInput,
+      });
+      const countAfterReplay = db
+        .prepare(`SELECT count(*) AS count FROM work_policy_statements WHERE anchor_id = ?`)
+        .get(goalId) as { count: number };
+      expect(countAfterReplay.count).toBe(1);
+
+      // 4. Unrelated intent edit (delegation omitted) preserves original delegationRevision and original grant_id.
+      runGoalOp(
+        'goal.intent.revise',
+        {
+          operation: 'goal.intent.revise',
+          workspaceId,
+          threadId,
+          goalId,
+          caller,
+          actor,
+          requestId: randomUUID(),
+          expectedRevision: rowAfterCreate.goal.intentRevision,
+          intent: 'Refined intent without touching delegation',
+        },
+        '2026-12-28T04:05:00.000Z'
+      );
+      const rowAfterUnrelated = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
+      expect(rowAfterUnrelated.goal.delegationRevision).toBe(0);
+      expect(
+        db
+          .prepare(
+            `SELECT s.grant_id AS grantId FROM scoped_policy_grants g
+             JOIN work_policy_statements s ON s.grant_id = g.grant_id
+             WHERE s.anchor_kind = 'goal' AND s.anchor_id = ?`
+          )
+          .all(goalId)
+      ).toEqual([{ grantId: createAudit.auditEventId }]);
+      expect(store.read((tx) => approvedDomain(tx, rowAfterUnrelated, nowMs))).not.toBeNull();
+
+      // 5. Rollback of a failed revise (stale expectedRevision) creates NO Audit event and NO grant row.
+      const failedReq = randomUUID();
+      expect(() =>
+        runGoalOp('goal.intent.revise', {
+          operation: 'goal.intent.revise',
+          workspaceId,
+          threadId,
+          goalId,
+          caller,
+          actor,
+          requestId: failedReq,
+          expectedRevision: 99,
+          intent: 'Should fail on stale revision',
+          delegation: delegationInput,
+        })
+      ).toThrow();
+      expect(
+        db.prepare(`SELECT count(*) AS count FROM audit_events WHERE request_id = ?`).get(failedReq)
+      ).toEqual({ count: 0 });
+      expect(
+        db
+          .prepare(`SELECT count(*) AS count FROM work_policy_statements WHERE anchor_id = ?`)
+          .get(goalId)
+      ).toEqual({ count: 1 });
+
+      // Attach a restriction on this Goal to prove restrictions survive replacement, withdrawal, and closure.
+      const restrictGrantId = allocateEntityId('aud');
+      store.write((tx) =>
+        activateWorkPolicyStatementInTx(tx, {
+          grantId: restrictGrantId,
+          statementId: 'goal-restriction',
+          statementDigest: 'sha256:restrict1',
+          anchorKind: 'goal',
+          anchorId: goalId,
+          author: { kind: 'user', id: userId },
+          responsibleUserId: userId,
+          effect: 'prohibit',
+          membershipId: 'mem_orig_1',
+          authorityRevision: '1',
+          createdAt: nowIso,
+          subjects: [{ kind: 'agent', id: 'worker-alpha' }],
+          actions: ['tool.use'],
+          resources: [{ kind: 'mcp-tool', id: `${workspaceId}:srv_team:dangerous` }],
+        })
+      );
+
+      // 6. Identical replacement under a different command closes prior permit and starts a distinct grant_id.
+      const replaceReq = randomUUID();
+      runGoalOp(
+        'goal.intent.revise',
+        {
+          operation: 'goal.intent.revise',
+          workspaceId,
+          threadId,
+          goalId,
+          caller,
+          actor,
+          requestId: replaceReq,
+          expectedRevision: rowAfterUnrelated.goal.intentRevision,
+          intent: 'Replace with identical delegation text',
+          delegation: delegationInput,
+        },
+        '2026-12-28T04:10:00.000Z'
+      );
+      const replaceAudit = db
+        .prepare(
+          `SELECT audit_event_id AS auditEventId FROM audit_events WHERE request_id = ? AND action = 'goal.intent.revise'`
+        )
+        .get(replaceReq) as { auditEventId: string };
+      expect(replaceAudit.auditEventId).not.toBe(createAudit.auditEventId);
+
+      const firstHistory = store.read((tx) =>
+        inspectWorkPolicyStatementHistoryInTx(tx, createAudit.auditEventId)
+      );
+      expect(firstHistory?.closure?.cause).toBe('withdrawn');
+      expect(firstHistory?.closure?.auditEventId).toBe(replaceAudit.auditEventId);
+
+      const rowAfterReplace = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
+      expect(store.read((tx) => approvedDomain(tx, rowAfterReplace, nowMs))).not.toBeNull();
+      // Restriction survived replacement!
+      const liveAfterReplace = store.read((tx) =>
+        readApplicableWorkGrantsInTx(tx, {
+          anchorChain: [{ kind: 'goal', id: goalId }],
+          nowMs,
+          continuity: allValidContinuity(),
+        })
+      );
+      expect(liveAfterReplace.permits.map((p) => p.grantId)).toEqual([replaceAudit.auditEventId]);
+      expect(liveAfterReplace.restrictions.map((r) => r.grantId)).toEqual([restrictGrantId]);
+
+      // 7. Membership removal + re-admission (fresh membership_id) blocks the old permit immediately.
       db.prepare(
         `UPDATE workspace_members SET membership_id = 'mem_reinstated_2' WHERE workspace_id = ? AND user_id = ?`
       ).run(workspaceId, userId);
-      expect(store.read((tx) => approvedDomain(tx, rowAfterPlan1, nowMs))).toBeNull();
-      // Restore original membership_id and spend the 1 finite use via consumeGoalWorkGrantInTx.
+      expect(store.read((tx) => approvedDomain(tx, rowAfterReplace, nowMs))).toBeNull();
       db.prepare(
         `UPDATE workspace_members SET membership_id = 'mem_orig_1' WHERE workspace_id = ? AND user_id = ?`
       ).run(workspaceId, userId);
+      expect(store.read((tx) => approvedDomain(tx, rowAfterReplace, nowMs))).not.toBeNull();
 
-      const spent = store.write((tx) =>
-        consumeGoalWorkGrantInTx(tx, {
-          row: rowAfterPlan1,
-          now: nowIso,
-          actor: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: userId },
-          requestId: randomUUID(),
-          turnId: allocateEntityId('tu'),
+      // 8. Explicit withdrawal (delegation: null) closes the live permit while preserving the restriction.
+      const withdrawReq = randomUUID();
+      runGoalOp(
+        'goal.intent.revise',
+        {
+          operation: 'goal.intent.revise',
+          workspaceId,
           threadId,
+          goalId,
+          caller,
+          actor,
+          requestId: withdrawReq,
+          expectedRevision: rowAfterReplace.goal.intentRevision,
+          intent: 'Withdraw delegation explicitly',
+          delegation: null,
+        },
+        '2026-12-28T04:15:00.000Z'
+      );
+      const rowAfterWithdraw = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
+      expect(store.read((tx) => approvedDomain(tx, rowAfterWithdraw, nowMs))).toBeNull();
+      const replacedHistory = store.read((tx) =>
+        inspectWorkPolicyStatementHistoryInTx(tx, replaceAudit.auditEventId)
+      );
+      expect(replacedHistory?.closure?.cause).toBe('withdrawn');
+
+      // 9. Re-grant then close via goal.cancel -> closes live permit with 'cancelled' while preserving restriction.
+      const regrantReq = randomUUID();
+      runGoalOp(
+        'goal.intent.revise',
+        {
+          operation: 'goal.intent.revise',
+          workspaceId,
+          threadId,
+          goalId,
+          caller,
+          actor,
+          requestId: regrantReq,
+          expectedRevision: rowAfterWithdraw.goal.intentRevision,
+          intent: 'Re-grant before cancel',
+          delegation: delegationInput,
+        },
+        '2026-12-28T04:20:00.000Z'
+      );
+      const regrantAudit = db
+        .prepare(`SELECT audit_event_id AS auditEventId FROM audit_events WHERE request_id = ?`)
+        .get(regrantReq) as { auditEventId: string };
+      const rowBeforeCancel = store.read((tx) => readGoal(tx, { workspaceId, goalId }))!;
+      runGoalOp(
+        'goal.cancel',
+        {
+          operation: 'goal.cancel',
+          workspaceId,
+          threadId,
+          goalId,
+          caller,
+          actor,
+          requestId: randomUUID(),
+          expectedRevision: rowBeforeCancel.goal.changeRevision,
+          reason: 'Operator cancelled goal',
+          modelRole: null,
+        },
+        '2026-12-28T04:25:00.000Z'
+      );
+      const cancelledHistory = store.read((tx) =>
+        inspectWorkPolicyStatementHistoryInTx(tx, regrantAudit.auditEventId)
+      );
+      expect(cancelledHistory?.closure?.cause).toBe('cancelled');
+      const liveAfterCancel = store.read((tx) =>
+        readApplicableWorkGrantsInTx(tx, {
+          anchorChain: [{ kind: 'goal', id: goalId }],
+          nowMs,
+          continuity: allValidContinuity(),
         })
       );
-      expect(spent?.useNo).toBe(1);
+      expect(liveAfterCancel.permits).toHaveLength(0);
+      expect(liveAfterCancel.restrictions.map((r) => r.grantId)).toEqual([restrictGrantId]);
 
-      // After spending its 1 finite use, approvedDomain is null and a second consume refuses cleanly!
-      expect(store.read((tx) => approvedDomain(tx, rowAfterPlan1, nowMs))).toBeNull();
+      // 10. Standing Goal delegation refuses external Actions and finite lifetime counts (Goal R2).
+      const validCommitted = buildCommittedGoalDelegation({
+        workspaceId,
+        goalId,
+        intentRevision: 9,
+        commandRequestId: regrantReq,
+        actorUserId: userId,
+        authoredAt: nowIso,
+        delegation: delegationInput,
+      });
+      const finiteDelegation: PolicyDelegationV1 = {
+        ...validCommitted,
+        lifetime: { ...validCommitted.lifetime, uses: 1 },
+      };
       expect(() =>
         store.write((tx) =>
-          consumeGoalWorkGrantInTx(tx, {
-            row: rowAfterPlan1,
+          syncGoalDelegationWorkGrantInTx(tx, {
+            workspaceId,
+            goalId,
+            responsibleUserId: userId,
+            actor: { kind: 'user', id: userId },
+            commandAuditEventId: regrantAudit.auditEventId,
+            commandRequestId: regrantReq,
             now: nowIso,
-            actor: { kind: 'agent', id: 'goal-coordinator', responsibleUserId: userId },
-            requestId: randomUUID(),
-            turnId: allocateEntityId('tu'),
-            threadId,
+            mode: 'revise',
+            delegation: finiteDelegation,
+          })
+        )
+      ).toThrow();
+      const externalActionDelegation: PolicyDelegationV1 = {
+        ...validCommitted,
+        scope: {
+          ...validCommitted.scope,
+          resources: [
+            {
+              kind: 'external-action',
+              workspaceId,
+              connectionId: 'conn_1',
+              actionOrigin: 'connector',
+              actionId: 'send-email',
+              actionVersion: '1',
+            },
+          ],
+        },
+      };
+      expect(() =>
+        store.write((tx) =>
+          syncGoalDelegationWorkGrantInTx(tx, {
+            workspaceId,
+            goalId,
+            responsibleUserId: userId,
+            actor: { kind: 'user', id: userId },
+            commandAuditEventId: regrantAudit.auditEventId,
+            commandRequestId: regrantReq,
+            now: nowIso,
+            mode: 'revise',
+            delegation: externalActionDelegation,
           })
         )
       ).toThrow();
       store.read((tx) => verifyPolicyConsumptionIntegrityInTx(tx));
-      const history = store.read((tx) => inspectWorkPolicyStatementHistoryInTx(tx, spent!.grantId));
-      expect(history?.closure?.cause).toBe('uses_exhausted');
-      expect(history?.useCount).toBe(1);
     } finally {
       db.close();
     }

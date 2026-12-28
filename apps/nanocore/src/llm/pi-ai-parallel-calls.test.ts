@@ -12,6 +12,7 @@ import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-p
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
+import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
@@ -247,6 +248,7 @@ async function route(format: Format) {
       kind: 'user',
       userId,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     }),
     userId,
     { scope: 'server', value: 'off' }

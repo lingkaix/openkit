@@ -94,17 +94,39 @@
     },
     {
       "envelope": {
-        "id": "goal-completion-with-plan-approval",
+        "id": "goal-board-to-accepted-result",
         "kind": "story",
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-PRT-57", "A-PRT-81", "A-POL-105", "A-WRK-9", "A-WRK-10", "A-WRK-24"],
+        "traces": [
+          "A-WRK-9",
+          "A-WRK-10",
+          "A-WRK-24",
+          "A-PRT-57",
+          "A-PRT-59",
+          "A-PRT-81",
+          "A-POL-91",
+          "A-MED-27",
+          "A-RUN-12",
+          "A-POL-52"
+        ],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["A-PRT-57", "A-PRT-81", "A-POL-105", "A-WRK-9", "A-WRK-10", "A-WRK-24"],
-      "source": "tests/stories/goal-completion-with-plan-approval.story.md"
+      "anchors": [
+        "A-WRK-9",
+        "A-WRK-10",
+        "A-WRK-24",
+        "A-PRT-57",
+        "A-PRT-59",
+        "A-PRT-81",
+        "A-POL-91",
+        "A-MED-27",
+        "A-RUN-12",
+        "A-POL-52"
+      ],
+      "source": "tests/stories/goal-board-to-accepted-result.story.md"
     },
     {
       "envelope": {
@@ -313,6 +335,12 @@
       "projection": true
     },
     {
+      "id": "A-MED-27",
+      "kind": "promise",
+      "source": "docs/core/mediation.md",
+      "projection": true
+    },
+    {
       "id": "A-MED-38",
       "kind": "promise",
       "source": "docs/core/mediation.md",
@@ -325,13 +353,19 @@
       "projection": true
     },
     {
-      "id": "A-POL-105",
+      "id": "A-POL-111",
       "kind": "promise",
       "source": "docs/core/policy.md",
       "projection": true
     },
     {
-      "id": "A-POL-111",
+      "id": "A-POL-52",
+      "kind": "promise",
+      "source": "docs/core/policy.md",
+      "projection": true
+    },
+    {
+      "id": "A-POL-91",
       "kind": "promise",
       "source": "docs/core/policy.md",
       "projection": true
@@ -350,6 +384,12 @@
     },
     {
       "id": "A-PRT-58",
+      "kind": "promise",
+      "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-PRT-59",
       "kind": "promise",
       "source": "docs/core/protocol.md",
       "projection": true
@@ -382,6 +422,12 @@
       "id": "A-PRT-81",
       "kind": "promise",
       "source": "docs/core/protocol.md",
+      "projection": true
+    },
+    {
+      "id": "A-RUN-12",
+      "kind": "promise",
+      "source": "docs/core/runtime-model.md",
       "projection": true
     },
     {

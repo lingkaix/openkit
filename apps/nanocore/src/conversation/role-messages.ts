@@ -3,9 +3,13 @@ import { OPERATION_DEFINITIONS, type SubmitConversationResponse } from '@openkit
 import type { Turn } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
+import type { GoalCoordinator } from '../goals/index.js';
 import type { ConversationPlace } from '../history/conversation-turn-operations.js';
 import { isConversationTurnSubmitted } from '../history/conversation-turns.js';
-import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
+import {
+  GOAL_COORDINATOR_AGENT_ID,
+  KNOWLEDGE_MANAGER_AGENT_ID,
+} from '../history/core-run-turns.js';
 import { getTurn, getTurnFilesKeeper } from '../history/work-history.js';
 import { refused } from '../internal-agents/assistant-answer.js';
 import {
@@ -52,7 +56,11 @@ interface Receiver {
  * `goal.intent.revise`, called as the person. The conversation keeps the message in a Turn that shows
  * where it went. A repeat finds that Turn and calls nothing.
  */
-export function createRoleMessages(services: CoreServices, turns: AssistantTurns) {
+export function createRoleMessages(
+  services: CoreServices,
+  turns: AssistantTurns,
+  answerGoalConversation?: GoalCoordinator['answerConversation']
+) {
   const { invoke } = services;
 
   /** Checks one message. The same request with other content is refused. */
@@ -184,6 +192,74 @@ export function createRoleMessages(services: CoreServices, turns: AssistantTurns
             logicalModelId: answer.internalExecution?.logicalModelId ?? null,
           };
         }
+      );
+    },
+
+    /** Talks with the Goal Coordinator in a linked conversation Thread, in parallel with work Turns (Point 11). */
+    checkGoalConversation: (
+      message: PersonMessage,
+      goal: ConversationPlace['goal'],
+      required: () => void
+    ): Promise<CheckedMessage> => {
+      const { actor, history, request, thread } = message;
+      const { workspaceId } = history.owner;
+      return check(
+        message,
+        {
+          agentId: GOAL_COORDINATOR_AGENT_ID,
+          name: 'The Goal Coordinator',
+          requireFit: async () => {
+            requireLength(
+              await wordsAndArtifacts(history, request),
+              INTENT_LENGTH,
+              'The Goal Coordinator'
+            );
+          },
+          passOn: async (run) => {
+            if (!goal || !answerGoalConversation) {
+              throw new OperationError(
+                'target_unavailable',
+                'Goal Coordinator conversation handler is unavailable.',
+                409
+              );
+            }
+            const userMessage = await messageText(
+              { ...history, signal: run.signal },
+              request,
+              run.turn,
+              INTENT_LENGTH
+            );
+            return answerGoalConversation(
+              {
+                workspaceId,
+                goalId: goal.goalId,
+                goalThreadId: goal.goalThreadId,
+                conversationThreadId: thread.id,
+                turnId: run.turn.id,
+                userMessage,
+              },
+              actor,
+              run
+            );
+          },
+        },
+        required,
+        async (turn) =>
+          isTurnRunning(turn)
+            ? acceptedTurnResponse(turn, workspaceId, request.targetRef)
+            : {
+                outcome: 'answered',
+                explanation: 'The Goal Coordinator answered in this conversation Thread.',
+                turn,
+                item: requireResult(turn),
+                handoff: null,
+                originatingWorkspaceId: workspaceId,
+                originatingThreadId: thread.id,
+                receivingWorkspaceId: workspaceId,
+                receivingThreadId: thread.id,
+                targetRef: request.targetRef,
+                logicalModelId: turn.internalExecution?.logicalModelId ?? null,
+              }
       );
     },
 

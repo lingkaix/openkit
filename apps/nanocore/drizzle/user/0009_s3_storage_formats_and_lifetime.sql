@@ -14,8 +14,6 @@ CREATE TABLE `work_policy_statements` (
   `effect` text NOT NULL CHECK (`effect` IN ('allow', 'prohibit', 'require_approval')),
   `not_after_ms` integer CHECK (`not_after_ms` IS NULL OR (typeof(`not_after_ms`) = 'integer' AND `not_after_ms` > 0)),
   `max_uses` integer CHECK (`max_uses` IS NULL OR (typeof(`max_uses`) = 'integer' AND `max_uses` > 0)),
-  `plan_version_id` text,
-  `approval_id` text,
   `founding_decision_id` text,
   `membership_id` text NOT NULL,
   `authority_revision` text NOT NULL,
@@ -57,7 +55,7 @@ CREATE TABLE `scoped_policy_grants` (
 CREATE TABLE `work_policy_grant_closures` (
   `grant_id` text PRIMARY KEY NOT NULL REFERENCES `work_policy_statements`(`grant_id`),
   `audit_event_id` text NOT NULL,
-  `cause` text NOT NULL CHECK (`cause` IN ('container_closed', 'cancelled', 'plan_superseded', 'withdrawn', 'uses_exhausted', 'authority_lost', 'expired', 'quarantine_released')),
+  `cause` text NOT NULL CHECK (`cause` IN ('container_closed', 'cancelled', 'withdrawn', 'uses_exhausted', 'authority_lost', 'expired', 'quarantine_released')),
   `actor_kind` text,
   `actor_id` text,
   `responsible_user_id` text,

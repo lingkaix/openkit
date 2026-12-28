@@ -11,7 +11,7 @@ import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
 } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   readCoreWorkspaceRegistryOffMain,
@@ -19,7 +19,7 @@ import {
 } from '../storage-operations/workspace.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { disposeCores, ok, seedTeam } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, patient, planFirst } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
@@ -357,7 +357,6 @@ describe('#978 Cascade blast-radius contract', () => {
             threadId: goalThreadId,
             goalId,
             description: 'Verify cascade preview',
-            priority: 1,
             requestId: cardReq,
           },
           owner.session,
@@ -647,15 +646,14 @@ describe('#978 Cascade blast-radius contract', () => {
     let cancelCardNow = false;
     let coordinatorCancelResult: unknown = null;
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
       if (record.tasks.length === 0 && results.length === 0) {
         return dispatchFor(record, 'Hold work until cancelled.');
       }
       if (cancelCardNow && results.length === 0) {
         const activeCard = record.cards.find(
-          (c: { cancelled?: boolean; stopping?: unknown }) => !c.cancelled && !c.stopping
+          (c: { disposition: string; stopping?: unknown }) =>
+            c.disposition === 'selected' && !c.stopping
         );
         if (activeCard) {
           return {
@@ -680,7 +678,17 @@ describe('#978 Cascade blast-radius contract', () => {
     });
 
     try {
-      await goal.decide('goal.plan.approve');
+      // Permit structural board edits explicitly. The separate cascade check still applies.
+      const { goal: initial } = await goal.read();
+      const configured = ok(
+        await goal.call('goal.settings.update', {
+          ...goal.address,
+          expectedRevision: initial.changeRevision,
+          settings: { ...initial.settings, approvalPolicy: { boardChanges: 'coordinator-direct' } },
+        })
+      );
+      expect(configured.goal.settings.approvalPolicy.boardChanges).toBe('coordinator-direct');
+      await goal.selectCard();
       // Hold the dispatched Worker alive so the Goal has a running Task.
       const runningWorker = await goal.worker();
       const core = goal.core();
@@ -743,7 +751,6 @@ describe('#978 Cascade blast-radius contract', () => {
             threadId: goalThreadId,
             goalId,
             description: 'Trigger coordinator wake',
-            priority: 2,
             requestId: wakeReq,
           },
           owner.session,
@@ -751,20 +758,16 @@ describe('#978 Cascade blast-radius contract', () => {
         )
       );
 
-      await expect
-        .poll(async () => {
-          const latest = await goal.read();
-          const card = latest.cards.find((c: { cardId: string }) => c.cardId === targetCardId);
-          return Boolean(card?.stopping || card?.cancelled) && coordinatorCancelResult !== null;
-        }, patient)
-        .toBe(true);
-
+      await expect.poll(() => coordinatorCancelResult, patient).not.toBeNull();
       expect(coordinatorCancelResult).toMatchObject({
         affected: {
           hasRunningDescendants: true,
           cards: [expect.objectContaining({ cardId: targetCardId })],
         },
       });
+      const latest = await goal.read();
+      const card = latest.cards.find((c: { cardId: string }) => c.cardId === targetCardId);
+      expect(Boolean(card?.stopping || card?.disposition === 'cut')).toBe(true);
       // Release the worker cleanly before teardown.
       await runningWorker.finish().catch(() => {});
     } finally {
@@ -980,7 +983,6 @@ describe('#978 Cascade blast-radius contract', () => {
             threadId: gThreadId,
             goalId: gId,
             description: 'Added after preview',
-            priority: 1,
             requestId: cardReq,
           },
           owner.session,
@@ -1075,8 +1077,6 @@ describe('#978 Cascade blast-radius contract', () => {
 
   it('hides a Goal Task Thread closed by a resource Policy while keeping goal.cancel confirmationRequired, full digest, visible-only counts, and hiddenWorkNotice', async () => {
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
       if (record.tasks.length === 0 && results.length === 0) {
         return dispatchFor(record, 'Secret task objective');
@@ -1084,7 +1084,7 @@ describe('#978 Cascade blast-radius contract', () => {
       return { text: 'Dispatched.' };
     });
 
-    await goal.decide('goal.plan.approve');
+    await goal.selectCard();
     const runningWorker = await goal.worker();
     const core = goal.core();
     const { workspaceId, owner, member } = seed.team;
@@ -1313,6 +1313,7 @@ describe('storage-level cascade authority and transaction affected projection', 
       kind: 'user' as const,
       userId: owner.userId,
       isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const actor = { kind: 'session' as const, userId: owner.userId };
     const client = getCoreStorageClient(dataRoot);
@@ -1374,7 +1375,7 @@ describe('storage-level cascade authority and transaction affected projection', 
           threadId: goalB.goal!.threadId,
           goalId: goalB.goal!.goalId,
           description: 'Goal B card',
-          priority: 1,
+          boardOrder: 1,
           requestId: cardBReq,
         })
       ).value;

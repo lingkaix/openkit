@@ -6,6 +6,7 @@ import {
   AutomationIdSchema,
   CapabilityCallIdSchema,
   PermissionDecisionIdSchema,
+  RequestIdSchema,
   ThreadIdSchema,
   TurnIdSchema,
   UserIdSchema,
@@ -454,7 +455,7 @@ export const PolicyManagedBoundaryV1Schema = z
       .strict(),
   })
   .strict();
-/** Exact Goal delegation approved with its Plan in one existing Pending Request. */
+/** The authenticated intent command names the whole Goal (null) or a card subtree. */
 export const PolicyDelegationV1Schema = z
   .object({
     ...statementFields,
@@ -465,10 +466,10 @@ export const PolicyDelegationV1Schema = z
     source: z
       .object({
         workspaceId: WorkspaceIdSchema,
-        goalId: z.string().min(1),
-        planVersionId: z.string().min(1),
-        planDigest: PolicyDigestV1Schema,
-        approvalRequestId: z.string().min(1),
+        goalId: z.string().min(1).max(160),
+        intentRevision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+        commandRequestId: RequestIdSchema,
+        rootCardId: z.string().min(1).max(160).nullable(),
       })
       .strict(),
   })

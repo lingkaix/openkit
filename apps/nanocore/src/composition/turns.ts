@@ -55,7 +55,7 @@ export function createTurnsModule(
               signal: context.signal,
             }),
             workspaceId,
-            { actorId: actor.userId, actorAuthority },
+            { actorId: actor.userId, actorAuthority, reader: context.caller },
             { threadIds: [threadId], state: 'pending' }
           );
           return gates.some(({ raisingTurnId }) => raisingTurnId === id);

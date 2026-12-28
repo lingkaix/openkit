@@ -18,6 +18,7 @@ import {
   presentAttention,
 } from '../entry/attention.js';
 import { readArtifact } from '../files/artifacts.js';
+import { isGoalApprovalGate } from '../goals/index.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import type { LiveTurnSandboxDrainInput } from '../runtime/execution-turn-storage-ops.js';
@@ -99,26 +100,32 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
       allowed('artifact.read') ? presentArtifacts(scope, stored) : [],
       turn ? nameParticipants(turn, seesWorkspace, viewerUserId) : [],
       Promise.all(
-        stored.requests.map(async (gate) => ({
-          requestId: gate.requestId,
-          state: gate.state,
-          resolution: gate.resolution,
-          ending: gate.ending,
-          invalidatingEvent: gate.invalidatingEvent,
-          disposition: gate.disposition,
-          canRespond: gate.state === 'pending' && mayRespond,
-          ...(gate.kind === 'approval'
-            ? {
-                approvalEffect:
-                  gate.state !== 'pending' || (await mayApprove(context, gate))
-                    ? await approvalEffect(dataRoot, gate)
-                    : {
-                        status: 'unavailable' as const,
-                        reason: 'This request cannot be approved now.',
-                      },
-              }
-            : {}),
-        }))
+        stored.requests.map(async (gate) => {
+          const isGoalGate = isGoalApprovalGate(gate);
+          const canApprovePending =
+            gate.kind === 'approval' && gate.state === 'pending'
+              ? await mayApprove(context, gate)
+              : false;
+          const effect =
+            gate.kind === 'approval'
+              ? gate.state !== 'pending' || canApprovePending || isGoalGate
+                ? await approvalEffect(dataRoot, gate, caller, signal)
+                : {
+                    status: 'unavailable' as const,
+                    reason: 'This request cannot be approved now.',
+                  }
+              : undefined;
+          return {
+            requestId: gate.requestId,
+            state: gate.state,
+            resolution: gate.resolution,
+            ending: gate.ending,
+            invalidatingEvent: gate.invalidatingEvent,
+            disposition: gate.disposition,
+            canRespond: gate.state === 'pending' && mayRespond,
+            ...(effect ? { approvalEffect: effect } : {}),
+          };
+        })
       ),
     ]);
     const count = (kind: string) => waiting.filter((row) => row.kind === kind).length;

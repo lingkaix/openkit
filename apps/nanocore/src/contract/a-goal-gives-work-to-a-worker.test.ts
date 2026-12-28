@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
 import {
   type CoordinatorView,
@@ -12,10 +14,8 @@ import {
   type OpenGoal,
   openGoal,
   patient,
-  planFirst,
-  proposal,
   toolResource,
-  whenIdle,
+  workerDelegation,
 } from '../test-support/goal-work.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -32,9 +32,8 @@ import { reportOf, SUBMIT, useTool } from '../test-support/worker-tools.js';
 
 /*
  * Contract of `A-FLT-57`, `A-POL-53` and `A-PRT-59` for the work of a Goal: its Coordinator gives
- * bounded Tasks to Workers under the Plan that a person approved, reads what came back, and hands in a
- * result. The Coordinator never has more rights than the responsible person has now, and its Workers
- * never have more than the Plan gives.
+ * bounded Tasks to Workers under the person's current delegation, reads what came back and hands in
+ * a result. Neither a board edit nor a Worker report can grant authority.
  */
 
 let provider: Awaited<ReturnType<typeof startModelProvider>>;
@@ -49,20 +48,16 @@ afterAll(async () => {
   await provider.close();
 });
 
-const PLAN = 'goal.plan.approve';
 const RESULT = 'goal.completion.accept';
 /** The first card gets one Task. The Coordinator then only looks. */
 const oneTask = (view: CoordinatorView) =>
-  planFirst(view) ??
-  (view.record.tasks.length + view.results.length === 0
+  view.record.tasks.length + view.results.length === 0
     ? dispatchFor(view.record, 'Write the guide.')
-    : { text: 'Given.' });
+    : { text: 'Given.' };
 
 describe('the Coordinator of a Goal', () => {
-  it('has the work done from the approved Plan to the accepted result', async () => {
+  it('starts under the human delegation alone and preserves the exact accepted result on restore', async () => {
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
       const [task] = record.tasks;
       if (!task)
@@ -90,8 +85,17 @@ describe('the Coordinator of a Goal', () => {
       );
       return second ? { text: 'I handed it in.' } : handIn(record, answer.id);
     });
-    await goal.decide(PLAN);
+    await goal.selectCard();
     const first = await goal.worker();
+    const launched = await goal.read();
+    expect(launched.requests).toEqual([]);
+    expect(launched.goal.intentHistory[0].delegation.source).toEqual({
+      workspaceId: goal.workspaceId,
+      goalId: goal.address.goalId,
+      intentRevision: 0,
+      commandRequestId: launched.goal.intentHistory[0].commandRequestId,
+      rootCardId: null,
+    });
     expect(first.input).toContain('Write the guide.');
     goal.host.exported = (path, turn) =>
       path.endsWith('report.md') ? Buffer.from('The guide.') : turn.transcript(path);
@@ -124,9 +128,21 @@ describe('the Coordinator of a Goal', () => {
       {
         cardId: cards[0].cardId,
         cardRevision: cards[0].revision,
-        planVersionId: record.activePlanVersionId,
+        intentRevision: 0,
+        taskSequence: 2,
         threadId: first.lineage.threadId,
-        turns: [{ status: 'completed' }, { status: 'completed' }],
+        turns: [
+          {
+            turnId: first.lineage.turnId,
+            status: 'completed',
+            attempt: { taskSequence: 1, continuesTurnId: null },
+          },
+          {
+            turnId: second.lineage.turnId,
+            status: 'completed',
+            attempt: { taskSequence: 2, continuesTurnId: first.lineage.turnId },
+          },
+        ],
       },
     ]);
     // The Thread of the Goal shows to whom the work went, and the Task belongs to the Goal.
@@ -148,24 +164,154 @@ describe('the Coordinator of a Goal', () => {
       status: 409,
       body: { code: 'task_ended' },
     });
+
+    // A-STO-30, A-PRT-81: the Workspace copy must preserve the links, not just the card labels.
+    const before = await goal.read();
+    const evidence = before.goal.disposition.candidate.evidence[0];
+    expect(evidence).toMatchObject({ kind: 'item', digest: expect.any(String) });
+    const source = (await goal.items(threadId)).find(
+      ({ id }: { id: string }) => id === evidence.id
+    );
+    expect(source).toMatchObject({ turnId: second.lineage.turnId });
+    const handoffs = (await goal.items(goal.address.threadId)).filter(
+      ({ type }: { type: string }) => type === 'agent-handoff'
+    );
+    const admin = goal.as(seed.team.administrator);
+    const backupId = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
+    expect(
+      ok(await admin('workspace.backup-capture', { backupId, purpose: 'backup' })).disposition
+    ).toBe('sealed');
+    expect(ok(await goal.call('workspace.archive')).state).toBe('archived');
+    const restoreChoice = await reviewedRestore(
+      goal.core(),
+      goal.workspaceId,
+      backupId,
+      seed.team.administrator.session
+    );
+    expect(ok(await admin('workspace.backup-restore', restoreChoice)).disposition).toBe('restored');
+    await goal.crash();
+    await goal.restart();
+    const restored = await goal.read();
+    expect(restored.cards).toEqual(before.cards);
+    expect(restored.tasks).toEqual(before.tasks);
+    expect(restored.requests).toEqual(before.requests);
+    expect(restored.goal.disposition).toEqual(before.goal.disposition);
+    expect(await goal.items(goal.address.threadId)).toEqual(expect.arrayContaining(handoffs));
+    expect(await goal.items(threadId)).toContainEqual(source);
   }, 240_000);
 
-  it('gives no work under a Plan, a card or an intent that has changed', async () => {
+  it('A-FLT-57: a Worker proposal cannot start until the responsible person selects it, even with no blockers', async () => {
+    const resources = ['work_goal_read', 'work_goal_graph', 'work_goal_card_propose'].map((name) =>
+      toolResource(seed.team.workspaceId, name)
+    );
+    const attempts = new Map<string, unknown>();
+    const goal = await openGoal(
+      seed,
+      provider,
+      ({ record, results }) => {
+        const card =
+          record.cards.find(
+            ({ description }: { description: string }) => description === 'Check the index'
+          ) ?? record.cards[0];
+        if (results.length) {
+          attempts.set(card.disposition, results[0]);
+          return { text: 'Dispatch checked.' };
+        }
+        if (record.tasks.some(({ cardId }: { cardId: string }) => cardId === card.cardId))
+          return { text: 'Already assigned.' };
+        return dispatchFor(
+          record,
+          card.description,
+          { cardId: card.cardId, cardRevision: card.revision },
+          resources
+        );
+      },
+      seed.team.owner,
+      { resources }
+    );
+    // The original Worker is still running when the person selects the new card.
+    await goal.host.disconnect();
+    goal.host.capacity = 2;
+    await goal.host.connect();
+    const [source] = (await goal.selectCard('Write the guide')).cards;
+    const first = await goal.worker();
+    expect(await useTool(first, 'work_goal_read', {})).toMatchObject({
+      goal: { goalId: goal.address.goalId },
+      cards: [{ cardId: source.cardId }],
+    });
+    expect(await useTool(first, 'work_goal_graph', {})).toMatchObject({
+      blockers: [],
+      ancestors: [],
+      descendants: [],
+    });
+    const proposal = {
+      requestId: randomUUID(),
+      description: 'Check the index',
+      labels: ['proofreading'],
+    };
+    const proposed = await useTool(first, 'work_goal_card_propose', proposal);
+    expect(proposed).not.toHaveProperty('code');
+    const candidate = async () => {
+      const { cards } = await goal.read();
+      const matches = cards.filter(
+        ({ description }: { description: string }) => description === proposal.description
+      );
+      expect(matches).toHaveLength(1);
+      return matches[0];
+    };
+    const card = await candidate();
+    expect(card).toMatchObject({
+      disposition: 'proposed',
+      labels: ['proofreading'],
+      dependsOn: [],
+    });
+    const expectBlocked = async (stage: string) => {
+      await expect
+        .poll(() => attempts.get(stage), patient)
+        .toMatchObject({ code: 'goal_task_not_allowed' });
+      expect((await goal.read()).tasks).toMatchObject([
+        { cardId: source.cardId, threadId: first.lineage.threadId },
+      ]);
+      expect(goal.host.turns).toHaveLength(1);
+    };
+    // A proposal need not wake the Coordinator. Ask it to consider a separate selected card now.
+    await goal.selectCard('Review the board');
+    await expectBlocked('proposed');
+    const edit = (expectedRevision: number, disposition: string) => ({
+      ...goal.address,
+      cardId: card.cardId,
+      description: proposal.description,
+      expectedRevision,
+      disposition,
+    });
+    const admit = edit(card.revision, 'backlog');
+    const before = await goal.read();
+    const denied = await goal.as(seed.team.member)('goal.card.edit', admit);
+    const afterAttempt = await candidate();
+    expect({ status: denied.status, disposition: afterAttempt.disposition }).toEqual({
+      status: 403,
+      disposition: 'proposed',
+    });
+    expect(afterAttempt).toEqual(card);
+    expect((await goal.read()).tasks).toEqual(before.tasks);
+    ok(await goal.call('goal.card.edit', admit));
+    const admitted = await candidate();
+    expect(admitted.disposition).toBe('backlog');
+    await expectBlocked('backlog');
+    ok(await goal.call('goal.card.edit', edit(admitted.revision, 'selected')));
+    const second = await goal.worker([first]);
+    expect(second.input).toContain(proposal.description);
+    expect((await goal.read()).tasks).toContainEqual(
+      expect.objectContaining({ cardId: card.cardId, threadId: second.lineage.threadId })
+    );
+  }, 180_000);
+
+  it('gives no work under a different card or intent revision', async () => {
     const refusals: unknown[] = [];
     let stale: Record<string, unknown>[] = [];
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
-      // The first active Plan gets a successor before any work.
-      if (record.versions.length === 1)
-        return results.length === 0
-          ? { toolCalls: [{ name: 'goal_plan_propose', arguments: proposal(record) }] }
-          : { text: 'A better Plan.' };
-      if (record.requests.some(({ state }: { state: string }) => state === 'pending'))
-        return { text: 'It waits.' };
       stale = [
-        { planVersionId: record.versions[0].planVersionId },
         { cardRevision: record.cards[0].revision + 1 },
         { intentRevision: record.goal.intentRevision + 1 },
       ];
@@ -173,9 +319,7 @@ describe('the Coordinator of a Goal', () => {
       const next = stale[results.length];
       return next ? dispatchFor(record, 'Write the guide.', next) : { text: 'All refused.' };
     });
-    await goal.decide(PLAN);
-    await goal.shows('the second Plan', ({ versions }) => versions.length === 2);
-    await goal.decide(PLAN);
+    await goal.selectCard();
     await expect
       .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
       .toBe('All refused.');
@@ -183,18 +327,68 @@ describe('the Coordinator of a Goal', () => {
     expect((await goal.read()).tasks).toEqual([]);
   }, 180_000);
 
-  it('says under which intent it gave each Task, also while the Plan stays the same', async () => {
+  it('A-WRK-16: a second Task on the same card keeps its new intent after the first Task ends', async () => {
+    const goal = await openGoal(seed, provider, ({ record, results }) => {
+      const { tasks } = record;
+      if (results.length || tasks.length > 1) return { text: 'Given.' };
+      if (tasks.length && (record.goal.intentRevision !== 1 || !tasks[0].turns[0].completedAt))
+        return { text: 'Waiting for direction.' };
+      return dispatchFor(record, 'Write the guide.');
+    });
+    const [card] = (await goal.selectCard()).cards;
+    const first = await goal.worker();
+    first.say('The original guide.');
+    accepted(await first.finish());
+    await goal.shows(
+      'the first completed attempt',
+      ({ tasks }) => tasks[0]?.turns[0]?.status === 'completed'
+    );
+    ok(
+      await goal.call('goal.intent.revise', {
+        ...goal.address,
+        intent: 'Write one file for new members',
+        expectedRevision: 0,
+      })
+    );
+    const second = await goal.worker([first]);
+    expect(second.lineage.threadId).not.toBe(first.lineage.threadId);
+    const { tasks } = await goal.read();
+    expect(tasks).toMatchObject([
+      {
+        cardId: card.cardId,
+        intentRevision: 0,
+        taskSequence: 1,
+        threadId: first.lineage.threadId,
+        turns: [{ status: 'completed', attempt: { intentRevision: 0 } }],
+      },
+      {
+        cardId: card.cardId,
+        intentRevision: 1,
+        taskSequence: 2,
+        threadId: second.lineage.threadId,
+        turns: [{ attempt: { intentRevision: 1 } }],
+      },
+    ]);
+  }, 180_000);
+
+  it('keeps the actual intent of each Task when the person directs new work', async () => {
     let revise = async (): Promise<unknown> => undefined;
     const goal = await openGoal(seed, provider, async (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
-      if (record.tasks.length > 0 || results.length === 2) return { text: 'Given.' };
-      if (results.length === 0) return dispatchFor(record, 'Write the guide.');
+      if (record.cards.length !== 2 || record.tasks.length > 0 || results.length === 2)
+        return { text: 'Given.' };
+      const [original, revised] = record.cards;
+      if (results.length === 0)
+        return dispatchFor(record, 'Write the guide.', {
+          cardId: original.cardId,
+          cardRevision: original.revision,
+        });
       // The same words ask for new work, because the person wants something else now.
       await revise();
       return dispatchFor(record, 'Write the guide.', {
         intentRevision: record.goal.intentRevision + 1,
+        cardId: revised.cardId,
+        cardRevision: revised.revision,
       });
     });
     revise = async () =>
@@ -205,15 +399,19 @@ describe('the Coordinator of a Goal', () => {
           expectedRevision: 0,
         })
       );
-    await goal.decide(PLAN);
-    const { goal: record, tasks } = await goal.shows('both Tasks', (view) =>
+    await goal.selectCard('Existing members', { boardOrder: 1 });
+    const { cards } = await goal.selectCard('New members', { boardOrder: 2 });
+    const { tasks } = await goal.shows('both Tasks', (view) =>
       view.tasks.length === 2 ? view : null
     );
-    const planVersionId = record.activePlanVersionId;
-    expect(tasks).toMatchObject([
-      { planVersionId, intentRevision: 0 },
-      { planVersionId, intentRevision: 1 },
-    ]);
+    expect(tasks).toHaveLength(2);
+    expect(tasks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ intentRevision: 0, taskSequence: 1, cardId: cards[0].cardId }),
+        expect.objectContaining({ intentRevision: 1, taskSequence: 1, cardId: cards[1].cardId }),
+      ])
+    );
+    expect(tasks[1].threadId).not.toBe(tasks[0].threadId);
   }, 180_000);
 
   it.each([
@@ -225,16 +423,25 @@ describe('the Coordinator of a Goal', () => {
       },
     ],
     [
-      'the person approved another Plan',
+      'the person withdrew and reissued the delegation',
       async (goal: OpenGoal) => {
-        // The Coordinator can still have the Turn in which it gave the work out.
-        const proposed = await whenIdle(async () => {
-          const { commitment, ...plan } = proposal(await goal.read());
-          const other = { ...plan, commitment: { ...commitment, boundaries: 'One short file' } };
-          return goal.call('goal.plan.propose', { ...goal.address, ...other });
-        });
-        ok(proposed);
-        await goal.decide(PLAN);
+        const { intent } = (await goal.read()).goal;
+        ok(
+          await goal.call('goal.intent.revise', {
+            ...goal.address,
+            intent,
+            expectedRevision: 0,
+            delegation: null,
+          })
+        );
+        ok(
+          await goal.call('goal.intent.revise', {
+            ...goal.address,
+            intent,
+            expectedRevision: 1,
+            delegation: workerDelegation(goal.workspaceId, goal.address.goalId),
+          })
+        );
       },
     ],
   ])(
@@ -247,7 +454,7 @@ describe('the Coordinator of a Goal', () => {
         return isRefused ? dispatchFor(record, 'Write the guide.') : oneTask(view);
       });
       await goal.host.disconnect();
-      await goal.decide(PLAN);
+      await goal.selectCard();
       const { threadId, turns } = await goal.shows('the Task', ({ tasks }) => tasks[0]);
       await change(goal);
       await goal.host.connect();
@@ -268,14 +475,16 @@ describe('the Coordinator of a Goal', () => {
   it('gives one Task although the queue of the server is full, and the next one when that Task has ended', async () => {
     const refusals: unknown[] = [];
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { record, results } = view;
       refusals.push(...results.slice(-1).flatMap(({ code }) => code ?? []));
-      const objective = ['Write the guide.', 'Write the summary.'][
-        record.tasks.length + results.length
-      ];
-      return objective ? dispatchFor(record, objective) : { text: 'Given.' };
+      if (record.cards.length !== 2) return { text: 'Waiting for both cards.' };
+      const card = record.cards[record.tasks.length + results.length];
+      return card
+        ? dispatchFor(record, card.description, {
+            cardId: card.cardId,
+            cardRevision: card.revision,
+          })
+        : { text: 'Given.' };
     });
     await goal.host.disconnect();
     const waiting: WorkerTask[] = [];
@@ -288,46 +497,105 @@ describe('the Coordinator of a Goal', () => {
 
     // Both Tasks are asked for in one Turn of the Coordinator. Nothing but the end of the first one
     // tells it later that the second one is still to be given.
-    await goal.decide(PLAN);
+    await goal.selectCard('Write the guide.', { boardOrder: 1 });
+    const { cards } = await goal.selectCard('Write the summary.', { boardOrder: 2 });
     await expect.poll(() => refusals, patient).toEqual(['scheduler_queue_full']);
-    expect((await goal.read()).tasks).toMatchObject([{ turns: [{ status: 'pending' }] }]);
+    expect((await goal.read()).tasks).toMatchObject([
+      { cardId: cards[0].cardId, turns: [{ status: 'pending' }] },
+    ]);
     for (const task of waiting) ok(await goal.call('turn.interrupt', task));
     await goal.host.connect();
     const first = await goal.worker();
     expect(first.input).toContain('Write the guide.');
     accepted(await first.finish());
-    expect((await goal.worker([first])).input).toContain('Write the summary.');
+    const second = await goal.worker([first]);
+    expect(second.input).toContain('Write the summary.');
+    expect((await goal.read()).tasks).toContainEqual(
+      expect.objectContaining({ cardId: cards[1].cardId, threadId: second.lineage.threadId })
+    );
     expect(refusals).toHaveLength(1);
   }, 240_000);
+
+  it('A-POL-91: withdrawal during Host preparation prevents release until the person delegates again', async () => {
+    const goal = await openGoal(seed, provider, oneTask);
+    const { host } = goal;
+    const release = Promise.withResolvers<void>();
+    let preparing = false;
+    host.answer = async ({ operation }) => {
+      if (operation === 'session.open') {
+        preparing = true;
+        await release.promise;
+      }
+      return undefined;
+    };
+    const { address } = goal;
+    const selected = await goal.selectCard();
+    const { intent } = selected.goal;
+    try {
+      await expect.poll(() => preparing, patient).toBe(true);
+      const withdrawn = ok(
+        await goal.call('goal.intent.revise', {
+          ...address,
+          intent,
+          expectedRevision: 0,
+          delegation: null,
+        })
+      );
+      expect(withdrawn.goal.delegationRevision).toBeNull();
+    } finally {
+      release.resolve();
+    }
+    const { threadId, turns } = await goal.shows('a refused start', ({ tasks }) =>
+      tasks[0]?.turns[0]?.completedAt ? tasks[0] : null
+    );
+    expect(await goal.turn(threadId, turns[0].turnId)).toMatchObject({
+      status: 'failed',
+      error: { code: 'goal_task_not_allowed' },
+    });
+    expect(host.turns).toEqual([]);
+    expect(host.commands.map(({ operation }) => operation)).not.toContain('turn.start');
+    goal.follow(({ record, results }) =>
+      record.goal.intentRevision === 2 && record.tasks.length === 1 && !results.length
+        ? dispatchFor(record, 'Write the guide.')
+        : { text: 'Checked.' }
+    );
+    ok(
+      await goal.call('goal.intent.revise', {
+        ...address,
+        intent,
+        expectedRevision: 1,
+        delegation: workerDelegation(goal.workspaceId, address.goalId),
+      })
+    );
+    const admitted = await goal.worker();
+    expect(admitted.lineage.threadId).not.toBe(threadId);
+    expect(admitted.input).toContain('Write the guide.');
+    expect(host.turns).toEqual([admitted]);
+    expect((await goal.read()).tasks).toContainEqual(
+      expect.objectContaining({
+        cardId: selected.cards[0].cardId,
+        intentRevision: 2,
+        threadId: admitted.lineage.threadId,
+      })
+    );
+  }, 180_000);
 
   it.each([
     ['the Task waited for a Host', false],
     ['the Host prepared the place', true],
   ])(
-    'starts no Worker when the time of the Plan ended while %s',
+    'starts no Worker when the delegation expired while %s',
     async (_when, isPlaced) => {
-      let notAfter = '';
+      const notAfter = new Date(Date.now() + 30_000).toISOString();
       const untilOver = () => setTimeout(Math.max(0, Date.parse(notAfter) - Date.now()));
-      const goal = await openGoal(seed, provider, (view) => {
-        const { record, results } = view;
-        if (record.goal.activePlanVersionId === null) {
-          if (record.cards.length > 0 || results.length !== 1)
-            return planFirst(view) ?? { text: 'Proposed.' };
-          notAfter = new Date(Date.now() + 30_000).toISOString();
-          const plan = proposal(results[0], { notAfter });
-          return { toolCalls: [{ name: 'goal_plan_propose', arguments: plan }] };
-        }
-        return record.tasks.length === 0 && results.length === 0
-          ? dispatchFor(record, 'Write the guide.')
-          : { text: 'Given.' };
-      });
+      const goal = await openGoal(seed, provider, oneTask, seed.team.owner, { notAfter });
       const { host } = goal;
       host.answer = async ({ operation }) => {
         if (operation === 'session.open') await untilOver();
         return undefined;
       };
       if (!isPlaced) await host.disconnect();
-      await goal.decide(PLAN);
+      await goal.selectCard();
       const { threadId, turns } = await goal.shows('the Task', ({ tasks }) => tasks[0]);
       const { turnId } = turns[0];
       if (!isPlaced) {
@@ -351,41 +619,40 @@ describe('the Coordinator of a Goal', () => {
 
   it.each([
     [
-      'with an Agent that the Plan does not name',
+      'with an Agent that the delegation does not name',
       () => ({ agentId: 'agent_other' }),
       (workspaceId: string) => [toolResource(workspaceId)],
     ],
     [
-      'with a Tool that the Plan does not name',
+      'with a Tool that the delegation does not name',
       () => ({}),
       (workspaceId: string) => [toolResource(workspaceId), toolResource(workspaceId, 'other')],
     ],
     [
-      'when the time of the Plan is over',
+      'after delegation expiry',
       () => ({ notAfter: new Date(Date.now() + 30_000).toISOString() }),
       (workspaceId: string) => [toolResource(workspaceId)],
     ],
   ])(
     'gives no work %s',
-    async (_when, planOf, resources) => {
+    async (_when, rights, resources) => {
       const refusals: unknown[] = [];
-      let planned: { agentId?: string; notAfter?: string } = {};
-      const goal = await openGoal(seed, provider, async (view) => {
-        const { record, results } = view;
-        if (record.goal.activePlanVersionId === null) {
-          if (record.cards.length > 0 || results.length !== 1)
-            return planFirst(view) ?? { text: 'Proposed.' };
-          planned = planOf();
-          const plan = proposal(results[0], planned);
-          return { toolCalls: [{ name: 'goal_plan_propose', arguments: plan }] };
-        }
-        refusals.push(...results.slice(refusals.length).map(({ code }) => code));
-        if (planned.notAfter) await setTimeout(Date.parse(planned.notAfter) - Date.now());
-        return results.length === 0
-          ? dispatchFor(record, 'Write the guide.', {}, resources(seed.team.workspaceId))
-          : { text: 'Refused.' };
-      });
-      await goal.decide(PLAN);
+      const grant: { agentId?: string; notAfter?: string } = rights();
+      const goal = await openGoal(
+        seed,
+        provider,
+        async (view) => {
+          const { record, results } = view;
+          refusals.push(...results.slice(refusals.length).map(({ code }) => code));
+          if (grant.notAfter) await setTimeout(Date.parse(grant.notAfter) - Date.now());
+          return results.length === 0
+            ? dispatchFor(record, 'Write the guide.', {}, resources(seed.team.workspaceId))
+            : { text: 'Refused.' };
+        },
+        seed.team.owner,
+        grant
+      );
+      await goal.selectCard();
       await expect
         .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
         .toBe('Refused.');
@@ -402,8 +669,6 @@ describe('the Coordinator of a Goal', () => {
       seed,
       provider,
       async (view) => {
-        const planning = planFirst(view);
-        if (planning) return planning;
         await lose();
         return oneTask(view);
       },
@@ -415,7 +680,7 @@ describe('the Coordinator of a Goal', () => {
       await removeMember(goal.core(), workspaceId, owner, member);
       isRemoved = true;
     };
-    await goal.decide(PLAN);
+    await goal.selectCard();
     await expect
       .poll(
         async () =>
@@ -433,8 +698,6 @@ describe('the Coordinator of a Goal', () => {
     const answers: unknown[] = [];
     let foreign = { threadId: '', artifactId: '' };
     const goal = await openGoal(seed, provider, (view) => {
-      const planning = planFirst(view);
-      if (planning) return planning;
       const { threadId, artifactId } = foreign;
       answers.splice(0, answers.length, ...view.results.map(({ code }) => code));
       const next = [
@@ -456,7 +719,7 @@ describe('the Coordinator of a Goal', () => {
       })
     );
     foreign = { threadId, artifactId };
-    await goal.decide(PLAN);
+    await goal.selectCard();
     await expect
       .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
       .toBe('Nothing to read.');
@@ -471,8 +734,6 @@ describe('the Coordinator of a Goal', () => {
     async (_state, works) => {
       const given: { threadId: string; turnId: string }[] = [];
       const goal = await openGoal(seed, provider, (view) => {
-        const planning = planFirst(view);
-        if (planning) return planning;
         const [task] = view.results;
         if (!task)
           return given.length < 2
@@ -484,7 +745,7 @@ describe('the Coordinator of a Goal', () => {
       });
       const { host } = goal;
       if (!works) await host.disconnect();
-      await goal.decide(PLAN);
+      await goal.selectCard();
       if (works) await goal.worker();
       await expect.poll(provider.waiting, patient).toBe(1);
       await goal.crash();
@@ -512,7 +773,7 @@ describe('the Coordinator of a Goal', () => {
 describe('a Goal that a person cancels while a Worker works', () => {
   it('stops the Worker, and ends when the Worker has ended', async () => {
     const goal = await openGoal(seed, provider, oneTask);
-    await goal.decide(PLAN);
+    await goal.selectCard();
     const worker = await goal.worker();
     await expect
       .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)

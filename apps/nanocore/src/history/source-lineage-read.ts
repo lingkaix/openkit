@@ -8,6 +8,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import {
   isOpenToEveryMember,
+  mayPassOn,
   mayReadThreadRecord,
   type StorageCaller,
 } from '../storage/storage-caller.js';
@@ -34,6 +35,10 @@ export interface WorkSources {
   readonly threadIds: readonly string[];
   readonly turnIds: readonly string[];
   readonly itemIds: readonly string[];
+  /** Single-Goal scopes (`x-openkit-goal-id`) declared on pages or cited pages; empty for Workspace-wide pages. */
+  readonly goalIds?: readonly string[];
+  /** True when a page declared a malformed or partial Goal scope; always fails closed. */
+  readonly invalidGoalScope?: boolean;
 }
 
 interface LineageRequest extends HistoryRequest, WorkSources {
@@ -41,6 +46,10 @@ interface LineageRequest extends HistoryRequest, WorkSources {
   readonly outputThreadId: string | null;
   /** Whether every member of the Workspace receives it, like a page of the notebook. */
   readonly isForEveryMember: boolean;
+  /** Only Goal-scoped pages matching this Goal ID may be read; null/undefined hides all Goal-scoped pages. */
+  readonly allowedGoalId?: string | null;
+  /** When true (publishing a Goal-scoped page), checks sources against readers of `allowedGoalId`. */
+  readonly isForGoalReaders?: boolean;
 }
 
 interface LineageThread {
@@ -74,7 +83,8 @@ export function mayUseThreadForDestination(
 ): boolean {
   if (!mayReadThreadRecord(thread, caller)) return false;
   if (destination.isForEveryMember) {
-    const isOwnThread = caller.kind === 'user' && thread.privateOwnerUserId === caller.userId;
+    if (caller.kind !== 'user' || !caller.closed) return false;
+    const isOwnThread = thread.privateOwnerUserId === caller.userId;
     return (
       isOpenToEveryMember(thread, caller) ||
       (destination.isPersonalWorkspace === true && isOwnThread)
@@ -82,11 +92,14 @@ export function mayUseThreadForDestination(
   }
   const output = destination.output ?? null;
   if (!output) return true;
+  if (caller.kind !== 'user' || !caller.closed) return false;
+  if (!mayReadThreadRecord(output, caller)) return false;
   return (
     thread.id === output.id ||
-    isOpenToEveryMember(thread, caller) ||
-    // Only its owner reads a private Thread, and this caller may read the source.
+    mayPassOn(thread, output, caller) ||
+    // Only its owner reads a private Thread, and this caller is that owner who may read the source.
     (output.visibility === 'private' &&
+      output.privateOwnerUserId === caller.userId &&
       (thread.visibility !== 'private' || thread.privateOwnerUserId === output.privateOwnerUserId))
   );
 }
@@ -96,8 +109,11 @@ const sources = z.looseObject({
   threadIds: ids,
   turnIds: ids,
   itemIds: ids,
+  goalIds: ids.optional(),
   outputThreadId: z.string().min(1).nullable(),
   isForEveryMember: z.boolean(),
+  allowedGoalId: z.string().min(1).max(160).nullable().optional(),
+  isForGoalReaders: z.boolean().optional(),
 });
 
 export const sourceLineageOperations = defineOwnerStorageOperations('History', {
@@ -115,20 +131,69 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
           check: 'sources',
           stage: 'validate',
         });
-      const { threadIds, turnIds, itemIds, outputThreadId, isForEveryMember } = parsed.data;
+      const {
+        threadIds,
+        turnIds,
+        itemIds,
+        goalIds,
+        outputThreadId,
+        isForEveryMember,
+        allowedGoalId,
+        isForGoalReaders,
+      } = parsed.data;
       return {
         ...parseHistoryRequest(payload),
         threadIds,
         turnIds,
         itemIds,
+        ...(goalIds ? { goalIds } : {}),
         outputThreadId,
         isForEveryMember,
+        ...(allowedGoalId !== undefined ? { allowedGoalId } : {}),
+        ...(isForGoalReaders !== undefined ? { isForGoalReaders } : {}),
       };
     },
     validateOutput: (value: unknown) => value as WorkSources,
     handler: ({ tx }: StorageReadContext, request: LineageRequest): WorkSources => {
-      const { owner, caller, isForEveryMember, outputThreadId } = request;
+      const { owner, caller, isForEveryMember, outputThreadId, allowedGoalId, isForGoalReaders } =
+        request;
+      // Only publication to the Goal's readers has no output Thread. A supplied Goal ID
+      // can narrow an ordinary destination, never substitute a different destination.
+      let effectiveAllowedGoalId = isForGoalReaders ? (allowedGoalId ?? null) : null;
+      if (owner.kind === 'workspace' && !isForEveryMember && !isForGoalReaders && outputThreadId) {
+        effectiveAllowedGoalId =
+          tx.get<{ readonly goalId: string }>(
+            `SELECT goal_id AS goalId FROM goals WHERE thread_id = ?`,
+            outputThreadId
+          )?.goalId ??
+          tx.get<{ readonly goalId: string }>(
+            `SELECT goal_id AS goalId FROM goal_card_tasks WHERE thread_id = ?`,
+            outputThreadId
+          )?.goalId ??
+          tx.get<{ readonly goalId: string }>(
+            `SELECT g.goal_id AS goalId
+             FROM control_threads ct
+             JOIN goals g ON g.thread_id = json_extract(ct.record_json, '$.parentThreadId')
+             WHERE ct.id = ? AND json_extract(ct.record_json, '$.threadSource') = 'conversation'`,
+            outputThreadId
+          )?.goalId ??
+          null;
+      }
+      if (allowedGoalId && effectiveAllowedGoalId !== allowedGoalId) effectiveAllowedGoalId = null;
+      const requestedGoalIds = request.goalIds ?? [];
       const list = (values: Iterable<string>) => JSON.stringify([...values]);
+      const goalRows =
+        owner.kind === 'workspace' && (requestedGoalIds.length > 0 || isForGoalReaders)
+          ? tx.all<{ readonly goalId: string; readonly threadId: string }>(
+              `SELECT goal_id AS goalId, thread_id AS threadId FROM goals
+               WHERE goal_id IN (SELECT value FROM json_each(?))`,
+              list([
+                ...requestedGoalIds,
+                ...(effectiveAllowedGoalId ? [effectiveAllowedGoalId] : []),
+              ])
+            )
+          : [];
+      const goalThreadById = new Map(goalRows.map((row) => [row.goalId, row.threadId]));
       const turns = tx.all<{ readonly id: string; readonly threadId: string }>(
         `SELECT id, thread_id AS threadId FROM control_turns
          WHERE id IN (SELECT value FROM json_each(?))`,
@@ -143,6 +208,14 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
         list(request.itemIds),
         list(THREAD_ITEM_SOURCE_TYPES)
       );
+      const goalDestinationThreadId =
+        isForGoalReaders && effectiveAllowedGoalId
+          ? (goalThreadById.get(effectiveAllowedGoalId) ?? null)
+          : null;
+      if (isForGoalReaders && !goalDestinationThreadId) {
+        return { threadIds: [], turnIds: [], itemIds: [], goalIds: [] };
+      }
+      const effectiveOutputThreadId = goalDestinationThreadId ?? outputThreadId;
       const threads = tx
         .all<LineageThread>(
           `SELECT id, json_extract(record_json, '$.visibility') AS visibility,
@@ -152,18 +225,22 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
           list([
             ...request.threadIds,
             ...[...turns, ...items].map(({ threadId }) => threadId),
-            ...(outputThreadId ? [outputThreadId] : []),
+            ...goalRows.map(({ threadId }) => threadId),
+            ...(effectiveOutputThreadId ? [effectiveOutputThreadId] : []),
           ])
         )
         .map((thread) => ({ ...thread, owner }))
         .filter((thread) => mayReadThreadRecord(thread, caller));
-      const output = threads.find(({ id }) => id === outputThreadId);
+      const output = threads.find(({ id }) => id === effectiveOutputThreadId);
       if (outputThreadId && !output)
         throw new StorageOperationRefusalError('not_found', {
           owner: 'History',
           check: 'output-thread',
           stage: 'apply',
         });
+      if (isForGoalReaders && !output) {
+        return { threadIds: [], turnIds: [], itemIds: [], goalIds: [] };
+      }
       const isPersonal =
         isForEveryMember &&
         owner.kind === 'workspace' &&
@@ -176,17 +253,23 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
           .filter((thread) =>
             mayUseThreadForDestination(thread, caller, {
               output,
-              isForEveryMember,
+              isForEveryMember: isForGoalReaders ? false : isForEveryMember,
               isPersonalWorkspace: isPersonal,
             })
           )
           .map(({ id }) => id)
       );
       const inOpenThread = ({ threadId }: { readonly threadId: string }) => open.has(threadId);
+      const openGoalIds = requestedGoalIds.filter((gid) => {
+        if (!effectiveAllowedGoalId || gid !== effectiveAllowedGoalId) return false;
+        const goalThreadId = goalThreadById.get(gid);
+        return goalThreadId !== undefined && open.has(goalThreadId);
+      });
       return {
         threadIds: request.threadIds.filter((id) => open.has(id)),
         turnIds: turns.filter(inOpenThread).map(({ id }) => id),
         itemIds: items.filter(inOpenThread).map(({ id }) => id),
+        ...(requestedGoalIds.length > 0 ? { goalIds: openGoalIds } : {}),
       };
     },
   },
@@ -196,9 +279,10 @@ export const sourceLineageOperations = defineOwnerStorageOperations('History', {
 export function readOpenSources(
   scope: WorkspaceHistoryScope,
   outputThreadId: string | null,
-  work: WorkSources
+  work: WorkSources,
+  allowedGoalId: string | null = null
 ): Promise<WorkSources> {
-  return readOpen(scope, { outputThreadId, isForEveryMember: false }, work);
+  return readOpen(scope, { outputThreadId, isForEveryMember: false, allowedGoalId }, work);
 }
 
 /** Returns those of the given records that exist and that every member of the Workspace may read. */
@@ -206,19 +290,52 @@ export function readSourcesOpenToEveryMember(
   scope: WorkspaceHistoryScope,
   work: WorkSources
 ): Promise<WorkSources> {
-  return readOpen(scope, { outputThreadId: null, isForEveryMember: true }, work);
+  return readOpen(
+    scope,
+    { outputThreadId: null, isForEveryMember: true, allowedGoalId: null },
+    work
+  );
+}
+
+/** Returns those of the given records that exist and that every reader of one Goal may read. */
+export function readSourcesOpenToGoalReaders(
+  scope: WorkspaceHistoryScope,
+  goalId: string,
+  work: WorkSources
+): Promise<WorkSources> {
+  return readOpen(
+    scope,
+    {
+      outputThreadId: null,
+      isForEveryMember: false,
+      allowedGoalId: goalId,
+      isForGoalReaders: true,
+    },
+    work
+  );
 }
 
 async function readOpen(
   scope: WorkspaceHistoryScope,
-  readers: Pick<LineageRequest, 'outputThreadId' | 'isForEveryMember'>,
-  { threadIds, turnIds, itemIds }: WorkSources
+  readers: Pick<
+    LineageRequest,
+    'outputThreadId' | 'isForEveryMember' | 'allowedGoalId' | 'isForGoalReaders'
+  >,
+  { threadIds, turnIds, itemIds, goalIds }: WorkSources
 ): Promise<WorkSources> {
   const { owner, caller, dataRoot, signal } = scope;
   return getCoreStorageClient(dataRoot).read(
     await historyTarget(scope, 'read'),
     sourceLineageOperations.ops.openSources,
-    { owner, caller, ...readers, threadIds, turnIds, itemIds },
+    {
+      owner,
+      caller,
+      ...readers,
+      threadIds,
+      turnIds,
+      itemIds,
+      ...(goalIds && goalIds.length > 0 ? { goalIds } : {}),
+    },
     { signal }
   );
 }

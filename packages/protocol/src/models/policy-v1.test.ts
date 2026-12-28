@@ -326,7 +326,7 @@ describe('retained Policy version-one contracts', () => {
     ).toBe(false);
   });
 
-  it('retains one typed Goal domain for joint Plan approval without Plan or card fields', () => {
+  it('binds a Goal delegation to the intent command and an explicit whole Goal or card root', () => {
     const statement = {
       id: 'goal-domain',
       kind: 'delegation',
@@ -341,14 +341,46 @@ describe('retained Policy version-one contracts', () => {
       source: {
         workspaceId,
         goalId: 'goal',
-        planVersionId: 'plan',
-        planDigest: digest,
-        approvalRequestId: 'request',
+        intentRevision: 0,
+        commandRequestId: '0193a8b0-0000-7000-8000-000000000001',
+        rootCardId: null,
       },
     };
     expect(
       PolicyDocumentV1Schema.parse({ schemaVersion: 1, statements: [statement] }).statements
     ).toEqual([statement]);
+    const valid = (source: unknown) =>
+      PolicyDelegationV1Schema.safeParse({ ...statement, source }).success;
+    expect(
+      valid({
+        ...statement.source,
+        rootCardId: 'editorial',
+        intentRevision: Number.MAX_SAFE_INTEGER,
+      })
+    ).toBe(true);
+    for (const key of Object.keys(statement.source)) {
+      expect(
+        valid(
+          Object.fromEntries(Object.entries(statement.source).filter(([name]) => name !== key))
+        ),
+        key
+      ).toBe(false);
+    }
+    for (const invalid of [
+      { planVersionId: 'plan' },
+      { planDigest: digest },
+      { approvalRequestId: 'request' },
+      { workspaceId: 'invalid' },
+      { goalId: '' },
+      { goalId: 'g'.repeat(161) },
+      { intentRevision: -1 },
+      { intentRevision: 1.5 },
+      { intentRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { commandRequestId: 'request' },
+      { rootCardId: '' },
+      { rootCardId: 'r'.repeat(161) },
+    ])
+      expect(valid({ ...statement.source, ...invalid }), JSON.stringify(invalid)).toBe(false);
     expect(PolicyDelegationV1Schema.safeParse({ ...statement, source: undefined }).success).toBe(
       false
     );
@@ -825,27 +857,32 @@ describe('retained Policy version-one contracts', () => {
     // R2: Standalone scopes (delegations, bindings, agent principals) reject group selectors directly.
     const groupScope = { ...scope, subjects: [{ kind: 'group', id: 'contractors' }] };
     expect(PolicyScopeV1Schema.safeParse(groupScope).success).toBe(false);
+    const groupDelegation = {
+      id: 'goal-domain-with-group',
+      kind: 'delegation',
+      state: 'active',
+      author: principal,
+      authority: { kind: 'human', userId },
+      authoredAt: binding.authoredAt,
+      scope: groupScope,
+      lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'g1' } },
+      delegate: { kind: 'agent', id: 'goal-coordinator' },
+      purpose: 'goal-domain',
+      source: {
+        workspaceId,
+        goalId: 'g1',
+        intentRevision: 1,
+        commandRequestId: '0193a8b0-0000-7000-8000-000000000001',
+        rootCardId: 'card',
+      },
+    };
     expect(
       PolicyDelegationV1Schema.safeParse({
-        id: 'goal-domain-with-group',
-        kind: 'delegation',
-        state: 'active',
-        author: principal,
-        authority: { kind: 'human', userId },
-        authoredAt: binding.authoredAt,
-        scope: groupScope,
-        lifetime: { anchor: { owner: { kind: 'workspace', workspaceId }, kind: 'goal', id: 'g1' } },
-        delegate: { kind: 'agent', id: 'goal-coordinator' },
-        purpose: 'goal-domain',
-        source: {
-          workspaceId,
-          goalId: 'g1',
-          planVersionId: 'p1',
-          planDigest: digest,
-          approvalRequestId: 'req_1',
-        },
+        ...groupDelegation,
+        scope: { ...scope, subjects: [groupDelegation.delegate] },
       }).success
-    ).toBe(false);
+    ).toBe(true);
+    expect(PolicyDelegationV1Schema.safeParse(groupDelegation).success).toBe(false);
     expect(PolicyBindingV1Schema.safeParse({ ...binding, scope: groupScope }).success).toBe(false);
     expect(
       PolicyBindingV1Schema.safeParse({ ...binding, inputDisclosure: groupScope }).success
