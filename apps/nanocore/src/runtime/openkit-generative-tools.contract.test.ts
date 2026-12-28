@@ -85,8 +85,8 @@ it('Kernel Tools, UI Tools: offers the Tools that work, without the fields that 
   expect(names).toEqual(
     expect.arrayContaining(['kernel_apps_create', 'generative-ui_publish', 'action_call'])
   );
-  // An App exports changes only. No Action reads, so an agent must not plan with one.
-  expect(names).not.toContain('action_read');
+  // A Worker can read a pinned Server connector even when an App exports changes only.
+  expect(names).toContain('action_read');
   for (const { inputSchema } of tools)
     for (const field of ['workspaceId', 'threadId', 'turnId', 'requestId'])
       expect(Object.keys(inputSchema.properties)).not.toContain(field);
