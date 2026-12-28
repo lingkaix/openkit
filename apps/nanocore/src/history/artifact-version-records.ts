@@ -155,6 +155,26 @@ export function readArtifactVersion(
   return row ? readAccepted(store, row) : null;
 }
 
+/** Reads the accepting command and its immutable first version without following later edits. */
+export function readInitialArtifactAcceptance(store: ArtifactStore, artifactId: string) {
+  const row = store.tx.get<
+    VersionRow & {
+      readonly commandKey: string;
+      readonly inputHash: string;
+      readonly threadId: string | null;
+      readonly turnId: string | null;
+      readonly referenceId: string | null;
+    }
+  >(
+    `SELECT ${VERSION_COLUMNS}, command_key AS commandKey, input_hash AS inputHash,
+            thread_id AS threadId, turn_id AS turnId, reference_id AS referenceId
+     FROM artifact_version_heads
+     WHERE artifact_id = ? AND accepted_version_id = 1 AND previous_version_id = 0`,
+    artifactId
+  );
+  return row ? { ...row, record: readAccepted(store, row) } : null;
+}
+
 /** Reads all accepted versions of one Artifact in order. */
 export function listArtifactVersions(
   store: ArtifactStore,
