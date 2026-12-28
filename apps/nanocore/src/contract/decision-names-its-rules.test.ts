@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { WORKSPACE_RESOURCE_POLICY_FEATURE } from '@openkit/config-schema';
+import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
   allocateEntityId,
   POLICY_EVALUATED_RULES_MAX_ENTRIES,
@@ -11,10 +11,11 @@ import {
   RequestIdSchema,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
-import { parse } from 'jsonc-parser';
+import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import { readCapabilityAdmissionProofInTx } from '../capability/gateway-storage.js';
+import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
@@ -24,6 +25,7 @@ import {
   recordGatewayPolicyDecision,
   recordProductPermissionDecision,
 } from '../policy/permission-decisions.js';
+import { readWorkspacePolicyHeadForResourceRequest } from '../policy/resource-policy-requests.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { workspaceDbPath } from '../storage/db.js';
@@ -805,8 +807,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
         }) as unknown as Record<string, unknown>,
       ],
     }));
-    const serverJson = parse(await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8'));
-    const savedServerDoc = serverJson.policy.mediation as PolicyDocumentV1;
+    const savedServerDoc = await readAdmittedPolicyDocumentOffMain(core.dataRoot);
     const savedServerStmt = savedServerDoc.statements.find((s) => s.id === 'shared-rule')!;
 
     // 2. Write a valid Workspace Policy document with the SAME statement id `shared-rule`.
@@ -820,7 +821,7 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
       scope: { subjects: [], actions: [], resources: [threadContainer] },
       lifetime: { anchor: workspaceAnchor },
     };
-    const savedWorkspaceStmt: PolicyDocumentV1['statements'][number] = {
+    const workspaceRule: PolicyDocumentV1['statements'][number] = {
       id: 'shared-rule',
       kind: 'permission',
       state: 'active',
@@ -836,35 +837,57 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
       },
       lifetime: { anchor: workspaceAnchor },
     };
-    const workspaceDoc: PolicyDocumentV1 = {
-      schemaVersion: 1,
-      statements: [workspaceBoundary, savedWorkspaceStmt],
-    };
-    const wsConfigPath = join(
-      core.dataRoot,
-      'workspaces',
-      workspaceId,
-      'config',
-      'workspace.jsonc'
+    await joinWorkspace(core, workspaceId, owner, administrator);
+    const desk = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Policy review', visibility: 'workspace' },
+        administrator.session
+      )
     );
-    const wsConfig = parse(await readFile(wsConfigPath, 'utf8'));
-    await writeFile(
-      wsConfigPath,
-      `${JSON.stringify(
+    const raised = ok(
+      await core.call(
+        'workspace.resource-access-request',
         {
-          ...wsConfig,
-          requiredFeatures: [WORKSPACE_RESOURCE_POLICY_FEATURE],
-          workspace: {
-            ...wsConfig.workspace,
-            policy: { mediation: workspaceDoc },
+          workspaceId,
+          threadId: desk.id,
+          change: {
+            resource: { family: 'thread', id: thread.id },
+            replacement: { schemaVersion: 1, statements: [workspaceBoundary, workspaceRule] },
           },
         },
-        null,
-        2
-      )}\n`
+        administrator.session
+      )
     );
-
-    await joinWorkspace(core, workspaceId, owner, administrator);
+    ok(
+      await core.call(
+        'approval.respond',
+        {
+          workspaceId,
+          threadId: desk.id,
+          approvalRequestId: raised.id,
+          turnId: raised.turnId,
+          decision: 'granted',
+        },
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'workspace.resource-access-apply',
+        {
+          workspaceId,
+          threadId: desk.id,
+          approvalRequestId: raised.id,
+          confirmation: 'APPLY WORKSPACE RESOURCE POLICY',
+        },
+        administrator.session
+      )
+    );
+    // Publication stamps the author and time. Compare the two actually stored rules.
+    const { document: workspaceDoc, headRevisionId } =
+      await readWorkspacePolicyHeadForResourceRequest({ dataRoot: core.dataRoot }, workspaceId);
+    const savedWorkspaceStmt = workspaceDoc.statements.find((s) => s.id === 'shared-rule')!;
     const ordinaryAdminToken = await issueToken(core, administrator, administrator, {
       scope: 'workspace-readonly',
       workspaceIds: [workspaceId],
@@ -1052,45 +1075,54 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     // and restart Core -> Server rule stays 'same', Workspace rule becomes 'unknown' on a real Core.
     await live.stop();
     const otherWorkspaceId = allocateEntityId('ws');
-    const otherAnchor = {
-      owner: { kind: 'workspace' as const, workspaceId: otherWorkspaceId },
-      kind: 'workspace' as const,
-      id: otherWorkspaceId,
-    };
-    const otherThreadContainer = {
-      kind: 'container' as const,
-      container: {
-        owner: { kind: 'workspace' as const, workspaceId: otherWorkspaceId },
-        kind: 'thread' as const,
-        id: thread.id,
-      },
-    };
-    await writeFile(
-      wsConfigPath,
-      `${JSON.stringify(
-        {
-          ...wsConfig,
-          requiredFeatures: [WORKSPACE_RESOURCE_POLICY_FEATURE],
-          workspace: {
-            ...wsConfig.workspace,
-            policy: {
-              mediation: {
-                schemaVersion: 1,
-                statements: [
-                  {
-                    ...workspaceBoundary,
-                    scope: { subjects: [], actions: [], resources: [otherThreadContainer] },
-                    lifetime: { anchor: otherAnchor },
-                  },
-                ],
-              },
-            },
-          },
+    const otherOwner = { kind: 'workspace', workspaceId: otherWorkspaceId };
+    const otherDocument = parseWorkspacePolicyDocument(otherWorkspaceId, {
+      ...workspaceDoc,
+      statements: workspaceDoc.statements.map((rule) => ({
+        ...rule,
+        scope: {
+          ...rule.scope,
+          resources: [
+            { kind: 'container', container: { ...threadContainer.container, owner: otherOwner } },
+          ],
         },
-        null,
-        2
-      )}\n`
-    );
+        lifetime: { anchor: { ...workspaceAnchor, owner: otherOwner, id: otherWorkspaceId } },
+      })),
+    });
+    const db = new Database(workspaceDbPath(core.dataRoot, workspaceId), { fileMustExist: true });
+    try {
+      // Damage only ownership on the stopped copy. Keep the content digest valid and restore each trigger in the transaction.
+      db.transaction(() => {
+        const update = (table: string, change: string, count: number, ...values: string[]) => {
+          const trigger = `${table}_no_update`;
+          const original = db
+            .prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?")
+            .pluck()
+            .get(trigger);
+          if (typeof original !== 'string') throw new Error('Missing Policy immutability trigger.');
+          db.exec(`DROP TRIGGER ${trigger}`);
+          const result = db
+            .prepare(
+              `UPDATE ${table} SET ${change} WHERE scope_kind='workspace' AND scope_id=? AND revision_id=?`
+            )
+            .run(...values, workspaceId, headRevisionId);
+          expect(result.changes).toBe(count);
+          db.exec(original);
+        };
+        update(
+          'policy_revision_statements',
+          'lifetime_anchor_owner_id=?, lifetime_anchor_id=?',
+          2,
+          otherWorkspaceId,
+          otherWorkspaceId
+        );
+        update('policy_revision_statement_resources', 'container_owner_id=?', 2, otherWorkspaceId);
+        update('policy_revisions', 'content_digest=?', 1, policyDigest(otherDocument));
+      })();
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      db.close();
+    }
     const withUnreadableWorkspacePolicy = await startCore({
       dataRoot: core.dataRoot,
       mode: 'server',

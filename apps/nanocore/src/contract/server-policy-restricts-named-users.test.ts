@@ -6,10 +6,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PRODUCT_OPERATION_ACCESS_RIGHTS } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
 import { applyEdits, modify } from 'jsonc-parser';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
+import { coreTarget } from '../storage/workspace-target.js';
 import { arrangeMissingCheck } from '../test-support/conversation-policy.js';
 import {
   type Core,
@@ -1174,26 +1177,28 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     const dataRoot = before.core.dataRoot;
     await before.core.stop();
 
-    // Hand-edit server.jsonc with an active statement that has no admitted policy-write record.
+    // Keep the head and damage its normalized group evidence on the stopped Core.
+    const db = new Database(coreTarget(dataRoot).dbPath, { fileMustExist: true });
+    try {
+      const changed = db
+        .prepare(
+          `INSERT INTO policy_revision_groups (scope_kind, scope_id, revision_id, group_ordinal, group_id)
+         SELECT scope_kind, scope_id, revision_id, 1, 'unadmitted-hand-edit'
+         FROM policy_heads WHERE scope_kind = 'server' AND scope_id = 'server'`
+        )
+        .run();
+      expect(changed.changes).toBe(1);
+      db.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      db.close();
+    }
+
+    // Keep work paused while checking which interruption and credential operations remain available.
     const serverConfigPath = join(dataRoot, 'config', 'server.jsonc');
     const rawConfig = await readFile(serverConfigPath, 'utf8');
-    const unadmittedPolicy = {
-      schemaVersion: 1,
-      statements: [
-        serverUserProhibition('unadmitted-hand-edit', administrator.userId, member.userId, [
-          'turn.run',
-        ]),
-      ],
-    };
-    const withPolicy = applyEdits(
-      rawConfig,
-      modify(rawConfig, ['policy', 'mediation'], unadmittedPolicy, {
-        formattingOptions: { insertSpaces: true, tabSize: 2 },
-      })
-    );
     const edited = applyEdits(
-      withPolicy,
-      modify(withPolicy, ['security', 'pauseAgentWork'], true, {
+      rawConfig,
+      modify(rawConfig, ['security', 'pauseAgentWork'], true, {
         formattingOptions: { insertSpaces: true, tabSize: 2 },
       })
     );
@@ -1342,18 +1347,8 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     ).toBe(403);
 
     // The stored Server Policy rule stays unchanged on disk (names only vault.admin, no rewrite).
-    const storedServerConfig = JSON.parse(
-      await readFile(join(core.dataRoot, 'config', 'server.jsonc'), 'utf8')
-    ) as {
-      policy?: {
-        mediation?: {
-          statements?: { id: string; scope?: { actions?: string[] } }[];
-        };
-      };
-    };
-    const storedRule = storedServerConfig.policy?.mediation?.statements?.find(
-      (entry) => entry.id === denyOwnerVaultAdmin.id
-    );
+    const storedServer = await readAdmittedPolicyDocumentOffMain(core.dataRoot);
+    const storedRule = storedServer.statements.find((entry) => entry.id === denyOwnerVaultAdmin.id);
     expect(storedRule?.scope?.actions).toEqual(['vault.admin']);
 
     // Removing the vault.admin restriction restores owner withdrawal.
