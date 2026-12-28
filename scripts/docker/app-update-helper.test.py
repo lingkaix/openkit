@@ -5893,6 +5893,13 @@ class RegistryDigestFormatTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "app_update_unavailable")
         self.assertEqual(len(helper.effects.calls), 1)
 
+    def test_registry_digest_refuses_escaped_lf_inside_the_json_string(self) -> None:
+        module, helper = self._helper(json.dumps(DIGEST + "\n"))
+        with self.assertRaises(module.HelperError) as raised:
+            helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
+        self.assertEqual(raised.exception.code, "app_update_unavailable")
+        self.assertEqual(len(helper.effects.calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

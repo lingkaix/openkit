@@ -1660,7 +1660,7 @@ class AppUpdateHelper:
                 "app_update_unavailable",
                 "Published release digest inspect is not one JSON string.",
             ) from error
-        if not isinstance(digest, str) or DIGEST_RE.match(digest) is None:
+        if not isinstance(digest, str) or DIGEST_RE.fullmatch(digest) is None:
             raise HelperError(
                 "app_update_unavailable",
                 "Published release digest inspect is not one complete digest.",
