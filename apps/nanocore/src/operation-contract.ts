@@ -137,6 +137,14 @@ export type AdmittedOperationContext = Exclude<
   readonly mayReadActions?: boolean | undefined;
   /** For a read that shows Actions: whether the caller may call them, as of the last check. */
   readonly mayCallActions?: boolean | undefined;
+  /** The current App and member decision for discovery, refreshed together with the caller. */
+  readonly appActionDecision?: (
+    key: Extract<OperationInput<'action.call'>['key'], { origin: 'app' }>
+  ) => 'allow' | 'ask' | 'deny';
+  /** Project discovery results while the fresh authority and Policy snapshots are both live. */
+  readonly recheckActionDiscovery?: <T>(
+    project: (current: AdmittedOperationContext) => T
+  ) => Promise<T>;
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */
   readonly recheckAdmission?: () => Promise<void>;
   /** Re-evaluates the bound User policy synchronously against the current authority snapshot. */

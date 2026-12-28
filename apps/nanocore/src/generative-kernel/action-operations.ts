@@ -27,6 +27,11 @@ function effectAllowed(context: AdmittedOperationContext, effect: 'read' | 'writ
   return effect === 'read' ? context.mayReadActions === true : context.mayCallActions === true;
 }
 
+function visibleApp(context: AdmittedOperationContext, key: OperationInput<'action.call'>['key']) {
+  if (!context.mayCallActions || key.origin !== 'app') return 'deny';
+  return context.appActionDecision?.(key) ?? 'deny';
+}
+
 function summaryMatchesTerm(
   summary: OperationOutput<'action.search'>['items'][number],
   term: string
@@ -65,7 +70,7 @@ export function createActionOperations(
       )) {
         for (const action of actions) {
           const description = describeAction(action);
-          if (!description) continue;
+          if (!description || visibleApp(context, description.key) === 'deny') continue;
           const { input: _input, output: _output, ...summary } = description;
           if (!summaryMatchesTerm(summary, term)) continue;
           collected.push(summary);
@@ -88,8 +93,16 @@ export function createActionOperations(
       }
     }
 
-    await context.recheckAdmission?.();
-    return collected.filter((summary) => effectAllowed(context, summary.effect)).slice(0, limit);
+    if (!context.recheckActionDiscovery) return [];
+    return context.recheckActionDiscovery((current) =>
+      collected
+        .filter((summary) =>
+          summary.key.origin === 'app'
+            ? visibleApp(current, summary.key) !== 'deny'
+            : effectAllowed(current, summary.effect)
+        )
+        .slice(0, limit)
+    );
   }
 
   async function describeExternal(
@@ -115,11 +128,13 @@ export function createActionOperations(
     context: AdmittedOperationContext
   ): Promise<OperationOutput<'action.describe'>> {
     if (input.key.origin === 'app') {
-      if (!context.mayCallActions) throw actionNotFound();
+      if (visibleApp(context, input.key) === 'deny') throw actionNotFound();
       const found = await describeNamedAction(dataRoot, input, context).catch(asUnknownAction);
-      await context.recheckAdmission?.();
-      if (!context.mayCallActions) throw actionNotFound();
-      return found;
+      const decision =
+        (await context.recheckActionDiscovery?.((current) => visibleApp(current, input.key))) ??
+        'deny';
+      if (decision === 'deny') throw actionNotFound();
+      return decision === 'ask' ? { ...found, requiresApproval: true } : found;
     }
     if (input.key.origin === 'mcp') {
       if (!context.mayReadActions && !context.mayCallActions) throw actionNotFound();
