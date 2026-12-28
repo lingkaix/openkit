@@ -24,6 +24,18 @@ export interface ListenerTlsRenewalOutcome {
   readonly certificateNotAfter: string | null;
 }
 
+/** Exact committed S2 standing configuration revision reference carried by one snapshot or Turn. */
+export interface CommittedConfigRevisionRef {
+  readonly key: ConfigEntityKey;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+}
+
+/** Deterministic map key for one `ConfigEntityKey`. */
+export function configEntityRefKey(key: ConfigEntityKey): string {
+  return `${key.scopeKind}:${key.ownerId}:${key.kind}:${key.instanceId}`;
+}
+
 /** Located warning emitted when authored descriptive input carries an unknown additive member. */
 export interface ConfigExtensionWarning {
   readonly path: string;

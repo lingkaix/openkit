@@ -16,7 +16,12 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { captureCoverageOf, resolveDefaultAgentId } from '../config/runtime-config.js';
+import {
+  type CommittedConfigRevisionRef,
+  captureCoverageOf,
+  resolveDefaultAgentId,
+  selectAdmittedTurnConfigRefs,
+} from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
@@ -34,6 +39,11 @@ import {
 } from '../history/work-history.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import {
+  isResolvedLogicalModelConcreteRoute,
+  isResolvedLogicalModelNestedRoute,
+  type ResolvedLogicalModel,
+} from '../llm/logical-models.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -120,7 +130,8 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   const factsOf = (
     workspaceId: string,
     request: WorkerTurnRequest,
-    chosen: Pick<WorkerTurnFacts, 'agentId' | 'logicalModelId' | 'reasoningEffort'>
+    chosen: Pick<WorkerTurnFacts, 'agentId' | 'logicalModelId' | 'reasoningEffort'>,
+    configRefs?: readonly CommittedConfigRevisionRef[]
   ): WorkerTurnFacts => {
     const snapshot = runtimeConfig.current();
     return {
@@ -130,6 +141,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       configVersion: snapshot.version,
       captureCoverage: captureCoverageOf(snapshot, workspaceId),
       ...(request.skillSelections ? { skillSelections: request.skillSelections } : {}),
+      ...(configRefs && configRefs.length > 0 ? { configRefs } : {}),
     };
   };
 
@@ -262,11 +274,48 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       );
 
     const reasoningEffort = request.reasoningEffort ?? setup.manifest.models.reasoningEffort;
-    return factsOf(workspaceId, request, {
+    const providerIds = collectResolvedProviderIds(setup.logicalModels.allowed);
+    const allowedModelIds = new Set(setup.logicalModels.allowed.map((model) => model.id));
+    const usesModelPresets = snapshot.gatewayConfig.logicalModels.some(
+      (model) => allowedModelIds.has(model.id) && model.routes === 'preset'
+    );
+    const catalogProviderKeys = new Set(Object.keys(snapshot.modelCatalog.providers));
+    const usesModelCatalog =
+      catalogProviderKeys.size > 0 &&
+      providerIds.some((providerId) => {
+        const profile = snapshot.providerRegistry.get(providerId);
+        return (
+          catalogProviderKeys.has(providerId) ||
+          (profile?.vendor !== undefined && catalogProviderKeys.has(profile.vendor))
+        );
+      });
+    const usesSupplyCatalog =
+      (request.skillSelections?.length ?? 0) > 0 ||
+      (setup.manifest.skills?.length ?? 0) > 0 ||
+      (setup.manifest.mcp?.length ?? 0) > 0;
+    const usesWorkspaceDataSources = snapshot.workspaceDataSourceCatalogs.some(
+      (entry) => entry.workspaceId === workspaceId && entry.catalog.sources.length > 0
+    );
+    const configRefs = selectAdmittedTurnConfigRefs(snapshot, {
+      workspaceId,
+      userId,
       agentId: agent.id,
-      logicalModelId: setup.logicalModels.preferredLogicalModelId,
-      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      providerIds,
+      usesModelPresets,
+      usesModelCatalog,
+      usesSupplyCatalog,
+      usesWorkspaceDataSources,
     });
+    return factsOf(
+      workspaceId,
+      request,
+      {
+        agentId: agent.id,
+        logicalModelId: setup.logicalModels.preferredLogicalModelId,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      },
+      configRefs
+    );
   }
 
   /**
@@ -467,6 +516,24 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       stopWorker({ workspaceId, threadId, turnId });
     },
   };
+}
+
+function collectResolvedProviderIds(models: readonly ResolvedLogicalModel[]): readonly string[] {
+  const providers = new Set<string>();
+  const visited = new Set<string>();
+  const walk = (model: ResolvedLogicalModel): void => {
+    if (visited.has(model.id)) return;
+    visited.add(model.id);
+    for (const route of model.routes) {
+      if (isResolvedLogicalModelConcreteRoute(route)) {
+        providers.add(route.providerProfileId);
+      } else if (isResolvedLogicalModelNestedRoute(route)) {
+        walk(route.target);
+      }
+    }
+  };
+  for (const model of models) walk(model);
+  return [...providers].sort();
 }
 
 /** The credential that a request used, by its id. Its secret never leaves authentication. */

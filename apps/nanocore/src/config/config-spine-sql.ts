@@ -853,7 +853,15 @@ export function publishConfigRevisionInTx<TDoc>(
   };
 }
 
-/** Records the exact standing configuration revisions pinned at Turn admission (S2 §4.8). */
+const SHA256_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
+
+/**
+ * Records the exact standing configuration revisions pinned at Turn admission (S2 §4.8).
+ *
+ * Enforces exact replay and fails closed (`409 config_ref_conflict`) on any conflicting
+ * `(revisionId, documentDigest)` either within the same call or against an already-recorded row,
+ * never silently dropping conflicting evidence. Preserves empty applicable sets (`refs = []`).
+ */
 export function recordTurnConfigRefsInTx(
   tx: ConfigSqlHandle,
   turnId: string,
@@ -863,12 +871,77 @@ export function recordTurnConfigRefsInTx(
     readonly documentDigest: string;
   }[]
 ): void {
+  if (refs.length === 0) return;
+
+  const deduped = new Map<
+    string,
+    {
+      readonly key: ConfigEntityKey;
+      readonly revisionId: string;
+      readonly documentDigest: string;
+    }
+  >();
+
   for (const ref of refs) {
+    const validatedKey = ConfigEntityKeySchema.parse(ref.key);
+    if (!ref.revisionId || !SHA256_DIGEST_RE.test(ref.documentDigest)) {
+      throw new OperationError(
+        'invalid_request',
+        'Turn configuration reference requires non-empty revisionId and sha256 documentDigest.',
+        400
+      );
+    }
+    const compoundKey = `${validatedKey.scopeKind}:${validatedKey.ownerId}:${validatedKey.kind}:${validatedKey.instanceId}`;
+    const duplicate = deduped.get(compoundKey);
+    if (duplicate) {
+      if (
+        duplicate.revisionId !== ref.revisionId ||
+        duplicate.documentDigest !== ref.documentDigest
+      ) {
+        throw new OperationError(
+          'config_ref_conflict',
+          `Conflicting Turn configuration references for ${compoundKey} in Turn ${turnId}.`,
+          409
+        );
+      }
+      continue;
+    }
+    deduped.set(compoundKey, {
+      key: validatedKey,
+      revisionId: ref.revisionId,
+      documentDigest: ref.documentDigest,
+    });
+  }
+
+  for (const [compoundKey, ref] of deduped.entries()) {
+    const existing = tx.get<{ readonly revision_id: string; readonly document_digest: string }>(
+      `SELECT revision_id, document_digest
+       FROM turn_config_refs
+       WHERE turn_id = ? AND scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`,
+      turnId,
+      ref.key.scopeKind,
+      ref.key.ownerId,
+      ref.key.kind,
+      ref.key.instanceId
+    );
+    if (existing) {
+      if (
+        existing.revision_id !== ref.revisionId ||
+        existing.document_digest !== ref.documentDigest
+      ) {
+        throw new OperationError(
+          'config_ref_conflict',
+          `Conflicting Turn configuration reference for ${compoundKey} in Turn ${turnId}: existing (${existing.revision_id}, ${existing.document_digest}) differs from (${ref.revisionId}, ${ref.documentDigest}).`,
+          409
+        );
+      }
+      continue;
+    }
+
     tx.run(
       `INSERT INTO turn_config_refs (
          turn_id, scope_kind, owner_id, kind, instance_id, revision_id, document_digest
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (turn_id, scope_kind, owner_id, kind, instance_id) DO NOTHING`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       turnId,
       ref.key.scopeKind,
       ref.key.ownerId,

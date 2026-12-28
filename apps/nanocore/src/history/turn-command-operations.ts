@@ -1,6 +1,9 @@
+import { type ConfigEntityKey, ConfigEntityKeySchema } from '@openkit/config-schema';
 import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
+import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
+import { recordTurnConfigRefsInTx } from '../config/config-spine-sql.js';
 import { continueGoalTask } from '../goals/goal-task-admission.js';
 import { requireTaskTakesWork, whyNoTaskWork } from '../goals/goal-task-state.js';
 import {
@@ -81,6 +84,8 @@ export interface WorkerTurnFacts {
   readonly logicalModelId?: string | undefined;
   readonly reasoningEffort?: Turn['reasoningEffort'];
   readonly skillSelections?: Turn['skillSelections'];
+  /** Exact committed S2 standing configuration revisions selected for this Turn at admission. */
+  readonly configRefs?: readonly CommittedConfigRevisionRef[] | undefined;
 }
 
 /** The message of a person to a Worker, in a Thread that exists. */
@@ -126,6 +131,42 @@ export function parseWorkerTurnFacts(value: unknown): WorkerTurnFacts {
   const effort = StoredTurnPayloadV1Shape.reasoningEffort.safeParse(given.reasoningEffort);
   const skills = StoredTurnPayloadV1Shape.skillSelections.safeParse(given.skillSelections);
   if (!effort.success || !skills.success) return refuse('invalid_request', 'worker-choices');
+  let configRefs: CommittedConfigRevisionRef[] | undefined;
+  if (given.configRefs !== undefined) {
+    if (!Array.isArray(given.configRefs)) return refuse('invalid_request', 'worker-config-refs');
+    const seen = new Map<string, { revisionId: string; documentDigest: string }>();
+    configRefs = [];
+    for (const rawRef of given.configRefs) {
+      if (!rawRef || typeof rawRef !== 'object')
+        return refuse('invalid_request', 'worker-config-refs');
+      const parsedKey = ConfigEntityKeySchema.safeParse((rawRef as { key?: unknown }).key);
+      const revisionId = (rawRef as { revisionId?: unknown }).revisionId;
+      const documentDigest = (rawRef as { documentDigest?: unknown }).documentDigest;
+      if (
+        !parsedKey.success ||
+        typeof revisionId !== 'string' ||
+        revisionId.length === 0 ||
+        typeof documentDigest !== 'string' ||
+        !/^sha256:[a-f0-9]{64}$/.test(documentDigest)
+      ) {
+        return refuse('invalid_request', 'worker-config-refs');
+      }
+      const compound = `${parsedKey.data.scopeKind}:${parsedKey.data.ownerId}:${parsedKey.data.kind}:${parsedKey.data.instanceId}`;
+      const prior = seen.get(compound);
+      if (prior) {
+        if (prior.revisionId !== revisionId || prior.documentDigest !== documentDigest) {
+          return refuse('invalid_request', 'worker-config-refs');
+        }
+        continue;
+      }
+      seen.set(compound, { revisionId, documentDigest });
+      configRefs.push({
+        key: parsedKey.data as ConfigEntityKey,
+        revisionId,
+        documentDigest,
+      });
+    }
+  }
   return {
     text: given.text === null ? null : String(given.text ?? ''),
     agentId: text(given, 'agentId'),
@@ -137,6 +178,7 @@ export function parseWorkerTurnFacts(value: unknown): WorkerTurnFacts {
       : { logicalModelId: text(given, 'logicalModelId') }),
     ...(effort.data === undefined ? {} : { reasoningEffort: effort.data }),
     ...(skills.data === undefined ? {} : { skillSelections: given.skillSelections }),
+    ...(configRefs !== undefined && configRefs.length > 0 ? { configRefs } : {}),
   };
 }
 
@@ -227,6 +269,27 @@ export function admitWorkerTurn(
     start: false,
     captureCoverage: facts.captureCoverage,
   });
+  if (facts.configRefs && facts.configRefs.length > 0) {
+    const hasTurnConfigRefsTable =
+      writer.tx.get<{ readonly ok: number }>(
+        `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'turn_config_refs'`
+      )?.ok === 1;
+    if (hasTurnConfigRefsTable) {
+      recordTurnConfigRefsInTx(
+        {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            writer.tx.get<T>(sql, ...params),
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            writer.tx.all<T>(sql, ...params),
+          run: (sql: string, ...params: unknown[]) => ({
+            changes: writer.tx.run(sql, ...params).changes,
+          }),
+        },
+        row.turn.id,
+        facts.configRefs
+      );
+    }
+  }
   if (facts.text !== null) {
     const message: z.infer<typeof UserMessageItemSchema> = {
       id: workerInputId(turn.id),

@@ -369,7 +369,11 @@ export function createConfigOperationImplementations(
       runtimeConfig.publishCommittedConfigRevision(
         input.key,
         applied.revision.document,
-        applied.revision.removed
+        applied.revision.removed,
+        {
+          revisionId: applied.revision.revisionId,
+          documentDigest: applied.revision.documentDigest,
+        }
       );
 
       return {
@@ -472,7 +476,11 @@ export function createConfigOperationImplementations(
             runtimeConfig.publishCommittedConfigRevision(
               member.key as ConfigEntityKey,
               read.selected.document,
-              read.selected.removed
+              read.selected.removed,
+              {
+                revisionId: read.selected.revisionId,
+                documentDigest: read.selected.documentDigest,
+              }
             );
           }
         }
@@ -635,7 +643,10 @@ export async function hydrateRuntimeConfigFromS2Storage(
         { signal }
       );
       if (read.selected && !read.selected.removed && read.selected.document !== null) {
-        runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false);
+        runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false, {
+          revisionId: read.selected.revisionId,
+          documentDigest: read.selected.documentDigest,
+        });
         hydratedCount += 1;
       }
     }
