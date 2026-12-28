@@ -7,6 +7,8 @@ import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
 } from '../../policy/admitted-document.js';
+import { ensureInitialPolicyRevisionInTx } from '../../policy/policy-revision-kind.js';
+import { controlStoreFor } from '../control-store.js';
 import { shutdownCoreStorageClient } from '../core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
 import { applyNativeScopeMigrations } from '../migrate.js';
@@ -31,6 +33,24 @@ function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Data
   // Each test arranges only the rows that it needs.
   sqlite.pragma('foreign_keys = OFF');
   return sqlite;
+}
+
+/** Initializes both scopes after the Users exist. Keep the fixture's arrangement handles separate. */
+export function initializeFixturePolicy(fixture: StorageFixture): void {
+  const core = new Database(fixture.core.name, { fileMustExist: true });
+  try {
+    controlStoreFor(core).write((tx) => ensureInitialPolicyRevisionInTx(tx, { kind: 'server' }));
+  } finally {
+    core.close();
+  }
+  const workspace = new Database(fixture.workspace.name, { fileMustExist: true });
+  try {
+    controlStoreFor(workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
+    );
+  } finally {
+    workspace.close();
+  }
 }
 
 /** Gives one person the database that holds what only they read, such as their read receipts. */

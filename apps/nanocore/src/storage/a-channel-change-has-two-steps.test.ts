@@ -12,8 +12,16 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { admitPolicy, restrictionOf } from '../test-support/conversation-policy.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
+import { CORE_CALLER } from './storage-caller.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
+import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 /** What the extension answers between the two steps of a change. The public path cannot arrange it. */
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -32,6 +40,7 @@ beforeEach(() => {
   fixture = createStorageFixture([OWNER, MEMBER]);
   const user = fixture.core.prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)');
   for (const id of [OWNER, MEMBER]) user.run(id, 'Person', `${id}@example.test`);
+  initializeFixturePolicy(fixture);
 });
 afterEach(() => fixture.close());
 
@@ -125,8 +134,16 @@ function setup(shared: Partial<Connection> = {}) {
   }
   /** An administrator takes the right to configure from the member, who stays in the Workspace. */
   async function withdraw() {
+    const { dataRoot } = fixture;
+    seedRestoreActor(dataRoot, { kind: 'user', userId: OWNER, isDeploymentAdministrator: true });
+    await ensurePersonalWorkspace(dataRoot, OWNER);
+    const initial = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
     const rule = restrictionOf(MEMBER, ['workspace.configure']);
-    compiledServerPolicy = compileServerPolicy(await admitPolicy(fixture.dataRoot, OWNER, [rule]));
+    const document = await admitPolicy(dataRoot, OWNER, [rule]);
+    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+    expect(active.headRevisionId).not.toBe(initial.headRevisionId);
+    expect(active.document).toEqual(document);
+    compiledServerPolicy = compileServerPolicy(document);
   }
   return {
     ...{ manage, commit, module, invoke, during, withdraw },
@@ -351,8 +368,19 @@ it('answers a list with the rights that hold after everything was read', async (
   const before = await invoke('channel.list', {}, as);
   expect(before.connections).toMatchObject([{ canManage: true, account: 'account' }]);
   expect(before.connectionOwners).toContainEqual({ kind: 'workspace', id: workspaceId });
-  during('list', withdraw);
+  let withdrew = false;
+  during('list', async () => {
+    if (withdrew) return;
+    withdrew = true;
+    await withdraw();
+  });
   const after = await invoke('channel.list', {}, as);
+  expect(withdrew).toBe(true);
+  const active = await readActiveServerPolicyOffMain(fixture.dataRoot, CORE_CALLER);
+  expect(active.headRevisionId).not.toBeNull();
+  expect(active.document?.statements).toMatchObject([
+    restrictionOf(MEMBER, ['workspace.configure']),
+  ]);
   expect(after.connections).toMatchObject([
     { canManage: false, account: null, problem: null, lastRequestAt: null },
   ]);

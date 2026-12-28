@@ -17,7 +17,11 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 const COMMIT = 'a'.repeat(40);
 const TARGET_DIGEST = `sha256:${'b'.repeat(64)}`;
@@ -378,6 +382,7 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
         `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
       )
       .run(adminId, `${adminId}@example.test`);
+    initializeFixturePolicy(fixture);
 
     // Missing in-flight counter fails closed (never defaults to 0).
     await expect(observeAppUpdatePreflight({ dataRoot: fixture.dataRoot })).rejects.toMatchObject({
