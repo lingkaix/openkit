@@ -214,7 +214,8 @@ export function requireApprovableGoalRequest(
     const selection = completionSelection(
       tx,
       row.goal,
-      goalContentRoot(dataRoot, row.goal.workspaceId)
+      goalContentRoot(dataRoot, row.goal.workspaceId),
+      reader
     );
     if (
       selection.selectionDigest !== intent.selectionDigest ||

@@ -1,13 +1,19 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { Item } from '@openkit/protocol';
+import type { Item, Thread } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { GoalCard as CardView } from '@openkit/protocol/retained';
-import { listThreadTurnRows, listTurnItems, readTurnRow } from '../history/history-records.js';
+import {
+  listThreadTurnRows,
+  listTurnItems,
+  readThreadRow,
+  readTurnRow,
+} from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
 import type { GoalFact } from '../storage/lifecycle-bindings-agents.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   type GoalAttempt,
   type GoalCard,
@@ -16,7 +22,12 @@ import {
   readCards,
   readTaskLinks,
 } from './goal-cards.js';
-import { artifactVersionInfo, type GoalUpstreamInput, readGoalItemFile } from './goal-evidence.js';
+import {
+  artifactVersionInfo,
+  type GoalUpstreamInput,
+  isAcceptedDeliveryAvailableInTx,
+  readGoalItemFile,
+} from './goal-evidence.js';
 import { returnAllowance } from './goal-retained-v1.js';
 
 type EntryItem = Extract<Item, { type: 'status' }>;
@@ -130,7 +141,8 @@ export function goalResults(
   cards = readCards(tx, goal.goalId),
   links = readTaskLinks(tx, goal.goalId),
   _ignoredVisibleLinks?: readonly GoalTaskLink[],
-  contentRoot: string | null = null
+  contentRoot: string | null = null,
+  availability?: { readonly goalThread: Thread; readonly caller: StorageCaller } | undefined
 ) {
   const byId = new Map(cards.map((card) => [card.cardId, card]));
   const attempts = new Map<string, { link: GoalTaskLink; attempt: GoalAttempt }>();
@@ -243,7 +255,21 @@ export function goalResults(
     const card = byId.get(cardId);
     if (!card || isCardClosed(card)) return null;
     const result = current(card);
-    if (!result || verdicts.get(result.itemId)?.outcome !== 'accept') return null;
+    const verdict = result && verdicts.get(result.itemId);
+    if (!result || verdict?.outcome !== 'accept') return null;
+    if (
+      availability &&
+      !isAcceptedDeliveryAvailableInTx(
+        tx,
+        goal.workspaceId,
+        availability.goalThread,
+        availability.caller,
+        result,
+        verdict
+      )
+    ) {
+      return null;
+    }
     accepted.set(cardId, result);
     return result;
   }
@@ -334,10 +360,22 @@ export function goalResults(
 export function completionSelection(
   tx: StorageReadTx,
   goal: GoalFact,
-  contentRoot: string | null = null
+  contentRoot: string | null = null,
+  caller?: StorageCaller | undefined
 ) {
   const cards = readCards(tx, goal.goalId);
-  const results = goalResults(tx, goal, cards, undefined, undefined, contentRoot);
+  const goalThread = caller
+    ? readThreadRow(tx, { kind: 'workspace', workspaceId: goal.workspaceId }, goal.threadId)?.thread
+    : undefined;
+  const results = goalResults(
+    tx,
+    goal,
+    cards,
+    undefined,
+    undefined,
+    contentRoot,
+    caller && goalThread ? { goalThread, caller } : undefined
+  );
   const acceptedCards = [];
   const unresolvedWork = [];
   const selection = [];
@@ -353,7 +391,11 @@ export function completionSelection(
       requirementRevision,
       attempt: latest?.turnId ?? null,
       delivery: result?.digest ?? null,
-      verdict: verdict?.outcome ?? null,
+      verdict: accepted
+        ? 'accept'
+        : verdict?.outcome === 'accept'
+          ? null
+          : (verdict?.outcome ?? null),
     });
     if (accepted) {
       acceptedCards.push({

@@ -530,15 +530,28 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
       requireTaskGrant(tx, row, cardId, agentId, nowMs);
       const cardRow = readCard(tx, goalId, cardId);
       const card = cardRow.record;
-      assertDispatchAllowedByBoard(tx, row, card, nowMs, { role, contentRoot });
+      assertDispatchAllowedByBoard(tx, row, card, nowMs, {
+        role,
+        contentRoot,
+        caller: input.caller,
+      });
       if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const owner = ownerOf(input);
       const writer = { tx, now, owner, contentRoot, requestId, generation };
       const { threadId, turnId } = idsOf(input);
       const cards = readCards(tx, goalId);
       const allCardsById = new Map(cards.map((item) => [item.cardId, item]));
+      const goalThread = readThreadRow(tx, owner, goal.threadId)?.thread;
       const links = readTaskLinks(tx, goalId);
-      const results = goalResults(tx, goal, cards, links, links, contentRoot);
+      const results = goalResults(
+        tx,
+        goal,
+        cards,
+        links,
+        links,
+        contentRoot,
+        goalThread ? { goalThread, caller: input.caller } : undefined
+      );
       const candidate = results.current(card);
       if (
         role === 'reviewer'

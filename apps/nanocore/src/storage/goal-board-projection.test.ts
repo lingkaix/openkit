@@ -11,6 +11,7 @@ import {
   projectGoalGateForReader,
   readProjectedGoal,
   readProjectedGoalGraph,
+  readProjectedGoalTaskContext,
 } from '../goals/index.js';
 import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
 import { readThreadTimeline } from '../history/thread-timeline.js';
@@ -140,7 +141,8 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
     const dispatch = async (
       card: { cardId: string; revision: number },
       taskThreadId: string | null = null,
-      caller: UserStorageCaller = ownerCaller
+      caller: UserStorageCaller = ownerCaller,
+      opts: { readonly role?: 'worker' | 'reviewer'; readonly deliveryItemId?: string | null } = {}
     ) => {
       const { value: coordTurnId } = await client.write(target, goalWakeOperations.ops.wake, {
         owner,
@@ -178,8 +180,8 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
           contentRoot,
           name: `Task ${card.cardId}`,
           hasRoom: true,
-          role: 'worker',
-          deliveryItemId: null,
+          role: opts.role ?? 'worker',
+          deliveryItemId: opts.deliveryItemId ?? null,
           cadenceTickAt: null,
           facts: {
             text,
@@ -807,5 +809,196 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
     expect(JSON.stringify(decodedDirect)).not.toContain('legacy-page-ref');
     expect(JSON.stringify(decodedDirect)).not.toContain('designatedKnowledgePages');
     expect(goalId).toBeTruthy();
+  });
+
+  it('A-WRK-37: narrowing only the Reviewer verdict Thread blocks dependent dispatch, withholds dependency in Worker context, and excludes the card from fresh completion selection', async () => {
+    const { dataRoot, workspaceId } = fixture;
+    const {
+      client,
+      target,
+      owner,
+      contentRoot,
+      ownerCaller,
+      ownerActor,
+      address,
+      goalId,
+      cardA,
+      cardB,
+      dispatch,
+    } = await setupGoalWithCards();
+
+    // Add Card C also depending on Card A so Card B tests already-started Worker context and Card C tests fresh dispatch.
+    const { value: withC } = await client.write(target, goalOperations.ops['goal.card.create'], {
+      ...address,
+      caller: ownerCaller,
+      actor: ownerActor,
+      operation: 'goal.card.create',
+      requestId: randomUUID(),
+      description: 'Card C',
+      disposition: 'selected',
+      dependsOn: [cardA.cardId],
+    });
+    const cardC = withC.cards.find(
+      (card) => card.cardId !== cardA.cardId && card.cardId !== cardB.cardId
+    )!;
+
+    // 1. Card A produces a text-only delivery on open Worker Task W (no artifacts).
+    const taskW = await dispatch(cardA);
+    const coreHistory = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+    const deliveryW: Item = {
+      id: allocateEntityId('it'),
+      owner,
+      threadId: taskW.threadId,
+      turnId: taskW.turnId,
+      createdAt: new Date().toISOString(),
+      completedAt: new Date().toISOString(),
+      type: 'assistant-message',
+      status: 'completed',
+      text: 'Open text-only sounding from Worker W.',
+    };
+    await recordTurn(coreHistory, taskW.turnId, { start: true, items: [deliveryW] });
+    await endTurn(coreHistory, taskW.turnId, { outcome: 'completed' });
+    const deliveryDigest = `sha256:${sha256CanonicalJson(deliveryW)}`;
+
+    // 2. Reviewer Task R accepts deliveryW inside Reviewer Task R's own Thread.
+    const taskR = await dispatch(cardA, null, ownerCaller, {
+      role: 'reviewer',
+      deliveryItemId: deliveryW.id,
+    });
+    await recordTurn(coreHistory, taskR.turnId, { start: true, items: [] });
+    await client.write(target, goalOperations.ops['goal.entry.add'], {
+      ...address,
+      caller: ownerCaller,
+      actor: ownerActor,
+      operation: 'goal.entry.add',
+      requestId: randomUUID(),
+      contentRoot,
+      targetThreadId: taskR.threadId,
+      entry: {
+        goalId,
+        kind: 'review',
+        cardId: cardA.cardId,
+        cardRevision: cardA.revision,
+        category: null,
+        deliveryItemId: deliveryW.id,
+        deliveryDigest,
+        outcome: 'accept',
+        body: 'Reviewer R accepted open text delivery.',
+      },
+    });
+    await endTurn(coreHistory, taskR.turnId, { outcome: 'completed' });
+
+    // Start Card B while Reviewer Task R is still open.
+    const taskB = await dispatch(cardB);
+
+    // 3. Narrow ONLY Reviewer Task R; keep Worker Task W completely open.
+    const ownerAfterNarrowR = userCaller(OWNER_ID, false, {
+      restrictedThreadIds: [taskR.threadId],
+    });
+    const memberAfterNarrowR = userCaller(MEMBER_ID, false, {
+      hiddenThreadIds: [taskR.threadId],
+    });
+
+    // Board agrees uniformly: A has no available accepted delivery and C is blocked waiting on A.
+    const ownerBoard = await readProjectedGoal(dataRoot, address, {
+      caller: ownerAfterNarrowR,
+      toModel: false,
+    });
+    const memberBoard = await readProjectedGoal(dataRoot, address, {
+      caller: memberAfterNarrowR,
+      toModel: false,
+    });
+    expect(memberBoard).toEqual(ownerBoard);
+    expect(ownerBoard.cards.find((c) => c.cardId === cardA.cardId)?.acceptedDelivery).toBeNull();
+    expect(ownerBoard.board?.cardStates[cardC.cardId]?.blockedReasons).toContain(
+      `waiting_dependency:${cardA.cardId}`
+    );
+
+    // Bump changeRevision so Coordinator wakes cleanly for dispatch(cardC), then assert dispatch MUST refuse.
+    await client.write(target, goalOperations.ops['goal.entry.add'], {
+      ...address,
+      caller: ownerAfterNarrowR,
+      actor: ownerActor,
+      operation: 'goal.entry.add',
+      requestId: randomUUID(),
+      contentRoot,
+      entry: {
+        goalId,
+        kind: 'note',
+        cardId: cardC.cardId,
+        cardRevision: cardC.revision,
+        body: 'Check whether Card C may start.',
+      },
+    });
+    await expect(dispatch(cardC, null, ownerAfterNarrowR)).rejects.toMatchObject({
+      code: 'goal_task_not_allowed',
+    });
+
+    // Worker Task context for already-started Card B MUST project A's dependency as unavailable.
+    const taskBContext = await readProjectedGoalTaskContext(
+      dataRoot,
+      { workspaceId, threadId: taskB.threadId, turnId: taskB.turnId },
+      { caller: ownerAfterNarrowR }
+    );
+    expect(taskBContext).not.toBeNull();
+    expect(taskBContext!.upstreamInputs).toEqual([
+      expect.objectContaining({ kind: 'unavailable', sourceKind: 'item', readable: false }),
+    ]);
+    expect(JSON.stringify(taskBContext)).not.toContain('Open text-only sounding from Worker W.');
+
+    // Fresh completion selection MUST exclude Card A from acceptedCards and name it in unresolvedWork.
+    await client.write(target, goalOperations.ops['goal.entry.add'], {
+      ...address,
+      caller: ownerAfterNarrowR,
+      actor: ownerActor,
+      operation: 'goal.entry.add',
+      requestId: randomUUID(),
+      contentRoot,
+      entry: {
+        goalId,
+        kind: 'note',
+        cardId: null,
+        cardRevision: null,
+        body: 'Wake Coordinator for fresh completion check.',
+      },
+    });
+    const { value: coordTurnId } = await client.write(target, goalWakeOperations.ops.wake, {
+      owner,
+      caller: CORE_CALLER,
+      goalId,
+      contentRoot,
+      captureCoverage: { scope: 'server', value: 'off' },
+    });
+    expect(coordTurnId).toBeTruthy();
+    try {
+      const compReply = await client.write(target, goalOperations.ops['goal.completion.accept'], {
+        ...address,
+        caller: ownerAfterNarrowR,
+        actor: ownerActor,
+        coordinatorTurnId: coordTurnId!,
+        operation: 'goal.completion.accept',
+        requestId: randomUUID(),
+        contentRoot,
+        candidate: {
+          intentRevision: 0,
+          intent: 'Coordinate shared Workspace work',
+          evidence: [],
+          unresolvedWork: [],
+          summary: 'Fresh completion check after R narrowed',
+        },
+      });
+      const compReq = compReply.value.requests.find(
+        (req) => req.state === 'pending' && req.operation === 'goal.completion.accept'
+      );
+      expect(compReq).toBeDefined();
+      const cand = compReq!.exactIntent.candidate as {
+        acceptedCards: unknown[];
+        unresolvedWork: string[];
+      };
+      expect(cand.acceptedCards).toEqual([]);
+      expect(cand.unresolvedWork.some((line) => line.includes(cardA.cardId))).toBe(true);
+    } finally {
+      await endTurn(coreHistory, coordTurnId!, { outcome: 'completed' });
+    }
   });
 });

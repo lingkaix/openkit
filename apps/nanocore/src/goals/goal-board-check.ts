@@ -20,6 +20,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { GoalRow } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import {
   type GoalCard,
   type GoalTaskLink,
@@ -766,7 +767,11 @@ export function assertDispatchAllowedByBoard(
   row: GoalRow,
   card: GoalCard,
   nowMs: number,
-  options: { readonly role: 'worker' | 'reviewer'; readonly contentRoot?: string }
+  options: {
+    readonly role: 'worker' | 'reviewer';
+    readonly contentRoot?: string;
+    readonly caller?: StorageCaller | undefined;
+  }
 ): void {
   const { goal } = row;
   if (goal.paused !== null) {
@@ -811,8 +816,18 @@ export function assertDispatchAllowedByBoard(
       stage: 'execute',
     });
   }
+  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
+  const goalThread = options.caller ? readThreadRow(tx, owner, goal.threadId)?.thread : undefined;
   const links = readTaskLinks(tx, goal.goalId);
-  const results = goalResults(tx, goal, cards, links, links, options.contentRoot);
+  const results = goalResults(
+    tx,
+    goal,
+    cards,
+    links,
+    links,
+    options.contentRoot,
+    options.caller && goalThread ? { goalThread, caller: options.caller } : undefined
+  );
   if (results.cannotReadResult(card))
     throw new StorageOperationRefusalError('goal_evidence_unavailable');
   for (const depId of card.dependsOn) {
@@ -825,7 +840,6 @@ export function assertDispatchAllowedByBoard(
     }
   }
 
-  const owner = { kind: 'workspace' as const, workspaceId: goal.workspaceId };
   const activeCardIds = new Set<string>();
   let activeTaskCount = 0;
   for (const link of links) {

@@ -94,7 +94,12 @@ export function proposeCompletion(ctx: StorageWriteContext, row: GoalRow, input:
   if (!matchesGoal(row, input.candidate))
     throw new StorageOperationRefusalError('revision_conflict');
   requireDisclosure(row, input.candidate);
-  const selection = completionSelection(tx, goal, goalContentRoot(ctx.dataRoot, workspaceId));
+  const selection = completionSelection(
+    tx,
+    goal,
+    goalContentRoot(ctx.dataRoot, workspaceId),
+    input.caller
+  );
   const candidate = StoredGoalCompletionCandidateV1Schema.parse({
     ...input.candidate,
     acceptedCards: selection.acceptedCards,

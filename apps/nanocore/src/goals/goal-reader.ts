@@ -18,7 +18,6 @@ import {
   GoalViewSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { artifactOriginThread } from '../history/artifact-version-records.js';
 import { SELECT_GATE_COLUMNS, selectGateRow } from '../history/gate-records.js';
 import { listTurnRows, readItemDigest, readThreadRow } from '../history/history-records.js';
 import {
@@ -61,6 +60,7 @@ import { resolveDelegationResourceInTx } from './goal-delegation.js';
 import {
   goalContentRoot,
   goalEvidenceStatusInTx,
+  isAcceptedDeliveryAvailableInTx,
   isThreadAvailableOnGoalInTx,
   isThreadOpenToWholeWorkspaceInTx,
   verifyUpstreamInputInTx,
@@ -230,12 +230,7 @@ function makeGoalAvailability(
     if (
       !result ||
       !verdict ||
-      !isThreadAvailable(result.threadId) ||
-      !isThreadAvailable(verdict.threadId) ||
-      result.resultRefs.some((ref) => {
-        const origin = artifactOriginThread(tx, ref.artifactId);
-        return typeof origin === 'string' && !isThreadAvailable(origin);
-      })
+      !isAcceptedDeliveryAvailableInTx(tx, workspaceId, goalThread, caller, result, verdict)
     ) {
       return null;
     }
@@ -1022,7 +1017,26 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
         availableOwnThreads,
         { line: card.line, cardId: card.cardId }
       );
+      const unavailableDepDeliveryIds = new Set(
+        link.dependencies
+          .filter((dep) => availability.acceptedDeliveryOf(dep.cardId) === null)
+          .map((dep) => dep.deliveryItemId)
+      );
       const upstreamInputs: GoalTaskContextPin[] = results.inputs(card, link).map((pin) => {
+        if (
+          (pin.kind === 'item' && unavailableDepDeliveryIds.has(pin.itemId)) ||
+          (pin.kind === 'artifact' &&
+            pin.sourceDeliveryItemId !== null &&
+            unavailableDepDeliveryIds.has(pin.sourceDeliveryItemId))
+        ) {
+          return {
+            kind: 'unavailable',
+            sourceKind: pin.kind,
+            readable: false,
+            exists: false,
+            digestMatches: false,
+          };
+        }
         const v = verifyUpstreamInputInTx(tx, input.workspaceId, pin, input.caller, {
           contentRoot,
           cardsById: allCardsById,
@@ -1207,19 +1221,22 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
       const gate = selectGateRow(ctx.tx, input.pendingRequestId);
       const intent = gate && gate.workspace_id === input.workspaceId ? goalIntentOf(gate) : null;
       if (!gate || !intent) throw new StorageOperationRefusalError('not_found');
-      const row = requireApprovableGoalRequest(ctx.tx, gate, intent, input.caller, ctx.dataRoot);
-      const goalThread = readThreadRow(
-        ctx.tx,
-        { kind: 'workspace', workspaceId: input.workspaceId },
-        row.goal.threadId
-      )?.thread;
-      if (!goalThread || !mayReadThreadRecord(goalThread, input.caller)) {
+      const loaded = readGoal(ctx.tx, { workspaceId: input.workspaceId, goalId: intent.goalId });
+      const goalThread =
+        loaded && loaded.goal.threadId === gate.thread_id
+          ? readThreadRow(
+              ctx.tx,
+              { kind: 'workspace', workspaceId: input.workspaceId },
+              loaded.goal.threadId
+            )?.thread
+          : undefined;
+      if (!loaded || !goalThread || !mayReadThreadRecord(goalThread, input.caller)) {
         throw new StorageOperationRefusalError('not_found');
       }
       if (
         projectGateIntentForRow(
           ctx,
-          row,
+          loaded,
           goalThread,
           gate,
           input.caller,
@@ -1232,6 +1249,7 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
           stage: 'read',
         });
       }
+      requireApprovableGoalRequest(ctx.tx, gate, intent, input.caller, ctx.dataRoot);
       return null;
     }
   ),

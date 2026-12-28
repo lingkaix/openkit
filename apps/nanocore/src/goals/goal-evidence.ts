@@ -112,6 +112,37 @@ export function isThreadAvailableOnGoalInTx(
   );
 }
 
+/**
+ * Single deciding predicate (`A-POL-53`, `A-WRK-37`) for whether an accepted card delivery is
+ * currently available on a Goal: the delivery Thread, the accepting review verdict Thread, and
+ * every result Artifact's origin Thread must all be available on the Goal.
+ */
+export function isAcceptedDeliveryAvailableInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  goalThread: Thread | null | undefined,
+  caller: StorageCaller,
+  result: {
+    readonly threadId: string;
+    readonly resultRefs: readonly { readonly artifactId: string }[];
+  },
+  verdict: { readonly threadId: string } | undefined
+): boolean {
+  if (!verdict) return false;
+  if (!isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, result.threadId, caller))
+    return false;
+  if (!isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, verdict.threadId, caller))
+    return false;
+  return result.resultRefs.every((ref) => {
+    const origin = artifactOriginThread(tx, ref.artifactId);
+    return (
+      origin === null ||
+      (typeof origin === 'string' &&
+        isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, origin, caller))
+    );
+  });
+}
+
 /** Full-facts status of one Goal completion evidence record. */
 export type GoalEvidenceStatus =
   | { readonly status: 'available'; readonly digest: string }
