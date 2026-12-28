@@ -17,6 +17,7 @@ export * from './cascade.js';
 export { CATALOG_OPERATION_DEFINITIONS } from './catalog-operations.js';
 export { CHANNEL_MANAGEMENT_OPERATIONS } from './channel-management.js';
 export * from './chat-mode.js';
+export * from './config-operations.js';
 export * from './dashboard.js';
 export * from './data-root-admin-operations.js';
 export * from './diagnostics.js';

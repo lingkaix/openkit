@@ -34,10 +34,18 @@ export interface CoreListenerSnapshot {
   readonly nanoHost: CoreListenerEndpointSnapshot | null;
 }
 
+/** Listener-only same-path TLS renewal outcome (S2 §4.6 / `runtime.tls-renew`). */
+export interface ListenerTlsRenewalOutcome {
+  readonly status: 'unchanged' | 'renewed' | 'restart_required';
+  readonly certificateNotAfter: string | null;
+}
+
 /** The two listeners of Core: one for people and tools, one for NanoHosts. */
 export interface CoreListeners {
   /** Finds and installs a renewed certificate. A listener without TLS has no such check. */
   readonly checkTlsChange?: NativeTlsReloadCheck | undefined;
+  /** Performs listener-only same-path TLS renewal without touching SQLite configuration revisions. */
+  readonly renewTls: () => Promise<ListenerTlsRenewalOutcome>;
   /** Expiry of the certificate that a secure NanoHost listener presents. */
   readonly nanoHostCertificateNotAfter: () => string | null;
   /** Current live binding and TLS certificate expiry of Core's listeners. */
@@ -118,6 +126,32 @@ export async function prepareListeners(
 
   return {
     checkTlsChange,
+    renewTls: async () => {
+      if (!checkTlsChange) {
+        return {
+          status: 'unchanged',
+          certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+        };
+      }
+      const change = await checkTlsChange();
+      if (change === false) {
+        return {
+          status: 'unchanged',
+          certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+        };
+      }
+      if (change === true) {
+        return {
+          status: 'restart_required',
+          certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+        };
+      }
+      change();
+      return {
+        status: 'renewed',
+        certificateNotAfter: appNotAfter ?? nanoHostNotAfter,
+      };
+    },
     nanoHostCertificateNotAfter: () => nanoHostNotAfter,
     snapshot: () => ({
       app: {
