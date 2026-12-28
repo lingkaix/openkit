@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import {
   type CatalogTargetKind,
@@ -25,6 +26,7 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   ACTION_RECEIPT_RESULT_MAX_BYTES,
   type ActionReceiptExtension,
+  findActionReceiptOffMain,
   finishCapabilityCallOffMain,
   mcpToolContactUsage,
   startCapabilityCallOffMain,
@@ -1487,9 +1489,48 @@ export async function executeConnectorActionWrite(
     );
   }
 
+  // The registered write refuses a losing success. Independently verify what was
+  // stored for this request before reporting the outcome or releasing the reply.
+  const finish = async (
+    status: 'succeeded' | 'failed' | 'unknown',
+    errorCode: string | null,
+    actionReceipt?: ActionReceiptExtension
+  ) => {
+    const recovery = (cause?: unknown) =>
+      new OperationError(
+        'recovery_required',
+        'The connector write outcome could not be confirmed. Inspect the external system before making a new request.',
+        409,
+        { details: { capabilityCallId: started.id }, cause }
+      );
+    const now = new Date().toISOString();
+    try {
+      await finishCapabilityCallOffMain(owner, {
+        callId: started.id,
+        status,
+        errorCode,
+        ...(actionReceipt
+          ? { actionReceipt, usage: { call: started, ...mcpToolContactUsage(now) } }
+          : {}),
+        now,
+      });
+      const stored = await findActionReceiptOffMain(owner, input.requestId);
+      if (
+        stored?.callId === started.id &&
+        stored.status === status &&
+        stored.errorCode === errorCode &&
+        isDeepStrictEqual(stored.receipt, actionReceipt ?? baseReceipt)
+      )
+        return;
+    } catch (error) {
+      throw recovery(error);
+    }
+    throw recovery();
+  };
+
   const inFlightKey = JSON.stringify([input.workspaceId, input.requestId]);
   activeWriteKeys.add(inFlightKey);
-  let recorded = false;
+  let finishing = false;
   try {
     const exchangeFn = runtime.connectorExchange ?? globalThis.fetch;
     let exchangeEntered = false;
@@ -1515,22 +1556,15 @@ export async function executeConnectorActionWrite(
             resultOmitted: true,
             resultOmittedReason: 'result_too_large',
           };
-    const now = new Date().toISOString();
-    await finishCapabilityCallOffMain(owner, {
-      callId: started.id,
-      status: 'succeeded',
-      errorCode: null,
-      actionReceipt: finalReceipt,
-      usage: { call: started, ...mcpToolContactUsage(now) },
-      now,
-    });
-    recorded = true;
+    // A lost finish answer cannot authorize another finish.
+    finishing = true;
+    await finish('succeeded', null, finalReceipt);
     context.actionAudit?.onWriteRecorded?.();
     // Independent disclosure recheck after recording the completed write receipt (Withdrawal rule).
     await context.recheckAdmission?.();
     return { result: jsonResult, externallyInfluenced: true };
   } catch (error) {
-    if (recorded) throw error;
+    if (finishing) throw error;
     const isPreconditionFailed =
       error instanceof GeneralConnectorCallError && error.outcome === 'precondition_failed';
     const isDeniedBeforeContact =
@@ -1543,11 +1577,7 @@ export async function executeConnectorActionWrite(
       : isDeniedBeforeContact
         ? 'not_found'
         : 'outcome_unknown';
-    await finishCapabilityCallOffMain(owner, {
-      callId: started.id,
-      status: terminalStatus,
-      errorCode,
-    }).catch(() => undefined);
+    await finish(terminalStatus, errorCode);
     if (isPreconditionFailed) {
       throw new OperationError(
         'precondition_failed',
