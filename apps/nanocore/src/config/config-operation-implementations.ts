@@ -544,9 +544,7 @@ export async function hasPersistedS2ConfigHeadsInExistingDbs(
       { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
       { signal }
     );
-    // `supply.catalog` is SQLite-only across all roots (retired catalog.json) and never competes
-    // with legacy config/server.jsonc; any other persisted S2 config head proves active S2 config.
-    if (coreHeads.some((head) => head.kind !== 'supply.catalog')) return true;
+    if (coreHeads.length > 0) return true;
   } catch (error) {
     if (error instanceof ControlStoreWorkerError && error.code === 'owner-unsupported') {
       // Pre-S2 Core schema awaiting boot migrations cannot hold Core config_heads yet; still
@@ -576,7 +574,7 @@ export async function hasPersistedS2ConfigHeadsInExistingDbs(
         { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
         { signal }
       );
-      if (wsHeads.some((head) => head.kind !== 'supply.catalog')) return true;
+      if (wsHeads.length > 0) return true;
     }
   }
 
@@ -633,54 +631,7 @@ export async function hydrateRuntimeConfigFromS2Storage(
         409
       );
     }
-    if (!existsSync(coreDbPath(dataRoot))) {
-      return { hydratedCount: 0 };
-    }
-    // Even on an unconverted-legacy root, Supply catalogs live exclusively in SQLite
-    // `supply.catalog/default`; hydrate them off-Main without latching S2 config authority.
-    const legacyClient = getCoreStorageClient(dataRoot);
-    let supplyHydrated = 0;
-    const hydrateSupplyOnly = async (
-      target: StorageDbTarget<'core' | 'workspace'>,
-      scopeKind: 'server' | 'workspace',
-      ownerId: string
-    ) => {
-      const key: ConfigEntityKey = {
-        scopeKind,
-        ownerId,
-        kind: 'supply.catalog',
-        instanceId: 'default',
-      };
-      const read = await legacyClient.read(
-        target,
-        configStorageOperations.ops.readHeadOrRevision,
-        { key },
-        { signal }
-      );
-      if (read.selected && !read.selected.removed && read.selected.document !== null) {
-        runtimeConfig.publishCommittedConfigRevision(key, read.selected.document, false, {
-          revisionId: read.selected.revisionId,
-          documentDigest: read.selected.documentDigest,
-        });
-        supplyHydrated += 1;
-      }
-    };
-    await hydrateSupplyOnly(coreTarget(dataRoot), 'server', 'server');
-    const activeWorkspaces = await legacyClient.read(
-      coreTarget(dataRoot),
-      workspaceTargetOperations.ops.activeSelections,
-      {},
-      { signal }
-    );
-    for (const ws of activeWorkspaces) {
-      const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
-        access: 'read',
-        signal,
-      });
-      if (!existsSync(wsTarget.dbPath)) continue;
-      await hydrateSupplyOnly(wsTarget, 'workspace', ws.workspaceId);
-    }
-    return { hydratedCount: supplyHydrated };
+    return { hydratedCount: 0 };
   }
   if (!existsSync(coreDbPath(dataRoot))) {
     return { hydratedCount: 0 };
