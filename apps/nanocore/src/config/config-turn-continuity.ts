@@ -1,6 +1,11 @@
 import type { ConfigEntityKey } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
+import { OperationError } from '../operation-error-core.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import type { CommittedConfigRevisionRef } from './config-spine-contract.js';
 
 /** Effective Turn admission snapshot compared across consecutive Turns (ENG-SWITCH-GRANULARITY-1228, S2 §4.8). */
 export interface EffectiveTurnSetup {
@@ -241,4 +246,306 @@ export function buildTelemetryConfigCorrelationAttributes(args: {
     'openkit.agent.id': args.agentId,
     'openkit.logical_model.id': args.logicalModelId,
   };
+}
+
+/** Narrow projection target compatible with `RuntimeConfigManager` without coupling to runtime internals. */
+export interface PinnedConfigProjectionTarget {
+  publishCommittedConfigRevision(
+    key: ConfigEntityKey,
+    document: unknown | null,
+    removed: boolean,
+    meta?: { readonly revisionId: string; readonly documentDigest: string } | undefined
+  ): void;
+}
+
+/** One verified historical configuration revision read for a queued or resumed Turn (S2 §4.7). */
+export interface ResolvedPinnedConfigRevision {
+  readonly key: ConfigEntityKey;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly document: unknown;
+  readonly currentRevisionId: string;
+}
+
+/** Closed block reasons when a pinned Turn reference cannot be safely materialized at launch. */
+export type PinnedTurnConfigBlockCode =
+  | 'turn_config_ref_missing'
+  | 'turn_config_ref_removed'
+  | 'turn_config_ref_withdrawn'
+  | 'turn_config_ref_integrity_mismatch'
+  | 'turn_config_ref_scope_mismatch'
+  | 'turn_config_ref_unreadable';
+
+/** Result of resolving stored `turn_config_refs` for a queued or resumed Turn (S2 §4.7). */
+export type PinnedTurnConfigResolution =
+  | {
+      readonly kind: 'unpinned';
+      readonly refs: readonly [];
+    }
+  | {
+      readonly kind: 'resolved';
+      readonly refs: readonly CommittedConfigRevisionRef[];
+      readonly revisions: ReadonlyMap<string, ResolvedPinnedConfigRevision>;
+      /** Projects every verified pinned revision onto an isolated overlay snapshot manager. */
+      readonly applyTo: (target: PinnedConfigProjectionTarget) => void;
+    }
+  | {
+      readonly kind: 'blocked';
+      readonly code: PinnedTurnConfigBlockCode;
+      readonly message: string;
+      readonly ref: CommittedConfigRevisionRef;
+    };
+
+/** Narrow off-Main read port for resolving stored Turn configuration references. */
+export interface PinnedTurnConfigReader {
+  readTurnConfigRefs(
+    workspaceId: string,
+    turnId: string,
+    signal?: AbortSignal
+  ): Promise<readonly CommittedConfigRevisionRef[]>;
+  readConfigRevision(
+    key: ConfigEntityKey,
+    revisionId?: string,
+    signal?: AbortSignal
+  ): Promise<{
+    readonly currentRevisionId: string | null;
+    readonly selected: {
+      readonly revisionId: string;
+      readonly documentDigest: string;
+      readonly removed: boolean;
+      readonly document: unknown | null;
+    } | null;
+  }>;
+}
+
+function pinnedRefMapKey(key: ConfigEntityKey): string {
+  return `${key.scopeKind}:${key.ownerId}:${key.kind}:${key.instanceId}`;
+}
+
+function isTransientStorageReadFault(error: unknown): boolean {
+  if (error instanceof OperationError) {
+    return error.status >= 500;
+  }
+  if (typeof error === 'object' && error !== null && 'status' in error) {
+    const status = (error as { readonly status?: unknown }).status;
+    if (typeof status === 'number' && status >= 500) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves every stored `(key, revisionId, documentDigest)` reference for a queued or resumed
+ * Turn (S2 §4.7 lines 227–232). Never substitutes current settings for a missing, removed,
+ * withdrawn, or digest-mismatched required reference; rethrows transient >=500 read faults so the
+ * runner's bounded retry policy governs them.
+ */
+export async function resolvePinnedTurnConfigRevisions(input: {
+  readonly workspaceId: string;
+  readonly turnId: string;
+  readonly reader: PinnedTurnConfigReader;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<PinnedTurnConfigResolution> {
+  const storedRefs = await input.reader.readTurnConfigRefs(
+    input.workspaceId,
+    input.turnId,
+    input.signal
+  );
+  if (storedRefs.length === 0) {
+    return { kind: 'unpinned', refs: [] };
+  }
+
+  const dedupedRefs: CommittedConfigRevisionRef[] = [];
+  const seenByKey = new Map<string, CommittedConfigRevisionRef>();
+  for (const ref of storedRefs) {
+    const mapKey = pinnedRefMapKey(ref.key);
+    const prev = seenByKey.get(mapKey);
+    if (prev) {
+      if (prev.revisionId !== ref.revisionId || prev.documentDigest !== ref.documentDigest) {
+        return {
+          kind: 'blocked',
+          code: 'turn_config_ref_integrity_mismatch',
+          message: `Turn ${input.turnId} carries conflicting pinned configuration references for ${mapKey}.`,
+          ref,
+        };
+      }
+      continue;
+    }
+    if (ref.key.scopeKind === 'workspace' && ref.key.ownerId !== input.workspaceId) {
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_scope_mismatch',
+        message: `Turn ${input.turnId} pinned Workspace configuration ${mapKey} outside Workspace ${input.workspaceId}.`,
+        ref,
+      };
+    }
+    seenByKey.set(mapKey, ref);
+    dedupedRefs.push(ref);
+  }
+
+  const revisions = new Map<string, ResolvedPinnedConfigRevision>();
+  for (const ref of dedupedRefs) {
+    const mapKey = pinnedRefMapKey(ref.key);
+    let read: Awaited<ReturnType<PinnedTurnConfigReader['readConfigRevision']>>;
+    try {
+      read = await input.reader.readConfigRevision(ref.key, ref.revisionId, input.signal);
+    } catch (error) {
+      if (isTransientStorageReadFault(error)) throw error;
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_unreadable',
+        message: `Pinned configuration reference ${mapKey}@${ref.revisionId} could not be read.`,
+        ref,
+      };
+    }
+    if (!read.selected) {
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_missing',
+        message: `Pinned configuration revision ${mapKey}@${ref.revisionId} is missing.`,
+        ref,
+      };
+    }
+    if (
+      read.selected.revisionId !== ref.revisionId ||
+      read.selected.documentDigest !== ref.documentDigest
+    ) {
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_integrity_mismatch',
+        message: `Pinned configuration revision ${mapKey}@${ref.revisionId} failed revision or digest verification.`,
+        ref,
+      };
+    }
+    if (read.selected.removed || read.selected.document === null) {
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_removed',
+        message: `Pinned configuration revision ${mapKey}@${ref.revisionId} is removed and cannot launch.`,
+        ref,
+      };
+    }
+    if (read.currentRevisionId === null) {
+      return {
+        kind: 'blocked',
+        code: 'turn_config_ref_withdrawn',
+        message: `Configuration entity ${mapKey} has no active head and cannot launch Turn ${input.turnId}.`,
+        ref,
+      };
+    }
+    // Current safety/withdrawal check: if a pinned Agent or Provider has since been removed at
+    // head, block launch explicitly rather than running a withdrawn entity.
+    if (
+      read.currentRevisionId !== ref.revisionId &&
+      (ref.key.kind === 'agent' || ref.key.kind === 'provider')
+    ) {
+      let currentHead: Awaited<ReturnType<PinnedTurnConfigReader['readConfigRevision']>>;
+      try {
+        currentHead = await input.reader.readConfigRevision(ref.key, undefined, input.signal);
+      } catch (error) {
+        if (isTransientStorageReadFault(error)) throw error;
+        return {
+          kind: 'blocked',
+          code: 'turn_config_ref_unreadable',
+          message: `Current head for pinned ${mapKey} could not be verified before launch.`,
+          ref,
+        };
+      }
+      if (!currentHead.selected || currentHead.selected.removed) {
+        return {
+          kind: 'blocked',
+          code: 'turn_config_ref_withdrawn',
+          message: `Pinned ${ref.key.kind} "${ref.key.instanceId}" has been removed since Turn admission and cannot launch.`,
+          ref,
+        };
+      }
+    }
+
+    revisions.set(mapKey, {
+      key: ref.key,
+      revisionId: read.selected.revisionId,
+      documentDigest: read.selected.documentDigest,
+      document: read.selected.document,
+      currentRevisionId: read.currentRevisionId,
+    });
+  }
+
+  return {
+    kind: 'resolved',
+    refs: dedupedRefs,
+    revisions,
+    applyTo: (target: PinnedConfigProjectionTarget) => {
+      for (const entry of revisions.values()) {
+        target.publishCommittedConfigRevision(entry.key, entry.document, false, {
+          revisionId: entry.revisionId,
+          documentDigest: entry.documentDigest,
+        });
+      }
+    },
+  };
+}
+
+/**
+ * Creates the off-Main Storage Worker reader for resolving pinned Turn configuration references
+ * across Core, Workspace, and User SQLite databases.
+ */
+export function createOffMainPinnedTurnConfigReader(dataRoot: string): PinnedTurnConfigReader {
+  const client = getCoreStorageClient(dataRoot);
+  return {
+    readTurnConfigRefs: async (workspaceId, turnId, signal) => {
+      const wsTarget = await workspaceTarget(dataRoot, workspaceId, {
+        access: 'read',
+        signal,
+      });
+      return client.read(
+        wsTarget,
+        configStorageOperations.ops.readTurnConfigRefs,
+        { workspaceId, turnId },
+        { signal }
+      );
+    },
+    readConfigRevision: async (key, revisionId, signal) => {
+      const target =
+        key.scopeKind === 'server'
+          ? coreTarget(dataRoot)
+          : key.scopeKind === 'user'
+            ? userTarget(dataRoot, key.ownerId)
+            : await workspaceTarget(dataRoot, key.ownerId, { access: 'read', signal });
+      const read = await client.read(
+        target,
+        configStorageOperations.ops.readHeadOrRevision,
+        revisionId === undefined ? { key } : { key, revisionId },
+        { signal }
+      );
+      return {
+        currentRevisionId: read.currentRevisionId,
+        selected: read.selected
+          ? {
+              revisionId: read.selected.revisionId,
+              documentDigest: read.selected.documentDigest,
+              removed: read.selected.removed,
+              document: read.selected.document,
+            }
+          : null,
+      };
+    },
+  };
+}
+
+/**
+ * Off-Main S2 lookup interface for the shared runner (`worker-turn-runner.ts`) to resolve the
+ * exact pinned configuration revisions of a queued or resumed Turn by stored `(key, revisionId,
+ * documentDigest)` without silently substituting current settings (S2 §4.7).
+ */
+export async function readPinnedTurnConfigOffMain(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly turnId: string;
+  readonly signal?: AbortSignal | undefined;
+}): Promise<PinnedTurnConfigResolution> {
+  return resolvePinnedTurnConfigRevisions({
+    workspaceId: input.workspaceId,
+    turnId: input.turnId,
+    reader: createOffMainPinnedTurnConfigReader(input.dataRoot),
+    signal: input.signal,
+  });
 }
