@@ -12,6 +12,14 @@
       "types": "./dist/action-declaration.d.ts",
       "default": "./dist/action-declaration.js"
     },
+    "./config-bundle": {
+      "types": "./dist/config-bundle.d.ts",
+      "default": "./dist/config-bundle.js"
+    },
+    "./config-identity": {
+      "types": "./dist/config-identity.d.ts",
+      "default": "./dist/config-identity.js"
+    },
     "./mcp-credentials": {
       "types": "./dist/mcp-credentials.d.ts",
       "default": "./dist/mcp-credentials.js"

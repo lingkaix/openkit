@@ -694,10 +694,21 @@ export function createWorkspaceOperations(
         const caller = userCaller(actor, context);
         const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
         const relation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
+        const registered = resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId];
+        const pending = registered?.status === 'deleting';
         const target = await workspaceTarget(dataRoot, workspaceId, {
           access: 'read',
           signal: context.signal,
         });
+        if (
+          pending &&
+          (registered.deleteAfter !== 1 ||
+            registered.lifecycleState !== 'archived' ||
+            registered.generation !== target.generation ||
+            caller.userId !== actor.userId ||
+            (!relation.isOwner && !administratorEligible))
+        )
+          throw accessDenied();
         const projection = await getCoreStorageClient(dataRoot).read(
           target,
           workspaceStorageOperations.ops.productProjection,
@@ -706,9 +717,18 @@ export function createWorkspaceOperations(
             caller,
             projection: {
               workspaceId,
-              mode: 'read',
               lifecycleState: relation.lifecycleState,
-              viewer: buildViewerProjection(workspaceId, actor, administratorEligible, 'read'),
+              ...(pending
+                ? { mode: 'metadata' as const }
+                : {
+                    mode: 'read' as const,
+                    viewer: buildViewerProjection(
+                      workspaceId,
+                      actor,
+                      administratorEligible,
+                      'read'
+                    ),
+                  }),
             },
           },
           { signal: context.signal }
@@ -716,26 +736,45 @@ export function createWorkspaceOperations(
         if (projection.kind !== 'ready') {
           throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
         }
+        if (pending) {
+          // Deletion admission opens the status only. No Thread, Artifact or repository is visible.
+          const membership = await readWorkspaceMemberStatusOffMain(
+            dataRoot,
+            workspaceId,
+            actor.userId,
+            caller,
+            context.signal
+          );
+          if (relation.isOwner && membership?.status !== 'active') throw accessDenied();
+          const current = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+            kind: 'registry',
+            workspaceId,
+          });
+          if (
+            current.kind !== 'registry' ||
+            current.record?.status !== 'deleting' ||
+            current.record.lifecycleState !== 'archived' ||
+            !current.record.deleteAfter ||
+            current.record.ownerUserId !== registered.ownerUserId ||
+            current.record.registryRevision !== registered.revision ||
+            current.record.activeDbGeneration !== target.generation
+          )
+            throw accessDenied();
+          if (!context.recheckAdmission) throw accessDenied();
+          await context.recheckAdmission();
+          return WorkspaceReadResponseSchema.parse({
+            ...asItStands(projection.metadata),
+            counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: null },
+            deletionPending: true,
+            ownerUserId: relation.ownerUserId,
+            membershipStatus: membership?.status ?? null,
+            accessCause: relation.accessCause,
+          });
+        }
         const repositoryView = await repositorySupply.read(workspaceId, context);
         await context.recheckAdmission?.();
-        const finalRelation = readWorkspaceRelationFromSnapshot(actor, workspaceId, true);
+        const finalRelation = readWorkspaceRelationFromSnapshot(actor, workspaceId);
         if (relation.registryRevision !== finalRelation.registryRevision) throw accessDenied();
-        const pending =
-          resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId]?.deleteAfter === 1;
-        // Deleting Workspaces are excluded from the ordinary membership snapshots.
-        const membershipStatus = pending
-          ? ((
-              await readWorkspaceMemberStatusOffMain(
-                dataRoot,
-                workspaceId,
-                actor.userId,
-                caller,
-                context.signal
-              )
-            )?.status ?? null)
-          : finalRelation.membershipStatus;
-        if (pending && finalRelation.accessCause === 'membership' && membershipStatus !== 'active')
-          throw accessDenied();
         const workspaceRecord = WorkspaceRecordSchema.parse({
           ...asItStands(projection.metadata),
           counts: {
@@ -751,9 +790,8 @@ export function createWorkspaceOperations(
         });
         return WorkspaceReadResponseSchema.parse({
           ...workspaceRecord,
-          ...(pending ? { deletionPending: true } : {}),
           ownerUserId: finalRelation.ownerUserId,
-          membershipStatus,
+          membershipStatus: finalRelation.membershipStatus,
           accessCause: finalRelation.accessCause,
           ...(repositoryView ? { repositorySupply: repositoryView } : {}),
         });

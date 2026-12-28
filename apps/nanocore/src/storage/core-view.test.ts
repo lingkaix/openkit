@@ -346,7 +346,7 @@ it('refuses the declaration for any other database', () => {
         handler: () => null,
       },
     })
-  ).toThrow('Only a Workspace or a NanoHost operation reads Core');
+  ).toThrow('Only a Workspace, User, or NanoHost operation reads Core');
   expect(() =>
     defineOwnerStorageOperations('Execution', {
       workspace: {

@@ -1,6 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
@@ -12,7 +10,12 @@ import { createActionOperations } from '../generative-kernel/action-operations.j
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { arrangeActionRules } from '../test-support/conversation-policy.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
+import { admitPolicy } from '../test-support/conversation-policy.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
+import { controlStoreFor } from './control-store.js';
+import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 /**
@@ -65,6 +68,12 @@ beforeEach(() => {
        VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`
     )
     .run(adminTokenId, MEMBER, TIME);
+  controlStoreFor(fixture.core).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+  );
+  controlStoreFor(fixture.workspace).write((tx) =>
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
+  );
 });
 afterEach(() => fixture.close());
 
@@ -145,9 +154,13 @@ describe('a read of Actions during which the right to call them ends', () => {
   /** A member reads the Actions of a Workspace whose owner publishes Apps. `prohibit` ends only the right to call. */
   async function arrange() {
     const { workspaceId, dataRoot } = fixture;
-    const config = join(dataRoot, 'config', 'server.jsonc');
-    await mkdir(join(dataRoot, 'config'), { recursive: true });
-    await writeFile(config, '{}');
+    fixture.core
+      .prepare(
+        `INSERT INTO openkit_access_tokens
+         (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
+       VALUES (?, 'owner-hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`
+      )
+      .run(allocateEntityId('tok'), OWNER, TIME);
     const sessionIds = { [OWNER]: allocateEntityId('auth'), [MEMBER]: allocateEntityId('auth') };
     const now = Date.now();
     const session = fixture.core.prepare(
@@ -157,16 +170,40 @@ describe('a read of Actions during which the right to call them ends', () => {
     for (const [userId, sessionId] of Object.entries(sessionIds)) {
       session.run(sessionId, userId, randomUUID(), now + 86_400_000, now, now);
     }
-    // The rules are stored on a stopped Core, and it stops only when nobody else has its database open.
-    fixture.core.close();
-    await arrangeActionRules(dataRoot, OWNER, [
-      { workspaceId, userId: MEMBER, right: 'action.execute', effect: 'prohibit' },
-    ]);
-    const prohibited = JSON.parse(await readFile(config, 'utf8'));
-    let openKitConfig = {};
+    await ensurePersonalWorkspace(dataRoot, OWNER);
+    const initial = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+    expect(initial.document?.statements).toEqual([]);
+    const place = {
+      owner: { kind: 'workspace' as const, workspaceId },
+      kind: 'workspace' as const,
+      id: workspaceId,
+    };
+    // Publish only after the operation has admitted the reader.
+    const prohibit = async () => {
+      const document = await admitPolicy(
+        dataRoot,
+        OWNER,
+        [
+          {
+            id: 'action-rule-0',
+            effect: 'prohibit',
+            scope: {
+              subjects: [{ kind: 'human', id: MEMBER }],
+              actions: ['action.execute'],
+              resources: [{ kind: 'container', container: place }],
+            },
+            lifetime: { anchor: place },
+          },
+        ],
+        TIME
+      );
+      const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+      expect(active.headRevisionId).not.toBe(initial.headRevisionId);
+      expect(active.document).toEqual(document);
+    };
     const admissionOwner = {
       dataRoot,
-      runtimeConfig: { current: () => ({ openKitConfig, workspaceConfigs: [] }) as never },
+      runtimeConfig: { current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never },
       readers: {},
     };
     const invoke = createOperationEngine(
@@ -198,9 +235,7 @@ describe('a read of Actions during which the right to call them ends', () => {
           as(MEMBER)
         );
       },
-      prohibit: () => {
-        openKitConfig = prohibited;
-      },
+      prohibit,
       publishExternalMcp: async () => {
         const caller = {
           kind: 'user' as const,
@@ -314,8 +349,9 @@ describe('a read of Actions during which the right to call them ends', () => {
     // A-POL-23
     const { search, publish, prohibit } = await arrange();
     await publish('Published before.');
+    expect((await search()).map(({ purpose }) => purpose)).toEqual(['Published before.']);
     beforeApps.run = async () => {
-      if (right === 'ends') prohibit();
+      if (right === 'ends') await prohibit();
       await publish('Published meanwhile.');
     };
     const found = await search();
@@ -327,7 +363,7 @@ describe('a read of Actions during which the right to call them ends', () => {
     await publish('Published before.');
     const [known] = await search();
     expect(await describe(known!)).toMatchObject({ purpose: 'Published before.' });
-    beforeApps.run = async () => prohibit();
+    beforeApps.run = prohibit;
     await expect(describe(known!)).rejects.toMatchObject({ code: 'not_found' });
   });
 
@@ -341,7 +377,7 @@ describe('a read of Actions during which the right to call them ends', () => {
     );
 
     // Ending action.execute mid-read drops the external MCP write Action from search while keeping the read Action.
-    beforeCatalog.run = async () => prohibit();
+    beforeCatalog.run = prohibit;
     const afterProhibit = await search();
     expect(afterProhibit.map(({ purpose }) => purpose)).toEqual(['External read note.']);
   });
@@ -358,7 +394,7 @@ describe('a read of Actions during which the right to call them ends', () => {
       requiresApproval: true,
     });
 
-    beforeCatalog.run = async () => prohibit();
+    beforeCatalog.run = prohibit;
     await expect(describe(writeAction)).rejects.toMatchObject({ code: 'not_found' });
   });
 });

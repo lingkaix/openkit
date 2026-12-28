@@ -1,8 +1,11 @@
 import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { z } from 'zod';
-import { ClosedAuthorityExtensionEnvelopeSchema } from './boot.js';
-import { ConfigKindIdSchema, ConfigScopeKindSchema } from './config-kinds.js';
-import { ResourceDigestSchema } from './resource-catalog.js';
+import {
+  ClosedAuthorityExtensionEnvelopeSchema,
+  ConfigKindIdSchema,
+  ConfigScopeKindSchema,
+  ResourceDigestSchema,
+} from './config-identity.js';
 import { AuthoredConfigRequiredFeaturesSchema } from './schema-evolution.js';
 
 const CANONICAL_RELATIVE_PATH_PATTERN =

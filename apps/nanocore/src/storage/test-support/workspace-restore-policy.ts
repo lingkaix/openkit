@@ -26,6 +26,99 @@ import { applyNativeScopeMigrations } from '../migrate.js';
 import { EMPTY_CLOSED_THREADS } from '../storage-caller.js';
 import { seedRestoreActor } from './workspace-restore-actor.js';
 
+export function publishFixtureWorkspacePolicy(
+  ws: Database.Database,
+  workspaceId: string,
+  authorId: string,
+  document: PolicyDocumentV1
+) {
+  const scope = { kind: 'workspace' as const, workspaceId };
+  controlStoreFor(ws).write((tx) => {
+    const headId = readPolicyHeadIdInTx(tx, scope);
+    if (!headId) throw new Error('Expected initial Workspace Policy head.');
+    const contentDigest = policyDigest(document);
+    const revisionId = policyDigest({
+      scope,
+      predecessorRevisionId: headId,
+      contentDigest,
+      nonce: randomUUID(),
+    });
+    const auditEventId = allocateEntityId('aud');
+    const decisionId = allocateEntityId('pd');
+    const requestKey = randomUUID();
+    const nowDate = new Date();
+    const publishedAt = nowDate.toISOString();
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        auditEventId,
+        workspaceId,
+        category: 'approval',
+        action: 'policy.write',
+        actor: { kind: 'user', id: authorId },
+        resource: `policy:workspace:${workspaceId}`,
+        outcome: 'succeeded',
+        severity: 'info',
+        permissionDecisionId: decisionId,
+        summary: `Published workspace Policy revision (${contentDigest}).`,
+        occurredAt: nowDate,
+        now: nowDate,
+      })
+    );
+    recordProductPermissionDecisionInTx(tx, {
+      ownerScope: 'workspace',
+      workspaceId,
+      decision: {
+        decisionId,
+        action: 'workspace.configure',
+        result: 'allow',
+        reasonCode: 'granted',
+        policyEngineVersion: 'nanocore-policy:v1',
+        policySnapshotId: headId,
+        subjectSummary: { principal: { kind: 'human', id: authorId } },
+        resourceSummary: { kind: 'policy', scope, policyRevision: contentDigest },
+        contextSummary: { operation: 'policy.write', requestKey },
+        enforcementPoint: 'policy.write@decide',
+        auditEventId,
+        now: publishedAt,
+      },
+    });
+    writePublishedPolicyRevisionInTx(tx, scope, headId, {
+      scope,
+      revisionId,
+      predecessorRevisionId: headId,
+      origin: 'publication',
+      contentDigest,
+      documentSchemaVersion: 1,
+      requiredFormatVersion: 1,
+      document,
+      initial: null,
+      publication: {
+        proposer: { kind: 'human', id: authorId },
+        rationale: 'Publish scoped Workspace Policy revision for restore contract test.',
+        decisionId,
+        decidingActor: { kind: 'user', id: authorId },
+        requestKey,
+        originalInputHash: contentDigest,
+        targetGenerationDigest: headId,
+        candidate: null,
+        approvalRequestId: null,
+        rollbackSourceRevisionId: null,
+      },
+      auditEventId,
+      publishedAt,
+      extensions: null,
+    });
+    const selected = readPolicyHeadIdInTx(tx, scope);
+    if (selected !== revisionId)
+      throw new Error('The published Workspace Policy was not selected.');
+    const verified = readPolicyRevisionInTx(tx, scope, selected);
+    if (!verified || verified.contentDigest !== contentDigest) {
+      throw new Error('Published Workspace Policy revision failed readback verification.');
+    }
+  });
+}
+
 export function managedBoundaryDocument(
   workspaceId: string,
   authorId: string,
@@ -145,90 +238,9 @@ export async function createScopedPolicyRestoreFixture(roots: string[]) {
 
   const publishWorkspacePolicy = async (document: PolicyDocumentV1) => {
     await shutdownAllCoreStorageClients({ drain: true });
-    const scope = { kind: 'workspace' as const, workspaceId };
     const ws = new Database(liveDbPath(1));
     try {
-      controlStoreFor(ws).write((tx) => {
-        const headId = readPolicyHeadIdInTx(tx, scope);
-        if (!headId) throw new Error('Expected initial Workspace Policy head.');
-        const contentDigest = policyDigest(document);
-        const revisionId = policyDigest({
-          scope,
-          predecessorRevisionId: headId,
-          contentDigest,
-          nonce: randomUUID(),
-        });
-        const auditEventId = allocateEntityId('aud');
-        const decisionId = allocateEntityId('pd');
-        const requestKey = randomUUID();
-        const nowDate = new Date();
-        const publishedAt = nowDate.toISOString();
-        appendAuditEvent(
-          tx,
-          prepareAuditEvent({
-            auditEventId,
-            workspaceId,
-            category: 'approval',
-            action: 'policy.write',
-            actor: { kind: 'user', id: admin1 },
-            resource: `policy:workspace:${workspaceId}`,
-            outcome: 'succeeded',
-            severity: 'info',
-            permissionDecisionId: decisionId,
-            summary: `Published workspace Policy revision (${contentDigest}).`,
-            occurredAt: nowDate,
-            now: nowDate,
-          })
-        );
-        recordProductPermissionDecisionInTx(tx, {
-          ownerScope: 'workspace',
-          workspaceId,
-          decision: {
-            decisionId,
-            action: 'workspace.configure',
-            result: 'allow',
-            reasonCode: 'granted',
-            policyEngineVersion: 'nanocore-policy:v1',
-            policySnapshotId: headId,
-            subjectSummary: { principal: { kind: 'human', id: admin1 } },
-            resourceSummary: { kind: 'policy', scope, policyRevision: contentDigest },
-            contextSummary: { operation: 'policy.write', requestKey },
-            enforcementPoint: 'policy.write@decide',
-            auditEventId,
-            now: publishedAt,
-          },
-        });
-        writePublishedPolicyRevisionInTx(tx, scope, headId, {
-          scope,
-          revisionId,
-          predecessorRevisionId: headId,
-          origin: 'publication',
-          contentDigest,
-          documentSchemaVersion: 1,
-          requiredFormatVersion: 1,
-          document,
-          initial: null,
-          publication: {
-            proposer: { kind: 'human', id: admin1 },
-            rationale: 'Publish scoped Workspace Policy revision for restore contract test.',
-            decisionId,
-            decidingActor: { kind: 'user', id: admin1 },
-            requestKey,
-            originalInputHash: contentDigest,
-            targetGenerationDigest: headId,
-            candidate: null,
-            approvalRequestId: null,
-            rollbackSourceRevisionId: null,
-          },
-          auditEventId,
-          publishedAt,
-          extensions: null,
-        });
-        const verified = readPolicyRevisionInTx(tx, scope, revisionId);
-        if (!verified || verified.contentDigest !== contentDigest) {
-          throw new Error('Published Workspace Policy revision failed readback verification.');
-        }
-      });
+      publishFixtureWorkspacePolicy(ws, workspaceId, admin1, document);
     } finally {
       ws.close();
     }

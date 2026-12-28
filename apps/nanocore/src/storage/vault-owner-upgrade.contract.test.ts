@@ -104,16 +104,40 @@ it('keeps the items, grants, use history and memberships of a populated deployme
             .all();
         const original = guards();
         applyNativeScopeMigrations(reopened, scope);
-        // The User journal introduces the use table, its stop index, and its owner guards together.
-        const expected =
-          scope === 'user'
+        // The Policy journals add immutable records in Core and Workspace. All three own settings.
+        const expected = [
+          ...original,
+          'config_heads_initial_insert_check',
+          'config_heads_advance_check',
+          'config_heads_no_delete',
+          'config_revisions_no_update',
+          'config_revisions_no_delete',
+          ...(scope === 'user'
             ? [
-                ...original,
                 'vault_use_records_open_stop_wish_idx',
                 'vault_use_records_user_owner_insert',
                 'vault_use_records_user_owner_update',
-              ].sort()
-            : original;
+              ]
+            : [
+                'policy_heads_initial_insert_check',
+                'policy_heads_advance_check',
+                'policy_heads_no_delete',
+                ...(scope === 'workspace' ? ['policy_revisions_workspace_owner_insert'] : []),
+                ...[
+                  'policy_revisions',
+                  'policy_revision_groups',
+                  'policy_revision_group_members',
+                  'policy_revision_statements',
+                  'policy_revision_statement_subjects',
+                  'policy_revision_statement_actions',
+                  'policy_revision_statement_resources',
+                  'policy_revision_bindings',
+                  'policy_revision_permissions',
+                  'policy_revision_permission_values',
+                  'policy_revision_agent_principals',
+                ].flatMap((table) => [`${table}_no_update`, `${table}_no_delete`]),
+              ]),
+        ].sort();
         expect(guards()).toEqual(expected);
         if (scope === 'user') {
           expect(() =>

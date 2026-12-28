@@ -22,6 +22,10 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
+import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import type {
   OpenExecutionSandboxSummary,
@@ -38,11 +42,13 @@ import {
   SHARED_SANDBOX_EXPOSURE_VERSION,
   type StoredOpenParticipantRef,
 } from '../runtime/sandbox-sharing-admission.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
+import { publishFixtureWorkspacePolicy } from './test-support/workspace-restore-policy.js';
 import { recordNanoHostDatabase } from './user-database.js';
 
 const BASE_TIME = '2026-12-28T03:00:00.000Z';
@@ -91,7 +97,6 @@ function makeManifest(workspaceId: string): SandboxStaticManifest {
 function makeRuntimeConfig(
   workspaceId: string,
   options?: {
-    readonly workspacePolicy?: PolicyDocumentV1;
     readonly serverPolicy?: PolicyDocumentV1;
     readonly agentManifests?: readonly AgentManifestStub[];
     readonly workspaceAgents?: ReadonlyArray<{
@@ -136,9 +141,6 @@ function makeRuntimeConfig(
                 id: workspaceId,
                 name: 'M5 Continuity Workspace',
                 ...(options?.workspaceAgents ? { agents: options.workspaceAgents } : {}),
-                ...(options?.workspacePolicy
-                  ? { policy: { mediation: options.workspacePolicy } }
-                  : {}),
               },
             },
           },
@@ -324,6 +326,19 @@ async function setupFixture() {
       .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, sidUserId);
   }
 
+  const scope = { kind: 'workspace', workspaceId: fixture.workspaceId } as const;
+  const workspace = controlStoreFor(fixture.workspace);
+  const initial = workspace.write((tx) => ensureInitialPolicyRevisionInTx(tx, scope));
+  const initializeServer = () =>
+    controlStoreFor(fixture.core).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
+  const publishPolicy = (document: PolicyDocumentV1) => {
+    publishFixtureWorkspacePolicy(fixture.workspace, fixture.workspaceId, userA, document);
+    const active = workspace.read((tx) => readActiveCompiledPolicyInTx(tx, scope));
+    expect(active.revision.document).toEqual(document);
+  };
+
   const history = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
   const threadA = allocateEntityId('th');
   const threadB = allocateEntityId('th');
@@ -447,6 +462,9 @@ async function setupFixture() {
 
   return {
     fixture,
+    initializeServer,
+    publishPolicy,
+    initialPolicy: initial.document,
     userA,
     userB,
     tokenA,
@@ -556,6 +574,9 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       user: f.userA,
       credentialRef: { kind: 'token', id: f.tokenA },
     });
+    // A Workspace revision alone cannot establish the creator's access.
+    expect(await evaluateCreatorSharingEnvelope({ owner: baseOwner, creator: workerA })).toBeNull();
+    f.initializeServer();
     const envA = await evaluateCreatorSharingEnvelope({ owner: baseOwner, creator: workerA });
     expect(envA).not.toBeNull();
 
@@ -657,15 +678,10 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       f.threadA,
       ['agent-b']
     );
-    const restrictedOwner = {
-      dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: restrictedThreadPolicy,
-      }),
-    };
+    f.publishPolicy(restrictedThreadPolicy);
     expect(
       await evaluateSandboxSharingAdmission({
-        owner: restrictedOwner,
+        owner: baseOwner,
         candidate: compatibleJoiner,
         candidateManifest: f.manifest,
         sandbox: warmSandbox,
@@ -680,6 +696,7 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
 
   it('enforces call-time parity against disposed participants through Sandbox end for both lone and multi-open survivors while preserving legitimate independent cleanup (A-SBX-21, A-SBX-29, A-SBX-44)', async () => {
     const f = await setupFixture();
+    f.initializeServer();
     const baseOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
@@ -707,6 +724,7 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       credentialRef: { kind: 'token', id: f.tokenA },
     });
     const envA = (await evaluateCreatorSharingEnvelope({ owner: baseOwner, creator: workerA }))!;
+    expect(envA).not.toBeNull();
     const disposedA = {
       participantId: workerA.participantId,
       workspaceId: f.fixture.workspaceId,
@@ -776,15 +794,10 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       f.threadA,
       []
     );
-    const restrictedOwner = {
-      dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: restrictDisposedA,
-      }),
-    };
+    f.publishPolicy(restrictDisposedA);
     expect(
       await evaluateSharedSandboxCallParity({
-        owner: restrictedOwner,
+        owner: baseOwner,
         sandboxRuntimeId: 'sbx_m5_call_1',
         storedState: {
           fenced: false,
@@ -804,7 +817,7 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
     // 3. Narrowed disposed Thread A with TWO open survivors (B and C) MUST ALSO refuse-and-stop.
     expect(
       await evaluateSharedSandboxCallParity({
-        owner: restrictedOwner,
+        owner: baseOwner,
         sandboxRuntimeId: 'sbx_m5_call_1',
         storedState: {
           fenced: false,
@@ -822,6 +835,7 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
     });
 
     // 4. Surviving Worker with mismatched sharingGroup against disposed participant -> refuse-and-stop.
+    f.publishPolicy(f.initialPolicy);
     const wrongCredWorkerB = f.makeWorker({
       threadId: f.threadB,
       agentId: 'agent-b',
@@ -851,6 +865,7 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
 
   it('rejects incompatible rights in BOTH placement orders (A-then-B and B-then-A) across identity, credential, model, Policy, and value-secret boundaries (A-SBX-16, A-SBX-26)', async () => {
     const f = await setupFixture();
+    f.initializeServer();
     const baseOwner = {
       dataRoot: f.fixture.dataRoot,
       runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
@@ -868,6 +883,12 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
       const envLeft = await evaluateCreatorSharingEnvelope({ owner, creator: left });
       const envRight = await evaluateCreatorSharingEnvelope({ owner, creator: right });
 
+      expect(envRight).not.toBeNull();
+      if (expectedReason === 'restricted-placement') {
+        expect(envLeft).toBeNull();
+      } else {
+        expect(envLeft).not.toBeNull();
+      }
       const sandboxLeft = f.makeSandbox([
         f.participantRow(
           left,
@@ -904,10 +925,14 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
 
       expect(rightJoinsLeft.decision).toBe('separate-sandbox');
       expect(leftJoinsRight.decision).toBe('separate-sandbox');
-      if (envLeft && envRight) {
-        expect(rightJoinsLeft).toMatchObject({ reason: expectedReason });
-        expect(leftJoinsRight).toMatchObject({ reason: expectedReason });
-      }
+      // A value-bearing creator has no shareable envelope. Its resident row uses version 1.
+      expect(rightJoinsLeft).toMatchObject({
+        reason:
+          expectedReason === 'restricted-placement'
+            ? 'sandbox-legacy-incompatible'
+            : expectedReason,
+      });
+      expect(leftJoinsRight).toMatchObject({ reason: expectedReason });
     }
 
     // 1. Different people (User A vs User B) in both orders.
@@ -965,20 +990,17 @@ describe('M5 shared-Sandbox participant exposure parity and symmetric placement'
     );
 
     // 4. Asymmetric Thread restriction (agent-b cannot read threadA) in both orders.
-    const threadSplitOwner = {
-      dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: makeProhibitThreadReadPolicy(f.fixture.workspaceId, f.userA, f.threadA, [
-          'agent-b',
-        ]),
-      }),
-    };
+    f.publishPolicy(
+      makeProhibitThreadReadPolicy(f.fixture.workspaceId, f.userA, f.threadA, ['agent-b'])
+    );
     await assertRefusedBothOrders(
-      threadSplitOwner,
+      baseOwner,
       f.makeWorker({ threadId: f.threadA, agentId: 'agent-a', runtimeKind: 'codex' }),
       f.makeWorker({ threadId: f.threadB, agentId: 'agent-b', runtimeKind: 'pi' }),
       'live-reach-mismatch'
     );
+
+    f.publishPolicy(f.initialPolicy);
 
     // 5. Value-bearing runtime-file secret vs plain Worker in both orders.
     await assertRefusedBothOrders(

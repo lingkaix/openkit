@@ -20,6 +20,7 @@ import {
 } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
+import { compiledPolicyDigest } from '../policy/compiled-policy.js';
 import {
   describeWorkerEnvironmentMaintenanceGrant,
   evaluateOperationsAgentOperation,
@@ -29,7 +30,10 @@ import {
   type OperationsAgentStatementPin,
 } from '../policy/operations-agent-policy.js';
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
-import { listServerPermissionDecisionsOffMain } from '../policy/policy-storage.js';
+import {
+  listServerPermissionDecisionsOffMain,
+  readActiveServerPolicyOffMain,
+} from '../policy/policy-storage.js';
 import { prepareDatabases } from '../storage/boot-preparation.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
@@ -751,20 +755,24 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     return root;
   }
 
-  function layoutJudgment(live: Awaited<ReturnType<typeof bootComposition>>) {
-    const document = live.runtimeConfig.current().compiledServerPolicy.document;
+  async function layoutJudgment(dataRoot: string) {
+    const { document } = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+    if (!document) throw new Error('The active Server Policy is missing.');
     const grant = document.statements.find(
       (statement) => statement.id === 'ops-agent-maintenance-grant'
     )!;
     return {
-      agentId: AGENT_ID,
-      currentDigest: CURRENT_DIGEST,
-      targetDigest: DIGEST_CASE2_TEXT,
-      reason: 'defaults_or_layout_changed' as const,
-      auditEventId: null,
-      statementId: grant.id,
-      statementDigest: effectivePolicyStatementDigest(grant, document),
-      responsibleUserId: secondAdmin.userId,
+      policyRevision: compiledPolicyDigest(document),
+      judgment: {
+        agentId: AGENT_ID,
+        currentDigest: CURRENT_DIGEST,
+        targetDigest: DIGEST_CASE2_TEXT,
+        reason: 'defaults_or_layout_changed' as const,
+        auditEventId: null,
+        statementId: grant.id,
+        statementDigest: effectivePolicyStatementDigest(grant, document),
+        responsibleUserId: secondAdmin.userId,
+      },
     };
   }
 
@@ -780,7 +788,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     provider.requests.length = 0;
     provider.answer = () => ({ text: 'Review the layout before selecting this image.' });
     const unavailable = await bootComposition(root);
-    const judgment = layoutJudgment(unavailable);
+    const { judgment } = await layoutJudgment(root);
     try {
       const result =
         await unavailable.assistantMod.operationsAgent.handleWorkerImageOutcome(judgment);
@@ -827,7 +835,8 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     const root = await admittedRoot();
     const live = await bootComposition(root);
     try {
-      const { agentId, statementId, statementDigest, responsibleUserId } = layoutJudgment(live);
+      const { judgment, policyRevision } = await layoutJudgment(root);
+      const { agentId, statementId, statementDigest, responsibleUserId } = judgment;
       const history = workerImageSelections(root);
       const decision = {
         effect: 'allow' as const,
@@ -835,7 +844,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         responsibleUserId,
         statementId,
         statementDigest,
-        policyRevision: live.runtimeConfig.current().compiledServerPolicy.revision,
+        policyRevision,
       };
       const fail = (digest: string) =>
         history.audit({ agentId, previous: CURRENT_DIGEST, digest, outcome: 'failed', decision });
@@ -851,7 +860,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
       };
       const agent = live.assistantMod.operationsAgent;
       const started = await agent.handleWorkerImageOutcome({
-        ...layoutJudgment(live),
+        ...judgment,
         targetDigest: DIGEST_FAIL_B,
         reason: 'apply_failed_audited',
         auditEventId: second,
@@ -885,7 +894,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
           assistantMod: assistant,
           composition: { services },
         } = live;
-        const judgment = layoutJudgment(live);
+        const { judgment } = await layoutJudgment(root);
         provider.requests.length = 0;
         provider.answer = () => ({ text: 'This recommendation must never appear.', hold: true });
         const run = await assistant.operationsAgent.handleWorkerImageOutcome(judgment);

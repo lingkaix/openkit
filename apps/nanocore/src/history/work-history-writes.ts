@@ -5,7 +5,11 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { deliverOutcomes } from './gate-delivery.js';
 import type { TurnMetadata, TurnRow } from './history-records.js';
 import type { PlainThreadFacts, TurnEnding, TurnFacts } from './history-turns.js';
-import { historyWriteOperations, type StartedWorkerTurn } from './history-write-operations.js';
+import {
+  historyWriteOperations,
+  type StartedWorkerTurn,
+  type WithheldWorkerOutcomes,
+} from './history-write-operations.js';
 import type {
   StoredKnowledgeMaintenance,
   StoredKnowledgeTrace,
@@ -179,12 +183,14 @@ export async function startWorkerTurn(
   scope: HistoryScope,
   turnId: string,
   servers: readonly { readonly id: string; readonly allowedTools: readonly string[] }[],
-  requestId: string
+  requestId: string,
+  withheld?: WithheldWorkerOutcomes
 ): Promise<StartedWorkerTurn> {
   const { client, target, request, options } = await writer(scope, requestId);
   const input = {
     ...request,
     turnId,
+    ...(withheld ? { withheld } : {}),
     servers: servers.map(({ id, allowedTools }) => ({ id, allowedTools: [...allowedTools] })),
   };
   return (await client.write(target, operations.turnStartWorker, input, options)).value;
