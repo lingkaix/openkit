@@ -32,6 +32,8 @@ function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Data
   applyNativeScopeMigrations(sqlite, family);
   // Each test arranges only the rows that it needs.
   sqlite.pragma('foreign_keys = OFF');
+  // The arrangement handle shares the file with Core's storage workers; wait for their write locks.
+  sqlite.pragma('busy_timeout = 5000');
   return sqlite;
 }
 

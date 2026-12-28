@@ -53,7 +53,8 @@ function arrange<T>(work: (tx: StorageWriteTx) => T): T {
     all: (sql: string, ...values: unknown[]) => workspace.prepare(sql).all(...values),
     run: (sql: string, ...values: unknown[]) => workspace.prepare(sql).run(...values),
   } as unknown as StorageWriteTx;
-  return workspace.transaction(() => work(tx))();
+  // Take the write lock first, so a storage worker write in between cannot make the upgrade fail.
+  return workspace.transaction(() => work(tx)).immediate();
 }
 
 /** Receives one file and hands over its private path with what describes it. */
