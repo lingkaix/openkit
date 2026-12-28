@@ -135,6 +135,10 @@ export function createAdministrationConversation(
       asAdministrator: (use) => asAdministrator(actor, use),
       configurationTools: createAdministrationConfigurationTools({
         dataRoot,
+        history,
+        threadId: turn.threadId,
+        turnId: turn.id,
+        assertCurrent: () => asAdministrator(actor, async () => {}),
         actor,
         mode: services.mode,
         snapshot: runtimeConfig.current(),

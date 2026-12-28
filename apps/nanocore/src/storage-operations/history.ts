@@ -7,6 +7,7 @@ import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { actionApprovalOperations } from '../history/action-approval-operations.js';
+import { administrationInvocationOperations } from '../history/administration-invocation.js';
 import { agentOperations } from '../history/agent-storage.js';
 import { approvedCommandOperations } from '../history/approved-commands.js';
 import { artifactReviewStorageOperations } from '../history/artifact-review-storage-operations.js';
@@ -49,6 +50,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   agentOperations,
   artifactReviewStorageOperations,
   artifactStorageOperations,
+  administrationInvocationOperations,
   assistantHandoffOperations,
   conversationActivityOperations,
   conversationTurnOperations,

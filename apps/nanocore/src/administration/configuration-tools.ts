@@ -2,10 +2,12 @@ import {
   type ApplyAdministrationConfigurationResponse,
   ApplyDelegatedAdministrationConfigurationRequestSchema,
   ConfigurationGitFailureRefSchema,
+  type PolicyConfigurationProposalSchema,
   ProposeAdministrationConfigurationRequestSchema,
   WorkerGitReadConfigurationProposalSchema,
 } from '@openkit/app-api-schemas';
 import { type AuthoredAgentConfig, getConfigSchemaCatalog } from '@openkit/config-schema';
+import { allocateEntityId } from '@openkit/protocol';
 import { z } from 'zod';
 
 import {
@@ -14,14 +16,29 @@ import {
   catalogChangeSchema,
   findAgentConfiguration,
   type PublishedCandidate,
+  preparePolicyCandidate,
   proposeConfiguration,
   readCatalogConfiguration,
 } from '../config/configuration-candidate.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
 import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
-import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
+import { connectArtifacts } from '../files/artifacts.js';
+import { administrationInvocationOperations } from '../history/administration-invocation.js';
+import type { WorkspaceHistoryScope } from '../history/work-history.js';
+import {
+  type AgentTool,
+  type AgentToolResult,
+  type ToolExecutionContext,
+  ToolOutcomeUnknown,
+} from '../internal-agents/internal-agent-loop.js';
 import { OperationError } from '../operation-error.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { coreTarget } from '../storage/workspace-target.js';
 import { formatToolInputError } from '../tool-input.js';
+import { ADMINISTRATION_AGENT_ID } from './conversation-identity.js';
 
 /** Exact public Policy refusal that the Administration surface may publish without disclosing private Tool output. */
 export const POLICY_SELF_WIDENING_REFUSAL = 'Policy authors cannot widen their own authority.';
@@ -42,6 +59,10 @@ export type AdministrationConfigurationTools = readonly [
 export interface AdministrationConfigurationOwner extends ConfigurationCandidateOwner {
   /** Configuration that was loaded when the Turn started. */
   readonly snapshot: RuntimeConfigSnapshot;
+  readonly history: WorkspaceHistoryScope;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly assertCurrent: () => Promise<void>;
   /** Stores the text of a candidate as an output of this Turn. */
   readonly publish: (text: string) => Promise<PublishedCandidate>;
   /** Applies a stored repair of the Git read of a Worker, as far as the Server Policy delegates it. */
@@ -60,13 +81,145 @@ const SCHEMA_READ_INPUT = z.strictObject({
   targetFamily: CONFIGURATION_FAMILY,
   targetId: z.string().min(1).optional(),
 });
-const PROPOSE_INPUT = z.strictObject({
-  targetFamily: CONFIGURATION_FAMILY,
-  targetId: z.string().min(1),
-  expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-  failure: ConfigurationGitFailureRefSchema.optional(),
-  changes: z.record(z.string(), z.unknown()),
-});
+const PROPOSE_INPUT = z
+  .strictObject({
+    targetFamily: CONFIGURATION_FAMILY,
+    targetId: z.string().min(1),
+    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    failure: ConfigurationGitFailureRefSchema.optional(),
+    scope: z.record(z.string(), z.unknown()).optional(),
+    reviewContextDigest: z.string().optional(),
+    changes: z.record(z.string(), z.unknown()),
+  })
+  .pipe(ProposeAdministrationConfigurationRequestSchema);
+
+type PolicyRequest = z.output<typeof PolicyConfigurationProposalSchema>;
+const { ops } = administrationInvocationOperations;
+
+/** Select the live predecessor views only. The History transaction verifies the original review. */
+async function prepareAcceptance(
+  owner: ConfigurationCandidateOwner,
+  request: PolicyRequest,
+  historyWorkspaceId: string,
+  proposer: { kind: 'human' | 'agent'; id: string },
+  client: Awaited<ReturnType<typeof connectArtifacts>>['client']
+) {
+  const { preview, plan } = await preparePolicyCandidate(owner, request, {
+    historyWorkspaceId,
+    proposer,
+  });
+  const { predecessorViews } = await client.read(
+    coreTarget(owner.dataRoot),
+    policyRevisionKind.storage.ops.serverHeadRead,
+    { scope: { kind: 'server' }, caller: CORE_CALLER, planPublication: true }
+  );
+  return { acceptance: { preview, predecessorViews: [...(predecessorViews ?? [])] }, plan };
+}
+
+/** Private authenticated human command. No Tool call, model Turn or imported Artifact can stand in for it. */
+export async function proposeDirectPolicy(
+  owner: ConfigurationCandidateOwner,
+  history: WorkspaceHistoryScope,
+  threadId: string,
+  requestId: string,
+  request: PolicyRequest
+) {
+  const connection = await connectArtifacts(history, 'write');
+  const command = {
+    ...connection.request,
+    threadId,
+    requestId,
+    credential: toStoragePolicyActor(owner.actor),
+    serverMode: owner.mode === 'server',
+    request,
+  };
+  // Ask History before preview: the accepted command remains the same after the active head advances.
+  const replay = await connection.client.findReplay(
+    connection.target,
+    ops.direct,
+    command,
+    connection.options
+  );
+  if (replay) return replay.value;
+  const { acceptance } = await prepareAcceptance(
+    owner,
+    request,
+    history.owner.workspaceId,
+    { kind: 'human', id: owner.actor.userId },
+    connection.client
+  );
+  return (
+    await connection.client.write(
+      connection.target,
+      ops.direct,
+      { ...command, ...acceptance },
+      connection.options
+    )
+  ).value;
+}
+
+/** Only this invocation's acknowledged insert can reach preparation. Neither inspection nor recovery returns a continuation. */
+async function proposePolicy(
+  owner: AdministrationConfigurationOwner,
+  request: PolicyRequest,
+  context: ToolExecutionContext
+) {
+  const { signal, toolOccurrence: stepOrdinal } = context;
+  const {
+    client,
+    target,
+    request: scope,
+    options,
+  } = await connectArtifacts({ ...owner.history, signal }, 'write');
+  const input = {
+    ...scope,
+    threadId: owner.threadId,
+    turnId: owner.turnId,
+    callId: allocateEntityId('cap'),
+    stepOrdinal,
+    credential: toStoragePolicyActor(owner.actor),
+    serverMode: owner.mode === 'server',
+    request,
+  };
+  try {
+    const admitted = await client.write(target, ops.admit, input, options);
+    if (admitted.value.callId !== input.callId) throw new ToolOutcomeUnknown();
+  } catch (error) {
+    // Inspection is separate from dispatch. Even a proved success cannot resume this live chain.
+    throw new ToolOutcomeUnknown('Policy admission not acknowledged.', { cause: error });
+  }
+  let settling = false;
+  try {
+    await owner.assertCurrent();
+    signal.throwIfAborted();
+    const { acceptance, plan } = await prepareAcceptance(
+      owner,
+      request,
+      scope.workspaceId,
+      { kind: 'agent', id: ADMINISTRATION_AGENT_ID },
+      client
+    );
+    signal.throwIfAborted();
+    settling = true;
+    const { value } = await client.write(target, ops.settle, { ...input, ...acceptance }, options);
+    const { artifactId, artifactVersion, contentDigest } = value;
+    return {
+      candidate: { artifactId, artifactVersion, contentDigest },
+      preview: acceptance.preview,
+      plan,
+      confirmation: { action: acceptance.preview.command, contentDigest },
+    };
+  } catch (error) {
+    if (settling && (!(error instanceof ControlStoreWorkerError) || error.commit === 'unknown'))
+      throw new ToolOutcomeUnknown('Policy settlement not acknowledged.', { cause: error });
+    try {
+      await client.write(target, ops.fail, input);
+    } catch (cause) {
+      throw new ToolOutcomeUnknown('Policy failure not acknowledged.', { cause });
+    }
+    throw error;
+  }
+}
 
 // Returned inside administration.schema.read so models see the finite Agent Git-read proposal shape.
 const GIT_READ_CORRECTION_SCHEMA = z.toJSONSchema(WorkerGitReadConfigurationProposalSchema, {
@@ -127,7 +280,7 @@ export function createAdministrationConfigurationTools(
       description:
         'Publish an immutable registered Provider, Gateway, Policy or finite Worker Git-read candidate. For a Worker correction, include the exact failed Turn and the complete rule list of the grant, with every rule for anything else as it is. The first Policy ends each of the shippedDefaults whose statement it leaves out: include those that the person does not want to end, and tell the person from the shippedDefaults of the candidate which conversations end. This Tool never writes configuration.',
       input: PROPOSE_INPUT,
-      execute: async (value) => {
+      execute: async (value, context) => {
         const parsed = ProposeAdministrationConfigurationRequestSchema.safeParse(value);
         if (!parsed.success) {
           return {
@@ -143,7 +296,16 @@ export function createAdministrationConfigurationTools(
             isError: true,
           };
         }
-        return catalogResult(() => proposeConfiguration(owner, parsed.data, owner.publish));
+        const request = parsed.data;
+        if (request.targetFamily === 'policy') {
+          try {
+            return configurationResult(await proposePolicy(owner, request, context));
+          } catch (error) {
+            if (error instanceof ToolOutcomeUnknown) throw error;
+            return configurationError(error);
+          }
+        }
+        return catalogResult(() => proposeConfiguration(owner, request, owner.publish));
       },
     },
     {
@@ -251,22 +413,25 @@ async function catalogResult(operation: () => unknown): Promise<AgentToolResult>
   try {
     return configurationResult(await operation());
   } catch (error) {
-    // These name only what the person proposed.
-    const publicRefusal =
-      error instanceof Error &&
-      (error.message === POLICY_SELF_WIDENING_REFUSAL ||
-        (error instanceof RuntimeConfigFileServiceError &&
-          (error.code === 'policy_switch_not_offered' ||
-            error.code === 'policy_no_administrator_left')))
-        ? error.message
-        : null;
-    return configurationFailure(
-      error instanceof RuntimeConfigFileServiceError || error instanceof OperationError
-        ? error.code
-        : 'configuration_request_rejected',
-      publicRefusal
-    );
+    return configurationError(error);
   }
+}
+function configurationError(error: unknown): AgentToolResult {
+  // These name only what the person proposed.
+  const publicRefusal =
+    error instanceof Error &&
+    (error.message === POLICY_SELF_WIDENING_REFUSAL ||
+      (error instanceof RuntimeConfigFileServiceError &&
+        (error.code === 'policy_switch_not_offered' ||
+          error.code === 'policy_no_administrator_left')))
+      ? error.message
+      : null;
+  return configurationFailure(
+    error instanceof RuntimeConfigFileServiceError || error instanceof OperationError
+      ? error.code
+      : 'configuration_request_rejected',
+    publicRefusal
+  );
 }
 
 function configurationResult(value: unknown): AgentToolResult {
