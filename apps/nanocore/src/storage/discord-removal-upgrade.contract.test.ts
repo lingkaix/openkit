@@ -90,12 +90,13 @@ function buildPreUpgradeCoreDb(
       )
       .all() as { readonly name: string }[];
     for (const { name } of srcTables) {
-      const srcCols = (
-        pre.prepare(`PRAGMA src.table_info("${name}")`).all() as { readonly name: string }[]
+      // Project the seed onto the actual pre-upgrade journal. Later tables have no columns here.
+      const dstCols = (
+        pre.prepare(`PRAGMA main.table_info("${name}")`).all() as { readonly name: string }[]
       ).map((col) => col.name);
-      if (srcCols.length === 0) continue;
-      const dstCols = srcCols.map((col) =>
-        name === 'openkit_access_tokens' && col === 'last_used_entry' ? 'last_used_channel' : col
+      if (dstCols.length === 0) continue;
+      const srcCols = dstCols.map((col) =>
+        name === 'openkit_access_tokens' && col === 'last_used_channel' ? 'last_used_entry' : col
       );
       pre.exec(
         `INSERT INTO main."${name}" (${dstCols.map((c) => `"${c}"`).join(', ')}) SELECT ${srcCols.map((c) => `"${c}"`).join(', ')} FROM src."${name}"`

@@ -75,9 +75,25 @@ async function seededWorkspace() {
   const ws = openWorkspaceDb(dataRoot, workspaceId);
   try {
     applyScopedMigrations(ws);
+    ws.sqlite
+      .prepare(
+        `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
+         VALUES (?, 1, 1, '{"kind":"general"}')`
+      )
+      .run(workspaceId);
+    ws.sqlite
+      .prepare(
+        `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
+         VALUES (?, ?, 'active', ?, 1, ?, ?)`
+      )
+      .run(workspaceId, ownerId, now, now);
   } finally {
     ws.sqlite.close();
   }
+  await writeFile(
+    join(dataRoot, 'workspaces', workspaceId, 'config', 'workspace.jsonc'),
+    JSON.stringify({ schemaVersion: 1, workspace: { name: 'Channel messages' } })
+  );
   const wsDbPath = workspaceGenerationPath(
     join(dataRoot, 'workspaces', workspaceId),
     workspaceId,

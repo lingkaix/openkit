@@ -1261,7 +1261,7 @@ function appDiscovery(
     if (!conditions || conditions.some(({ condition }) => condition.effect === 'prohibit'))
       return 'deny';
     if (!conditions.length) return 'allow';
-    return entry.kind === 'public' || entry.kind === 'worker' ? 'ask' : 'deny';
+    return entry.kind === 'public' ? 'ask' : 'deny';
   };
 }
 
