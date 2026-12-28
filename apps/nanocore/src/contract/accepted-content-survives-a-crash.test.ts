@@ -10,9 +10,9 @@ import {
 } from '../test-support/core-process.js';
 import {
   admitConversations,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import {
   type ContentRead,
@@ -30,7 +30,9 @@ let provider: ModelProvider;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider(() => ({ text: 'The answer is petrel.' }));
-  await useModelProvider(team.dataRoot, provider);
+  const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setupCore, team.administrator.session, provider);
+  await setupCore.stop();
 });
 
 afterAll(async () => {

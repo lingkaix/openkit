@@ -8,11 +8,11 @@ import { arrangeConversationPolicy } from '../test-support/conversation-policy.j
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { askMainLoopProbe, formatMainLoopReport } from '../test-support/main-loop-probe.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 const probe = fileURLToPath(new URL('../test-support/main-loop-probe.mjs', import.meta.url));
@@ -58,7 +58,6 @@ if (isMainThread) {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({
     dataRoot: team.dataRoot,
@@ -69,6 +68,7 @@ beforeAll(async () => {
       OPENKIT_MAIN_LOOP_PROBE: coreSocket,
     },
   });
+  await configureModelProvider(core, team.administrator.session, provider);
 });
 
 afterAll(async () => {
