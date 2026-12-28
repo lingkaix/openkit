@@ -7,6 +7,7 @@ import {
   type SkillCandidateRecord,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
+  type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import type { ActorRef } from '@openkit/protocol';
@@ -25,6 +26,7 @@ import {
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
+import { projectEffectiveWorkspaceMcpCatalog } from './resource-catalog.js';
 
 /** Read-only SQLite handle accepted by all Supply read/inspection helpers (compatible with `StorageReadTx`). */
 export type ConfigReadSqlHandle = Pick<ConfigSqlHandle, 'get' | 'all'>;
@@ -1663,17 +1665,85 @@ export function supplyCatalogConfigKey(owner: ResourceCatalogOwner): ConfigEntit
       };
 }
 
-/** Reads the current `supply.catalog/default` head and monotonic revision count inside a transaction. */
+/** Tables that hold Supply body or operational rows and cannot be populated when `supply.catalog/default` has no head. */
+const SUPPLY_REQUIRED_TABLES_COMMON = [
+  'supply_versions',
+  'supply_entries',
+  'supply_revision_versions',
+  'supply_pins',
+  'supply_disabled_shared_mcp',
+  'supply_mcp_bindings',
+  'supply_connector_bindings',
+  'supply_plugin_installations',
+  'supply_payload_state',
+] as const;
+
+function hasSqliteTable(tx: ConfigReadSqlHandle, tableName: string): boolean {
+  const row = tx.get<{ readonly name: string }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+    tableName
+  );
+  return row !== undefined;
+}
+
+function assertSupplyDatabaseOwnershipInTx(
+  tx: ConfigReadSqlHandle,
+  owner: ResourceCatalogOwner,
+  key: ConfigEntityKey
+): void {
+  if (owner.kind === 'workspace' && hasSqliteTable(tx, 'control_workspaces')) {
+    const workspaces = tx.all<{ readonly id: string }>(`SELECT id FROM control_workspaces`);
+    if (workspaces.length !== 1 || workspaces[0]!.id !== owner.workspaceId) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace database ownership mismatch for supply.catalog (${owner.workspaceId}).`,
+        409
+      );
+    }
+  }
+  for (const table of ['config_heads', 'config_revisions'] as const) {
+    const foreignScopeRow = tx.get<{ readonly scope_kind: string; readonly owner_id: string }>(
+      `SELECT scope_kind, owner_id FROM ${table}
+       WHERE scope_kind != ? OR owner_id != ?
+       LIMIT 1`,
+      key.scopeKind,
+      key.ownerId
+    );
+    if (foreignScopeRow) {
+      throw new OperationError(
+        'recovery_required',
+        `Database ownership mismatch in ${table} for supply.catalog: expected ${key.scopeKind}/${key.ownerId}, found ${foreignScopeRow.scope_kind}/${foreignScopeRow.owner_id}.`,
+        409
+      );
+    }
+    const unexpectedInstanceRow = tx.get<{ readonly instance_id: string }>(
+      `SELECT instance_id FROM ${table}
+       WHERE kind = 'supply.catalog' AND instance_id != 'default'
+       LIMIT 1`
+    );
+    if (unexpectedInstanceRow) {
+      throw new OperationError(
+        'recovery_required',
+        `Unexpected supply.catalog instance "${unexpectedInstanceRow.instance_id}" in ${table}.`,
+        409
+      );
+    }
+  }
+}
+
+/** Reads the current `supply.catalog/default` head, verified digest, and monotonic revision count inside a transaction. */
 export function readSupplyCatalogHeadStateInTx(
   tx: ConfigReadSqlHandle,
   owner: ResourceCatalogOwner
 ): {
   readonly key: ConfigEntityKey;
   readonly revisionId: string | null;
+  readonly documentDigest: string | null;
   readonly revisionCount: number;
   readonly document: SupplyCatalogConfigV2 | null;
 } {
   const key = supplyCatalogConfigKey(owner);
+  assertSupplyDatabaseOwnershipInTx(tx, owner, key);
   const head = readConfigHeadInTx(tx as ConfigSqlHandle, supplyCatalogKindDescriptor, key);
   const countRow = tx.get<{ readonly count: number }>(
     `SELECT COUNT(*) AS count
@@ -1685,18 +1755,137 @@ export function readSupplyCatalogHeadStateInTx(
     key.instanceId
   );
   const revisionCount = Number(countRow?.count ?? 0);
-  if (head === null && revisionCount > 0) {
+  if (head !== null) {
+    if (head.removed || head.document === null) {
+      throw new OperationError(
+        'recovery_required',
+        'supply.catalog/default head cannot be removed or empty.',
+        409
+      );
+    }
+    if (revisionCount === 0) {
+      throw new OperationError(
+        'recovery_required',
+        'supply.catalog/default head has no matching revision row.',
+        409
+      );
+    }
+    return {
+      key,
+      revisionId: head.revisionId,
+      documentDigest: head.documentDigest,
+      revisionCount,
+      document: head.document,
+    };
+  }
+  if (revisionCount > 0) {
     throw new OperationError(
       'recovery_required',
       `supply.catalog/default has ${revisionCount} revisions without a head.`,
       409
     );
   }
+  const tablesToCheck: readonly string[] =
+    owner.kind === 'workspace'
+      ? [...SUPPLY_REQUIRED_TABLES_COMMON, 'skill_candidates']
+      : SUPPLY_REQUIRED_TABLES_COMMON;
+  for (const table of tablesToCheck) {
+    const orphan = tx.get<{ readonly found: number }>(`SELECT 1 AS found FROM ${table} LIMIT 1`);
+    if (orphan) {
+      throw new OperationError(
+        'recovery_required',
+        `${table} contains Supply rows without a supply.catalog/default head.`,
+        409
+      );
+    }
+  }
   return {
     key,
-    revisionId: head?.revisionId ?? null,
-    revisionCount,
-    document: head?.document ?? null,
+    revisionId: null,
+    documentDigest: null,
+    revisionCount: 0,
+    document: null,
+  };
+}
+
+/** Effective MCP entry identity tuple consumed by `RuntimeConfigSnapshot` (`S2 §4.8`). */
+export interface CommittedSupplyMcpEntryIdentity {
+  readonly availability: 'available' | 'removed';
+  readonly currentVersionDigest: string | null;
+  readonly bindingRevision: number | null;
+}
+
+/** Pure committed MCP projection for `RuntimeConfigManager.publishCommittedConfigRevision` (keeps operational Skill facts separate). */
+export interface CommittedSupplyMcpSnapshot {
+  readonly scope: 'server' | 'workspace';
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly catalog: WorkspaceMcpServerCatalog;
+  readonly entryIdentities: ReadonlyMap<string, CommittedSupplyMcpEntryIdentity>;
+}
+
+/**
+ * Pure projection of a verified committed `supply.catalog/default` revision into the effective
+ * MCP server catalog and entry identity map (`S2 §4.8`). Verifies the revision identity and
+ * recomputed document digest, reuses the SQL owner's parser and `projectEffectiveWorkspaceMcpCatalog`,
+ * and keeps operational Skill candidate and payload availability facts completely separate.
+ */
+export function projectCommittedSupplyMcpSnapshot(input: {
+  readonly key: ConfigEntityKey;
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly document: unknown;
+}): CommittedSupplyMcpSnapshot {
+  if (input.key.kind !== 'supply.catalog' || input.key.instanceId !== 'default') {
+    throw new OperationError(
+      'invalid_request',
+      `Expected supply.catalog/default key for committed Supply projection, got ${input.key.kind}/${input.key.instanceId}.`,
+      400
+    );
+  }
+  const revisionId = typeof input.revisionId === 'string' ? input.revisionId.trim() : '';
+  const documentDigest =
+    typeof input.documentDigest === 'string' ? input.documentDigest.trim() : '';
+  if (!revisionId || !documentDigest) {
+    throw new OperationError(
+      'recovery_required',
+      'Committed Supply projection requires a verified revisionId and documentDigest.',
+      409
+    );
+  }
+  const parsed = supplyCatalogKindDescriptor.parseDocument(input.document, input.key).document;
+  const recomputedDigest = supplyCatalogKindDescriptor.computeDocumentDigest(parsed);
+  if (recomputedDigest !== documentDigest) {
+    throw new OperationError(
+      'recovery_required',
+      `Committed Supply revision ${revisionId} failed digest verification.`,
+      409
+    );
+  }
+  const catalog = projectEffectiveWorkspaceMcpCatalog({
+    ...EMPTY_RESOURCE_CATALOG,
+    scope: parsed.scope,
+    mcp: parsed.mcp,
+  });
+  const bindingRevisions = new Map(
+    parsed.mcp.bindings.map((binding) => [binding.entryId, binding.revision])
+  );
+  const entryIdentities = new Map<string, CommittedSupplyMcpEntryIdentity>(
+    parsed.mcp.entries.map((entry) => [
+      entry.id,
+      {
+        availability: entry.availability,
+        currentVersionDigest: entry.currentVersionDigest,
+        bindingRevision: bindingRevisions.get(entry.id) ?? null,
+      },
+    ])
+  );
+  return {
+    scope: parsed.scope,
+    revisionId,
+    documentDigest: recomputedDigest,
+    catalog,
+    entryIdentities,
   };
 }
 

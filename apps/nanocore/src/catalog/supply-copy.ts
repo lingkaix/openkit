@@ -1,8 +1,10 @@
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   type CatalogTargetKey,
   digestOpenKitTree,
   type ResourceCatalogDocument,
+  ResourceCatalogDocumentSchema,
+  type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
 import {
   isGeneralConnectorConnection,
@@ -11,7 +13,11 @@ import {
 import type { ActorRef } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
@@ -29,11 +35,17 @@ import {
   convertLegacyCatalogDocumentToSupplyV2,
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
+  readSupplyCatalogHeadStateInTx,
   reconcileRestoredSupplyCatalog,
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 
 /** The tools and connectors of a catalog that a Worker or person may use, including disabled MCP bindings with open personActions. */
-function enabledTargets({ mcp, connectors }: ResourceCatalogDocument): CatalogTargetRef[] {
+function enabledTargets(
+  catalog: Pick<ResourceCatalogDocument, 'mcp' | 'connectors'>
+): CatalogTargetRef[] {
+  const { mcp, connectors } = catalog;
   return [
     ...mcp.bindings
       .filter((binding) => binding.enabled || binding.personActions !== undefined)
@@ -42,6 +54,59 @@ function enabledTargets({ mcp, connectors }: ResourceCatalogDocument): CatalogTa
       .filter(({ binding }) => binding?.enabled)
       .map(({ id }) => ({ targetKind: 'connector' as const, targetId: id })),
   ];
+}
+
+/** Projects a verified standing `SupplyCatalogConfigV2` head into a target-digest view for restore reset projection. */
+function catalogDocumentForResetProjection(
+  doc: SupplyCatalogConfigV2,
+  revision: number
+): ResourceCatalogDocument {
+  const hasConnectors = doc.connectors.entries.length > 0 || doc.connectors.versions.length > 0;
+  return ResourceCatalogDocumentSchema.parse({
+    schemaVersion: 1,
+    scope: doc.scope,
+    revision,
+    skills: {
+      entries: doc.skills.entries,
+      versions: doc.skills.versions.map((v) => ({ ...v, contentState: 'retained' as const })),
+      pins: doc.skills.pins,
+      candidates: [],
+    },
+    mcp: doc.mcp,
+    plugins: doc.plugins,
+    ...(hasConnectors ? { connectors: doc.connectors } : {}),
+    lightApps: doc.lightApps,
+  });
+}
+
+function requireRestoreTargetGeneration(
+  owner: ResourceCatalogOwner,
+  targetGeneration: string
+): string {
+  const trimmed = typeof targetGeneration === 'string' ? targetGeneration.trim() : '';
+  if (!trimmed) {
+    throw new OperationError(
+      'recovery_required',
+      `Missing owner targetGeneration for ${owner.kind} Supply restore deactivation.`,
+      409
+    );
+  }
+  if (owner.kind === 'workspace') {
+    if (!/^[1-9]\d*$/.test(trimmed)) {
+      throw new OperationError(
+        'recovery_required',
+        `Invalid Workspace targetGeneration "${trimmed}" for Supply restore deactivation; expected positive integer generation.`,
+        409
+      );
+    }
+  } else if (trimmed === '0') {
+    throw new OperationError(
+      'recovery_required',
+      'Invalid Server targetGeneration "0" for Supply restore deactivation; expected verified deploymentId.',
+      409
+    );
+  }
+  return trimmed;
 }
 
 /** One enabled tool or connector target evaluated for restore reset projection (`M3 -> M1`). */
@@ -65,10 +130,21 @@ export interface CatalogToolResetProjection {
   readonly available: boolean;
   readonly reason: 'confirmed' | 'catalog-missing' | 'proof-unverified';
   readonly catalogRevision: number | null;
+  readonly catalogDigest: string | null;
   readonly enabledTargets: readonly CatalogToolResetTargetProjection[];
   readonly disabledTargets: readonly CatalogToolResetTargetProjection[];
   readonly keptTargets: readonly CatalogToolResetTargetProjection[];
 }
+
+const PROOF_UNVERIFIED_PROJECTION: CatalogToolResetProjection = {
+  available: false,
+  reason: 'proof-unverified',
+  catalogRevision: null,
+  catalogDigest: null,
+  enabledTargets: [],
+  disabledTargets: [],
+  keptTargets: [],
+};
 
 function audiencesOfTarget(
   catalog: ResourceCatalogDocument,
@@ -91,47 +167,64 @@ function audiencesOfTarget(
 }
 
 /**
- * Projects the exact tool and connector reset effect of restoring a SQLite Supply catalog without
- * mutating it or reading `catalog.json`. Shared by M1 restore inspection and activation.
+ * Projects the exact tool and connector reset effect and verified head digest of restoring a
+ * SQLite Supply catalog in one transaction without mutating it or reading `catalog.json`.
+ * Shared by M1 restore inspection and activation.
+ *
+ * - Valid published head -> `{ available: true, reason: 'confirmed', catalogRevision: N, catalogDigest: 'sha256:...' }`
+ * - Genuinely new, never-published catalog (verified ownership, 0 revisions, 0 orphan Supply rows)
+ *   -> `{ available: true, reason: 'catalog-missing', catalogRevision: 0, catalogDigest: null }`
+ * - Missing head with retained history/orphans, digest mismatch, malformed data, or unverifiable
+ *   ownership -> `{ available: false, reason: 'proof-unverified', catalogRevision: null, catalogDigest: null }`
  */
 export function projectSupplyToolResetInTx(
   tx: StorageReadTx,
   owner: ResourceCatalogOwner
 ): CatalogToolResetProjection {
-  let catalog: ResourceCatalogDocument;
+  let headState: ReturnType<typeof readSupplyCatalogHeadStateInTx>;
   try {
-    catalog = readSupplyCatalogDocumentInTx(tx, owner);
+    headState = readSupplyCatalogHeadStateInTx(tx, owner);
   } catch {
+    return PROOF_UNVERIFIED_PROJECTION;
+  }
+  if (headState.document === null) {
     return {
-      available: false,
-      reason: 'proof-unverified',
-      catalogRevision: null,
+      available: true,
+      reason: 'catalog-missing',
+      catalogRevision: 0,
+      catalogDigest: null,
       enabledTargets: [],
       disabledTargets: [],
       keptTargets: [],
     };
   }
-  const allEnabled = enabledTargets(catalog);
-  const view = prepareCatalogDigestView(catalog);
-  const projected: CatalogToolResetTargetProjection[] = allEnabled.map((target) => {
-    const key = catalogTargetKey(target);
+  try {
+    const catalog = catalogDocumentForResetProjection(headState.document, headState.revisionCount);
+    const allEnabled = enabledTargets(catalog);
+    const view = prepareCatalogDigestView(catalog);
+    const projected: CatalogToolResetTargetProjection[] = allEnabled.map((target) => {
+      const key = catalogTargetKey(target);
+      return {
+        targetKind: target.targetKind as 'mcp' | 'connector',
+        targetId: target.targetId,
+        targetKey: key,
+        digest: computeCatalogTargetDigest(catalog, owner, target, view),
+        audiences: audiencesOfTarget(catalog, target),
+        action: 'disable',
+      };
+    });
     return {
-      targetKind: target.targetKind as 'mcp' | 'connector',
-      targetId: target.targetId,
-      targetKey: key,
-      digest: computeCatalogTargetDigest(catalog, owner, target, view),
-      audiences: audiencesOfTarget(catalog, target),
-      action: 'disable',
+      available: true,
+      reason: 'confirmed',
+      catalogRevision: headState.revisionCount,
+      catalogDigest: headState.documentDigest,
+      enabledTargets: projected,
+      disabledTargets: projected,
+      keptTargets: [],
     };
-  });
-  return {
-    available: true,
-    reason: 'confirmed',
-    catalogRevision: catalog.revision,
-    enabledTargets: projected,
-    disabledTargets: projected,
-    keptTargets: [],
-  };
+  } catch {
+    return PROOF_UNVERIFIED_PROJECTION;
+  }
 }
 
 /**
@@ -149,7 +242,9 @@ export function projectCatalogToolResetInTx(
 /**
  * Switches off every enabled tool and connector (and clears MCP `personActions` even on an
  * already-disabled MCP binding) in ONE SQLite transaction on `supply.catalog/default` (`A-FLT-71`,
- * S2 §5.4). Never reads or writes `catalog.json`.
+ * S2 §5.4). Binds the real owner `targetGeneration` (Server `deploymentId`, whole-restore
+ * `stagedWs.active_db_generation`, or single-Workspace `nextGeneration`), verifies the resulting
+ * staged revision, and never reads or writes `catalog.json`.
  */
 export function disableSupplyToolsOnRestoreInTx(input: {
   readonly tx: StorageWriteTx;
@@ -157,12 +252,17 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   readonly now: string;
   readonly actor: ActorRef;
   readonly requestId: string;
+  readonly targetGeneration: string;
   readonly actionPrefix?:
     | 'workspace.restore.supply-deactivate'
     | 'backup.restore.supply-deactivate'
     | undefined;
 }): readonly CatalogTargetRef[] {
   const { tx, owner, now, actor, requestId } = input;
+  const targetGeneration = requireRestoreTargetGeneration(owner, input.targetGeneration);
+  const headState = readSupplyCatalogHeadStateInTx(tx, owner);
+  if (headState.document === null) return [];
+
   const current = readSupplyCatalogDocumentInTx(tx, owner);
   const targets = enabledTargets(current);
   if (targets.length === 0) return [];
@@ -190,7 +290,7 @@ export function disableSupplyToolsOnRestoreInTx(input: {
     summary: 'The restore switched off the tools and connectors of the backup.',
     now: new Date(now),
   });
-  publishSupplyCatalogDocumentInTx(tx, {
+  const published = publishSupplyCatalogDocumentInTx(tx, {
     owner,
     expectedRevision: current.revision,
     document: nextDocument,
@@ -199,17 +299,40 @@ export function disableSupplyToolsOnRestoreInTx(input: {
     decisionId: completion.id,
     auditEventId: completion.id,
     publishedAt: now,
-    targetGeneration: '0',
+    targetGeneration,
     requestKey: `${actionPrefix}:${requestId}`,
-    inputHash: sha256CanonicalJson({ owner, actor, requestId, targets }),
+    inputHash: sha256CanonicalJson({ owner, actor, requestId, targetGeneration, targets }),
   });
   appendAuditEvent(tx, completion);
+
+  // Verify the resulting staged revision, recorded owner generation, and cleared targets in SQLite.
+  const verifiedHead = readConfigHeadInTx(
+    tx as ConfigSqlHandle,
+    supplyCatalogKindDescriptor,
+    supplyCatalogConfigKey(owner)
+  );
+  const verifiedState = readSupplyCatalogHeadStateInTx(tx, owner);
+  if (
+    verifiedHead === null ||
+    verifiedHead.revisionId !== published.revisionId ||
+    verifiedHead.targetGeneration !== targetGeneration ||
+    verifiedState.revisionCount !== current.revision + 1 ||
+    verifiedHead.document === null ||
+    enabledTargets(verifiedHead.document).length > 0
+  ) {
+    throw new OperationError(
+      'recovery_required',
+      'Staged Supply restore deactivation failed post-publish verification.',
+      409
+    );
+  }
   return targets;
 }
 
 /**
- * Backwards-compatible wrapper for M1 callers passing a legacy `catalogPath`; delegates directly
- * to SQLite `disableSupplyToolsOnRestoreInTx` with zero `catalog.json` reads or writes.
+ * Temporary backwards-compatible wrapper for M1 callers passing a legacy `catalogPath` prior to
+ * caller cutover; resolves the real owner generation (never `'0'`) and delegates directly to
+ * SQLite `disableSupplyToolsOnRestoreInTx` with zero `catalog.json` reads or writes.
  */
 export function disableCatalogToolsOnRestore(input: {
   readonly tx: StorageWriteTx;
@@ -218,27 +341,69 @@ export function disableCatalogToolsOnRestore(input: {
   readonly now: string;
   readonly actor: ActorRef;
   readonly requestId: string;
+  readonly targetGeneration?: string | undefined;
   readonly actionPrefix?:
     | 'workspace.restore.supply-deactivate'
     | 'backup.restore.supply-deactivate'
     | undefined;
 }): readonly CatalogTargetRef[] {
-  return disableSupplyToolsOnRestoreInTx(input);
+  let targetGeneration = input.targetGeneration;
+  if (targetGeneration === undefined) {
+    if (input.owner.kind === 'server') {
+      const stagingRoot = dirname(dirname(dirname(input.catalogPath)));
+      targetGeneration = readDataRootLayoutMarker(stagingRoot).deploymentId;
+    } else {
+      const headState = readSupplyCatalogHeadStateInTx(input.tx, input.owner);
+      if (headState.document === null || enabledTargets(headState.document).length === 0) {
+        return [];
+      }
+      throw new OperationError(
+        'recovery_required',
+        'Missing Workspace targetGeneration for Supply restore deactivation.',
+        409
+      );
+    }
+  }
+  return disableSupplyToolsOnRestoreInTx({ ...input, targetGeneration });
 }
+
+type WorkspaceRestoreWithGeneration = WorkspaceRestore & {
+  readonly targetGeneration?: string | number | undefined;
+  readonly generation?: number | undefined;
+};
 
 /**
  * Switches off every tool and connector that the backup had on. Somebody may have taken one away
  * since, so a person authorizes each again.
  */
-function disableTools({ copy, now, restoredBy }: WorkspaceRestore): void {
-  disableSupplyToolsOnRestoreInTx({
-    tx: copy.tx,
-    owner: { kind: 'workspace', workspaceId: copy.workspaceId },
-    now,
-    actor: { kind: 'user', id: restoredBy.userId },
-    requestId: restoredBy.requestId,
-    actionPrefix: 'workspace.restore.supply-deactivate',
-  });
+function disableTools(restore: WorkspaceRestoreWithGeneration): void {
+  const { copy, now, restoredBy } = restore;
+  const owner = { kind: 'workspace' as const, workspaceId: copy.workspaceId };
+  const explicit =
+    restore.targetGeneration !== undefined
+      ? String(restore.targetGeneration)
+      : restore.generation !== undefined
+        ? String(restore.generation)
+        : null;
+  if (explicit !== null) {
+    disableSupplyToolsOnRestoreInTx({
+      tx: copy.tx,
+      owner,
+      now,
+      actor: { kind: 'user', id: restoredBy.userId },
+      requestId: restoredBy.requestId,
+      targetGeneration: explicit,
+      actionPrefix: 'workspace.restore.supply-deactivate',
+    });
+    return;
+  }
+  const headState = readSupplyCatalogHeadStateInTx(copy.tx, owner);
+  if (headState.document === null || enabledTargets(headState.document).length === 0) return;
+  throw new OperationError(
+    'recovery_required',
+    'Missing staged Workspace targetGeneration on WorkspaceRestore for Supply restore deactivation.',
+    409
+  );
 }
 
 /** The tools, Skills, plugins and connectors that a Workspace offers, and who switched them on. */
