@@ -21,7 +21,11 @@ import {
   Switch,
 } from '../../primitives';
 import { useCurrentWorkspaceId, useWorkspaces } from '../workspace/data';
-import { applyConfirmedAgentConnectors, parseAgentConnectorSelection } from './agent-connectors';
+import {
+  applyConfirmedAgentConnectors,
+  editAgentConnectorsInDraft,
+  parseAgentConnectorSelection,
+} from './agent-connectors';
 import {
   ActivationNotices,
   type ConfigEntityKey,
@@ -35,6 +39,7 @@ import {
   configScopeLabel,
   summarizeActivationHorizons,
   useConfigDraft,
+  useDraftConfirmation,
 } from './config-draft';
 
 interface ListedSetting {
@@ -109,12 +114,6 @@ const DEDICATED_SETTING_OWNERS: Partial<
   },
 };
 
-interface ConfirmedAgentSelection {
-  readonly keyId: string;
-  readonly baseRevisionId: string | null;
-  readonly connectors: readonly string[];
-}
-
 function sameConnectorSelection(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, index) => id === right[index]);
 }
@@ -126,8 +125,7 @@ export function ConfigurationScreen() {
   const workspacesQuery = useWorkspaces();
   const [listVisible, setListVisible] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [confirmedAgentSelection, setConfirmedAgentSelection] =
-    useState<ConfirmedAgentSelection | null>(null);
+  const agentConfirmation = useDraftConfirmation();
 
   const activeWorkspaces = useMemo(
     () => (workspacesQuery.data ?? []).filter((workspace) => workspace.status === 'active'),
@@ -269,10 +267,7 @@ export function ConfigurationScreen() {
       draftAgentConnectors.parseable &&
       draftAgentConnectors.duplicateKeys.length === 0 &&
       draftAgentConnectors.confirmed &&
-      confirmedAgentSelection &&
-      confirmedAgentSelection.keyId === selectedId &&
-      confirmedAgentSelection.baseRevisionId === current.base.currentRevisionId &&
-      sameConnectorSelection(confirmedAgentSelection.connectors, draftAgentConnectors.connectors)
+      agentConfirmation.isConfirmedFor(current.base, draft)
   );
   const agentDuplicateKeysBlocked = Boolean(
     selectedKey?.kind === 'agent' &&
@@ -310,7 +305,7 @@ export function ConfigurationScreen() {
     if (cannotSave) return;
     validateDraft.reset();
     editor.submit(() => {
-      setConfirmedAgentSelection(null);
+      agentConfirmation.clear();
       void queryClient.invalidateQueries({ queryKey: ['settings', 'configuration', 'entities'] });
       void queryClient.invalidateQueries({
         queryKey: ['settings', 'configuration', 'connector-worker-check'],
@@ -323,7 +318,7 @@ export function ConfigurationScreen() {
     if (id === selectedId) return;
     if (dirty && !window.confirm('Discard the unsaved configuration draft?')) return;
     editor.discard();
-    setConfirmedAgentSelection(null);
+    agentConfirmation.clear();
     validateDraft.reset();
     setSelectedId(id);
   }
@@ -572,7 +567,7 @@ export function ConfigurationScreen() {
                           isDisabled={!dirty || editor.blocked}
                           onPress={() => {
                             editor.discard();
-                            setConfirmedAgentSelection(null);
+                            agentConfirmation.clear();
                           }}
                         >
                           Reset draft
@@ -605,14 +600,12 @@ export function ConfigurationScreen() {
                         Boolean(draftAgentConnectors?.confirmed) &&
                         (agentSelectionUnchanged || agentConsentMatches)
                       }
-                      onConfirm={(nextContent, confirmedIds) => {
-                        if (selectedId) {
-                          setConfirmedAgentSelection({
-                            keyId: selectedId,
-                            baseRevisionId: current.base.currentRevisionId,
-                            connectors: confirmedIds,
-                          });
-                        }
+                      onEditDraft={(nextContent) => {
+                        editor.edit(nextContent);
+                        validateDraft.reset();
+                      }}
+                      onConfirm={(nextContent) => {
+                        agentConfirmation.confirm(current.base, nextContent);
                         editor.edit(nextContent);
                         validateDraft.reset();
                       }}
@@ -638,6 +631,7 @@ function AgentConnectorsCard({
   disabled,
   confirmationRequired,
   selectionConfirmed,
+  onEditDraft,
   onConfirm,
 }: {
   agentInstanceId: string;
@@ -647,7 +641,8 @@ function AgentConnectorsCard({
   disabled: boolean;
   confirmationRequired: boolean;
   selectionConfirmed: boolean;
-  onConfirm: (nextContent: string, confirmedIds: readonly string[]) => void;
+  onEditDraft: (nextContent: string) => void;
+  onConfirm: (nextContent: string) => void;
 }) {
   const client = useCoreClient();
   const currentWorkspaceId = useCurrentWorkspaceId();
@@ -656,12 +651,6 @@ function AgentConnectorsCard({
   const parsed = useMemo(() => parseAgentConnectorSelection(draft), [draft]);
   const savedParsed = useMemo(() => parseAgentConnectorSelection(savedContent), [savedContent]);
   const activeAgentId = savedParsed.agentId ?? parsed.agentId ?? agentInstanceId;
-  const parsedKey = `${agentInstanceId}:${parsed.connectors.join(',')}:${parsed.confirmed}`;
-  const [selectionState, setSelectionState] = useState<{
-    key: string;
-    ids: readonly string[];
-  }>(() => ({ key: parsedKey, ids: parsed.connectors }));
-  const chosenIds = selectionState.key === parsedKey ? selectionState.ids : parsed.connectors;
 
   const workspaceChoices = useMemo(
     () =>
@@ -720,9 +709,15 @@ function AgentConnectorsCard({
       if (!entry.removed) ids.add(entry.id);
     }
     for (const selection of workerCheckQuery.data?.selections ?? []) ids.add(selection.entryId);
-    for (const id of chosenIds) ids.add(id);
+    for (const id of savedParsed.connectors) ids.add(id);
+    for (const id of parsed.connectors) ids.add(id);
     return [...ids];
-  }, [catalogEntries, workerCheckQuery.data?.selections, chosenIds]);
+  }, [
+    catalogEntries,
+    workerCheckQuery.data?.selections,
+    savedParsed.connectors,
+    parsed.connectors,
+  ]);
 
   const unavailableActive = workerCheckQuery.isSuccess
     ? workerCheckQuery.data.selections
@@ -738,22 +733,21 @@ function AgentConnectorsCard({
   const hasUncheckedSelections =
     !hasDuplicates &&
     workerCheckQuery.isSuccess &&
-    (dirty || !parsed.confirmed || chosenIds.some((id) => !workerUsability.has(id)));
+    (dirty || !parsed.confirmed || parsed.connectors.some((id) => !workerUsability.has(id)));
 
   function toggleConnector(id: string, selected: boolean) {
+    if (hasDuplicates) return;
     const next = selected
-      ? [...new Set([...chosenIds, id])]
-      : chosenIds.filter((item) => item !== id);
-    setSelectionState({ key: parsedKey, ids: next });
+      ? [...new Set([...parsed.connectors, id])]
+      : parsed.connectors.filter((item) => item !== id);
+    const nextContent = editAgentConnectorsInDraft(draft, next);
+    if (nextContent !== null) onEditDraft(nextContent);
   }
 
   function confirmSelection() {
     if (hasDuplicates) return;
-    const nextContent = applyConfirmedAgentConnectors(draft, chosenIds);
-    if (nextContent !== null) {
-      const verified = parseAgentConnectorSelection(nextContent);
-      onConfirm(nextContent, verified.connectors);
-    }
+    const nextContent = applyConfirmedAgentConnectors(draft, parsed.connectors);
+    if (nextContent !== null) onConfirm(nextContent);
   }
 
   return (
@@ -867,7 +861,7 @@ function AgentConnectorsCard({
             <fieldset className="flex flex-col gap-1.5 border-0 p-0">
               <legend className="text-xs font-bold text-fg-strong">Choose systems</legend>
               {selectableIds.map((id) => {
-                const selected = chosenIds.includes(id);
+                const selected = parsed.connectors.includes(id);
                 const checkedUsable = workerCheckQuery.isSuccess
                   ? workerUsability.get(id)
                   : undefined;
@@ -913,7 +907,7 @@ function AgentConnectorsCard({
 
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" size="sm" isDisabled={disabled} onPress={confirmSelection}>
-              {chosenIds.length > 0 ? 'Confirm these systems' : 'Confirm no systems'}
+              {parsed.connectors.length > 0 ? 'Confirm these systems' : 'Confirm no systems'}
             </Button>
           </div>
         </>

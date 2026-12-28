@@ -37,9 +37,16 @@ import {
   type ConfigApplyResult,
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
-  type ConfigReadResult,
-  createConfigRequestId,
+  type ConfigProviderKeyBinding,
+  type ConfigSource,
+  commitReviewedWrite,
+  formatConfigDocument,
+  formatProviderKeyBinding,
+  type InspectedWriteEntry,
+  inspectSubmittedWrite,
   isConfigUnknownOutcome,
+  type ReviewedConfigWrite,
+  readConfigSources,
   serverConfigKey,
   useConfigDraft,
 } from './config-draft';
@@ -387,19 +394,15 @@ function formatProviderRemovalConfirmation(
   displayName: string,
   providerId: string,
   revisionId: string,
-  binding?: ConfigReadResult['providerKeyBinding']
+  binding?: ConfigProviderKeyBinding
 ): string {
   const bindingLine = binding
-    ? binding.state === 'active'
-      ? ` Saved API key binding: version ${binding.materialVersion} (${binding.secretRef}).`
-      : binding.state === 'revoked'
-        ? ` Saved API key binding: already revoked (${binding.secretRef}).`
-        : ` Saved API key binding: none (${binding.secretRef}).`
+    ? ` Saved API key binding: ${formatProviderKeyBinding(binding)}.`
     : '';
   return `Remove Provider ${displayName}? Provider id: ${providerId}. Revision: ${revisionId}.${bindingLine} Its model routes will stay authored. Subscription slots are retained. Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider later cannot bring that key back.`;
 }
 
-/** Removes the exact reviewed profile snapshot through S2 `config.apply`; account slots remain separate. */
+/** Removes the exact reviewed profile snapshot through `commitReviewedWrite`; account slots remain separate. */
 export function ProfileRemoval({
   client,
   profile,
@@ -413,19 +416,33 @@ export function ProfileRemoval({
 }) {
   const feedback = useContext(ProviderWriteFeedback);
   const refusal = feedback?.refusals.find((row) => row.providerId === profile.id);
+  const lastSubmittedRef = useRef<ReviewedConfigWrite | null>(null);
+  const [unknownRemoval, setUnknownRemoval] = useState<ReviewedConfigWrite | null>(null);
+  const [inspectingRemoval, setInspectingRemoval] = useState(false);
+  const [removalInspectionNote, setRemovalInspectionNote] = useState<string | null>(null);
   const remove = useMutation({
-    onMutate: () => feedback?.setRefusal(profile.id, null),
+    onMutate: () => {
+      feedback?.setRefusal(profile.id, null);
+      setUnknownRemoval(null);
+      setRemovalInspectionNote(null);
+    },
     onError: (error) => {
-      if (accessDenied(error))
+      if (accessDenied(error)) {
         feedback?.setRefusal(profile.id, 'The Provider was not removed. Access denied.');
+        return;
+      }
+      if (isConfigUnknownOutcome(error) && lastSubmittedRef.current) {
+        setUnknownRemoval(lastSubmittedRef.current);
+      }
     },
     mutationFn: async (): Promise<
       | { readonly cancelled: true }
       | { readonly cancelled: false; readonly applied: ConfigApplyResult }
     > => {
       const key = serverConfigKey('provider', profile.id);
-      const selected = await client.operations['config.read']({ key });
+      const [selected] = await readConfigSources(client, [key]);
       if (
+        !selected ||
         !selected.currentRevisionId ||
         !selected.selectedRevision ||
         selected.selectedRevision.removed
@@ -448,18 +465,28 @@ export function ProfileRemoval({
         )
       );
       if (!confirmed) return { cancelled: true };
-      const applied = await client.operations['config.apply']({
-        requestId: createConfigRequestId(),
-        key,
+      const plan: ReviewedConfigWrite = {
+        scopeKind: 'server',
+        ownerId: 'server',
         targetGeneration: selected.targetGeneration,
-        expectedRevisionId: selected.currentRevisionId,
-        text: null,
-        remove: true,
+        entries: [
+          {
+            key,
+            expectedRevisionId: selected.currentRevisionId,
+            remove: true,
+            text: null,
+            ...(selected.providerKeyBinding
+              ? { expectedProviderKey: selected.providerKeyBinding }
+              : {}),
+            source: selected,
+          },
+        ],
         reason: `Remove provider ${profile.id}`,
-        ...(selected.providerKeyBinding
-          ? { expectedProviderKey: selected.providerKeyBinding }
-          : {}),
-      });
+      };
+      lastSubmittedRef.current = plan;
+      const committed = await commitReviewedWrite(client, plan);
+      if (committed.kind !== 'single') throw new Error('Unexpected bundle result.');
+      const applied = committed.applied;
       feedback?.recordRemoval?.({
         providerId: profile.id,
         displayName: reviewedName,
@@ -472,6 +499,45 @@ export function ProfileRemoval({
       return { cancelled: false, applied };
     },
   });
+
+  async function inspectRemovalOutcome() {
+    if (!unknownRemoval || inspectingRemoval) return;
+    setInspectingRemoval(true);
+    setRemovalInspectionNote(null);
+    try {
+      const inspected = await inspectSubmittedWrite(client, unknownRemoval);
+      const entry = inspected.entries[0]!;
+      if (inspected.outcome === 'completed') {
+        setUnknownRemoval(null);
+        remove.reset();
+        setRemovalInspectionNote(
+          `Observed current state: provider is removed at revision ${entry.currentRevisionId ?? 'unknown'}. Check the Vault for external key erasure.`
+        );
+        onChanged();
+      } else if (inspected.outcome === 'not-applied') {
+        setUnknownRemoval(null);
+        remove.reset();
+        const bindingNote = entry.currentSource.providerKeyBinding
+          ? ` (${formatProviderKeyBinding(entry.currentSource.providerKeyBinding)})`
+          : '';
+        setRemovalInspectionNote(
+          `Observed current state: provider is still present at reviewed revision ${entry.currentRevisionId}${bindingNote}. You may remove it again after fresh review.`
+        );
+      } else {
+        const bindingNote = entry.currentSource.providerKeyBinding
+          ? ` · binding ${formatProviderKeyBinding(entry.currentSource.providerKeyBinding)}`
+          : '';
+        setRemovalInspectionNote(
+          `Observed current state: provider changed from reviewed revision ${entry.expectedRevisionId} to ${entry.currentRevisionId ?? 'absent'}${bindingNote}. Removal remains unresolved.`
+        );
+      }
+    } catch {
+      setRemovalInspectionNote('Could not inspect provider state. Try inspecting again.');
+    } finally {
+      setInspectingRemoval(false);
+    }
+  }
+
   const applied = remove.isSuccess && !remove.data.cancelled ? remove.data.applied : null;
   const erasure = applied?.externalErasure ? externalErasureMessage(applied.externalErasure) : null;
   return (
@@ -480,6 +546,9 @@ export function ProfileRemoval({
         <InlineAlert message={refusal.message} />
       ) : remove.isError ? (
         <InlineAlert message={removalFailure(remove.error)} />
+      ) : null}
+      {removalInspectionNote ? (
+        <InlineAlert variant="notice" message={removalInspectionNote} />
       ) : null}
       {applied && !feedback?.recordRemoval ? (
         <>
@@ -496,27 +565,31 @@ export function ProfileRemoval({
           ) : null}
         </>
       ) : null}
-      <div>
-        <Button
-          variant="negative"
-          fillStyle="outline"
-          size="sm"
-          isDisabled={disconnected || remove.isPending}
-          onPress={() => remove.mutate()}
-        >
-          Remove Provider
-        </Button>
+      <div className="flex flex-wrap gap-2">
+        {unknownRemoval ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            isDisabled={disconnected || inspectingRemoval}
+            onPress={() => void inspectRemovalOutcome()}
+          >
+            Inspect current state
+          </Button>
+        ) : (
+          <Button
+            variant="negative"
+            fillStyle="outline"
+            size="sm"
+            isDisabled={disconnected || remove.isPending}
+            onPress={() => remove.mutate()}
+          >
+            Remove Provider
+          </Button>
+        )}
       </div>
     </div>
   );
 }
-
-type ProviderSource = {
-  targetGeneration: string;
-  revisionId: string;
-  document: Record<string, unknown>;
-  secretRef: string | null;
-};
 
 function readProviderSecretRef(document: Record<string, unknown> | null): string | null {
   const source = document?.credentialSource;
@@ -529,27 +602,12 @@ function readProviderSecretRef(document: Record<string, unknown> | null): string
   return null;
 }
 
-async function readProviderSource(
+async function readProviderConfigSource(
   client: CoreClient,
   providerId: string
-): Promise<ProviderSource | null> {
-  const read = await client.operations['config.read']({
-    key: serverConfigKey('provider', providerId),
-  });
-  if (
-    !read.currentRevisionId ||
-    !read.selectedRevision ||
-    read.selectedRevision.removed ||
-    !read.document
-  ) {
-    return null;
-  }
-  return {
-    targetGeneration: read.targetGeneration,
-    revisionId: read.currentRevisionId,
-    document: read.document,
-    secretRef: readProviderSecretRef(read.document),
-  };
+): Promise<ConfigSource | null> {
+  const [source] = await readConfigSources(client, [serverConfigKey('provider', providerId)]);
+  return source && source.exists ? source : null;
 }
 
 type KeyBindingNotice =
@@ -586,6 +644,7 @@ export function KeyProviderCard({
   const pendingKeyRef = useRef<string | null>(null);
   const [bindingNotice, setBindingNotice] = useState<KeyBindingNotice | null>(null);
   const [uncertainSave, setUncertainSave] = useState(false);
+  const [reloadedBindingNotice, setReloadedBindingNotice] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
   const queryClient = useQueryClient();
@@ -600,7 +659,7 @@ export function KeyProviderCard({
   const acceptsKey = ['direct', 'llm-gateway', 'custom'].includes(profile.kind);
   const sourceQuery = useQuery({
     queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id],
-    queryFn: () => readProviderSource(client, profile.id),
+    queryFn: () => readProviderConfigSource(client, profile.id),
     enabled: acceptsKey && !disconnected,
     staleTime: Infinity,
     refetchOnMount: 'always',
@@ -608,7 +667,7 @@ export function KeyProviderCard({
     retry: false,
   });
   const current = sourceQuery.data ?? null;
-  const [draft, setDraft] = useState<ProviderSource | null>(null);
+  const [draft, setDraft] = useState<ConfigSource | null>(null);
   function bindingChanged(error: unknown) {
     if (!(error instanceof ApiCallError && error.code === 'provider_api_key_reference_changed'))
       return false;
@@ -622,6 +681,7 @@ export function KeyProviderCard({
     onMutate: () => {
       setSavedNotice(null);
       setUncertainSave(false);
+      setReloadedBindingNotice(null);
     },
     onError: (error) => {
       pendingKeyRef.current = null;
@@ -645,10 +705,11 @@ export function KeyProviderCard({
     mutationFn: () => {
       const submittedKey = pendingKeyRef.current ?? '';
       pendingKeyRef.current = null;
-      if (!draft) throw new Error('Provider source unavailable.');
+      const target = draft ?? current;
+      if (!target) throw new Error('Provider source unavailable.');
       return client.operations['vault.provider-api-key-set']({
         providerId: profile.id,
-        expectedSecretRef: draft.secretRef,
+        expectedSecretRef: readProviderSecretRef(target.document),
         apiKey: submittedKey,
       });
     },
@@ -657,6 +718,7 @@ export function KeyProviderCard({
       setKey('');
       setBindingNotice(null);
       setUncertainSave(false);
+      setReloadedBindingNotice(null);
       setDraft(null);
       setSavedNotice('API key saved.');
       void sourceQuery.refetch();
@@ -695,6 +757,7 @@ export function KeyProviderCard({
                 setKey(value);
                 feedback?.setRefusal(profile.id, null);
                 setSavedNotice(null);
+                setReloadedBindingNotice(null);
                 save.reset();
               }}
               isDisabled={
@@ -717,6 +780,9 @@ export function KeyProviderCard({
               <InlineAlert message={failureMessage(save.error, 'API-key replacement')} />
             ) : null}
             {bindingNotice ? <InlineAlert message={bindingNotice.message} /> : null}
+            {reloadedBindingNotice ? (
+              <InlineAlert variant="notice" message={reloadedBindingNotice} />
+            ) : null}
             {savedNotice ? (
               <p role="status" className="text-xs text-positive-fg">
                 {savedNotice}
@@ -728,8 +794,23 @@ export function KeyProviderCard({
                   size="sm"
                   isDisabled={disconnected || sourceQuery.isFetching}
                   onPress={async () => {
+                    const wasUncertain = uncertainSave;
+                    const previousBinding = (draft ?? current)?.providerKeyBinding;
                     const result = await sourceQuery.refetch();
                     if (result.isError) return;
+                    const reloaded = result.data;
+                    if (wasUncertain) {
+                      const nextBinding = reloaded?.providerKeyBinding;
+                      const currentLabel = nextBinding
+                        ? formatProviderKeyBinding(nextBinding)
+                        : 'unavailable';
+                      const priorLabel = previousBinding
+                        ? ` (was ${formatProviderKeyBinding(previousBinding)} before submission)`
+                        : '';
+                      setReloadedBindingNotice(
+                        `Reloaded API key binding: ${currentLabel}${priorLabel}. A newer version alone cannot confirm which writer succeeded; decide whether to rotate again.`
+                      );
+                    }
                     setDraft(null);
                     setBindingNotice(null);
                     setUncertainSave(false);
@@ -784,6 +865,23 @@ const STEP_NAMES = [
   'Login observation',
 ] as const;
 
+function buildSubscriptionProviderDocument(input: SetupRequest): Record<string, unknown> {
+  return {
+    schemaVersion: 2,
+    id: input.id,
+    displayName: input.id,
+    kind: 'oauth',
+    vendor: VENDORS[input.provider],
+    models: input.models,
+    defaultModel: input.models[0],
+    credentialSource: {
+      kind: 'subscription',
+      subscriptionProviderId: input.provider,
+      accountSlotId: input.slot,
+    },
+  };
+}
+
 /** Guides independent owner operations, retaining each completed step and retrying only the observed failed dependency. */
 export function GuidedSubscriptionSetup({
   client,
@@ -806,8 +904,10 @@ export function GuidedSubscriptionSetup({
   const [failedStep, setFailedStep] = useState<number | null>(null);
   const [uncertainStep, setUncertainStep] = useState<number | null>(null);
   const [inspectionNote, setInspectionNote] = useState<string | null>(null);
+  const [divergedProfile, setDivergedProfile] = useState<InspectedWriteEntry | null>(null);
   const [inspecting, setInspecting] = useState(false);
   const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
+  const submittedProfileWriteRef = useRef<ReviewedConfigWrite | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -820,6 +920,7 @@ export function GuidedSubscriptionSetup({
   const setup = useMutation({
     onMutate: () => {
       setInspectionNote(null);
+      setDivergedProfile(null);
       setUncertainStep(null);
     },
     onError: (error) => {
@@ -837,39 +938,32 @@ export function GuidedSubscriptionSetup({
           });
         if (step === 1) {
           const providerKey = serverConfigKey('provider', input.id);
-          const existing = await client.operations['config.read']({ key: providerKey });
-          if (existing.selectedRevision && !existing.selectedRevision.removed) {
+          const [existingSource] = await readConfigSources(client, [providerKey]);
+          if (!existingSource) throw new Error('Provider configuration source unavailable.');
+          if (existingSource.exists) {
             throw new ApiCallError(409, `Provider "${input.id}" already exists.`, {
               code: 'config_revision_conflict',
             });
           }
-          const result = await client.operations['config.apply']({
-            requestId: createConfigRequestId(),
-            key: providerKey,
-            targetGeneration: existing.targetGeneration,
-            expectedRevisionId: existing.currentRevisionId,
-            text: `${JSON.stringify(
+          const plan: ReviewedConfigWrite = {
+            scopeKind: 'server',
+            ownerId: 'server',
+            targetGeneration: existingSource.targetGeneration,
+            entries: [
               {
-                schemaVersion: 2,
-                id: input.id,
-                displayName: input.id,
-                kind: 'oauth',
-                vendor: VENDORS[input.provider],
-                models: input.models,
-                defaultModel: input.models[0],
-                credentialSource: {
-                  kind: 'subscription',
-                  subscriptionProviderId: input.provider,
-                  accountSlotId: input.slot,
-                },
+                key: providerKey,
+                expectedRevisionId: existingSource.currentRevisionId,
+                remove: false,
+                text: formatConfigDocument(buildSubscriptionProviderDocument(input)),
+                source: existingSource,
               },
-              null,
-              2
-            )}\n`,
-            remove: false,
+            ],
             reason: `Create subscription provider ${input.id}`,
-          });
-          setProfile(result);
+          };
+          submittedProfileWriteRef.current = plan;
+          const committed = await commitReviewedWrite(client, plan);
+          if (committed.kind !== 'single') throw new Error('Unexpected bundle result.');
+          setProfile(committed.applied);
         }
         if (step === 2) {
           const result = await client.operations['provider-subscription.login-start']({
@@ -905,6 +999,7 @@ export function GuidedSubscriptionSetup({
     if (!request || uncertainStep === null || inspecting) return;
     setInspecting(true);
     setInspectionNote(null);
+    setDivergedProfile(null);
     try {
       onChanged();
       if (uncertainStep === 0) {
@@ -923,42 +1018,34 @@ export function GuidedSubscriptionSetup({
           setInspectionNote('Account slot was not found. You may retry slot creation explicitly.');
         }
       } else if (uncertainStep === 1) {
-        const currentProvider = await client.operations['config.read']({
-          key: serverConfigKey('provider', request.id),
-        });
-        if (currentProvider.selectedRevision && !currentProvider.selectedRevision.removed) {
-          const doc = currentProvider.document as {
-            kind?: unknown;
-            credentialSource?: {
-              kind?: unknown;
-              subscriptionProviderId?: unknown;
-              accountSlotId?: unknown;
-            };
-          } | null;
-          const matchesRequest =
-            doc?.kind === 'oauth' &&
-            doc.credentialSource?.kind === 'subscription' &&
-            doc.credentialSource.subscriptionProviderId === request.provider &&
-            doc.credentialSource.accountSlotId === request.slot;
-          if (matchesRequest) {
-            nextStep.current = 2;
-            setCompleted(2);
-            setFailedStep(null);
-            setUncertainStep(null);
-            setup.reset();
-            setInspectionNote(
-              `Provider profile already exists at revision ${currentProvider.currentRevisionId}. Continue with device login.`
-            );
-          } else {
-            setUncertainStep(null);
-            setInspectionNote(
-              `Provider "${request.id}" already exists with different settings at revision ${currentProvider.currentRevisionId}. Review it in Providers before continuing.`
-            );
-          }
-        } else {
+        const submittedWrite = submittedProfileWriteRef.current;
+        if (!submittedWrite) {
+          setInspectionNote('No submitted profile write to compare. Start another setup.');
+          return;
+        }
+        const inspected = await inspectSubmittedWrite(client, submittedWrite);
+        const entry = inspected.entries[0]!;
+        if (inspected.outcome === 'completed') {
+          nextStep.current = 2;
+          setCompleted(2);
+          setFailedStep(null);
           setUncertainStep(null);
+          setDivergedProfile(null);
+          setup.reset();
+          setInspectionNote(
+            `Provider profile matches the submitted settings at revision ${entry.currentRevisionId}. Continue with device login.`
+          );
+        } else if (inspected.outcome === 'not-applied') {
+          setUncertainStep(null);
+          setDivergedProfile(null);
           setInspectionNote(
             'Provider profile was not found. You may retry profile creation explicitly.'
+          );
+        } else {
+          // Stay unresolved when the current profile differs from the exact submitted document.
+          setDivergedProfile(entry);
+          setInspectionNote(
+            `Provider "${request.id}" at revision ${entry.currentRevisionId ?? 'Not present'} does not match the submitted profile. Profile creation remains unresolved.`
           );
         }
       } else if (uncertainStep === 2) {
@@ -1091,7 +1178,9 @@ export function GuidedSubscriptionSetup({
                     : 'completed'
                   : failedStep === index && setup.isError
                     ? isConfigUnknownOutcome(setup.error)
-                      ? `outcome unknown. Inspect current state before retrying ${name.toLowerCase()}.`
+                      ? index === 1 && divergedProfile
+                        ? 'unresolved (current server profile differs from submitted settings).'
+                        : `outcome unknown. Inspect current state before retrying ${name.toLowerCase()}.`
                       : failureMessage(setup.error, name.toLowerCase())
                     : failedStep === index
                       ? 'pending'
@@ -1101,6 +1190,25 @@ export function GuidedSubscriptionSetup({
           </div>
         ) : null}
         {inspectionNote ? <InlineAlert variant="notice" message={inspectionNote} /> : null}
+        {divergedProfile ? (
+          <div className="flex flex-col gap-1.5 text-xs">
+            <p className="text-fg-muted">Submitted profile:</p>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-ok bg-sunken p-2">
+              {divergedProfile.submittedDocument
+                ? JSON.stringify(divergedProfile.submittedDocument, null, 2)
+                : 'None'}
+            </pre>
+            <p className="text-fg-muted">
+              Current server profile (revision {divergedProfile.currentRevisionId ?? 'Not present'}
+              ):
+            </p>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-ok bg-sunken p-2">
+              {divergedProfile.currentDocument
+                ? JSON.stringify(divergedProfile.currentDocument, null, 2)
+                : 'Not present'}
+            </pre>
+          </div>
+        ) : null}
         {profile?.revisionId ? (
           <>
             <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
@@ -1192,7 +1300,9 @@ export function GuidedSubscriptionSetup({
               setFailedStep(null);
               setUncertainStep(null);
               setInspectionNote(null);
+              setDivergedProfile(null);
               setProfile(null);
+              submittedProfileWriteRef.current = null;
               nextStep.current = 0;
               setup.reset();
               setLoginSubject(null);

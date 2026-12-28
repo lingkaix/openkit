@@ -27,11 +27,17 @@ import {
 } from '../../primitives';
 import {
   ActivationNotices,
-  applyConfigBundle,
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
-  createConfigRequestId,
+  type ConfigSource,
+  commitReviewedWrite,
+  formatConfigDocument,
+  type InspectedWriteResult,
+  inspectSubmittedWrite,
+  isConfigConflictError,
   isConfigUnknownOutcome,
+  type ReviewedConfigWrite,
+  readConfigSources,
   serverConfigKey,
 } from './config-draft';
 import {
@@ -1882,11 +1888,13 @@ export function dependencyMessage(error: unknown, dependency: string): string {
 
 class PresetReplacementRequiredError extends Error {
   readonly modelId: string;
-  constructor(modelId: string) {
+  readonly gatewayRevisionId: string | null;
+  constructor(modelId: string, gatewayRevisionId: string | null) {
     super(
-      `Model setup "${modelId}" uses a preset. Edit its preset in Model routes instead, or explicitly choose to replace the preset below.`
+      `Model setup "${modelId}" uses a preset${gatewayRevisionId ? ` (Gateway revision ${gatewayRevisionId})` : ''}. Edit its preset in Model routes instead, or explicitly choose to replace the preset below.`
     );
     this.modelId = modelId;
+    this.gatewayRevisionId = gatewayRevisionId;
   }
 }
 
@@ -1896,6 +1904,74 @@ class UnsupportedRoutesShapeError extends Error {
       `Model setup "${modelId}" has an unsupported routes configuration. Edit it directly in Configuration.`
     );
   }
+}
+
+interface ReviewedFormPlan {
+  readonly presetModelId: string | null;
+  readonly gatewayRevisionId: string | null;
+  readonly plan: ReviewedConfigWrite;
+}
+
+function buildBundledGatewayPlan(
+  gatewaySource: ConfigSource,
+  providerId: string,
+  selectedDefault: string,
+  bundledModelId: string,
+  routeDisplayName: string
+):
+  | { readonly kind: 'ready'; readonly text: string }
+  | { readonly kind: 'preset-confirmation-needed'; readonly replacementText: string }
+  | { readonly kind: 'unsupported-routes-shape' } {
+  const gatewayBase =
+    gatewaySource.exists && gatewaySource.document
+      ? gatewaySource.document
+      : {
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          enabled: true,
+          logicalModels: [],
+        };
+  const existingModels = Array.isArray(gatewayBase.logicalModels)
+    ? [...(gatewayBase.logicalModels as Record<string, unknown>[])]
+    : [];
+  const newRoute = {
+    id: `${providerId}-${selectedDefault}`.replace(/[^A-Za-z0-9._-]/g, '-'),
+    providerProfileId: providerId,
+    providerModel: selectedDefault,
+  };
+  const matchIndex = existingModels.findIndex((item) => item.id === bundledModelId);
+  if (matchIndex >= 0) {
+    const target = existingModels[matchIndex]!;
+    if (target.routes === 'preset') {
+      const replacementModels = [...existingModels];
+      replacementModels[matchIndex] = { ...target, routes: [newRoute] };
+      return {
+        kind: 'preset-confirmation-needed',
+        replacementText: formatConfigDocument({
+          ...gatewayBase,
+          logicalModels: replacementModels,
+        }),
+      };
+    }
+    if (Array.isArray(target.routes)) {
+      existingModels[matchIndex] = { ...target, routes: [...target.routes, newRoute] };
+      return {
+        kind: 'ready',
+        text: formatConfigDocument({ ...gatewayBase, logicalModels: existingModels }),
+      };
+    }
+    return { kind: 'unsupported-routes-shape' };
+  }
+  existingModels.push({
+    id: bundledModelId,
+    displayName: routeDisplayName || bundledModelId,
+    contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+    routes: [newRoute],
+  });
+  return {
+    kind: 'ready',
+    text: formatConfigDocument({ ...gatewayBase, logicalModels: existingModels }),
+  };
 }
 
 /** Creates one Provider v2 standing configuration (optionally bundled with a Gateway model route). */
@@ -1915,6 +1991,7 @@ function ProviderProfileForm({
   const [id, setId] = useState('');
   const vaultCandidate = useRef<{ providerId: string; referenceId: string } | null>(null);
   const pendingKeyRef = useRef<string | null>(null);
+  const lastSubmittedWriteRef = useRef<ReviewedConfigWrite | null>(null);
   const [displayName, setDisplayName] = useState('');
   const [kind, setKind] = useState<(typeof PROVIDER_KINDS)[number]>('custom');
   const [vendor, setVendor] = useState('');
@@ -1925,8 +2002,20 @@ function ProviderProfileForm({
   const [oauthAccountKey, setOauthAccountKey] = useState<string | null>(null);
   const [routeModelId, setRouteModelId] = useState('');
   const [routeDisplayName, setRouteDisplayName] = useState('');
-  const [replacePresetTarget, setReplacePresetTarget] = useState<string | null>(null);
+  const [reviewedPlan, setReviewedPlan] = useState<ReviewedFormPlan | null>(null);
   const [replacePresetConfirmed, setReplacePresetConfirmed] = useState(false);
+  const [headChanged, setHeadChanged] = useState<{
+    readonly message: string;
+    readonly reviewedSummary: string | null;
+    readonly blockedByExisting?: boolean;
+  } | null>(null);
+  const [reviewingHead, setReviewingHead] = useState(false);
+  const [unknownWrite, setUnknownWrite] = useState<ReviewedConfigWrite | null>(null);
+  const [inspectingUnknown, setInspectingUnknown] = useState(false);
+  const [inspectionResult, setInspectionResult] = useState<{
+    readonly note: string;
+    readonly inspected?: InspectedWriteResult;
+  } | null>(null);
   useEffect(
     () => () => {
       pendingKeyRef.current = null;
@@ -1943,6 +2032,78 @@ function ProviderProfileForm({
       accountSlotId: account.accountSlotId,
     }))
   );
+
+  function buildProviderDocument(providerId: string): Record<string, unknown> {
+    const modelList = models
+      .split(/[,\n]/)
+      .map((model) => model.trim())
+      .filter(Boolean);
+    const selectedDefault = defaultModel.trim();
+    let credentialSource:
+      | { kind: 'none' }
+      | { kind: 'vault-key'; secretRef: string }
+      | {
+          kind: 'subscription';
+          subscriptionProviderId: SubscriptionProviderId;
+          accountSlotId: string;
+        };
+    const profile: Record<string, unknown> = {
+      schemaVersion: 2,
+      id: providerId,
+      displayName: displayName.trim(),
+      kind,
+      models: modelList,
+      defaultModel: selectedDefault,
+    };
+    if (kind === 'oauth') {
+      const selected = oauthSlots.find((slot) => slot.id === oauthAccountKey);
+      if (!selected) {
+        throw new Error('Select an existing subscription account slot.');
+      }
+      profile.vendor = OAUTH_VENDORS[selected.subscriptionProviderId];
+      credentialSource = {
+        kind: 'subscription',
+        subscriptionProviderId: selected.subscriptionProviderId,
+        accountSlotId: selected.accountSlotId,
+      };
+    } else {
+      if (vendor.trim()) profile.vendor = vendor.trim();
+      if (baseUrl.trim()) profile.baseUrl = baseUrl.trim();
+      if (needsInitialKey) {
+        if (vaultCandidate.current?.providerId !== providerId)
+          vaultCandidate.current = { providerId, referenceId: allocateEntityId('vault') };
+        credentialSource = {
+          kind: 'vault-key',
+          secretRef: `vault://${vaultCandidate.current.referenceId}`,
+        };
+      } else {
+        credentialSource = { kind: 'none' };
+      }
+    }
+    profile.credentialSource = credentialSource;
+    return profile;
+  }
+
+  function clearFormState() {
+    vaultCandidate.current = null;
+    lastSubmittedWriteRef.current = null;
+    setId('');
+    setDisplayName('');
+    setVendor('');
+    setBaseUrl('');
+    setModels('');
+    setDefaultModel('');
+    setInitialApiKey('');
+    setOauthAccountKey(null);
+    setRouteModelId('');
+    setRouteDisplayName('');
+    setReviewedPlan(null);
+    setReplacePresetConfirmed(false);
+    setHeadChanged(null);
+    setUnknownWrite(null);
+    setInspectionResult(null);
+  }
+
   const create = useMutation({
     mutationFn: async (): Promise<{
       revisionId: string | null;
@@ -1951,60 +2112,57 @@ function ProviderProfileForm({
     }> => {
       const submittedKey = pendingKeyRef.current ?? '';
       pendingKeyRef.current = null;
-      const providerId = id.trim();
-      const modelList = models
-        .split(/[,\n]/)
-        .map((model) => model.trim())
-        .filter(Boolean);
-      const selectedDefault = defaultModel.trim();
-      let credentialSource:
-        | { kind: 'none' }
-        | { kind: 'vault-key'; secretRef: string }
-        | {
-            kind: 'subscription';
-            subscriptionProviderId: SubscriptionProviderId;
-            accountSlotId: string;
-          };
-      const profile: Record<string, unknown> = {
-        schemaVersion: 2,
-        id: providerId,
-        displayName: displayName.trim(),
-        kind,
-        models: modelList,
-        defaultModel: selectedDefault,
-      };
-      if (kind === 'oauth') {
-        const selected = oauthSlots.find((slot) => slot.id === oauthAccountKey);
-        if (!selected) {
-          throw new Error('Select an existing subscription account slot.');
+
+      // When committing an already-reviewed single or bundled plan (after preset review or
+      // Review current state), submit that exact pinned ReviewedConfigWrite without re-reading
+      // heads so a concurrent change always fails closed.
+      if (reviewedPlan !== null) {
+        if (reviewedPlan.presetModelId !== null && !replacePresetConfirmed) {
+          throw new PresetReplacementRequiredError(
+            reviewedPlan.presetModelId,
+            reviewedPlan.gatewayRevisionId
+          );
         }
-        profile.vendor = OAUTH_VENDORS[selected.subscriptionProviderId];
-        credentialSource = {
-          kind: 'subscription',
-          subscriptionProviderId: selected.subscriptionProviderId,
-          accountSlotId: selected.accountSlotId,
+        if (needsInitialKey && !submittedKey) {
+          throw new Error('Enter an initial API key for this provider.');
+        }
+        lastSubmittedWriteRef.current = reviewedPlan.plan;
+        const committed = await commitReviewedWrite(
+          client,
+          reviewedPlan.plan,
+          needsInitialKey ? { initialProviderApiKey: submittedKey } : undefined
+        );
+        if (committed.kind === 'bundle') {
+          const providerMember = committed.applied.results.find(
+            (item) => item.key.kind === 'provider'
+          );
+          return {
+            revisionId: providerMember?.revisionId ?? null,
+            horizons: committed.applied.results.flatMap((item) => item.horizons),
+            warnings: committed.applied.results.flatMap((item) => item.warnings),
+          };
+        }
+        return {
+          revisionId: committed.applied.revisionId,
+          horizons: committed.applied.horizons,
+          warnings: committed.applied.warnings,
         };
-      } else {
-        if (vendor.trim()) profile.vendor = vendor.trim();
-        if (baseUrl.trim()) profile.baseUrl = baseUrl.trim();
-        if (needsInitialKey) {
-          if (!submittedKey) {
-            throw new Error('Enter an initial API key for this provider.');
-          }
-          if (vaultCandidate.current?.providerId !== providerId)
-            vaultCandidate.current = { providerId, referenceId: allocateEntityId('vault') };
-          credentialSource = {
-            kind: 'vault-key',
-            secretRef: `vault://${vaultCandidate.current.referenceId}`,
-          };
-        } else {
-          credentialSource = { kind: 'none' };
-        }
       }
-      profile.credentialSource = credentialSource;
+
+      const providerId = id.trim();
+      if (needsInitialKey && !submittedKey) {
+        throw new Error('Enter an initial API key for this provider.');
+      }
+      const providerText = formatConfigDocument(buildProviderDocument(providerId));
       const providerKey = serverConfigKey('provider', providerId);
-      const existingProvider = await client.operations['config.read']({ key: providerKey });
-      if (existingProvider.selectedRevision && !existingProvider.selectedRevision.removed) {
+      const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
+      const gatewayKey = serverConfigKey('gateway');
+      const sources = await readConfigSources(
+        client,
+        bundledModelId ? [providerKey, gatewayKey] : [providerKey]
+      );
+      const existingProvider = sources[0]!;
+      if (existingProvider.exists) {
         throw new ApiCallError(409, `Provider "${providerId}" already exists.`, {
           code: 'config_revision_conflict',
         });
@@ -2016,117 +2174,149 @@ function ProviderProfileForm({
           { code: 'config_revision_conflict' }
         );
       }
-      const providerText = `${JSON.stringify(profile, null, 2)}\n`;
-      const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
       if (bundledModelId) {
-        const gatewayKey = serverConfigKey('gateway');
-        const gatewayRead = await client.operations['config.read']({ key: gatewayKey });
-        const gatewayBase =
-          gatewayRead.document &&
-          gatewayRead.selectedRevision &&
-          !gatewayRead.selectedRevision.removed
-            ? gatewayRead.document
-            : {
-                schemaVersion: 1,
-                requiredFeatures: ['gateway.routing.v1'],
-                enabled: true,
-                logicalModels: [],
-              };
-        const existingModels = Array.isArray(gatewayBase.logicalModels)
-          ? [...(gatewayBase.logicalModels as Record<string, unknown>[])]
-          : [];
-        const newRoute = {
-          id: `${providerId}-${selectedDefault}`.replace(/[^A-Za-z0-9._-]/g, '-'),
-          providerProfileId: providerId,
-          providerModel: selectedDefault,
-        };
-        const matchIndex = existingModels.findIndex((item) => item.id === bundledModelId);
-        if (matchIndex >= 0) {
-          const target = existingModels[matchIndex]!;
-          if (target.routes === 'preset') {
-            if (!(replacePresetConfirmed && replacePresetTarget === bundledModelId)) {
-              setReplacePresetTarget(bundledModelId);
-              throw new PresetReplacementRequiredError(bundledModelId);
-            }
-            existingModels[matchIndex] = { ...target, routes: [newRoute] };
-          } else if (Array.isArray(target.routes)) {
-            existingModels[matchIndex] = { ...target, routes: [...target.routes, newRoute] };
-          } else {
-            throw new UnsupportedRoutesShapeError(bundledModelId);
-          }
-        } else {
-          existingModels.push({
-            id: bundledModelId,
-            displayName: routeDisplayName.trim() || bundledModelId,
-            contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-            routes: [newRoute],
-          });
+        const gatewaySource = sources[1]!;
+        if (gatewaySource.targetGeneration !== existingProvider.targetGeneration) {
+          throw new ApiCallError(
+            409,
+            'Configuration generation changed while reading target settings.',
+            { code: 'config_revision_conflict' }
+          );
         }
-        const gatewayText = `${JSON.stringify(
-          { ...gatewayBase, logicalModels: existingModels },
-          null,
-          2
-        )}\n`;
-        const bundleResult = await applyConfigBundle(client, {
+        const gatewayPlan = buildBundledGatewayPlan(
+          gatewaySource,
+          providerId,
+          defaultModel.trim(),
+          bundledModelId,
+          routeDisplayName.trim()
+        );
+        if (gatewayPlan.kind === 'preset-confirmation-needed') {
+          const plan: ReviewedConfigWrite = {
+            scopeKind: 'server',
+            ownerId: 'server',
+            targetGeneration: gatewaySource.targetGeneration,
+            entries: [
+              {
+                key: providerKey,
+                expectedRevisionId: existingProvider.currentRevisionId,
+                remove: false,
+                text: providerText,
+                source: existingProvider,
+              },
+              {
+                key: gatewayKey,
+                expectedRevisionId: gatewaySource.currentRevisionId,
+                remove: false,
+                text: gatewayPlan.replacementText,
+                source: gatewaySource,
+              },
+            ],
+            reason: `Create provider ${providerId} with model route ${bundledModelId}`,
+          };
+          setReviewedPlan({
+            presetModelId: bundledModelId,
+            gatewayRevisionId: gatewaySource.currentRevisionId,
+            plan,
+          });
+          setReplacePresetConfirmed(false);
+          throw new PresetReplacementRequiredError(bundledModelId, gatewaySource.currentRevisionId);
+        }
+        if (gatewayPlan.kind === 'unsupported-routes-shape') {
+          throw new UnsupportedRoutesShapeError(bundledModelId);
+        }
+        const plan: ReviewedConfigWrite = {
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: existingProvider.targetGeneration,
-          members: [
+          targetGeneration: gatewaySource.targetGeneration,
+          entries: [
             {
               key: providerKey,
               expectedRevisionId: existingProvider.currentRevisionId,
+              remove: false,
               text: providerText,
+              source: existingProvider,
             },
             {
               key: gatewayKey,
-              expectedRevisionId: gatewayRead.currentRevisionId,
-              text: gatewayText,
+              expectedRevisionId: gatewaySource.currentRevisionId,
+              remove: false,
+              text: gatewayPlan.text,
+              source: gatewaySource,
             },
           ],
           reason: `Create provider ${providerId} with model route ${bundledModelId}`,
-        });
-        const providerMember = bundleResult.results.find((item) => item.key.kind === 'provider');
+        };
+        lastSubmittedWriteRef.current = plan;
+        const committed = await commitReviewedWrite(client, plan);
+        if (committed.kind !== 'bundle') throw new Error('Unexpected single apply result.');
+        const providerMember = committed.applied.results.find(
+          (item) => item.key.kind === 'provider'
+        );
         return {
           revisionId: providerMember?.revisionId ?? null,
-          horizons: bundleResult.results.flatMap((item) => item.horizons),
-          warnings: bundleResult.results.flatMap((item) => item.warnings),
+          horizons: committed.applied.results.flatMap((item) => item.horizons),
+          warnings: committed.applied.results.flatMap((item) => item.warnings),
         };
       }
-      const applied = await client.operations['config.apply']({
-        requestId: createConfigRequestId(),
-        key: providerKey,
+      const plan: ReviewedConfigWrite = {
+        scopeKind: 'server',
+        ownerId: 'server',
         targetGeneration: existingProvider.targetGeneration,
-        expectedRevisionId: existingProvider.currentRevisionId,
-        text: providerText,
-        remove: false,
+        entries: [
+          {
+            key: providerKey,
+            expectedRevisionId: existingProvider.currentRevisionId,
+            remove: false,
+            text: providerText,
+            source: existingProvider,
+          },
+        ],
         reason: `Create provider profile ${providerId}`,
-        ...(needsInitialKey ? { initialProviderApiKey: submittedKey } : {}),
-      });
+      };
+      lastSubmittedWriteRef.current = plan;
+      const committed = await commitReviewedWrite(
+        client,
+        plan,
+        needsInitialKey ? { initialProviderApiKey: submittedKey } : undefined
+      );
+      if (committed.kind !== 'single') throw new Error('Unexpected bundle apply result.');
       return {
-        revisionId: applied.revisionId,
-        horizons: applied.horizons,
-        warnings: applied.warnings,
+        revisionId: committed.applied.revisionId,
+        horizons: committed.applied.horizons,
+        warnings: committed.applied.warnings,
       };
     },
-    onError: () => {
+    onMutate: () => {
+      setHeadChanged(null);
+      setUnknownWrite(null);
+      setInspectionResult(null);
+    },
+    onError: (error) => {
       pendingKeyRef.current = null;
       setInitialApiKey('');
+      if (
+        error instanceof PresetReplacementRequiredError ||
+        error instanceof UnsupportedRoutesShapeError
+      ) {
+        return;
+      }
+      setReviewedPlan(null);
+      setReplacePresetConfirmed(false);
+      if (isConfigConflictError(error)) {
+        setHeadChanged({
+          message:
+            'Settings changed before this save finished. Review the current state before submitting again.',
+          reviewedSummary: null,
+        });
+        return;
+      }
+      if (isConfigUnknownOutcome(error) && lastSubmittedWriteRef.current) {
+        setUnknownWrite(lastSubmittedWriteRef.current);
+      }
     },
     onSuccess: () => {
       pendingKeyRef.current = null;
-      vaultCandidate.current = null;
-      setId('');
-      setDisplayName('');
-      setVendor('');
-      setBaseUrl('');
-      setModels('');
-      setDefaultModel('');
-      setInitialApiKey('');
-      setOauthAccountKey(null);
-      setRouteModelId('');
-      setRouteDisplayName('');
-      setReplacePresetTarget(null);
-      setReplacePresetConfirmed(false);
+      clearFormState();
       onCreated();
     },
     onSettled: () => {
@@ -2134,24 +2324,224 @@ function ProviderProfileForm({
     },
   });
 
+  function clearReviewState() {
+    setReviewedPlan(null);
+    setReplacePresetConfirmed(false);
+    setHeadChanged(null);
+    setUnknownWrite(null);
+    setInspectionResult(null);
+    lastSubmittedWriteRef.current = null;
+    create.reset();
+  }
+
+  async function reviewCurrentHead() {
+    if (reviewingHead) return;
+    const providerId = id.trim();
+    if (!providerId) return;
+    const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
+    setReviewingHead(true);
+    try {
+      const providerKey = serverConfigKey('provider', providerId);
+      const gatewayKey = serverConfigKey('gateway');
+      const sources = await readConfigSources(
+        client,
+        bundledModelId ? [providerKey, gatewayKey] : [providerKey]
+      );
+      const providerSource = sources[0]!;
+      const parts: string[] = [];
+      let blockedByExisting = false;
+      if (providerSource.exists) {
+        blockedByExisting = true;
+        parts.push(
+          `Provider "${providerId}" already exists at revision ${providerSource.currentRevisionId}. Choose a different provider id.`
+        );
+      } else if (needsInitialKey && providerSource.currentRevisionId !== null) {
+        blockedByExisting = true;
+        parts.push(
+          `Provider "${providerId}" was previously removed at revision ${providerSource.currentRevisionId}. Choose a new provider id to create a key-backed provider.`
+        );
+      } else {
+        parts.push(
+          `Provider "${providerId}" is not active${providerSource.currentRevisionId ? ` (removed at revision ${providerSource.currentRevisionId})` : ''}.`
+        );
+      }
+      let nextReviewedPlan: ReviewedFormPlan | null = null;
+      if (bundledModelId) {
+        const gatewaySource = sources[1]!;
+        if (gatewaySource.targetGeneration !== providerSource.targetGeneration) {
+          setReviewedPlan(null);
+          setHeadChanged({
+            message: 'Configuration generation changed while reading. Review again.',
+            reviewedSummary: null,
+          });
+          return;
+        }
+        const modelsList = Array.isArray(gatewaySource.document?.logicalModels)
+          ? (gatewaySource.document.logicalModels as Record<string, unknown>[])
+          : [];
+        const existingModel = modelsList.find((item) => item.id === bundledModelId);
+        if (!existingModel) {
+          parts.push(
+            `Gateway revision ${gatewaySource.currentRevisionId ?? 'absent'}: model setup "${bundledModelId}" is not present. Submitting now would create it.`
+          );
+        } else if (existingModel.routes === 'preset') {
+          parts.push(
+            `Gateway revision ${gatewaySource.currentRevisionId ?? 'absent'}: model setup "${bundledModelId}" uses a preset.`
+          );
+        } else {
+          parts.push(
+            `Gateway revision ${gatewaySource.currentRevisionId ?? 'absent'}: model setup "${bundledModelId}" has explicit routes.`
+          );
+        }
+        if (!blockedByExisting) {
+          const gatewayPlan = buildBundledGatewayPlan(
+            gatewaySource,
+            providerId,
+            defaultModel.trim(),
+            bundledModelId,
+            routeDisplayName.trim()
+          );
+          if (gatewayPlan.kind === 'unsupported-routes-shape') {
+            blockedByExisting = true;
+            parts.push(
+              `Model setup "${bundledModelId}" has an unsupported routes configuration. Edit it directly in Configuration.`
+            );
+          } else {
+            const providerText = formatConfigDocument(buildProviderDocument(providerId));
+            nextReviewedPlan = {
+              presetModelId:
+                gatewayPlan.kind === 'preset-confirmation-needed' ? bundledModelId : null,
+              gatewayRevisionId: gatewaySource.currentRevisionId,
+              plan: {
+                scopeKind: 'server',
+                ownerId: 'server',
+                targetGeneration: gatewaySource.targetGeneration,
+                entries: [
+                  {
+                    key: providerKey,
+                    expectedRevisionId: providerSource.currentRevisionId,
+                    remove: false,
+                    text: providerText,
+                    source: providerSource,
+                  },
+                  {
+                    key: gatewayKey,
+                    expectedRevisionId: gatewaySource.currentRevisionId,
+                    remove: false,
+                    text:
+                      gatewayPlan.kind === 'preset-confirmation-needed'
+                        ? gatewayPlan.replacementText
+                        : gatewayPlan.text,
+                    source: gatewaySource,
+                  },
+                ],
+                reason: `Create provider ${providerId} with model route ${bundledModelId}`,
+              },
+            };
+          }
+        }
+      } else if (!blockedByExisting) {
+        const providerText = formatConfigDocument(buildProviderDocument(providerId));
+        nextReviewedPlan = {
+          presetModelId: null,
+          gatewayRevisionId: null,
+          plan: {
+            scopeKind: 'server',
+            ownerId: 'server',
+            targetGeneration: providerSource.targetGeneration,
+            entries: [
+              {
+                key: providerKey,
+                expectedRevisionId: providerSource.currentRevisionId,
+                remove: false,
+                text: providerText,
+                source: providerSource,
+              },
+            ],
+            reason: `Create provider profile ${providerId}`,
+          },
+        };
+      }
+      setReviewedPlan(nextReviewedPlan);
+      setReplacePresetConfirmed(false);
+      create.reset();
+      setHeadChanged({
+        message: blockedByExisting
+          ? 'Current state reviewed.'
+          : 'Current state reviewed. Submit again only if this matches your intent.',
+        reviewedSummary: parts.join(' '),
+        blockedByExisting,
+      });
+    } catch {
+      setHeadChanged({
+        message: 'Could not read the current state. Try reviewing again before submitting.',
+        reviewedSummary: null,
+      });
+    } finally {
+      setReviewingHead(false);
+    }
+  }
+
+  async function inspectUnknownCreate() {
+    if (!unknownWrite || inspectingUnknown) return;
+    setInspectingUnknown(true);
+    try {
+      const inspected = await inspectSubmittedWrite(client, unknownWrite);
+      if (inspected.outcome === 'completed') {
+        const providerEntry = inspected.entries.find((entry) => entry.key.kind === 'provider');
+        clearFormState();
+        create.reset();
+        setInspectionResult({
+          note: `Observed current state: provider profile matches the submitted settings${providerEntry?.currentRevisionId ? ` at revision ${providerEntry.currentRevisionId}` : ''}.`,
+        });
+        onCreated();
+      } else if (inspected.outcome === 'not-applied') {
+        setUnknownWrite(null);
+        create.reset();
+        setInspectionResult({
+          note: 'Observed current state: provider profile was not saved. You may submit again explicitly.',
+        });
+      } else {
+        setInspectionResult({
+          note: 'Current server settings differ from what was submitted. This creation remains unresolved.',
+          inspected,
+        });
+      }
+    } catch {
+      setInspectionResult({
+        note: 'Could not inspect current state. Try inspecting again before retrying.',
+      });
+    } finally {
+      setInspectingUnknown(false);
+    }
+  }
+
   if (!visible) {
     return create.isError && isAdminDenied(create.error) ? (
       <InlineAlert message="Access denied. The Provider profile was not created." />
     ) : null;
   }
-  const formBusy = disconnected || create.isPending;
+  const formBusy = disconnected || create.isPending || reviewingHead || inspectingUnknown;
   const presetError = create.error instanceof PresetReplacementRequiredError ? create.error : null;
   const routesShapeError =
     create.error instanceof UnsupportedRoutesShapeError ? create.error : null;
+  const headReviewPending = headChanged !== null && headChanged.reviewedSummary === null;
+  const blockedByExistingHead = Boolean(headChanged?.blockedByExisting);
   const showReplacePresetSwitch =
-    !needsInitialKey && replacePresetTarget !== null && replacePresetTarget === routeModelId.trim();
+    !needsInitialKey &&
+    reviewedPlan !== null &&
+    reviewedPlan.presetModelId !== null &&
+    reviewedPlan.presetModelId === routeModelId.trim();
   const form = (
-    <Card className="flex flex-col gap-3">
+    <Card className="flex flex-col gap-3" aria-label="New provider profile">
       <h3 className="text-sm font-bold text-fg-strong">New provider profile</h3>
       <TextField
         label="Provider id"
         value={id}
-        onChange={setId}
+        onChange={(value) => {
+          setId(value);
+          clearReviewState();
+        }}
         isDisabled={formBusy}
         isInvalid={id.length > 0 && !providerIdValid}
         description="Use 1–119 letters, numbers, underscores, or hyphens; secret-shaped prefixes are not allowed."
@@ -2159,7 +2549,10 @@ function ProviderProfileForm({
       <TextField
         label="Provider display name"
         value={displayName}
-        onChange={setDisplayName}
+        onChange={(value) => {
+          setDisplayName(value);
+          clearReviewState();
+        }}
         isDisabled={formBusy}
       />
       <Picker
@@ -2173,8 +2566,7 @@ function ProviderProfileForm({
           ) {
             setKind(key as (typeof PROVIDER_KINDS)[number]);
             setInitialApiKey('');
-            setReplacePresetTarget(null);
-            setReplacePresetConfirmed(false);
+            clearReviewState();
           }
         }}
         isDisabled={formBusy}
@@ -2185,26 +2577,51 @@ function ProviderProfileForm({
           items={oauthSlots.map((slot) => ({ id: slot.id, label: slot.label }))}
           selectedKey={oauthAccountKey}
           onSelectionChange={(key) => {
-            if (typeof key === 'string') setOauthAccountKey(key);
+            if (typeof key === 'string') {
+              setOauthAccountKey(key);
+              clearReviewState();
+            }
           }}
           isDisabled={formBusy || oauthSlots.length === 0}
         />
       ) : (
         <>
-          <TextField label="Vendor" value={vendor} onChange={setVendor} isDisabled={formBusy} />
-          <TextField label="Base URL" value={baseUrl} onChange={setBaseUrl} isDisabled={formBusy} />
+          <TextField
+            label="Vendor"
+            value={vendor}
+            onChange={(value) => {
+              setVendor(value);
+              clearReviewState();
+            }}
+            isDisabled={formBusy}
+          />
+          <TextField
+            label="Base URL"
+            value={baseUrl}
+            onChange={(value) => {
+              setBaseUrl(value);
+              clearReviewState();
+            }}
+            isDisabled={formBusy}
+          />
         </>
       )}
       <TextField
         label="Provider models"
         value={models}
-        onChange={setModels}
+        onChange={(value) => {
+          setModels(value);
+          clearReviewState();
+        }}
         isDisabled={formBusy}
       />
       <TextField
         label="Default model"
         value={defaultModel}
-        onChange={setDefaultModel}
+        onChange={(value) => {
+          setDefaultModel(value);
+          clearReviewState();
+        }}
         isDisabled={formBusy}
       />
       {needsInitialKey ? (
@@ -2224,10 +2641,7 @@ function ProviderProfileForm({
             value={routeModelId}
             onChange={(value) => {
               setRouteModelId(value);
-              if (value.trim() !== replacePresetTarget) {
-                setReplacePresetTarget(null);
-                setReplacePresetConfirmed(false);
-              }
+              clearReviewState();
             }}
             isDisabled={formBusy}
             description="When set, saves this provider and its model route together in one change."
@@ -2236,7 +2650,10 @@ function ProviderProfileForm({
             <TextField
               label="Model setup display name (optional)"
               value={routeDisplayName}
-              onChange={setRouteDisplayName}
+              onChange={(value) => {
+                setRouteDisplayName(value);
+                clearReviewState();
+              }}
               isDisabled={formBusy}
             />
           ) : null}
@@ -2246,12 +2663,35 @@ function ProviderProfileForm({
               onChange={setReplacePresetConfirmed}
               isDisabled={formBusy}
             >
-              Replace preset routes for {replacePresetTarget} with this single provider
+              Replace preset routes for {reviewedPlan.presetModelId} with this single provider
             </Switch>
           ) : null}
         </>
       )}
-      {create.isError ? (
+      {headChanged ? (
+        <div className="flex flex-col gap-2">
+          <InlineAlert
+            variant="notice"
+            message={
+              headChanged.reviewedSummary
+                ? `${headChanged.message} ${headChanged.reviewedSummary}`
+                : headChanged.message
+            }
+          />
+          {headReviewPending ? (
+            <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={formBusy}
+                onPress={() => void reviewCurrentHead()}
+              >
+                Review current state
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : create.isError ? (
         <InlineAlert
           {...(presetError || isConfigUnknownOutcome(create.error)
             ? { variant: 'notice' as const }
@@ -2269,11 +2709,53 @@ function ProviderProfileForm({
             needsInitialKey ||
             presetError ||
             routesShapeError ||
+            isConfigConflictError(create.error) ||
             isConfigUnknownOutcome(create.error)
               ? undefined
               : () => create.mutate()
           }
         />
+      ) : null}
+      {unknownWrite ? (
+        <div>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={formBusy}
+            onPress={() => void inspectUnknownCreate()}
+          >
+            Inspect current state
+          </Button>
+        </div>
+      ) : null}
+      {inspectionResult ? (
+        <div className="flex flex-col gap-2">
+          <InlineAlert variant="notice" message={inspectionResult.note} />
+          {inspectionResult.inspected?.entries.map((entry) => (
+            <div
+              key={`${entry.key.kind}/${entry.key.instanceId}`}
+              className="flex flex-col gap-1 text-xs"
+            >
+              <p className="font-bold text-fg-strong">
+                {entry.key.kind}/{entry.key.instanceId}
+              </p>
+              <p className="text-fg-muted">Submitted:</p>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-ok bg-sunken p-2">
+                {entry.submittedDocument
+                  ? JSON.stringify(entry.submittedDocument, null, 2)
+                  : 'None'}
+              </pre>
+              <p className="text-fg-muted">
+                Current server state (revision {entry.currentRevisionId ?? 'Not present'}):
+              </p>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-ok bg-sunken p-2">
+                {entry.currentDocument
+                  ? JSON.stringify(entry.currentDocument, null, 2)
+                  : 'Not present'}
+              </pre>
+            </div>
+          ))}
+        </div>
       ) : null}
       {create.isSuccess ? (
         <>
@@ -2288,6 +2770,12 @@ function ProviderProfileForm({
           size="sm"
           isDisabled={
             formBusy ||
+            headReviewPending ||
+            blockedByExistingHead ||
+            unknownWrite !== null ||
+            (reviewedPlan !== null &&
+              reviewedPlan.presetModelId !== null &&
+              !replacePresetConfirmed) ||
             !providerIdValid ||
             !displayName.trim() ||
             !models.trim() ||
@@ -2312,7 +2800,7 @@ function ProviderProfileForm({
     </Card>
   );
   return (
-    <details open={create.isError || undefined}>
+    <details open={create.isError || Boolean(headChanged) || Boolean(unknownWrite) || undefined}>
       <summary className="cursor-pointer text-sm text-fg">Add a Provider profile manually</summary>
       {form}
     </details>

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AGENT_CONNECTORS_FEATURE,
   applyConfirmedAgentConnectors,
+  editAgentConnectorsInDraft,
   parseAgentConnectorSelection,
 } from './agent-connectors';
 
@@ -47,6 +48,7 @@ describe('agent-connectors structured JSONC editing', () => {
       const parsed = parseAgentConnectorSelection(source);
 
       expect(parsed.parseable).toBe(true);
+      expect(editAgentConnectorsInDraft(source, [])).toBeNull();
       expect(applyConfirmedAgentConnectors(source, [])).toBeNull();
       expect(applyConfirmedAgentConnectors(source, ['gamma'])).toBeNull();
       expect(
@@ -88,4 +90,25 @@ describe('agent-connectors structured JSONC editing', () => {
       expect(reparsed.connectors).toEqual(selected);
     }
   );
+
+  it('edits connectors directly in the draft while clearing confirmation until explicitly confirmed', () => {
+    const confirmed = applyConfirmedAgentConnectors(
+      injectRootFields(
+        BASE_PI_TEMPLATE,
+        '"connectors": ["alpha"],\n  "requiredFeatures": ["openkit.agent-connectors.v1", "other.feature.v1"]'
+      ),
+      ['alpha']
+    );
+    expect(confirmed).not.toBeNull();
+
+    const edited = editAgentConnectorsInDraft(confirmed!, []);
+    expect(edited).not.toBeNull();
+    expect(edited).toContain('// Keep operator comment on top.');
+
+    const reparsed = parseAgentConnectorSelection(edited!);
+    expect(reparsed.parseable).toBe(true);
+    expect(reparsed.confirmed).toBe(false);
+    expect(reparsed.connectors).toEqual([]);
+    expect(reparsed.requiredFeatures).toEqual(['other.feature.v1']);
+  });
 });

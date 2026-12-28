@@ -377,6 +377,24 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
   await userEvent.click(screen.getByRole('switch', { name: 'other-system' }));
   await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
   await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
+  expect(screen.getByText('Confirmed')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Save settings' })).toBeEnabled();
+
+  // Toggling a confirmed switch off edits the draft directly, invalidates confirmation, and blocks Save.
+  await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
+  expect(screen.getByRole('switch', { name: 'orders' })).not.toBeChecked();
+  expect(editor.value).toContain('"connectors": []');
+  expect(editor.value).not.toContain('"openkit.agent-connectors.v1"');
+  expect(screen.getByText('Needs confirmation')).toBeVisible();
+  expect(screen.queryByText('Confirmed')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+  expect(apply).not.toHaveBeenCalled();
+
+  // Switch `orders` back on and confirm before saving.
+  await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
+  expect(screen.getByRole('switch', { name: 'orders' })).toBeChecked();
+  expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+  await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
   expect(screen.getByRole('button', { name: 'Save settings' })).toBeEnabled();
   await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
 

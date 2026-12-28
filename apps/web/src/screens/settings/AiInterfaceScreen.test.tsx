@@ -1499,11 +1499,20 @@ describe('Gateway deployment-admin workflow', () => {
     const user = userEvent.setup();
     const client = makeClient();
     const removedRev = `sha256:${'9'.repeat(64)}`;
-    let gatewayReadMode: 'live-preset' | 'absent' | 'removed' = 'live-preset';
+    const afterCoreRemovalRev = `sha256:${'e'.repeat(64)}`;
+    let gatewayReadMode: 'live-preset' | 'core-removed' | 'absent' | 'removed' = 'live-preset';
     vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) => {
       if (key.kind === 'gateway') {
         if (gatewayReadMode === 'absent') {
           return configRead(key, null, null);
+        }
+        if (gatewayReadMode === 'core-removed') {
+          return configRead(key, afterCoreRemovalRev, {
+            schemaVersion: 1,
+            requiredFeatures: ['gateway.routing.v1'],
+            enabled: true,
+            logicalModels: [],
+          });
         }
         if (gatewayReadMode === 'removed') {
           return {
@@ -1559,10 +1568,13 @@ describe('Gateway deployment-admin workflow', () => {
 
     expect(
       await screen.findByText(
-        /Model setup "core" uses a preset\. Edit its preset in Model routes instead/i
+        new RegExp(
+          `Model setup "core" uses a preset \\(Gateway revision ${REV_GATEWAY}\\)\\. Edit its preset in Model routes instead`
+        )
       )
     ).toBeVisible();
     expect(client.operations['config.bundle-apply']).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
 
     // Explicit opt-in replaces the preset tier with the single explicit route.
     await user.click(
@@ -1643,6 +1655,79 @@ describe('Gateway deployment-admin workflow', () => {
     expect(JSON.parse(removedGwReq.files['gateway/default.json']!).requiredFeatures).toEqual([
       'gateway.routing.v1',
     ]);
+
+    // 4) If another administrator removes `core` after preset review, submitting sends the
+    //    reviewed Gateway revision (never silently rebasing onto the new head), clears the
+    //    replacement choice on 409 conflict, keeps the typed form, and refuses publication against
+    //    the new head without explicit review.
+    gatewayReadMode = 'live-preset';
+    const staleBundleApply = vi.mocked(client.operations['config.bundle-apply']);
+    staleBundleApply.mockRejectedValueOnce(
+      new ApiCallError(409, 'Gateway revision changed.', { code: 'config_revision_conflict' })
+    );
+    await user.type(screen.getByLabelText('Provider id'), 'stale-preset-local');
+    await user.type(screen.getByLabelText('Provider display name'), 'Stale Preset Local');
+    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
+    );
+    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
+    await user.type(screen.getByLabelText('Default model'), 'llama-3');
+    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'core');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    const staleSwitch = await screen.findByRole('switch', {
+      name: 'Replace preset routes for core with this single provider',
+    });
+    // Another administrator removes `core` before this admin confirms and submits.
+    gatewayReadMode = 'core-removed';
+    await user.click(staleSwitch);
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(4));
+    expect(staleBundleApply.mock.calls[3]![0].expectedRevisions).toEqual({
+      'provider/stale-preset-local': null,
+      'gateway/default': REV_GATEWAY,
+    });
+    expect(
+      await screen.findByText(
+        /Settings changed before this save finished\. Review the current state before submitting again\./i
+      )
+    ).toBeVisible();
+    const newProfileCard = screen
+      .getByRole('heading', { name: 'New provider profile' })
+      .closest('div')!;
+    expect(
+      within(newProfileCard).queryByRole('switch', {
+        name: 'Replace preset routes for core with this single provider',
+      })
+    ).not.toBeInTheDocument();
+    expect(
+      within(newProfileCard).queryByRole('button', { name: 'Try again' })
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Provider id')).toHaveValue('stale-preset-local');
+    expect(screen.getByLabelText('Add to model setup id (optional)')).toHaveValue('core');
+    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
+
+    // Reviewing the current state reads the new head without publishing anything, and pins the
+    // reviewed revision so a subsequent explicit submit never silently rebases onto a third head.
+    await user.click(screen.getByRole('button', { name: 'Review current state' }));
+    expect(
+      await screen.findByText(
+        new RegExp(`Gateway revision ${afterCoreRemovalRev}: model setup "core" is not present`)
+      )
+    ).toBeVisible();
+    expect(staleBundleApply).toHaveBeenCalledTimes(4);
+
+    // Even if Gateway changes again before the admin submits after review, the commit pins
+    // `afterCoreRemovalRev` (the reviewed revision) instead of re-reading the third head.
+    gatewayReadMode = 'absent';
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+    await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(5));
+    expect(staleBundleApply.mock.calls[4]![0].expectedRevisions).toEqual({
+      'provider/stale-preset-local': null,
+      'gateway/default': afterCoreRemovalRev,
+    });
   });
 
   it('rejects provider ids that cannot form a writable redacted API-key profile', async () => {
@@ -1680,8 +1765,29 @@ describe('Gateway deployment-admin workflow', () => {
       .fn()
       .mockReturnValueOnce(pendingSave)
       .mockResolvedValue({ providerId: 'provider_demo', configured: true });
+    let reloadedAfterUncertain = false;
     const client = makeClient({
-      operations: { 'vault.provider-api-key-set': setKeyMock },
+      operations: {
+        'vault.provider-api-key-set': setKeyMock,
+        'config.read': withGateway(async (key) => {
+          const base = defaultProviderRead(key);
+          if (
+            reloadedAfterUncertain &&
+            key.kind === 'provider' &&
+            key.instanceId === 'provider_demo' &&
+            base.providerKeyBinding
+          ) {
+            return {
+              ...base,
+              providerKeyBinding: {
+                ...base.providerKeyBinding,
+                materialVersion: 2,
+              },
+            };
+          }
+          return base;
+        }),
+      },
     });
     const { queryClient } = renderScreen(client);
 
@@ -1719,7 +1825,13 @@ describe('Gateway deployment-admin workflow', () => {
     ).toBeVisible();
     expect(screen.queryByText(/API-key replacement failed/i)).not.toBeInTheDocument();
     expect(keyField).toBeDisabled();
+    reloadedAfterUncertain = true;
     await user.click(screen.getByRole('button', { name: 'Reload provider' }));
+    expect(
+      await screen.findByText(
+        /Reloaded API key binding: version 2 \(vault:\/\/vault_019f0000-0000-7000-8000-000000000001\) \(was version 1 .* before submission\)\. A newer version alone cannot confirm which writer succeeded/i
+      )
+    ).toBeVisible();
     await waitFor(() => expect(keyField).toBeEnabled());
 
     await user.type(keyField, API_KEY);
@@ -2719,13 +2831,13 @@ describe('Unified Gateway acceptance', () => {
 
   it('reports completed setup steps after profile failure, inspects dropped replies without blind retry, and resumes only remaining steps', async () => {
     const user = userEvent.setup();
-    let providerPersisted = false;
+    let persistedMode: 'absent' | 'different-model' | 'exact-match' = 'absent';
     const apply = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(403, 'private-canary'))
       .mockImplementationOnce(async () => {
-        // Server committed the profile, then transport dropped before the browser received the reply.
-        providerPersisted = true;
+        // Transport dropped before the browser received the reply while a concurrent save left a different model.
+        persistedMode = 'different-model';
         throw new TypeError('Failed to fetch');
       });
     const client = makeClient({
@@ -2733,19 +2845,22 @@ describe('Unified Gateway acceptance', () => {
         'config.apply': apply,
         'config.read': withGateway(async (key) => {
           if (key.kind === 'provider' && key.instanceId === 'codex-new') {
-            return providerPersisted
-              ? configRead(key, REV_2, {
-                  schemaVersion: 2,
-                  id: 'codex-new',
-                  displayName: 'codex-new',
-                  kind: 'oauth',
-                  credentialSource: {
-                    kind: 'subscription',
-                    subscriptionProviderId: 'openai-codex',
-                    accountSlotId: 'secondary',
-                  },
-                })
-              : configRead(key, null, null);
+            if (persistedMode === 'absent') return configRead(key, null, null);
+            const models = persistedMode === 'exact-match' ? ['gpt-5'] : ['gpt-4'];
+            return configRead(key, REV_2, {
+              schemaVersion: 2,
+              id: 'codex-new',
+              displayName: 'codex-new',
+              kind: 'oauth',
+              vendor: 'openai_codex',
+              models,
+              defaultModel: models[0],
+              credentialSource: {
+                kind: 'subscription',
+                subscriptionProviderId: 'openai-codex',
+                accountSlotId: 'secondary',
+              },
+            });
           }
           return defaultProviderRead(key);
         }),
@@ -2763,7 +2878,7 @@ describe('Unified Gateway acceptance', () => {
     expect(await screen.findByText(/Profile creation: Access denied/)).toBeInTheDocument();
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
 
-    // Retry profile creation hits a dropped reply after server persistence: classified as unknown, no blind retry.
+    // Retry profile creation hits a dropped reply: classified as unknown, no blind retry.
     await user.click(screen.getByRole('button', { name: 'Retry profile creation' }));
     expect(
       await screen.findByText(/Profile creation: outcome unknown\. Inspect current state/i)
@@ -2775,11 +2890,30 @@ describe('Unified Gateway acceptance', () => {
     expect(slotField).toHaveValue('secondary');
     expect(modelsField).toHaveValue('gpt-5');
 
-    // Inspecting discovers the persisted profile and continues directly with device login without re-running config.apply.
+    // A concurrent profile on the same provider and slot with a different model stays unresolved,
+    // shows both submitted and current documents, and does not advance to device login.
     await user.click(screen.getByRole('button', { name: 'Inspect current state' }));
     expect(
       await screen.findByText(
-        `Provider profile already exists at revision ${REV_2}. Continue with device login.`
+        `Provider "codex-new" at revision ${REV_2} does not match the submitted profile. Profile creation remains unresolved.`
+      )
+    ).toBeVisible();
+    expect(screen.getByText('Submitted profile:')).toBeVisible();
+    expect(screen.getByText(/Current server profile \(revision/)).toBeVisible();
+    expect(screen.getByText(/"gpt-5"/)).toBeVisible();
+    expect(screen.getByText(/"gpt-4"/)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Continue setup' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Retry profile creation' })
+    ).not.toBeInTheDocument();
+    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+
+    // Only when the whole server profile matches the exact submitted settings does setup advance.
+    persistedMode = 'exact-match';
+    await user.click(screen.getByRole('button', { name: 'Inspect current state' }));
+    expect(
+      await screen.findByText(
+        `Provider profile matches the submitted settings at revision ${REV_2}. Continue with device login.`
       )
     ).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Continue setup' }));
