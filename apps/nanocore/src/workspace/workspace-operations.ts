@@ -67,6 +67,7 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
+import { requireScopedPolicy } from '../policy/admitted-document.js';
 import {
   currentWorkspaceAuthority,
   isCurrentDeploymentAdministrator,
@@ -525,22 +526,16 @@ export function createWorkspaceOperations(
     const personalWorkspaceId =
       authority?.users[actor.userId]?.personalWorkspaceId ??
       deriveEntityId('ws', ['quick_chat', actor.userId]);
-    const policy = workspaceResourcePolicy(owner, workspaceId);
-    if (mode === 'read') {
-      return {
-        userId: actor.userId,
-        administratorEligible,
-        personalWorkspaceId,
-        policy,
-        hasPolicyProjection: true,
-      };
-    }
-    return {
+    const viewer = {
       userId: actor.userId,
       administratorEligible,
       personalWorkspaceId,
-      policy,
-      hasPolicyProjection: true,
+      policyHeadRevisionId: requireScopedPolicy(dataRoot, workspaceId).workspaceHead,
+      policy: workspaceResourcePolicy(owner, workspaceId),
+    };
+    if (mode === 'read') return viewer;
+    return {
+      ...viewer,
       approvalDecisionAuthorized: isWorkspaceOperationAuthorized(owner, actor, workspaceId, {
         mutating: true,
         policyOperation: 'approval.respond',

@@ -206,6 +206,21 @@ describe('a shared Thread that is restricted to named members', () => {
       expect(listed.items.some((entry: { id: string }) => entry.id === targetByRemoved)).toBe(
         false
       );
+      const dashboard = ok(
+        await isolatedCore.call('workspace.dashboard', { workspaceId }, person.session)
+      );
+      expect(dashboard.counts.threadCount).toBe(listed.items.length);
+      expect(dashboard.workspace.counts.threadCount).toBe(listed.items.length);
+      expect(dashboard.recentThreads.some((entry: { id: string }) => entry.id === free)).toBe(true);
+      for (const section of [
+        dashboard.recentThreads,
+        dashboard.activeWork,
+        dashboard.recentCompletions,
+        dashboard.attentionNeeded,
+      ]) {
+        expect(JSON.stringify(section)).not.toContain(targetByRemoved);
+        expect(JSON.stringify(section)).not.toContain('Restricted by member');
+      }
     }
     expect(
       (

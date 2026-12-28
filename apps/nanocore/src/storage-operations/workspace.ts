@@ -216,7 +216,7 @@ export interface WorkspaceProductProjectionInput {
     readonly administratorEligible: boolean;
     readonly personalWorkspaceId?: string | undefined;
     readonly policy: PolicyDocumentV1 | null;
-    readonly hasPolicyProjection: boolean;
+    readonly policyHeadRevisionId: string;
     readonly policyUnavailable?: boolean | undefined;
     readonly approvalDecisionAuthorized?: boolean | undefined;
     readonly turnDecisionAuthorized?: boolean | undefined;
@@ -790,8 +790,13 @@ function projectWorkspaceInTx(
   }
   const owner = { kind: 'workspace' as const, workspaceId };
   const mount = contentMount(dataRoot, owner);
-  const failClosedAllThreads = viewer.policyUnavailable === true;
-  const effectivePolicy = readActiveCompiledPolicyInTx(tx, owner).revision.document;
+  // The admitted view removes grants from former authors but retains their restrictions.
+  const active = readActiveCompiledPolicyInTx(tx, owner).revision;
+  if (active.revisionId !== viewer.policyHeadRevisionId) {
+    throw refusal('conflict', 'projection-policy-head', 'read');
+  }
+  const failClosedAllThreads = viewer.policyUnavailable === true || !viewer.policy;
+  const effectivePolicy = viewer.policy;
   const personalWorkspaceId = metadata.kind === 'personal' ? viewer.personalWorkspaceId : undefined;
   const threadCache = new Map<string, Thread>();
   const getThreadInSnapshot = (targetWorkspaceId: string, threadId: string): Thread => {
