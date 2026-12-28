@@ -194,6 +194,9 @@ function mount(
     };
   });
   const operations = {
+    'caller.read': vi.fn().mockResolvedValue({
+      userId: data.goal?.responsibleUserId ?? 'usr_00000000-0000-7000-8000-000000000001',
+    }),
     'goal.read': vi.fn().mockResolvedValue(data),
     'goal.card.edit': vi.fn().mockResolvedValue(data),
     'goal.card.create': vi.fn().mockResolvedValue(data),

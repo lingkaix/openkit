@@ -199,6 +199,8 @@ function mountGoal(
     'goal.create': vi.fn(async () => currentView),
     'goal.card.create': vi.fn(async () => currentView),
     'goal.card.edit': vi.fn(async () => currentView),
+    'goal.conversation.link': vi.fn(async () => currentView),
+    'goal.entry.add': vi.fn(async () => currentView),
     'approval.respond': vi.fn(async () => ({})),
     'goal.completion.accept': vi.fn(async () => currentView),
     'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
@@ -1453,5 +1455,116 @@ describe('Goal Web — Role mention delivery states in Goal feed (#5)', () => {
     });
     // Shared TanStack Query key with PartOfGoal means zero extra goal.read requests.
     expect(goalRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers Propose card and Note only to a non-responsible member and hides responsible-only board controls', async () => {
+    const MEMBER = 'usr_00000000-0000-7000-8000-000000000099';
+    const user = userEvent.setup();
+    const view = baseView({
+      requests: [
+        {
+          requestId: 'req_board_change_1',
+          turnId: TURN_1,
+          operation: 'goal.change.propose',
+          state: 'pending',
+          resolution: null,
+          reason: null,
+          decidingActorId: null,
+          claim: 'unclaimed',
+          disposition: null,
+          exactIntent: {
+            summary: 'Add trail index check',
+            operations: [
+              {
+                op: 'card.create',
+                description: 'Check index pagination',
+                disposition: 'selected',
+              },
+            ],
+          },
+        },
+      ],
+      board: {
+        cardStates: {
+          c_map: {
+            status: 'blocked',
+            blockedReasons: ['stagnation_limit:3'],
+            returnCount: 3,
+            upstreamChanged: false,
+          },
+          c_index: { status: 'ready', blockedReasons: [], returnCount: 0, upstreamChanged: false },
+        },
+        issues: [],
+      },
+    });
+    const { operations } = mountGoal(view, { callerUserId: MEMBER });
+
+    // Propose card replaces Add card and sends disposition: 'proposed'.
+    expect(
+      await screen.findByRole('heading', { level: 3, name: 'Propose card' })
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add card' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Goal settings' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Save intent' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Pause Goal' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Resume Goal' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Continue this card' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel Goal' })).toBeNull();
+
+    // Starting a parallel conversation stays available to a writing teammate.
+    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
+    await waitFor(() => {
+      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+      expect(operations['goal.conversation.link']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: WS,
+          threadId: GOAL_THREAD,
+          goalId: 'g1',
+        })
+      );
+    });
+
+    // Pending proposal details stay readable even though decision buttons are withheld.
+    expect(screen.getByText('Add trail index check')).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('New card description'), 'Verify tide table dates');
+    await user.click(screen.getByRole('button', { name: 'Propose card' }));
+    await waitFor(() => {
+      expect(operations['goal.card.create']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: WS,
+          threadId: GOAL_THREAD,
+          goalId: 'g1',
+          description: 'Verify tide table dates',
+          disposition: 'proposed',
+        })
+      );
+    });
+
+    // Expanding a card allows Note entries only; edit/archive/cancel controls are hidden.
+    const mapCard = screen.getByRole('listitem', { name: 'Draft trail map sheet' });
+    await user.click(within(mapCard).getByRole('button', { name: 'Details' }));
+    expect(within(mapCard).queryByLabelText('Card description')).toBeNull();
+    expect(within(mapCard).queryByRole('button', { name: 'Save card' })).toBeNull();
+    expect(within(mapCard).queryByRole('button', { name: 'Archive card' })).toBeNull();
+    expect(within(mapCard).queryByRole('button', { name: 'Cancel card' })).toBeNull();
+
+    const kindSelect = within(mapCard).getByLabelText('Entry kind') as HTMLSelectElement;
+    expect(Array.from(kindSelect.options).map((option) => option.value)).toEqual(['note']);
+    await user.type(within(mapCard).getByLabelText('Card entry'), 'Checked map legend');
+    await user.click(within(mapCard).getByRole('button', { name: 'Post entry' }));
+    await waitFor(() => {
+      expect(operations['goal.entry.add']).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entry: expect.objectContaining({
+            cardId: 'c_map',
+            kind: 'note',
+            body: 'Checked map legend',
+          }),
+        })
+      );
+    });
   });
 });
