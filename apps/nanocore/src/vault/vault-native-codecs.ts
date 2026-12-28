@@ -259,6 +259,16 @@ export function vaultReferencePeopleMaySee(
 }
 
 /** Input used to create one non-secret vault reference. */
+/** Private worker write guard proving an active S2 Provider head still points to `expectedSecretRef`. */
+export const ServerProviderKeyWriteGuardSchema = z
+  .object({
+    providerId: z.string().min(1),
+    expectedSecretRef: z.string().min(1),
+  })
+  .strict();
+
+export type ServerProviderKeyWriteGuard = z.infer<typeof ServerProviderKeyWriteGuardSchema>;
+
 export interface CreateVaultReferenceInput {
   readonly sealed: StoredMaterial;
   readonly actor?: ActorRef | undefined;
@@ -286,6 +296,8 @@ export interface CreateVaultReferenceInput {
   readonly expiresAt?: string | null | undefined;
   /** Trusted explicit User harness subtype; no public metadata setter initializes it. */
   readonly login?: HarnessLoginMetadata;
+  /** Private S2 write guard proving the active SQLite Provider head still binds this secretRef. */
+  readonly providerKeyBinding?: ServerProviderKeyWriteGuard | undefined;
   /** Optional deterministic clock. */
   readonly now?: () => string;
 }
@@ -307,6 +319,8 @@ export interface AdvanceActiveVaultReferenceVersionInput {
   readonly currentVersion: number;
   /** Writer generation read before the backend rotation; checked again by the native owner. */
   readonly expectedWriterGeneration: number;
+  /** Private S2 write guard proving the active SQLite Provider head still binds this secretRef. */
+  readonly providerKeyBinding?: ServerProviderKeyWriteGuard | undefined;
   /** Optional deterministic clock. */
   readonly now?: () => string;
 }
@@ -1601,6 +1615,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
         .object({
           ...referenceFields,
           sealed: StoredMaterialSchema,
+          providerKeyBinding: ServerProviderKeyWriteGuardSchema.optional(),
           serverMcp: serverMcpAuthority.optional(),
           publicMutation: publicMutationAuthority.optional(),
         })
@@ -1637,6 +1652,7 @@ export const ControlVaultInputSchema = z.discriminatedUnion('kind', [
           currentVersion: z.number(),
           expectedWriterGeneration: z.number().int().nonnegative().safe(),
           sealed: StoredMaterialSchema,
+          providerKeyBinding: ServerProviderKeyWriteGuardSchema.optional(),
           now: clock,
           serverMcp: serverMcpAuthority.optional(),
           publicMutation: publicMutationAuthority.optional(),

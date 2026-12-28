@@ -112,6 +112,8 @@ import {
   resolveVaultFieldDeclaration,
   type SealedValue,
   SealedValueSchema,
+  type ServerProviderKeyWriteGuard,
+  ServerProviderKeyWriteGuardSchema,
   SINGLE_CONCEALED_VALUE_FIELDS,
   type StoredMaterial,
   StoredMaterialSchema,
@@ -229,6 +231,7 @@ const ReferenceCreateInputSchema = VaultOwnerTargetSchema.extend({
   expiresAt: z.string().min(1).nullable().optional(),
   login: HarnessLoginMetadataSchema.optional(),
   subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
+  providerKeyBinding: ServerProviderKeyWriteGuardSchema.optional(),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
@@ -254,7 +257,11 @@ const creationIdentity = {
   actor: ActorRefSchema,
   requestId: z.uuid(),
 };
-const ReferenceCommand = ReferenceCreateInputSchema.omit({ login: true, now: true }).extend({
+const ReferenceCommand = ReferenceCreateInputSchema.omit({
+  login: true,
+  now: true,
+  providerKeyBinding: true,
+}).extend({
   ...creationIdentity,
   sealed: StoredMaterialSchema.optional(),
 });
@@ -272,6 +279,7 @@ const ReferenceAdvanceInputSchema = VaultOwnerTargetSchema.extend({
   destinations: z.array(z.string().min(1)).nullable().optional(),
   expiresAt: z.string().min(1).nullable().optional(),
   subscriptionObservation: SubscriptionObservationUpdateSchema.optional(),
+  providerKeyBinding: ServerProviderKeyWriteGuardSchema.optional(),
   now: z.string().min(1).optional(),
   audit: PreparedAuditSchema.optional(),
 }).strict();
@@ -2757,6 +2765,22 @@ const vaultOperations = {
       inspectServerConnectorGrantInTx(ctx.tx, input, Date.now()),
   },
 
+  providerConfigHead: {
+    kind: 'read',
+    op: 'vault.provider.config-head',
+    families: ['core'],
+    validateInput: (value: unknown) => z.string().min(1).parse(value),
+    bindSubject: () => 'core',
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) =>
+      value as {
+        readonly revisionId: string;
+        readonly credentialSourceKind: string;
+        readonly secretRef: string | null;
+      } | null,
+    handler: (ctx: StorageReadContext, providerId: string) =>
+      readServerProviderKeyHeadInTx(ctx.tx, providerId),
+  },
   providerRemovalCheck: {
     kind: 'read',
     op: 'vault.provider.removal-check',
@@ -2966,6 +2990,9 @@ const vaultOperations = {
       ctx: StorageWriteContext,
       payload: z.infer<typeof ReferenceCreateInputSchema> & { creation?: CreationProof }
     ): CreateVaultReferenceResult => {
+      if (payload.providerKeyBinding) {
+        assertServerProviderKeyBindingInTx(ctx, payload.referenceId, payload.providerKeyBinding);
+      }
       const prior = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (prior) {
         if (
@@ -3082,6 +3109,9 @@ const vaultOperations = {
       ctx: StorageWriteContext,
       payload: z.infer<typeof ReferenceAdvanceInputSchema>
     ): RotationResult => {
+      if (payload.providerKeyBinding) {
+        assertServerProviderKeyBindingInTx(ctx, payload.referenceId, payload.providerKeyBinding);
+      }
       const reference = readVaultReferenceInTx(ctx.tx, payload, payload.referenceId);
       if (!reference) refuse('vault_reference_not_found', 'reference-exists');
       if (reference.login) refuse('vault_reference_conflict', 'login-advance-unavailable');
@@ -5819,6 +5849,15 @@ export type ServerProviderVaultEligibilityResult =
         | 'restore-confirmation-required';
     };
 
+/** Reads the active S2 SQLite Provider head for `vault.provider-api-key-set` off-Main. */
+export function readServerProviderKeyHeadOffMain(dataRoot: string, providerId: string) {
+  return getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    vaultOps.providerConfigHead,
+    providerId
+  );
+}
+
 /** Only a consistent Server item or a confirmed absence permits removing a Provider. */
 export function checkProviderKeyForRemoval(dataRoot: string, referenceId: string) {
   return getCoreStorageClient(dataRoot).read(
@@ -6054,6 +6093,9 @@ export async function createVaultReferenceOffMain(
         ...(input.subscriptionObservation !== undefined
           ? { subscriptionObservation: input.subscriptionObservation }
           : {}),
+        ...(input.providerKeyBinding !== undefined
+          ? { providerKeyBinding: input.providerKeyBinding }
+          : {}),
         ...(input.now !== undefined
           ? { now: typeof input.now === 'function' ? input.now() : input.now }
           : {}),
@@ -6169,6 +6211,9 @@ export async function advanceVaultReferenceOffMain(
               ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
               ...(input.subscriptionObservation !== undefined
                 ? { subscriptionObservation: input.subscriptionObservation }
+                : {}),
+              ...(input.providerKeyBinding !== undefined
+                ? { providerKeyBinding: input.providerKeyBinding }
                 : {}),
               ...(nowStr !== undefined ? { now: nowStr } : {}),
               ...(input.audit !== undefined ? { audit: input.audit } : {}),
@@ -8014,6 +8059,91 @@ export async function readIssuedGrantIdOffMain(
 
 const SAFE_SERVER_PROVIDER_KEY_REF_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const SERVER_PROVIDER_KEY_SECRET_REF = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
+
+function readServerProviderKeyHeadInTx(
+  tx: StorageReadTx,
+  providerId: string
+): {
+  readonly revisionId: string;
+  readonly credentialSourceKind: string;
+  readonly secretRef: string | null;
+} | null {
+  const hasHeads =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
+    )?.ok === 1;
+  const hasRevisions =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
+    )?.ok === 1;
+  const hasBodies =
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_provider_bodies'`
+    )?.ok === 1;
+  if (!hasHeads || !hasRevisions || !hasBodies) {
+    refuse('recovery_required', 'provider-config-tables-missing');
+  }
+  const row = tx.get<{
+    readonly revision_id: string;
+    readonly removed: number | null;
+    readonly credential_source_kind: string | null;
+    readonly secret_ref: string | null;
+  }>(
+    `SELECT h.revision_id, r.removed, b.credential_source_kind, b.secret_ref
+     FROM config_heads h
+     LEFT JOIN config_revisions r
+       ON r.scope_kind = h.scope_kind
+      AND r.owner_id = h.owner_id
+      AND r.kind = h.kind
+      AND r.instance_id = h.instance_id
+      AND r.revision_id = h.revision_id
+     LEFT JOIN config_provider_bodies b
+       ON b.scope_kind = h.scope_kind
+      AND b.owner_id = h.owner_id
+      AND b.kind = h.kind
+      AND b.instance_id = h.instance_id
+      AND b.revision_id = h.revision_id
+     WHERE h.scope_kind = 'server'
+       AND h.owner_id = 'server'
+       AND h.kind = 'provider'
+       AND h.instance_id = ?`,
+    providerId
+  );
+  if (!row) return null;
+  if (row.removed === null) {
+    refuse('recovery_required', 'provider-config-body-missing');
+  }
+  if (row.removed === 1) return null;
+  if (row.credential_source_kind === null) {
+    refuse('recovery_required', 'provider-config-body-missing');
+  }
+  return {
+    revisionId: row.revision_id,
+    credentialSourceKind: row.credential_source_kind,
+    secretRef: row.credential_source_kind === 'vault-key' ? row.secret_ref : null,
+  };
+}
+
+function assertServerProviderKeyBindingInTx(
+  ctx: StorageWriteContext,
+  referenceId: string,
+  guard: ServerProviderKeyWriteGuard
+): void {
+  if (ctx.scope !== 'core') {
+    refuse('invalid_request', 'provider-key-binding-scope', 'validate');
+  }
+  const expectedRefId = parseServerProviderKeySecretRef(guard.expectedSecretRef);
+  if (expectedRefId !== referenceId) {
+    refuse('invalid_request', 'provider-key-binding-reference-mismatch', 'validate');
+  }
+  const head = readServerProviderKeyHeadInTx(ctx.tx, guard.providerId);
+  if (!head) {
+    refuse('not_found', 'provider-key-profile-removed');
+  }
+  if (head.secretRef !== guard.expectedSecretRef) {
+    refuse('vault_reference_conflict', 'provider-key-profile-changed');
+  }
+}
 
 /** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigProviderKeyBindingSchema`. */
 const ServerProviderKeyBindingSchema = z.discriminatedUnion('state', [

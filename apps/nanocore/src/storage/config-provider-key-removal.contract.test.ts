@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -696,18 +696,20 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       requestId: randomUUID(),
       targetGeneration: initialRead.targetGeneration,
     });
+    const postCreateRead = await boot.client.operations['config.read']({ key: providerKey });
+    const badWireReqId = randomUUID();
 
     const badRes = await boot.app.fetch(
       new Request('http://localhost/api/app/operations/config.apply', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-openkit-request-id': randomUUID(),
+          'x-openkit-request-id': badWireReqId,
         },
         body: JSON.stringify({
           key: providerKey,
-          targetGeneration: initialRead.targetGeneration,
-          expectedRevisionId: created.revisionId,
+          targetGeneration: postCreateRead.targetGeneration,
+          expectedRevisionId: postCreateRead.currentRevisionId,
           text: null,
           remove: true,
           reason: 'Send unknown field in expectedProviderKey',
@@ -725,11 +727,27 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     const readAfter = await boot.client.operations['config.read']({ key: providerKey });
     expect(readAfter.currentRevisionId).toBe(created.revisionId);
     expect(readAfter.selectedRevision?.removed).toBe(false);
+    const wireDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const receiptCount = (
+        wireDb
+          .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
+          .get(badWireReqId) as { readonly c: number }
+      ).c;
+      expect(receiptCount).toBe(0);
+    } finally {
+      wireDb.close();
+    }
   });
 
-  it('surfaces the separate fileless vault.provider-api-key-set refusal on an active SQLite provider (expected S2 success)', async () => {
+  it('saves on a fileless S2 provider via SQLite head and refuses stale saves on profile change, removal, and mixed roots at the write boundary', async () => {
     const boot = await bootRealComposedCore('local');
-    const { referenceId, secretRef } = await storeServerKeyThroughOwner({
+    const firstKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const secondKey = await storeServerKeyThroughOwner({
       dataRoot: boot.dataRoot,
       vault: boot.vault,
       actorRef: boot.actorRef,
@@ -745,7 +763,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     const created = await boot.client.operations['config.apply']({
       key: providerKey,
       expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText('prov_fileless', 'Fileless Provider', secretRef),
+      text: vaultKeyProviderText('prov_fileless', 'Fileless Provider', firstKey.secretRef),
       remove: false,
       reason: 'Create fileless S2 provider profile',
       requestId: randomUUID(),
@@ -754,43 +772,183 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
 
     const providersDir = join(boot.dataRoot, 'config', 'providers');
     const providerFilesOnDisk = existsSync(providersDir) ? readdirSync(providersDir) : [];
-    let setOutcome:
-      | { readonly ok: true; readonly configured: boolean }
-      | { readonly ok: false; readonly status?: unknown; readonly code?: unknown };
-    try {
-      const saved = await boot.client.operations['vault.provider-api-key-set']({
-        providerId: 'prov_fileless',
-        expectedSecretRef: secretRef,
-        apiKey: 'fixture-nonsecret-placeholder-value',
-      });
-      setOutcome = { ok: true, configured: saved.configured };
-    } catch (error) {
-      setOutcome = {
-        ok: false,
-        status: (error as { status?: unknown }).status,
-        code: (error as { code?: unknown }).code,
-      };
-    }
+    expect(providerFilesOnDisk).toEqual([]);
 
-    const vaultItemAfter = await readVaultItem(
+    // 1. Real fileless save succeeds through SQLite provider/<id> head and rotates key v1 -> v2.
+    const saved = await boot.client.operations['vault.provider-api-key-set']({
+      providerId: 'prov_fileless',
+      expectedSecretRef: firstKey.secretRef,
+      apiKey: 'fixture-nonsecret-placeholder-v2',
+    });
+    expect(saved).toEqual({ configured: true, providerId: 'prov_fileless' });
+    const firstAfterSave = await readVaultItem(
       boot.dataRoot,
       { ownerScope: 'server' },
-      referenceId
+      firstKey.referenceId
     );
-    console.info(
-      JSON.stringify({
-        probe: '9022-fileless-vault-provider-api-key-set',
-        providerFilesOnDisk,
-        createdRevisionPresent: Boolean(created.revisionId),
-        setOutcome,
-        vaultVersionAfter: vaultItemAfter?.reference.currentVersion ?? null,
-      })
-    );
+    expect(firstAfterSave?.reference.currentVersion).toBe(2);
+    expect(firstAfterSave?.materialVersion).toBe(2);
+    expect(await canOpenServerKey(boot.vault, firstKey.referenceId)).toBe(true);
 
-    expect(providerFilesOnDisk).toEqual([]);
-    // Product FINDING on 6ca354b26b5e: must succeed on a fileless S2 root and rotate key to v2.
-    expect(setOutcome).toEqual({ ok: true, configured: true });
-    expect(vaultItemAfter?.reference.currentVersion).toBe(2);
+    // 2. Profile switches to secondKey: stale save for firstKey refuses at both public and write boundaries.
+    const readBeforeSwitch = await boot.client.operations['config.read']({ key: providerKey });
+    await boot.client.operations['config.apply']({
+      key: providerKey,
+      expectedRevisionId: readBeforeSwitch.currentRevisionId,
+      text: vaultKeyProviderText(
+        'prov_fileless',
+        'Fileless Provider Switched',
+        secondKey.secretRef
+      ),
+      remove: false,
+      reason: 'Switch provider secretRef to second key',
+      requestId: randomUUID(),
+      targetGeneration: readBeforeSwitch.targetGeneration,
+    });
+
+    await expect(
+      boot.client.operations['vault.provider-api-key-set']({
+        providerId: 'prov_fileless',
+        expectedSecretRef: firstKey.secretRef,
+        apiKey: 'fixture-nonsecret-stale-switch',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'provider_api_key_reference_changed' });
+
+    // Write-boundary stale advance refusal when profile switched away from firstKey.
+    const firstBeforeStaleWrite = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      firstKey.referenceId
+    );
+    await expect(
+      boot.vault
+        .backend()
+        .rotate(
+          { reference: firstBeforeStaleWrite!.reference, material: randomBytes(48) },
+          (currentVersion, sealed) =>
+            advanceVaultReferenceOffMain(boot.dataRoot, {
+              referenceId: firstKey.referenceId,
+              owner: { ownerScope: 'server' },
+              actor: boot.actorRef,
+              currentVersion,
+              expectedWriterGeneration:
+                firstBeforeStaleWrite!.reference.credentialWriter?.generation ?? 0,
+              sealed,
+              providerKeyBinding: {
+                providerId: 'prov_fileless',
+                expectedSecretRef: firstKey.secretRef,
+              },
+            })
+        )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'vault_reference_conflict',
+      storageCheck: 'provider-key-profile-changed',
+    });
+
+    // Write-boundary stale create refusal when profile does not bind an uncreated reference.
+    const staleCreateRefId = allocateEntityId('vault');
+    await expect(
+      boot.vault.backend().store(
+        {
+          referenceId: staleCreateRefId,
+          metadata: { ownerScope: 'server' },
+          material: randomBytes(48),
+        },
+        async (_version, sealed) => {
+          const createdRef = await createVaultReferenceOffMain(boot.dataRoot, {
+            referenceId: staleCreateRefId,
+            actor: boot.actorRef,
+            ownerScope: 'server',
+            displayName: 'Provider API key',
+            secretKind: 'provider-api-key',
+            sealed,
+            providerKeyBinding: {
+              providerId: 'prov_fileless',
+              expectedSecretRef: `vault://${staleCreateRefId}`,
+            },
+          });
+          return createdRef.reference;
+        }
+      )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'vault_reference_conflict',
+      storageCheck: 'provider-key-profile-changed',
+    });
+    expect(
+      await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, staleCreateRefId)
+    ).toBeUndefined();
+    expect(
+      (await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, firstKey.referenceId))
+        ?.reference.currentVersion
+    ).toBe(2);
+
+    // 3. Profile removed: stale save for secondKey refuses at both public and write boundaries.
+    const readBeforeRemove = await boot.client.operations['config.read']({ key: providerKey });
+    await boot.client.operations['config.apply']({
+      key: providerKey,
+      expectedRevisionId: readBeforeRemove.currentRevisionId,
+      text: null,
+      remove: true,
+      reason: 'Remove provider before stale save',
+      requestId: randomUUID(),
+      targetGeneration: readBeforeRemove.targetGeneration,
+    });
+
+    await expect(
+      boot.client.operations['vault.provider-api-key-set']({
+        providerId: 'prov_fileless',
+        expectedSecretRef: secondKey.secretRef,
+        apiKey: 'fixture-nonsecret-stale-removed',
+      })
+    ).rejects.toMatchObject({ status: 404, code: 'provider_not_found' });
+
+    const secondBeforeStaleWrite = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      secondKey.referenceId
+    );
+    await expect(
+      boot.vault
+        .backend()
+        .rotate(
+          { reference: secondBeforeStaleWrite!.reference, material: randomBytes(48) },
+          (currentVersion, sealed) =>
+            advanceVaultReferenceOffMain(boot.dataRoot, {
+              referenceId: secondKey.referenceId,
+              owner: { ownerScope: 'server' },
+              actor: boot.actorRef,
+              currentVersion,
+              expectedWriterGeneration:
+                secondBeforeStaleWrite!.reference.credentialWriter?.generation ?? 0,
+              sealed,
+              providerKeyBinding: {
+                providerId: 'prov_fileless',
+                expectedSecretRef: secondKey.secretRef,
+              },
+            })
+        )
+    ).rejects.toMatchObject({
+      status: 404,
+      code: 'not_found',
+      storageCheck: 'provider-key-profile-removed',
+    });
+    expect(
+      (await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, secondKey.referenceId))
+        ?.reference.currentVersion
+    ).toBe(1);
+
+    // 4. Mixed root refusal: planting legacy config/server.jsonc fails closed without reading legacy files.
+    writeFileSync(join(boot.dataRoot, 'config', 'server.jsonc'), '{}\n');
+    await expect(
+      boot.client.operations['vault.provider-api-key-set']({
+        providerId: 'prov_fileless',
+        expectedSecretRef: secondKey.secretRef,
+        apiKey: 'fixture-nonsecret-mixed-root',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+    expect(Boolean(created.revisionId)).toBe(true);
   });
 
   it('binds config.read key version through real config.apply removal, refusing stale revision and completed rotation while withdrawing exact key once', async () => {
@@ -830,18 +988,21 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     });
     const readRev2V1 = await boot.client.operations['config.read']({ key: providerKey });
 
-    // 1. Stale revision (rev1) refusal leaves head, Vault key, and actual access intact.
+    // 1. Stale revision (rev1) refusal using reviewed readRev1 pair+binding leaves head, Vault key, access, and receipt state intact.
+    const staleRevReqId = randomUUID();
     let staleRevisionError: { readonly status?: unknown; readonly code?: unknown } | null = null;
     try {
       await boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: rev1.revisionId,
+        expectedRevisionId: readRev1.currentRevisionId,
         text: null,
         remove: true,
         reason: 'Stale revision removal',
-        requestId: randomUUID(),
+        requestId: staleRevReqId,
         targetGeneration: readRev1.targetGeneration,
-        expectedProviderKey: { secretRef, state: 'active', materialVersion: 1 },
+        ...(readRev1.providerKeyBinding
+          ? { expectedProviderKey: readRev1.providerKeyBinding }
+          : {}),
       });
     } catch (error) {
       staleRevisionError = {
@@ -850,71 +1011,96 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       };
     }
 
-    // 2. Completed rotation v1 -> v2 with SAME provider revision (rev2) MUST refuse conflict.
-    const rotatedVersion = await rotateServerKeyThroughOwner({
-      dataRoot: boot.dataRoot,
-      vault: boot.vault,
-      actorRef: boot.actorRef,
-      referenceId,
-    });
-    expect(rotatedVersion).toBe(2);
-
-    let staleMaterialOutcome:
-      | { readonly removed: true; readonly revisionId: string }
-      | { readonly removed: false; readonly status?: unknown; readonly code?: unknown };
-    try {
-      const unexpectedWin = await boot.client.operations['config.apply']({
-        key: providerKey,
-        expectedRevisionId: readRev2V1.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Removal with stale reviewed materialVersion v1 after rotation to v2',
-        requestId: randomUUID(),
-        targetGeneration: readRev2V1.targetGeneration,
-        expectedProviderKey: { secretRef, state: 'active', materialVersion: 1 },
-      });
-      staleMaterialOutcome = { removed: true, revisionId: unexpectedWin.revisionId };
-    } catch (error) {
-      staleMaterialOutcome = {
-        removed: false,
-        status: (error as { status?: unknown }).status,
-        code: (error as { code?: unknown }).code,
-      };
-    }
-
-    const vaultAfterStaleMaterial = await readVaultItem(
+    const headAfterStaleRev = await boot.client.operations['config.read']({ key: providerKey });
+    const vaultAfterStaleRev = await readVaultItem(
       boot.dataRoot,
       { ownerScope: 'server' },
       referenceId
     );
-    const resolveAfterStaleMaterial = await canOpenServerKey(boot.vault, referenceId);
+    const resolveAfterStaleRev = await canOpenServerKey(boot.vault, referenceId);
 
-    // Record observations BEFORE deciding assertions (explicitly tracks awaiting S2 call-site integration).
+    // 2. Completed rotation v1 -> v2 via real fileless vault.provider-api-key-set leaves provider head unchanged;
+    //    removal using reviewed readRev2V1 pair+binding MUST refuse conflict with zero effects.
+    const rotated = await boot.client.operations['vault.provider-api-key-set']({
+      providerId: 'prov_key_e2e',
+      expectedSecretRef: secretRef,
+      apiKey: 'fixture-nonsecret-rotated-v2',
+    });
+    expect(rotated).toEqual({ configured: true, providerId: 'prov_key_e2e' });
+    const headAfterRotate = await boot.client.operations['config.read']({ key: providerKey });
+    expect(headAfterRotate.currentRevisionId).toBe(rev2.revisionId);
+    expect(headAfterRotate.selectedRevision?.removed).toBe(false);
+
+    // Record observations BEFORE deciding assertions (explicitly tracks absent read binding until S2 handoff).
     console.info(
       JSON.stringify({
         probe: '9022-real-client-removal-awaiting-s2-call-sites',
+        readRev1ProviderKeyBinding: readRev1.providerKeyBinding ?? null,
         readRev2V1ProviderKeyBinding: readRev2V1.providerKeyBinding ?? null,
+        headAfterRotateMatchesRev2: headAfterRotate.currentRevisionId === rev2.revisionId,
         staleRevisionError,
-        staleMaterialOutcome,
-        vaultStatusAfterStaleMaterial: vaultAfterStaleMaterial?.reference.status ?? null,
-        vaultVersionAfterStaleMaterial: vaultAfterStaleMaterial?.reference.currentVersion ?? null,
-        resolveAfterStaleMaterial,
+        vaultVersionAfterStaleRev: vaultAfterStaleRev?.reference.currentVersion ?? null,
+        resolveAfterStaleRev,
       })
     );
 
     expect(staleRevisionError).toMatchObject({ status: 409, code: 'conflict' });
+    expect(headAfterStaleRev.currentRevisionId).toBe(rev2.revisionId);
+    expect(headAfterStaleRev.selectedRevision?.removed).toBe(false);
+    expect(vaultAfterStaleRev?.reference.status).toBe('active');
+    expect(vaultAfterStaleRev?.materialVersion).toBe(1);
+    expect(resolveAfterStaleRev).toBe(true);
+    const checkDbBeforeWin = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const staleRevReceipts = (
+        checkDbBeforeWin
+          .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
+          .get(staleRevReqId) as { readonly c: number }
+      ).c;
+      expect(staleRevReceipts).toBe(0);
+    } finally {
+      checkDbBeforeWin.close();
+    }
+
     // Deciding 9022 assertions (awaiting S2 handoff of storage-operations/config.ts & config-operation-implementations.ts).
+    expect(readRev1.providerKeyBinding).toEqual({
+      secretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
     expect(readRev2V1.providerKeyBinding).toEqual({
       secretRef,
       state: 'active',
       materialVersion: 1,
     });
-    expect(staleMaterialOutcome).toMatchObject({ removed: false, status: 409, code: 'conflict' });
+
+    const staleMatReqId = randomUUID();
+    await expect(
+      boot.client.operations['config.apply']({
+        key: providerKey,
+        expectedRevisionId: readRev2V1.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Removal with stale reviewed materialVersion v1 after rotation to v2',
+        requestId: staleMatReqId,
+        targetGeneration: readRev2V1.targetGeneration,
+        expectedProviderKey: readRev2V1.providerKeyBinding,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+
+    const headAfterStaleMat = await boot.client.operations['config.read']({ key: providerKey });
+    expect(headAfterStaleMat.currentRevisionId).toBe(rev2.revisionId);
+    expect(headAfterStaleMat.selectedRevision?.removed).toBe(false);
+    const vaultAfterStaleMaterial = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      referenceId
+    );
     expect(vaultAfterStaleMaterial?.reference.status).toBe('active');
     expect(vaultAfterStaleMaterial?.materialVersion).toBe(2);
-    expect(resolveAfterStaleMaterial).toBe(true);
+    expect(await canOpenServerKey(boot.vault, referenceId)).toBe(true);
 
-    // 3. Re-read after rotation returns reviewed v2; winning removal withdraws v2 atomically and confirms externalErasure.
+    // 3. Re-read after rotation returns reviewed v2; winning removal withdraws v2 atomically and confirms externalErasure + decision/Audit/receipt.
     const readRev2V2 = await boot.client.operations['config.read']({ key: providerKey });
     expect(readRev2V2.providerKeyBinding).toEqual({
       secretRef,
@@ -938,8 +1124,53 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     expect(removed.predecessorId).toBe(rev2.revisionId);
     expect(removed.externalErasure).toEqual({ status: 'confirmed', referenceId });
 
+    const headAfterWin = await boot.client.operations['config.read']({ key: providerKey });
+    expect(headAfterWin.currentRevisionId).toBe(removed.revisionId);
+    expect(headAfterWin.selectedRevision?.removed).toBe(true);
+    expect(headAfterWin.providerKeyBinding).toBeUndefined();
+
+    const winDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const staleMatReceipts = (
+        winDb
+          .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
+          .get(staleMatReqId) as { readonly c: number }
+      ).c;
+      const decisionRow = winDb
+        .prepare(`SELECT decision_id, result FROM permission_decisions WHERE decision_id = ?`)
+        .get(removed.decisionId) as
+        | { readonly decision_id: string; readonly result: string }
+        | undefined;
+      const auditRow = winDb
+        .prepare(
+          `SELECT audit_event_id, action, outcome FROM audit_events WHERE audit_event_id = ?`
+        )
+        .get(removed.auditEventId) as
+        | { readonly audit_event_id: string; readonly action: string; readonly outcome: string }
+        | undefined;
+      const receiptRow = winDb
+        .prepare(`SELECT request_id, command_name FROM idempotency_requests WHERE request_id = ?`)
+        .get(winningReqId) as
+        | { readonly request_id: string; readonly command_name: string }
+        | undefined;
+      const materialRows = (
+        winDb
+          .prepare(`SELECT COUNT(*) AS c FROM vault_material WHERE reference_id = ?`)
+          .get(referenceId) as { readonly c: number }
+      ).c;
+      expect(staleMatReceipts).toBe(0);
+      expect(decisionRow?.result).toBe('allow');
+      expect(auditRow?.action).toBe('config.apply');
+      expect(auditRow?.outcome).toBe('succeeded');
+      expect(receiptRow?.command_name).toBe('config.apply.core');
+      expect(materialRows).toBe(0);
+    } finally {
+      winDb.close();
+    }
+
     const vaultAfterWin = await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, referenceId);
     expect(vaultAfterWin?.reference.status).toBe('revoked');
+    expect(vaultAfterWin?.reference.endedAt).not.toBeNull();
     expect(vaultAfterWin?.materialVersion).toBeNull();
     expect(await canOpenServerKey(boot.vault, referenceId)).toBe(false);
     expect(
@@ -975,9 +1206,93 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     expect(replayed.replayed).toBe(true);
     expect(replayed.revisionId).toBe(removed.revisionId);
     expect(await canOpenServerKey(boot.vault, laterKey.referenceId)).toBe(true);
+    expect(rev1.revisionId).not.toBe(rev2.revisionId);
   });
 
-  it('refuses binding a wrong Vault secret_kind (api-key) on provider creation (independent control)', async () => {
+  it('removes a selected already-revoked provider profile via read->apply without repeating Vault withdrawal (independent control)', async () => {
+    const boot = await bootRealComposedCore('local');
+    const revokedBound = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const providerKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_already_revoked',
+    };
+    const initialRead = await boot.client.operations['config.read']({ key: providerKey });
+    await boot.client.operations['config.apply']({
+      key: providerKey,
+      expectedRevisionId: initialRead.currentRevisionId,
+      text: vaultKeyProviderText(
+        'prov_already_revoked',
+        'Already Revoked Key Provider',
+        revokedBound.secretRef
+      ),
+      remove: false,
+      reason: 'Create provider before key revocation',
+      requestId: randomUUID(),
+      targetGeneration: initialRead.targetGeneration,
+    });
+
+    await revokeVaultReferenceOffMain(boot.dataRoot, {
+      referenceId: revokedBound.referenceId,
+      owner: { ownerScope: 'server' },
+      actor: boot.actorRef,
+    });
+    const vaultBeforeRemove = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      revokedBound.referenceId
+    );
+    expect(vaultBeforeRemove?.reference.status).toBe('revoked');
+    expect(vaultBeforeRemove?.reference.endedAt).not.toBeNull();
+    expect(vaultBeforeRemove?.materialVersion).toBeNull();
+
+    const readRevoked = await boot.client.operations['config.read']({ key: providerKey });
+    console.info(
+      JSON.stringify({
+        probe: '9022-independent-already-revoked-read-to-remove',
+        readRevokedProviderKeyBinding: readRevoked.providerKeyBinding ?? null,
+        originalEndedAtPresent: Boolean(vaultBeforeRemove?.reference.endedAt),
+      })
+    );
+
+    // Awaiting S2 handoff of storage-operations/config.ts & config-operation-implementations.ts.
+    expect(readRevoked.providerKeyBinding).toEqual({
+      secretRef: revokedBound.secretRef,
+      state: 'revoked',
+    });
+
+    const removeReqId = randomUUID();
+    const removed = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply']({
+        key: providerKey,
+        expectedRevisionId: readRevoked.currentRevisionId,
+        text: null,
+        remove: true,
+        reason: 'Remove selected already-revoked provider profile',
+        requestId: removeReqId,
+        targetGeneration: readRevoked.targetGeneration,
+        expectedProviderKey: readRevoked.providerKeyBinding,
+      })
+    );
+    expect(removed.removed).toBe(true);
+    expect(removed.externalErasure).toBeUndefined();
+
+    const vaultAfterRemove = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      revokedBound.referenceId
+    );
+    expect(vaultAfterRemove?.reference.status).toBe('revoked');
+    expect(vaultAfterRemove?.reference.endedAt).toBe(vaultBeforeRemove?.reference.endedAt);
+    expect(vaultAfterRemove?.materialVersion).toBeNull();
+  });
+
+  it('refuses binding a wrong Vault secret_kind (api-key) on provider creation with exact owner refusal and zero effects (independent control)', async () => {
     const boot = await bootRealComposedCore('local');
     const wrongKind = await storeServerKeyThroughOwner({
       dataRoot: boot.dataRoot,
@@ -993,6 +1308,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_wrong_kind',
     };
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
+    const wrongKindReqId = randomUUID();
 
     let createOutcome:
       | { readonly accepted: true; readonly revisionPresent: boolean }
@@ -1004,7 +1320,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         text: vaultKeyProviderText('prov_wrong_kind', 'Wrong Kind Provider', wrongKind.secretRef),
         remove: false,
         reason: 'Attempt binding non-provider api-key reference',
-        requestId: randomUUID(),
+        requestId: wrongKindReqId,
         targetGeneration: initialRead.targetGeneration,
       });
       createOutcome = { accepted: true, revisionPresent: Boolean(created.revisionId) };
@@ -1016,17 +1332,44 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       };
     }
 
+    const readAfter = await boot.client.operations['config.read']({ key: providerKey });
     console.info(
       JSON.stringify({
         probe: '9022-independent-wrong-secret-kind-create',
         createOutcome,
+        headPresentAfter: readAfter.currentRevisionId !== null,
       })
     );
     // Awaiting S2 call-site integration of inspectServerProviderKeyBindingInTx in storage-operations/config.ts.
-    expect(createOutcome.accepted).toBe(false);
+    expect(createOutcome).toEqual({
+      accepted: false,
+      status: 409,
+      code: 'recovery_required',
+    });
+    expect(readAfter.currentRevisionId).toBeNull();
+    const checkDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const revCount = (
+        checkDb
+          .prepare(
+            `SELECT COUNT(*) AS c FROM config_revisions
+             WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'provider' AND instance_id = ?`
+          )
+          .get('prov_wrong_kind') as { readonly c: number }
+      ).c;
+      const receiptCount = (
+        checkDb
+          .prepare(`SELECT COUNT(*) AS c FROM idempotency_requests WHERE request_id = ?`)
+          .get(wrongKindReqId) as { readonly c: number }
+      ).c;
+      expect(revCount).toBe(0);
+      expect(receiptCount).toBe(0);
+    } finally {
+      checkDb.close();
+    }
   });
 
-  it('refuses removing a provider whose active provider-api-key is missing vault_material (independent control)', async () => {
+  it('refuses removing a provider whose active provider-api-key is missing vault_material using pre-damage authorized read (independent control)', async () => {
     const boot = await bootRealComposedCore('local');
     const damaged = await storeServerKeyThroughOwner({
       dataRoot: boot.dataRoot,
@@ -1054,6 +1397,9 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       targetGeneration: initialRead.targetGeneration,
     });
 
+    // Capture authorized post-create read BEFORE simulating Vault damage.
+    const readBeforeDamage = await boot.client.operations['config.read']({ key: providerKey });
+
     // Simulate damaged Vault state by removing vault_material while leaving vault_references active.
     const coreDb = new Database(coreDbPath(boot.dataRoot));
     try {
@@ -1072,23 +1418,22 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       };
     }
 
+    const damagedRemoveReqId = randomUUID();
     let removeOutcome:
       | { readonly removed: true; readonly revisionPresent: boolean }
       | { readonly removed: false; readonly status?: unknown; readonly code?: unknown };
     try {
       const removed = await boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: created.revisionId,
+        expectedRevisionId: readBeforeDamage.currentRevisionId,
         text: null,
         remove: true,
         reason: 'Attempt removal with damaged active Vault state',
-        requestId: randomUUID(),
-        targetGeneration: initialRead.targetGeneration,
-        expectedProviderKey: {
-          secretRef: damaged.secretRef,
-          state: 'active',
-          materialVersion: 1,
-        },
+        requestId: damagedRemoveReqId,
+        targetGeneration: readBeforeDamage.targetGeneration,
+        ...(readBeforeDamage.providerKeyBinding
+          ? { expectedProviderKey: readBeforeDamage.providerKeyBinding }
+          : {}),
       });
       removeOutcome = { removed: true, revisionPresent: Boolean(removed.revisionId) };
     } catch (error) {
@@ -1102,6 +1447,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     console.info(
       JSON.stringify({
         probe: '9022-independent-damaged-missing-material-remove',
+        readBeforeDamageBinding: readBeforeDamage.providerKeyBinding ?? null,
         ownerCheck,
         removeOutcome,
       })
@@ -1113,12 +1459,15 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       status: 409,
       code: 'recovery_required',
     });
+    const headAfterRefusal = await boot.client.operations['config.read']({ key: providerKey });
+    expect(headAfterRefusal.currentRevisionId).toBe(created.revisionId);
+    expect(headAfterRefusal.selectedRevision?.removed).toBe(false);
   });
 
-  it('refuses absent key on create, removes already-revoked profile cleanly, and leaves subscription and local-backend profiles separate', async () => {
+  it('refuses absent key on create and leaves subscription and local-backend profiles separate', async () => {
     const boot = await bootRealComposedCore('local');
 
-    // 1. Proved absence on create refuses 409 conflict.
+    // 1. Proved absence on create refuses 409 conflict with zero revisions or receipts.
     const absentRefId = allocateEntityId('vault');
     const absentKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -1128,6 +1477,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     };
     const absentRead = await boot.client.operations['config.read']({ key: absentKey });
     expect(absentRead.providerKeyBinding).toBeUndefined();
+    const absentReqId = randomUUID();
     await expect(
       boot.client.operations['config.apply']({
         key: absentKey,
@@ -1135,10 +1485,12 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         text: vaultKeyProviderText('prov_absent_create', 'Absent Key', `vault://${absentRefId}`),
         remove: false,
         reason: 'Refuse absent key on create',
-        requestId: randomUUID(),
+        requestId: absentReqId,
         targetGeneration: absentRead.targetGeneration,
       })
     ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    const absentAfter = await boot.client.operations['config.read']({ key: absentKey });
+    expect(absentAfter.currentRevisionId).toBeNull();
 
     // 2. Subscription profile removal leaves Server provider-subscription-oauth Vault item, standing config, and observation intact.
     const pair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'work' };

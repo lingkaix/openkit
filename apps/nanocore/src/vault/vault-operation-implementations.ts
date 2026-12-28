@@ -36,6 +36,7 @@ import {
   recordServerAuditEvent,
 } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
+import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
 import { loadProviderProfiles } from '../config/providers-loader.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
@@ -146,6 +147,7 @@ import {
   listVaultUseRecordsOffMain,
   markReferenceStopRequestedOffMain,
   narrowVaultGrantOffMain,
+  readServerProviderKeyHeadOffMain,
   rebindWorkspaceVaultReferenceOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
@@ -827,6 +829,9 @@ export function createVaultOperationImplementations(dependencies: {
           currentVersion: input.currentVersion,
           sealed: input.sealed,
           expectedWriterGeneration: input.expectedWriterGeneration,
+          ...(input.providerKeyBinding !== undefined
+            ? { providerKeyBinding: input.providerKeyBinding }
+            : {}),
           ...(input.workersMayHold !== undefined ? { workersMayHold: input.workersMayHold } : {}),
           ...(input.peopleMaySee !== undefined ? { peopleMaySee: input.peopleMaySee } : {}),
           ...(input.destinations !== undefined ? { destinations: input.destinations } : {}),
@@ -2281,40 +2286,83 @@ export function createVaultOperationImplementations(dependencies: {
         );
       }
       const response = { configured: true as const, providerId };
-      let loaded: ReturnType<typeof loadProviderProfiles>;
-
-      try {
-        loaded = loadProviderProfiles(dataRoot);
-      } catch (error) {
-        if (error instanceof OperationError) throw error;
+      const { expectedSecretRef } = input;
+      const authority = classifyDataRootConfigAuthority(dataRoot, {
+        hasActiveS2Config: dependencies.runtimeConfigManager.hasActiveS2Config(),
+      });
+      if (authority === 'unconverted-mixed') {
         return providerApiKeyError(
           c,
-          'Provider profile configuration is invalid.',
-          'provider_configuration_invalid',
-          409,
-          'failed',
-          error
-        );
-      }
-      const matchingProfiles = loaded.profiles.filter((candidate) => candidate.id === providerId);
-      const hasProfileDiagnostic = loaded.diagnostics.some(
-        (diagnostic) => diagnostic.profileId === providerId
-      );
-
-      if (matchingProfiles.length === 0 && !hasProfileDiagnostic) {
-        return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
-      }
-      if (matchingProfiles.length !== 1 || hasProfileDiagnostic) {
-        return providerApiKeyError(
-          c,
-          'Provider profile configuration is invalid.',
-          'provider_configuration_invalid',
+          'Refusing provider API-key configuration: unconverted mixed legacy config/server.jsonc coexists with S2 configuration authority.',
+          'unconverted_mixed_root',
           409
         );
       }
 
-      const { expectedSecretRef } = input;
-      if ((matchingProfiles[0]!.secretRef ?? null) !== expectedSecretRef) {
+      let currentSecretRef: string | null;
+      let providerKeyBinding:
+        | { readonly providerId: string; readonly expectedSecretRef: string }
+        | undefined;
+      if (authority === 's2-sqlite') {
+        let head: Awaited<ReturnType<typeof readServerProviderKeyHeadOffMain>>;
+        try {
+          head = await readServerProviderKeyHeadOffMain(coreDb.dataRoot, providerId);
+        } catch (error) {
+          if (
+            error instanceof OperationError &&
+            (error.storageCheck === 'provider-config-tables-missing' ||
+              error.storageCheck === 'provider-config-body-missing')
+          ) {
+            return providerApiKeyError(
+              c,
+              'Provider profile configuration is invalid.',
+              'provider_configuration_invalid',
+              409,
+              'failed',
+              error
+            );
+          }
+          throw error;
+        }
+        if (!head) {
+          return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
+        }
+        currentSecretRef = head.secretRef ?? null;
+      } else {
+        let loaded: ReturnType<typeof loadProviderProfiles>;
+        try {
+          loaded = loadProviderProfiles(dataRoot);
+        } catch (error) {
+          if (error instanceof OperationError) throw error;
+          return providerApiKeyError(
+            c,
+            'Provider profile configuration is invalid.',
+            'provider_configuration_invalid',
+            409,
+            'failed',
+            error
+          );
+        }
+        const matchingProfiles = loaded.profiles.filter((candidate) => candidate.id === providerId);
+        const hasProfileDiagnostic = loaded.diagnostics.some(
+          (diagnostic) => diagnostic.profileId === providerId
+        );
+
+        if (matchingProfiles.length === 0 && !hasProfileDiagnostic) {
+          return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
+        }
+        if (matchingProfiles.length !== 1 || hasProfileDiagnostic) {
+          return providerApiKeyError(
+            c,
+            'Provider profile configuration is invalid.',
+            'provider_configuration_invalid',
+            409
+          );
+        }
+        currentSecretRef = matchingProfiles[0]!.secretRef ?? null;
+      }
+
+      if (currentSecretRef !== expectedSecretRef) {
         return providerApiKeyError(
           c,
           `The secret reference for provider "${providerId}" changed. Reload the provider before saving the API key.`,
@@ -2337,6 +2385,9 @@ export function createVaultOperationImplementations(dependencies: {
           400
         );
       }
+      if (authority === 's2-sqlite') {
+        providerKeyBinding = { providerId, expectedSecretRef };
+      }
       const release = reserveProviderKeyWrite(dataRoot, expectedSecretRef);
       if (!release) {
         return providerApiKeyError(
@@ -2347,6 +2398,45 @@ export function createVaultOperationImplementations(dependencies: {
           'denied'
         );
       }
+
+      const mapWriteGuardError = async (error: unknown): Promise<never> => {
+        if (error instanceof OperationError) {
+          if (error.storageCheck === 'provider-key-profile-removed') {
+            return providerApiKeyError(
+              c,
+              'Provider profile not found.',
+              'provider_not_found',
+              404,
+              'failed',
+              error
+            );
+          }
+          if (error.storageCheck === 'provider-key-profile-changed') {
+            return providerApiKeyError(
+              c,
+              `The secret reference for provider "${providerId}" changed. Reload the provider before saving the API key.`,
+              'provider_api_key_reference_changed',
+              409,
+              'failed',
+              error
+            );
+          }
+          if (
+            error.storageCheck === 'provider-config-tables-missing' ||
+            error.storageCheck === 'provider-config-body-missing'
+          ) {
+            return providerApiKeyError(
+              c,
+              'Provider profile configuration is invalid.',
+              'provider_configuration_invalid',
+              409,
+              'failed',
+              error
+            );
+          }
+        }
+        throw error;
+      };
 
       const change = async () => {
         const backend = vaultUnlockState.backend();
@@ -2365,17 +2455,23 @@ export function createVaultOperationImplementations(dependencies: {
           await backend.store(
             { material: input.apiKey, metadata: { ownerScope: 'server' }, referenceId },
             async (_version, sealed) => {
-              const created = await publicMutation(
-                'reference-create',
-                {
-                  sealed,
-                  displayName: 'Provider API key',
-                  ownerScope: 'server',
-                  referenceId,
-                  secretKind: 'provider-api-key',
-                },
-                c
-              );
+              let created: CreateVaultReferenceResult;
+              try {
+                created = await publicMutation(
+                  'reference-create',
+                  {
+                    sealed,
+                    displayName: 'Provider API key',
+                    ownerScope: 'server',
+                    referenceId,
+                    secretKind: 'provider-api-key',
+                    ...(providerKeyBinding ? { providerKeyBinding } : {}),
+                  },
+                  c
+                );
+              } catch (error) {
+                return mapWriteGuardError(error);
+              }
               if (!created.inserted)
                 throw new Error('Provider API-key Vault reference already exists.');
               return created.reference;
@@ -2404,18 +2500,26 @@ export function createVaultOperationImplementations(dependencies: {
             409
           );
         assertCoreMayRotateCredentialFamily(reference);
-        await backend.rotate({ reference, material: input.apiKey }, (currentVersion, sealed) =>
-          publicMutation(
-            'reference-advance',
-            {
-              sealed,
-              currentVersion,
-              expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
-              referenceId,
-            },
-            c,
-            reference
-          )
+        await backend.rotate(
+          { reference, material: input.apiKey },
+          async (currentVersion, sealed) => {
+            try {
+              return await publicMutation(
+                'reference-advance',
+                {
+                  sealed,
+                  currentVersion,
+                  expectedWriterGeneration: vaultCredentialWriterOf(reference).generation,
+                  referenceId,
+                  ...(providerKeyBinding ? { providerKeyBinding } : {}),
+                },
+                c,
+                reference
+              );
+            } catch (error) {
+              return mapWriteGuardError(error);
+            }
+          }
         );
       };
       const failureCode = (isUnknown: boolean) =>
