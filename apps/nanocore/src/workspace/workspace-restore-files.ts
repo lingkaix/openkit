@@ -15,7 +15,6 @@ import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/re
 import {
   assertCanonicalDirectory,
   ensureCanonicalDirectory,
-  readCanonicalTextFile,
   syncCanonicalDirectory,
   verifyPrivateFileCopy,
 } from '@openkit/storage';
@@ -75,8 +74,8 @@ import {
 import { requireReadableCopy, verifyReadableBackup } from './workspace-backup-files.js';
 import { verifyKeptWorkspace } from './workspace-damage.js';
 import {
-  capturedWorkspacePolicy,
   type RestoreServerAuthority,
+  readScopedWorkspacePolicyForRestoreInTx,
 } from './workspace-restore-inventory.js';
 
 /**
@@ -217,16 +216,25 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         const grants = projectWorkspaceGrantEndCount(vault);
         if (secrets.savedSecrets === 'unknown')
           throw new WorkerTaskError('conflict', 'The saved secrets could not be verified.');
+        let capturedWorkspacePolicy: unknown;
+        let capturedWorkspacePolicyReadable = false;
+        try {
+          capturedWorkspacePolicy = readScopedWorkspacePolicyForRestoreInTx(
+            tx,
+            input.workspaceId
+          ).document;
+          capturedWorkspacePolicyReadable = true;
+        } catch {
+          capturedWorkspacePolicyReadable = false;
+        }
         const projection = enforceWorkspaceRestoreAuthorityInTx(tx, {
           ...input.server,
           workspaceId: input.workspaceId,
           currentMembers: replaced?.isReadable('members and invitations')
             ? readWorkspaceMembershipForRestoreInTx(replaced.tx, input.workspaceId).members
             : null,
-          capturedWorkspacePolicy: capturedWorkspacePolicy(
-            readCanonicalTextFile(join(stageDir, 'config', 'workspace.jsonc'))
-          ),
-          capturedWorkspacePolicyReadable: true,
+          capturedWorkspacePolicy,
+          capturedWorkspacePolicyReadable,
           capturedThreadIds: new Set(
             tx
               .all<{ id: string }>(

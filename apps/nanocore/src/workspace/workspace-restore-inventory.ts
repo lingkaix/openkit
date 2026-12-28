@@ -8,7 +8,7 @@ import {
   UserIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { WorkspaceBackupIdSchema } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
@@ -27,6 +27,11 @@ import { parseJsoncObject } from '../config/jsonc.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
+import {
+  readPolicyHeadIdInTx,
+  readPolicyRevisionInTx,
+  WORKSPACE_POLICY_REVISION_TABLES,
+} from '../policy/policy-revision-sql.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
@@ -210,6 +215,7 @@ function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
       'Knowledge masks',
       'light apps',
       'settings',
+      'policy',
       'data sources',
       'catalog',
       'schedules',
@@ -283,9 +289,41 @@ function walkSubdirFilesCanonical(
   return results;
 }
 
-export function capturedWorkspacePolicy(text: string) {
-  const parsed = WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
-  return parsed.workspace.policy?.mediation ?? { schemaVersion: 1, statements: [] };
+/**
+ * Reads and verifies the active scoped SQLite Workspace Policy revision inside one side's
+ * Workspace database transaction (A-POL-35, A-POL-75). Rejects missing tables, missing or
+ * wrong-owner heads/revisions, invalid documents, and digest mismatches.
+ */
+export function readScopedWorkspacePolicyForRestoreInTx(tx: StorageReadTx, workspaceId: string) {
+  for (const table of WORKSPACE_POLICY_REVISION_TABLES) {
+    if (!tx.get("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", table)) {
+      throw new Error(`Workspace Policy table missing: ${table}`);
+    }
+  }
+  const foreignHead = tx.get(
+    "SELECT 1 FROM policy_heads WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1",
+    workspaceId
+  );
+  if (foreignHead) {
+    throw new Error('Workspace database holds a policy_heads row for another scope.');
+  }
+  const foreignRevision = tx.get(
+    "SELECT 1 FROM policy_revisions WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1",
+    workspaceId
+  );
+  if (foreignRevision) {
+    throw new Error('Workspace database holds a policy_revisions row for another scope.');
+  }
+  const scope = { kind: 'workspace' as const, workspaceId };
+  const headId = readPolicyHeadIdInTx(tx, scope);
+  if (!headId) {
+    throw new Error('Workspace Policy head is missing.');
+  }
+  const revision = readPolicyRevisionInTx(tx, scope, headId);
+  if (!revision) {
+    throw new Error('Workspace Policy head references a missing revision.');
+  }
+  return revision;
 }
 
 function extractWorkspaceInventoryFromTx(
@@ -533,15 +571,21 @@ function extractWorkspaceInventoryFromTx(
     const wsConfigPath = join(rootDir, 'config', 'workspace.jsonc');
     if (existsSync(wsConfigPath)) {
       const text = readCanonicalTextFile(wsConfigPath);
+      WorkspaceConfigSchema.parse(parseJsoncObject(text, 'config/workspace.jsonc'));
       workspaceConfigDigest = `sha256:${sha256Hex(text)}`;
-      sideWorkspacePolicy = capturedWorkspacePolicy(text);
-      policyStatementsDigest = `sha256:${sha256CanonicalJson(sideWorkspacePolicy)}`;
-      sidePolicyReadable = true;
     } else {
       unreadableFamilies.push('settings');
     }
   } catch {
     unreadableFamilies.push('settings');
+  }
+  try {
+    const revision = readScopedWorkspacePolicyForRestoreInTx(tx, workspaceId);
+    sideWorkspacePolicy = revision.document;
+    policyStatementsDigest = policyDigest(revision.document);
+    sidePolicyReadable = true;
+  } catch {
+    unreadableFamilies.push('policy');
   }
   try {
     const dsPath = join(rootDir, 'config', 'data-sources.jsonc');
