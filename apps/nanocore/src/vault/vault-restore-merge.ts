@@ -602,6 +602,8 @@ export function keepCurrentVault(
 ) {
   if (replaced) {
     for (const live of rows<Item>(replaced, 'vault_references', 'reference_id')) {
+      // The Server rotation owner selects the value, transition prefix and live receipts together.
+      if (live.owner_scope === 'server' && live.secret_kind === 'mcp-credential') continue;
       const id = live.reference_id;
       const saved = copy.get<Item>('SELECT * FROM vault_references WHERE reference_id=?', id);
       const winner = choose(saved, live);

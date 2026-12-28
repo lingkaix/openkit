@@ -142,6 +142,8 @@ For a server in server mode, the last two gates need both `OPENKIT_NANOCORE_TOKE
 
 ## Operate
 
+After a whole-deployment restore, follow [Vault restore review](src/vault/README.md) before using provider credentials or showing a value. Reauthorize tools and connectors separately.
+
 A stopped-server command takes the lock of the Data Root, so it refuses while NanoCore runs. The [operations manual](../../skills/openkit-ops/references/nanocore-operations.en.md) owns each procedure with its prerequisites.
 
 | Task | Command from a checkout | In the App image |

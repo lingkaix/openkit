@@ -345,6 +345,7 @@ export async function restoreDataRootBackup(
         replacesSource,
         backupId: verified.manifest.id,
         backupCreatedAt,
+        backupStartedAt: verified.manifest.backupStartedAt ?? verified.manifest.createdAt,
         allowBackupAccessFor: input.allowBackupAccessFor,
       });
       if (input.targetLock) {

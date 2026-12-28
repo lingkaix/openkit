@@ -14,6 +14,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
+import type { Actor } from '../auth/identity.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { readThreadRow } from '../history/history-records.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
@@ -68,6 +69,7 @@ import {
   type VaultHolderPlace,
   VaultHolderPlaceSchema,
 } from './program-place.js';
+import { restoreOperations } from './restore-history.js';
 import {
   isServerConnectorCapabilityId,
   isServerMcpGrant,
@@ -2591,6 +2593,32 @@ function committedReference(
   )
     return null;
   return item.reference;
+}
+
+export function carryVaultKeyCheck(copy: StorageWriteTx, replaced: StorageReadTx) {
+  const check = replaced.get<{
+    format_version: number;
+    nonce: Buffer;
+    ciphertext: Buffer;
+    created_at: string;
+  }>('SELECT format_version,nonce,ciphertext,created_at FROM vault_key_check WHERE id=1');
+  if (check)
+    copy.run(
+      'INSERT INTO vault_key_check (id,format_version,nonce,ciphertext,created_at) VALUES (1,?,?,?,?) ON CONFLICT(id) DO NOTHING',
+      check.format_version,
+      check.nonce,
+      check.ciphertext,
+      check.created_at
+    );
+}
+
+/** A program on the replacement machine is not proof that a previous holder ended. */
+export function stampRestoredPrograms(tx: StorageWriteTx, restoreId: string) {
+  tx.run(
+    `UPDATE vault_use_records SET holder_place_json=json_set(holder_place_json,'$.restoreId',?)
+    WHERE holder_kind='program' AND holder_ended_at IS NULL AND holder_place_json IS NOT NULL`,
+    restoreId
+  );
 }
 
 function keyCheck(tx: StorageReadTx) {
@@ -5555,6 +5583,7 @@ const serverRotationCommand = {
 
 export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
   ...vaultOperations,
+  ...restoreOperations,
   serverRotationCommand,
   referenceCreateCommand: {
     kind: 'write',
@@ -5618,6 +5647,69 @@ export const vaultStorageOperations = defineOwnerStorageOperations('Vault', {
 });
 
 const vaultOps = vaultStorageOperations.ops;
+
+export function readRestoreStatus(dataRoot: string, actor: Actor) {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.restoreStatus, {
+    actor,
+  });
+}
+
+export async function confirmWholeRestore(dataRoot: string, actor: Actor, restoreId: string) {
+  return (
+    await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.restoreConfirm, {
+      actor,
+      restoreId,
+    })
+  ).value;
+}
+
+type PlaceOwner = Exclude<StorageRecordOwner, { scope: 'nanohost' }> | null;
+
+export async function readEarlierPlaces(dataRoot: string, actor: Actor, restoreId: string) {
+  const client = getCoreStorageClient(dataRoot);
+  const target = coreTarget(dataRoot);
+  const homes = await listVaultHomesOffMain(dataRoot, true);
+  const archived = new Set(
+    homes.workspaces.filter((ws) => ws.lifecycleState === 'archived').map((ws) => ws.workspaceId)
+  );
+  const owners: PlaceOwner[] = [
+    null,
+    ...homes.workspaces.map(({ workspaceId }) => ({ scope: 'workspace' as const, workspaceId })),
+    ...homes.userIds.map((userId) => ({ scope: 'user' as const, userId })),
+  ];
+  const results = [];
+  for (const owner of owners) {
+    try {
+      const places = await client.read(target, vaultOps.places, { actor, restoreId, owner });
+      for (const entry of places) results.push({ ...entry, owner });
+    } finally {
+      if (owner?.scope === 'workspace' && archived.has(owner.workspaceId))
+        await client.closeDb(`workspace:${owner.workspaceId}`);
+    }
+  }
+  return results;
+}
+
+export async function declareEarlierPlace(
+  dataRoot: string,
+  actor: Actor,
+  restoreId: string,
+  placeId: string,
+  owner: PlaceOwner
+) {
+  return (
+    await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.declarePlace, {
+      actor,
+      restoreId,
+      placeId,
+      owner,
+    })
+  ).value;
+}
+
+export function wholeRestorePending(dataRoot: string) {
+  return getCoreStorageClient(dataRoot).read(coreTarget(dataRoot), vaultOps.restorePending, {});
+}
 
 /** Non-secret eligibility result for one server provider Vault item, matching claim rules. */
 export type ServerProviderVaultEligibilityResult =
