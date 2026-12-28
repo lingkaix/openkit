@@ -25,6 +25,10 @@ import { getTurn, listTurnItems, workspaceHistory } from '../history/work-histor
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
 import {
+  ensureInitialPolicyRevisionInTx,
+  readActiveCompiledPolicyInTx,
+} from '../policy/policy-revision-kind.js';
+import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -1620,6 +1624,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           nowIso,
           nowIso
         );
+        const policyScope = {
+          kind: 'workspace' as const,
+          workspaceId: personalRes.value.workspaceId,
+        };
+        const seededPolicy = ensureInitialPolicyRevisionInTx(wsTx, policyScope);
+        expect(readActiveCompiledPolicyInTx(wsTx, policyScope).headRevisionId).toBe(
+          seededPolicy.revisionId
+        );
       },
       () => undefined
     );
@@ -1733,6 +1745,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           nowIso,
           nowIso,
           nowIso
+        );
+        const policyScope = {
+          kind: 'workspace' as const,
+          workspaceId: generalRes.value.workspaceId,
+        };
+        const seededPolicy = ensureInitialPolicyRevisionInTx(wsTx, policyScope);
+        expect(readActiveCompiledPolicyInTx(wsTx, policyScope).headRevisionId).toBe(
+          seededPolicy.revisionId
         );
       },
       () => undefined

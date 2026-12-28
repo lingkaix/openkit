@@ -2,6 +2,11 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
+import { legacyMixedServerConfigPath } from '../config/boot-config.js';
+import {
+  initializeFreshCoreShippedDefaultsInTx,
+  loadVerifiedShippedCoreDefaults,
+} from '../config/fresh-core-defaults.js';
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
@@ -21,7 +26,15 @@ import {
   openUserDb,
   verifyExistingCoreBaseline,
 } from './db.js';
-import { serverStoragePath, userDbPath, workspaceDbPath, workspaceLiveDir } from './fs-layout.js';
+import {
+  ensureLayout,
+  readDataRootLayoutMarker,
+  serverStoragePath,
+  userDbPath,
+  workspaceDbPath,
+  workspaceLiveDir,
+} from './fs-layout.js';
+import { requireInstallationAuditIdInTx } from './installation-audit.js';
 import {
   applyMigrations,
   applyNativeScopeMigrations,
@@ -29,7 +42,9 @@ import {
   assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
   assertNativeBaseline,
+  assertSupportedNativeLedger,
   hasPendingScopedMigrations,
+  inspectWorkspacePolicyHeadReadOnly,
   listAppliedMigrationIds,
   readServerOwnerJournal,
   readWorkspaceCopyDatabase,
@@ -59,18 +74,48 @@ export async function prepareDatabases(
   options: {
     readonly freshInitialization: boolean;
     readonly releaseWorkerImage: ReleaseWorkerImageResolution;
+    /**
+     * When `true`, initializes verified shipped Server S2 configuration defaults inside the fresh
+     * Core initialization transaction without creating legacy `config/*.jsonc` files. When omitted,
+     * initializes them on fresh roots that have no legacy `config/server.jsonc`.
+     */
+    readonly initializeShippedConfigDefaults?: boolean | undefined;
   }
 ): Promise<{ readonly migrationIds: string[] }> {
   reapInterruptedWorkspaceCopies(dataRoot);
   removeInterruptedUploads(dataRoot);
   if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
+  if (options.freshInitialization && options.initializeShippedConfigDefaults === true) {
+    ensureLayout(dataRoot, {
+      releaseWorkerImage: options.releaseWorkerImage,
+      seedLegacyConfigTemplates: false,
+    });
+  }
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
     if (options.freshInitialization) {
+      const initializeShippedDefaults =
+        options.initializeShippedConfigDefaults ??
+        !existsSync(legacyMixedServerConfigPath(dataRoot));
+      const shippedDefaults = initializeShippedDefaults
+        ? loadVerifiedShippedCoreDefaults(options.releaseWorkerImage)
+        : null;
+      const deploymentId = initializeShippedDefaults
+        ? readDataRootLayoutMarker(dataRoot).deploymentId
+        : null;
+      const initializedAt = new Date().toISOString();
       controlStoreFor(core.sqlite).write((tx) => {
         ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+        if (shippedDefaults && deploymentId) {
+          initializeFreshCoreShippedDefaultsInTx(tx, {
+            deploymentId,
+            auditEventId: requireInstallationAuditIdInTx(tx),
+            publishedAt: initializedAt,
+            defaults: shippedDefaults,
+          });
+        }
       });
     } else if (
       !controlStoreFor(core.sqlite).read((tx) => readPolicyHeadIdInTx(tx, { kind: 'server' }))
@@ -285,17 +330,48 @@ function prepareScope(
   try {
     const dbPath = scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id);
     assertSqliteIntegrity(dbPath);
-    if (options.requireCleanAtRest) {
+    if (scope === 'workspace' || options.requireCleanAtRest) {
       let pending = false;
+      let workspacePolicyState: ReturnType<typeof inspectWorkspacePolicyHeadReadOnly> = 'present';
       const inspect = new Database(dbPath, { fileMustExist: true, readonly: true, timeout: 5 });
       try {
         inspect.pragma('query_only = ON');
+        assertSupportedNativeLedger(inspect, scope);
         assertNativeBaseline(inspect, scope);
+        if (scope === 'workspace') {
+          workspacePolicyState = inspectWorkspacePolicyHeadReadOnly(inspect, id);
+        }
         pending = hasPendingScopedMigrations(inspect, scope);
       } finally {
         inspect.close();
       }
-      if (!pending && !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`)) {
+      // A-FLT-64 / A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a
+      // converted root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy
+      // bytes via migrations and never bypassing the check on the clean-at-rest archived fast
+      // return). Only a supported native ledger predating `0012_policy_revisions` is `unsupported`;
+      // a missing table or missing head after `0012_policy_revisions` is `corrupt`.
+      if (scope === 'workspace' && workspacePolicyState !== 'present') {
+        const isPrePolicyLedger = workspacePolicyState === 'pre-policy-ledger';
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id,
+          check: 'database',
+          reasonCategory: isPrePolicyLedger ? 'unsupported' : 'corrupt',
+          cause: new BootConfigError(
+            isPrePolicyLedger ? 'policy_upgrade_required' : 'policy_head_missing',
+            isPrePolicyLedger
+              ? 'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+              : 'Workspace Policy tables or active head are missing after 0012_policy_revisions.'
+          ),
+        });
+        return;
+      }
+      if (
+        options.requireCleanAtRest &&
+        !pending &&
+        !existsSync(`${dbPath}-wal`) &&
+        !existsSync(`${dbPath}-shm`)
+      ) {
         return;
       }
     }
@@ -308,10 +384,17 @@ function prepareScope(
           readPolicyHeadIdInTx(tx, { kind: 'workspace', workspaceId: id })
         )
       ) {
-        throw new BootConfigError(
-          'policy_upgrade_required',
-          'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
-        );
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id,
+          check: 'database',
+          reasonCategory: 'corrupt',
+          cause: new BootConfigError(
+            'policy_upgrade_required',
+            'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+          ),
+        });
+        return;
       }
       if (options.requireCleanAtRest) {
         controlStoreFor(database.sqlite).closeClean({ requireCleanAtRest: true });
@@ -320,8 +403,7 @@ function prepareScope(
       if (database.sqlite.open) database.sqlite.close();
     }
   } catch (error) {
-    if (error instanceof BootConfigError && error.code === 'policy_upgrade_required') throw error;
-    refuseScope(dataRoot, { scope, id, check: 'database' });
+    refuseScope(dataRoot, { scope, id, check: 'database', cause: error });
   }
 }
 
