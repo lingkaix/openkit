@@ -16,6 +16,10 @@ import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
 import {
+  declareShutdownRejection,
+  finishDeclaredShutdown,
+} from './test-support/declared-shutdown-rejection.js';
+import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
@@ -41,8 +45,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   fixture.core.close();
-  await client.shutdown();
-  await fixture.close();
+  await finishDeclaredShutdown(fixture.dataRoot, [() => client.shutdown(), () => fixture.close()]);
 });
 
 const workspace = (generation = 1) =>
@@ -124,6 +127,11 @@ it.each([
         closed.close();
       }
     });
+    await expect(client.shutdown()).rejects.toMatchObject({
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    declareShutdownRejection(fixture.dataRoot);
   }
 );
 
@@ -140,6 +148,11 @@ it('refuses to start when a cold database cannot be closed clean, and lets the o
   ).rejects.toMatchObject({ commit: 'not-committed' });
   expect(ran).toBe(false);
   expect(await read(workspace())).toEqual([]);
+  await expect(client.shutdown()).rejects.toMatchObject({
+    code: 'unavailable',
+    commit: 'unknown',
+  });
+  declareShutdownRejection(fixture.dataRoot);
 });
 
 it('A-STO-18: refuses waiting work of the old generation after a restore, for an app as well', async () => {
@@ -423,7 +436,11 @@ it('lets a Core operation that decides about a frozen Workspace run only while i
   for (const decision of await decisions)
     expect(decision).toMatchObject({ status: 'rejected', reason: { code: 'precondition' } });
   fixture.core.close();
-  await reader.shutdown();
+  await expect(reader.shutdown()).rejects.toMatchObject({
+    code: 'unavailable',
+    commit: 'unknown',
+  });
+  declareShutdownRejection(fixture.dataRoot);
 });
 
 it('Correction A4: lets a whileFrozen Core write read ONLY that exact held Workspace clean and refuses mutations, other Workspaces, and closing state', async () => {
@@ -502,7 +519,11 @@ it('Correction A4: lets a whileFrozen Core write read ONLY that exact held Works
   }
 
   fixture.core.close();
-  await reader.shutdown();
+  await expect(reader.shutdown()).rejects.toMatchObject({
+    code: 'unavailable',
+    commit: 'unknown',
+  });
+  declareShutdownRejection(fixture.dataRoot);
 });
 
 it('Correction A4: yields undefined ownerTx when the held Workspace has no active generation', async () => {

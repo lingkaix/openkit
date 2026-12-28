@@ -68,6 +68,7 @@ import {
   CoreStorageClient,
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
+  shutdownCoreStorageClient,
 } from './core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -89,6 +90,10 @@ import {
 } from './lifecycle-commit-p03.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { type StorageWorkerReply, wireStorageWorker } from './storage-worker.js';
+import {
+  consumeDeclaredShutdownRejections,
+  declareShutdownRejection,
+} from './test-support/declared-shutdown-rejection.js';
 import { workspaceGenerationTarget } from './workspace-target.js';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7000-8000-000000000011';
@@ -553,7 +558,14 @@ function createPublicGateFixture(
 }
 
 afterEach(async () => {
-  await shutdownAllCoreStorageClients();
+  const roots = [...tempRoots];
+  try {
+    await shutdownAllCoreStorageClients();
+  } catch (error) {
+    if (!consumeDeclaredShutdownRejections(roots)) throw error;
+  } finally {
+    consumeDeclaredShutdownRejections(roots);
+  }
   for (const dir of tempRoots.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1157,6 +1169,15 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
         checkDb.close();
       }
     }
+
+    await expect(
+      shutdownCoreStorageClient(fixture.dataRoot, { drain: true })
+    ).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    declareShutdownRejection(fixture.dataRoot);
   });
 
   it('refuses unsupported journals before any file modification and verifies clean drained close without WAL/SHM sidecars', async () => {
@@ -1273,6 +1294,15 @@ describe('Cut-Order Check 1 — Selection, disk admission, and clean close (Inva
     } finally {
       mainOnly.close();
     }
+
+    await expect(
+      shutdownCoreStorageClient(cleanFixture.dataRoot, { drain: true })
+    ).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    declareShutdownRejection(cleanFixture.dataRoot);
   });
 });
 
