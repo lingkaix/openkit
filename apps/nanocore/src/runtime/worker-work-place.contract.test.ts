@@ -356,6 +356,32 @@ describe('the storage of a Thread', () => {
     expect(used).toEqual([used[2], targetsOf(first.turn), used[0]]);
     expect(used[0]).toContainEqual(expect.objectContaining({ target: '/cache' }));
   });
+
+  it('wakes on a fresh Sandbox incarnation with the retained durable Volume after sleep and refuses stale pre-sleep authority (A-SBX-67..70, A-FLT-42)', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId } = seed.team;
+    const first = await work(core, host);
+    expect(first.end).toMatchObject({ status: 'completed', error: null });
+    const firstSandboxId = first.turn.place.spec.sandboxId;
+    const firstGeneration = first.turn.place.spec.storage.attachmentGeneration;
+
+    // Sleep boundary: the first incarnation ended while the durable Volume stays retained on the Host.
+    const woken = await work(core, host, first.threadId);
+    expect(woken.end).toMatchObject({ status: 'completed', error: null });
+    expect(woken.turn.place.spec.sandboxId).not.toBe(firstSandboxId);
+    expect(storageOf(woken.turn)).toBe(storageOf(first.turn));
+    expect(woken.turn.place.spec.storage.attachmentGeneration).toBeGreaterThan(firstGeneration);
+    expect(resumeOf(woken.turn)).toMatchObject({ locator: first.turn.lineage.launchId });
+
+    // Stale pre-sleep authority: an unauthorized/forged session cannot wake the retained Volume or start a Sandbox.
+    const refusedWake = await core.call(
+      'task.start',
+      { workspaceId, threadId: first.threadId, input: 'Attempt wake with stale session.' },
+      { cookie: 'better-auth.session_token=stale-session-cookie-value' }
+    );
+    expect(refusedWake.status).toBe(401);
+    expect(host.turns).toHaveLength(2);
+  });
 });
 
 describe('the repository of a Workspace', () => {

@@ -165,6 +165,16 @@ export interface StoredOpenParticipantRef {
   readonly turnId: string;
 }
 
+/** Stored parity facts for a disposed participant that stay binding until Sandbox end. */
+export interface StoredDisposedParticipantRef {
+  readonly participantId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly sharingGroup: string;
+  readonly exposureDigest: string;
+  readonly exposureVersion: string;
+}
+
 /** Owner dependencies for live off-Main sharing and call-parity evaluation. */
 export interface SharingEvaluationOwner {
   readonly dataRoot: string;
@@ -1728,6 +1738,25 @@ export async function evaluateSandboxSharingAdmission(input: {
     return separate(result.reason, result.firstSubject);
   }
   const candidateReach = result.evaluated[0]!;
+  if (disposedParticipants.length > 0) {
+    // When open residents remain, compare disposed rows against the persisted resident envelope
+    // (live parity between candidate and openResidents was already proved above); when zero open
+    // residents remain (warm Sandbox), compare disposed rows directly against candidateReach.
+    const baselineSharingGroup =
+      openParticipantRows.length > 0
+        ? openParticipantRows[0]!.sharingGroup
+        : candidateReach.subject.sharingGroupKey;
+    const baselineExposureDigest =
+      openParticipantRows.length > 0
+        ? openParticipantRows[0]!.exposureDigest
+        : candidateReach.exposureDigest;
+    if (disposedParticipants.some((p) => p.sharingGroup !== baselineSharingGroup)) {
+      return separate('person-or-credential-mismatch', candidateReach.subject);
+    }
+    if (disposedParticipants.some((p) => p.exposureDigest !== baselineExposureDigest)) {
+      return separate('live-reach-mismatch', candidateReach.subject);
+    }
+  }
   return {
     decision: 'admit',
     sharingGroup: candidateReach.subject.sharingGroupKey,
@@ -1740,22 +1769,24 @@ export async function evaluateSandboxSharingAdmission(input: {
 /**
  * Evaluates call-time sharing parity for a mediated Worker-token request (A-SBX-29, A-SBX-44).
  *
- * - Reads durable token-fence state AND stored open participants from `nanohost.sqlite` first
- *   (unless the caller passes an already-read `storedState` from the same request).
- * - Takes the zero-cost fast path ONLY when unfenced, `storedOpenParticipants.length <= 1`, and
- *   `openWorkers` matches the stored open participant(s) by `(participantId, workspaceId, threadId, turnId)`.
- * - Whenever `storedOpenParticipants.length > 1`, runs the exact same `evaluateWorkerSetParity`
- *   evaluator used at join time.
+ * - Reads durable token-fence state AND stored open/disposed participants from `nanohost.sqlite`
+ *   first (unless the caller passes an already-read `storedState` from the same request).
+ * - Takes the zero-cost fast path ONLY when unfenced, `storedOpenParticipants.length <= 1`,
+ *   `disposedParticipants.length === 0`, and `openWorkers` matches the stored open participant(s).
+ * - Whenever `storedOpenParticipants.length > 1` or any participant has disposed on this Sandbox,
+ *   runs the exact same `evaluateWorkerSetParity` evaluator used at join time (including disposed
+ *   Thread audience and sharing-group parity through actual Sandbox end).
  */
 export async function evaluateSharedSandboxCallParity(input: {
   readonly owner: SharingEvaluationOwner;
   readonly sandboxRuntimeId: string;
-  /** Optional already-read stored fence + open-participant state; if omitted, reads `nanohost.sqlite`. */
+  /** Optional already-read stored fence + participant state; if omitted, reads `nanohost.sqlite`. */
   readonly storedState?:
     | {
         readonly fenced: boolean;
         readonly recoveryRequired?: boolean | undefined;
         readonly openParticipants: readonly StoredOpenParticipantRef[];
+        readonly disposedParticipants?: readonly StoredDisposedParticipantRef[] | undefined;
       }
     | undefined;
   readonly openWorkers: readonly OpenSharingWorkerContext[];
@@ -1783,6 +1814,7 @@ export async function evaluateSharedSandboxCallParity(input: {
     readonly fenced: boolean;
     readonly recoveryRequired?: boolean | undefined;
     readonly openParticipants: readonly StoredOpenParticipantRef[];
+    readonly disposedParticipants?: readonly StoredDisposedParticipantRef[] | undefined;
   };
   try {
     stored =
@@ -1801,17 +1833,30 @@ export async function evaluateSharedSandboxCallParity(input: {
     return refuseCallOnly('stored-participants-mismatch');
   }
 
-  // Zero-cost fast path ONLY when the stored rows prove <= 1 unfenced open Worker.
-  if (stored.openParticipants.length <= 1) {
+  const disposedParticipants = stored.disposedParticipants ?? [];
+  if (stored.openParticipants.length === 0) {
+    return { allowed: true, fastPath: disposedParticipants.length === 0 };
+  }
+
+  // Zero-cost fast path ONLY when the stored rows prove <= 1 unfenced open Worker AND zero
+  // disposed participants (a disposed participant's exposure lives until actual Sandbox end).
+  if (stored.openParticipants.length <= 1 && disposedParticipants.length === 0) {
     return { allowed: true, fastPath: true };
   }
 
+  if (disposedParticipants.some((p) => p.exposureVersion !== SHARED_SANDBOX_EXPOSURE_VERSION)) {
+    return refuseAndStop('sandbox-legacy-incompatible');
+  }
+
   const workspaceId = stored.openParticipants[0]!.workspaceId;
+  if (disposedParticipants.some((p) => p.workspaceId !== workspaceId)) {
+    return refuseAndStop('own-thread-access-mismatch');
+  }
   const result = await evaluateWorkerSetParity({
     owner,
     workspaceId,
     workers: openWorkers,
-    disposedThreadIds: [],
+    disposedThreadIds: disposedParticipants.map((p) => p.threadId),
     nowMs,
   });
   if (!result.ok) {
@@ -1819,6 +1864,12 @@ export async function evaluateSharedSandboxCallParity(input: {
       return refuseCallOnly('missing-required-fact');
     }
     return refuseAndStop(result.reason);
+  }
+  if (disposedParticipants.length > 0) {
+    const liveSharingGroup = result.evaluated[0]!.subject.sharingGroupKey;
+    if (disposedParticipants.some((p) => p.sharingGroup !== liveSharingGroup)) {
+      return refuseAndStop('person-or-credential-mismatch');
+    }
   }
   return { allowed: true, fastPath: false };
 }

@@ -4298,7 +4298,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             refuseExecution('worker_storage_fenced', 'sandbox-join-legacy-incompatible', 'execute');
           }
           if (
-            openParticipants.some(
+            allParticipants.some(
               (p) =>
                 p.sharingGroup !== sharing.sharingGroup ||
                 p.exposureDigest !== sharing.exposureDigest
@@ -5866,6 +5866,14 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           readonly turnId: string;
           readonly attemptId: string;
         }[];
+        readonly disposedParticipants: readonly {
+          readonly participantId: string;
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly sharingGroup: string;
+          readonly exposureDigest: string;
+          readonly exposureVersion: string;
+        }[];
       },
     handler: (ctx, input: { readonly sandboxRuntimeId: string }) => {
       const sandbox = readSandboxRow(ctx.tx, input.sandboxRuntimeId);
@@ -5877,6 +5885,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence: null,
           drainIntent: null,
           openParticipants: [],
+          disposedParticipants: [],
         };
       }
       if (sandbox.lifecycleState === 'stopped') {
@@ -5887,17 +5896,29 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence: null,
           drainIntent: null,
           openParticipants: [],
+          disposedParticipants: [],
         };
       }
-      const openParticipants = readOpenParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId).map(
-        (row) => ({
+      const allParticipants = readAllParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId);
+      const openParticipants = allParticipants
+        .filter((row) => row.state !== 'disposed')
+        .map((row) => ({
           participantId: row.participantId,
           workspaceId: row.workspaceId,
           threadId: row.threadId,
           turnId: row.turnId,
           attemptId: row.attemptId,
-        })
-      );
+        }));
+      const disposedParticipants = allParticipants
+        .filter((row) => row.state === 'disposed')
+        .map((row) => ({
+          participantId: row.participantId,
+          workspaceId: row.workspaceId,
+          threadId: row.threadId,
+          sharingGroup: row.sharingGroup,
+          exposureDigest: row.exposureDigest,
+          exposureVersion: row.exposureVersion,
+        }));
       try {
         const drainIntent = readSandboxDrainIntentInTx(
           ctx.tx,
@@ -5912,6 +5933,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence,
           drainIntent,
           openParticipants,
+          disposedParticipants,
         };
       } catch (error) {
         if (!isExecutionRecoveryRequiredError(error)) {
@@ -5924,6 +5946,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           tokenFence: null,
           drainIntent: null,
           openParticipants,
+          disposedParticipants,
         };
       }
     },
@@ -6907,6 +6930,14 @@ export async function readSandboxTokenFenceOffMain(
     readonly threadId: string;
     readonly turnId: string;
     readonly attemptId: string;
+  }[];
+  readonly disposedParticipants: readonly {
+    readonly participantId: string;
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly sharingGroup: string;
+    readonly exposureDigest: string;
+    readonly exposureVersion: string;
   }[];
 }> {
   return withNanoHostStore(() =>

@@ -464,4 +464,41 @@ describe('Worker Shim contract', () => {
     expect(replacement.started).toEqual([worker.workerId]);
     expect(replacement.contacted).toEqual([nextInput.operationId]);
   });
+
+  it('reattaches live children only on matching parent incarnation and advancing generation while refusing stale generation and replacement adoption (A-FLT-42, A-FLT-43)', async () => {
+    const parent = fake('sandbox-1');
+    const gen1: WorkerShimSession = { sandboxIncarnationId: 'sandbox-1', connectionGeneration: 1 };
+    const gen2: WorkerShimSession = { sandboxIncarnationId: 'sandbox-1', connectionGeneration: 2 };
+
+    // Start live child and accept Turn input at generation 1.
+    await expectPoll(
+      parent,
+      desired(1, { session: gen1, workers: [{ state: 'run', worker: start }], inputs: [input] }),
+      { ...emptyReport, session: gen1 }
+    );
+
+    // Same parent incarnation reconnects at advancing generation 2: live child and unacknowledged receipt survive.
+    await expectPoll(parent, desired(1, { session: gen2 }), {
+      session: gen2,
+      workers: [runningWorker],
+      receipts: [receipt('input', input, 'accepted')],
+      interrupts: [],
+    });
+
+    // Delayed poll carrying the superseded generation 1 is refused without calling exchange.
+    const staleGenExchange = vi.fn(async () => desired(2, { session: gen1 }));
+    expect(await parent.poll(gen1, staleGenExchange)).toBe('stale');
+    expect(staleGenExchange).not.toHaveBeenCalled();
+
+    // A replacement parent process (fresh WorkerShim instance) adopts NO live child of its predecessor
+    // and refuses keyed input targeting the predecessor Worker ID.
+    const replacementSameName = fake('sandbox-1');
+    await expectPoll(replacementSameName, desired(1, { session: gen2 }), {
+      ...emptyReport,
+      session: gen2,
+    });
+    expect(await replacementSameName.keyedTurnInput(input)).toBe('refused');
+    expect(replacementSameName.started).toEqual([]);
+    expect(replacementSameName.contacted).toEqual([]);
+  });
 });
