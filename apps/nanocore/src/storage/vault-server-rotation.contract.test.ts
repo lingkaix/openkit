@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { cpSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { expect, it, vi } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
@@ -27,6 +28,7 @@ import {
   DEFAULT_IDEMPOTENCY_TTL_MS,
   executeRegisteredStorageWrite,
   type StoredIdempotencyReceipt,
+  storageIdempotencyKey,
 } from './core-write-operation-table.js';
 import { coreDbPath, ensureConfigTemplateSurface } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -1072,4 +1074,177 @@ it('checks expiry at grant commit and does not apply new item expiry to an autho
       details: { currentVersion: next.currentVersion, endedConnectorGrantIds: [] },
     });
     expect(await effects()).toEqual(before);
+  }));
+
+it.each(['source', 'stage'] as const)(
+  'rejects an orphan live Server creation receipt on the %s even after withdrawal (A-PRT-105/106/109, A-STO-42)',
+  (side) =>
+    scenario(async ({ core, home, create, context, ops }) => {
+      const path = join(home.dataRoot, 'before-create.sqlite');
+      await core.backup(path);
+      const empty = new Database(path);
+      try {
+        const { referenceId } = await create();
+        await ops['vault.server-mcp-secret-revoke'](
+          { referenceId, requestId: randomUUID() },
+          context
+        );
+        const pair = core
+          .prepare(`SELECT i.expires_at AS expiry FROM idempotency_requests i
+        JOIN vault_references r ON r.reference_id=i.response_id
+        WHERE r.reference_id=? AND r.status='revoked' AND r.current_version=1
+          AND r.owner_scope='server' AND r.secret_kind='mcp-credential'
+          AND i.command_name='vault.reference.create' AND i.response_kind='vault-reference'
+          AND json_extract(i.scope_json,'$.commandName')='vault.server-mcp-secret-create'
+          AND json_extract(i.scope_json,'$.owner')='core'
+          AND i.request_key=json_extract(r.creation_request_json,'$.requestKey')
+          AND i.input_hash=json_extract(r.creation_request_json,'$.inputHash') AND i.created_at=r.created_at
+          AND NOT EXISTS (SELECT 1 FROM vault_material WHERE reference_id=r.reference_id)
+          AND NOT EXISTS (SELECT 1 FROM vault_server_rotations WHERE reference_id=r.reference_id)`)
+          .get(referenceId) as { expiry: string };
+        const expiry = Date.parse(pair.expiry);
+        const nowMs = expiry - 1;
+        expect(nowMs).toBeGreaterThan(Date.now());
+        assertServerRotationHistory(view(core), nowMs);
+        let reads = 0;
+        const take = (db: Database.Database, at: number) =>
+          readServerRotationSource(view(db), at, (receipt) => {
+            reads++;
+            return receipt;
+          });
+        const intact = take(core, nowMs);
+        expect(reads).toBe(1);
+        reads = 0;
+        reconcileServerRotations(view(core), intact, {
+          nowMs,
+          transferReceipt: () => {
+            throw new Error('Unexpected transfer');
+          },
+        });
+        expect(
+          core.prepare('DELETE FROM vault_references WHERE reference_id=?').run(referenceId).changes
+        ).toBe(1);
+        expect(
+          core
+            .prepare(
+              "SELECT expires_at FROM idempotency_requests WHERE command_name='vault.reference.create' AND response_id=?"
+            )
+            .pluck()
+            .get(referenceId)
+        ).toBe(pair.expiry);
+        const [source, stage] = side === 'source' ? [core, empty] : [empty, core];
+        const changes = () => stage.prepare('SELECT total_changes()').pluck().get();
+        const before = changes();
+        let transfers = 0;
+        const carry = stage.transaction((at: number) => {
+          reconcileServerRotations(view(stage), take(source, at), {
+            nowMs: at,
+            transferReceipt: () => {
+              transfers++;
+            },
+          });
+        });
+        const recovery = expect.objectContaining({ code: 'recovery_required' });
+        expect.soft(() => assertServerRotationHistory(view(core), nowMs)).toThrow(recovery);
+        if (side === 'source') expect.soft(() => take(core, nowMs)).toThrow(recovery);
+        expect.soft(() => carry(nowMs)).toThrow(recovery);
+        expect(reads).toBe(0);
+        expect(transfers).toBe(0);
+        expect(changes()).toBe(before);
+        for (const pruned of [false, true]) {
+          if (pruned)
+            expect(
+              core.prepare('DELETE FROM idempotency_requests WHERE response_id=?').run(referenceId)
+                .changes
+            ).toBe(1);
+          const beforeExpiryCheck = changes();
+          assertServerRotationHistory(view(core), expiry);
+          carry(expiry);
+          expect(changes()).toBe(beforeExpiryCheck);
+        }
+        expect(reads).toBe(0);
+        expect(transfers).toBe(0);
+      } finally {
+        empty.close();
+      }
+    })
+);
+
+it('accepts a pre-creation migration withdrawal and ignores unrelated receipt commands and scopes (A-PRT-102/109, A-VLT-30)', () =>
+  scenario(async ({ core, home, create, ops, context }) => {
+    const { referenceId } = await create();
+    await ops['vault.server-mcp-secret-revoke']({ referenceId, requestId: randomUUID() }, context);
+    const folder = join(home.dataRoot, 'before-creation-proof');
+    cpSync(fileURLToPath(new URL('../../drizzle/core/', import.meta.url)), folder, {
+      recursive: true,
+    });
+    const journalPath = join(folder, 'meta', '_journal.json');
+    const journal = JSON.parse(readFileSync(journalPath, 'utf8'));
+    expect(journal.entries.splice(-2).map((e: { tag: string }) => e.tag)).toEqual([
+      '0009_vault_creation_request',
+      '0010_vault_server_rotations',
+    ]);
+    writeFileSync(journalPath, JSON.stringify(journal));
+    const old = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(old, 'core', folder);
+      const names = old
+        .prepare("SELECT name FROM pragma_table_info('vault_references')")
+        .pluck()
+        .all() as string[];
+      const row = core
+        .prepare(`SELECT ${names.join(',')} FROM vault_references WHERE reference_id=?`)
+        .raw()
+        .get(referenceId) as unknown[];
+      old
+        .prepare(`INSERT INTO vault_references VALUES(${names.map(() => '?').join(',')})`)
+        .run(...row);
+      applyNativeScopeMigrations(old, 'core');
+      expect(
+        old.prepare('SELECT status,creation_request_json FROM vault_references').get()
+      ).toEqual({ status: 'revoked', creation_request_json: null });
+      const nowMs = Date.now();
+      const check = () => {
+        assertServerRotationHistory(view(old), nowMs);
+        const source = readServerRotationSource(view(old), nowMs, () => {
+          throw new Error('Unrelated receipt');
+        });
+        reconcileServerRotations(view(old), source, {
+          nowMs,
+          transferReceipt: () => {
+            throw new Error('Unexpected transfer');
+          },
+        });
+      };
+      check();
+      const receipt = core
+        .prepare(
+          "SELECT * FROM idempotency_requests WHERE command_name='vault.reference.create' AND response_id=?"
+        )
+        .get(referenceId) as { scope_json: string; request_id: string };
+      for (const [commandName, operation, owner] of [
+        ['vault.reference.create', 'vault.secret-create', `workspace:${home.workspaceId}`],
+        ['vault.reference.create', 'vault.user-secret-create', `user:${home.memberIds[0]}`],
+        ['vault.grant.create', 'vault.server-mcp-grant-create', 'core'],
+      ] as const) {
+        const scope = { ...JSON.parse(receipt.scope_json), commandName: operation, owner };
+        const other = {
+          ...receipt,
+          command_name: commandName,
+          scope_json: JSON.stringify(scope),
+          request_key: storageIdempotencyKey(commandName, receipt.request_id, scope),
+          response_id: allocateEntityId(commandName === 'vault.grant.create' ? 'grant' : 'vault'),
+          response_kind: commandName === 'vault.grant.create' ? 'vault-grant' : 'vault-reference',
+        };
+        const columns = Object.keys(other);
+        old
+          .prepare(
+            `INSERT INTO idempotency_requests (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`
+          )
+          .run(...Object.values(other));
+        check();
+      }
+    } finally {
+      old.close();
+    }
   }));

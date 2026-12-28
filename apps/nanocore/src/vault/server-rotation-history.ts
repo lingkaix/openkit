@@ -279,16 +279,22 @@ export function assertLiveRotationLinks(tx: StorageReadTx, nowMs: number, refere
 export function assertServerRotationIndex(tx: StorageReadTx, nowMs?: number): void {
   if (nowMs !== undefined) {
     assertLiveRotationLinks(tx, nowMs);
-    // Check the reverse creation link once for the entire Server MCP inventory, including
-    // legacy references without a key and receipts claiming a different key for the same item.
+    // A withdrawn version-one item has neither material nor rotation history. Start at the
+    // receipt so losing the reference cannot hide its creation. Either Server scope field
+    // requires a match. An unreadable scope cannot establish that the receipt is unrelated.
     if (
       tx.get(
-        `SELECT 1 FROM idempotency_requests i JOIN vault_references r ON r.reference_id=i.response_id
-         WHERE r.owner_scope='server' AND r.secret_kind='mcp-credential'
-           AND i.command_name='vault.reference.create' AND i.expires_at>?
+        `SELECT 1 FROM idempotency_requests i LEFT JOIN vault_references r
+           ON r.reference_id=i.response_id AND r.owner_scope='server' AND r.secret_kind='mcp-credential'
+         WHERE i.command_name='vault.reference.create' AND i.expires_at>?
+           AND (r.reference_id IS NOT NULL OR CASE WHEN json_valid(i.scope_json) THEN
+             coalesce(json_extract(i.scope_json,'$.owner')=? OR json_extract(i.scope_json,'$.commandName')=?, 1)
+             ELSE 1 END)
            AND i.request_key IS NOT CASE WHEN json_valid(r.creation_request_json)
              THEN json_extract(r.creation_request_json,'$.requestKey') END LIMIT 1`,
-        new Date(nowMs).toISOString()
+        new Date(nowMs).toISOString(),
+        creationScope.shape.owner.value,
+        creationScope.shape.commandName.value
       )
     )
       invalidHistory();
