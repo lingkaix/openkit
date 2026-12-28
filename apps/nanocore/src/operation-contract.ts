@@ -69,7 +69,7 @@ export type OperationInvocationContext = OperationRequestFacts &
               digest: string;
               required: boolean;
               words: { title: string; description: string };
-            }) => Promise<void>)
+            }) => Promise<string | undefined>)
           | undefined;
         readonly requestId: string;
         /** Exact connector version/binding pins frozen in the Worker's accepted Turn package (`Design §11`). */
@@ -122,6 +122,14 @@ export type AdmittedOperationContext = Exclude<
   readonly approvalRequirement?: ApprovalRequirement | undefined;
   /** Supplied by admission only, never by the operation or its input. */
   readonly actionCaller?: ActionAuthorityCaller;
+  /** Supplied only by the Action owner after checking the public or Worker capture. */
+  readonly actionAudit?: {
+    readonly summary: string;
+    readonly threadId: string | null;
+    readonly turnId: string | null;
+    readonly commandRequestId?: string;
+    readonly onWriteRecorded?: (() => void) | undefined;
+  };
   readonly checkAction?: (
     input: Omit<EvaluateActionAuthorityInput, 'caller' | 'now'>
   ) => Promise<ActionAuthorityDecision>;
@@ -129,6 +137,14 @@ export type AdmittedOperationContext = Exclude<
   readonly mayReadActions?: boolean | undefined;
   /** For a read that shows Actions: whether the caller may call them, as of the last check. */
   readonly mayCallActions?: boolean | undefined;
+  /** The current App and member decision for discovery, refreshed together with the caller. */
+  readonly appActionDecision?: (
+    key: Extract<OperationInput<'action.call'>['key'], { origin: 'app' }>
+  ) => 'allow' | 'ask' | 'deny';
+  /** Project discovery results while the fresh authority and Policy snapshots are both live. */
+  readonly recheckActionDiscovery?: <T>(
+    project: (current: AdmittedOperationContext) => T
+  ) => Promise<T>;
   /** Trusted invocation rechecks the same bound entry after awaited Policy work, never model input. */
   readonly recheckAdmission?: () => Promise<void>;
   /** Re-evaluates the bound User policy synchronously against the current authority snapshot. */

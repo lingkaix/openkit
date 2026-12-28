@@ -10,7 +10,7 @@ import {
 } from '../runtime/built-in-tool-servers.js';
 import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.js';
 import { connectorActionApprovalWords } from './action-calls.js';
-import { buildActionAuditLink, projectActionDecisionForSurface } from './action-decision.js';
+import { projectActionDecisionForSurface } from './action-decision.js';
 
 function sampleM2Decision(
   overrides: Partial<M2ActionAuthorityDecision> = {}
@@ -117,17 +117,23 @@ describe('M3 Action lifecycle helpers and M2 joined decision projection', () => 
     expect(names.has('action_call')).toBe(true);
     expect(names.has('action_connector-check')).toBe(true);
 
-    const writeWords = connectorActionApprovalWords({
+    const writeSource: Parameters<typeof connectorActionApprovalWords>[0] & {
+      endpoint: string;
+      accountId: string;
+    } = {
       entryId: 'issue-tracker',
       actionId: 'create_ticket',
       purpose: 'Create a ticket in the tracker.',
       endpoint: 'https://api.example.test',
       accountId: 'team-bot',
-    });
+    };
+    const writeWords = connectorActionApprovalWords(writeSource);
     expect(writeWords.title).toContain('create_ticket');
     expect(writeWords.title).toContain('issue-tracker');
-    expect(writeWords.description).toContain('https://api.example.test');
-    expect(writeWords.description).toContain('team-bot');
+    expect(writeWords.title).not.toContain(writeSource.endpoint);
+    expect(writeWords.title).not.toContain(writeSource.accountId);
+    expect(writeWords.description).not.toContain(writeSource.endpoint);
+    expect(writeWords.description).not.toContain(writeSource.accountId);
     expect(writeWords.description).toContain('cannot undo');
 
     const readWords = connectorActionApprovalWords({
@@ -259,31 +265,5 @@ describe('M3 Action lifecycle helpers and M2 joined decision projection', () => 
     expect(unknownDecision.policyWrites).toBeNull();
     expect(unknownDecision.exceptionApplied).toBe(false);
     expect(unknownDecision.unknownReason).toBe('policy_snapshot_unavailable');
-
-    // 5) Redacted Audit link builder carries zero payloads/secrets
-    const link = buildActionAuditLink({
-      requestId: 'req_42',
-      capabilityCallId: 'cap_42',
-      approvalRequestId: 'ap_42',
-      actor: { kind: 'user', id: 'usr_owner' },
-      representedPerson: 'usr_owner',
-      decider: { kind: 'user', id: 'usr_owner' },
-      safeTarget: {
-        origin: 'connector',
-        sourceId: 'issue-tracker',
-        actionId: 'create_ticket',
-        endpointOrigin: 'https://api.example.test',
-        accountId: 'team-bot',
-        targetKeys: ['project', 'title'],
-      },
-      version: `sha256:${'a'.repeat(64)}`,
-      bindingRevision: 2,
-      effect: 'write',
-      state: 'completed',
-      reason: null,
-      auditEventIds: ['aud_1', 'aud_2'],
-    });
-    expect(link.safeTarget.targetKeys).toEqual(['project', 'title']);
-    expect(link.auditEventIds).toEqual(['aud_1', 'aud_2']);
   });
 });

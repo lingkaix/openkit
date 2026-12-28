@@ -2,6 +2,7 @@ import {
   OPERATION_DEFINITIONS,
   type OperationDefinition,
   type OperationId,
+  type OperationInput,
   operationUsesBootstrapSecret,
 } from '@openkit/app-api-schemas';
 import {
@@ -569,36 +570,36 @@ export async function prepareOperation(
   return {
     run: (use) =>
       check(async ({ context: admitted }) => {
-        const recheckAdmission = () =>
-          check(
-            ({
-              context: { scope, caller, approvalRequirement, mayReadActions, mayCallActions },
-            }) => {
-              // Storage read with the rights of then, so an answer can hold more than is open now.
-              if (!definition.mutating && mayReadLess(caller, admitted.caller))
-                throw new OperationError(
-                  'access_changed',
-                  'Your access changed while Core answered. Send the request again.',
-                  409
-                );
-              Object.assign(context, {
-                scope,
-                approvalRequirement,
-                mayReadActions,
-                mayCallActions,
-              });
-              // Only schedule mutations consume the refreshed Thread restrictions at their write.
-              if (
-                id === 'automation.create' ||
-                id === 'automation.update' ||
-                id === 'automation.delete'
-              )
-                Object.assign(context, { caller });
-            }
-          );
+        const recheck = <T>(project: (current: AdmittedOperationContext) => T) =>
+          check(({ context: current }) => {
+            const { scope, caller, approvalRequirement, mayReadActions, mayCallActions } = current;
+            // Storage read with the rights of then, so an answer can hold more than is open now.
+            if (!definition.mutating && mayReadLess(caller, admitted.caller))
+              throw new OperationError(
+                'access_changed',
+                'Your access changed while Core answered. Send the request again.',
+                409
+              );
+            Object.assign(context, {
+              scope,
+              approvalRequirement,
+              mayReadActions,
+              mayCallActions,
+            });
+            // Only schedule mutations consume the refreshed Thread restrictions at their write.
+            if (
+              id === 'automation.create' ||
+              id === 'automation.update' ||
+              id === 'automation.delete'
+            )
+              Object.assign(context, { caller });
+            return project(current);
+          });
+        const recheckAdmission = () => recheck(() => undefined);
         const context: AdmittedOperationContext = {
           ...admitted,
           recheckAdmission,
+          ...(admitted.appActionDecision ? { recheckActionDiscovery: recheck } : {}),
           ...(admitted.actionCaller
             ? {
                 checkAction: ({ target, operation }) =>
@@ -831,6 +832,12 @@ async function admit(
       : {}),
     ...(SHOWS_ACTIONS.has(id) && admission.scope.kind === 'workspace'
       ? {
+          appActionDecision: appDiscovery(
+            owner,
+            entry,
+            admission.scope.workspaceId,
+            admission.worker
+          ),
           mayReadActions: await mayAlsoCall(
             owner,
             call.entry,
@@ -1189,6 +1196,42 @@ interface WorkspacePermission {
   readonly selfProtectiveFallbackError?: OperationError;
 }
 
+type AppKey = Extract<OperationInput<'action.call'>['key'], { origin: 'app' }>;
+
+function appConditions(
+  owner: OperationAdmissionOwner,
+  entry: OwnedEntry,
+  workspaceId: string,
+  worker: WorkerPermission | undefined,
+  key: AppKey
+) {
+  if (
+    entry.kind === 'worker' &&
+    (!worker?.agentId || !worker.people?.length || worker.people.some((id) => !id))
+  )
+    return null;
+  return actionConditionsWithDigests(owner, entry, workspaceId, 'action.execute', worker?.people, {
+    appId: key.appId,
+    actionId: key.actionId,
+    ...(entry.kind === 'worker' && worker ? { workerAgentId: worker.agentId } : {}),
+  });
+}
+
+function appDiscovery(
+  owner: OperationAdmissionOwner,
+  entry: OwnedEntry,
+  workspaceId: string,
+  worker: WorkerPermission | undefined
+): NonNullable<AdmittedOperationContext['appActionDecision']> {
+  return (key) => {
+    const conditions = appConditions(owner, entry, workspaceId, worker, key);
+    if (!conditions || conditions.some(({ condition }) => condition.effect === 'prohibit'))
+      return 'deny';
+    if (!conditions.length) return 'allow';
+    return entry.kind === 'public' || entry.kind === 'worker' ? 'ask' : 'deny';
+  };
+}
+
 /** Checks the operation in its Workspace. An action also needs the matching Workspace permission. */
 async function permitWorkspace(
   owner: OperationAdmissionOwner,
@@ -1267,22 +1310,26 @@ async function permitWorkspace(
   if (!isActionConditionRight(policyOperation)) return permission;
   // The Gateway resolves the exact external target before asking Policy. A Workspace-wide
   // condition alone cannot decide a versioned Connection or a named-person exception.
-  const origin = (input?.key as { origin?: unknown } | undefined)?.origin;
-  if (origin === 'mcp' || origin === 'connector') {
+  const key = input?.key as OperationInput<'action.call'>['key'] | undefined;
+  if (key?.origin === 'mcp' || key?.origin === 'connector') {
     return (await permits(
       policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'
     ))
       ? permission
       : null;
   }
-  const conditions = actionConditionsWithDigests(
-    owner,
-    entry,
-    workspaceId,
-    policyOperation,
-    permission.worker?.people
-  );
+  const conditions =
+    id === 'action.call' && key?.origin === 'app'
+      ? appConditions(owner, entry, workspaceId, permission.worker, key)
+      : actionConditionsWithDigests(
+          owner,
+          entry,
+          workspaceId,
+          policyOperation,
+          permission.worker?.people
+        );
   if (
+    !conditions ||
     conditions.some(({ condition: { effect } }) => effect === 'prohibit') ||
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
   )
