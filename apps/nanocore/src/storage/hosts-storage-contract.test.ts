@@ -1724,6 +1724,7 @@ describe('Hosts shared off-Main storage contract', () => {
     const physicalEpoch = allocateEntityId('hepoch');
     const services = {
       dataRoot,
+      deploymentId,
       admission: { dataRoot },
       mode: 'server',
       runtimeConfig: {

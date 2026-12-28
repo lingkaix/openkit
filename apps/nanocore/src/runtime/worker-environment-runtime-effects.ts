@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   PresentReleaseIdentity,
   WorkerEnvironmentCandidateRef,
@@ -12,6 +12,7 @@ import { type ActorRef, SandboxIncarnationIdSchema } from '@openkit/protocol';
 import type { HostImageObjectSpec } from '@openkit/worker-protocol';
 import {
   canonicalNativeEnvironment,
+  HostImagePresenceResultSchema,
   NativeEnvironmentValuesSchema,
 } from '@openkit/worker-protocol';
 import {
@@ -23,6 +24,10 @@ import type {
   NanoHostObjectExchange,
 } from '../hosts/nanohost-object-exchange.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import {
+  type AbsoluteMonotonicDeadline,
+  deadlineFromTimeoutMs,
+} from '../storage/core-write-time.js';
 import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import type { WorkerStorageBinding, WorkerStorageLayout } from './worker-storage-bindings.js';
 import { workerStorageLayoutDigest } from './worker-storage-bindings.js';
@@ -103,11 +108,12 @@ export interface WorkerEnvironmentStorageInspection {
 
 /** Admitted read-only inspection of one exact Core storage association. */
 export type WorkerStorageInspector = (input: {
+  readonly preparationDeadline?: AbsoluteMonotonicDeadline;
   readonly authorize: () => boolean | Promise<boolean>;
   readonly binding: Pick<
     WorkerStorageBinding,
     'storageRef' | 'attachmentGeneration' | 'scopeDigest' | 'layoutDigest'
-  >;
+  > & { readonly runtimeTargetId?: string | undefined };
   readonly commandRequestId: string;
   readonly retirementInspection?: HostStorageRunRequest['retirementInspection'];
   readonly volumeTarget?: NonNullable<HostStorageRunRequest['volumeTarget']>;
@@ -128,13 +134,20 @@ export interface WorkerEnvironmentRuntimeEffects {
   }): Promise<PreparedWorkerEnvironmentImage>;
   /**
    * Makes a confirmed image usable on the current process of the Host and inspects it. It uses no
-   * registry, builds nothing and resolves no mutable reference. A Host that does not answer in time
-   * ends the wait and nothing else.
+   * registry, builds nothing and resolves no mutable reference. Expiry withdraws the outstanding
+   * preparation request without treating the Host as stopped.
    */
   inspectImage(input: {
+    /** Only fresh Worker placement reads the local archive before acquisition. */
+    readonly placement?: {
+      readonly isCurrent: () => boolean;
+      readonly deadline?: AbortSignal;
+      readonly allowance?: AbsoluteMonotonicDeadline;
+    };
     readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
+    readonly targetId?: string | undefined;
     readonly signal: AbortSignal | undefined;
   }): Promise<PreparedWorkerEnvironmentImage>;
   /** Awaits one already-dispatched image result after restart without replay authority. */
@@ -170,7 +183,10 @@ export interface WorkerEnvironmentRuntimeEffects {
 }
 
 /** How long the Host may take to make a confirmed image usable. It loads the image from its own disk. */
-const IMAGE_ANSWER_MS = 300_000;
+export const IMAGE_ANSWER_MS = 300_000;
+
+/** Only the exact Host's completed read can rule it out before any acquire. */
+export class WorkerImageArchiveAbsent extends Error {}
 
 /** Creates the narrow environment-operation adapter over the existing NanoHost object exchange. */
 export function createWorkerEnvironmentRuntimeEffects(
@@ -298,13 +314,56 @@ export function createWorkerEnvironmentRuntimeEffects(
       }
       // Each process of the Host starts with an empty private Docker store. A reference that is only a
       // digest takes the image from what the Host keeps, and never from a registry.
-      const late = AbortSignal.timeout(imageAnswerMs);
+      const preparationDeadline = input.placement
+        ? (input.placement.allowance ?? deadlineFromTimeoutMs(imageAnswerMs))
+        : undefined;
+      const late = input.placement?.deadline ?? AbortSignal.timeout(imageAnswerMs);
       const signal = input.signal ? AbortSignal.any([input.signal, late]) : late;
-      const ask = (request: HostImageObjectRequest) =>
-        dispatch.objectExchange!.runImageObject({ ...request, signal }).catch((cause: unknown) => {
-          if (!late.aborted || input.signal?.aborted) throw cause;
-          throw new Error('The Host did not make the Worker image ready in time.', { cause });
-        });
+      const requireCurrent = () => {
+        signal.throwIfAborted();
+        if (input.placement && (!input.targetId || !input.placement.isCurrent())) {
+          throw new Error('The Worker image Host connection changed.');
+        }
+      };
+      const ask = async (request: HostImageObjectRequest) => {
+        requireCurrent();
+        const response = await dispatch
+          .objectExchange!.runImageObject({
+            ...request,
+            preparationDeadline,
+            ...(input.targetId !== undefined ? { targetId: input.targetId } : {}),
+            signal,
+          })
+          .catch((cause: unknown) => {
+            if (!late.aborted || input.signal?.aborted) throw cause;
+            throw new Error('The Host did not make the Worker image ready in time.', { cause });
+          });
+        requireCurrent();
+        return response;
+      };
+      if (input.placement) {
+        const objectId = commandInputHash({
+          operation: 'image.presence',
+          targetId: input.targetId,
+          requestId: input.requestId,
+          imageDigest,
+          nonce: randomUUID(),
+        }).slice('sha256:'.length);
+        const answer = HostImagePresenceResultSchema.parse(
+          await ask({
+            objectId,
+            operation: 'image.presence',
+            spec: { operation: 'presence', imageDigest },
+          })
+        );
+        requireCurrent();
+        if (answer.digest !== imageDigest)
+          throw new Error('Archive presence returned a different digest.');
+        if (answer.presence === 'absent')
+          throw new WorkerImageArchiveAbsent('The requested Worker image archive is absent.');
+        if (answer.presence !== 'present')
+          throw new Error('The Worker image archive is unreadable.');
+      }
       const acquired = requireDigest(
         await ask({
           objectId: effectRequestId(input.requestId, 'image.acquire'),
@@ -353,10 +412,16 @@ export function createWorkerEnvironmentRuntimeEffects(
           'NanoHost object exchange is unavailable.'
         );
       }
+      const storageTargetId =
+        input.volumeTarget?.targetId ??
+        input.retirementInspection?.target.targetId ??
+        input.binding.runtimeTargetId;
       const result = requireStorageInspection(
         await dispatch.objectExchange.runStorageObject({
           operation: 'storage.inspect',
+          preparationDeadline: input.preparationDeadline,
           objectId: requestId,
+          ...(storageTargetId ? { targetId: storageTargetId } : {}),
           beforeDelivery: () => assertInspection,
           spec: {
             operation: 'inspect',
@@ -438,6 +503,11 @@ export function createWorkerEnvironmentRuntimeEffects(
         reply = await dispatch.objectExchange.runStorageObject({
           operation: kind,
           objectId: requestId,
+          ...(input.volumeTarget?.targetId
+            ? { targetId: input.volumeTarget.targetId }
+            : input.binding.runtimeTargetId
+              ? { targetId: input.binding.runtimeTargetId }
+              : {}),
           beforeDelivery: () => assertPurge,
           spec: {
             operation: 'purge',

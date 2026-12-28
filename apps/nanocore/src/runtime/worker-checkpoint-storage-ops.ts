@@ -1550,13 +1550,15 @@ export async function listExportableWorkerCheckpointsOffMain(
 /** Begins checkpoint preparation for a live Turn off-Main. */
 export async function beginWorkerCheckpointOffMain(
   dataRoot: string,
-  input: Omit<BeginCheckpointPayload, 'caller'>
+  input: Omit<BeginCheckpointPayload, 'caller'>,
+  signal?: AbortSignal
 ): Promise<WorkerCheckpointRecord> {
-  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write' });
+  const target = await workspaceTarget(dataRoot, input.workspaceId, { access: 'write', signal });
   const { value } = await getCoreStorageClient(dataRoot).write(
     target,
     workerCheckpointStorageOps.begin,
-    { caller: CORE_CALLER, ...input }
+    { caller: CORE_CALLER, ...input },
+    { signal }
   );
   return value;
 }

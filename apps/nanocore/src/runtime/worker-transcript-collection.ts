@@ -38,6 +38,7 @@ const EXPORT_MAX_BYTES = 256 * 1024 * 1024;
 
 /** One request to the Host for a file in which a Worker wrote about its Turn. */
 export interface TranscriptExport {
+  readonly runtimeTargetId: string;
   readonly turnId: string;
   readonly attemptId: string;
   readonly launchId: string;
@@ -73,6 +74,7 @@ export function exportTranscriptFile(
   return executeTurnTransferObject(exchange, 'file.export', {
     identity: exportIdentity(request),
     attemptId,
+    targetId: request.runtimeTargetId,
     requestId: transcriptExportId(request),
     carriage: {
       sandboxId: sandboxRuntimeId,
