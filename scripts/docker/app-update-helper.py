@@ -1648,11 +1648,22 @@ class AppUpdateHelper:
             ],
             timeout=60,
         )
-        digest = (stdout or "").strip().strip('"')
-        if code != 0 or not DIGEST_RE.match(digest):
+        if code != 0:
             raise HelperError(
                 "app_update_unavailable",
                 stderr or "Published release digest inspect failed.",
+            )
+        try:
+            digest = json.loads((stdout or "").strip())
+        except json.JSONDecodeError as error:
+            raise HelperError(
+                "app_update_unavailable",
+                "Published release digest inspect is not one JSON string.",
+            ) from error
+        if not isinstance(digest, str) or DIGEST_RE.match(digest) is None:
+            raise HelperError(
+                "app_update_unavailable",
+                "Published release digest inspect is not one complete digest.",
             )
         return digest
 

@@ -5847,5 +5847,52 @@ class PrepareBindingEligibilityTests(unittest.TestCase):
             self.assertEqual(body["previousAppRestored"], False, body)
 
 
+class RegistryDigestFormatTests(unittest.TestCase):
+    def _helper(self, stdout: str, code: int = 0):
+        module = load_helper()
+
+        class Effects:
+            def __init__(self) -> None:
+                self.calls: List[List[str]] = []
+
+            def run(self, argv: List[str], timeout: Optional[int] = None) -> Tuple[int, str, str]:
+                self.calls.append(list(argv))
+                return code, stdout, "inspect failed" if code else ""
+
+        helper = module.AppUpdateHelper.__new__(module.AppUpdateHelper)
+        helper.effects = Effects()
+        return module, helper
+
+    def test_registry_digest_accepts_one_json_string_and_keeps_the_format_argument(self) -> None:
+        module, helper = self._helper(json.dumps(DIGEST) + "\n")
+        self.assertEqual(helper._registry_digest("example/openkit-app:v0.2.0-rc.9"), DIGEST)
+        self.assertEqual(
+            helper.effects.calls,
+            [[
+                "docker",
+                "buildx",
+                "imagetools",
+                "inspect",
+                "example/openkit-app:v0.2.0-rc.9",
+                "--format",
+                "{{json .Manifest.Digest}}",
+            ]],
+        )
+
+    def test_registry_digest_refuses_truncated_json_before_effect(self) -> None:
+        module, helper = self._helper('"' + DIGEST + "\n")
+        with self.assertRaises(module.HelperError) as raised:
+            helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
+        self.assertEqual(raised.exception.code, "app_update_unavailable")
+        self.assertEqual(len(helper.effects.calls), 1)
+
+    def test_registry_digest_refuses_doubled_quotes_before_effect(self) -> None:
+        module, helper = self._helper('""' + DIGEST + '""\n')
+        with self.assertRaises(module.HelperError) as raised:
+            helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
+        self.assertEqual(raised.exception.code, "app_update_unavailable")
+        self.assertEqual(len(helper.effects.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
