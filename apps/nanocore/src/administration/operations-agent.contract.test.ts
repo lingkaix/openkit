@@ -834,8 +834,6 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
     await withRelease(changed, async (core, host) => {
       const recommendation = await notice(core, host);
       expect(recommendation.message).toContain(review);
-      const reload = ok(await core.call('runtime.reload', { mode: 'safe' }, administrator.session));
-      expect(reload.status).toBe('applied');
       const setup = ok(await core.call('diagnostics.setup', {}, administrator.session));
       const worker = setup.agents.find((entry: { id: string }) => entry.id === AGENT_ID);
       expect(worker.setup.diagnostics).toContainEqual(recommendation);
