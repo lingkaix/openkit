@@ -13,6 +13,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
 import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
@@ -25,6 +26,10 @@ import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
+import {
+  SCOPED_TARGET_DB_FAULT_CHECK,
+  type ScopedTargetDbFaultScope,
+} from '../storage/storage-worker.js';
 import {
   coreTarget,
   userTarget,
@@ -45,7 +50,7 @@ import {
 } from '../vault/vault-native-codecs.js';
 import { reserveProviderKeyWrite } from '../vault/vault-references.js';
 import { parseServerProviderKeySecretRef } from '../vault/vault-storage.js';
-import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
+import { assertEarlierReleaseRootRefused, assertS2ConfigWriteAdmitted } from './boot-config.js';
 import type { ConfigBundleApplyResult } from './config-bundle.js';
 import { providerKindDescriptor } from './config-kind-descriptors.js';
 import { type ConfigStoredRevision, parseStrictConfigJsonc } from './config-spine-contract.js';
@@ -980,113 +985,65 @@ export function createConfigOperationImplementations(
 }
 
 /**
- * Checks ALREADY-EXISTING scope databases (`core`, active `workspace`s, existing `user`s) off-Main
- * through the Storage Worker for any persisted S2 `config_heads` row. Never creates a database.
+ * Classifies ONLY proved, worker-attributed local database failures encountered while opening or
+ * reading a single Workspace or User SQLite database during startup hydration
+ * (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`).
+ *
+ * Requires positive `diagnostic.check === SCOPED_TARGET_DB_FAULT_CHECK[expectedScope]` stamped by
+ * `storage-worker.ts` at the target database boundary after Core selection/admission succeeded.
+ * Returns `null` for unattributed or mismatched-scope errors, catch-all `sql-failed`, cancelled
+ * reads, shared/transient worker failures (`busy`, `no-space`, `unavailable`, `commit-unknown`),
+ * non-inspection stages, Core/enumeration errors, or unknown errors so those always propagate and
+ * stop startup fail-closed (`A-FLT-66`).
  */
-export async function hasPersistedS2ConfigHeadsInExistingDbs(
-  dataRoot: string,
+function classifyScopedInspectionDatabaseFailure(
+  error: unknown,
+  expectedScope: ScopedTargetDbFaultScope,
   signal?: AbortSignal
-): Promise<boolean> {
-  if (!existsSync(coreDbPath(dataRoot))) return false;
-  const client = getCoreStorageClient(dataRoot);
-
-  let coreUpToDate = true;
-  try {
-    const coreHeads = await client.read(
-      coreTarget(dataRoot),
-      configStorageOperations.ops.listHeads,
-      { scopeKind: 'server', ownerId: 'server', includeRemoved: true },
-      { signal }
-    );
-    if (coreHeads.length > 0) return true;
-  } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'owner-unsupported') {
-      // Pre-S2 Core schema awaiting boot migrations cannot hold Core config_heads yet; still
-      // inspect any already-migrated User DBs below before returning.
-      coreUpToDate = false;
-    } else {
-      throw error;
-    }
+): ScopeFailureCategory | null {
+  if (signal?.aborted) return null;
+  if (!(error instanceof ControlStoreWorkerError)) return null;
+  if (error.commit !== 'not-committed') return null;
+  if (error.diagnostic?.check !== SCOPED_TARGET_DB_FAULT_CHECK[expectedScope]) {
+    return null;
   }
 
-  if (coreUpToDate) {
-    const activeWorkspaces = await client.read(
-      coreTarget(dataRoot),
-      workspaceTargetOperations.ops.activeSelections,
-      {},
-      { signal }
-    );
-    for (const ws of activeWorkspaces) {
-      const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
-        access: 'read',
-        signal,
-      });
-      if (!existsSync(wsTarget.dbPath)) continue;
-      const wsHeads = await client.read(
-        wsTarget,
-        configStorageOperations.ops.listHeads,
-        { scopeKind: 'workspace', ownerId: ws.workspaceId, includeRemoved: true },
-        { signal }
-      );
-      if (wsHeads.length > 0) return true;
-    }
+  const stage = error.diagnostic.stage;
+  if (error.code === 'integrity' && (stage === 'open' || stage === 'execute')) {
+    return 'corrupt';
   }
+  if (stage !== 'open') return null;
 
-  const usersDir = join(dataRoot, 'users');
-  if (existsSync(usersDir)) {
-    for (const userId of readdirSync(usersDir)
-      .filter((entry) => entry.startsWith('usr_'))
-      .sort()) {
-      if (!existsSync(userDbPath(dataRoot, userId))) continue;
-      const userHeads = await client.read(
-        userTarget(dataRoot, userId),
-        configStorageOperations.ops.listHeads,
-        { scopeKind: 'user', ownerId: userId, includeRemoved: true },
-        { signal }
-      );
-      if (userHeads.length > 0) return true;
-    }
+  switch (error.code) {
+    case 'not-open':
+      return 'corrupt';
+    case 'owner-unsupported':
+    case 'migration_unsupported_user':
+    case 'migration_unsupported_workspace':
+      return 'unsupported';
+    case 'migration_missing':
+    case 'migration_failed':
+      return 'migration-failed';
+    default:
+      return null;
   }
-
-  return false;
 }
 
 /**
  * Hydrates all active S2 SQLite standing configuration heads (`core`, active `workspace`s, and
  * `user`s) off-Main through the Storage Worker into `runtimeConfig` during startup recovery so
- * committed fresh and converted S2 configuration values survive restart without configuration files.
+ * committed S2 configuration values survive restart without configuration files.
  *
- * Also enforces S2 §5.4 mixed-root exclusion on restart: if legacy `config/server.jsonc` is
- * present alongside persisted S2 SQLite `config_heads` (even on a fileless local root with no
- * `config/boot.jsonc`), latches S2 presence and fails closed with `unconverted_mixed_root` (409)
- * instead of reverting to file authority or skipping hydration.
+ * Isolates proved local database faults on a single Workspace or User through `refuseScope`
+ * without mutating its bytes, continues remaining healthy scopes, and rethrows Core, enumeration,
+ * cancelled, shared, or unknown failures.
  */
 export async function hydrateRuntimeConfigFromS2Storage(
   dataRoot: string,
   runtimeConfig: RuntimeConfigManager,
   signal?: AbortSignal
 ): Promise<{ readonly hydratedCount: number }> {
-  const authority = classifyDataRootConfigAuthority(dataRoot, {
-    hasActiveS2Config: runtimeConfig.hasActiveS2Config(),
-  });
-  if (authority === 'unconverted-mixed') {
-    throw new OperationError(
-      'unconverted_mixed_root',
-      'Refusing startup recovery: legacy config/server.jsonc coexists with S2 Boot or SQLite configuration authority.',
-      409
-    );
-  }
-  if (authority === 'unconverted-legacy') {
-    if (await hasPersistedS2ConfigHeadsInExistingDbs(dataRoot, signal)) {
-      runtimeConfig.markS2ConfigActive();
-      throw new OperationError(
-        'unconverted_mixed_root',
-        'Refusing startup recovery: persisted S2 SQLite configuration heads coexist with legacy config/server.jsonc. Remove legacy config/server.jsonc before restarting.',
-        409
-      );
-    }
-    return { hydratedCount: 0 };
-  }
+  assertEarlierReleaseRootRefused(dataRoot);
   if (!existsSync(coreDbPath(dataRoot))) {
     return { hydratedCount: 0 };
   }
@@ -1136,24 +1093,46 @@ export async function hydrateRuntimeConfigFromS2Storage(
     { signal }
   );
   for (const ws of activeWorkspaces) {
+    if (!isScopeAdmitted(dataRoot, 'workspace', ws.workspaceId)) continue;
     const wsTarget = await workspaceTarget(dataRoot, ws.workspaceId, {
       access: 'read',
       signal,
     });
-    const identity = await client.read(
-      wsTarget,
-      configStorageOperations.ops.readWorkspaceIdentity,
-      { workspaceId: ws.workspaceId },
-      { signal }
-    );
-    if (!identity) {
-      throw new OperationError(
-        'recovery_required',
-        `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
-        409
-      );
+    if (!existsSync(wsTarget.dbPath)) {
+      refuseScope(dataRoot, {
+        scope: 'workspace',
+        id: ws.workspaceId,
+        check: 'database',
+        reasonCategory: 'missing',
+      });
+      continue;
     }
-    await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
+    try {
+      const identity = await client.read(
+        wsTarget,
+        configStorageOperations.ops.readWorkspaceIdentity,
+        { workspaceId: ws.workspaceId },
+        { signal }
+      );
+      if (!identity) {
+        throw new OperationError(
+          'recovery_required',
+          `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
+          409
+        );
+      }
+      await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
+    } catch (error) {
+      const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'workspace', signal);
+      if (!reasonCategory) throw error;
+      refuseScope(dataRoot, {
+        scope: 'workspace',
+        id: ws.workspaceId,
+        check: 'database',
+        reasonCategory,
+        cause: error,
+      });
+    }
   }
 
   const usersDir = join(dataRoot, 'users');
@@ -1161,8 +1140,21 @@ export async function hydrateRuntimeConfigFromS2Storage(
     for (const userId of readdirSync(usersDir)
       .filter((entry) => entry.startsWith('usr_'))
       .sort()) {
+      if (!isScopeAdmitted(dataRoot, 'user', userId)) continue;
       if (!existsSync(userDbPath(dataRoot, userId))) continue;
-      await hydrateScope(userTarget(dataRoot, userId), 'user', userId);
+      try {
+        await hydrateScope(userTarget(dataRoot, userId), 'user', userId);
+      } catch (error) {
+        const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'user', signal);
+        if (!reasonCategory) throw error;
+        refuseScope(dataRoot, {
+          scope: 'user',
+          id: userId,
+          check: 'database',
+          reasonCategory,
+          cause: error,
+        });
+      }
     }
   }
 

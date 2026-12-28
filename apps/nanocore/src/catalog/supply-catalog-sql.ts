@@ -2169,7 +2169,7 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
 }
 
 /**
- * Imports one legacy Skill candidate during stopped a1 conversion (`a1-root-converter.ts`).
+ * Imports one retained Skill candidate into SQLite.
  * Preserves exact disposition (`proposed | withdrawn | rejected | promoted`), terminal decision
  * lineage, evidence order, and nullable `submitter` without reopening terminal candidates or
  * inferring withdrawal rights.
@@ -2220,8 +2220,7 @@ export function importLegacySkillCandidateInTx(
 }
 
 /**
- * Imports one explicit Skill payload state (`retained | purged`) during stopped a1 conversion
- * (`a1-root-converter.ts`). Never infers `purged` from missing files.
+ * Imports one explicit Skill payload state (`retained | purged`). Never infers `purged` from missing files.
  */
 export function importLegacySkillPayloadStateInTx(
   tx: ConfigSqlHandle,

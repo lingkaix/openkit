@@ -20,11 +20,13 @@ import {
   releaseReplacedDataRootLock,
   retainDataRootLock,
 } from '../bootstrap/lock.js';
+import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   assertDataRootRestoreRecoveryClear,
   invalidateWorkspaceLifecycleProjection,
   listDataRootEntitiesReadOnly,
+  verifyExistingCoreBaseline,
 } from '../storage/db.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import { measurePeakSqliteFamilyBytes } from '../storage/migrate.js';
@@ -153,6 +155,9 @@ export async function restoreDataRootBackup(
 ): Promise<RestoreDataRootBackupResult> {
   const backupRoot = await fsPromises.realpath(input.backupRoot);
   const verified = await verifyDataRootInventory(backupRoot);
+  // Refuse an earlier-release backup on the verified inventory before any destination replacement.
+  assertEarlierReleaseRootRefused(backupRoot, 'backup');
+  await verifyExistingCoreBaseline(backupRoot, { requireS2Spine: true, kind: 'backup' });
   const stagingInput = input.stagingRoot ?? `${input.dataRoot}.restore-staging`;
   // Resolve the parent while keeping the leaf entry that removal will act on.
   const stagingRoot = join(await resolveRestorePath(dirname(stagingInput)), basename(stagingInput));

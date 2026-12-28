@@ -77,15 +77,15 @@ import { type ProviderCredentialConfigured, ProviderRegistry } from '../provider
 import { fileWorkerReadConfigTree } from '../storage/file-worker-client.js';
 import { parseAgentManifestsFromEntries } from './agents-loader.js';
 import {
+  assertEarlierReleaseRootRefused,
   type BootProcessEnv,
-  classifyDataRootConfigAuthority,
   type DataRootConfigAuthority,
   loadBootConfig,
   type ResolvedBootConfig,
 } from './boot-config.js';
 import { type CommittedConfigRevisionRef, configEntityRefKey } from './config-spine-contract.js';
 import { parseJsoncObject } from './jsonc.js';
-import { BootConfigError, type CoreMode, resolveMode } from './mode.js';
+import { BootConfigError, type CoreMode } from './mode.js';
 import { parseModelCatalogFromText } from './model-catalog.js';
 import {
   formatFirstZodIssueJsonPath,
@@ -884,13 +884,8 @@ export interface StartupConfigResolution {
 /**
  * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
  *
- * - On an S2 or unconverted-mixed root (`config/server.jsonc` absent, or `config/boot.jsonc`
- *   present alongside `config/server.jsonc`): delegates strictly to `loadBootConfig`, refusing
- *   unconverted mixed roots and established roots missing explicit mode, and building the initial
- *   snapshot without reading or creating `config/server.jsonc`.
- * - On an unconverted legacy root (`config/server.jsonc` present, `config/boot.jsonc` absent):
- *   preserves §5.4 stopped-only conversion (never auto-converts live) while runtime `config.apply`
- *   and `config.bundle-apply` fail closed so no competing SQLite values can be acquired.
+ * Refuses any Data Root that still carries `config/server.jsonc`, then loads Boot and the
+ * S2 SQLite standing-configuration snapshot. This release never boots a legacy file root.
  */
 export function loadStartupBootAndConfig(options: {
   readonly dataRoot: string;
@@ -899,36 +894,19 @@ export function loadStartupBootAndConfig(options: {
   readonly hasActiveS2Config?: boolean | undefined;
 }): StartupConfigResolution {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
-  const authority = classifyDataRootConfigAuthority(dataRoot, {
-    hasActiveS2Config: options.hasActiveS2Config,
-  });
-  if (authority === 'unconverted-mixed' || authority === 's2-sqlite') {
-    const boot = loadBootConfig({ dataRoot, env });
-    const initialSnapshot = createBootRuntimeConfigSnapshot(
-      dataRoot,
-      boot,
-      options.runtimeConfigOptions
-    );
-    return {
-      authority,
-      mode: boot.launchView.mode,
-      boot,
-      initialSnapshot,
-      s2ConfigActive: true,
-    };
-  }
-  const runtimeOpts = options.runtimeConfigOptions ?? {
-    quarantineMalformedWorkspaceConfig: true,
-    version: 1,
-  };
-  const initialSnapshot = loadRuntimeConfig(dataRoot, runtimeOpts);
-  const mode = resolveMode(env as NodeJS.ProcessEnv, initialSnapshot.openKitConfig);
+  assertEarlierReleaseRootRefused(dataRoot);
+  const boot = loadBootConfig({ dataRoot, env });
+  const initialSnapshot = createBootRuntimeConfigSnapshot(
+    dataRoot,
+    boot,
+    options.runtimeConfigOptions
+  );
   return {
-    authority,
-    mode,
-    boot: null,
+    authority: 's2-sqlite',
+    mode: boot.launchView.mode,
+    boot,
     initialSnapshot,
-    s2ConfigActive: false,
+    s2ConfigActive: true,
   };
 }
 

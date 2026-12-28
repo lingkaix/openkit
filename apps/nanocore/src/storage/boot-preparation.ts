@@ -2,7 +2,6 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
-import { legacyMixedServerConfigPath } from '../config/boot-config.js';
 import {
   initializeFreshCoreShippedDefaultsInTx,
   loadVerifiedShippedCoreDefaults,
@@ -84,7 +83,8 @@ export async function prepareDatabases(
 ): Promise<{ readonly migrationIds: string[] }> {
   reapInterruptedWorkspaceCopies(dataRoot);
   removeInterruptedUploads(dataRoot);
-  if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
+  if (!options.freshInitialization)
+    await verifyExistingCoreBaseline(dataRoot, { requireS2Spine: true, kind: 'root' });
   if (options.freshInitialization && options.initializeShippedConfigDefaults === true) {
     ensureLayout(dataRoot, {
       releaseWorkerImage: options.releaseWorkerImage,
@@ -96,9 +96,7 @@ export async function prepareDatabases(
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
     if (options.freshInitialization) {
-      const initializeShippedDefaults =
-        options.initializeShippedConfigDefaults ??
-        !existsSync(legacyMixedServerConfigPath(dataRoot));
+      const initializeShippedDefaults = options.initializeShippedConfigDefaults ?? true;
       const shippedDefaults = initializeShippedDefaults
         ? loadVerifiedShippedCoreDefaults(options.releaseWorkerImage)
         : null;

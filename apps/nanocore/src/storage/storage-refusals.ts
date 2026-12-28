@@ -534,7 +534,7 @@ export const APPROVED_STORAGE_REFUSALS = {
   unconverted_root_requires_stopped_conversion: {
     status: 409,
     message:
-      'Refusing S2 configuration write on an unconverted Data Root carrying config/server.jsonc. Complete stopped conversion first.',
+      'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
   },
 
   // Supply

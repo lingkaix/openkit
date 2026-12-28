@@ -642,8 +642,8 @@ async function setInitialBrowserOriginOffMain(
   const authority = classifyDataRootConfigAuthority(dataRoot, { hasActiveS2Config: true });
   if (authority !== 's2-sqlite') {
     throw new AdminRecoveryError(
-      'unconverted_mixed_root',
-      'Initial browser origin requires a current S2 Server Data Root without legacy config/server.jsonc.'
+      'unconverted_root_requires_stopped_conversion',
+      'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
     );
   }
   const client = getCoreStorageClient(dataRoot);

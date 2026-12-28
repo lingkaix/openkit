@@ -1221,99 +1221,19 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
     }
 
     case 'ensure-workspace-kb-config': {
-      const { workspaceRoot, workspaceId, preferredKnowledgeBaseId } = request;
-      const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
-      const repoPath = join(workspaceRoot, 'knowledge', 'notebook.git');
+      const { workspaceRoot, preferredKnowledgeBaseId } = request;
       const dataRoot = dirname(dirname(workspaceRoot));
       const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
-      if (rootAuthority === 'unconverted-mixed') {
+      if (rootAuthority !== 's2-sqlite') {
         throw new WorkerTaskError(
           'recovery_required',
-          'Refusing Workspace Knowledge configuration update on an unconverted mixed Data Root.'
-        );
-      }
-      if (!existsSync(configPath)) {
-        const kbId =
-          preferredKnowledgeBaseId !== undefined
-            ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
-            : allocateEntityId('kb');
-        if (rootAuthority === 's2-sqlite') {
-          return { knowledgeBaseId: kbId };
-        }
-        const configDir = dirname(configPath);
-        mkdirSync(configDir, { recursive: true, mode: 0o700 });
-        const document = writeRetainedV1({
-          workspace: {
-            name: workspaceId,
-            defaultKnowledgeBaseId: kbId,
-            knowledgeMounts: [creationManagedKnowledgeMount(kbId)],
-          },
-        });
-        atomicWrite(configPath, `${JSON.stringify(document, null, 2)}\n`);
-        syncCanonicalDirectory(configDir);
-        return { knowledgeBaseId: kbId };
-      }
-      const raw = readCanonicalTextFile(configPath);
-      const parsed = readRetainedV1(parseJsoncObject(raw, configPath), (record) =>
-        WorkspaceConfigSchema.parse(record)
-      );
-      const existingId = parsed.workspace.defaultKnowledgeBaseId;
-      const existingMounts = parsed.workspace.knowledgeMounts;
-      if (existingId !== undefined) {
-        const retained = KnowledgeBaseIdSchema.parse(existingId);
-        if (existingMounts !== undefined) {
-          return { knowledgeBaseId: retained };
-        }
-        const sourcesRoot = join(workspaceRoot, 'sources');
-        const hasLegacySources = existsSync(sourcesRoot) && readdirSync(sourcesRoot).length > 0;
-        if (existsSync(repoPath) || hasLegacySources) {
-          throw new WorkerTaskError(
-            'recovery_required',
-            'Orphaned Knowledge storage without mounts.'
-          );
-        }
-        const mounted = applyEdits(
-          raw,
-          modify(raw, ['workspace', 'knowledgeMounts'], [creationManagedKnowledgeMount(retained)], {
-            formattingOptions: { insertSpaces: true, tabSize: 2 },
-          })
-        );
-        readRetainedV1(parseJsoncObject(mounted, configPath), (record) =>
-          WorkspaceConfigSchema.parse(record)
-        );
-        atomicWrite(configPath, mounted);
-        syncCanonicalDirectory(dirname(configPath));
-        return { knowledgeBaseId: retained };
-      }
-      const sourcesRoot = join(workspaceRoot, 'sources');
-      const hasLegacySources = existsSync(sourcesRoot) && readdirSync(sourcesRoot).length > 0;
-      if (existsSync(repoPath) || hasLegacySources) {
-        throw new WorkerTaskError(
-          'recovery_required',
-          'Orphaned Knowledge storage without defaultKnowledgeBaseId.'
+          'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
         );
       }
       const kbId =
         preferredKnowledgeBaseId !== undefined
           ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
           : allocateEntityId('kb');
-      const bound = applyEdits(
-        raw,
-        modify(raw, ['workspace', 'defaultKnowledgeBaseId'], kbId, {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      const updated = applyEdits(
-        bound,
-        modify(bound, ['workspace', 'knowledgeMounts'], [creationManagedKnowledgeMount(kbId)], {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      readRetainedV1(parseJsoncObject(updated, configPath), (record) =>
-        WorkspaceConfigSchema.parse(record)
-      );
-      atomicWrite(configPath, updated);
-      syncCanonicalDirectory(dirname(configPath));
       return { knowledgeBaseId: kbId };
     }
 

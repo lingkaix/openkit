@@ -17,6 +17,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
+import { OperationError } from '../operation-error-core.js';
 import { closeVaultReaders } from '../vault/vault-home-readers.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
@@ -287,7 +288,13 @@ function isDamagedDatabase(error: unknown): boolean {
 }
 
 /** Inspects Core and its committed WAL without touching canonical SQLite sidecars. */
-export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void> {
+export async function verifyExistingCoreBaseline(
+  dataRoot: string,
+  options?: {
+    readonly requireS2Spine?: boolean | undefined;
+    readonly kind?: 'root' | 'backup' | undefined;
+  }
+): Promise<void> {
   const path = serverStoragePath(dataRoot, 'control-kernel');
   let present: Awaited<ReturnType<typeof inspectServerOwnerFile>>;
   try {
@@ -343,7 +350,16 @@ export async function verifyExistingCoreBaseline(dataRoot: string): Promise<void
     const sqlite = openSqliteConnection(inspectionPath, { fileMustExist: true, readonly: true });
     try {
       sqlite.pragma('query_only = ON');
-      readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+      const journal = readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+      if (options?.requireS2Spine && journal.rows.length < S2_CORE_SPINE_APPLIED_COUNT) {
+        throw new OperationError(
+          'unconverted_root_requires_stopped_conversion',
+          options.kind === 'backup'
+            ? 'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
+            : 'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
+          409
+        );
+      }
     } finally {
       sqlite.close();
     }
@@ -462,11 +478,40 @@ export function assertDataRootRestoreRecoveryClear(dataRoot: string): void {
   }
 }
 
+/** Standing S2 configuration begins at Core migration 0015. A shorter valid prefix is an earlier release. */
+const S2_CORE_SPINE_APPLIED_COUNT = 16;
+
+/**
+ * Refuses a Core journal that stops before the S2 configuration spine.
+ * Pending migrations after 0015 are ordinary upgrades, not an earlier release.
+ */
+export function assertCoreJournalSupportsThisRelease(
+  path: string,
+  kind: 'root' | 'backup' = 'root'
+): void {
+  const sqlite = openSqliteConnection(path, { fileMustExist: true, readonly: true });
+  try {
+    sqlite.pragma('query_only = ON');
+    const journal = readCoreJournal(sqlite, () => openSqliteConnection(':memory:', {}));
+    if (journal.rows.length < S2_CORE_SPINE_APPLIED_COUNT) {
+      throw new OperationError(
+        'unconverted_root_requires_stopped_conversion',
+        kind === 'backup'
+          ? 'This whole-Server backup comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
+          : 'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.',
+        409
+      );
+    }
+  } finally {
+    sqlite.close();
+  }
+}
+
 /** Checks whether this root can be seeded or booted before either caller may write. */
 export async function admitDataRootForBoot(dataRoot: string): Promise<boolean> {
   assertDataRootRestoreRecoveryClear(dataRoot);
   if (isFreshCoreInitializationScope(dataRoot)) return true;
-  await verifyExistingCoreBaseline(dataRoot);
+  await verifyExistingCoreBaseline(dataRoot, { requireS2Spine: true, kind: 'root' });
   assertCanonicalDirectory(resolveDataRootPath(dataRoot, 'server'));
   readDataRootLayoutMarker(dataRoot);
   return false;

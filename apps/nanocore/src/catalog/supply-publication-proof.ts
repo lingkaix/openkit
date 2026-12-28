@@ -467,7 +467,7 @@ function assertCatalogRevisionNotForged(
 }
 
 /**
- * Guards stopped conversion and legacy predecessor inspection against adopting targets whose
+ * Guards predecessor inspection against adopting targets whose
  * `publicationAuditRefs` marker on legacy `catalog.json` is not confirmed by a committed completion
  * Audit row, or whose file state contradicts its confirmed completion chain.
  */
@@ -554,8 +554,7 @@ export function assertCatalogTargetsConfirmed(
 }
 
 /**
- * Alias for stopped a1 conversion (`a1-root-converter.ts`) verifying legacy `catalog.json`
- * publication markers against historical Audit lineage before projecting into SQLite.
+ * Verifies legacy `catalog.json` publication markers against historical Audit lineage.
  */
 export const verifyLegacyCatalogPublicationMarkersInTx = assertCatalogTargetsConfirmed;
 
