@@ -672,4 +672,195 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
       409
     );
   });
+
+  it('refuses recovery_required on missing or malformed actor_json in a pruned expired purge Audit while preserving per-user separation for a proved different user (A-PRT-104/106/109, 97955e24)', () => {
+    vi.useFakeTimers();
+    const t0 = Date.parse('2026-12-20T10:00:00.000Z');
+    const tAfterExpiry = t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000;
+    vi.setSystemTime(t0);
+
+    const db = createWorkspaceDb(allocateEntityId('ws'));
+    const workspaceId = (
+      db.prepare(`SELECT id FROM control_workspaces LIMIT 1`).get() as { readonly id: string }
+    ).id;
+    const actorA = allocateEntityId('usr');
+    const actorB = allocateEntityId('usr');
+    const callerA = adminCaller(actorA);
+    const callerB = adminCaller(actorB);
+    const dbKey = `workspace:${workspaceId}`;
+    const scope = 'workspace' as const;
+
+    // Control 1: Proven different user on the same (workspaceId, storageRef, requestId) after
+    // expiry + pruning MUST preserve ordinary per-user separation (returns null for callerA,
+    // replays for callerB).
+    const reqOtherUser = randomUUID();
+    const refOtherUser = 'vol_other_user_separation';
+    const inputOtherUser = {
+      storageRef: refOtherUser,
+      expectedRevision: 1,
+      requestId: reqOtherUser,
+    };
+    const resultOtherUser: PurgeResult = {
+      outcome: 'purged',
+      state: 'purged',
+      revision: 2,
+      updatedAt: new Date(t0).toISOString(),
+    };
+    executeRegisteredStorageWrite(
+      registry,
+      db,
+      dbKey,
+      scope,
+      undefined,
+      'history.worker-env.record-purge-receipt',
+      {
+        workspaceId,
+        caller: callerB,
+        storageRef: refOtherUser,
+        requestId: reqOtherUser,
+        purgeResult: resultOtherUser,
+        semanticInput: inputOtherUser,
+      }
+    );
+    const keyOtherUserB = storageIdempotencyKey('worker_environment.purge', reqOtherUser, {
+      actorId: actorB,
+      storageRef: refOtherUser,
+      workspaceId,
+    });
+    controlStoreFor(db).write((tx) => {
+      executeRunnerIdempotencyReceiptDelete(
+        tx,
+        `DELETE FROM idempotency_requests WHERE request_key = ?`,
+        [keyOtherUserB]
+      );
+    });
+    vi.setSystemTime(tAfterExpiry);
+    expect(
+      executeRegisteredStorageRead(
+        registry,
+        db,
+        dbKey,
+        scope,
+        undefined,
+        'history.worker-env.check-purge-receipt',
+        {
+          workspaceId,
+          caller: callerA,
+          storageRef: refOtherUser,
+          requestId: reqOtherUser,
+          semanticInput: inputOtherUser,
+        }
+      )
+    ).toBeNull();
+    expect(
+      executeRegisteredStorageRead(
+        registry,
+        db,
+        dbKey,
+        scope,
+        undefined,
+        'history.worker-env.check-purge-receipt',
+        {
+          workspaceId,
+          caller: callerB,
+          storageRef: refOtherUser,
+          requestId: reqOtherUser,
+          semanticInput: inputOtherUser,
+        }
+      )
+    ).toEqual({ storageRef: refOtherUser, purgeResult: resultOtherUser });
+
+    // Control 2: Missing (NULL), non-JSON, or structurally malformed actor_json on an otherwise
+    // intact expired purge Audit with pruned receipt MUST refuse recovery_required (never report
+    // null / no history or allow a new effect when the owner cannot tell who acted).
+    const unreadableVariants: readonly {
+      readonly label: string;
+      readonly actorJson: string | null;
+    }[] = [
+      { label: 'null_actor', actorJson: null },
+      { label: 'malformed_json_actor', actorJson: '{not-valid-json' },
+      { label: 'empty_object_actor', actorJson: '{}' },
+      { label: 'missing_id_actor', actorJson: JSON.stringify({ kind: 'user' }) },
+    ];
+
+    for (const variant of unreadableVariants) {
+      vi.setSystemTime(t0);
+      const reqBad = randomUUID();
+      const refBad = `vol_${variant.label}`;
+      const inputBad = { storageRef: refBad, expectedRevision: 4, requestId: reqBad };
+      const resultBad: PurgeResult = {
+        outcome: 'purged',
+        state: 'purged',
+        revision: 5,
+        updatedAt: new Date(t0).toISOString(),
+      };
+      const iso = new Date(t0).toISOString();
+      db.prepare(
+        `INSERT INTO audit_events (
+           audit_event_id, schema_version, workspace_id, request_id, actor_json,
+           category, action, resource, outcome, severity, summary, created_at, occurred_at,
+           purge_input_hash, purge_outcome, purge_state, purge_revision, purge_decided_at
+         ) VALUES (?, 1, ?, ?, ?, 'system', 'worker_environment.purge.recorded', ?, 'succeeded', 'info', ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        allocateEntityId('aud'),
+        workspaceId,
+        reqBad,
+        variant.actorJson,
+        refBad,
+        `Recorded Worker environment purge (${resultBad.outcome}, ${resultBad.state}, revision ${resultBad.revision}).`,
+        iso,
+        iso,
+        'c'.repeat(64),
+        resultBad.outcome,
+        resultBad.state,
+        resultBad.revision,
+        resultBad.updatedAt
+      );
+      expect(countPurgeAudits(db, workspaceId, reqBad, refBad)).toBe(1);
+
+      vi.setSystemTime(tAfterExpiry);
+      expectRefusal(
+        () =>
+          executeRegisteredStorageRead(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.check-purge-receipt',
+            {
+              workspaceId,
+              caller: callerA,
+              storageRef: refBad,
+              requestId: reqBad,
+              semanticInput: inputBad,
+            }
+          ),
+        'recovery_required',
+        409
+      );
+      expectRefusal(
+        () =>
+          executeRegisteredStorageWrite(
+            registry,
+            db,
+            dbKey,
+            scope,
+            undefined,
+            'history.worker-env.record-purge-receipt',
+            {
+              workspaceId,
+              caller: callerA,
+              storageRef: refBad,
+              requestId: reqBad,
+              purgeResult: resultBad,
+              semanticInput: inputBad,
+            }
+          ),
+        'recovery_required',
+        409
+      );
+      expect(countPurgeAudits(db, workspaceId, reqBad, refBad)).toBe(1);
+    }
+  });
 });

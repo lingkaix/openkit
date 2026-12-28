@@ -12,6 +12,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import {
   AccessTokenIdSchema,
+  ActorRefSchema,
   ArtifactIdSchema,
   type ArtifactVersionRecord,
   AuditAuthenticationSchema,
@@ -664,19 +665,20 @@ function readPriorPurgeDecisionInTx(
     null;
   for (const row of rows) {
     if (row.version !== 1) refuseWorkerEnv('recovery_required', 'purge-prior-version', 'load');
-    if (!row.actorJson) continue;
-    let actor: unknown;
-    try {
-      actor = JSON.parse(row.actorJson);
-    } catch {
-      continue;
+    if (!row.actorJson) {
+      refuseWorkerEnv('recovery_required', 'purge-prior-actor', 'load');
     }
-    if (
-      !actor ||
-      typeof actor !== 'object' ||
-      (actor as { kind?: unknown }).kind !== 'user' ||
-      (actor as { id?: unknown }).id !== input.actorId
-    ) {
+    let rawActor: unknown;
+    try {
+      rawActor = JSON.parse(row.actorJson);
+    } catch {
+      refuseWorkerEnv('recovery_required', 'purge-prior-actor', 'load');
+    }
+    const parsedActor = ActorRefSchema.safeParse(rawActor);
+    if (!parsedActor.success) {
+      refuseWorkerEnv('recovery_required', 'purge-prior-actor', 'load');
+    }
+    if (parsedActor.data.kind !== 'user' || parsedActor.data.id !== input.actorId) {
       continue;
     }
     let candidate: z.infer<typeof StoredPurgeDecisionSchema> & { readonly decidedAt: string };
