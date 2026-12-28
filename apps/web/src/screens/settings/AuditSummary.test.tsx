@@ -614,8 +614,151 @@ describe('Usage & audit summaries and long lists (P8)', () => {
     await screen.findByRole('heading', { level: 1, name: 'Usage & audit' });
     const main = screen.getByRole('main');
     expect(await within(main).findByText('No matching records found.')).toBeVisible();
+    expect(within(main).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+  });
+
+  it('lists a lost approval-required read as needing a decision in Summary while preserving its gate.create outcome in Records', async () => {
+    const user = userEvent.setup();
+    const secondWorkspaceId = 'ws_00000000-0000-7b10-9af8-12fd37a880e2';
+    const secondWorkspace = { ...WORKSPACE, id: secondWorkspaceId, name: 'Finance audit' };
+    const gateId = 'apr_pending_read_1';
+    const requestId = 'req_lost_pending_read_1';
+    useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_ID });
+    const client = makeClient({
+      operations: {
+        'workspace.list': vi.fn().mockResolvedValue({
+          items: [admission(), { ...admission(), workspace: secondWorkspace }],
+        }),
+        'audit.workspace-list': vi.fn().mockResolvedValue({
+          workspaceId: secondWorkspaceId,
+          nextCursor: null,
+          auditEvents: [
+            {
+              ...DENIED_AUDIT_EVENT,
+              id: 'aud_gate_create_pending_1',
+              workspaceId: secondWorkspaceId,
+              category: 'approval',
+              action: 'gate.create',
+              resource: `gate:${gateId}`,
+              outcome: 'succeeded',
+              summary: `Created approval gate ${gateId}.`,
+              requestId: gateId,
+            },
+          ],
+          actionLinks: [
+            {
+              eventId: 'aud_gate_create_pending_1',
+              requestId,
+              operation: 'action.read',
+              threadId: THREAD_ID,
+              turnId: 'tu_pending_1',
+              actor: { kind: 'user', id: ACTOR_ID },
+              representedPerson: ACTOR_ID,
+              pin: {
+                key: {
+                  origin: 'connector',
+                  scope: { kind: 'server' },
+                  entryId: 'tracker',
+                  actionId: 'lookup',
+                },
+                version: 'sha256:pin1',
+                bindingRevision: 2,
+              },
+              gate: {
+                approvalRequestId: gateId,
+                state: 'pending',
+                resolution: null,
+                ending: null,
+                disposition: null,
+              },
+            },
+          ],
+        }),
+      },
+    });
+
+    renderApp(`/workspace/usage?workspaceId=${secondWorkspaceId}&requestId=${requestId}`, client);
+
+    await screen.findByRole('heading', { level: 1, name: 'Usage & audit' });
+    const main = screen.getByRole('main');
     expect(
-      within(main).queryByText('Nothing failed, was denied, or needs a decision.')
-    ).not.toBeInTheDocument();
+      await within(main).findByText(
+        new RegExp(`A request needs a decision for Created approval gate ${gateId}\\.`, 'i')
+      )
+    ).toBeVisible();
+    expect(within(main).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+    expect(within(main).getByText(`Action request: ${requestId}`)).toBeVisible();
+    expect(
+      within(main).getByText('Action: tracker · lookup (version sha256:pin1, revision 2)')
+    ).toBeVisible();
+    expect(within(main).getByText('Decision: Waiting for approval.')).toBeVisible();
+    expect(within(main).getByText('Done')).toBeVisible();
+
+    await user.click(within(main).getByRole('button', { name: /Outcome/i }));
+    await user.click(await screen.findByRole('option', { name: 'Ok' }));
+    expect(await within(main).findByText('No matching records found.')).toBeVisible();
+    expect(within(main).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+  });
+
+  it('shows loaded match count and points to Records instead of an all-clear claim when no record needs attention', async () => {
+    const user = userEvent.setup();
+    const client = makeClient({
+      operations: {
+        'usage.read': vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ID,
+          capabilityCalls: [],
+          usageRecords: [
+            {
+              id: 'ur_ok_1',
+              category: 'llm',
+              unit: 'tokens',
+              quantity: 120,
+              source: 'llm-gateway-adapter-reported:input',
+              modelId: 'default',
+              recordedAt: TIMESTAMP,
+              workspaceId: WORKSPACE_ID,
+              threadId: null,
+              turnId: null,
+            },
+          ],
+        }),
+        'audit.workspace-list': vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ID,
+          nextCursor: null,
+          auditEvents: [
+            {
+              ...DENIED_AUDIT_EVENT,
+              id: 'aud_ok_1',
+              action: 'capability.finish',
+              outcome: 'succeeded',
+              summary: 'Completed read',
+              requestId: 'req_ok_1',
+            },
+          ],
+          actionLinks: [],
+        }),
+      },
+    });
+
+    renderApp('/workspace/usage', client);
+
+    await screen.findByRole('heading', { level: 1, name: 'Usage & audit' });
+    const main = screen.getByRole('main');
+    expect(
+      await within(main).findByText('2 loaded records match. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(within(main).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+
+    const search = within(main).getByRole('textbox', { name: /search/i });
+    await user.type(search, 'Completed read');
+    expect(
+      await within(main).findByText('1 loaded record matches. Each outcome is in Records.')
+    ).toBeVisible();
+    expect(within(main).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, 'missing-record');
+    expect(await within(main).findByText('No matching records found.')).toBeVisible();
+    expect(within(main).queryByText(/Nothing failed/i)).not.toBeInTheDocument();
   });
 });

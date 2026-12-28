@@ -199,6 +199,11 @@ function ActionLinkSummary({ link }: { link: AuditActionLinkDisplay }) {
   );
 }
 
+/** True when a linked approval gate is waiting for a decision. */
+export function isActionLinkWaitingForApproval(gate: AuditActionLinkDisplay['gate']): boolean {
+  return Boolean(gate && !gate.answer && gate.state === 'pending');
+}
+
 function formatActionLinkDecision(gate: AuditActionLinkDisplay['gate']): string | null {
   if (!gate) return null;
   if (gate.answer) {
@@ -207,7 +212,7 @@ function formatActionLinkDecision(gate: AuditActionLinkDisplay['gate']): string 
     if (gate.resolution === 'denied') return `Denied by ${actor}.`;
     return `Answered by ${actor}.`;
   }
-  if (gate.state === 'pending') return 'Waiting for approval.';
+  if (isActionLinkWaitingForApproval(gate)) return 'Waiting for approval.';
   if (gate.resolution === 'granted') return 'Approved.';
   if (gate.resolution === 'denied') return 'Denied.';
   if (gate.ending) return `Closed without a decision (${gate.ending}).`;
