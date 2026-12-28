@@ -783,6 +783,11 @@ export interface ControlStoreWriteOptions {
   readonly localLockCapMs?: number | undefined;
   readonly binding?: StorageTxBinding | undefined;
   readonly dependsOn?: readonly (StorageReadTx | undefined)[] | undefined;
+  /**
+   * Synchronous final check invoked after the handler, receipt write, and answer projection,
+   * immediately before `COMMIT`. Throwing rolls back the transaction before any visible commit.
+   */
+  readonly beforeCommit?: (() => void) | undefined;
 }
 
 /** Options bounding one synchronous single-file read transaction inside `ControlStore.read`. */
@@ -1010,6 +1015,19 @@ export class ControlStore {
       }
       if (this.barrier.getActivePermits() !== null) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
+      }
+
+      if (options.beforeCommit) {
+        assertSynchronousValue(options.beforeCommit());
+        if (
+          state.aborted ||
+          options.dependsOn?.some(hasFailed) ||
+          !this.sqlite.open ||
+          !this.sqlite.inTransaction ||
+          this.barrier.getActivePermits() !== null
+        ) {
+          throw new ControlStoreWorkerError('precondition', 'not-committed');
+        }
       }
 
       // Freeze participant handle before COMMIT so no callback side-channel can touch it during commit.

@@ -145,6 +145,12 @@ export type StorageRecordOwner =
   | { readonly scope: 'workspace'; readonly workspaceId: string }
   | { readonly scope: 'user'; readonly userId: string };
 
+/** One Workspace read view requested alongside a Core or Workspace operation. */
+export interface WorkspaceViewRequest {
+  readonly workspaceId: string;
+  readonly expectedGeneration?: number | undefined;
+}
+
 /** Context supplied to every registered off-Main synchronous write handler. */
 export interface StorageWriteContext {
   readonly tx: StorageWriteTx;
@@ -164,6 +170,8 @@ export interface StorageWriteContext {
   readonly nanohostUnavailable?: boolean | undefined;
   /** See `readsOwnerOf`. */
   readonly ownerTx?: StorageReadTx | undefined;
+  /** See `readsWorkspacesOf`. Coincident target Workspace reuses `readTx`. */
+  readonly workspaceViews?: ReadonlyMap<string, StorageReadTx> | undefined;
   readonly dataRoot?: string | undefined;
 }
 
@@ -183,6 +191,8 @@ export interface StorageReadContext {
   readonly nanohostUnavailable?: boolean | undefined;
   /** See `readsOwnerOf`. */
   readonly ownerTx?: StorageReadTx | undefined;
+  /** See `readsWorkspacesOf`. Coincident target Workspace reuses `tx`. */
+  readonly workspaceViews?: ReadonlyMap<string, StorageReadTx> | undefined;
   /** The data root that the storage worker serves. Prefer it to a path in the payload. */
   readonly dataRoot?: string | undefined;
 }
@@ -407,6 +417,20 @@ export interface StorageWriteSpec<
    */
   readonly readsOwnerOf?: ((payload: TPayload) => StorageRecordOwner | null) | undefined;
   /**
+   * Gives a Core or Workspace operation read-only views of the named active Workspaces in
+   * `workspaceViews`, deduplicated and ordered by Workspace ID through commit. A request naming
+   * the target Workspace itself reuses its own transaction read view. Missing, inactive, frozen,
+   * or generation-mismatched Workspaces refuse before the operation starts.
+   */
+  readonly readsWorkspacesOf?: ((payload: TPayload) => readonly WorkspaceViewRequest[]) | undefined;
+  /**
+   * Optional synchronous final authority or expiry check run after handler, receipt write, and
+   * answer projection, immediately before `COMMIT`. Throwing rolls back without committing.
+   */
+  readonly beforeCommit?:
+    | RejectAsync<(ctx: StorageReadContext, payload: TPayload, grant: TGrant) => SyncValue<void>>
+    | undefined;
+  /**
    * The exact lifecycle subjects that this write changes, from the admitted payload and current rows.
    * Required with a stateful `lifecycleObjects`. It runs after authority and before the handler, so
    * the handler can neither choose another subject nor succeed without a required change.
@@ -441,6 +465,12 @@ export type AnyStorageOperationSpec =
       readonly readsCore?: true | undefined;
       readonly readsNanoHost?: true | undefined;
       readonly readsOwnerOf?: ((payload: never) => StorageRecordOwner | null) | undefined;
+      readonly readsWorkspacesOf?:
+        | ((payload: never) => readonly WorkspaceViewRequest[])
+        | undefined;
+      readonly beforeCommit?:
+        | ((ctx: StorageReadContext, payload: never, grant: never) => void)
+        | undefined;
       readonly effects?: ((ctx: StorageReadContext, payload: never) => unknown) | undefined;
       readonly validateInput: (payload: unknown) => unknown;
       readonly bindSubject: (payload: never) => string;
@@ -511,6 +541,7 @@ export interface StorageWriteOperationToken<
   readonly op: TOp;
   readonly owner: TOwner;
   readonly families: readonly TScope[];
+  readonly joinsBackupPause?: true;
   readonly __payload?: (payload: TPayload) => void;
   readonly __result?: () => SyncValue<TResult>;
 }
@@ -565,6 +596,10 @@ interface RegisteredWriteEntry {
   readonly readsCore?: true | undefined;
   readonly readsNanoHost?: true | undefined;
   readonly readsOwnerOf?: ((payload: unknown) => StorageRecordOwner | null) | undefined;
+  readonly readsWorkspacesOf?: ((payload: unknown) => readonly WorkspaceViewRequest[]) | undefined;
+  readonly beforeCommit?:
+    | ((ctx: StorageReadContext, payload: unknown, grant: unknown) => void)
+    | undefined;
   readonly lifecycleObjects?: readonly CoreObjectName[] | undefined;
   readonly whileFrozen?: ((payload: unknown) => string) | undefined;
   readonly whileArchiving?: true | undefined;
@@ -663,7 +698,11 @@ type SyncSpecGuard<TSpec> = TSpec extends {
                     };
                   }
                 ? { readonly __error: 'checkPriorEffectOnMiss must be synchronous.' }
-                : TSpec;
+                : TSpec extends {
+                      readonly beforeCommit: (...args: never[]) => PromiseLike<unknown>;
+                    }
+                  ? { readonly __error: 'beforeCommit must be synchronous.' }
+                  : TSpec;
 
 function isAsyncFunction(fn: unknown): boolean {
   return typeof fn === 'function' && fn.constructor?.name === 'AsyncFunction';
@@ -758,7 +797,18 @@ export function defineOwnerStorageOperations<
     ) {
       throw new Error(`Only a Core operation reads a record owner as well, not "${spec.op}".`);
     }
+    if (spec.kind === 'write' && spec.readsWorkspacesOf) {
+      assertSyncFunction(spec.readsWorkspacesOf, `"${spec.op}" readsWorkspacesOf`);
+      if (!spec.families.every((family) => family === 'core' || family === 'workspace')) {
+        throw new Error(
+          `Only a Core or Workspace operation reads additional Workspaces, not "${spec.op}".`
+        );
+      }
+    }
     if (spec.kind === 'write') {
+      if (spec.beforeCommit !== undefined) {
+        assertSyncFunction(spec.beforeCommit, `"${spec.op}" beforeCommit`);
+      }
       assertSyncFunction(spec.answer?.requested, `"${spec.op}" answer.requested`);
       assertSyncFunction(spec.answer.key, `"${spec.op}" answer.key`);
       if (spec.answer.project || spec.receipt.mode === 'required') {
@@ -832,6 +882,15 @@ export function defineOwnerStorageOperations<
         ...(spec.readsOwnerOf
           ? { readsOwnerOf: spec.readsOwnerOf as RegisteredWriteEntry['readsOwnerOf'] }
           : {}),
+        ...(spec.readsWorkspacesOf
+          ? {
+              readsWorkspacesOf:
+                spec.readsWorkspacesOf as RegisteredWriteEntry['readsWorkspacesOf'],
+            }
+          : {}),
+        ...(spec.beforeCommit
+          ? { beforeCommit: spec.beforeCommit as RegisteredWriteEntry['beforeCommit'] }
+          : {}),
         ...(spec.lifecycleObjects
           ? { lifecycleObjects: Object.freeze([...spec.lifecycleObjects]) }
           : {}),
@@ -858,6 +917,7 @@ export function defineOwnerStorageOperations<
         op: spec.op,
         owner,
         families: familiesFrozen,
+        ...(spec.beforeCommit ? { joinsBackupPause: true } : {}),
       });
     } else {
       entries.push({
@@ -1427,11 +1487,14 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       | 'nanohostTx'
       | 'nanohostUnavailable'
       | 'ownerTx'
+      | 'workspaceViews'
       | 'dataRoot'
       | 'appStage'
     > & {
       /** Decides everything up to the handler, and answers only a repeat. */
       readonly replayOnly?: boolean | undefined;
+      /** Target Workspace ID also requested in `readsWorkspacesOf`; bound to this tx's `readTx`. */
+      readonly includeSelfWorkspaceView?: string | undefined;
     },
   prepared?: PreparedStorageWriteRequest
 ): {
@@ -1448,6 +1511,10 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
   let input = ready.payload;
 
   const store = controlStoreFor(sqlite);
+  let preCommitCheck: (() => void) | undefined;
+  const externalWorkspaceViews = options?.workspaceViews
+    ? [...options.workspaceViews.values()]
+    : [];
   return store.write(
     (tx) => {
       const readTx = asReadOnlyTx(tx);
@@ -1455,6 +1522,12 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const nowMs = Date.parse(now);
       const { workspaceTx, coreTx, nanohostTx, nanohostUnavailable, ownerTx, dataRoot } =
         options ?? {};
+      let workspaceViews = options?.workspaceViews;
+      if (options?.includeSelfWorkspaceView) {
+        const merged = new Map(workspaceViews ?? []);
+        merged.set(options.includeSelfWorkspaceView, readTx);
+        workspaceViews = merged;
+      }
       const readCtx: StorageReadContext = {
         tx: readTx,
         dbKey,
@@ -1465,6 +1538,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         nanohostTx,
         nanohostUnavailable,
         ownerTx,
+        workspaceViews,
         dataRoot,
       };
       const ctx: StorageWriteContext = {
@@ -1479,6 +1553,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         nanohostTx,
         nanohostUnavailable,
         ownerTx,
+        workspaceViews,
         dataRoot,
         appStage: options?.appStage,
       };
@@ -1647,6 +1722,12 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           writeGrant,
           entry.answer.freshWriteField !== undefined ? written : undefined
         );
+        if (entry.beforeCommit) {
+          const check = entry.beforeCommit;
+          preCommitCheck = () => {
+            assertSynchronousValue(check(readCtx, input, writeGrant));
+          };
+        }
         return {
           replayed: false,
           value: value as TResult,
@@ -1671,6 +1752,12 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         { written, receipt: null },
         writeGrant
       );
+      if (entry.beforeCommit) {
+        const check = entry.beforeCommit;
+        preCommitCheck = () => {
+          assertSynchronousValue(check(readCtx, input, writeGrant));
+        };
+      }
       return {
         replayed: false,
         value: value as TResult,
@@ -1680,7 +1767,20 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
     },
     {
       ...options,
-      dependsOn: [options?.workspaceTx, options?.coreTx, options?.nanohostTx, options?.ownerTx],
+      beforeCommit:
+        entry.beforeCommit || options?.beforeCommit
+          ? () => {
+              if (options?.beforeCommit) assertSynchronousValue(options.beforeCommit());
+              preCommitCheck?.();
+            }
+          : undefined,
+      dependsOn: [
+        options?.workspaceTx,
+        options?.coreTx,
+        options?.nanohostTx,
+        options?.ownerTx,
+        ...externalWorkspaceViews,
+      ],
       binding: {
         ownerModule: entry.owner,
         scope,

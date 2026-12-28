@@ -4,6 +4,8 @@ This directory owns the layout of the Data Root, the databases, the rules for fi
 
 After the start, Main does no database work and no file work. One storage worker runs the storage operations that each owner registers; Main reaches it through `getCoreStorageClient(dataRoot)` in `core-write-entry.ts`. A write runs in one transaction, with its receipt and its audit event. The file worker (`file-worker-entry.ts`) reads, checks, copies and removes files. `boot-preparation.ts` is the only database work of Main, and it ends before the storage worker starts.
 
+A registered write can request read views of affected Workspaces through `readsWorkspacesOf`. The worker holds these views through the target transaction and reuses the target's own view when the Workspaces coincide. The owner checks authority in `beforeCommit` after the answer and receipt are ready. The backup pause counts these writes until the worker settles them, even if the caller stops waiting.
+
 ## Where records are
 
 | Records | Home in the Data Root |
