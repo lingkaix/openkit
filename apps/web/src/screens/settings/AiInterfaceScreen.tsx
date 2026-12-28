@@ -500,7 +500,8 @@ function GatewayPiles({
         client={client}
         scope="gateway"
         disconnected={disconnected}
-        onCommitted={onProfilesChanged}
+        onCommitted={() => onProfilesChanged()}
+        onProviderReloaded={onProfilesChanged}
       />
       <GatewayConfiguration
         client={client}
@@ -2020,6 +2021,7 @@ function ProviderProfileForm({
   const [preparing, setPreparing] = useState(false);
   const [reviewingHead, setReviewingHead] = useState(false);
   const [localError, setLocalError] = useState<Error | null>(null);
+  const submittedDraftRef = useRef<string | null>(null);
 
   const providerIdValid = ProviderApiKeyProfileIdSchema.safeParse(id.trim()).success;
   const needsInitialKey = kind === 'direct' || kind === 'llm-gateway' || kind === 'custom';
@@ -2116,7 +2118,7 @@ function ProviderProfileForm({
     return profile;
   }
 
-  function clearFormFields() {
+  const clearFormFields = useCallback(() => {
     vaultCandidate.current = null;
     setId('');
     setDisplayName('');
@@ -2131,12 +2133,85 @@ function ProviderProfileForm({
     setPresetPrompt(null);
     setReplacePresetConfirmed(false);
     setLocalError(null);
-  }
+  }, []);
 
-  function handleCommitted() {
-    clearFormFields();
-    onCreated();
-  }
+  const handleCommitted = useCallback(
+    (committed: Extract<typeof changeState, { phase: 'committed' }>) => {
+      if (
+        !committed.movedOnSinceCommit &&
+        submittedDraftRef.current !== null &&
+        submittedDraftRef.current ===
+          JSON.stringify([
+            id,
+            displayName,
+            kind,
+            vendor,
+            baseUrl,
+            models,
+            defaultModel,
+            oauthAccountKey,
+            routeModelId,
+            routeDisplayName,
+          ])
+      ) {
+        clearFormFields();
+      }
+      submittedDraftRef.current = null;
+      onCreated();
+    },
+    [
+      clearFormFields,
+      id,
+      displayName,
+      kind,
+      vendor,
+      baseUrl,
+      models,
+      defaultModel,
+      oauthAccountKey,
+      routeModelId,
+      routeDisplayName,
+      onCreated,
+    ]
+  );
+
+  // If a repeat from SettingsChangeNotices committed the exact still-unchanged draft, clear it;
+  // never clear a form the person has already edited to another provider or draft.
+  useEffect(() => {
+    if (changeState.phase !== 'committed' || submittedDraftRef.current === null) return;
+    if (
+      !changeState.movedOnSinceCommit &&
+      submittedDraftRef.current ===
+        JSON.stringify([
+          id,
+          displayName,
+          kind,
+          vendor,
+          baseUrl,
+          models,
+          defaultModel,
+          oauthAccountKey,
+          routeModelId,
+          routeDisplayName,
+        ])
+    ) {
+      clearFormFields();
+    }
+    submittedDraftRef.current = null;
+  }, [
+    changeState,
+    clearFormFields,
+    id,
+    displayName,
+    kind,
+    vendor,
+    baseUrl,
+    models,
+    defaultModel,
+    oauthAccountKey,
+    routeModelId,
+    routeDisplayName,
+  ]);
 
   async function submitCreate() {
     if (preparing || changeState.phase === 'sending' || changeState.phase === 'unknown') return;
@@ -2147,6 +2222,7 @@ function ProviderProfileForm({
     // 1. If already reviewed in the owner (e.g. preset replacement prompt), send that exact frozen change.
     if (changeState.phase === 'reviewed') {
       if (presetPrompt !== null && !replacePresetConfirmed) return;
+      submittedDraftRef.current = fingerprintFor({});
       if (needsInitialKey) setInitialApiKey('');
       const result = await store.send(PROVIDER_CREATE_CHANGE_ID, client, {
         ...(needsInitialKey ? { initialProviderApiKey: trimmedKey } : {}),
@@ -2159,20 +2235,15 @@ function ProviderProfileForm({
       return;
     }
 
-    // 2. Build a new review from reviewed current sources (after conflict review) or fresh read.
+    // 2. Build a new review from reviewed current sources (after any refusal review) or fresh read.
     const providerId = id.trim();
     const providerKey = serverConfigKey('provider', providerId);
     const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
     const gatewayKey = serverConfigKey('gateway');
     const neededKeys = bundledModelId ? [providerKey, gatewayKey] : [providerKey];
 
-    // If refused on conflict/key-mismatch, never bypass review.
-    if (
-      changeState.phase === 'refused' &&
-      (changeState.refusalKind === 'conflict' ||
-        changeState.refusalKind === 'initial-key-mismatch') &&
-      !changeState.reviewedCurrentSources
-    ) {
+    // Never bypass review after any server refusal.
+    if (changeState.phase === 'refused' && !changeState.reviewedCurrentSources) {
       return;
     }
 
@@ -2277,6 +2348,7 @@ function ProviderProfileForm({
           }
           return;
         }
+        submittedDraftRef.current = fp;
         await store.reviewAndSend(PROVIDER_CREATE_CHANGE_ID, client, reviewInput, fp, {
           onCommitted: handleCommitted,
         });
@@ -2302,6 +2374,7 @@ function ProviderProfileForm({
         label: `Create provider ${providerId}`,
         noticeScope: 'gateway',
       };
+      submittedDraftRef.current = fp;
       await store.reviewAndSend(PROVIDER_CREATE_CHANGE_ID, client, reviewInput, fp, {
         ...(needsInitialKey ? { initialProviderApiKey: trimmedKey } : {}),
         onCommitted: handleCommitted,
@@ -2311,18 +2384,6 @@ function ProviderProfileForm({
     } finally {
       setPreparing(false);
     }
-  }
-
-  async function repeatUnknownCreate() {
-    if (changeState.phase !== 'unknown' || changeState.change.kind !== 'config-write') return;
-    const requiresKey = changeState.change.requiresInitialKey;
-    const trimmedKey = requiresKey ? initialApiKey.trim() : '';
-    if (requiresKey && !trimmedKey) return;
-    if (requiresKey) setInitialApiKey('');
-    await store.repeatUnknown(PROVIDER_CREATE_CHANGE_ID, client, {
-      ...(requiresKey ? { initialProviderApiKey: trimmedKey } : {}),
-      onCommitted: handleCommitted,
-    });
   }
 
   async function reviewRefusedHead() {
@@ -2343,16 +2404,13 @@ function ProviderProfileForm({
 
   const isSending = preparing || changeState.phase === 'sending';
   const isUnknown = changeState.phase === 'unknown';
-  const unknownNeedsKey =
-    isUnknown &&
-    changeState.change.kind === 'config-write' &&
-    changeState.change.requiresInitialKey;
   const isRefused = changeState.phase === 'refused';
-  const isConflictRefusal =
+  const isKeyReplayRefusal =
     isRefused &&
-    (changeState.refusalKind === 'conflict' || changeState.refusalKind === 'initial-key-mismatch');
+    (changeState.refusalKind === 'initial-key-mismatch' ||
+      changeState.refusalKind === 'initial-key-unverifiable');
   const reviewedHeadInfo =
-    isConflictRefusal && changeState.reviewedCurrentSources
+    isRefused && changeState.reviewedCurrentSources
       ? describeReviewedHead(
           changeState.reviewedCurrentSources,
           id.trim(),
@@ -2360,7 +2418,7 @@ function ProviderProfileForm({
           needsInitialKey ? '' : routeModelId.trim()
         )
       : null;
-  const headReviewPending = isConflictRefusal && !changeState.reviewedCurrentSources;
+  const headReviewPending = isRefused && !changeState.reviewedCurrentSources;
   const showReplacePresetSwitch =
     !needsInitialKey && changeState.phase === 'reviewed' && presetPrompt !== null;
   const formBusy = disconnected || isSending || reviewingHead;
@@ -2467,7 +2525,7 @@ function ProviderProfileForm({
         }}
         isDisabled={formBusy}
       />
-      {needsInitialKey || unknownNeedsKey ? (
+      {needsInitialKey ? (
         <TextField
           label="Initial API key"
           type="password"
@@ -2524,51 +2582,30 @@ function ProviderProfileForm({
         </>
       ) : null}
       {isUnknown ? (
+        <InlineAlert
+          variant="notice"
+          message="An earlier provider creation has an unknown outcome. Use the pending change notice above to try the same change again or leave it unresolved."
+        />
+      ) : isRefused ? (
         <div className="flex flex-col gap-2">
           <InlineAlert
-            variant="notice"
-            message={
-              unknownNeedsKey
-                ? 'Could not confirm whether the provider profile was saved. Re-enter the same API key to try the same change again, or leave it unresolved.'
-                : 'Could not confirm whether the provider profile was saved. Try the same change again, or leave it unresolved.'
+            variant={
+              isKeyReplayRefusal || changeState.refusalKind === 'conflict' ? 'notice' : 'negative'
             }
-          />
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={formBusy || (unknownNeedsKey && !initialApiKey.trim())}
-              onPress={() => void repeatUnknownCreate()}
-            >
-              Try the same change again
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={formBusy}
-              onPress={() => {
-                setInitialApiKey('');
-                store.leaveUnknown(PROVIDER_CREATE_CHANGE_ID);
-              }}
-            >
-              Leave unresolved
-            </Button>
-          </div>
-        </div>
-      ) : isConflictRefusal ? (
-        <div className="flex flex-col gap-2">
-          <InlineAlert
-            variant="notice"
             message={
-              changeState.refusalKind === 'initial-key-mismatch'
+              isKeyReplayRefusal
                 ? changeState.message
-                : reviewedHeadInfo
-                  ? `Current state reviewed. ${reviewedHeadInfo.summary}`
-                  : 'Settings changed before this save finished. Review the current state before submitting again.'
+                : changeState.refusalKind === 'conflict'
+                  ? reviewedHeadInfo
+                    ? `Current state reviewed. ${reviewedHeadInfo.summary}`
+                    : 'Settings changed before this save finished. Review the current state before submitting again.'
+                  : dependencyMessage(changeState.error, "Couldn't create that provider profile.")
             }
           />
-          {changeState.refusalKind === 'initial-key-mismatch' && reviewedHeadInfo ? (
-            <p className="text-xs text-fg-muted">{reviewedHeadInfo.summary}</p>
+          {(isKeyReplayRefusal || changeState.refusalKind !== 'conflict') && reviewedHeadInfo ? (
+            <p className="text-xs text-fg-muted">
+              Current state reviewed. {reviewedHeadInfo.summary}
+            </p>
           ) : null}
           {changeState.reviewedCurrentError ? (
             <InlineAlert message={changeState.reviewedCurrentError} />
@@ -2586,10 +2623,6 @@ function ProviderProfileForm({
             </div>
           ) : null}
         </div>
-      ) : isRefused ? (
-        <InlineAlert
-          message={dependencyMessage(changeState.error, "Couldn't create that provider profile.")}
-        />
       ) : localError ? (
         <InlineAlert
           message={
@@ -2599,7 +2632,7 @@ function ProviderProfileForm({
           }
         />
       ) : null}
-      {changeState.phase === 'committed' ? (
+      {changeState.phase === 'committed' && !id.trim() ? (
         <>
           <p role="status" className="text-xs text-fg-muted">
             Provider saved{committedRevision ? ` · revision ${committedRevision}` : ''}.

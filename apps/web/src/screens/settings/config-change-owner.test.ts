@@ -303,6 +303,30 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
       expectedPhase: 'refused',
     },
     {
+      name: 'refused (denied) + REVIEW before reading current state -> stays refused',
+      from: {
+        phase: 'refused',
+        change: SAMPLE_FROZEN,
+        refusalKind: 'denied',
+        error: new ApiCallError(403, 'denied'),
+        message: 'denied',
+      },
+      event: { type: 'REVIEW', change: SAMPLE_FROZEN, draftFingerprint: 'v2' },
+      expectedPhase: 'refused',
+    },
+    {
+      name: 'refused (denied) + ACCEPT_REVIEWED_STATE before reading current state -> stays refused',
+      from: {
+        phase: 'refused',
+        change: SAMPLE_FROZEN,
+        refusalKind: 'denied',
+        error: new ApiCallError(403, 'denied'),
+        message: 'denied',
+      },
+      event: { type: 'ACCEPT_REVIEWED_STATE' },
+      expectedPhase: 'refused',
+    },
+    {
       name: 'refused (conflict, reviewed) + ACCEPT_REVIEWED_STATE -> editing',
       from: {
         phase: 'refused',
@@ -379,6 +403,93 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       expect(reviewed.reviewedCurrentSources?.[0]?.currentRevisionId).toBe(REV_2);
     }
     expect(store.acceptReviewedState('edit:runtime').phase).toBe('editing');
+
+    // Every server refusal (including 403 denied on a bundle) requires current-state review
+    // before a new change can start, so a head change during denial is never bypassed.
+    const providerKey = serverConfigKey('provider', 'denied-p');
+    const gatewayKey = serverConfigKey('gateway');
+    const bundleApply = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(403, 'Forbidden'))
+      .mockResolvedValueOnce({
+        dryRun: false,
+        scopeKind: 'server',
+        ownerId: 'server',
+        missingBindings: [],
+        results: [
+          {
+            key: providerKey,
+            revisionId: REV_3,
+            documentDigest: REV_3,
+            horizons: [],
+            warnings: [],
+          },
+          {
+            key: gatewayKey,
+            revisionId: REV_3,
+            documentDigest: REV_3,
+            horizons: [],
+            warnings: [],
+          },
+        ],
+      });
+    const bundleRead = vi
+      .fn()
+      .mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
+        key.kind === 'gateway'
+          ? makeRead(gatewayKey, REV_3, { schemaVersion: 1, logicalModels: [] })
+          : makeRead(providerKey, null, null)
+      );
+    const bundleClient = makeMockClient({
+      'config.bundle-apply': bundleApply,
+      'config.read': bundleRead,
+    });
+    const bundleInput = {
+      kind: 'config-write' as const,
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      targetGeneration: GEN_1,
+      entries: [
+        {
+          key: providerKey,
+          expectedRevisionId: null,
+          remove: false,
+          text: '{"schemaVersion":2,"id":"denied-p"}\n',
+          source: configSourceFromRead(makeRead(providerKey, null, null)),
+        },
+        {
+          key: gatewayKey,
+          expectedRevisionId: REV_1,
+          remove: false,
+          text: '{"schemaVersion":1,"logicalModels":[]}\n',
+          source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
+        },
+      ],
+      reason: 'Create denied bundle',
+      requiresInitialKey: false,
+      label: 'Create provider denied-p',
+      noticeScope: 'gateway' as const,
+    };
+    const denied = await store.reviewAndSend(
+      'provider:create',
+      bundleClient,
+      bundleInput,
+      'denied-v1'
+    );
+    expect(denied.phase).toBe('refused');
+    if (denied.phase === 'refused') expect(denied.refusalKind).toBe('denied');
+    // Immediate resubmission after 403 is blocked until current state is reviewed.
+    expect(store.review('provider:create', bundleInput, 'denied-v2').phase).toBe('refused');
+    expect(store.acceptReviewedState('provider:create').phase).toBe('refused');
+    const reviewedAfterDeny = await store.reviewCurrentStateForRefusal(
+      'provider:create',
+      bundleClient
+    );
+    expect(reviewedAfterDeny.phase).toBe('refused');
+    if (reviewedAfterDeny.phase === 'refused') {
+      expect(reviewedAfterDeny.reviewedCurrentSources?.[1]?.currentRevisionId).toBe(REV_3);
+    }
+    expect(store.review('provider:create', bundleInput, 'denied-v2').phase).toBe('reviewed');
   });
 
   it('Sequence 2 & 3: send, reply lost, read still shows old revision -> still unknown; repeat sends exact same requestId and replays original commit', async () => {
@@ -590,10 +701,67 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     expect(refused.phase).toBe('refused');
     if (refused.phase === 'refused') {
       expect(refused.refusalKind).toBe('initial-key-mismatch');
+      expect(refused.message).toMatch(/different API key/i);
       expect(refused.message).toMatch(/may already exist with the first key/i);
       expect(refused.reviewedCurrentSources?.[0]?.currentRevisionId).toBe(REV_2);
     }
     expect(apply.mock.calls[1]?.[0]?.requestId).toBe(apply.mock.calls[0]?.[0]?.requestId);
+
+    // Repeating when Vault cannot verify the key (409 recovery_required) distinguishes unavailable
+    // verification from a proven key mismatch and still shows current state.
+    const unverifiableStore = new SettingsChangeStore();
+    const unverifiableApply = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(
+        new ApiCallError(409, 'Original key creation cannot be verified.', {
+          code: 'recovery_required',
+        })
+      );
+    const unverifiableRead = vi
+      .fn()
+      .mockResolvedValueOnce(makeRead(providerKey, REV_2, { schemaVersion: 2, id: 'openrouter' }));
+    const unverifiableClient = makeMockClient({
+      'config.apply': unverifiableApply,
+      'config.read': unverifiableRead,
+    });
+    await unverifiableStore.reviewAndSend(
+      'provider:create',
+      unverifiableClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: providerKey,
+            expectedRevisionId: null,
+            remove: false,
+            text: `{"schemaVersion":2,"id":"openrouter","credentialSource":{"kind":"vault-key","secretRef":"${SECRET_REF}"}}\n`,
+            source: configSourceFromRead(makeRead(providerKey, null, null)),
+          },
+        ],
+        reason: 'Create openrouter',
+        requiresInitialKey: true,
+        label: 'Create provider openrouter',
+        noticeScope: 'gateway',
+      },
+      'openrouter-v2',
+      { initialProviderApiKey: TEST_KEY }
+    );
+    const unverifiable = await unverifiableStore.repeatUnknown(
+      'provider:create',
+      unverifiableClient,
+      { initialProviderApiKey: TEST_KEY }
+    );
+    expect(unverifiable.phase).toBe('refused');
+    if (unverifiable.phase === 'refused') {
+      expect(unverifiable.refusalKind).toBe('initial-key-unverifiable');
+      expect(unverifiable.message).toMatch(/could not verify/i);
+      expect(unverifiable.message).not.toMatch(/different API key/i);
+      expect(unverifiable.reviewedCurrentSources?.[0]?.currentRevisionId).toBe(REV_2);
+    }
   });
 
   it('Sequence 8 & Consensus #7: removal records failed/unknown erasure above list; repeated removal after lost reply records unconfirmed key deletion even if card unmounted', async () => {
@@ -624,7 +792,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       .mockResolvedValueOnce(makeRead(providerKey, REV_2, null, { removed: true }));
     const client = makeMockClient({ 'config.apply': apply, 'config.read': read });
 
-    store.mount('provider:remove:demo');
     const unknown = await store.reviewAndSend(
       'provider:remove:demo',
       client,
@@ -653,9 +820,10 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     );
     expect(unknown.phase).toBe('unknown');
 
-    // Card unmounts on diagnostics refresh: unknown removal stays alive and surfaces above list.
-    store.unmount('provider:remove:demo');
-    expect(store.getUnmountedUnknownChanges('gateway')).toHaveLength(1);
+    // Unknown removal is always exposed above the list regardless of whether any card is mounted.
+    expect(store.getUnknownChanges('gateway')).toHaveLength(1);
+    store.dispatch('provider:remove:demo', { type: 'UNMOUNT' });
+    expect(store.getUnknownChanges('gateway')).toHaveLength(1);
 
     const committed = await store.repeatUnknown('provider:remove:demo', client);
     expect(committed.phase).toBe('committed');
@@ -869,6 +1037,7 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       { apiKey: TEST_KEY }
     );
     expect(keyUnknown.phase).toBe('unknown');
+    expect(store.getUnknownChanges('gateway')).toHaveLength(1);
     expect(JSON.stringify(store.getState('provider:key-set:openai'))).not.toContain(TEST_KEY);
     // Cannot repeat because vault.provider-api-key-set has no requestId.
     expect((await store.repeatUnknown('provider:key-set:openai', client)).phase).toBe('unknown');

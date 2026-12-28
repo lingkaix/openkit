@@ -365,6 +365,27 @@ export function ConfigurationScreen() {
         </Link>
       </div>
 
+      <SettingsChangeNotices
+        client={client}
+        scope="configuration"
+        onCommitted={(committed) => {
+          void queryClient.invalidateQueries({
+            queryKey: ['settings', 'configuration', 'entities'],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ['settings', 'configuration', 'connector-worker-check'],
+          });
+          if (committed.change.kind === 'config-write') {
+            for (const entry of committed.change.entries) {
+              void queryClient.invalidateQueries({
+                queryKey: ['settings', 'configuration', 'entity', configKeyId(entry.key)],
+                exact: true,
+              });
+            }
+          }
+        }}
+      />
+
       {settingsQuery.isLoading ? (
         <Skeleton lines={6} />
       ) : settingsQuery.isError && adminDenied ? (
@@ -391,7 +412,6 @@ export function ConfigurationScreen() {
         />
       ) : (
         <div className="flex min-w-0 flex-col gap-3">
-          <SettingsChangeNotices client={client} scope="configuration" />
           {unavailableWorkspaces.length > 0 ? (
             <InlineAlert
               variant="notice"

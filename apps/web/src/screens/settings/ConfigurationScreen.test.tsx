@@ -995,6 +995,10 @@ describe('Configuration settings', () => {
       });
       fireEvent.change(editor, { target: { value: original } });
       if (outcome === 'unknown') {
+        const deferredRepeat = deferred<Awaited<ReturnType<typeof apply>>>();
+        apply
+          .mockReturnValueOnce(deferredRepeat.promise)
+          .mockResolvedValueOnce(applyResponse(PROVIDER_KEY, REV_2));
         await act(async () => pending.reject(new Error('connection lost')));
         expect(
           await screen.findByRole('button', { name: 'Try the same change again' })
@@ -1004,6 +1008,39 @@ describe('Configuration settings', () => {
         expect(screen.getByRole('textbox', source)).toHaveValue(original);
         expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
         expect(apply).toHaveBeenCalledTimes(1);
+
+        // Start a deferred repeat of Server runtime (A), switch to Provider · openai (B), edit B,
+        // and resolve A's late repeat: B's draft, key, and base remain untouched.
+        await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+        expect(apply.mock.calls[1]?.[0]?.requestId).toBe(apply.mock.calls[0]?.[0]?.requestId);
+        expect(apply.mock.calls[1]?.[0]?.text).toBe(submitted);
+
+        vi.spyOn(window, 'confirm').mockClear().mockReturnValueOnce(true);
+        await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+        const providerEditor = await screen.findByRole('textbox', {
+          name: 'Provider · openai source',
+        });
+        const providerEdit = JSON.stringify({ ...DEFAULT_PROVIDER_DOC, displayName: 'Edited B' });
+        fireEvent.change(providerEditor, { target: { value: providerEdit } });
+
+        await act(async () =>
+          deferredRepeat.resolve({ ...applyResponse(SERVER_KEY, REV_ACK), replayed: true })
+        );
+        expect(
+          await screen.findByText(new RegExp(`Server runtime saved.*${REV_ACK}`))
+        ).toBeVisible();
+        expect(screen.getByRole('textbox', { name: 'Provider · openai source' })).toHaveValue(
+          providerEdit
+        );
+
+        await user.click(screen.getByRole('button', { name: 'Save settings' }));
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(3));
+        expect(apply.mock.calls[2]?.[0]).toMatchObject({
+          key: PROVIDER_KEY,
+          expectedRevisionId: REV_PROVIDER_1,
+          text: providerEdit,
+        });
         return;
       }
 

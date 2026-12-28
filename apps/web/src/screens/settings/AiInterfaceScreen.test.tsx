@@ -81,10 +81,10 @@ function configApplyResult(
     decisionId: 'dec_2',
     auditEventId: 'aud_2',
     publishedAt: TIMESTAMP,
-    horizons: extra?.horizons ?? [
-      { fieldPath: 'logicalModels', horizon: 'turn-admission' as const },
-    ],
-    warnings: extra?.warnings ?? [],
+    horizons: extra?.horizons
+      ? [...extra.horizons]
+      : [{ fieldPath: 'logicalModels', horizon: 'turn-admission' as const }],
+    warnings: extra?.warnings ? [...extra.warnings] : [],
     replayed: extra?.replayed ?? false,
     ...(extra?.externalErasure ? { externalErasure: extra.externalErasure } : {}),
   };
@@ -1395,15 +1395,36 @@ describe('Gateway deployment-admin workflow', () => {
 
   it('allocates one canonical Vault reference, clears initialProviderApiKey immediately while pending, freezes inputs, and classifies dropped replies as unconfirmed', async () => {
     const user = userEvent.setup();
-    const client = makeClient();
+    let failDiagnostics = false;
+    const diagnostics = vi
+      .fn()
+      .mockImplementation(async () =>
+        failDiagnostics
+          ? Promise.reject(new ApiCallError(403, 'Diagnostics refresh denied'))
+          : GATEWAY_DIAGNOSTICS
+      );
+    const client = makeClient({ operations: { 'diagnostics.app': diagnostics } });
     let rejectFirst!: (error: unknown) => void;
     const firstPending = new Promise<never>((_resolve, reject) => {
       rejectFirst = reject;
     });
+    const openrouterKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'openrouter',
+    };
+    const secondKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'second-profile',
+    };
     vi.mocked(client.operations['config.apply'])
       .mockReturnValueOnce(firstPending)
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
-      .mockRejectedValueOnce(new ApiCallError(400, 'Fixture retry failed.'));
+      .mockResolvedValueOnce(configApplyResult(openrouterKey, REV_2, { replayed: true }))
+      .mockResolvedValueOnce(configApplyResult(secondKey, REV_2));
     const { queryClient } = renderScreen(client);
 
     const idInput = await screen.findByLabelText('Provider id');
@@ -1463,7 +1484,12 @@ describe('Gateway deployment-admin workflow', () => {
     );
     expect(firstDoc.defaultModel).toBe('openai/gpt-5.1');
 
-    // Dropped reply enters Unknown with same-request repeat (asking for the key again) and Leave unresolved.
+    // After any server refusal (including 400), current state must be reviewed before resubmitting.
+    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Review current state' }));
+    expect(await screen.findByText(/Current state reviewed/i)).toBeVisible();
+
+    // Dropped reply enters Unknown in the owner's above-list notice with its own separate key field.
     await user.type(initialKeyInput, API_KEY);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
@@ -1472,7 +1498,7 @@ describe('Gateway deployment-admin workflow', () => {
     await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(2));
     expect(
       await screen.findByText(
-        /Could not confirm whether the provider profile was saved\. Re-enter the same API key to try the same change again/i
+        /Outcome unknown: Create provider openrouter\. Re-enter the same API key for openrouter/i
       )
     ).toBeVisible();
     expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeDisabled();
@@ -1482,30 +1508,57 @@ describe('Gateway deployment-admin workflow', () => {
       created!.text
     );
 
-    // Editing a label does NOT clear Unknown or unlock a new Create.
-    await user.type(nameInput, ' ');
-    await user.type(nameInput, '{backspace}');
-    expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeVisible();
+    // Even if diagnostics refresh fails with 403 (so ProviderProfileForm returns null), the
+    // owner's above-list unknown entry stays visible above the page content.
+    failDiagnostics = true;
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(screen.queryByLabelText('Provider id')).not.toBeInTheDocument());
+    expect(screen.getByLabelText('API key for openrouter')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeDisabled();
+    failDiagnostics = false;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    const idAfterRefresh = await screen.findByLabelText('Provider id');
+    const nameAfterRefresh = screen.getByLabelText('Provider display name');
+    const formKeyAfterRefresh = screen.getByLabelText('Initial API key');
+
+    // Changing the form to provider B and typing a key for B never enables openrouter's repeat
+    // and never sends B's key to frozen openrouter.
+    await user.clear(idAfterRefresh);
+    await user.type(idAfterRefresh, 'second-profile');
+    await user.clear(nameAfterRefresh);
+    await user.type(nameAfterRefresh, 'Second Provider');
+    const otherKey = ['other', 'provider', 'key', 'value'].join('-');
+    await user.type(formKeyAfterRefresh, otherKey);
+    expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
 
-    // Leaving Unknown posts a persistent notice above the list and unlocks starting a new change.
-    await user.click(screen.getByRole('button', { name: 'Leave unresolved' }));
-    expect(
-      await screen.findByText(
-        /Earlier change \(Create provider openrouter\) was left with an unknown outcome/i
-      )
-    ).toBeVisible();
-    await user.clear(idInput);
-    await user.type(idInput, 'second-profile');
-    await user.type(initialKeyInput, API_KEY);
+    // Repeating frozen openrouter via its own separate key field commits openrouter without
+    // clearing or modifying the form's second-profile draft.
+    const repeatKeyField = screen.getByLabelText('API key for openrouter');
+    await user.type(repeatKeyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
+    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(3));
+    const replayedCall = vi.mocked(client.operations['config.apply']).mock.calls[2]![0];
+    expect(replayedCall.requestId).toBe(
+      vi.mocked(client.operations['config.apply']).mock.calls[1]![0].requestId
+    );
+    expect(replayedCall.key.instanceId).toBe('openrouter');
+    expect(replayedCall.text).toBe(created!.text);
+    expect(replayedCall.initialProviderApiKey).toBe(API_KEY);
+    expect(await screen.findByText(/Create provider openrouter saved/i)).toBeVisible();
+    expect(idAfterRefresh).toHaveValue('second-profile');
+    expect(nameAfterRefresh).toHaveValue('Second Provider');
+    expect(formKeyAfterRefresh).toHaveValue(otherKey);
+
+    // Submitting second-profile now creates it with a fresh Vault reference.
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
     );
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(3));
-    const secondProfile = vi.mocked(client.operations['config.apply']).mock.calls[2]![0];
+    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(4));
+    const secondProfile = vi.mocked(client.operations['config.apply']).mock.calls[3]![0];
     expect(secondProfile.key.instanceId).toBe('second-profile');
-    expect(secondProfile.initialProviderApiKey).toBe(API_KEY);
+    expect(secondProfile.initialProviderApiKey).toBe(otherKey);
     expect(JSON.parse(secondProfile.text!).credentialSource.secretRef).not.toBe(
       firstDoc.credentialSource.secretRef
     );
@@ -1838,22 +1891,26 @@ describe('Gateway deployment-admin workflow', () => {
       )
     ).not.toContain(API_KEY);
 
-    // Transport drop classifies outcome as unknown and requires Reload provider before another save.
+    // Transport drop classifies outcome as unknown in the above-list notice with NO repeat button
+    // (vault.provider-api-key-set has no request ID) and requires Reload provider before another save.
     await act(async () => {
       rejectPending(new TypeError('Failed to fetch'));
     });
     expect(
       await screen.findByText(
-        /Could not confirm whether the API key was saved\. Key replacement cannot be settled by repeat/i
+        /Could not confirm whether the API key was saved \(API key for Demo provider\)\. Key replacement has no request ID and cannot be settled by repeat/i
       )
     ).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: 'Try the same change again' })
+    ).not.toBeInTheDocument();
     expect(screen.queryByText(/API-key replacement failed/i)).not.toBeInTheDocument();
     expect(keyField).toBeDisabled();
     reloadedAfterUncertain = true;
     await user.click(screen.getByRole('button', { name: 'Reload provider' }));
     expect(
       await screen.findByText(
-        /Reloaded API key binding: version 2 \(vault:\/\/vault_019f0000-0000-7000-8000-000000000001\) \(was version 1 .* before submission\)\. Key replacement has no request ID and cannot confirm which writer succeeded/i
+        /Reloaded API key binding \(API key for Demo provider\): version 2 \(vault:\/\/vault_019f0000-0000-7000-8000-000000000001\) \(was version 1 .* before submission\)\. Key replacement has no request ID and cannot confirm which writer succeeded/i
       )
     ).toBeVisible();
     await waitFor(() => expect(keyField).toBeEnabled());
@@ -2853,7 +2910,7 @@ describe('Unified Gateway acceptance', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('reports completed setup steps after profile failure, keeps reviewed base on retry, and settles dropped replies by repeating the exact same request', async () => {
+  it('reports completed setup steps after profile failure, requires review on refusal, and stops login when replay observes a later removal head', async () => {
     const user = userEvent.setup();
     const providerKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -2862,12 +2919,13 @@ describe('Unified Gateway acceptance', () => {
       instanceId: 'codex-new',
     };
     const removedRev = `sha256:${'9'.repeat(64)}`;
-    let providerHeadMode: 'absent' | 'removed' | 'committed' = 'absent';
+    const removedAfterCommitRev = `sha256:${'c'.repeat(64)}`;
+    let providerHeadMode: 'absent' | 'removed' | 'removed-after-commit' = 'absent';
     const apply = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(403, 'private-canary'))
       .mockImplementationOnce(async () => {
-        providerHeadMode = 'committed';
+        providerHeadMode = 'removed-after-commit';
         throw new TypeError('Failed to fetch');
       })
       .mockResolvedValueOnce(configApplyResult(providerKey, REV_2, { replayed: true }));
@@ -2877,40 +2935,25 @@ describe('Unified Gateway acceptance', () => {
         'config.read': withGateway(async (key) => {
           if (key.kind === 'provider' && key.instanceId === 'codex-new') {
             if (providerHeadMode === 'absent') return configRead(key, null, null);
-            if (providerHeadMode === 'removed') {
-              return {
-                ...configRead(key, removedRev, null),
-                selectedRevision: {
-                  key,
-                  revisionId: removedRev,
-                  predecessorId: null,
-                  documentDigest: removedRev,
-                  documentVersion: 2,
-                  schemaVersion: 2,
-                  origin: 'publication' as const,
-                  removed: true,
-                  publishedAt: TIMESTAMP,
-                  decisionId: 'dec_rm',
-                  auditEventId: 'aud_rm',
-                  reason: 'removed',
-                },
-                document: null,
-              };
-            }
-            return configRead(key, REV_2, {
-              schemaVersion: 2,
-              id: 'codex-new',
-              displayName: 'codex-new',
-              kind: 'oauth',
-              vendor: 'openai_codex',
-              models: ['gpt-5'],
-              defaultModel: 'gpt-5',
-              credentialSource: {
-                kind: 'subscription',
-                subscriptionProviderId: 'openai-codex',
-                accountSlotId: 'secondary',
+            const activeRev = providerHeadMode === 'removed' ? removedRev : removedAfterCommitRev;
+            return {
+              ...configRead(key, activeRev, null),
+              selectedRevision: {
+                key,
+                revisionId: activeRev,
+                predecessorId: providerHeadMode === 'removed' ? null : REV_2,
+                documentDigest: activeRev,
+                documentVersion: 2,
+                schemaVersion: 2,
+                origin: 'publication' as const,
+                removed: true,
+                publishedAt: TIMESTAMP,
+                decisionId: 'dec_rm',
+                auditEventId: 'aud_rm',
+                reason: 'removed',
               },
-            });
+              document: null,
+            };
           }
           return defaultProviderRead(key);
         }),
@@ -2928,29 +2971,48 @@ describe('Unified Gateway acceptance', () => {
     expect(await screen.findByText(/Profile creation: Access denied/)).toBeInTheDocument();
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
 
-    // Even if another admin creates and removes codex-new before retry, Retry keeps the original
-    // reviewed base (expectedRevisionId: null) instead of silently adopting the new removal head.
-    providerHeadMode = 'removed';
-    await user.click(screen.getByRole('button', { name: 'Retry profile creation' }));
-    expect(
-      await screen.findByText(/Profile creation: outcome unknown\. Try the same change again/i)
-    ).toBeInTheDocument();
-    expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBeNull();
+    // Every refusal (including 403) requires reviewing the current state before retrying.
     expect(
       screen.queryByRole('button', { name: 'Retry profile creation' })
     ).not.toBeInTheDocument();
+    providerHeadMode = 'removed';
+    await user.click(screen.getByRole('button', { name: 'Review current state' }));
+    expect(
+      await screen.findByText(
+        new RegExp(`Provider "codex-new" was previously removed at revision ${removedRev}`)
+      )
+    ).toBeVisible();
+    await user.click(
+      screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
+    );
+    expect(
+      await screen.findByText(
+        /Outcome unknown: Create subscription provider codex-new\. Try the same change again/i
+      )
+    ).toBeVisible();
+    expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(removedRev);
     expect(idField).toHaveValue('codex-new');
     expect(slotField).toHaveValue('secondary');
     expect(modelsField).toHaveValue('gpt-5');
 
-    // Repeating sends the exact same requestId and text, receives replayed commit, and resumes login.
+    // Repeating sends the exact same requestId and text, receives replayed commit REV_2, observes
+    // that another admin later removed codex-new at removedAfterCommitRev, shows both revisions,
+    // and stops automatic login instead of inviting login for the deleted profile.
     await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
-    await waitFor(() =>
-      expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1)
-    );
+    expect(
+      await screen.findByText(
+        new RegExp(
+          `Profile creation committed at revision ${REV_2}, and provider "codex-new" has since been removed \\(current revision ${removedAfterCommitRev}\\)\\. Automatic login stopped\\.`
+        )
+      )
+    ).toBeVisible();
     expect(apply).toHaveBeenCalledTimes(3);
     expect(apply.mock.calls[2]?.[0]?.requestId).toBe(apply.mock.calls[1]?.[0]?.requestId);
     expect(apply.mock.calls[2]?.[0]?.text).toBe(apply.mock.calls[1]?.[0]?.text);
+    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole('button', { name: /Continue to device login/i })
+    ).not.toBeInTheDocument();
     expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).not.toContain('private-canary');
   });
@@ -4647,7 +4709,7 @@ describe('Round 2 Gateway dependency recovery', () => {
       expect(within(guided).queryByText('Device login: completed')).not.toBeInTheDocument();
       expect(within(guided).queryByText('Fresh')).not.toBeInTheDocument();
       expect(within(guided).queryByText('Retained')).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Review current state' })).toBeDisabled();
       getDiagnostics.mockResolvedValue(GATEWAY_DIAGNOSTICS);
       listAccounts.mockImplementation(
         ({ subscriptionProviderId: provider }: { subscriptionProviderId: string }) =>
@@ -4661,12 +4723,20 @@ describe('Round 2 Gateway dependency recovery', () => {
           : screen.getByRole('button', { name: 'Retry' })
       );
       await waitFor(() =>
-        expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeEnabled()
+        expect(screen.getByRole('button', { name: 'Review current state' })).toBeEnabled()
+      );
+      await user.click(screen.getByRole('button', { name: 'Review current state' }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
+        ).toBeEnabled()
       );
       apply.mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
         configApplyResult(key, REV_2)
       );
-      await user.click(screen.getByRole('button', { name: 'Retry profile creation' }));
+      await user.click(
+        screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
+      );
       expect(await screen.findByText('Profile creation: completed')).toBeInTheDocument();
       expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
       expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);

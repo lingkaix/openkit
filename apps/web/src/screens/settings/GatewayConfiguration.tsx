@@ -37,6 +37,7 @@ import {
   type ConfigApplyResult,
   type ConfigProviderKeyBinding,
   type ConfigSource,
+  configKeyId,
   formatConfigDocument,
   formatProviderKeyBinding,
   isConfigUnknownOutcome,
@@ -483,7 +484,7 @@ export function ProfileRemoval({
       ) : isUnknown ? (
         <InlineAlert
           variant="notice"
-          message="Core could not confirm provider removal. Try the same change again, or leave it unresolved."
+          message="Core could not confirm provider removal. Use the pending change notice above to try the same change again or leave it unresolved."
         />
       ) : changeState.phase === 'refused' && changeState.refusalKind !== 'denied' ? (
         <InlineAlert message={removalFailure(changeState.error)} />
@@ -491,50 +492,15 @@ export function ProfileRemoval({
         <InlineAlert message={removalFailure(readError)} />
       ) : null}
       <div className="flex flex-wrap gap-2">
-        {isUnknown ? (
-          <>
-            <Button
-              variant="secondary"
-              size="sm"
-              isDisabled={disconnected || busy}
-              onPress={() =>
-                void store.repeatUnknown(changeId, client, {
-                  onCommitted: () => onChanged(),
-                  onRefused: (refusedState) => {
-                    if (refusedState.refusalKind === 'denied') {
-                      feedback?.setRefusal(
-                        profile.id,
-                        'The Provider was not removed. Access denied.'
-                      );
-                    }
-                  },
-                })
-              }
-            >
-              Try the same change again
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              isDisabled={busy}
-              onPress={() => {
-                store.leaveUnknown(changeId);
-              }}
-            >
-              Leave unresolved
-            </Button>
-          </>
-        ) : (
-          <Button
-            variant="negative"
-            fillStyle="outline"
-            size="sm"
-            isDisabled={disconnected || busy}
-            onPress={() => void requestRemoval()}
-          >
-            Remove Provider
-          </Button>
-        )}
+        <Button
+          variant="negative"
+          fillStyle="outline"
+          size="sm"
+          isDisabled={disconnected || busy || isUnknown}
+          onPress={() => void requestRemoval()}
+        >
+          Remove Provider
+        </Button>
       </div>
     </div>
   );
@@ -596,30 +562,24 @@ export function KeyProviderCard({
   const isSending = changeState.phase === 'sending';
   const isUnknown = changeState.phase === 'unknown';
   const reloadedUnknown = isUnknown && changeState.reloadedBinding !== undefined;
-  const conflictNeedsReload =
-    changeState.phase === 'refused' && changeState.refusalKind === 'conflict';
+  const isRefused = changeState.phase === 'refused';
+  const referenceRemoved = isRefused && changeState.refusalKind === 'reference-removed';
+  const conflictNeedsReload = isRefused && changeState.refusalKind === 'conflict';
+  const refusedNeedsReview =
+    isRefused && !referenceRemoved && changeState.reviewedCurrentSources === undefined;
   const bindingChanged =
     conflictNeedsReload &&
     changeState.error instanceof ApiCallError &&
     changeState.error.code === 'provider_api_key_reference_changed';
-  const referenceRemoved =
-    changeState.phase === 'refused' && changeState.refusalKind === 'reference-removed';
-  const priorBinding =
-    isUnknown && changeState.change.kind === 'provider-key-set'
-      ? changeState.change.priorBinding
-      : undefined;
-  const reloadedBindingText = reloadedUnknown
-    ? `Reloaded API key binding: ${
-        changeState.reloadedBinding
-          ? formatProviderKeyBinding(changeState.reloadedBinding)
-          : 'unavailable'
-      }${
-        priorBinding ? ` (was ${formatProviderKeyBinding(priorBinding)} before submission)` : ''
-      }. Key replacement has no request ID and cannot confirm which writer succeeded; you may store the key again.`
-    : null;
+
+  useEffect(() => {
+    if (reloadedUnknown) {
+      setDraft(null);
+    }
+  }, [reloadedUnknown]);
 
   async function submitKeyReplacement() {
-    if (isSending) return;
+    if (isSending || refusedNeedsReview) return;
     const submittedKey = key;
     if (!submittedKey.trim()) return;
     const target = draft ?? current;
@@ -661,23 +621,15 @@ export function KeyProviderCard({
   }
 
   async function reloadProvider() {
-    if (isUnknown) {
-      await store.observeUnknownRead(changeId, client);
-      await sourceQuery.refetch();
-      setDraft(null);
-      onChanged();
-      return;
+    if (!refusedNeedsReview) return;
+    const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
+    const result = await sourceQuery.refetch();
+    if (result.isError) return;
+    if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
+      store.acceptReviewedState(changeId);
     }
-    if (conflictNeedsReload) {
-      const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
-      const result = await sourceQuery.refetch();
-      if (result.isError) return;
-      if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
-        store.acceptReviewedState(changeId);
-      }
-      setDraft(null);
-      onChanged();
-    }
+    setDraft(null);
+    onChanged();
   }
 
   return (
@@ -717,20 +669,13 @@ export function KeyProviderCard({
                 referenceRemoved
               }
             />
-            {isUnknown && !reloadedUnknown ? (
-              <InlineAlert
-                variant="notice"
-                message="Could not confirm whether the API key was saved. Key replacement cannot be settled by repeat; reload the provider to inspect the key version before trying again."
-              />
-            ) : reloadedBindingText ? (
-              <InlineAlert variant="notice" message={reloadedBindingText} />
-            ) : bindingChanged ? (
+            {bindingChanged ? (
               <InlineAlert message={changeState.message} />
             ) : referenceRemoved ? (
               <InlineAlert
                 message={`The API-key Vault reference for provider ${profile.id} was removed and cannot be reused. Remove this provider and create a new provider with an API key.`}
               />
-            ) : changeState.phase === 'refused' && changeState.refusalKind !== 'denied' ? (
+            ) : isRefused && changeState.refusalKind !== 'denied' ? (
               <InlineAlert message={failureMessage(changeState.error, 'API-key replacement')} />
             ) : null}
             {changeState.phase === 'committed' ? (
@@ -739,23 +684,31 @@ export function KeyProviderCard({
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">
-              {conflictNeedsReload || (isUnknown && !reloadedUnknown) ? (
+              {refusedNeedsReview ? (
                 <Button
                   size="sm"
+                  variant="secondary"
                   isDisabled={disconnected || sourceQuery.isFetching}
                   onPress={() => void reloadProvider()}
                 >
                   Reload provider
                 </Button>
-              ) : referenceRemoved ? null : (
+              ) : null}
+              {!referenceRemoved && !conflictNeedsReload ? (
                 <Button
                   size="sm"
-                  isDisabled={disconnected || isSending || !key.trim()}
+                  isDisabled={
+                    disconnected ||
+                    isSending ||
+                    (isUnknown && !reloadedUnknown) ||
+                    refusedNeedsReview ||
+                    !key.trim()
+                  }
                   onPress={() => void submitKeyReplacement()}
                 >
                   Save or Replace API key
                 </Button>
-              )}
+              ) : null}
             </div>
           </>
         ) : null}
@@ -894,7 +847,7 @@ export function GuidedSubscriptionSetup({
           } else if (result.phase === 'refused') {
             throw result.error;
           } else if (result.phase === 'unknown') {
-            throw new Error('Could not confirm whether profile creation completed.');
+            return;
           } else {
             return;
           }
@@ -928,21 +881,41 @@ export function GuidedSubscriptionSetup({
     },
   });
 
-  async function repeatUnknownProfileStep() {
-    if (!request || !profileChangeId || profileChangeState.phase !== 'unknown') return;
-    const result = await profileStore.repeatUnknown(profileChangeId, client);
-    if (result.phase === 'committed' && result.applied) {
-      setProfile(result.applied);
-      nextStep.current = 2;
-      setCompleted(2);
-      setFailedStep(null);
-      setup.reset();
-      onChanged();
-      setup.mutate(request);
+  // React when a pending Step 1 profile repeat commits from SettingsChangeNotices above the list.
+  // If the current provider moved on since commit (e.g. removed by another admin), stop automatic
+  // continuation and require explicit human review before any login step.
+  const mutateSetup = setup.mutate;
+  const resetSetup = setup.reset;
+  useEffect(() => {
+    if (
+      failedStep !== 1 ||
+      !request ||
+      setup.isPending ||
+      profileChangeState.phase !== 'committed' ||
+      !profileChangeState.applied
+    ) {
+      return;
     }
-  }
+    setProfile(profileChangeState.applied);
+    nextStep.current = 2;
+    setCompleted(2);
+    setFailedStep(null);
+    resetSetup();
+    onChanged();
+    if (!profileChangeState.movedOnSinceCommit) {
+      mutateSetup(request);
+    }
+  }, [
+    failedStep,
+    mutateSetup,
+    onChanged,
+    profileChangeState,
+    request,
+    resetSetup,
+    setup.isPending,
+  ]);
 
-  async function reviewProfileConflict() {
+  async function reviewProfileRefusal() {
     if (reviewingConflict || !profileChangeId || profileChangeState.phase !== 'refused') return;
     setReviewingConflict(true);
     try {
@@ -952,16 +925,24 @@ export function GuidedSubscriptionSetup({
     }
   }
 
-  const profileSending = profileChangeState.phase === 'sending';
   const profileUnknown = failedStep === 1 && profileChangeState.phase === 'unknown';
-  const profileConflict =
-    failedStep === 1 &&
-    profileChangeState.phase === 'refused' &&
-    profileChangeState.refusalKind === 'conflict';
-  const reviewedConflictSource =
-    profileConflict && profileChangeState.reviewedCurrentSources
+  const profileRefused = failedStep === 1 && profileChangeState.phase === 'refused';
+  const reviewedRefusalSource =
+    profileRefused && profileChangeState.reviewedCurrentSources
       ? profileChangeState.reviewedCurrentSources[0]
       : undefined;
+  const profileMovedOn =
+    profileChangeState.phase === 'committed' && profileChangeState.movedOnSinceCommit
+      ? {
+          committedRevisionId:
+            profileChangeState.applied?.revisionId ??
+            (request
+              ? profileChangeState.revisionIds[configKeyId(serverConfigKey('provider', request.id))]
+              : null) ??
+            'unknown',
+          currentSource: profileChangeState.currentSources?.[0],
+        }
+      : null;
   const loginObservation = useObservedQuery(
     {
       queryKey: loginStatusKey,
@@ -1046,28 +1027,57 @@ export function GuidedSubscriptionSetup({
                   ? index === 0 && request.existing
                     ? 'retained slot selected'
                     : 'completed'
-                  : failedStep === index && setup.isError
-                    ? index === 1 && profileUnknown
-                      ? 'outcome unknown. Try the same change again or leave it unresolved.'
-                      : failureMessage(setup.error, name.toLowerCase())
-                    : failedStep === index
-                      ? 'pending'
-                      : 'not started'}
+                  : failedStep === index && index === 1 && profileUnknown
+                    ? 'outcome unknown — use the pending change notice above to try the same change again or leave it unresolved.'
+                    : failedStep === index && setup.isError
+                      ? failureMessage(setup.error, name.toLowerCase())
+                      : failedStep === index
+                        ? 'pending'
+                        : 'not started'}
               </p>
             ))}
           </div>
         ) : null}
-        {profileConflict && reviewedConflictSource ? (
+        {profileMovedOn && request ? (
+          <div className="flex flex-col gap-2">
+            <InlineAlert
+              variant="notice"
+              message={
+                profileMovedOn.currentSource?.exists
+                  ? `Profile creation committed at revision ${profileMovedOn.committedRevisionId}, and provider "${request.id}" has since changed (current revision ${profileMovedOn.currentSource.currentRevisionId ?? 'unknown'}). Automatic login stopped. Review the current provider before continuing.`
+                  : `Profile creation committed at revision ${profileMovedOn.committedRevisionId}, and provider "${request.id}" has since been removed (current revision ${profileMovedOn.currentSource?.currentRevisionId ?? 'unknown'}). Automatic login stopped.`
+              }
+            />
+            {profileMovedOn.currentSource?.exists ? (
+              <div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={disconnected || setup.isPending}
+                  onPress={() => {
+                    if (profileChangeId) profileStore.acceptReviewedState(profileChangeId);
+                    setup.mutate(request);
+                  }}
+                >
+                  Continue to device login after reviewing current provider
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {profileRefused && reviewedRefusalSource ? (
           <InlineAlert
             variant="notice"
             message={
-              reviewedConflictSource.exists
-                ? `Provider "${request?.id}" already exists at revision ${reviewedConflictSource.currentRevisionId}. Start another setup with a different id.`
-                : `Provider "${request?.id}" was previously removed at revision ${reviewedConflictSource.currentRevisionId}. Review before recreating it.`
+              reviewedRefusalSource.exists
+                ? `Provider "${request?.id}" already exists at revision ${reviewedRefusalSource.currentRevisionId}. Start another setup with a different id.`
+                : reviewedRefusalSource.currentRevisionId
+                  ? `Provider "${request?.id}" was previously removed at revision ${reviewedRefusalSource.currentRevisionId}. Review before recreating it.`
+                  : `Provider "${request?.id}" is not created yet. You may retry profile creation.`
             }
           />
         ) : null}
-        {profile?.revisionId ? (
+        {profile?.revisionId && !profileMovedOn ? (
           <>
             <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
             <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
@@ -1091,56 +1101,29 @@ export function GuidedSubscriptionSetup({
             and enter <code>{projectSafeValue(login.interaction.userCode) as string}</code>
           </p>
         ) : null}
-        {profileUnknown && request ? (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={disconnected || profileSending}
-              onPress={() => void repeatUnknownProfileStep()}
-            >
-              Try the same change again
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={profileSending}
-              onPress={() => {
-                if (profileChangeId) profileStore.leaveUnknown(profileChangeId);
-                reviewedProfileBaseRef.current = null;
-                setFailedStep(null);
-                setup.reset();
-              }}
-            >
-              Leave unresolved
-            </Button>
-          </div>
-        ) : profileConflict && !reviewedConflictSource && request ? (
+        {profileUnknown ? null : profileRefused && !reviewedRefusalSource && request ? (
           <Button
             size="sm"
             variant="secondary"
             isDisabled={disconnected || reviewingConflict}
-            onPress={() => void reviewProfileConflict()}
+            onPress={() => void reviewProfileRefusal()}
           >
             Review current state
           </Button>
-        ) : profileConflict &&
-          reviewedConflictSource &&
-          !reviewedConflictSource.exists &&
-          request ? (
+        ) : profileRefused && reviewedRefusalSource && !reviewedRefusalSource.exists && request ? (
           <Button
             size="sm"
             variant="secondary"
             isDisabled={disconnected || setup.isPending}
             onPress={() => {
-              reviewedProfileBaseRef.current = reviewedConflictSource;
+              reviewedProfileBaseRef.current = reviewedRefusalSource;
               if (profileChangeId) profileStore.acceptReviewedState(profileChangeId);
               setup.mutate(request);
             }}
           >
             Retry profile creation on reviewed revision
           </Button>
-        ) : setup.isError && failedStep !== null && !profileConflict && request ? (
+        ) : setup.isError && failedStep !== null && !profileRefused && request ? (
           <Button
             size="sm"
             variant="secondary"

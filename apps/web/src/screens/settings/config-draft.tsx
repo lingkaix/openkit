@@ -9,7 +9,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Button, Card, InlineAlert } from '../../primitives';
+import { Button, Card, InlineAlert, TextField } from '../../primitives';
 import { redactSecretShapedText } from './secret-safe';
 
 export type ConfigReadResult = Awaited<ReturnType<CoreClient['operations']['config.read']>>;
@@ -397,6 +397,7 @@ export type SettingsChangeReviewInput =
 export type SettingsChangeRefusalKind =
   | 'conflict'
   | 'initial-key-mismatch'
+  | 'initial-key-unverifiable'
   | 'denied'
   | 'reference-removed'
   | 'other';
@@ -529,15 +530,34 @@ export type SettingsChangeNotice =
       readonly id: string;
       readonly changeId: string;
       readonly scope: SettingsChangeNoticeScope;
+      readonly kind: 'repeat-committed';
+      readonly label: string;
+      readonly revisionId: string | null;
+      readonly horizons: readonly ConfigFieldHorizon[];
+      readonly warnings: readonly ConfigExtensionWarning[];
+      readonly movedOnSinceCommit: boolean;
+      readonly currentRevisionId?: string | null;
+      readonly currentRemoved?: boolean;
+    }
+  | {
+      readonly id: string;
+      readonly changeId: string;
+      readonly scope: SettingsChangeNoticeScope;
+      readonly kind: 'repeat-refused';
+      readonly label: string;
+      readonly refusalKind: SettingsChangeRefusalKind;
+      readonly message: string;
+      readonly currentSummary?: string;
+    }
+  | {
+      readonly id: string;
+      readonly changeId: string;
+      readonly scope: SettingsChangeNoticeScope;
       readonly kind: 'left-unknown';
       readonly label: string;
     };
 
 export const INITIAL_SETTINGS_CHANGE_STATE: SettingsChangeState = { phase: 'editing' };
-
-function refusalRequiresCurrentReview(kind: SettingsChangeRefusalKind): boolean {
-  return kind === 'conflict' || kind === 'initial-key-mismatch';
-}
 
 function didHeadsMoveOn(
   change: FrozenSettingsChange,
@@ -571,11 +591,7 @@ export function transitionSettingsChange(
 
     case 'REVIEW': {
       if (state.phase === 'sending' || state.phase === 'unknown') return state;
-      if (
-        state.phase === 'refused' &&
-        refusalRequiresCurrentReview(state.refusalKind) &&
-        state.reviewedCurrentSources === undefined
-      ) {
+      if (state.phase === 'refused' && state.reviewedCurrentSources === undefined) {
         return state;
       }
       return {
@@ -687,10 +703,7 @@ export function transitionSettingsChange(
     case 'ACCEPT_REVIEWED_STATE':
       if (state.phase === 'committed') return INITIAL_SETTINGS_CHANGE_STATE;
       if (state.phase !== 'refused') return state;
-      if (
-        refusalRequiresCurrentReview(state.refusalKind) &&
-        state.reviewedCurrentSources === undefined
-      ) {
+      if (state.reviewedCurrentSources === undefined) {
         return state;
       }
       return INITIAL_SETTINGS_CHANGE_STATE;
@@ -719,12 +732,23 @@ function classifyRefusal(
     if (
       change.kind === 'config-write' &&
       change.requiresInitialKey &&
-      (error.code === 'idempotency_key_conflict' || error.code === 'recovery_required')
+      error.code === 'idempotency_key_conflict'
     ) {
       return {
         refusalKind: 'initial-key-mismatch',
         message:
           'This request was already used with a different API key. The provider may already exist with the first key. Review the current state below.',
+      };
+    }
+    if (
+      change.kind === 'config-write' &&
+      change.requiresInitialKey &&
+      error.code === 'recovery_required'
+    ) {
+      return {
+        refusalKind: 'initial-key-unverifiable',
+        message:
+          'Could not verify whether this request used the same API key. The provider may already exist. Review the current state below.',
       };
     }
     if (isConfigConflictError(error)) {
@@ -745,10 +769,22 @@ function targetKeysForChange(change: FrozenSettingsChange): readonly ConfigEntit
   return change.entries.map((entry) => entry.key);
 }
 
+function summarizeSources(sources: readonly ConfigSource[]): string {
+  return sources
+    .map((source) => {
+      const label = configEntityLabel(source.key);
+      if (source.exists) return `${label}: active at revision ${source.currentRevisionId}`;
+      if (source.currentRevisionId) {
+        return `${label}: removed at revision ${source.currentRevisionId}`;
+      }
+      return `${label}: not created`;
+    })
+    .join('; ');
+}
+
 interface SettingsChangeStoreSnapshot {
   readonly states: ReadonlyMap<string, SettingsChangeState>;
   readonly notices: readonly SettingsChangeNotice[];
-  readonly mountedCounts: ReadonlyMap<string, number>;
 }
 
 /**
@@ -758,19 +794,16 @@ interface SettingsChangeStoreSnapshot {
 export class SettingsChangeStore {
   private readonly states = new Map<string, SettingsChangeState>();
   private notices: SettingsChangeNotice[] = [];
-  private readonly mountedCounts = new Map<string, number>();
   private readonly listeners = new Set<() => void>();
   private snapshot: SettingsChangeStoreSnapshot = {
     states: new Map(),
     notices: [],
-    mountedCounts: new Map(),
   };
 
   private emit() {
     this.snapshot = {
       states: new Map(this.states),
       notices: [...this.notices],
-      mountedCounts: new Map(this.mountedCounts),
     };
     for (const listener of this.listeners) listener();
   }
@@ -792,33 +825,33 @@ export class SettingsChangeStore {
     return scope ? this.notices.filter((notice) => notice.scope === scope) : this.notices;
   }
 
-  getUnmountedUnknownChanges(scope?: SettingsChangeNoticeScope): readonly {
+  /** Returns every unfinished (unknown or repeating) change in scope regardless of mounted forms. */
+  getUnknownChanges(scope?: SettingsChangeNoticeScope): readonly {
     readonly changeId: string;
-    readonly state: Extract<SettingsChangeState, { phase: 'unknown' }>;
+    readonly state: Extract<SettingsChangeState, { phase: 'unknown' | 'sending' }>;
   }[] {
     const out: {
       readonly changeId: string;
-      readonly state: Extract<SettingsChangeState, { phase: 'unknown' }>;
+      readonly state: Extract<SettingsChangeState, { phase: 'unknown' | 'sending' }>;
     }[] = [];
     for (const [changeId, state] of this.states.entries()) {
-      if (state.phase !== 'unknown') continue;
+      const unfinished =
+        state.phase === 'unknown' || (state.phase === 'sending' && state.attemptCount > 1);
+      if (!unfinished) continue;
       if (scope && state.change.noticeScope !== scope) continue;
-      if ((this.mountedCounts.get(changeId) ?? 0) > 0) continue;
       out.push({ changeId, state });
     }
     return out;
   }
 
-  mount(changeId: string): void {
-    this.mountedCounts.set(changeId, (this.mountedCounts.get(changeId) ?? 0) + 1);
-    this.emit();
-  }
-
-  unmount(changeId: string): void {
-    const next = Math.max(0, (this.mountedCounts.get(changeId) ?? 0) - 1);
-    if (next === 0) this.mountedCounts.delete(changeId);
-    else this.mountedCounts.set(changeId, next);
-    this.dispatch(changeId, { type: 'UNMOUNT' });
+  private clearRepeatNoticesFor(changeId: string): void {
+    this.notices = this.notices.filter(
+      (notice) =>
+        !(
+          notice.changeId === changeId &&
+          (notice.kind === 'repeat-committed' || notice.kind === 'repeat-refused')
+        )
+    );
   }
 
   dispatch(changeId: string, event: SettingsChangeEvent): SettingsChangeState {
@@ -837,7 +870,12 @@ export class SettingsChangeStore {
   ): SettingsChangeState {
     const frozen: FrozenSettingsChange =
       input.kind === 'config-write' ? { ...input, requestId: createConfigRequestId() } : input;
-    return this.dispatch(changeId, { type: 'REVIEW', change: frozen, draftFingerprint });
+    const next = this.dispatch(changeId, { type: 'REVIEW', change: frozen, draftFingerprint });
+    if (next.phase === 'reviewed') {
+      this.clearRepeatNoticesFor(changeId);
+      this.emit();
+    }
+    return next;
   }
 
   notifyDraftEdited(changeId: string, draftFingerprint: string): SettingsChangeState {
@@ -862,6 +900,7 @@ export class SettingsChangeStore {
   ): SettingsChangeState {
     const prev = this.getState(changeId);
     if (prev.phase !== 'unknown') return prev;
+    this.clearRepeatNoticesFor(changeId);
     const shouldRecord = options?.recordNotice ?? prev.change.kind === 'config-write';
     if (shouldRecord) {
       this.pushNotice({
@@ -934,6 +973,7 @@ export class SettingsChangeStore {
       readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
     }
   ): Promise<SettingsChangeState> {
+    this.clearRepeatNoticesFor(changeId);
     const started = this.dispatch(changeId, { type: 'REPEAT_SEND_START' });
     if (started.phase !== 'sending') return started;
     return this.executeChange(changeId, client, started.change, started.attemptCount, options);
@@ -1080,6 +1120,27 @@ export class SettingsChangeStore {
           movedOnSinceCommit,
           ...(currentSource ? { currentRevisionId: currentSource.currentRevisionId } : {}),
         });
+      } else if (attemptCount > 1) {
+        const entry = change.entries[0]!;
+        const committedRevision = revisionIds[configKeyId(entry.key)] ?? null;
+        const currentSource = currentSources?.find((s) => sameConfigKey(s.key, entry.key));
+        this.pushNotice({
+          id: `repeat-committed:${changeId}`,
+          changeId,
+          scope: change.noticeScope,
+          kind: 'repeat-committed',
+          label: change.label,
+          revisionId: committedRevision,
+          horizons,
+          warnings,
+          movedOnSinceCommit,
+          ...(currentSource
+            ? {
+                currentRevisionId: currentSource.currentRevisionId,
+                currentRemoved: Boolean(currentSource.selectedRevision?.removed),
+              }
+            : {}),
+        });
       }
 
       const nextState = this.dispatch(changeId, {
@@ -1103,12 +1164,34 @@ export class SettingsChangeStore {
       }
       const { refusalKind, message } = classifyRefusal(change, error);
       let reviewedCurrentSources: readonly ConfigSource[] | undefined;
-      if (refusalKind === 'initial-key-mismatch') {
+      if (refusalKind === 'initial-key-mismatch' || refusalKind === 'initial-key-unverifiable') {
         try {
           reviewedCurrentSources = await readConfigSources(client, targetKeysForChange(change));
         } catch {
           // Operator can still click Review current state if the follow-up read failed.
         }
+      }
+      if (attemptCount > 1) {
+        const safeMessage =
+          refusalKind === 'initial-key-mismatch' || refusalKind === 'initial-key-unverifiable'
+            ? message
+            : refusalKind === 'denied'
+              ? 'Access denied. The change was not saved.'
+              : refusalKind === 'conflict'
+                ? 'Settings changed before this repeat finished. Review the current state before trying again.'
+                : 'The repeated change was refused by the server.';
+        this.pushNotice({
+          id: `repeat-refused:${changeId}`,
+          changeId,
+          scope: change.noticeScope,
+          kind: 'repeat-refused',
+          label: change.label,
+          refusalKind,
+          message: safeMessage,
+          ...(reviewedCurrentSources
+            ? { currentSummary: summarizeSources(reviewedCurrentSources) }
+            : {}),
+        });
       }
       const nextState = this.dispatch(changeId, {
         type: 'SERVER_REFUSED',
@@ -1139,13 +1222,6 @@ export function getSettingsChangeStore(client: CoreClient): SettingsChangeStore 
 export function useSettingsChange(client: CoreClient, changeId: string | null) {
   const store = getSettingsChangeStore(client);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
-  useEffect(() => {
-    if (!changeId) return;
-    store.mount(changeId);
-    return () => {
-      store.unmount(changeId);
-    };
-  }, [store, changeId]);
   const state = changeId
     ? (snapshot.states.get(changeId) ?? INITIAL_SETTINGS_CHANGE_STATE)
     : INITIAL_SETTINGS_CHANGE_STATE;
@@ -1153,62 +1229,168 @@ export function useSettingsChange(client: CoreClient, changeId: string | null) {
 }
 
 /**
- * Renders owner-held notices above lists until acknowledged:
- * - Unmounted unknown changes (so card unmount never hides an unsettled change)
+ * Single place above page content for all unfinished settings changes and owner-held notices:
+ * - Every unknown (or repeating) change in scope regardless of what forms are mounted
  * - Committed removals with external Vault erasure results or unconfirmed replay key deletion
- * - Unknown changes the operator explicitly left unresolved
+ * - Committed or refused repeated changes and explicitly left-unknown notices
  */
 export function SettingsChangeNotices({
   client,
   scope,
   disconnected = false,
   onCommitted,
+  onProviderReloaded,
 }: {
   client: CoreClient;
   scope: SettingsChangeNoticeScope;
   disconnected?: boolean;
-  onCommitted?: () => void;
+  onCommitted?: (committed: Extract<SettingsChangeState, { phase: 'committed' }>) => void;
+  onProviderReloaded?: () => void;
 }) {
   const store = getSettingsChangeStore(client);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const [entryKeys, setEntryKeys] = useState<Record<string, string>>({});
+  const [reloadingIds, setReloadingIds] = useState<Record<string, boolean>>({});
   const notices = snapshot.notices.filter((notice) => notice.scope === scope);
-  const unmountedUnknown = store.getUnmountedUnknownChanges(scope);
-  if (notices.length === 0 && unmountedUnknown.length === 0) return null;
+  const unfinished = store.getUnknownChanges(scope);
+  if (notices.length === 0 && unfinished.length === 0) return null;
+
+  function clearEntryKey(changeId: string) {
+    setEntryKeys((current) => {
+      if (!(changeId in current)) return current;
+      const next = { ...current };
+      delete next[changeId];
+      return next;
+    });
+  }
+
   return (
     <div className="flex flex-col gap-2">
-      {unmountedUnknown.map(({ changeId, state }) => (
-        <Card key={`unknown:${changeId}`} className="flex flex-col gap-2">
-          <InlineAlert
-            variant="notice"
-            message={`Outcome unknown: ${state.change.label}. Repeat the same change to settle it, or leave it unresolved.`}
-          />
-          <div className="flex flex-wrap gap-2">
-            {state.change.kind === 'config-write' && !state.change.requiresInitialKey ? (
+      {unfinished.map(({ changeId, state }) => {
+        const isRepeating = state.phase === 'sending';
+        if (state.change.kind === 'provider-key-set') {
+          const reloadedBinding = state.phase === 'unknown' ? state.reloadedBinding : undefined;
+          const priorBinding = state.change.priorBinding;
+          const reloading = Boolean(reloadingIds[changeId]);
+          return (
+            <Card key={`unknown:${changeId}`} className="flex flex-col gap-2">
+              {reloadedBinding !== undefined ? (
+                <>
+                  <InlineAlert
+                    variant="notice"
+                    message={`Reloaded API key binding (${state.change.label}): ${
+                      reloadedBinding ? formatProviderKeyBinding(reloadedBinding) : 'unavailable'
+                    }${
+                      priorBinding
+                        ? ` (was ${formatProviderKeyBinding(priorBinding)} before submission)`
+                        : ''
+                    }. Key replacement has no request ID and cannot confirm which writer succeeded; you may store the key again on the provider.`}
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onPress={() => store.leaveUnknown(changeId, { recordNotice: false })}
+                    >
+                      Dismiss
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <InlineAlert
+                    variant="notice"
+                    message={`Could not confirm whether the API key was saved (${state.change.label}). Key replacement has no request ID and cannot be settled by repeat; reload the provider to inspect the key version before storing the key again.`}
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={disconnected || reloading}
+                      onPress={async () => {
+                        setReloadingIds((current) => ({ ...current, [changeId]: true }));
+                        try {
+                          await store.observeUnknownRead(changeId, client);
+                          onProviderReloaded?.();
+                        } finally {
+                          setReloadingIds((current) => ({ ...current, [changeId]: false }));
+                        }
+                      }}
+                    >
+                      Reload provider
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      isDisabled={reloading}
+                      onPress={() => store.leaveUnknown(changeId)}
+                    >
+                      Leave unresolved
+                    </Button>
+                  </div>
+                </>
+              )}
+            </Card>
+          );
+        }
+
+        const frozenProviderId =
+          state.change.entries.find((entry) => entry.key.kind === 'provider')?.key.instanceId ??
+          state.change.label;
+        const requiresKey = state.change.requiresInitialKey;
+        const typedKey = entryKeys[changeId] ?? '';
+        return (
+          <Card key={`unknown:${changeId}`} className="flex flex-col gap-2">
+            <InlineAlert
+              variant="notice"
+              message={
+                requiresKey
+                  ? `Outcome unknown: ${state.change.label}. Re-enter the same API key for ${frozenProviderId} to try the same change again, or leave it unresolved.`
+                  : `Outcome unknown: ${state.change.label}. Try the same change again, or leave it unresolved.`
+              }
+            />
+            {requiresKey ? (
+              <TextField
+                label={`API key for ${frozenProviderId}`}
+                type="password"
+                autoComplete="off"
+                value={typedKey}
+                onChange={(value) => setEntryKeys((current) => ({ ...current, [changeId]: value }))}
+                isDisabled={disconnected || isRepeating}
+                description={`Applies only to the pending creation of provider ${frozenProviderId}; never shared with the form below.`}
+              />
+            ) : null}
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant="secondary"
                 size="sm"
-                isDisabled={disconnected}
-                onPress={() =>
+                isDisabled={disconnected || isRepeating || (requiresKey && !typedKey.trim())}
+                onPress={() => {
+                  const submittedKey = requiresKey ? typedKey.trim() : '';
+                  if (requiresKey) clearEntryKey(changeId);
                   void store.repeatUnknown(changeId, client, {
-                    onCommitted: () => onCommitted?.(),
-                  })
-                }
+                    ...(requiresKey ? { initialProviderApiKey: submittedKey } : {}),
+                    onCommitted: (committed) => onCommitted?.(committed),
+                  });
+                }}
               >
                 Try the same change again
               </Button>
-            ) : null}
-            <Button
-              variant="secondary"
-              size="sm"
-              onPress={() => {
-                store.leaveUnknown(changeId);
-              }}
-            >
-              Leave unresolved
-            </Button>
-          </div>
-        </Card>
-      ))}
+              <Button
+                variant="secondary"
+                size="sm"
+                isDisabled={isRepeating}
+                onPress={() => {
+                  clearEntryKey(changeId);
+                  store.leaveUnknown(changeId);
+                }}
+              >
+                Leave unresolved
+              </Button>
+            </div>
+          </Card>
+        );
+      })}
       {notices.map((notice) => {
         if (notice.kind === 'left-unknown') {
           return (
@@ -1220,6 +1402,53 @@ export function SettingsChangeNotices({
               <Button variant="secondary" size="sm" onPress={() => store.dismissNotice(notice.id)}>
                 Dismiss
               </Button>
+            </Card>
+          );
+        }
+        if (notice.kind === 'repeat-committed') {
+          return (
+            <Card key={notice.id} className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex flex-col gap-1">
+                  <p role="status" className="text-xs text-fg-muted">
+                    {notice.label} saved
+                    {notice.revisionId ? ` · revision ${notice.revisionId}` : ''}.
+                  </p>
+                  <ActivationNotices horizons={notice.horizons} warnings={notice.warnings} />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => store.dismissNotice(notice.id)}
+                >
+                  Dismiss
+                </Button>
+              </div>
+              {notice.movedOnSinceCommit ? (
+                <InlineAlert
+                  variant="notice"
+                  message={`This change committed at revision ${notice.revisionId ?? 'unknown'}, and the setting has since ${notice.currentRemoved ? 'been removed' : 'changed'} (current revision ${notice.currentRevisionId ?? 'unknown'}).`}
+                />
+              ) : null}
+            </Card>
+          );
+        }
+        if (notice.kind === 'repeat-refused') {
+          return (
+            <Card key={notice.id} className="flex flex-col gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <InlineAlert variant="notice" message={`${notice.label}: ${notice.message}`} />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => store.dismissNotice(notice.id)}
+                >
+                  Dismiss
+                </Button>
+              </div>
+              {notice.currentSummary ? (
+                <p className="text-xs text-fg-muted">{notice.currentSummary}</p>
+              ) : null}
             </Card>
           );
         }
@@ -1433,13 +1662,17 @@ export function useConfigDraft<T>(
 ) {
   const cache = useQueryClient();
   const [held, setHeld] = useState<Snapshot<T> | null>(null);
-  const key = selectedKey ?? held?.base.key ?? null;
+  const activeHeld =
+    held && (!selectedKey || sameConfigKey(held.base.key, selectedKey)) ? held : null;
+  const key = selectedKey ?? activeHeld?.base.key ?? null;
   const allowAbsent = options?.allowAbsent ?? false;
   const defaultContent = options?.defaultContent;
   const defaultReason = options?.reason ?? 'Update configuration in Web settings';
   const noticeScope = options?.noticeScope ?? 'configuration';
   const changeId = key ? `draft:${options?.changeSlot ?? noticeScope}:${configKeyId(key)}` : null;
   const { store, state: changeState } = useSettingsChange(client, changeId);
+  const selectedKeyRef = useRef<ConfigEntityKey | null>(key);
+  selectedKeyRef.current = key;
 
   const select = useCallback(
     (raw: ConfigReadResult): Snapshot<T> => {
@@ -1467,6 +1700,7 @@ export function useConfigDraft<T>(
   });
 
   const [issue, setIssue] = useState<'changed' | 'checked' | null>(null);
+  const [reviewingRefusal, setReviewingRefusal] = useState(false);
   const pending = useRef<{
     attempt: Snapshot<T>;
     text: string;
@@ -1481,15 +1715,15 @@ export function useConfigDraft<T>(
   );
 
   const latest = read.isSuccess ? read.data : null;
-  const current = held ?? latest;
+  const current = activeHeld ?? latest;
   const changed =
     latest &&
-    held &&
-    (latest.base.currentRevisionId !== held.base.currentRevisionId ||
-      latest.base.targetGeneration !== held.base.targetGeneration);
-  const removedWhileEditing = Boolean(held?.base.exists && latest && !latest.base.exists);
+    activeHeld &&
+    (latest.base.currentRevisionId !== activeHeld.base.currentRevisionId ||
+      latest.base.targetGeneration !== activeHeld.base.targetGeneration);
+  const removedWhileEditing = Boolean(activeHeld?.base.exists && latest && !latest.base.exists);
   if (
-    held &&
+    activeHeld &&
     !issue &&
     changeState.phase !== 'unknown' &&
     changeState.phase !== 'sending' &&
@@ -1507,7 +1741,7 @@ export function useConfigDraft<T>(
       onSaved: (applied: ConfigApplyResult) => void
     ) => {
       const applied = committed.applied;
-      if (!applied) return;
+      if (!applied || !sameConfigKey(selectedKeyRef.current, applied.key)) return;
       const nextBase: ConfigSource = {
         ...base,
         currentRevisionId: applied.revisionId,
@@ -1545,7 +1779,10 @@ export function useConfigDraft<T>(
             : undefined
         );
         setIssue(null);
-        setHeld((draft) => ({ base: nextBase, value: draft ? draft.value : submittedValue }));
+        setHeld((draft) => {
+          if (draft && !sameConfigKey(draft.base.key, applied.key)) return draft;
+          return { base: nextBase, value: draft ? draft.value : submittedValue };
+        });
       }
       onSaved(applied);
     },
@@ -1634,35 +1871,57 @@ export function useConfigDraft<T>(
         }
         throw result.error;
       }
-      if (result.phase === 'unknown') {
-        throw new Error('Could not confirm the save.');
-      }
       return {
         checked,
         revisionId: null as string | null,
-        horizons: checked.horizons,
-        warnings: checked.warnings,
+        horizons: [] as readonly ConfigFieldHorizon[],
+        warnings: [] as readonly ConfigExtensionWarning[],
         applied: null as ConfigApplyResult | null,
       };
     },
   });
 
+  // If a repeat from SettingsChangeNotices committed this exact unchanged draft and the head did
+  // not move on, release the local held snapshot so the refreshed read takes over cleanly.
+  useEffect(() => {
+    if (
+      changeState.phase !== 'committed' ||
+      changeState.change.kind !== 'config-write' ||
+      changeState.movedOnSinceCommit ||
+      !changeState.applied ||
+      !activeHeld
+    ) {
+      return;
+    }
+    const entry = changeState.change.entries[0];
+    if (!entry || !sameConfigKey(activeHeld.base.key, changeState.applied.key)) return;
+    if (activeHeld.base.currentRevisionId !== entry.expectedRevisionId) return;
+    if (encode(activeHeld.base.content, activeHeld.value, activeHeld.base) !== entry.text) return;
+    setHeld(null);
+    setIssue(null);
+  }, [activeHeld, changeState, encode]);
+
   const isUnknown = changeState.phase === 'unknown';
   const isSending = save.isPending || changeState.phase === 'sending';
   const isConflictRefused =
     changeState.phase === 'refused' && changeState.refusalKind === 'conflict';
+  const isRefusedNeedingReview =
+    changeState.phase === 'refused' && changeState.reviewedCurrentSources === undefined;
   const effectiveIssue: 'changed' | 'unknown' | 'checked' | null = isUnknown
     ? 'unknown'
     : isConflictRefused && !issue
       ? 'changed'
       : issue;
-  const blocked = !current || !latest || read.isFetching || isSending || Boolean(effectiveIssue);
-
-  const lastSavedCallback = useRef<((applied: ConfigApplyResult) => void) | null>(null);
+  const blocked =
+    !current ||
+    !latest ||
+    read.isFetching ||
+    isSending ||
+    Boolean(effectiveIssue) ||
+    isRefusedNeedingReview;
 
   function submit(onSaved: (applied: ConfigApplyResult) => void) {
     if (!current || blocked || pending.current || !changeId) return;
-    lastSavedCallback.current = onSaved;
     const text = encode(current.base.content, current.value, current.base);
     const ctx = { attempt: { ...current }, text, onSaved };
     pending.current = ctx;
@@ -1712,37 +1971,29 @@ export function useConfigDraft<T>(
     }
   }
 
-  async function repeatUnknownSave() {
-    if (!changeId || changeState.phase !== 'unknown') return;
-    const frozen = changeState.change;
-    if (frozen.kind !== 'config-write') return;
-    const entry = frozen.entries[0]!;
-    const result = await store.repeatUnknown(changeId, client);
-    if (result.phase === 'committed' && result.applied) {
-      const submittedText = entry.text ?? '';
-      const submittedValue = decode(submittedText, entry.source);
-      applyCommitToDraft(
-        result,
-        entry.source,
-        submittedText,
-        submittedValue,
-        lastSavedCallback.current ?? (() => {})
-      );
-      save.reset();
-    } else if (result.phase === 'refused') {
-      save.reset();
-      if (result.refusalKind === 'conflict') {
+  async function reviewCurrentState() {
+    if (!changeId || reviewingRefusal) return;
+    setReviewingRefusal(true);
+    try {
+      const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
+      const result = await read.refetch();
+      const observed =
+        reviewed.phase === 'refused'
+          ? reviewed.reviewedCurrentSources?.[0]
+          : result.isSuccess
+            ? result.data.base
+            : undefined;
+      if (
+        observed &&
+        activeHeld &&
+        (observed.currentRevisionId !== activeHeld.base.currentRevisionId ||
+          observed.targetGeneration !== activeHeld.base.targetGeneration)
+      ) {
         setIssue('changed');
-        void read.refetch();
       }
+    } finally {
+      setReviewingRefusal(false);
     }
-  }
-
-  function leaveUnknownSave() {
-    if (!changeId || changeState.phase !== 'unknown') return;
-    store.leaveUnknown(changeId);
-    save.reset();
-    void read.refetch();
   }
 
   function notice(preview: (value: T) => ReactNode) {
@@ -1771,28 +2022,34 @@ export function useConfigDraft<T>(
     }
     if (effectiveIssue === 'unknown') {
       return (
-        <div className="flex flex-col gap-2">
-          <InlineAlert
-            variant="notice"
-            message="Could not confirm the save. Try the same change again, or leave it unresolved."
-          />
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={isSending}
-              onPress={() => void repeatUnknownSave()}
-            >
-              Try the same change again
-            </Button>
-            <Button size="sm" variant="secondary" isDisabled={isSending} onPress={leaveUnknownSave}>
-              Leave unresolved
-            </Button>
-          </div>
-        </div>
+        <InlineAlert
+          variant="notice"
+          message="Outcome unknown. Use the pending change notice above to try the same change again or leave it unresolved."
+        />
       );
     }
-    if (!effectiveIssue) return null;
+    if (!effectiveIssue) {
+      if (isRefusedNeedingReview) {
+        return (
+          <div className="flex flex-col gap-2">
+            {changeState.reviewedCurrentError ? (
+              <InlineAlert message={changeState.reviewedCurrentError} />
+            ) : null}
+            <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={read.isFetching || isSending || reviewingRefusal}
+                onPress={() => void reviewCurrentState()}
+              >
+                Review current state
+              </Button>
+            </div>
+          </div>
+        );
+      }
+      return null;
+    }
     const available = latest && (effectiveIssue === 'checked' || changed || removedWhileEditing);
     return (
       <>
@@ -1818,31 +2075,9 @@ export function useConfigDraft<T>(
     );
   }
 
-  const committedFromStore =
-    !save.data && changeState.phase === 'committed' && changeState.applied
-      ? {
-          checked: {
-            key: changeState.applied.key,
-            valid: true,
-            targetGeneration: changeState.change.targetGeneration,
-            documentDigest: changeState.applied.documentDigest,
-            nonLockoutOk: true,
-            errors: [],
-            horizons: [...changeState.horizons],
-            warnings: [...changeState.warnings],
-            unavailableDependents: [],
-            widening: false,
-          } satisfies ConfigValidateResult,
-          revisionId: changeState.applied.revisionId,
-          horizons: changeState.horizons,
-          warnings: changeState.warnings,
-          applied: changeState.applied,
-        }
-      : undefined;
   const saveView = {
     ...save,
     isPending: isSending,
-    data: save.data ?? committedFromStore,
     isError:
       save.isError || (changeState.phase === 'refused' && changeState.refusalKind !== 'conflict'),
     error: changeState.phase === 'refused' ? changeState.error : save.error,
