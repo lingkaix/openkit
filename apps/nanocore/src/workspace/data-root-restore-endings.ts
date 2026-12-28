@@ -52,6 +52,7 @@ import {
   readDataRootLayoutMarker,
   resolveDataRootPath,
   serverStoragePath,
+  userDbPath,
   workspaceGenerationPath,
   workspaceLiveDir,
 } from '../storage/fs-layout.js';
@@ -61,6 +62,7 @@ import {
   withPrivateReadOnlyDatabase,
   withStagedDatabaseWrite,
 } from '../storage/migrate.js';
+import { userDatabaseRecordPrefix } from '../storage/user-database.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
 import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { hostEpochs, restoreWorkspaceVault, wholeVaultRestore } from './data-root-restore-vault.js';
@@ -127,6 +129,7 @@ export interface RestoreReconciliationReport {
   readonly auditEventId: string;
   readonly operatorAcceptedBackupAccess: boolean;
   readonly acceptedBackupAccessOwners: readonly string[];
+  readonly unknownSuppressionOwners: readonly string[];
   readonly disabledUsersMissingInReplaced: readonly string[];
   readonly disabledSupplyTargets: readonly DisabledSupplyTarget[];
   readonly counts: RestoreReconciliationCounts;
@@ -147,6 +150,8 @@ interface ReplacedCoreInspection {
   readonly workspaceRegistry: ReadonlyMap<string, WorkspaceRegistryRestoreRow>;
   readonly serverPolicyAdmissions: RestoreServerPolicyAdmissionsSnapshot;
   readonly hasRecordedNanoHostOwner: boolean;
+  readonly hasRecordedServerKnowledgeOwner: boolean;
+  readonly recordedUserDbIds: ReadonlySet<string>;
 }
 
 /** Parses `<base>.replaced-<YYYYMMDDTHHMMSSZ>-<8hex>` or `<base>.restore-previous`. */
@@ -563,22 +568,27 @@ export async function reconcileStagedRestoreEndings(input: {
   mkdirSync(scratchParentDir, { recursive: true, mode: 0o700 });
 
   try {
-    // Inspect staged Core to learn which non-deleted Workspaces exist in the backup.
-    const stagedWorkspaces = await withPrivateReadOnlyDatabase(
+    // Inspect staged Core to learn which non-deleted Workspaces and Users exist in the backup.
+    const { stagedWorkspaces, stagedUserIds } = await withPrivateReadOnlyDatabase(
       coreDbPath(input.stagingRoot),
-      (tx) =>
-        tx.all<WorkspaceRegistryRestoreRow>(
+      (tx) => ({
+        stagedWorkspaces: tx.all<WorkspaceRegistryRestoreRow>(
           `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision
            FROM workspace_registry
            WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'
            ORDER BY workspace_id`
         ),
+        stagedUserIds: tx
+          .all<{ id: string }>('SELECT id FROM users ORDER BY id')
+          .map((row) => row.id),
+      }),
       scratchParentDir
     );
     const stagedNanoHostPath = serverStoragePath(input.stagingRoot, 'nanohost');
     const stagedHasNanoHost = await restoreFileStat(stagedNanoHostPath);
 
     const unreadableOwners = new Map<string, string>();
+    const unknownSuppressionOwnersSet = new Set<string>();
     let replacedCore: ReplacedCoreInspection | null = null;
     let replacedNanoHost: RestoreNanoHostCredentialsSnapshot | null = null;
     const vault = wholeVaultRestore({
@@ -590,7 +600,12 @@ export async function reconcileStagedRestoreEndings(input: {
       backupStartedAt,
     });
 
-    if (input.replacesSource.mode !== 'none' && input.replacesSource.replacedPath) {
+    if (input.replacesSource.mode === 'none' || !input.replacesSource.replacedPath) {
+      unknownSuppressionOwnersSet.add('server-knowledge');
+      for (const userId of stagedUserIds) unknownSuppressionOwnersSet.add(`user:${userId}`);
+      for (const ws of stagedWorkspaces)
+        unknownSuppressionOwnersSet.add(`workspace:${ws.workspace_id}`);
+    } else {
       const replacedPath = input.replacesSource.replacedPath;
 
       // 1. Core database owner
@@ -617,12 +632,28 @@ export async function reconcileStagedRestoreEndings(input: {
             const hasRecordedNanoHostOwner = Boolean(
               tx.get('SELECT 1 FROM server_settings WHERE key = ?', 'storage.server-owner:nanohost')
             );
+            const hasRecordedServerKnowledgeOwner = Boolean(
+              tx.get(
+                'SELECT 1 FROM server_settings WHERE key = ?',
+                'storage.server-owner:server-knowledge'
+              )
+            );
+            const recordedUserDbIds = new Set(
+              tx
+                .all<{ key: string }>(
+                  'SELECT key FROM server_settings WHERE key LIKE ?',
+                  `${userDatabaseRecordPrefix}%`
+                )
+                .map((row) => row.key.slice(userDatabaseRecordPrefix.length))
+            );
             return {
               betterAuth,
               accessTokens,
               workspaceRegistry: new Map(registryRows.map((row) => [row.workspace_id, row])),
               serverPolicyAdmissions,
               hasRecordedNanoHostOwner,
+              hasRecordedServerKnowledgeOwner,
+              recordedUserDbIds,
             };
           },
           scratchParentDir,
@@ -718,7 +749,7 @@ export async function reconcileStagedRestoreEndings(input: {
           );
         }
 
-        // Workspace DB (memberships & invitations) needs active_db_generation from Core.
+        // Workspace DB (memberships, invitations, and Knowledge masks) needs active_db_generation from Core.
         if (!replacedCore || !replacedWsRow || replacedWsRow.active_db_generation === null) {
           const reason = !replacedCore
             ? 'replaced Core database could not be read'
@@ -727,6 +758,7 @@ export async function reconcileStagedRestoreEndings(input: {
             `workspace:${wsId}`,
             `Workspace ${wsId} database (memberships and invitations) could not be read (${reason}); backup time is ${input.backupCreatedAt}.`
           );
+          unknownSuppressionOwnersSet.add(`workspace:${wsId}`);
         } else {
           const replacedWsDbPath = workspaceGenerationPath(
             workspaceLiveDir(replacedPath, wsId),
@@ -739,6 +771,12 @@ export async function reconcileStagedRestoreEndings(input: {
               (tx) => {
                 requireRestoreTables(tx, ['workspace_members', 'workspace_invitations']);
                 readWorkspaceMembershipForRestoreInTx(tx, wsId);
+                try {
+                  requireRestoreTables(tx, ['notebook_suppressions']);
+                  tx.get('SELECT 1 FROM notebook_suppressions LIMIT 1');
+                } catch {
+                  unknownSuppressionOwnersSet.add(`workspace:${wsId}`);
+                }
               },
               scratchParentDir,
               'workspace'
@@ -752,7 +790,59 @@ export async function reconcileStagedRestoreEndings(input: {
               `workspace:${wsId}`,
               `Workspace ${wsId} database (memberships and invitations) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
             );
+            unknownSuppressionOwnersSet.add(`workspace:${wsId}`);
           }
+        }
+      }
+
+      // 5. Replaced Server Knowledge and User Memory suppression stores (A-KNW-28 disclosure).
+      const replacedServerKnowledgePath = serverStoragePath(replacedPath, 'server-knowledge');
+      const hasReplacedServerKnowledgeFile = await restoreFileStat(replacedServerKnowledgePath);
+      if (hasReplacedServerKnowledgeFile) {
+        try {
+          await withPrivateReadOnlyDatabase(
+            replacedServerKnowledgePath,
+            (tx) => {
+              requireRestoreTables(tx, ['notebook_suppressions']);
+              tx.get('SELECT 1 FROM notebook_suppressions LIMIT 1');
+            },
+            scratchParentDir,
+            SPLIT_STORAGE_JOURNALS['server-knowledge']
+          );
+        } catch (error) {
+          if (!(error instanceof RestoreSourceUnreadableError))
+            throw new Error(inspectionMessage('replaced Server Knowledge database', error), {
+              cause: error,
+            });
+          unknownSuppressionOwnersSet.add('server-knowledge');
+        }
+      } else if (!replacedCore || replacedCore.hasRecordedServerKnowledgeOwner) {
+        unknownSuppressionOwnersSet.add('server-knowledge');
+      }
+
+      for (const userId of stagedUserIds) {
+        const replacedUserDbPath = userDbPath(replacedPath, userId);
+        const hasReplacedUserDbFile = await restoreFileStat(replacedUserDbPath);
+        if (hasReplacedUserDbFile) {
+          try {
+            await withPrivateReadOnlyDatabase(
+              replacedUserDbPath,
+              (tx) => {
+                requireRestoreTables(tx, ['notebook_suppressions']);
+                tx.get('SELECT 1 FROM notebook_suppressions LIMIT 1');
+              },
+              scratchParentDir,
+              'user'
+            );
+          } catch (error) {
+            if (!(error instanceof RestoreSourceUnreadableError))
+              throw new Error(inspectionMessage(`replaced User ${userId} database`, error), {
+                cause: error,
+              });
+            unknownSuppressionOwnersSet.add(`user:${userId}`);
+          }
+        } else if (!replacedCore || replacedCore.recordedUserDbIds.has(userId)) {
+          unknownSuppressionOwnersSet.add(`user:${userId}`);
         }
       }
 
@@ -773,6 +863,7 @@ export async function reconcileStagedRestoreEndings(input: {
 
     const notices: string[] = [...input.replacesSource.notices];
     const acceptedBackupAccessOwners = [...unreadableOwners.keys()].sort(compareCodeUnits);
+    const unknownSuppressionOwners = [...unknownSuppressionOwnersSet].sort(compareCodeUnits);
     const operatorAcceptedBackupAccess =
       input.replacesSource.mode === 'none' || acceptedBackupAccessOwners.length > 0;
     notices.push(
@@ -786,6 +877,11 @@ export async function reconcileStagedRestoreEndings(input: {
     if (!replacedCore || unreadableOwners.has('server-policy')) {
       notices.push(
         `Server Policy could not be compared: restrictions made for the server after ${input.backupCreatedAt} are lost.`
+      );
+    }
+    if (unknownSuppressionOwners.length > 0) {
+      notices.push(
+        `Forgets and masks made after ${input.backupCreatedAt} could not be compared and are unknown for: ${unknownSuppressionOwners.join(', ')}. Review and reapply any needed forgets or masks.`
       );
     }
 
@@ -1052,6 +1148,7 @@ export async function reconcileStagedRestoreEndings(input: {
       auditEventId,
       operatorAcceptedBackupAccess,
       acceptedBackupAccessOwners,
+      unknownSuppressionOwners,
       disabledUsersMissingInReplaced: [],
       disabledSupplyTargets,
       counts,
