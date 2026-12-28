@@ -951,6 +951,7 @@ function workspaceAuditEventsResponse() {
   return {
     nextCursor: null,
     workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    actionLinks: [],
     auditEvents: [
       {
         id: 'aud_00000000-0000-72f4-8dcc-8c92fd4028d3',

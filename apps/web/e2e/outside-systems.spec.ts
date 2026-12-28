@@ -406,6 +406,12 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
           });
           if (request.method === 'POST') {
             recordedWriteBodies.push(await request.text());
+            if (request.url.endsWith('/dispatch/accepted')) {
+              return new Response(null, { status: 202 });
+            }
+            if (request.url.endsWith('/dispatch/finished')) {
+              return new Response(null, { status: 204 });
+            }
             return Response.json({ id: 'tk_created_1' }, { status: 201 });
           }
           return Response.json({ items: ['tk_101', 'tk_202'] }, { status: 200 });
@@ -1731,7 +1737,53 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   expect(workersGrantId).toBeTruthy();
   expect(workersGrantId).not.toBe(peopleGrantId);
 
-  // 2. Base Agent explicit confirmation in Configuration preserves JSONC comments and adds feature flag.
+  // Also turn on a people-only connector so live Worker check distinguishes usable vs unusable.
+  const peopleOnlyEntryId = 'people-only-e2e';
+  const peopleOnlyProposal = makeNoSecretProposal(peopleOnlyEntryId);
+  const peopleOnlyConnection = {
+    kind: 'http-openapi' as const,
+    connectionId: `${peopleOnlyEntryId}-conn`,
+    endpoint: peopleOnlyProposal.endpoint,
+    accountId: 'people-only-account',
+    connectionValues: {},
+    workspaceIds: [stack.primaryWorkspaceId],
+    audiences: { people: true, workers: false },
+    grants: {},
+  };
+  const poCheck1 = await stack.client.operations['action.connector-check']({
+    workspaceId: stack.primaryWorkspaceId,
+    ...peopleOnlyProposal,
+    connection: peopleOnlyConnection,
+  });
+  const poStage = await stack.client.operations['administration.connector-stage']({
+    catalogScope: { kind: 'server' },
+    entryId: peopleOnlyEntryId,
+    requestId: randomUUID(),
+    expectedRevision: poCheck1.catalogRevision ?? 0,
+    expectedPolicyWrites: poCheck1.policyWrites ?? undefined,
+    expectedProposalDigest: poCheck1.proposalDigest,
+    proposedEndpoint: peopleOnlyProposal.endpoint,
+    declaration: peopleOnlyProposal.declaration,
+  });
+  const poCheck2 = await stack.client.operations['action.connector-check']({
+    workspaceId: stack.primaryWorkspaceId,
+    ...peopleOnlyProposal,
+    connection: peopleOnlyConnection,
+  });
+  await stack.client.operations['administration.connector-select']({
+    catalogScope: { kind: 'server' },
+    entryId: peopleOnlyEntryId,
+    requestId: randomUUID(),
+    expectedRevision: poCheck2.catalogRevision ?? poStage.revision,
+    expectedPolicyWrites: poCheck2.policyWrites ?? undefined,
+    expectedProposalDigest: poCheck2.proposalDigest,
+    versionDigest: poStage.versionDigest,
+    connection: peopleOnlyConnection,
+    confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
+  });
+
+  // 2. Base Agent explicit confirmation in Configuration preserves JSONC comments, adds feature flag,
+  //    and runs live administration.connector-worker-check after applying configuration.
   const agentFiles = (await stack.client.operations['runtime.file-list']({})).files.filter(
     (file) => file.kind === 'agent'
   );
@@ -1742,9 +1794,12 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   const agentFileName = targetAgentFile.path.split('/').pop()!;
   await page.getByRole('row', { name: agentFileName }).click();
   await expect(page.getByText(/Outside systems for /i)).toBeVisible();
-  await expect(page.getByText('Available to Workers').first()).toBeVisible();
+  // Before confirming and applying, live connector-worker-check must not fabricate Worker availability.
+  await expect(page.getByText('Available to Workers')).toHaveCount(0);
   await page.getByText(entryId, { exact: true }).click();
   await expect(page.getByRole('switch', { name: entryId })).toBeChecked();
+  await page.getByText(peopleOnlyEntryId, { exact: true }).click();
+  await expect(page.getByRole('switch', { name: peopleOnlyEntryId })).toBeChecked();
   await page.getByRole('button', { name: 'Confirm these systems' }).click();
   await page.getByRole('button', { name: 'Save file' }).click();
   await expect
@@ -1761,6 +1816,50 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
     })
   ).content;
   expect(savedAgentContent).toContain(`"${entryId}"`);
+  expect(savedAgentContent).toContain(`"${peopleOnlyEntryId}"`);
+  const targetAgentId = savedAgentContent.match(/"id"\s*:\s*"([^"]+)"/)?.[1];
+  expect(targetAgentId).toBeTruthy();
+
+  await page.getByRole('button', { name: 'Apply saved configuration' }).click();
+  await expect(page.getByText('Configuration applied')).toBeVisible();
+  await expect(page.getByText('Available to Workers', { exact: true })).toBeVisible();
+  await expect(page.getByText('Unavailable to Workers', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText(new RegExp(`${peopleOnlyEntryId} is unavailable to Workers in`, 'i'))
+  ).toBeVisible();
+
+  // Command-line parity for live administration.connector-worker-check across both Workspaces.
+  const cliWorkerCheckPrimary = await runCliJson<{
+    ok: true;
+    data: {
+      workspaceId: string;
+      agentId: string;
+      selections: { entryId: string; usable: boolean }[];
+    };
+  }>(['ops', 'call', 'administration.connector-worker-check', '--input', '-'], {
+    workspaceId: stack.primaryWorkspaceId,
+    agentId: targetAgentId,
+  });
+  expect(cliWorkerCheckPrimary.data).toEqual({
+    workspaceId: stack.primaryWorkspaceId,
+    agentId: targetAgentId,
+    selections: [
+      { entryId, usable: true },
+      { entryId: peopleOnlyEntryId, usable: false },
+    ],
+  });
+  const cliWorkerCheckOther = await runCliJson<{
+    ok: true;
+    data: { selections: { entryId: string; usable: boolean }[] };
+  }>(['ops', 'call', 'administration.connector-worker-check', '--input', '-'], {
+    workspaceId: stack.otherWorkspaceId,
+    agentId: targetAgentId,
+  });
+  expect(cliWorkerCheckOther.data.selections).toEqual([
+    { entryId, usable: false },
+    { entryId: peopleOnlyEntryId, usable: false },
+  ]);
+  expect(recordedCalls).toHaveLength(0);
 
   // 3. Two identical outside writes via CLI with distinct request IDs:
   //    both wait for approval with 0 contacts and preserve their exact Action requestId.
@@ -1891,6 +1990,7 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   await expect(
     phonePage.getByText('POST https://api.example.test/projects/proj-1/tickets')
   ).toBeVisible();
+  await expect(phonePage.getByText('Fixed constants')).toBeVisible();
   await expect(phonePage.getByText('Quarterly notice').first()).toBeVisible();
   const phoneOverflow = await phonePage.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth
@@ -1964,6 +2064,69 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   expect(conflict.error.code).toBe('idempotency_key_conflict');
   expect(recordedCalls).toHaveLength(1);
 
+  // 4b. Live-Core Workspace Audit actionLinks via CLI and real browser Usage & audit page.
+  const cliAudit = await runCliJson<{
+    ok: true;
+    data: {
+      workspaceId: string;
+      actionLinks: {
+        eventId: string;
+        requestId: string;
+        operation: 'action.read' | 'action.call';
+        representedPerson: string;
+        pin?: {
+          key: { origin: string; entryId: string; actionId: string };
+          bindingRevision: number;
+        };
+        targetKeys?: string[];
+        gate?: {
+          resolution: string | null;
+          disposition: string | null;
+          answer?: { actor: { kind: string; id: string } };
+        };
+        call?: { status: string; destinationObservation?: string };
+      }[];
+    };
+  }>(
+    ['ops', 'call', 'audit.workspace-list', '--input', '-'],
+    { workspaceId: stack.primaryWorkspaceId, limit: 100 },
+    { material: [canarySecret, 'Quarterly notice', 'https://api.example.test'], exit: 0 }
+  );
+  const writeLinks = cliAudit.data.actionLinks.filter((link) => link.requestId === writeId1);
+  expect(writeLinks.length).toBeGreaterThan(0);
+  expect(writeLinks[0]).toMatchObject({
+    requestId: writeId1,
+    operation: 'action.call',
+    representedPerson: stack.localUserId,
+    pin: {
+      key: { origin: 'connector', entryId, actionId: 'create_ticket' },
+      bindingRevision: 1,
+    },
+    targetKeys: ['projectId', 'title'],
+    gate: {
+      resolution: 'granted',
+      disposition: 'approved-executed',
+      answer: { actor: { kind: 'user', id: stack.localUserId } },
+    },
+    call: { status: 'succeeded' },
+  });
+
+  await openLoadedView(page, `${stack.webUrl}/workspace/usage`);
+  await expect(page.getByRole('heading', { level: 1, name: 'Usage & audit' })).toBeVisible();
+  await page.getByRole('button', { name: /^Records$/i }).click();
+  await expect(
+    page.getByText(`Action: ${entryId} · create_ticket (revision 1)`).first()
+  ).toBeVisible();
+  await expect(page.getByText('Target fields: projectId, title').first()).toBeVisible();
+  await expect(page.getByText(`Action request: ${writeId1}`).first()).toBeVisible();
+  await expect(
+    page.getByText(`Decision: Approved by user · ${stack.localUserId}.`).first()
+  ).toBeVisible();
+  await expect(page.getByText('Outcome: Completed.').first()).toBeVisible();
+  const auditBodyText = await page.locator('main').textContent();
+  expect(auditBodyText).not.toContain(canarySecret);
+  expect(auditBodyText).not.toContain('Quarterly notice');
+
   // 5. Distinct read request IDs and lost read reply in Web stay Outcome unknown with no retry.
   await openLoadedView(page, `${stack.webUrl}/settings/outside-systems`);
   const seenReadIds: string[] = [];
@@ -1997,4 +2160,219 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
   expect(recordedCalls).toHaveLength(4);
 
   await page.context().close();
+});
+
+test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished through action.call and Workspace Audit', async () => {
+  test.setTimeout(120_000);
+  recordedCalls.length = 0;
+  recordedWriteBodies.length = 0;
+  stack = await startInProcessCoreAndWeb();
+
+  const entryId = 'dispatch-e2e';
+  const declaration = {
+    kind: 'http-openapi' as const,
+    authentication: { kind: 'none' as const },
+    connectionFields: [],
+    actions: [
+      {
+        id: 'dispatch_notice',
+        purpose: 'Dispatch one operational notice and receive empty 202 or 204.',
+        effect: 'write' as const,
+        objectType: 'notice',
+        targets: ['projectId', 'mode'],
+        dataClass: 'workspace' as const,
+        openapi: {
+          method: 'POST' as const,
+          path: '/projects/{projectId}/dispatch/{mode}',
+          parameters: [
+            {
+              name: 'projectId',
+              in: 'path' as const,
+              required: true,
+              schema: { type: 'string' as const, maxLength: 64 },
+            },
+            {
+              name: 'mode',
+              in: 'path' as const,
+              required: true,
+              schema: { type: 'string' as const, enum: ['accepted', 'finished'], maxLength: 16 },
+            },
+          ],
+          response: {
+            successStatus: [202, 204],
+            emptyBody: true as const,
+          },
+        },
+      },
+    ],
+  };
+  const connection = {
+    kind: 'http-openapi' as const,
+    connectionId: `${entryId}-conn`,
+    endpoint: 'https://api.example.test',
+    accountId: 'dispatch-account',
+    connectionValues: {},
+    workspaceIds: [stack.primaryWorkspaceId],
+    audiences: { people: true, workers: false },
+    grants: {},
+  };
+
+  const check1 = await stack.client.operations['action.connector-check']({
+    workspaceId: stack.primaryWorkspaceId,
+    entryId,
+    endpoint: connection.endpoint,
+    declaration,
+    connection,
+  });
+  const staged = await stack.client.operations['administration.connector-stage']({
+    catalogScope: { kind: 'server' },
+    entryId,
+    requestId: randomUUID(),
+    expectedRevision: check1.catalogRevision ?? 0,
+    expectedPolicyWrites: check1.policyWrites ?? undefined,
+    expectedProposalDigest: check1.proposalDigest,
+    proposedEndpoint: connection.endpoint,
+    declaration,
+  });
+  const check2 = await stack.client.operations['action.connector-check']({
+    workspaceId: stack.primaryWorkspaceId,
+    entryId,
+    endpoint: connection.endpoint,
+    declaration,
+    connection,
+  });
+  await stack.client.operations['administration.connector-select']({
+    catalogScope: { kind: 'server' },
+    entryId,
+    requestId: randomUUID(),
+    expectedRevision: check2.catalogRevision ?? staged.revision,
+    expectedPolicyWrites: check2.policyWrites ?? undefined,
+    expectedProposalDigest: check2.proposalDigest,
+    versionDigest: staged.versionDigest,
+    connection,
+    confirmedVersionHeaders: [],
+  });
+
+  const search = await runCliJson<{
+    ok: true;
+    data: {
+      items: {
+        key: { origin: string; scope?: { kind: string }; entryId?: string; actionId?: string };
+        version: string;
+        bindingRevision: number;
+      }[];
+    };
+  }>(['ops', 'call', 'action.search', '--input', '-'], {
+    workspaceId: stack.primaryWorkspaceId,
+    query: entryId,
+    limit: 20,
+  });
+  const pin = search.data.items.find(
+    (item) =>
+      item.key.origin === 'connector' &&
+      item.key.entryId === entryId &&
+      item.key.actionId === 'dispatch_notice'
+  );
+  expect(pin).toBeTruthy();
+
+  const runApprovedWrite = async (mode: 'accepted' | 'finished') => {
+    const requestId = randomUUID();
+    const args = { projectId: 'proj-9', mode };
+    const ask = await runCliJson<{
+      ok: false;
+      requestId: string;
+      error: {
+        code: string;
+        details: {
+          workspaceId: string;
+          threadId: string;
+          turnId: string;
+          approvalRequestId: string;
+        };
+      };
+    }>(
+      ['ops', 'call', 'action.call', '--input', '-'],
+      {
+        workspaceId: stack!.primaryWorkspaceId,
+        key: pin!.key,
+        version: pin!.version,
+        bindingRevision: pin!.bindingRevision,
+        arguments: args,
+        requestId,
+      },
+      { material: [], exit: 4 }
+    );
+    expect(ask.error.code).toBe('approval_required');
+    await stack!.client.operations['approval.respond']({
+      workspaceId: ask.error.details.workspaceId,
+      threadId: ask.error.details.threadId,
+      turnId: ask.error.details.turnId,
+      approvalRequestId: ask.error.details.approvalRequestId,
+      decision: 'granted',
+      requestId: randomUUID(),
+    });
+    const replay = await runCliJson<{
+      ok: true;
+      requestId: string;
+      notice?: string;
+      data: {
+        result: unknown;
+        externallyInfluenced?: boolean;
+        destinationObservation?: string;
+      };
+    }>(['ops', 'call', 'action.call', '--input', '-'], {
+      workspaceId: stack!.primaryWorkspaceId,
+      key: pin!.key,
+      version: pin!.version,
+      bindingRevision: pin!.bindingRevision,
+      arguments: args,
+      requestId,
+    });
+    return { requestId, replay };
+  };
+
+  const acceptedWrite = await runApprovedWrite('accepted');
+  const finishedWrite = await runApprovedWrite('finished');
+
+  expect(recordedCalls.map((call) => `${call.method} ${call.url}`)).toEqual([
+    'POST https://api.example.test/projects/proj-9/dispatch/accepted',
+    'POST https://api.example.test/projects/proj-9/dispatch/finished',
+  ]);
+  // Live Core on 80f0aa566398 withholds optional destinationObservation pending origin cutover:
+  // neither empty-body 202 nor 204 fabricates a completion payload or unverified observation.
+  expect(acceptedWrite.replay.data).toEqual({ result: null, externallyInfluenced: true });
+  expect(acceptedWrite.replay.data.destinationObservation).toBeUndefined();
+  expect(finishedWrite.replay.data).toEqual({ result: null, externallyInfluenced: true });
+  expect(finishedWrite.replay.data.destinationObservation).toBeUndefined();
+
+  const audit = await runCliJson<{
+    ok: true;
+    data: {
+      actionLinks: {
+        requestId: string;
+        operation: string;
+        gate?: { resolution: string | null; disposition: string | null };
+        call?: { status: string; destinationObservation?: string };
+      }[];
+    };
+  }>(['ops', 'call', 'audit.workspace-list', '--input', '-'], {
+    workspaceId: stack.primaryWorkspaceId,
+    limit: 100,
+  });
+  const link202 = audit.data.actionLinks.find((link) => link.requestId === acceptedWrite.requestId);
+  const link204 = audit.data.actionLinks.find((link) => link.requestId === finishedWrite.requestId);
+  expect(link202).toMatchObject({
+    requestId: acceptedWrite.requestId,
+    operation: 'action.call',
+    gate: { resolution: 'granted', disposition: 'approved-executed' },
+    call: { status: 'succeeded' },
+  });
+  expect(link202?.call?.destinationObservation).toBeUndefined();
+  expect(link204).toMatchObject({
+    requestId: finishedWrite.requestId,
+    operation: 'action.call',
+    gate: { resolution: 'granted', disposition: 'approved-executed' },
+    call: { status: 'succeeded' },
+  });
+  expect(link204?.call?.destinationObservation).toBeUndefined();
 });
