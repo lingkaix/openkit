@@ -249,11 +249,14 @@ describe('OutsideSystemsScreen', () => {
     expect(screen.getByText('Input schema (send_notice)')).toBeVisible();
     expect(screen.getByText('Output schema (send_notice)')).toBeVisible();
 
-    expect(screen.queryByRole('switch', { name: /worker/i })).not.toBeInTheDocument();
+    // V-5 disposition (REVIEW-LINE-P): explicit audience controls default to people only;
+    // Workers stay off until explicitly selected and no permission is implied by selection.
+    expect(screen.getByRole('switch', { name: 'People and their agents' })).toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Workers' })).not.toBeChecked();
     expect(screen.queryByText(/\ballowed\b/i)).not.toBeInTheDocument();
     expect(
       screen.getByText(
-        /Agents and people can do only what Policy allows; Workers cannot use it yet\./i
+        /Turning this on connects issue-tracker to the selected Workspaces\. Policy still decides each use\. A Worker also needs this system in its Agent setup\./i
       )
     ).toBeVisible();
   });

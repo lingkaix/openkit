@@ -29,10 +29,13 @@ import {
   type ActivationStepKey,
   type ActivationStepStatus,
   activationBlocker,
+  type ConnectorAudience,
   type ConnectorInspectOutput,
   classifyActivationError,
+  classifyReadActionError,
   createInitialActivationState,
   currentSelectionFromInspect,
+  DEFAULT_AUDIENCES,
   type GeneralConnectorDeclaration,
   hasUnknownActivationStep,
   isActivationComplete,
@@ -40,8 +43,10 @@ import {
   type ProjectedPreviewAction,
   parseProposalText,
   projectConnectorPreview,
+  type ReadActionErrorState,
   reconcileActivationFromLiveState,
   refusedSecretVersion,
+  type SelectedAudiences,
   type ServerInspectStatus,
   STEP_ORDER,
   safeOperationMessage,
@@ -60,9 +65,17 @@ const CONNECTION_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const STEP_LABELS: Readonly<Record<ActivationStepKey, string>> = {
   stage: '1. Save this definition',
   secret: '2. Save secret in Server Vault',
-  grant: '3. Limit secret to this address and these Workspaces',
+  grant: '3. Permission for people and their agents',
+  'grant-workers': '3b. Permission for Workers',
   select: '4. Turn on for chosen Workspaces',
 };
+
+function formatAudiences(audiences: SelectedAudiences): string {
+  const parts: string[] = [];
+  if (audiences.people) parts.push('People and their agents');
+  if (audiences.workers) parts.push('Workers');
+  return parts.length > 0 ? parts.join(', ') : 'None';
+}
 
 function stepTone(
   status: ActivationStepStatus
@@ -175,6 +188,7 @@ export function OutsideSystemsScreen() {
   const [confirmedReads, setConfirmedReads] = useState(false);
   const [confirmedVersionHeaders, setConfirmedVersionHeaders] = useState(false);
   const [selectedWorkspaceIds, setSelectedWorkspaceIds] = useState<readonly string[]>([]);
+  const [selectedAudiences, setSelectedAudiences] = useState<SelectedAudiences>(DEFAULT_AUDIENCES);
   const [accountId, setAccountId] = useState('');
   const [connectionId, setConnectionId] = useState('');
   const [connectionValues, setConnectionValues] = useState<Readonly<Record<string, string>>>({});
@@ -226,7 +240,9 @@ export function OutsideSystemsScreen() {
   const [hasRunRead, setHasRunRead] = useState(false);
   const [readArgsText, setReadArgsText] = useState('{}');
   const [readRunBusy, setReadRunBusy] = useState(false);
-  const [readRunError, setReadRunError] = useState<string | null>(null);
+  const [readRequestId, setReadRequestId] = useState<string | null>(null);
+  const [readRunError, setReadRunError] = useState<ReadActionErrorState | null>(null);
+  const [readValidationError, setReadValidationError] = useState<string | null>(null);
   const [readResult, setReadResult] = useState<{
     readonly value: string;
     readonly incomplete: boolean;
@@ -282,7 +298,7 @@ export function OutsideSystemsScreen() {
     unknownStep !== 'secret' &&
     !resent &&
     Boolean(activation?.inspection) &&
-    (!activation?.staleReason || unknownStep !== 'grant');
+    (!activation?.staleReason || (unknownStep !== 'grant' && unknownStep !== 'grant-workers'));
   const reviewBusy = checking || verifyingState || writing;
   const sourceLocked = connection.failed || reviewBusy || unknownStepActive;
   const unknownStepActiveRef = useRef(unknownStepActive);
@@ -325,9 +341,11 @@ export function OutsideSystemsScreen() {
     setReadActions([]);
     setSelectedReadKey('');
     setReadArgsText('{}');
+    setReadRequestId(null);
     setReadResult(null);
     setReadSearchError(null);
     setReadRunError(null);
+    setReadValidationError(null);
   }, []);
 
   // Deep link loader: `/settings/outside-systems?workspaceId=...&artifactId=...&version=...`
@@ -378,6 +396,7 @@ export function OutsideSystemsScreen() {
         setConnectionId('');
         setConnectionValues({});
         setSelectedWorkspaceIds([]);
+        setSelectedAudiences(DEFAULT_AUDIENCES);
         clearSecretField();
         setPreview(null);
         setActivation(null);
@@ -420,24 +439,61 @@ export function OutsideSystemsScreen() {
     };
   }, [client, clearSecretField, deepWs, deepArtifactId, deepVersionRaw, resetReadVerification]);
 
-  function invalidateUnsavedGrant() {
+  function pendingGrantStepsFor(
+    needsSecret: boolean,
+    audiences: SelectedAudiences
+  ): Pick<ActivationRunState['steps'], 'grant' | 'grant-workers'> {
+    return {
+      grant:
+        !needsSecret || !audiences.people
+          ? {
+              step: 'grant',
+              status: 'not-needed',
+              requestId: null,
+              detail: !needsSecret
+                ? 'No secret limit is needed when no secret is used.'
+                : 'People and their agents are not selected.',
+            }
+          : {
+              step: 'grant',
+              status: 'pending',
+              requestId: null,
+              detail:
+                'Makes sure the secret can be used only for people and their agents at this address and these Workspaces.',
+            },
+      'grant-workers':
+        !needsSecret || !audiences.workers
+          ? {
+              step: 'grant-workers',
+              status: 'not-needed',
+              requestId: null,
+              detail: !needsSecret
+                ? 'No secret limit is needed when no secret is used.'
+                : 'Workers are not selected.',
+            }
+          : {
+              step: 'grant-workers',
+              status: 'pending',
+              requestId: null,
+              detail:
+                'Makes sure the secret can be used only for Workers at this address and these Workspaces.',
+            },
+    };
+  }
+
+  function invalidateUnsavedGrant(nextAudiences = selectedAudiences) {
     setActivation((prev) => {
       if (!prev || prev.steps.select.status === 'saved') return prev;
       if (hasUnknownActivationStep(prev)) return prev;
-      if (prev.steps.grant.status === 'not-needed') return { ...prev, inspection: null };
+      const needsSecret = preview?.authentication.kind !== 'none';
       return {
         ...prev,
         peopleGrantId: null,
+        workersGrantId: null,
         inspection: null,
         steps: {
           ...prev.steps,
-          grant: {
-            step: 'grant',
-            status: 'pending',
-            requestId: null,
-            detail:
-              'Creates a Vault grant bound to this exact version, address, account, and Workspaces.',
-          },
+          ...pendingGrantStepsFor(needsSecret, nextAudiences),
         },
       };
     });
@@ -458,6 +514,7 @@ export function OutsideSystemsScreen() {
         secretVersion: selected?.currentVersion ?? null,
         inspection: null,
         peopleGrantId: null,
+        workersGrantId: null,
         steps: {
           ...prev.steps,
           secret: referenceId
@@ -473,13 +530,7 @@ export function OutsideSystemsScreen() {
                 requestId: null,
                 detail: 'Stores the entered secret in the Server Vault.',
               },
-          grant: {
-            step: 'grant',
-            status: 'pending',
-            requestId: null,
-            detail:
-              'Creates a Vault grant bound to this exact version, address, account, and Workspaces.',
-          },
+          ...pendingGrantStepsFor(true, selectedAudiences),
         },
       };
     });
@@ -512,7 +563,8 @@ export function OutsideSystemsScreen() {
   function buildCheckConnectionPayload(
     targetEndpoint: string,
     targetAuthKind: 'none' | 'header',
-    grantId: string | null,
+    grantIds: { readonly people: string | null; readonly workers: string | null },
+    targetAudiences: SelectedAudiences,
     targetConnId: string,
     targetAccountId: string,
     targetWorkspaceIds: readonly string[],
@@ -520,8 +572,19 @@ export function OutsideSystemsScreen() {
   ): OperationInput<'action.connector-check'>['connection'] | undefined {
     const cleanConnId = targetConnId.trim();
     const cleanAcct = targetAccountId.trim();
-    if (!CONNECTION_ID_RE.test(cleanConnId) || !cleanAcct || targetWorkspaceIds.length === 0) {
+    if (
+      !CONNECTION_ID_RE.test(cleanConnId) ||
+      !cleanAcct ||
+      targetWorkspaceIds.length === 0 ||
+      (!targetAudiences.people && !targetAudiences.workers)
+    ) {
       return undefined;
+    }
+    const grants: Record<string, { secret: string }> = {};
+    if (targetAuthKind === 'header') {
+      if (targetAudiences.people && grantIds.people) grants.people = { secret: grantIds.people };
+      if (targetAudiences.workers && grantIds.workers)
+        grants.workers = { secret: grantIds.workers };
     }
     return {
       kind: 'http-openapi',
@@ -530,8 +593,8 @@ export function OutsideSystemsScreen() {
       accountId: cleanAcct,
       connectionValues: connValues,
       workspaceIds: [...targetWorkspaceIds],
-      audiences: { people: true, workers: false },
-      grants: targetAuthKind === 'header' && grantId ? { people: { secret: grantId } } : {},
+      audiences: { ...targetAudiences },
+      grants,
     };
   }
 
@@ -605,11 +668,16 @@ export function OutsideSystemsScreen() {
       const nextConnValues = switchedTarget
         ? {}
         : collectConnectionValues(parsed.declarationFields, connectionValues);
+      const nextAudiences = switchedTarget ? DEFAULT_AUDIENCES : selectedAudiences;
       const checkConnection = !switchedTarget
         ? buildCheckConnectionPayload(
             parsed.endpoint,
             parsed.declaration.authentication.kind,
-            activation?.peopleGrantId ?? null,
+            {
+              people: activation?.peopleGrantId ?? null,
+              workers: activation?.workersGrantId ?? null,
+            },
+            nextAudiences,
             connectionId,
             accountId,
             nextWorkspaces,
@@ -661,6 +729,7 @@ export function OutsideSystemsScreen() {
       setStopped(false);
       setNeedsInspection(false);
       setSelectedWorkspaceIds(nextWorkspaces);
+      setSelectedAudiences(nextAudiences);
       setConnectionId((prev) =>
         switchedTarget
           ? defaultConnectionId(parsed.entryId)
@@ -680,6 +749,7 @@ export function OutsideSystemsScreen() {
           inspect,
           fallbackCatalogRevision: serverRevision,
           connectionCheckedByCore: Boolean(checkConnection),
+          audiences: nextAudiences,
         })
       );
     } catch (error) {
@@ -717,7 +787,8 @@ export function OutsideSystemsScreen() {
     const checkConnection = buildCheckConnectionPayload(
       preview.endpoint,
       preview.authentication.kind,
-      review.peopleGrantId,
+      { people: review.peopleGrantId, workers: review.workersGrantId },
+      selectedAudiences,
       connectionId,
       accountId,
       selectedWorkspaceIds,
@@ -751,6 +822,7 @@ export function OutsideSystemsScreen() {
         expectedAccountId: accountId.trim(),
         expectedConnectionId: connectionId.trim(),
         expectedConnectionValues: connValues,
+        expectedAudiences: selectedAudiences,
         connectionCheckedByCore: Boolean(checkConnection),
       });
       setActivation(checked);
@@ -957,25 +1029,48 @@ export function OutsideSystemsScreen() {
       }
     }
 
-    // Step 3: Create destination-, version-, and audience-bound Vault grant (people audience only in step 1).
-    if (
-      preview.authentication.kind === 'header' &&
-      (replay ? unknownStep === 'grant' : current.steps.grant.status === 'pending')
-    ) {
+    // Step 3 (per chosen audience): Create destination-, version-, and audience-bound Vault grants.
+    const audienceGrants: readonly {
+      readonly step: 'grant' | 'grant-workers';
+      readonly audience: ConnectorAudience;
+      readonly label: string;
+      readonly field: 'peopleGrantId' | 'workersGrantId';
+    }[] = [
+      {
+        step: 'grant',
+        audience: 'people',
+        label: 'people and their agents',
+        field: 'peopleGrantId',
+      },
+      {
+        step: 'grant-workers',
+        audience: 'workers',
+        label: 'Workers',
+        field: 'workersGrantId',
+      },
+    ];
+    for (const target of audienceGrants) {
+      if (
+        preview.authentication.kind !== 'header' ||
+        !selectedAudiences[target.audience] ||
+        !(replay ? unknownStep === target.step : current.steps[target.step].status === 'pending')
+      ) {
+        continue;
+      }
       const { secretReferenceId: referenceId, secretVersion: expectedVersion } = current;
       if (!referenceId || !expectedVersion) {
-        updateStep('grant', {
+        updateStep(target.step, {
           status: 'failed',
           detail: 'Store or select a Server Vault secret before creating a grant.',
         });
         setActivationError('Store or select a Server Vault secret before creating a grant.');
         return;
       }
-      const grantRequestId = current.steps.grant.requestId ?? createRequestId();
-      updateStep('grant', {
+      const grantRequestId = current.steps[target.step].requestId ?? createRequestId();
+      updateStep(target.step, {
         status: 'running',
         requestId: grantRequestId,
-        detail: 'Creating Server Vault grant for people in the chosen Workspaces…',
+        detail: `Creating Server Vault permission for ${target.label} in the chosen Workspaces…`,
       });
       try {
         const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
@@ -984,7 +1079,7 @@ export function OutsideSystemsScreen() {
           versionDigest,
           expectedVersion,
           slot: 'secret' as const,
-          audience: 'people' as const,
+          audience: target.audience,
           authentication: preview.authentication,
           connection: {
             kind: 'http-openapi' as const,
@@ -1002,33 +1097,33 @@ export function OutsideSystemsScreen() {
         });
         if (!writingRef.current) return;
         updateStep(
-          'grant',
+          target.step,
           {
             status: 'saved',
             requestId: grantRequestId,
-            detail: `Permission ${createdGrant.grantId} was saved for this version and address.`,
+            detail: `Permission ${createdGrant.grantId} was saved for ${target.label} at this version and address.`,
           },
-          { peopleGrantId: createdGrant.grantId }
+          { [target.field]: createdGrant.grantId }
         );
         if (replay) return handleCheckCurrentState(current);
       } catch (error) {
         const version = refusedSecretVersion(error);
         if (!replay && version !== null) {
           const message = `Someone else replaced this secret. The Server reported version ${version}. No permission was created by this request. Check the proposal again and review the secret.`;
-          updateStep('grant', { status: 'failed', detail: message }, { staleReason: message });
+          updateStep(target.step, { status: 'failed', detail: message }, { staleReason: message });
           await serverSecrets.refetch();
           return;
         }
         handleStepFailure(
-          'grant',
+          target.step,
           error,
-          'Could not create the Server Vault grant for this outside system.'
+          `OpenKit hasn't confirmed permission for ${target.label}. Check this request before turning the system on.`
         );
         return;
       }
     }
 
-    // Step 4: Turn on the reviewed version and connection together (people audience only in step 1).
+    // Step 4: Turn on the reviewed version and connection together for the chosen audiences.
     if (replay ? unknownStep === 'select' : current.steps.select.status === 'pending') {
       const selectRequestId = current.steps.select.requestId ?? createRequestId();
       const expectedRevision = current.observedCatalogRevision;
@@ -1039,12 +1134,36 @@ export function OutsideSystemsScreen() {
         );
         return;
       }
+      // Guard: never select an audience whose required Vault grant is unverified.
+      if (preview.authentication.kind !== 'none') {
+        if (selectedAudiences.people && !current.peopleGrantId) {
+          setActivationError(
+            "OpenKit hasn't confirmed permission for people and their agents. Check this request before turning the system on."
+          );
+          return;
+        }
+        if (selectedAudiences.workers && !current.workersGrantId) {
+          setActivationError(
+            "OpenKit hasn't confirmed permission for Workers. Check this request before turning the system on."
+          );
+          return;
+        }
+      }
       const versionDigest = current.stagedVersionDigest ?? preview.declarationDigest;
       updateStep('select', {
         status: 'running',
         requestId: selectRequestId,
         detail: 'Turning on reviewed outside system…',
       });
+      const selectionGrants: Record<string, { secret: string }> = {};
+      if (preview.authentication.kind !== 'none') {
+        if (selectedAudiences.people && current.peopleGrantId) {
+          selectionGrants.people = { secret: current.peopleGrantId };
+        }
+        if (selectedAudiences.workers && current.workersGrantId) {
+          selectionGrants.workers = { secret: current.workersGrantId };
+        }
+      }
       try {
         const selected = await client.operations['administration.connector-select']({
           catalogScope: { kind: 'server' },
@@ -1062,11 +1181,8 @@ export function OutsideSystemsScreen() {
             accountId: accountId.trim(),
             connectionValues: filteredConnValues,
             workspaceIds: [...selectedWorkspaceIds],
-            audiences: { people: true, workers: false },
-            grants:
-              preview.authentication.kind !== 'none' && current.peopleGrantId
-                ? { people: { secret: current.peopleGrantId } }
-                : {},
+            audiences: { ...selectedAudiences },
+            grants: selectionGrants,
           },
         });
         if (!writingRef.current) return;
@@ -1257,7 +1373,7 @@ export function OutsideSystemsScreen() {
   async function handleRunRead() {
     const targetWs = readWorkspaceId || currentWorkspaceId || workspaceChoices[0]?.id || '';
     if (!targetWs || !chosenRead) {
-      setReadRunError('Search for and select a read Action first.');
+      setReadValidationError('Search for and select a read Action first.');
       return;
     }
     let parsedArgs: Record<string, unknown>;
@@ -1268,13 +1384,17 @@ export function OutsideSystemsScreen() {
       }
       parsedArgs = raw as Record<string, unknown>;
     } catch {
-      setReadRunError('Read arguments must be a valid JSON object.');
+      setReadValidationError('Read arguments must be a valid JSON object.');
       return;
     }
 
     const seq = ++readSeqRef.current;
+    // Generate and show the request ID before submission so every read is independently trackable.
+    const requestId = createRequestId();
     setHasRunRead(true);
     setReadRunBusy(true);
+    setReadRequestId(requestId);
+    setReadValidationError(null);
     setReadRunError(null);
     setReadResult(null);
     try {
@@ -1284,6 +1404,7 @@ export function OutsideSystemsScreen() {
         version: chosenRead.version,
         bindingRevision: chosenRead.bindingRevision,
         arguments: parsedArgs as OperationInput<'action.read'>['arguments'],
+        requestId,
       });
       if (seq !== readSeqRef.current) return;
       setReadResult({
@@ -1292,9 +1413,9 @@ export function OutsideSystemsScreen() {
       });
     } catch (error) {
       if (seq !== readSeqRef.current) return;
-      if (error instanceof ApiCallError && [401, 403].includes(error.status))
-        resetReadVerification();
-      setReadRunError(safeOperationMessage(error, 'The read Action did not complete.'));
+      const classified = classifyReadActionError(error, targetWs);
+      if (classified.kind === 'denied') resetReadVerification();
+      setReadRunError(classified);
     } finally {
       if (seq === readSeqRef.current) setReadRunBusy(false);
     }
@@ -1309,6 +1430,7 @@ export function OutsideSystemsScreen() {
     confirmedReads,
     confirmedVersionHeaders,
     selectedWorkspaceIds,
+    audiences: selectedAudiences,
     accountId,
     connectionId,
     requiredConnectionFields: requiredConnectionFields.filter((f) => f.required).map((f) => f.name),
@@ -1833,6 +1955,39 @@ export function OutsideSystemsScreen() {
                   )}
                 </fieldset>
 
+                <fieldset className="flex flex-col gap-2 border-0 p-0">
+                  <legend className="text-xs font-bold text-fg-strong">
+                    Who may use this system
+                  </legend>
+                  <div className="flex flex-col gap-1">
+                    <Switch
+                      isSelected={selectedAudiences.people}
+                      isDisabled={choicesLocked}
+                      onChange={(next) => {
+                        const updated = { ...selectedAudiences, people: next };
+                        setSelectedAudiences(updated);
+                        invalidateUnsavedGrant(updated);
+                      }}
+                    >
+                      People and their agents
+                    </Switch>
+                    <Switch
+                      isSelected={selectedAudiences.workers}
+                      isDisabled={choicesLocked}
+                      onChange={(next) => {
+                        const updated = { ...selectedAudiences, workers: next };
+                        setSelectedAudiences(updated);
+                        invalidateUnsavedGrant(updated);
+                      }}
+                    >
+                      Workers
+                    </Switch>
+                  </div>
+                  <p className="text-xs text-fg-muted">
+                    A Worker also needs this system in its Agent setup.
+                  </p>
+                </fieldset>
+
                 {preview.authentication.kind !== 'none' ? (
                   <div className="flex flex-col gap-3 border-t border-separator pt-3">
                     <h3 className="text-sm font-bold text-fg-strong">
@@ -1887,13 +2042,18 @@ export function OutsideSystemsScreen() {
                 ) : null}
               </div>
 
-              {/* Four explicit steps */}
+              {/* Explicit activation steps */}
               <section
                 aria-label="Activation steps"
                 className="flex flex-col gap-2 border-t border-separator pt-3"
               >
                 <h3 className="text-base font-heading text-fg-strong">Steps</h3>
-                {STEP_ORDER.map((stepKey) => {
+                {STEP_ORDER.filter(
+                  (stepKey) =>
+                    stepKey !== 'grant-workers' ||
+                    selectedAudiences.workers ||
+                    activation.steps['grant-workers'].status !== 'not-needed'
+                ).map((stepKey) => {
                   const record = activation.steps[stepKey];
                   return (
                     <ListRow key={stepKey} className="flex-wrap">
@@ -1956,7 +2116,8 @@ export function OutsideSystemsScreen() {
                       {unknownStep === 'secret' ||
                       resent ||
                       stopped ||
-                      (unknownStep === 'grant' && activation.staleReason) ? (
+                      ((unknownStep === 'grant' || unknownStep === 'grant-workers') &&
+                        activation.staleReason) ? (
                         <p>
                           Do not send another request. Ask a Server administrator to check this ID
                           in Audit and inspect the system. In{' '}
@@ -2023,8 +2184,8 @@ export function OutsideSystemsScreen() {
               ) : null}
 
               <p className="text-xs text-fg-muted">
-                Turning this on connects the system for the chosen Workspaces. Agents and people can
-                do only what Policy allows; Workers cannot use it yet.
+                Turning this on connects {preview.entryId} to the selected Workspaces. Policy still
+                decides each use. A Worker also needs this system in its Agent setup.
               </p>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -2178,8 +2339,10 @@ export function OutsideSystemsScreen() {
                       readSeqRef.current += 1;
                       setSelectedReadKey(String(key));
                       setReadArgsText('{}');
+                      setReadRequestId(null);
                       setReadResult(null);
                       setReadRunError(null);
+                      setReadValidationError(null);
                     }
                   }}
                   items={readActions.map((item) => ({
@@ -2222,7 +2385,60 @@ export function OutsideSystemsScreen() {
               </div>
             ) : null}
 
-            {readRunError ? <InlineAlert message={readRunError} /> : null}
+            {readRequestId ? (
+              <p className="break-all text-xs text-fg-muted">Request ID: {readRequestId}</p>
+            ) : null}
+
+            {readValidationError ? <InlineAlert message={readValidationError} /> : null}
+
+            {readRunError?.kind === 'approval-required' ? (
+              <InlineAlert
+                variant="notice"
+                title="Waiting for approval"
+                message={
+                  <div className="flex flex-col gap-2">
+                    <p>
+                      Waiting for approval. OpenKit hasn’t contacted{' '}
+                      {chosenRead?.endpoint ?? 'this system'}.
+                    </p>
+                    <p>
+                      <Link
+                        className="text-accent underline"
+                        to={`/w/${readRunError.workspaceId}/t/${readRunError.threadId}`}
+                      >
+                        View request
+                      </Link>
+                    </p>
+                  </div>
+                }
+              />
+            ) : readRunError?.kind === 'approval-running' ? (
+              <InlineAlert
+                variant="notice"
+                title="Approval in progress"
+                message="This request is waiting on an approval that is already running. Check the original request before starting another read."
+              />
+            ) : readRunError?.kind === 'unknown' ? (
+              <InlineAlert
+                variant="notice"
+                title="Outcome unknown"
+                message={
+                  <div className="flex flex-col gap-2">
+                    <p>
+                      We can’t confirm whether the read finished. Check the request before starting
+                      another read.
+                    </p>
+                    <p>
+                      <Link className="text-accent underline" to="/settings/usage">
+                        View activity
+                      </Link>
+                    </p>
+                  </div>
+                }
+              />
+            ) : readRunError ? (
+              <InlineAlert message={readRunError.message} />
+            ) : null}
 
             {readResult ? (
               <div className="flex flex-col gap-2">
@@ -2230,7 +2446,7 @@ export function OutsideSystemsScreen() {
                   <InlineAlert
                     variant="notice"
                     title="Incomplete result"
-                    message="The outside system returned errors alongside partial data."
+                    message="The report stops at the last page OpenKit could read."
                   />
                 ) : null}
                 <p className="text-xs text-fg-muted">
@@ -2339,7 +2555,7 @@ export function OutsideSystemsScreen() {
                     Binding revision {inspected.entry.binding.revision}
                     {'kind' in inspected.entry.binding.connection &&
                     inspected.entry.binding.connection.kind === 'http-openapi'
-                      ? ` · ${inspected.entry.binding.connection.endpoint} · Account ${redactSecretShapedText(inspected.entry.binding.connection.accountId)}`
+                      ? ` · ${inspected.entry.binding.connection.endpoint} · Account ${redactSecretShapedText(inspected.entry.binding.connection.accountId)} · Audiences: ${formatAudiences(inspected.entry.binding.connection.audiences)}`
                       : ''}
                   </p>
                 ) : null}

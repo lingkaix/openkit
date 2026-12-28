@@ -150,8 +150,19 @@ export interface ProjectedConnectorPreview {
   }[];
 }
 
+/** Audience eligible to invoke a general outside system connection. */
+export type ConnectorAudience = 'people' | 'workers';
+
+/** Explicit audience selection for turning on a general outside system. */
+export interface SelectedAudiences {
+  readonly people: boolean;
+  readonly workers: boolean;
+}
+
+export const DEFAULT_AUDIENCES: SelectedAudiences = { people: true, workers: false };
+
 /** Ordered steps to turn on a reviewed outside system. */
-export type ActivationStepKey = 'stage' | 'secret' | 'grant' | 'select';
+export type ActivationStepKey = 'stage' | 'secret' | 'grant' | 'grant-workers' | 'select';
 
 /** Observed state of one activation step. */
 export type ActivationStepStatus =
@@ -183,6 +194,7 @@ export interface ActivationRunState {
   readonly secretReferenceId: string | null;
   readonly secretVersion: number | null;
   readonly peopleGrantId: string | null;
+  readonly workersGrantId: string | null;
   readonly staleReason: string | null;
   readonly inspection: {
     readonly selection: ProjectedCurrentSelection | null;
@@ -191,6 +203,20 @@ export interface ActivationRunState {
   } | null;
   readonly steps: Readonly<Record<ActivationStepKey, ActivationStepRecord>>;
 }
+
+/** Classified outcome when `action.read` does not return a direct result. */
+export type ReadActionErrorState =
+  | {
+      readonly kind: 'approval-required';
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly approvalRequestId: string;
+    }
+  | { readonly kind: 'approval-running' }
+  | { readonly kind: 'denied'; readonly message: string }
+  | { readonly kind: 'refused'; readonly message: string }
+  | { readonly kind: 'unknown' };
 
 /** Result of parsing pasted or uploaded proposal text. */
 export type ParsedProposalDocument =
@@ -208,7 +234,13 @@ export type ParsedProposalDocument =
     }
   | { readonly ok: false; readonly message: string };
 
-const STEP_ORDER: readonly ActivationStepKey[] = ['stage', 'secret', 'grant', 'select'];
+const STEP_ORDER: readonly ActivationStepKey[] = [
+  'stage',
+  'secret',
+  'grant',
+  'grant-workers',
+  'select',
+];
 
 export { STEP_ORDER };
 
@@ -270,8 +302,9 @@ export function uniqueConfirmedVersionHeaders(
   return out;
 }
 
-function matchingPeopleGrant(
+function matchingAudienceGrant(
   preview: ProjectedConnectorPreview,
+  audience: ConnectorAudience,
   options: {
     readonly connectionCheckedByCore: boolean;
     readonly expectedSecretReferenceId: string | null;
@@ -281,7 +314,7 @@ function matchingPeopleGrant(
   if (!options.connectionCheckedByCore) return null;
   if (preview.authentication.kind !== 'header') return null;
   for (const grant of preview.usableGrants) {
-    if (grant.audience !== 'people' || !grant.usable || !grant.grantId) continue;
+    if (grant.audience !== audience || !grant.usable || !grant.grantId) continue;
     // Core verifies the Vault field for this connection. Its ID is not the HTTP header name.
     if (!grant.field || !grant.referenceId || !grant.secretVersion) continue;
     if (
@@ -693,9 +726,11 @@ export function createInitialActivationState(
     readonly inspect?: ConnectorInspectOutput | null | undefined;
     readonly fallbackCatalogRevision?: number | null | undefined;
     readonly connectionCheckedByCore?: boolean | undefined;
+    readonly audiences?: SelectedAudiences | undefined;
   } = {}
 ): ActivationRunState {
   const needsSecret = preview.authentication.kind !== 'none';
+  const audiences = options.audiences ?? DEFAULT_AUDIENCES;
   const inspect = options.inspect ?? null;
   const connectionCheckedByCore = options.connectionCheckedByCore === true;
   const selectedRef = needsSecret ? options.existingSecretReferenceId || null : null;
@@ -714,10 +749,19 @@ export function createInitialActivationState(
     preview.coreActivationSteps.some((s) => s.step === 'stage' && s.status === 'committed') ||
     (inspect?.versions.some((version) => version.digest === preview.declarationDigest) ?? false);
 
-  const existingGrant = matchingPeopleGrant(preview, {
-    connectionCheckedByCore,
-    expectedSecretReferenceId: selectedRef,
-  });
+  const existingPeopleGrant = audiences.people
+    ? matchingAudienceGrant(preview, 'people', {
+        connectionCheckedByCore,
+        expectedSecretReferenceId: selectedRef,
+      })
+    : null;
+  const existingWorkersGrant = audiences.workers
+    ? matchingAudienceGrant(preview, 'workers', {
+        connectionCheckedByCore,
+        expectedSecretReferenceId: selectedRef,
+      })
+    : null;
+  const existingSecretSource = existingPeopleGrant ?? existingWorkersGrant;
 
   const stageStep: ActivationStepRecord = alreadyStaged
     ? {
@@ -747,7 +791,7 @@ export function createInitialActivationState(
           requestId: null,
           detail: 'Uses the selected Server Vault secret.',
         }
-      : existingGrant?.referenceId
+      : existingSecretSource?.referenceId
         ? {
             step: 'secret',
             status: 'saved',
@@ -761,31 +805,67 @@ export function createInitialActivationState(
             detail: 'Saves the secret you enter in Server Vault.',
           };
 
-  const grantStep: ActivationStepRecord = !needsSecret
-    ? {
-        step: 'grant',
-        status: 'not-needed',
-        requestId: null,
-        detail: 'No secret limit is needed when no secret is used.',
-      }
-    : existingGrant?.grantId
+  const grantStep: ActivationStepRecord =
+    !needsSecret || !audiences.people
       ? {
           step: 'grant',
-          status: 'saved',
+          status: 'not-needed',
           requestId: null,
-          detail: 'The secret is already limited to this address and these Workspaces.',
+          detail: !needsSecret
+            ? 'No secret limit is needed when no secret is used.'
+            : 'People and their agents are not selected.',
         }
-      : {
-          step: 'grant',
-          status: 'pending',
+      : existingPeopleGrant?.grantId
+        ? {
+            step: 'grant',
+            status: 'saved',
+            requestId: null,
+            detail:
+              'The secret is already limited to people and their agents at this address and these Workspaces.',
+          }
+        : {
+            step: 'grant',
+            status: 'pending',
+            requestId: null,
+            detail:
+              'Makes sure the secret can be used only for people and their agents at this address and these Workspaces.',
+          };
+
+  const workersGrantStep: ActivationStepRecord =
+    !needsSecret || !audiences.workers
+      ? {
+          step: 'grant-workers',
+          status: 'not-needed',
           requestId: null,
-          detail: 'Makes sure the secret can be used only for this address and these Workspaces.',
-        };
+          detail: !needsSecret
+            ? 'No secret limit is needed when no secret is used.'
+            : 'Workers are not selected.',
+        }
+      : existingWorkersGrant?.grantId
+        ? {
+            step: 'grant-workers',
+            status: 'saved',
+            requestId: null,
+            detail:
+              'The secret is already limited to Workers at this address and these Workspaces.',
+          }
+        : {
+            step: 'grant-workers',
+            status: 'pending',
+            requestId: null,
+            detail:
+              'Makes sure the secret can be used only for Workers at this address and these Workspaces.',
+          };
+
+  const allChosenGrantsPresent =
+    !needsSecret ||
+    ((!audiences.people || existingPeopleGrant !== null) &&
+      (!audiences.workers || existingWorkersGrant !== null));
 
   // A selected connection can still name a revoked grant. Its replacement needs a new selection.
   const selectStep: ActivationStepRecord =
     connectionCheckedByCore &&
-    (!needsSecret || existingGrant !== null) &&
+    allChosenGrantsPresent &&
     preview.coreActivationSteps.some((s) => s.step === 'select' && s.status === 'committed')
       ? {
           step: 'select',
@@ -807,11 +887,12 @@ export function createInitialActivationState(
     observedCatalogRevision: reviewedCatalogRevision,
     observedPolicyWrites: preview.policyWrites,
     stagedVersionDigest: alreadyStaged ? preview.declarationDigest : null,
-    secretReferenceId: selectedRef ?? existingGrant?.referenceId ?? null,
+    secretReferenceId: selectedRef ?? existingSecretSource?.referenceId ?? null,
     secretVersion: selectedRef
       ? (options.existingSecretVersion ?? null)
-      : (existingGrant?.secretVersion ?? null),
-    peopleGrantId: existingGrant?.grantId ?? null,
+      : (existingSecretSource?.secretVersion ?? null),
+    peopleGrantId: existingPeopleGrant?.grantId ?? null,
+    workersGrantId: existingWorkersGrant?.grantId ?? null,
     staleReason: inspectRevisionMismatch
       ? 'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.'
       : null,
@@ -819,6 +900,7 @@ export function createInitialActivationState(
       stage: stageStep,
       secret: secretStep,
       grant: grantStep,
+      'grant-workers': workersGrantStep,
       select: selectStep,
     },
   };
@@ -880,6 +962,55 @@ export function isActivationComplete(state: ActivationRunState | null): boolean 
   );
 }
 
+/** Classifies an `action.read` error so waiting approvals and lost replies stay distinct from refusals. */
+export function classifyReadActionError(
+  error: unknown,
+  expectedWorkspaceId: string
+): ReadActionErrorState {
+  if (error instanceof ApiCallError) {
+    if (error.status === 409 && error.code === 'approval_required') {
+      const details = asRecord(error.details);
+      const workspaceId = asString(details?.workspaceId).trim();
+      const threadId = asString(details?.threadId).trim();
+      const turnId = asString(details?.turnId).trim();
+      const approvalRequestId = asString(details?.approvalRequestId).trim();
+      // Validate workspace and canonical ids before offering navigation to a Thread.
+      if (
+        workspaceId &&
+        workspaceId === expectedWorkspaceId &&
+        threadId &&
+        turnId &&
+        approvalRequestId
+      ) {
+        return { kind: 'approval-required', workspaceId, threadId, turnId, approvalRequestId };
+      }
+      return { kind: 'unknown' };
+    }
+    if (error.status === 409 && error.code === 'approval_running') {
+      return { kind: 'approval-running' };
+    }
+    if (error.status === 401 || error.status === 403) {
+      return {
+        kind: 'denied',
+        message: safeOperationMessage(error, 'You do not have access to run this read Action.'),
+      };
+    }
+    if (
+      error.status === 400 ||
+      error.status === 404 ||
+      error.status === 422 ||
+      error.code === 'conflict'
+    ) {
+      return {
+        kind: 'refused',
+        message: safeOperationMessage(error, 'The read Action did not complete.'),
+      };
+    }
+    return { kind: 'unknown' };
+  }
+  return { kind: 'unknown' };
+}
+
 /** Inspection describes the current Server. Only the original command can settle a step or advance the reviewed revision. */
 export function reconcileActivationFromLiveState(
   state: ActivationRunState,
@@ -892,10 +1023,12 @@ export function reconcileActivationFromLiveState(
     readonly expectedAccountId: string;
     readonly expectedConnectionId: string;
     readonly expectedConnectionValues: Readonly<Record<string, string>>;
+    readonly expectedAudiences?: SelectedAudiences | undefined;
     readonly connectionCheckedByCore: boolean;
   }
 ): ActivationRunState {
   const { preview, inspect, inspectStatus, serverCatalogRevision } = input;
+  const expectedAudiences = input.expectedAudiences ?? DEFAULT_AUDIENCES;
   const revision = inspect?.revision ?? serverCatalogRevision;
   const coherent =
     inspectStatus !== 'failed' && revision !== null && revision === preview.catalogRevision;
@@ -908,10 +1041,16 @@ export function reconcileActivationFromLiveState(
   // Require the full inspected binding (not a partial preview summary) to prove exact selection.
   const inspectedSelection =
     inspectStatus === 'found' ? currentSelectionFromInspect(inspect) : null;
-  const grantMatches =
+  const peopleGrantMatches =
     preview.authentication.kind === 'none' ||
+    !expectedAudiences.people ||
     (state.peopleGrantId !== null &&
       inspectedSelection?.grants?.people?.secret === state.peopleGrantId);
+  const workersGrantMatches =
+    preview.authentication.kind === 'none' ||
+    !expectedAudiences.workers ||
+    (state.workersGrantId !== null &&
+      inspectedSelection?.grants?.workers?.secret === state.workersGrantId);
   const selectionMatches =
     inspectedSelection !== null &&
     inspectedSelection.enabled &&
@@ -919,11 +1058,12 @@ export function reconcileActivationFromLiveState(
     inspectedSelection.connectionId === input.expectedConnectionId &&
     inspectedSelection.endpoint === preview.endpoint &&
     inspectedSelection.accountId === input.expectedAccountId &&
-    inspectedSelection.audiences.people &&
-    !inspectedSelection.audiences.workers &&
+    inspectedSelection.audiences.people === expectedAudiences.people &&
+    inspectedSelection.audiences.workers === expectedAudiences.workers &&
     equalStringSet(inspectedSelection.workspaceIds, input.expectedWorkspaceIds) &&
     equalStringRecord(inspectedSelection.connectionValues, input.expectedConnectionValues) &&
-    grantMatches;
+    peopleGrantMatches &&
+    workersGrantMatches;
 
   // One publication could be the outstanding request. It still needs an answer and blocks all dependent writes.
   const awaitingPublication =
@@ -955,11 +1095,25 @@ export function reconcileActivationFromLiveState(
 
   if (
     !computedStaleReason &&
+    expectedAudiences.people &&
     state.peopleGrantId &&
-    !matchingPeopleGrant(preview, {
+    !matchingAudienceGrant(preview, 'people', {
       connectionCheckedByCore: input.connectionCheckedByCore,
       expectedSecretReferenceId: state.secretReferenceId,
       expectedGrantId: state.peopleGrantId,
+    })
+  ) {
+    computedStaleReason =
+      'OpenKit could not confirm the permission for this secret. Review it in Vault administration.';
+  }
+  if (
+    !computedStaleReason &&
+    expectedAudiences.workers &&
+    state.workersGrantId &&
+    !matchingAudienceGrant(preview, 'workers', {
+      connectionCheckedByCore: input.connectionCheckedByCore,
+      expectedSecretReferenceId: state.secretReferenceId,
+      expectedGrantId: state.workersGrantId,
     })
   ) {
     computedStaleReason =
@@ -984,6 +1138,7 @@ export function activationBlocker(input: {
   readonly confirmedReads: boolean;
   readonly confirmedVersionHeaders: boolean;
   readonly selectedWorkspaceIds: readonly string[];
+  readonly audiences?: SelectedAudiences | undefined;
   readonly accountId: string;
   readonly connectionId: string;
   readonly requiredConnectionFields: readonly string[];
@@ -991,6 +1146,7 @@ export function activationBlocker(input: {
   readonly hasSecretInput: boolean;
   readonly selectedSecretRefId: string;
 }): string | null {
+  const audiences = input.audiences ?? DEFAULT_AUDIENCES;
   if (input.disconnected) {
     return 'Disconnected from OpenKit. Wait for the connection to return or select Retry before changing Server settings.';
   }
@@ -1031,6 +1187,9 @@ export function activationBlocker(input: {
   if (input.selectedWorkspaceIds.length === 0) {
     return 'Choose at least one Workspace for this outside system.';
   }
+  if (!audiences.people && !audiences.workers) {
+    return 'Choose at least one audience for this outside system.';
+  }
   if (!input.accountId.trim()) {
     return 'Enter an account label for this connection.';
   }
@@ -1043,7 +1202,8 @@ export function activationBlocker(input: {
     }
   }
   if (
-    input.activation.steps.grant.status === 'pending' &&
+    (input.activation.steps.grant.status === 'pending' ||
+      input.activation.steps['grant-workers'].status === 'pending') &&
     input.activation.secretReferenceId &&
     !input.activation.secretVersion
   ) {
