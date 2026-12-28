@@ -1190,4 +1190,110 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
       limit: 0,
     });
   });
+
+  it('lets a workspace-readonly recipient discover, collect, and acknowledge messages without replay while refusing reverse send', async () => {
+    const core = await start();
+    const { administrator, owner, member, workspaceId } = team;
+    const writableGrant = await issueToken(core, administrator, owner, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const readonlyGrant = await issueToken(core, administrator, member, {
+      scope: 'workspace-readonly',
+      workspaceIds: [workspaceId],
+    });
+
+    const pair = await confirmDesktopPair(
+      core,
+      owner,
+      member,
+      writableGrant.tokenId,
+      readonlyGrant.tokenId,
+      2
+    );
+    const sender = await connectAgent(core, writableGrant.token);
+    const reader = await connectAgent(core, readonlyGrant.token);
+
+    // Real /mcp tools/list: read-only recipient sees channel_receive, never channel_send.
+    const readerTools = await reader.tools();
+    expect(readerTools).toContain('channel_receive');
+    expect(readerTools).not.toContain('channel_send');
+
+    // Read-only recipient discovers its current pair and binding via list: true.
+    const listed = await reader.use('channel_receive', { list: true });
+    expect(listed.refused).toBe(false);
+    expect(listed.answer.pairs).toEqual([
+      {
+        channelId: pair.id,
+        binding: pair.binding,
+        workspaceId,
+        peerUserId: owner.userId,
+        remaining: 2,
+        state: 'open',
+      },
+    ]);
+
+    // Writable sender delivers one message.
+    const sent = await sender.use('channel_send', {
+      channelId: pair.id,
+      binding: pair.binding,
+      text: 'Hello read-only peer',
+      requestId: randomUUID(),
+    });
+    expect(sent.refused).toBe(false);
+    expect(sent.answer).toMatchObject({ state: 'waiting', used: 1, remaining: 1 });
+
+    // Read-only recipient collects once; immediate repeat gets no second delivery.
+    const collected = await reader.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
+    expect(collected.refused).toBe(false);
+    expect(collected.answer.messages).toHaveLength(1);
+    expect(collected.answer.messages[0]).toMatchObject({
+      fromUserId: owner.userId,
+      fromGrantId: writableGrant.tokenId,
+      text: 'Hello read-only peer',
+      trust: 'untrusted-channel-text',
+    });
+    expect(typeof collected.answer.cursor).toBe('string');
+
+    const repeatBeforeAck = await reader.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
+    expect(repeatBeforeAck.refused).toBe(false);
+    expect(repeatBeforeAck.answer.messages).toEqual([]);
+    expect(repeatBeforeAck.answer.uncertain).toBe(1);
+
+    // Read-only recipient acknowledges receipt; repeat after ack stays empty with 0 uncertain.
+    const acked = await reader.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+      ackCursor: collected.answer.cursor,
+      limit: 0,
+    });
+    expect(acked.refused).toBe(false);
+    expect(acked.answer.acknowledged).toEqual([sent.answer.messageId]);
+
+    const repeatAfterAck = await reader.use('channel_receive', {
+      channelId: pair.id,
+      binding: pair.binding,
+    });
+    expect(repeatAfterAck.refused).toBe(false);
+    expect(repeatAfterAck.answer.messages).toEqual([]);
+    expect(repeatAfterAck.answer.uncertain).toBe(0);
+
+    // Reverse send by the read-only recipient is refused and consumes no allowance.
+    const reverseSend = await reader.use('channel_send', {
+      channelId: pair.id,
+      binding: pair.binding,
+      text: 'Must not send from read-only grant',
+      requestId: randomUUID(),
+    });
+    expect(reverseSend.refused).toBe(true);
+    const afterRefused = await reader.use('channel_receive', { list: true });
+    expect(afterRefused.refused).toBe(false);
+    expect(afterRefused.answer.pairs[0]).toMatchObject({ remaining: 1 });
+  });
 });

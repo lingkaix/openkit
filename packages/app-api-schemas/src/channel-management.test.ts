@@ -4,7 +4,11 @@ import { CHANNEL_MANAGEMENT_OPERATIONS as operations } from './index.js';
 
 it('uses one switch for management and never exposes an issuer, binding or credential in a list', () => {
   const ids = Object.keys(operations) as (keyof typeof operations)[];
-  const readOnly = new Set<keyof typeof operations>(['channel.list', 'channel.pair-list']);
+  const readOnly = new Set<keyof typeof operations>([
+    'channel.list',
+    'channel.pair-list',
+    'channel.receive',
+  ]);
   expect(ids).toHaveLength(17);
   for (const id of ids) {
     expect(OPERATION_METADATA[id].exposure).toEqual({
@@ -14,7 +18,7 @@ it('uses one switch for management and never exposes an issuer, binding or crede
     });
     expect(operations[id].mutating).toBe(!readOnly.has(id));
   }
-  expect(operations['channel.receive'].mutating).toBe(true);
+  expect(operations['channel.receive'].description).toContain('record delivery receipts');
   const connection = {
     id: 'connection',
     name: 'program',

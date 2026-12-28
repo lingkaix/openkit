@@ -1402,7 +1402,7 @@
         "tags": [
           "channel"
         ],
-        "summary": "Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor.",
+        "summary": "Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor; collecting and acknowledging record delivery receipts.",
         "security": [
           {
             "bearerAuth": []
@@ -1423,7 +1423,7 @@
         },
         "responses": {
           "200": {
-            "description": "Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor.",
+            "description": "Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor; collecting and acknowledging record delivery receipts.",
             "content": {
               "application/json": {
                 "schema": {
@@ -210267,5 +210267,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:a84cb5628fa1e13df819f60bf27e5e52065ad92ad082bc215162700a3bc40c90"
+  "x-openkit-source-digest": "sha256:e45c3256b2db6cb8fa54cd6ffc74d5d6e339b4ec0c76a2d09a20386468e8ab7a"
 }

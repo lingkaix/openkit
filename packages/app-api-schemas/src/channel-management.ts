@@ -350,11 +350,11 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
     target: { kind: 'authorized-workspaces' },
     credentials: ['user-bearer'],
     policyOperation: 'workspace.read',
-    mutating: true,
+    mutating: false,
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:
-      'Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor.',
+      'Use list: true alone to find your current pairs and bindings. Otherwise supply channelId and binding to collect one page and optionally acknowledge a prior cursor; collecting and acknowledging record delivery receipts.',
     inputSchema: z
       .strictObject({
         list: z.literal(true).optional(),
