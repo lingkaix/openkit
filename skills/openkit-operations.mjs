@@ -219,7 +219,7 @@ function secretDeliveryProjection(id, definition) {
       inputSchema: flatRequest(definition.inputSchema, {
         destination: z.string().min(1).describe('Path for a new private setup code file.'),
       }),
-      handler: async ({ endpoint, client }, input) => {
+      handler: async ({ endpoint, client, requestId }, input) => {
         const { destination: destinationPath, ...request } = input;
         const setupLink = new URL('/?register=1', new URL(endpoint).origin).href;
         if (process.platform === 'win32')
@@ -251,7 +251,9 @@ function secretDeliveryProjection(id, definition) {
               );
           };
           checkFile();
-          const delivered = await client.operations[id](request);
+          const delivered = await (definition.mutating && requestId
+            ? client.operations[id](request, { requestId })
+            : client.operations[id](request));
           checkFile();
           writeFileSync(fd, delivered.code, 'utf8');
           checkFile();
@@ -281,12 +283,17 @@ function secretDeliveryProjection(id, definition) {
     inputSchema: bootstrap
       ? strictShared(definition.inputSchema)
       : flatRequest(definition.inputSchema, { destination: CREDENTIAL_DESTINATION }),
-    handler: (context, input) =>
-      bootstrap
-        ? deliverEndpointAccessToken(context, () => context.client.operations[id](input))
+    handler: (context, input) => {
+      const call = (payload) =>
+        definition.mutating && context.requestId
+          ? context.client.operations[id](payload, { requestId: context.requestId })
+          : context.client.operations[id](payload);
+      return bootstrap
+        ? deliverEndpointAccessToken(context, () => call(input))
         : deliverNamedAccessToken(context, input.destination, () =>
-            context.client.operations[id](bodyWithout(input, 'destination'))
-          ),
+            call(bodyWithout(input, 'destination'))
+          );
+    },
   };
 }
 
@@ -691,7 +698,7 @@ export const operationCatalog = [
       mutating: definition.mutating,
       inputSchema: strictShared(definition.inputSchema),
       outputSchema: definition.outputSchema,
-      handler: async ({ client }, input) => {
+      handler: async ({ client, requestId }, input) => {
         if (id === 'catalog.skill-import' && typeof input.source === 'string') {
           try {
             const source = parseSkillImportSource(input.source);
@@ -719,7 +726,9 @@ export const operationCatalog = [
           });
           requireAgentReadableMaterial(material.sensitivity);
         }
-        return client.operations[id](input);
+        return definition.mutating && requestId
+          ? client.operations[id](input, { requestId })
+          : client.operations[id](input);
       },
       credentials: definition.credentials,
       ...secretDeliveryProjection(id, definition),

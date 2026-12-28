@@ -3,7 +3,11 @@ import {
   operationHttpPath,
   type ThreadTimelineResponse,
 } from '@openkit/app-api-schemas';
-import { PROTOCOL_VERSION as CURRENT_PROTOCOL, PROTOCOL_VERSION } from '@openkit/protocol';
+import {
+  PROTOCOL_VERSION as CURRENT_PROTOCOL,
+  PROTOCOL_VERSION,
+  RequestIdSchema,
+} from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { createCoreClient as createClient } from './client.js';
 import { ProtocolValidationError } from './errors.js';
@@ -63,6 +67,129 @@ describe('definition-derived client operations', () => {
       client.operations['nanohost.fence'](input, { requestId: 'req-1' })
     ).rejects.toThrow();
     expect(sent).toEqual(['req-1', JSON.stringify(input)]);
+  });
+
+  it('sends a generated UUID header for mutating operations without body requestId and refuses conflicting IDs before transport', async () => {
+    const requests: {
+      readonly path: string;
+      readonly requestId: string | null;
+      readonly body: Record<string, unknown>;
+    }[] = [];
+    const client = createCoreClient({
+      baseUrl: 'http://nanocore.test',
+      fetch: async (input, init) => {
+        const request = new Request(input, init);
+        requests.push({
+          path: new URL(request.url).pathname,
+          requestId: request.headers.get('x-openkit-request-id'),
+          body: (await request.json()) as Record<string, unknown>,
+        });
+        return new Response('{}', { status: 503 });
+      },
+    });
+    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const secretInput = {
+      workspaceId,
+      secretKind: 'mcp-credential' as const,
+      material: 'fixture-secret-value',
+      destinations: ['https://tools.example.test'],
+    };
+    const grantInput = {
+      workspaceId,
+      referenceId: 'vault_00000000-0000-7000-8000-000000000001',
+      injectionPath: 'gateway-only' as const,
+      destination: 'https://tools.example.test',
+    };
+    const fenceInput = {
+      hostId: 'host-1',
+      expectedRevision: 7,
+      machineCannotRunAgain: true,
+    } as const;
+
+    await expect(client.operations['vault.secret-create'](secretInput)).rejects.toThrow();
+    await expect(client.operations['vault.grant-create'](grantInput)).rejects.toThrow();
+    await expect(client.operations['nanohost.fence'](fenceInput)).rejects.toThrow();
+    await expect(client.operations['workspace.list']({})).rejects.toThrow();
+
+    expect(requests).toHaveLength(4);
+    for (const entry of requests.slice(0, 3)) {
+      expect(RequestIdSchema.safeParse(entry.requestId).success).toBe(true);
+      expect(entry.body).not.toHaveProperty('requestId');
+    }
+    expect(requests[3]?.requestId).toBeNull();
+
+    const replayId = '11111111-1111-4111-8111-111111111111';
+    const otherId = '22222222-2222-4222-8222-222222222222';
+    // Supplied ID and retained retry identity keep the exact same header across retries without putting requestId in JSON body.
+    await expect(
+      client.operations['vault.secret-create'](secretInput, { requestId: replayId })
+    ).rejects.toThrow();
+    await expect(
+      client.operations['vault.secret-create'](secretInput, { requestId: replayId })
+    ).rejects.toThrow();
+    await expect(
+      client.operations['vault.grant-create'](grantInput, { requestId: otherId })
+    ).rejects.toThrow();
+    await expect(
+      client.operations['vault.grant-create'](grantInput, { requestId: otherId })
+    ).rejects.toThrow();
+    for (const [entry, expectedId] of [
+      [requests[4], replayId],
+      [requests[5], replayId],
+      [requests[6], otherId],
+      [requests[7], otherId],
+    ] as const) {
+      expect(entry?.requestId).toBe(expectedId);
+      expect(entry?.body).not.toHaveProperty('requestId');
+    }
+
+    const callsBeforeConflict = requests.length;
+    await expect(
+      client.operations['workspace.create'](
+        { name: 'Conflicting', requestId: replayId },
+        { requestId: otherId }
+      )
+    ).rejects.toBeInstanceOf(ProtocolValidationError);
+    await expect(
+      client.operations['vault.secret-create']({ ...secretInput, requestId: replayId } as never, {
+        requestId: otherId,
+      })
+    ).rejects.toBeInstanceOf(ProtocolValidationError);
+    await expect(
+      client.operations['action.read'](
+        {
+          workspaceId,
+          key: { origin: 'app', appId: 'app-1', actionId: 'list' },
+          version: '1',
+          bindingRevision: 1,
+          arguments: {},
+          requestId: replayId,
+        },
+        { requestId: otherId }
+      )
+    ).rejects.toBeInstanceOf(ProtocolValidationError);
+    await expect(
+      client.operations['vault.secret-create'](secretInput, { requestId: '' })
+    ).rejects.toBeInstanceOf(ProtocolValidationError);
+    await expect(
+      client.operations['vault.secret-create'](secretInput, { requestId: '   ' })
+    ).rejects.toBeInstanceOf(ProtocolValidationError);
+    expect(requests).toHaveLength(callsBeforeConflict);
+
+    // Matching body + options requestId and option-only requestId on body-schema mutation both pass cleanly.
+    await expect(
+      client.operations['workspace.create'](
+        { name: 'Matching', requestId: replayId },
+        { requestId: replayId }
+      )
+    ).rejects.toThrow();
+    await expect(
+      client.operations['workspace.create']({ name: 'FromOptions' }, { requestId: otherId })
+    ).rejects.toThrow();
+    expect(requests.at(-2)?.requestId).toBe(replayId);
+    expect(requests.at(-2)?.body).toEqual({ name: 'Matching' });
+    expect(requests.at(-1)?.requestId).toBe(otherId);
+    expect(requests.at(-1)?.body).toEqual({ name: 'FromOptions' });
   });
 
   it('derives POST placement, keeps request identity in its header, and validates returned output', async () => {
