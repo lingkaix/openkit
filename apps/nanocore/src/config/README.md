@@ -9,7 +9,8 @@ This directory reads the authored configuration, checks it, keeps the current sn
 - `runtime-config-files.ts` and `runtime-config-file-ops.ts` list, read, check and write the files. The operations are in `runtime-config-operation-implementations.ts`.
 - `openkit-config.ts`, `providers-loader.ts`, `agents-loader.ts`, `model-catalog.ts`, and `model-presets.ts` load one kind of file each.
 - `mode.ts`, `bind-host.ts` and `data-root.ts` read what must be known before the server starts.
-- `configuration-candidate.ts` and `configuration-apply.ts` prepare a change that an administrator discusses in a conversation, and apply it after the confirmation. `worker-git-read-repair.ts` and `worker-git-read-delegation.ts` do this for the repair of a Git read of an Agent.
+- `index.ts` and `configuration-revisions.ts` own the common scoped revision operations (head read, history, comparison, JSONC export, strict duplicate-key-rejecting JSONC parsing, dry-run preview, atomic CAS publication, request inspection, initialization, and stopped offline apply) behind an internal typed kind registration with zero `../policy/` imports. Policy supplies the sole registered kind; unknown kinds fail closed.
+- `configuration-candidate.ts` and `configuration-apply.ts` prepare a change that an administrator discusses in a conversation, and apply it after the confirmation. Policy candidates read active Server Policy from Core SQLite and publish atomically through `ConfigurationRevisionService` without editing `server.jsonc` or calling `runtimeConfig.reload()`. `worker-git-read-repair.ts` and `worker-git-read-delegation.ts` do this for the repair of a Git read of an Agent.
 - `agent-native-environment.ts` gives an administrator the environment file of an Agent.
 - `knowledge-base.ts` reads which Knowledge Base belongs to the server, a person or a Workspace.
 

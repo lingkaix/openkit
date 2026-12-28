@@ -61,6 +61,7 @@ describe('storage layout report', () => {
         'workspace_0008_drop_old_vault_forms',
         'workspace_0009_channel_message_sources',
         'workspace_0010_vault_creation_request',
+        'workspace_0011_policy_revisions',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -76,6 +77,7 @@ describe('storage layout report', () => {
         'core_0010_rename_last_used_entry',
         'core_0011_vault_creation_request',
         'core_0012_vault_server_rotations',
+        'core_0013_policy_revisions',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -119,6 +121,7 @@ describe('storage layout report', () => {
         'core_0010_rename_last_used_entry',
         'core_0011_vault_creation_request',
         'core_0012_vault_server_rotations',
+        'core_0013_policy_revisions',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -159,6 +162,7 @@ describe('storage layout report', () => {
               'workspace_0008_drop_old_vault_forms',
               'workspace_0009_channel_message_sources',
               'workspace_0010_vault_creation_request',
+              'workspace_0011_policy_revisions',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

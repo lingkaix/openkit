@@ -21,7 +21,9 @@ import { applyEdits, modify } from 'jsonc-parser';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { describeShippedDefaults, preparePolicyConfiguration } from '../policy/configuration.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { parseJsoncObject } from './jsonc.js';
 import type { CoreMode } from './mode.js';
 import { parseModelPresetsJsonc } from './model-presets.js';
@@ -164,13 +166,28 @@ async function catalogFilesAsync(
 
 /** Resolves an existing target off Main by its registered identity, never by a caller-chosen path. */
 async function sourceAsync(
-  owner: { readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'> },
+  owner: {
+    readonly dataRoot?: string | undefined;
+    readonly files: Pick<CandidateFileService, 'listFiles' | 'readFile'>;
+  },
   family: CatalogFamily,
   targetId: string
 ) {
   if (family === 'policy') {
     if (targetId !== 'server') fail('configuration_target_not_found');
     const read = await owner.files.readFile('server.jsonc');
+    if (owner.dataRoot) {
+      const active = await readActiveServerPolicyOffMain(owner.dataRoot, CORE_CALLER);
+      if (active.initialized && active.headRevisionId && active.document) {
+        return {
+          read: {
+            ...read,
+            file: { ...read.file, revision: active.headRevisionId },
+          },
+          value: PolicyDocumentV1Schema.parse(active.document),
+        };
+      }
+    }
     const config = readRetainedV1(parseJsoncObject(read.content, 'server.jsonc'), (record) =>
       OpenKitConfigSchema.parse(record)
     );

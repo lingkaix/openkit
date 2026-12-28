@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   digestMcpConfig,
-  getConfigPolicyCatalog,
   getConfigSchemaCatalog,
   parseWorkspaceMcpServerCatalog,
   resolveWorkspaceMcpServer,
@@ -412,18 +411,9 @@ describe('workspace MCP server catalog', () => {
     }
   });
 
-  it('exports the Workspace MCP schema and session-scoped policy', () => {
+  it('exports the Workspace MCP server schema', () => {
     expect(getConfigSchemaCatalog()).toContainEqual(
       expect.objectContaining({ kind: 'mcp-server', title: 'OpenKit workspace MCP server catalog' })
-    );
-    expect(getConfigPolicyCatalog()).toContainEqual(
-      expect.objectContaining({
-        kind: 'mcp-server',
-        owner: 'workspace',
-        path: '$.servers',
-        reloadClass: 'session-scoped',
-        secretPolicy: 'secret-ref-only',
-      })
     );
   });
 

@@ -6,6 +6,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
+import type { ConfigurationRevisionService } from '../config/index.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
@@ -57,7 +58,10 @@ function policyReadFailure(error: unknown): never {
 }
 
 /** Policy: retained permission decision reads, governed Workspace resource Policy, and off-Main authorization evidence. */
-export function createPolicyModule(services: CoreServices): CoreModule {
+export function createPolicyModule(
+  services: CoreServices,
+  configurationRevisions?: ConfigurationRevisionService
+): CoreModule {
   const { dataRoot, runtimeConfig } = services;
   const filesForActor = (actor: Actor, workspaceId: string) =>
     new RuntimeConfigFileService({
@@ -71,6 +75,8 @@ export function createPolicyModule(services: CoreServices): CoreModule {
     }).asyncView();
   const resourcePolicyOps = createResourcePolicyOperationImplementations({
     dataRoot,
+    mode: services.mode,
+    revisions: configurationRevisions,
     runtimeConfigOperations: {
       manager: runtimeConfig,
       filesForActor,
@@ -83,6 +89,8 @@ export function createPolicyModule(services: CoreServices): CoreModule {
         checkResourcePolicyCommandIntentAsync(
           {
             dataRoot,
+            mode: services.mode,
+            revisions: configurationRevisions,
             manager: runtimeConfig,
             files: filesForActor(actor, record.workspaceId),
           },
@@ -155,23 +163,61 @@ export function createPolicyModule(services: CoreServices): CoreModule {
           if (caller.kind !== 'user' || !caller.isDeploymentAdministrator)
             return { workspaceId, permissionDecision };
           const snapshot = runtimeConfig.current();
-          const server = await readAdmittedPolicyDocumentOffMain(
-            dataRoot,
-            snapshot.openKitConfig.policy?.mediation
-          ).catch((error: unknown) => {
-            if (isPolicyAdmissionUnavailable(error)) return null;
-            throw error;
-          });
-          const configuredWorkspace = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace
-            .policy?.mediation;
-          let workspace: PolicyDocumentV1 | null;
-          if (configuredWorkspace === undefined) {
-            workspace = EMPTY_POLICY_DOCUMENT;
+          let server: PolicyDocumentV1 | null;
+          if (configurationRevisions) {
+            server = await configurationRevisions
+              .readHead<PolicyDocumentV1>(dataRoot, 'policy', { kind: 'server' }, caller)
+              .then((res) => res.revision.document)
+              .catch(async (error: unknown) => {
+                if (isPolicyAdmissionUnavailable(error)) return null;
+                return await readAdmittedPolicyDocumentOffMain(
+                  dataRoot,
+                  snapshot.openKitConfig.policy?.mediation
+                ).catch((inner: unknown) => {
+                  if (isPolicyAdmissionUnavailable(inner)) return null;
+                  throw inner;
+                });
+              });
           } else {
-            try {
-              workspace = parseWorkspacePolicyDocument(workspaceId, configuredWorkspace);
-            } catch {
-              workspace = null;
+            server = await readAdmittedPolicyDocumentOffMain(
+              dataRoot,
+              snapshot.openKitConfig.policy?.mediation
+            ).catch((error: unknown) => {
+              if (isPolicyAdmissionUnavailable(error)) return null;
+              throw error;
+            });
+          }
+          let workspace: PolicyDocumentV1 | null;
+          if (configurationRevisions) {
+            workspace = await configurationRevisions
+              .readHead<PolicyDocumentV1>(
+                dataRoot,
+                'policy',
+                { kind: 'workspace', workspaceId },
+                caller
+              )
+              .then((res) => res.revision.document)
+              .catch(() => {
+                const configuredWorkspace = findWorkspaceConfig(snapshot, workspaceId)?.config
+                  .workspace.policy?.mediation;
+                if (configuredWorkspace === undefined) return EMPTY_POLICY_DOCUMENT;
+                try {
+                  return parseWorkspacePolicyDocument(workspaceId, configuredWorkspace);
+                } catch {
+                  return null;
+                }
+              });
+          } else {
+            const configuredWorkspace = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace
+              .policy?.mediation;
+            if (configuredWorkspace === undefined) {
+              workspace = EMPTY_POLICY_DOCUMENT;
+            } else {
+              try {
+                workspace = parseWorkspacePolicyDocument(workspaceId, configuredWorkspace);
+              } catch {
+                workspace = null;
+              }
             }
           }
           const compared = comparePermissionDecisionRules(decision, { server, workspace });

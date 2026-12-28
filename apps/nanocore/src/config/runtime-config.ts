@@ -62,11 +62,7 @@ import {
 import type { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { officialProviderBaseUrl } from '../llm/stock-providers.js';
 import { LISTENER_TLS_PLAN_PATH, type NativeTlsReloadCheck } from '../native-listener-tls.js';
-import {
-  type CompiledServerPolicy,
-  compileServerPolicy,
-  registerLoadedServerPolicy,
-} from '../policy/admitted-document.js';
+import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
 import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
@@ -811,7 +807,6 @@ export function createRuntimeConfigManager(
       subscriptionAccounts: options.subscriptionAccounts,
       providerCredentialConfigured: options.providerCredentialConfigured,
     });
-  registerLoadedServerPolicy(requireDataRoot(options.dataRoot), () => current.compiledServerPolicy);
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
@@ -1846,18 +1841,6 @@ export function diffRuntimeConfig(
         'hot-swappable',
         'applied',
         'Work-data capture switch changed for later Turns.'
-      )
-    );
-  }
-  if (
-    !equalSemantic(previous.openKitConfig.policy?.mediation, next.openKitConfig.policy?.mediation)
-  ) {
-    applied.push(
-      change(
-        'policy.mediation',
-        'hot-swappable',
-        'applied',
-        'Authored Policy statements changed; native admission rechecks their exact revision before effects.'
       )
     );
   }

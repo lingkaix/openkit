@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { dirname } from 'node:path';
 import Database from 'better-sqlite3';
+import type { StorageWriteTx } from './control-store.js';
 import { serverStoragePath, userDbPath } from './fs-layout.js';
 import {
   applyScopedMigrations,
@@ -191,6 +192,26 @@ export function createNanoHostDatabase(core: Database.Database, dataRoot: string
 /** Creates the Server Knowledge database atomically when it has never existed, and records it. */
 export function createServerKnowledgeDatabase(core: Database.Database, dataRoot: string): void {
   createServerOwnerDatabase(core, dataRoot, 'server-knowledge');
+}
+
+/** Upserts a Storage-owned scalar key in Core `server_settings` inside an active write tx. */
+export function upsertStorageServerSettingInTx(
+  coreTx: StorageWriteTx,
+  key: string,
+  value: string,
+  now: string
+): void {
+  coreTx.run(
+    `INSERT INTO server_settings (key, value, updated_at, schema_version)
+     VALUES (?, ?, ?, 1)
+     ON CONFLICT(key) DO UPDATE SET
+       value = excluded.value,
+       updated_at = excluded.updated_at,
+       schema_version = 1`,
+    key,
+    value,
+    now
+  );
 }
 
 function isServerOwnerRecorded(core: Database.Database, owner: SplitStorageOwner): boolean {

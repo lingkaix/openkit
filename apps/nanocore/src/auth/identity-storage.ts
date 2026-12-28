@@ -16,6 +16,12 @@ import {
   type NanoHostTransportTokenUsabilityInput,
 } from '../hosts/nanohost-transport-token.js';
 import { isServerUserProhibitionStatement } from '../policy/default-policy.js';
+import {
+  countPublishedPolicyRevisionsInTx,
+  getCachedCompiledPolicyDocument,
+  readPolicyHeadIdInTx,
+  readPolicyRevisionInTx,
+} from '../policy/policy-revision-sql.js';
 import { canPersonChangePolicy } from '../policy/workspace-access.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -30,6 +36,7 @@ import {
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { readInstallationAuditIdInTx } from '../storage/installation-audit.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { notifyVaultEnding } from '../vault/vault-endings.js';
@@ -241,6 +248,16 @@ function collectCoreUserFactInTx(
   }
 }
 
+export interface ActiveServerPolicyAuthorityFact {
+  readonly headRevisionId: string;
+  readonly contentDigest: string;
+  readonly origin: 'shipped-defaults' | 'admitted-import' | 'publication';
+  readonly document: PolicyDocumentV1;
+  readonly shippedDefaultsApply: boolean;
+  readonly writes: number;
+  readonly installationAuditId: string | null;
+}
+
 export interface CoreAuthorityReadResult {
   readonly authority: WorkspaceAuthorityCoreSnapshot;
   readonly visibleWorkspaces: readonly {
@@ -249,6 +266,7 @@ export interface CoreAuthorityReadResult {
     readonly generation: number;
     readonly lifecycleState: 'active' | 'archiving' | 'archived';
   }[];
+  readonly serverPolicy?: ActiveServerPolicyAuthorityFact | undefined;
 }
 
 function readCoreAuthorityInTx(
@@ -456,6 +474,50 @@ function readCoreAuthorityInTx(
     collectCoreUserFactInTx(tx, userMap, userId, true, tokensById, collectTokenLineage);
   }
 
+  // Read active Server Policy revision and its authors in the SAME ordered Core transaction view.
+  let serverPolicy: ActiveServerPolicyAuthorityFact | undefined;
+  const serverHeadId = readPolicyHeadIdInTx(tx, { kind: 'server' });
+  if (serverHeadId) {
+    const revision = readPolicyRevisionInTx(tx, { kind: 'server' }, serverHeadId);
+    if (!revision) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Policy',
+        check: 'core-authority-server-policy-missing',
+        stage: 'load',
+      });
+    }
+    getCachedCompiledPolicyDocument(
+      'server',
+      revision.documentSchemaVersion,
+      revision.contentDigest,
+      revision.document
+    );
+    for (const statement of revision.document.statements) {
+      if (statement.state !== 'inactive' && statement.author.kind === 'human') {
+        collectCoreUserFactInTx(
+          tx,
+          userMap,
+          statement.author.id,
+          true,
+          tokensById,
+          collectTokenLineage
+        );
+      }
+    }
+    const writes = countPublishedPolicyRevisionsInTx(tx, { kind: 'server' });
+    const installationAuditId = readInstallationAuditIdInTx(tx);
+    serverPolicy = {
+      headRevisionId: revision.revisionId,
+      contentDigest: revision.contentDigest,
+      origin: revision.origin,
+      document: revision.document,
+      shippedDefaultsApply:
+        revision.origin === 'shipped-defaults' && revision.document.statements.length === 0,
+      writes,
+      installationAuditId,
+    };
+  }
+
   return {
     authority: {
       dataRoot: input.dataRoot,
@@ -471,14 +533,48 @@ function readCoreAuthorityInTx(
       ...(queriedTokenIds.length > 0 ? { queriedTokenIds } : {}),
     },
     visibleWorkspaces,
+    ...(serverPolicy !== undefined ? { serverPolicy } : {}),
   };
+}
+
+export interface WorkspaceMembershipWithPolicy extends WorkspaceMembershipSnapshot {
+  readonly workspacePolicy?: PolicyDocumentV1 | undefined;
 }
 
 function readWorkspaceMembershipInTx(
   tx: StorageReadTx,
   input: WorkspaceMembershipReadInput
-): WorkspaceMembershipSnapshot {
+): WorkspaceMembershipWithPolicy {
   const { selection, workspaceId } = input;
+  let workspacePolicy: PolicyDocumentV1 | undefined;
+  const workspacePolicyAuthorIds: string[] = [];
+  const wsPolicyHeadId = readPolicyHeadIdInTx(tx, { kind: 'workspace', workspaceId });
+  if (wsPolicyHeadId) {
+    const wsRevision = readPolicyRevisionInTx(
+      tx,
+      { kind: 'workspace', workspaceId },
+      wsPolicyHeadId
+    );
+    if (!wsRevision) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Policy',
+        check: 'workspace-membership-policy-missing',
+        stage: 'load',
+      });
+    }
+    getCachedCompiledPolicyDocument(
+      'workspace',
+      wsRevision.documentSchemaVersion,
+      wsRevision.contentDigest,
+      wsRevision.document
+    );
+    workspacePolicy = wsRevision.document;
+    for (const statement of wsRevision.document.statements) {
+      if (statement.state !== 'inactive' && statement.author.kind === 'human') {
+        workspacePolicyAuthorIds.push(statement.author.id);
+      }
+    }
+  }
   let invitations: WorkspaceInvitationRowData[] = [];
   if (
     selection.listInvitations ||
@@ -531,7 +627,11 @@ function readWorkspaceMembershipInTx(
       : undefined;
 
   const userIds = [
-    ...new Set([...(selection.memberUserIds ?? []), ...(inviterUserId ? [inviterUserId] : [])]),
+    ...new Set([
+      ...(selection.memberUserIds ?? []),
+      ...(inviterUserId ? [inviterUserId] : []),
+      ...workspacePolicyAuthorIds,
+    ]),
   ];
 
   let members: WorkspaceMemberRowData[] = [];
@@ -566,6 +666,7 @@ function readWorkspaceMembershipInTx(
     generation: input.generation,
     members,
     invitations,
+    ...(workspacePolicy !== undefined ? { workspacePolicy } : {}),
   };
 }
 

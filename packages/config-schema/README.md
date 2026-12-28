@@ -13,7 +13,7 @@ In `server.jsonc`, `nanohost.identityId` is the default for enrollment and crede
 - **Catalog:** `resource-catalog.ts`, `mcp-catalog.ts`, `mcp-credentials.ts`, `action-declaration.ts`, and `tree-digest.ts`, the digest of a tree of files. The catalog entries re-export the Action and MCP identity schemas from `@openkit/protocol` so authored names and Policy selectors have one grammar.
 - **The package of a Worker:** `agent-environment.ts` has the exact description of one start (the Agent Environment Package), and a reader for old ones. `session-workspace.ts` plans the directories, and `worker-credentials.ts` the files with secrets.
 - **Copies:** `workspace-export.ts`.
-- **For all of them:** `catalog.ts` makes the JSON Schemas for editors, `policy.ts` says for each kind of configuration who owns it and when a change counts, and `schema-evolution.ts` registers the features that a record can require of its reader.
+- **For all of them:** `catalog.ts` makes the JSON Schemas for editors, `policy.ts` defines the closed configuration catalog kind and metadata types, and `schema-evolution.ts` registers the features that a record can require of its reader.
 
 A browser cannot load the whole package. It uses the narrow entries in `package.json`, for example `@openkit/config-schema/product-policy`.
 

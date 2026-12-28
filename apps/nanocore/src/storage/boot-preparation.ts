@@ -5,6 +5,7 @@ import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../boot
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readRestoreSlotForBoot } from '../storage-operations/workspace.js';
 import { verifyKeptWorkspace } from '../workspace/workspace-damage.js';
 import { preflightWorkspaceRestores } from '../workspace/workspace-provisioning.js';
@@ -66,6 +67,11 @@ export async function prepareDatabases(
   try {
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
+    if (options.freshInitialization) {
+      controlStoreFor(core.sqlite).write((tx) => {
+        ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+      });
+    }
     prepareServerOwnerDatabase(core, 'nanohost', options);
     prepareServerOwnerDatabase(core, 'server-knowledge', { freshInitialization: false });
     await preflightWorkspaceRestores(

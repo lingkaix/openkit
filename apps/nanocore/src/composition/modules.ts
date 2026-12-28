@@ -1,8 +1,13 @@
+import {
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from '../config/index.js';
 import { createActionCalls, isActionApproval } from '../generative-kernel/action-calls.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { revokeAdmittedNanoHostInboundCredential } from '../hosts/nanohost-operations.js';
 import { listNanoHostTransportTokensOffMain } from '../hosts/nanohost-transport-native.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import type { SteerDeliveries } from '../turns/turn-steer.js';
@@ -38,6 +43,9 @@ import { createWorkspaceModule } from './workspace.js';
  * argument, so its creator is above it in this list.
  */
 export function createModules(services: CoreServices): readonly CoreModule[] {
+  const configurationRevisions = createConfigurationRevisionService(
+    createConfigurationRevisionRegistry([policyRevisionKind])
+  );
   const gateway = createGatewayModule(services);
   const hosts = createHostsModule(services);
   const appUpdate = createAppUpdateModule(services);
@@ -120,7 +128,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
       extensionKeys: channels.keys,
     }),
     createWorkspaceModule(services),
-    createPolicyModule(services),
+    createPolicyModule(services, configurationRevisions),
     gateway,
     createVaultModule(services, gateway, execution),
     history,
@@ -137,7 +145,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     hosts,
     execution,
     createLightAppsModule(services, actions),
-    createConfigModule(services),
+    createConfigModule(services, configurationRevisions),
     channels,
     appUpdate,
     createDiagnosticsModule(services, gateway, hosts, appUpdate),

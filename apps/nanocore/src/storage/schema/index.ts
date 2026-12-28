@@ -33,6 +33,22 @@ export type {
 } from './nanohost-transport-tokens.js';
 export type { PermissionDecisionResult } from './permission-decisions.js';
 export { permissionDecisions } from './permission-decisions.js';
+export type { PolicyRevisionOrigin } from './policy-revisions.js';
+export {
+  policyHeads,
+  policyRevisionAgentPrincipals,
+  policyRevisionBindings,
+  policyRevisionDelegations,
+  policyRevisionGroupMembers,
+  policyRevisionGroups,
+  policyRevisionPermissions,
+  policyRevisionPermissionValues,
+  policyRevisionStatementActions,
+  policyRevisionStatementResources,
+  policyRevisionStatementSubjects,
+  policyRevisionStatements,
+  policyRevisions,
+} from './policy-revisions.js';
 export type {
   RuntimeEvidenceOutcome,
   RuntimeEvidencePhase,
