@@ -1,7 +1,11 @@
 import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
-import { WorkspaceConfigSchema } from '@openkit/config-schema';
+import {
+  WorkspaceConfigSchema,
+  WorkspaceDataSourcesConfigV2Schema,
+  WorkspaceSettingsConfigV2Schema,
+} from '@openkit/config-schema';
 import {
   type ActorRef,
   allocateEntityId,
@@ -62,6 +66,11 @@ import {
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
+import {
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
 import { BootConfigError } from '../config/mode.js';
 import { endRequestsOfMember, memberRequestEffects } from '../history/gate-membership.js';
@@ -5587,6 +5596,56 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ctx.now,
             ctx.now
           );
+          const hasConfigSpine =
+            wsTx.get<{ readonly ok: number }>(
+              `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
+            )?.ok === 1;
+          if (hasConfigSpine) {
+            const wsSql = {
+              get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+                wsTx.get<T>(sql, ...params),
+              all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+                wsTx.all<T>(sql, ...params),
+              run: (sql: string, ...params: unknown[]) => ({
+                changes: wsTx.run(sql, ...params).changes,
+              }),
+            };
+            const seedAuditId = allocateEntityId('aud');
+            initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
+              key: {
+                scopeKind: 'workspace',
+                ownerId: stage.workspaceId,
+                kind: 'workspace.settings',
+                instanceId: 'default',
+              },
+              origin: 'shipped-defaults',
+              document: WorkspaceSettingsConfigV2Schema.parse({
+                schemaVersion: 2,
+                agents: [],
+                internalRoles: [],
+                roots: [],
+              }),
+              auditEventId: seedAuditId,
+              publishedAt: ctx.now,
+              targetGeneration: `gen_${stage.generation}`,
+            });
+            initializeConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
+              key: {
+                scopeKind: 'workspace',
+                ownerId: stage.workspaceId,
+                kind: 'workspace.data-sources',
+                instanceId: 'default',
+              },
+              origin: 'shipped-defaults',
+              document: WorkspaceDataSourcesConfigV2Schema.parse({
+                schemaVersion: 2,
+                sources: [],
+              }),
+              auditEventId: seedAuditId,
+              publishedAt: ctx.now,
+              targetGeneration: `gen_${stage.generation}`,
+            });
+          }
         },
         (wsReadTx) => {
           verifySeededRows(wsReadTx);

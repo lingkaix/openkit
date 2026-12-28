@@ -11,6 +11,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import {
   BLOCKED_DELEGATED_REFRESH_STRATEGIES,
+  type ConfigEntityKey,
   GATEWAY_PRESET_TIER_IDS,
   GATEWAY_ROUTING_FEATURE,
   type GatewayConfig,
@@ -21,10 +22,12 @@ import {
   type ModelCatalog,
   type ModelPresetsConfig,
   NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
+  type ProviderConfigV2,
   parseWorkspaceDataSourceCatalog,
   parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
   resolveProviderSubscriptionFamily,
+  type ServerRuntimeConfigV1,
   SubscriptionProviderIdSchema,
   type UserConfig,
   UserConfigSchema,
@@ -32,6 +35,7 @@ import {
   WorkspaceConfigSchema,
   type WorkspaceDataSourceCatalog,
   type WorkspaceMcpServerCatalog,
+  type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import {
   canonicalJsonText,
@@ -332,6 +336,15 @@ export interface RuntimeConfigManager {
   isBlockingChannels(workspaceId: string): boolean;
   /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
   publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
+  /**
+   * Projects one committed SQLite S2 standing configuration revision directly into the live
+   * runtime snapshot at its declared activation boundary without writing files or calling reload.
+   */
+  publishCommittedConfigRevision(
+    key: ConfigEntityKey,
+    document: unknown | null,
+    removed: boolean
+  ): void;
   /** Installs one exact saved Workspace source catalog without applying any other authored changes. */
   publishWorkspaceSourceCatalog(
     workspaceId: string,
@@ -1035,6 +1048,206 @@ export function createRuntimeConfigManager(
       publishWorkspaceField(workspaceId, (workspace) => workspace.channels === channels, {
         channels,
       });
+    },
+    publishCommittedConfigRevision: (key, document, removed) => {
+      const dataRoot = options.dataRoot;
+      const now = new Date().toISOString();
+      if (key.kind === 'server.runtime' && !removed && document) {
+        const sr = document as ServerRuntimeConfigV1;
+        const nextOpenKitConfig: OpenKitConfig = {
+          ...current.openKitConfig,
+          ...(sr.security !== undefined ? { security: sr.security } : {}),
+          ...(sr.defaults !== undefined ? { defaults: sr.defaults } : {}),
+          ...(sr.workDataCapture !== undefined ? { workDataCapture: sr.workDataCapture } : {}),
+          ...(sr.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
+          ...(sr.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
+          ...(sr.knowledgeMaintenance !== undefined
+            ? { knowledgeMaintenance: sr.knowledgeMaintenance }
+            : {}),
+          ...(sr.nanohost !== undefined && current.openKitConfig.nanohost
+            ? {
+                nanohost: {
+                  ...current.openKitConfig.nanohost,
+                  ...(sr.nanohost.maxSandboxes !== undefined
+                    ? { maxSandboxes: sr.nanohost.maxSandboxes }
+                    : {}),
+                  ...(sr.nanohost.maxActiveTurnsPerSandbox !== undefined
+                    ? { maxActiveTurnsPerSandbox: sr.nanohost.maxActiveTurnsPerSandbox }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            openKitConfig: nextOpenKitConfig,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'gateway' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            gatewayConfig: document as GatewayConfig,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'model-presets' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            modelPresets: document as ModelPresetsConfig,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'model-catalog' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            modelCatalog: document as ModelCatalog,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'internal-roles' && !removed && document) {
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            internalRoleProfiles: document as InternalRoleProfilesConfig,
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'provider') {
+        const existingProfiles = current.providerRegistry
+          .list()
+          .filter((p) => p.id !== key.instanceId);
+        if (!removed && document) {
+          const p = document as ProviderConfigV2;
+          const legacyShape = {
+            schemaVersion: 1 as const,
+            id: p.id,
+            kind: p.kind,
+            vendor: p.vendor,
+            displayName: p.displayName,
+            ...(p.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
+            models: p.models,
+            ...(p.modelMetadata !== undefined ? { modelMetadata: p.modelMetadata } : {}),
+            ...(p.credentialSource.kind === 'vault-key'
+              ? { secretRef: p.credentialSource.secretRef }
+              : {}),
+            ...(p.credentialSource.kind === 'subscription'
+              ? {
+                  subscriptionAccount: {
+                    subscriptionProviderId: p.credentialSource.subscriptionProviderId,
+                    accountSlotId: p.credentialSource.accountSlotId,
+                  },
+                }
+              : {}),
+          };
+          existingProfiles.push(legacyShape as unknown as (typeof existingProfiles)[number]);
+        }
+        const nextRegistry = new ProviderRegistry(existingProfiles);
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            providerRegistry: nextRegistry,
+            providerDiagnostics: createProviderDiagnostics({
+              profiles: existingProfiles,
+              diagnostics: [],
+            }),
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'workspace.settings' && !removed && document) {
+        const ws = document as WorkspaceSettingsConfigV2;
+        const previous = findWorkspaceConfig(current, key.ownerId);
+        const mergedConfig = WorkspaceConfigSchema.parse({
+          schemaVersion: 1,
+          workspace: {
+            ...(previous?.config.workspace ?? { name: key.ownerId }),
+            ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+            ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
+            ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
+            ...(ws.knowledgeMaintenance !== undefined
+              ? { knowledgeMaintenance: ws.knowledgeMaintenance }
+              : {}),
+            agents: ws.agents,
+            internalRoles: ws.internalRoles,
+            assistant: ws.assistant,
+            roots: ws.roots,
+          },
+        });
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            workspaceConfigs: replaceWorkspaceConfigEntries(
+              current.workspaceConfigs,
+              [
+                {
+                  workspaceId: key.ownerId,
+                  path:
+                    previous?.path ??
+                    `sqlite://workspaces/${key.ownerId}/workspace.settings/default`,
+                  config: mergedConfig,
+                },
+              ],
+              key.ownerId
+            ),
+          })
+        );
+        return;
+      }
+
+      if (key.kind === 'user.preferences' && !removed && document) {
+        const nextUsers = current.userConfigs.filter((u) => u.userId !== key.ownerId);
+        nextUsers.push({
+          userId: key.ownerId,
+          path: `sqlite://users/${key.ownerId}/user.preferences/default`,
+          config: document as UserConfig,
+        });
+        installSnapshot(
+          createRuntimeConfigSnapshot({
+            ...current,
+            dataRoot,
+            version: current.version + 1,
+            loadedAt: now,
+            userConfigs: nextUsers,
+          })
+        );
+      }
     },
     publishWorkspaceSourceCatalog: async (workspaceId, catalog, validate) => {
       WorkspaceIdSchema.parse(workspaceId);

@@ -298,6 +298,7 @@ function compose(): CoreComposition {
           nanoHostListenerCertificateNotAfter: listeners?.nanoHostCertificateNotAfter() ?? null,
         }),
       listenerPosture: () => required(listeners, 'listeners').snapshot(),
+      renewListenerTls: () => required(listeners, 'listeners').renewTls(),
       shutdown: stopping.signal,
     },
     facts

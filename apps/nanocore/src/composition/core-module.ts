@@ -6,7 +6,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
-import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
+import type { CoreListenerSnapshot, ListenerTlsRenewalOutcome } from '../bootstrap/listeners.js';
 import type { CoreMode } from '../config/mode.js';
 import type { createRuntimeConfigManager, RuntimeConfigManager } from '../config/runtime-config.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
@@ -49,6 +49,8 @@ export interface CoreServices {
   readonly readiness: () => BootReadinessSnapshot;
   /** Current live binding and TLS expiry of Core's listeners. */
   readonly listenerPosture: () => CoreListenerSnapshot;
+  /** Listener-only same-path TLS renewal without modifying SQLite configuration revisions. */
+  readonly renewListenerTls?: (() => Promise<ListenerTlsRenewalOutcome>) | undefined;
   /** Aborts when the process starts to shut down. */
   readonly shutdown: AbortSignal;
   /** Checks a caller for a route or a job that is not a JSON operation. */

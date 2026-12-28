@@ -4,6 +4,7 @@ import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
+import { createConfigOperationImplementations } from '../config/config-operation-implementations.js';
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
@@ -93,9 +94,12 @@ export function createConfigModule(services: CoreServices): CoreModule {
       );
   };
 
+  const configOps = createConfigOperationImplementations(services);
+
   return {
     owner: 'Config',
     operations: {
+      ...configOps,
       'administration.configuration-apply': (request, context) =>
         applyAdministrationConfiguration(services, request, context),
       'runtime.agent-environment-read': withAllWorkspaces(

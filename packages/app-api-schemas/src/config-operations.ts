@@ -233,8 +233,8 @@ export const ConfigBundleApplyResponseSchema = z
 
 export const ListenerTlsRenewResponseSchema = z
   .object({
-    renewed: z.boolean(),
-    certificateFingerprint: z.string().min(1),
+    status: z.enum(['unchanged', 'renewed', 'restart_required']),
+    certificateNotAfter: z.string().nullable(),
     auditEventId: z.string().min(1),
   })
   .strict();

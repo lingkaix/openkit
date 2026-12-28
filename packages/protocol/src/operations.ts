@@ -207,6 +207,123 @@ export const OPERATION_METADATA = deepFreeze({
   'channel.connection-update': channelWrite,
   'channel.connection-retry': channelWrite,
   'channel.connection-remove': channelWrite,
+  'config.read': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.list': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.list-revisions': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.export': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.validate': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.apply': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.bundle-export': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'config.bundle-apply': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
+  'runtime.tls-renew': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: true,
+    policyOperation: 'api.call',
+    usesBootstrapSecret: false,
+    exposure: {
+      kind: 'independent',
+      owner: 'runtime',
+    },
+  },
   'runtime.agent-environment-read': {
     binding: 'json',
     scope: {

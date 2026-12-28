@@ -430,6 +430,8 @@ export const RUNTIME_FILE_SUPPLY_BY_KIND = [
 /** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
 const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [
   ...RUNTIME_FILE_SUPPLY_BY_KIND,
+  'config.apply',
+  'config.bundle-apply',
   'goal.cancel',
   'goal.card.cancel',
   'token.create',
@@ -511,6 +513,7 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'recovery.checkpoint-retry',
   'runtime.agent-environment-update',
   'runtime.reload',
+  'runtime.tls-renew',
   'scheduler.cancel',
   'task.start',
   'task.steer',
@@ -602,8 +605,14 @@ export function entryClasses({
   const classes: [string, boolean][] = [];
   if (operationId !== null) {
     const runtimeSupply =
-      RUNTIME_FILE_SUPPLY_BY_KIND.some((id) => id === operationId) &&
-      (input.kind === 'gateway' || input.kind === 'provider');
+      (RUNTIME_FILE_SUPPLY_BY_KIND.some((id) => id === operationId) &&
+        (input.kind === 'gateway' || input.kind === 'provider')) ||
+      (operationId === 'config.apply' &&
+        typeof input.key === 'object' &&
+        input.key !== null &&
+        ((input.key as { kind?: unknown }).kind === 'gateway' ||
+          (input.key as { kind?: unknown }).kind === 'provider')) ||
+      (operationId === 'config.bundle-apply' && input.scopeKind === 'server');
     if (SUPPLY_OPERATIONS.has(operationId) || runtimeSupply)
       classes.push(['administrator', administrator], ['supply', human || delegatedAdmin]);
     if (IDENTITY_ENTRY_OPERATIONS.has(operationId)) {
