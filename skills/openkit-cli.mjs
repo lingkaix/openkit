@@ -71,6 +71,7 @@ export async function run(argv, env = process.env) {
     operation: undefined,
     operationEntry: undefined,
     requestId: undefined,
+    inputRequestId: undefined,
     destination: undefined,
     endpoint: undefined,
     explicitEndpoint: Boolean(env.OPENKIT_NANOCORE_URL?.trim()),
@@ -94,7 +95,8 @@ export async function run(argv, env = process.env) {
     );
     return 0;
   } catch (error) {
-    if (error instanceof ApiCallError && error.requestId) {
+    // Keep the submitted Action or mutation input requestId instead of overwriting it with a transport ID.
+    if (error instanceof ApiCallError && error.requestId && !state.inputRequestId) {
       state.requestId = error.requestId;
     }
     const failure = classifyFailure(error);
@@ -412,8 +414,9 @@ async function callOperation(operationId, env, state, destination) {
   if (credential) {
     state.secrets.push(credential.token);
   }
-  state.requestId =
-    typeof input.requestId === 'string' && input.requestId ? input.requestId : createRequestId();
+  state.inputRequestId =
+    typeof input.requestId === 'string' && input.requestId ? input.requestId : undefined;
+  state.requestId = state.inputRequestId ?? createRequestId();
   if (!LONG_WAIT_OPERATIONS.test(operationId)) {
     const client = createClient(endpoint, credential);
     return operation.handler({ client, credentialStore, endpoint }, input);
@@ -455,10 +458,13 @@ async function callOperation(operationId, env, state, destination) {
  * @returns {Record<string, unknown>} Strict validated input.
  */
 function validateInput(operation, rawInput) {
-  const generated =
-    operation.mutating && operation.source !== 'local-only' && rawInput.requestId === undefined
-      ? { ...rawInput, requestId: createRequestId() }
-      : rawInput;
+  const shouldGenerateRequestId =
+    operation.source !== 'local-only' &&
+    rawInput.requestId === undefined &&
+    (operation.mutating || operation.id === 'action.read');
+  const generated = shouldGenerateRequestId
+    ? { ...rawInput, requestId: createRequestId() }
+    : rawInput;
   const withGenerated = operation.inputSchema.safeParse(generated);
   if (withGenerated.success) {
     return withGenerated.data;
@@ -607,8 +613,36 @@ function envelopeNotice(state, data) {
   const notices = [];
   const workNotice = unfinishedWorkNotice(state, data);
   if (workNotice) notices.push(workNotice);
+  const actionNotice = actionResultNotice(state, data);
+  if (actionNotice) notices.push(actionNotice);
   if (knowledgeCountUnavailable(data)) notices.push('The number is not available.');
   return notices.length > 0 ? notices.join(' ') : undefined;
+}
+
+/**
+ * Reports non-obvious outside-system Action result qualifications without inventing external completion.
+ *
+ * @param {Record<string, unknown>} state Envelope state captured during dispatch.
+ * @param {unknown} data Operation result.
+ * @returns {string | undefined} Notice text, or undefined when none applies.
+ */
+function actionResultNotice(state, data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return undefined;
+  const record = /** @type {Record<string, unknown>} */ (data);
+  if (state.operation === 'action.read' && record.incomplete === true) {
+    return 'Incomplete result. The outside system returned partial data; check the request before starting another read.';
+  }
+  if (state.operation === 'action.call') {
+    const parts = [];
+    if (record.destinationObservation === 'http-202-accepted') {
+      parts.push('Accepted by the outside system. Completion has not been confirmed.');
+    }
+    if (record.resultOmitted === true) {
+      parts.push('The result was too large to keep.');
+    }
+    return parts.length > 0 ? parts.join(' ') : undefined;
+  }
+  return undefined;
 }
 
 /**

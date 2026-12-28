@@ -5031,4 +5031,109 @@ test('outside systems CLI operations check proposals with zero contact and valid
   const parsed = JSON.parse(checkReply.stdout);
   assert.equal(parsed.data.proposalDigest, digest);
   assert.equal(parsed.data.selectionHeld, false);
+
+  // action.read auto-generates an input requestId, forwards it in body and x-openkit-request-id,
+  // and keeps that Action ID on the envelope even when Core returns a different transport ID on 409.
+  const pin = {
+    workspaceId,
+    key: {
+      origin: 'connector',
+      scope: { kind: 'server' },
+      entryId: 'issue-tracker',
+      actionId: 'list_tickets',
+    },
+    version: digest,
+    bindingRevision: 1,
+    arguments: { projectId: 'proj-1' },
+  };
+  const readReply = await runCli(
+    ['ops', 'call', 'action.read', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'member'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify(pin),
+    [
+      commandModule(`
+        globalThis.fetch = async (url, init) => {
+          const headers = new Headers(init?.headers);
+          const body = JSON.parse(init?.body ?? '{}');
+          const headerId = headers.get('x-openkit-request-id');
+          if (!headerId || body.requestId !== headerId) {
+            throw new Error('action.read must forward the same requestId in body and header');
+          }
+          return new Response(
+            JSON.stringify({ result: { items: ['tk_1'] }, externallyInfluenced: true, incomplete: true }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-request-id': 'transport-other-id' },
+            }
+          );
+        };
+      `),
+    ]
+  );
+  assert.equal(readReply.code, 0, `${readReply.stdout}\n${readReply.stderr}`);
+  const readEnvelope = JSON.parse(readReply.stdout);
+  assert.match(readEnvelope.requestId, /^[0-9a-f-]{36}$/i);
+  assert.match(readEnvelope.notice ?? '', /Incomplete result/i);
+
+  const explicitReadId = '019a0000-0000-7000-8000-000000000333';
+  const waitingRead = await runCli(
+    ['ops', 'call', 'action.read', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'member'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify({ ...pin, requestId: explicitReadId }),
+    [
+      commandModule(`
+        globalThis.fetch = async () =>
+          new Response(
+            JSON.stringify({
+              protocolVersion: ${JSON.stringify(protocol.PROTOCOL_VERSION)},
+              code: 'approval_required',
+              message: 'Approval is required.',
+              details: {
+                workspaceId: ${JSON.stringify(workspaceId)},
+                threadId: 'th_019a0000-0000-7000-8000-000000000001',
+                turnId: 'tu_019a0000-0000-7000-8000-000000000001',
+                approvalRequestId: 'apr_019a0000-0000-7000-8000-000000000001',
+              },
+              requestId: 'transport-error-id-must-not-replace',
+            }),
+            {
+              status: 409,
+              headers: { 'content-type': 'application/json', 'x-request-id': 'transport-error-id-must-not-replace' },
+            }
+          );
+      `),
+    ]
+  );
+  assert.equal(waitingRead.code, 4, `${waitingRead.stdout}\n${waitingRead.stderr}`);
+  const waitingEnvelope = JSON.parse(waitingRead.stdout);
+  assert.equal(waitingEnvelope.requestId, explicitReadId);
+  assert.equal(waitingEnvelope.error.code, 'approval_required');
+
+  const omittedCallId = '019a0000-0000-7000-8000-000000000444';
+  const omittedCall = await runCli(
+    ['ops', 'call', 'action.call', '--input', '-'],
+    {
+      OPENKIT_NANOCORE_TOKEN: ['okt', 'member'].join('_'),
+      OPENKIT_NANOCORE_URL: 'http://127.0.0.1:41234',
+    },
+    JSON.stringify({ ...pin, requestId: omittedCallId }),
+    [
+      stubJson({
+        result: null,
+        externallyInfluenced: true,
+        resultOmitted: true,
+        resultOmittedReason: 'result_too_large',
+      }),
+    ]
+  );
+  assert.equal(omittedCall.code, 0, `${omittedCall.stdout}\n${omittedCall.stderr}`);
+  const omittedEnvelope = JSON.parse(omittedCall.stdout);
+  assert.equal(omittedEnvelope.requestId, omittedCallId);
+  assert.match(omittedEnvelope.notice ?? '', /too large to keep/i);
 });

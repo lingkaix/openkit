@@ -233,14 +233,15 @@ Deployment administrators open **Settings → Administration → Outside systems
    - Treat the author's purpose and business object labels as unverified author text.
    - Inspect any differences from an existing version (including constant-only changes) and any declared version headers.
    - If Policy restrictions hold the switch (`selectionHeld`), turning on is blocked until the Policy owner updates or confirms the holding rules.
-3. Confirm the destination address, read semantics, and any version headers; choose the target Workspaces, account label, connection ID, and connection fields; enter the secret directly into the password field (or pick an existing Server Vault secret).
-4. Select **Turn on outside system**. The page runs four visible steps separately:
+3. Confirm the destination address, read semantics, and any version headers; choose the target Workspaces, **Who may use this system** (`People and their agents` and, when explicitly needed, `Workers` — even on secretless systems), account label, connection ID, and connection fields; enter the secret directly into the password field (or pick an existing Server Vault secret).
+4. Select **Turn on outside system**. The page runs each visible step separately:
    1. Save definition version (`administration.connector-stage`) — leaves any active connection untouched.
    2. Store secret in Server Vault (`vault.server-mcp-secret-create`) — skipped when authentication is `none` or an existing secret is chosen.
-   3. Create destination-bound grant (`vault.server-mcp-grant-create`) — skipped when authentication is `none`.
-   4. Turn on connection (`administration.connector-select`) — enables the reviewed version for signed-in people and their connected agents in the chosen Workspaces. Turning on connects the system; Policy still decides each call.
+   3. Create destination-bound permission(s) (`vault.server-mcp-grant-create`) — skipped when authentication is `none`. People and Workers receive separate permissions with separate request IDs pinned to the reviewed secret version; if either reply is lost, selection stays blocked until resolved.
+   4. Turn on connection (`administration.connector-select`) — enables the reviewed version for the chosen audiences and Workspaces. Turning on connects the system; Policy still decides each use, and a Worker also needs the system confirmed in its Base Agent setup.
 5. If a reply is lost, keep the **Request ID** beside **Outcome unknown**. Earlier confirmed steps stay **Saved**. Select **Check current state**. This only reads the Server. It cannot tell you who saved a matching definition or turned on a connection. Follow [After an interruption](#after-an-interruption).
-6. After turning on the system, use **Test one read Action** to find a read Action (`action.search`) and run one read (`action.read`) as your signed-in account. Use **Inspect an installed system** (`administration.connector-inspect` / `administration.connector-disable`) to inspect an active version or turn it off for later calls.
+6. To supply the system to a Worker, open **Settings → Administration → Configuration**, select the Base Agent file (`agents/*.agent.jsonc`), review **Outside systems for \<Agent\>**, and select **Confirm these systems** (or **Confirm no systems**), then save and apply. Unmarked `connectors` lists stay untouched on ordinary edits and supply nothing until explicitly confirmed with `openkit.agent-connectors.v1`. Selection does not grant access: OpenKit checks the Worker and the person it runs for on each call.
+7. After turning on the system, use **Test one read Action** to find a read Action (`action.search`) and run one read (`action.read`) as your signed-in account. The page shows the request ID before sending; each deliberate read gets a fresh ID, a pending read links to the approval request without sending another call, partial responses stay marked **Incomplete result**, and a lost reply stays **Outcome unknown** with no automatic retry. Use **Inspect an installed system** (`administration.connector-inspect` / `administration.connector-disable`) to inspect an active version or turn it off for later calls.
 
 ## Review And Turn On By Command
 
@@ -291,12 +292,15 @@ new_id && send vault.server-mcp-grant-create "$request_id" < grant-input.json
 openkit ops describe administration.connector-select
 new_id && send administration.connector-select "$request_id" < select-input.json
 
-# 6. Verify visibility and run one read as a person in a chosen Workspace
+# 6. Verify visibility, describe authority, and run one tracked read as a person in a chosen Workspace
 openkit ops call action.search --input - <<'EOF'
 {"workspaceId":"<workspace-id>","query":"issue-tracker","limit":20}
 EOF
-openkit ops call action.read --input - < read-input.json
+openkit ops call action.describe --input - < describe-input.json
+new_id && send action.read "$request_id" < read-input.json
 ```
+
+Use `action.read` and `action.call` with a fresh `requestId` for each deliberate call (the CLI forwards the same ID in both the input and `x-openkit-request-id` and preserves it on the JSON envelope even when Core returns `409 approval_required` or another error). Inspect a lost answer or past Action passively through `audit.workspace-list` (starting with the Workspace and optional `turnId`, following `nextCursor` deliberately) instead of sending another Action call to check whether an earlier one ran. Keep decision status separate from execution outcome: `destinationObservation: "http-202-accepted"` means the outside system accepted the request without confirming completion, and `resultOmitted: true` (`resultOmittedReason: "result_too_large"`) means the call succeeded without storing an oversized payload.
 
 Use the catalog revision, proposal digest and Policy write count from the review. If the definition is already present, keep that revision. Otherwise check that staging returned the reviewed declaration digest and use only the revision from that answer for selection. Saving a secret or permission does not advance the catalog revision. Select the exact connection, Workspaces and version you reviewed, with the grant ID returned for that secret. A later inspection never supplies a replacement revision for this review.
 

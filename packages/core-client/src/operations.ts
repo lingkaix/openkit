@@ -71,11 +71,17 @@ export function createOperationClient(transport: ClientTransport): OperationClie
               parsed,
               options
             );
+          const sendRequestIdHeader = (definition.mutating || id === 'action.read') && requestId;
+          const payload = definition.mutating
+            ? body
+            : id === 'action.read' && requestId
+              ? { ...parsed, requestId }
+              : parsed;
           return transport.postJson(
             operationHttpPath(id),
-            definition.mutating ? body : parsed,
+            payload,
             id === 'diagnostics.app' ? AppDiagnosticsClientResponseSchema : definition.outputSchema,
-            definition.mutating && requestId ? { 'x-openkit-request-id': requestId } : undefined,
+            sendRequestIdHeader ? { 'x-openkit-request-id': requestId } : undefined,
             'successStatus' in definition && definition.successStatus === 204,
             options
           );
