@@ -260,6 +260,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'conflict',
+        fromRepeat: false,
         error: new ApiCallError(409, 'conflict'),
         message: 'conflict',
       },
@@ -272,6 +273,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'conflict',
+        fromRepeat: false,
         error: new ApiCallError(409, 'conflict'),
         message: 'conflict',
       },
@@ -284,6 +286,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'conflict',
+        fromRepeat: false,
         error: new ApiCallError(409, 'conflict'),
         message: 'conflict',
       },
@@ -296,6 +299,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'conflict',
+        fromRepeat: false,
         error: new ApiCallError(409, 'conflict'),
         message: 'conflict',
       },
@@ -308,6 +312,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'denied',
+        fromRepeat: false,
         error: new ApiCallError(403, 'denied'),
         message: 'denied',
       },
@@ -320,6 +325,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'denied',
+        fromRepeat: true,
         error: new ApiCallError(403, 'denied'),
         message: 'denied',
       },
@@ -332,6 +338,7 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
         phase: 'refused',
         change: SAMPLE_FROZEN,
         refusalKind: 'conflict',
+        fromRepeat: false,
         error: new ApiCallError(409, 'conflict'),
         message: 'conflict',
         reviewedCurrentSources: [SAMPLE_SOURCE],
@@ -490,6 +497,70 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       expect(reviewedAfterDeny.reviewedCurrentSources?.[1]?.currentRevisionId).toBe(REV_3);
     }
     expect(store.review('provider:create', bundleInput, 'denied-v2').phase).toBe('reviewed');
+
+    // A 403 denied repeat after a lost reply cannot prove the original write did not commit
+    // (Core checks authority before idempotency lookup); keep the refusal review gate and say
+    // the original outcome cannot be confirmed.
+    const deniedRepeatStore = new SettingsChangeStore();
+    const deniedRepeatApply = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new ApiCallError(403, 'Forbidden'));
+    const deniedRepeatRead = vi
+      .fn()
+      .mockResolvedValueOnce(makeRead(SAMPLE_KEY, REV_2, { schemaVersion: 1 }));
+    const deniedRepeatClient = makeMockClient({
+      'config.apply': deniedRepeatApply,
+      'config.read': deniedRepeatRead,
+    });
+    const unknownBeforeDeny = await deniedRepeatStore.reviewAndSend(
+      'edit:runtime',
+      deniedRepeatClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: SAMPLE_FROZEN.entries,
+        reason: 'Write A',
+        requiresInitialKey: false,
+        label: 'Server runtime',
+        noticeScope: 'configuration',
+      },
+      'deny-repeat-v1'
+    );
+    expect(unknownBeforeDeny.phase).toBe('unknown');
+    const refusedRepeat = await deniedRepeatStore.repeatUnknown('edit:runtime', deniedRepeatClient);
+    expect(refusedRepeat.phase).toBe('refused');
+    if (refusedRepeat.phase === 'refused') {
+      expect(refusedRepeat.refusalKind).toBe('denied');
+      expect(refusedRepeat.fromRepeat).toBe(true);
+    }
+    // Refusal review gate stays enforced until current state is reviewed.
+    expect(
+      deniedRepeatStore.review(
+        'edit:runtime',
+        {
+          kind: 'config-write',
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: GEN_1,
+          entries: SAMPLE_FROZEN.entries,
+          reason: 'Bypass attempt',
+          requiresInitialKey: false,
+          label: 'Server runtime',
+          noticeScope: 'configuration',
+        },
+        'deny-repeat-v2'
+      ).phase
+    ).toBe('refused');
+    const repeatRefusedNotices = deniedRepeatStore.getNotices('configuration');
+    expect(repeatRefusedNotices).toHaveLength(1);
+    expect(repeatRefusedNotices[0]?.kind).toBe('repeat-refused');
+    if (repeatRefusedNotices[0]?.kind === 'repeat-refused') {
+      expect(repeatRefusedNotices[0].message).toMatch(/original outcome cannot be confirmed/i);
+      expect(repeatRefusedNotices[0].message).not.toMatch(/was not saved|was not created/i);
+    }
   });
 
   it('Sequence 2 & 3: send, reply lost, read still shows old revision -> still unknown; repeat sends exact same requestId and replays original commit', async () => {
@@ -1140,5 +1211,128 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     if (committed.phase === 'committed') {
       expect(committed.movedOnSinceCommit).toBe(true);
     }
+    // The repeat-committed notice names ONLY the changed member (Gateway, REV_2 -> REV_3),
+    // never attributing the change to the unchanged first member (provider/local-2).
+    const notices = store.getNotices('gateway');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatchObject({
+      kind: 'repeat-committed',
+      movedOnSinceCommit: true,
+      postCommitHeadVerified: true,
+      movedOnMembers: [
+        {
+          key: gatewayKey,
+          label: 'Gateway',
+          committedRevisionId: REV_2,
+          currentRevisionId: REV_3,
+          currentRemoved: false,
+        },
+      ],
+    });
+
+    // If Gateway was removed after commit (while provider stays at REV_2), removal is recorded
+    // on Gateway specifically; and if the post-commit read fails, postCommitHeadVerified is false.
+    const removedStore = new SettingsChangeStore();
+    const removedBundleApply = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(bundleResult);
+    const removedRead = vi
+      .fn()
+      .mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
+        key.kind === 'gateway'
+          ? makeRead(gatewayKey, REV_3, null, { removed: true })
+          : makeRead(providerKey, REV_2, { schemaVersion: 2, id: 'local-2' })
+      );
+    const removedClient = makeMockClient({
+      'config.bundle-apply': removedBundleApply,
+      'config.read': removedRead,
+    });
+    await removedStore.reviewAndSend(
+      'provider:create',
+      removedClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: [
+          {
+            key: providerKey,
+            expectedRevisionId: null,
+            remove: false,
+            text: '{"schemaVersion":2,"id":"local-2"}\n',
+            source: configSourceFromRead(makeRead(providerKey, null, null)),
+          },
+          {
+            key: gatewayKey,
+            expectedRevisionId: REV_1,
+            remove: false,
+            text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
+            source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
+          },
+        ],
+        reason: 'Create local-2',
+        requiresInitialKey: false,
+        label: 'Create local-2',
+        noticeScope: 'gateway',
+      },
+      'bundle-v3'
+    );
+    await removedStore.repeatUnknown('provider:create', removedClient);
+    expect(removedStore.getNotices('gateway')[0]).toMatchObject({
+      kind: 'repeat-committed',
+      movedOnSinceCommit: true,
+      postCommitHeadVerified: true,
+      movedOnMembers: [
+        {
+          key: gatewayKey,
+          label: 'Gateway',
+          committedRevisionId: REV_2,
+          currentRevisionId: REV_3,
+          currentRemoved: true,
+        },
+      ],
+    });
+
+    const unverifiedStore = new SettingsChangeStore();
+    const unverifiedApply = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(makeApply(SAMPLE_KEY, REV_2, { replayed: true }));
+    const failedPostRead = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    const unverifiedClient = makeMockClient({
+      'config.apply': unverifiedApply,
+      'config.read': failedPostRead,
+    });
+    await unverifiedStore.reviewAndSend(
+      'edit:runtime',
+      unverifiedClient,
+      {
+        kind: 'config-write',
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: GEN_1,
+        entries: SAMPLE_FROZEN.entries,
+        reason: 'Edit runtime',
+        requiresInitialKey: false,
+        label: 'Server runtime',
+        noticeScope: 'configuration',
+      },
+      'unverified-v1'
+    );
+    const unverifiedCommitted = await unverifiedStore.repeatUnknown(
+      'edit:runtime',
+      unverifiedClient
+    );
+    expect(unverifiedCommitted.phase).toBe('committed');
+    if (unverifiedCommitted.phase === 'committed') {
+      expect(unverifiedCommitted.currentSources).toBeUndefined();
+    }
+    expect(unverifiedStore.getNotices('configuration')[0]).toMatchObject({
+      kind: 'repeat-committed',
+      postCommitHeadVerified: false,
+      movedOnMembers: [],
+    });
   });
 });

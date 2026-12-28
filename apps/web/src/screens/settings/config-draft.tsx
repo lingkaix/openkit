@@ -449,6 +449,7 @@ export type SettingsChangeState =
       readonly phase: 'refused';
       readonly change: FrozenSettingsChange;
       readonly refusalKind: SettingsChangeRefusalKind;
+      readonly fromRepeat: boolean;
       readonly error: unknown;
       readonly message: string;
       readonly reviewedCurrentSources?: readonly ConfigSource[];
@@ -486,6 +487,7 @@ export type SettingsChangeEvent =
   | {
       readonly type: 'SERVER_REFUSED';
       readonly refusalKind: SettingsChangeRefusalKind;
+      readonly fromRepeat?: boolean;
       readonly error: unknown;
       readonly message: string;
       readonly reviewedCurrentSources?: readonly ConfigSource[];
@@ -509,6 +511,14 @@ export type SettingsChangeEvent =
   | { readonly type: 'LIST_REFRESH' }
   | { readonly type: 'LATE_READ' }
   | { readonly type: 'UNMOUNT' };
+
+export interface MovedOnMemberChange {
+  readonly key: ConfigEntityKey;
+  readonly label: string;
+  readonly committedRevisionId: string | null;
+  readonly currentRevisionId: string | null;
+  readonly currentRemoved: boolean;
+}
 
 export type SettingsChangeNotice =
   | {
@@ -536,8 +546,8 @@ export type SettingsChangeNotice =
       readonly horizons: readonly ConfigFieldHorizon[];
       readonly warnings: readonly ConfigExtensionWarning[];
       readonly movedOnSinceCommit: boolean;
-      readonly currentRevisionId?: string | null;
-      readonly currentRemoved?: boolean;
+      readonly postCommitHeadVerified: boolean;
+      readonly movedOnMembers: readonly MovedOnMemberChange[];
     }
   | {
       readonly id: string;
@@ -559,19 +569,36 @@ export type SettingsChangeNotice =
 
 export const INITIAL_SETTINGS_CHANGE_STATE: SettingsChangeState = { phase: 'editing' };
 
+function collectMovedOnMembers(
+  change: FrozenSettingsChange,
+  revisionIds: Readonly<Record<string, string | null>>,
+  currentSources: readonly ConfigSource[]
+): readonly MovedOnMemberChange[] {
+  if (change.kind !== 'config-write') return [];
+  const moved: MovedOnMemberChange[] = [];
+  for (const entry of change.entries) {
+    const committedRevisionId = revisionIds[configKeyId(entry.key)] ?? null;
+    const observed = currentSources.find((source) => sameConfigKey(source.key, entry.key));
+    if (!observed || !committedRevisionId || observed.currentRevisionId === committedRevisionId) {
+      continue;
+    }
+    moved.push({
+      key: entry.key,
+      label: configEntityLabel(entry.key),
+      committedRevisionId,
+      currentRevisionId: observed.currentRevisionId,
+      currentRemoved: Boolean(observed.selectedRevision?.removed),
+    });
+  }
+  return moved;
+}
+
 function didHeadsMoveOn(
   change: FrozenSettingsChange,
   revisionIds: Readonly<Record<string, string | null>>,
   currentSources: readonly ConfigSource[]
 ): boolean {
-  if (change.kind !== 'config-write') return false;
-  return change.entries.some((entry) => {
-    const committedRevision = revisionIds[configKeyId(entry.key)];
-    const observed = currentSources.find((source) => sameConfigKey(source.key, entry.key));
-    return Boolean(
-      observed && committedRevision && observed.currentRevisionId !== committedRevision
-    );
-  });
+  return collectMovedOnMembers(change, revisionIds, currentSources).length > 0;
 }
 
 /**
@@ -662,6 +689,7 @@ export function transitionSettingsChange(
         phase: 'refused',
         change: state.change,
         refusalKind: event.refusalKind,
+        fromRepeat: event.fromRepeat ?? state.attemptCount > 1,
         error: event.error,
         message: event.message,
         ...(event.reviewedCurrentSources
@@ -1091,13 +1119,15 @@ export class SettingsChangeStore {
 
       // Sequence #12 / Consensus #6: on a repeat or replay, verify whether a newer write moved on.
       let movedOnSinceCommit = false;
+      let movedOnMembers: readonly MovedOnMemberChange[] = [];
       let currentSources: readonly ConfigSource[] | undefined;
       if (replayed || attemptCount > 1) {
         try {
           currentSources = await readConfigSources(client, targetKeysForChange(change));
-          movedOnSinceCommit = didHeadsMoveOn(change, revisionIds, currentSources);
+          movedOnMembers = collectMovedOnMembers(change, revisionIds, currentSources);
+          movedOnSinceCommit = movedOnMembers.length > 0;
         } catch {
-          // Best-effort post-commit check; never downgrades a server-confirmed commit.
+          // Post-commit read failed; currentSources stays undefined so callers know current head is unverified.
         }
       }
 
@@ -1123,7 +1153,6 @@ export class SettingsChangeStore {
       } else if (attemptCount > 1) {
         const entry = change.entries[0]!;
         const committedRevision = revisionIds[configKeyId(entry.key)] ?? null;
-        const currentSource = currentSources?.find((s) => sameConfigKey(s.key, entry.key));
         this.pushNotice({
           id: `repeat-committed:${changeId}`,
           changeId,
@@ -1134,12 +1163,8 @@ export class SettingsChangeStore {
           horizons,
           warnings,
           movedOnSinceCommit,
-          ...(currentSource
-            ? {
-                currentRevisionId: currentSource.currentRevisionId,
-                currentRemoved: Boolean(currentSource.selectedRevision?.removed),
-              }
-            : {}),
+          postCommitHeadVerified: currentSources !== undefined,
+          movedOnMembers,
         });
       }
 
@@ -1163,6 +1188,7 @@ export class SettingsChangeStore {
         return this.dispatch(changeId, { type: 'REPLY_LOST' });
       }
       const { refusalKind, message } = classifyRefusal(change, error);
+      const fromRepeat = attemptCount > 1;
       let reviewedCurrentSources: readonly ConfigSource[] | undefined;
       if (refusalKind === 'initial-key-mismatch' || refusalKind === 'initial-key-unverifiable') {
         try {
@@ -1171,15 +1197,17 @@ export class SettingsChangeStore {
           // Operator can still click Review current state if the follow-up read failed.
         }
       }
-      if (attemptCount > 1) {
+      if (fromRepeat) {
+        // Core checks authority before consulting idempotency receipts, so a denied or refused
+        // repeat cannot prove that the earlier write did not commit.
         const safeMessage =
           refusalKind === 'initial-key-mismatch' || refusalKind === 'initial-key-unverifiable'
             ? message
             : refusalKind === 'denied'
-              ? 'Access denied. The change was not saved.'
+              ? 'Access denied when repeating this change. Because permission was checked before the earlier request could be looked up, the original outcome cannot be confirmed. Review the current state.'
               : refusalKind === 'conflict'
-                ? 'Settings changed before this repeat finished. Review the current state before trying again.'
-                : 'The repeated change was refused by the server.';
+                ? 'The repeat was refused because settings changed. The original outcome cannot be confirmed from this refusal alone; review the current state.'
+                : 'The repeat was refused by the server, so the original outcome cannot be confirmed. Review the current state.';
         this.pushNotice({
           id: `repeat-refused:${changeId}`,
           changeId,
@@ -1196,6 +1224,7 @@ export class SettingsChangeStore {
       const nextState = this.dispatch(changeId, {
         type: 'SERVER_REFUSED',
         refusalKind,
+        fromRepeat,
         error,
         message,
         ...(reviewedCurrentSources ? { reviewedCurrentSources } : {}),
@@ -1406,6 +1435,12 @@ export function SettingsChangeNotices({
           );
         }
         if (notice.kind === 'repeat-committed') {
+          const movedDetails = notice.movedOnMembers
+            .map(
+              (member) =>
+                `${member.label} committed at revision ${member.committedRevisionId ?? 'unknown'} and has since ${member.currentRemoved ? 'been removed' : 'changed'} (current revision ${member.currentRevisionId ?? 'unknown'})`
+            )
+            .join('; ');
           return (
             <Card key={notice.id} className="flex flex-col gap-2">
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1424,10 +1459,12 @@ export function SettingsChangeNotices({
                   Dismiss
                 </Button>
               </div>
-              {notice.movedOnSinceCommit ? (
+              {notice.movedOnSinceCommit && movedDetails ? (
+                <InlineAlert variant="notice" message={`${movedDetails}.`} />
+              ) : !notice.postCommitHeadVerified ? (
                 <InlineAlert
                   variant="notice"
-                  message={`This change committed at revision ${notice.revisionId ?? 'unknown'}, and the setting has since ${notice.currentRemoved ? 'been removed' : 'changed'} (current revision ${notice.currentRevisionId ?? 'unknown'}).`}
+                  message="This change committed, but the current state could not be verified. Check the current settings."
                 />
               ) : null}
             </Card>
@@ -2032,6 +2069,12 @@ export function useConfigDraft<T>(
       if (isRefusedNeedingReview) {
         return (
           <div className="flex flex-col gap-2">
+            {changeState.fromRepeat ? (
+              <InlineAlert
+                variant="notice"
+                message="The repeated save was refused, so the original outcome cannot be confirmed. Review the current state before trying again."
+              />
+            ) : null}
             {changeState.reviewedCurrentError ? (
               <InlineAlert message={changeState.reviewedCurrentError} />
             ) : null}
@@ -2079,7 +2122,10 @@ export function useConfigDraft<T>(
     ...save,
     isPending: isSending,
     isError:
-      save.isError || (changeState.phase === 'refused' && changeState.refusalKind !== 'conflict'),
+      save.isError ||
+      (changeState.phase === 'refused' &&
+        !changeState.fromRepeat &&
+        changeState.refusalKind !== 'conflict'),
     error: changeState.phase === 'refused' ? changeState.error : save.error,
   };
 

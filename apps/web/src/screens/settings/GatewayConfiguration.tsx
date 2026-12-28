@@ -42,6 +42,7 @@ import {
   formatProviderKeyBinding,
   isConfigUnknownOutcome,
   readConfigSources,
+  sameConfigKey,
   serverConfigKey,
   useConfigDraft,
   useSettingsChange,
@@ -486,6 +487,11 @@ export function ProfileRemoval({
           variant="notice"
           message="Core could not confirm provider removal. Use the pending change notice above to try the same change again or leave it unresolved."
         />
+      ) : changeState.phase === 'refused' && changeState.fromRepeat ? (
+        <InlineAlert
+          variant="notice"
+          message="The repeated provider removal was refused, so the original outcome cannot be confirmed. Review the current state."
+        />
       ) : changeState.phase === 'refused' && changeState.refusalKind !== 'denied' ? (
         <InlineAlert message={removalFailure(changeState.error)} />
       ) : readError ? (
@@ -783,6 +789,10 @@ export function GuidedSubscriptionSetup({
   const [profile, setProfile] = useState<ConfigApplyResult | null>(null);
   const [reviewingConflict, setReviewingConflict] = useState(false);
   const reviewedProfileBaseRef = useRef<ConfigSource | null>(null);
+  // Request ID sent by THIS setup instance that is currently awaiting a repeat after an unknown reply.
+  const awaitingProfileRequestIdRef = useRef<string | null>(null);
+  // Request ID settled by THIS setup instance, so a remounted setup never inherits an earlier commit.
+  const settledProfileRequestIdRef = useRef<string | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -814,6 +824,7 @@ export function GuidedSubscriptionSetup({
             reviewedProfileBaseRef.current = base;
           }
           if (base.exists) {
+            awaitingProfileRequestIdRef.current = null;
             throw new ApiCallError(409, `Provider "${input.id}" already exists.`, {
               code: 'config_revision_conflict',
             });
@@ -843,12 +854,19 @@ export function GuidedSubscriptionSetup({
             `guided:${input.id}:${base.currentRevisionId ?? 'null'}`
           );
           if (result.phase === 'committed' && result.applied) {
+            awaitingProfileRequestIdRef.current = null;
+            settledProfileRequestIdRef.current =
+              result.change.kind === 'config-write' ? result.change.requestId : null;
             setProfile(result.applied);
           } else if (result.phase === 'refused') {
+            awaitingProfileRequestIdRef.current = null;
             throw result.error;
           } else if (result.phase === 'unknown') {
+            awaitingProfileRequestIdRef.current =
+              result.change.kind === 'config-write' ? result.change.requestId : null;
             return;
           } else {
+            awaitingProfileRequestIdRef.current = null;
             return;
           }
         }
@@ -881,9 +899,9 @@ export function GuidedSubscriptionSetup({
     },
   });
 
-  // React when a pending Step 1 profile repeat commits from SettingsChangeNotices above the list.
-  // If the current provider moved on since commit (e.g. removed by another admin), stop automatic
-  // continuation and require explicit human review before any login step.
+  // React ONLY when the exact pending Step 1 request ID this setup sent commits from
+  // SettingsChangeNotices above the list. Require a verified current read of that same active
+  // revision before automatically advancing to login; otherwise stop and require human review.
   const mutateSetup = setup.mutate;
   const resetSetup = setup.reset;
   useEffect(() => {
@@ -892,17 +910,37 @@ export function GuidedSubscriptionSetup({
       !request ||
       setup.isPending ||
       profileChangeState.phase !== 'committed' ||
+      profileChangeState.change.kind !== 'config-write' ||
       !profileChangeState.applied
     ) {
       return;
     }
+    if (
+      awaitingProfileRequestIdRef.current === null ||
+      profileChangeState.change.requestId !== awaitingProfileRequestIdRef.current
+    ) {
+      return;
+    }
+    awaitingProfileRequestIdRef.current = null;
+    settledProfileRequestIdRef.current = profileChangeState.change.requestId;
+    const providerKey = serverConfigKey('provider', request.id);
+    const committedRev = profileChangeState.applied.revisionId;
+    const observedCurrent = profileChangeState.currentSources?.find((source) =>
+      sameConfigKey(source.key, providerKey)
+    );
+    const verifiedUnchanged = Boolean(
+      !profileChangeState.movedOnSinceCommit &&
+        observedCurrent &&
+        observedCurrent.exists &&
+        observedCurrent.currentRevisionId === committedRev
+    );
     setProfile(profileChangeState.applied);
     nextStep.current = 2;
     setCompleted(2);
     setFailedStep(null);
     resetSetup();
     onChanged();
-    if (!profileChangeState.movedOnSinceCommit) {
+    if (verifiedUnchanged) {
       mutateSetup(request);
     }
   }, [
@@ -931,8 +969,21 @@ export function GuidedSubscriptionSetup({
     profileRefused && profileChangeState.reviewedCurrentSources
       ? profileChangeState.reviewedCurrentSources[0]
       : undefined;
-  const profileMovedOn =
-    profileChangeState.phase === 'committed' && profileChangeState.movedOnSinceCommit
+  const isSettledFromThisSetup =
+    profileChangeState.phase === 'committed' &&
+    profileChangeState.change.kind === 'config-write' &&
+    settledProfileRequestIdRef.current !== null &&
+    profileChangeState.change.requestId === settledProfileRequestIdRef.current;
+  const settledCurrentSource =
+    isSettledFromThisSetup && request
+      ? profileChangeState.currentSources?.find((source) =>
+          sameConfigKey(source.key, serverConfigKey('provider', request.id))
+        )
+      : undefined;
+  const profilePostCommitHold =
+    isSettledFromThisSetup &&
+    (profileChangeState.movedOnSinceCommit ||
+      (profileChangeState.replayed && settledCurrentSource === undefined))
       ? {
           committedRevisionId:
             profileChangeState.applied?.revisionId ??
@@ -940,7 +991,8 @@ export function GuidedSubscriptionSetup({
               ? profileChangeState.revisionIds[configKeyId(serverConfigKey('provider', request.id))]
               : null) ??
             'unknown',
-          currentSource: profileChangeState.currentSources?.[0],
+          movedOn: profileChangeState.movedOnSinceCommit,
+          currentSource: settledCurrentSource,
         }
       : null;
   const loginObservation = useObservedQuery(
@@ -1029,26 +1081,33 @@ export function GuidedSubscriptionSetup({
                     : 'completed'
                   : failedStep === index && index === 1 && profileUnknown
                     ? 'outcome unknown — use the pending change notice above to try the same change again or leave it unresolved.'
-                    : failedStep === index && setup.isError
-                      ? failureMessage(setup.error, name.toLowerCase())
-                      : failedStep === index
-                        ? 'pending'
-                        : 'not started'}
+                    : failedStep === index &&
+                        index === 1 &&
+                        profileRefused &&
+                        profileChangeState.fromRepeat
+                      ? 'original outcome could not be confirmed because repeating was refused. Review the current state.'
+                      : failedStep === index && setup.isError
+                        ? failureMessage(setup.error, name.toLowerCase())
+                        : failedStep === index
+                          ? 'pending'
+                          : 'not started'}
               </p>
             ))}
           </div>
         ) : null}
-        {profileMovedOn && request ? (
+        {profilePostCommitHold && request ? (
           <div className="flex flex-col gap-2">
             <InlineAlert
               variant="notice"
               message={
-                profileMovedOn.currentSource?.exists
-                  ? `Profile creation committed at revision ${profileMovedOn.committedRevisionId}, and provider "${request.id}" has since changed (current revision ${profileMovedOn.currentSource.currentRevisionId ?? 'unknown'}). Automatic login stopped. Review the current provider before continuing.`
-                  : `Profile creation committed at revision ${profileMovedOn.committedRevisionId}, and provider "${request.id}" has since been removed (current revision ${profileMovedOn.currentSource?.currentRevisionId ?? 'unknown'}). Automatic login stopped.`
+                !profilePostCommitHold.movedOn
+                  ? `Profile creation committed at revision ${profilePostCommitHold.committedRevisionId}, but the current provider state could not be verified. Automatic login stopped. Check the current provider before continuing.`
+                  : profilePostCommitHold.currentSource?.exists
+                    ? `Profile creation committed at revision ${profilePostCommitHold.committedRevisionId}, and provider "${request.id}" has since changed (current revision ${profilePostCommitHold.currentSource.currentRevisionId ?? 'unknown'}). Automatic login stopped. Review the current provider before continuing.`
+                    : `Profile creation committed at revision ${profilePostCommitHold.committedRevisionId}, and provider "${request.id}" has since been removed (current revision ${profilePostCommitHold.currentSource?.currentRevisionId ?? 'unknown'}). Automatic login stopped.`
               }
             />
-            {profileMovedOn.currentSource?.exists ? (
+            {profilePostCommitHold.currentSource?.exists ? (
               <div>
                 <Button
                   size="sm"
@@ -1077,7 +1136,7 @@ export function GuidedSubscriptionSetup({
             }
           />
         ) : null}
-        {profile?.revisionId && !profileMovedOn ? (
+        {profile?.revisionId && !profilePostCommitHold ? (
           <>
             <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
             <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
@@ -1171,6 +1230,8 @@ export function GuidedSubscriptionSetup({
               setFailedStep(null);
               setProfile(null);
               reviewedProfileBaseRef.current = null;
+              awaitingProfileRequestIdRef.current = null;
+              settledProfileRequestIdRef.current = null;
               if (profileChangeId) {
                 if (profileChangeState.phase === 'unknown') {
                   profileStore.leaveUnknown(profileChangeId);

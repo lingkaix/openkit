@@ -1414,17 +1414,12 @@ describe('Gateway deployment-admin workflow', () => {
       kind: 'provider',
       instanceId: 'openrouter',
     };
-    const secondKey: ConfigEntityKey = {
-      scopeKind: 'server',
-      ownerId: 'server',
-      kind: 'provider',
-      instanceId: 'second-profile',
-    };
     vi.mocked(client.operations['config.apply'])
       .mockReturnValueOnce(firstPending)
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockResolvedValueOnce(configApplyResult(openrouterKey, REV_2, { replayed: true }))
-      .mockResolvedValueOnce(configApplyResult(secondKey, REV_2));
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new ApiCallError(403, 'Forbidden'));
     const { queryClient } = renderScreen(client);
 
     const idInput = await screen.findByLabelText('Provider id');
@@ -1550,7 +1545,9 @@ describe('Gateway deployment-admin workflow', () => {
     expect(nameAfterRefresh).toHaveValue('Second Provider');
     expect(formKeyAfterRefresh).toHaveValue(otherKey);
 
-    // Submitting second-profile now creates it with a fresh Vault reference.
+    // Submitting second-profile creates with a fresh Vault reference; if its reply drops and
+    // repeating is then denied with 403, neither the above-list notice nor the form (visible or
+    // hidden) claims the profile was not created—both say the original outcome cannot be confirmed.
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
     );
@@ -1562,6 +1559,24 @@ describe('Gateway deployment-admin workflow', () => {
     expect(JSON.parse(secondProfile.text!).credentialSource.secretRef).not.toBe(
       firstDoc.credentialSource.secretRef
     );
+    const secondRepeatKey = await screen.findByLabelText('API key for second-profile');
+    await user.type(secondRepeatKey, otherKey);
+    await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
+    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(5));
+    expect(await screen.findAllByText(/original outcome cannot be confirmed/i)).not.toHaveLength(0);
+    expect(
+      screen.queryByText(/The Provider profile was not created|The change was not saved/i)
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Review current state' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
+
+    // Even when diagnostics fails with 403 (hiding ProviderProfileForm), the denied repeat never
+    // claims "The Provider profile was not created."
+    failDiagnostics = true;
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(screen.queryByLabelText('Provider id')).not.toBeInTheDocument());
+    expect(screen.queryByText(/The Provider profile was not created/i)).not.toBeInTheDocument();
+    expect(screen.getAllByText(/original outcome cannot be confirmed/i).length).toBeGreaterThan(0);
   });
 
   it('bundles a new provider profile and model route atomically, protects routes: "preset" unless explicitly replaced, and emits gateway.routing.v1 on absent or removed Gateway heads', async () => {
@@ -2920,7 +2935,7 @@ describe('Unified Gateway acceptance', () => {
     };
     const removedRev = `sha256:${'9'.repeat(64)}`;
     const removedAfterCommitRev = `sha256:${'c'.repeat(64)}`;
-    let providerHeadMode: 'absent' | 'removed' | 'removed-after-commit' = 'absent';
+    let providerHeadMode: 'absent' | 'removed' | 'removed-after-commit' | 'active' = 'absent';
     const apply = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(403, 'private-canary'))
@@ -2928,13 +2943,33 @@ describe('Unified Gateway acceptance', () => {
         providerHeadMode = 'removed-after-commit';
         throw new TypeError('Failed to fetch');
       })
-      .mockResolvedValueOnce(configApplyResult(providerKey, REV_2, { replayed: true }));
+      .mockResolvedValueOnce(configApplyResult(providerKey, REV_2, { replayed: true }))
+      .mockImplementationOnce(async () => {
+        providerHeadMode = 'active';
+        return configApplyResult(providerKey, REV_2);
+      });
     const client = makeClient({
       operations: {
         'config.apply': apply,
         'config.read': withGateway(async (key) => {
           if (key.kind === 'provider' && key.instanceId === 'codex-new') {
             if (providerHeadMode === 'absent') return configRead(key, null, null);
+            if (providerHeadMode === 'active') {
+              return configRead(key, REV_2, {
+                schemaVersion: 2,
+                id: 'codex-new',
+                displayName: 'codex-new',
+                kind: 'oauth',
+                vendor: 'openai_codex',
+                models: ['gpt-5'],
+                defaultModel: 'gpt-5',
+                credentialSource: {
+                  kind: 'subscription',
+                  subscriptionProviderId: 'openai-codex',
+                  accountSlotId: 'primary',
+                },
+              });
+            }
             const activeRev = providerHeadMode === 'removed' ? removedRev : removedAfterCommitRev;
             return {
               ...configRead(key, activeRev, null),
@@ -2959,7 +2994,7 @@ describe('Unified Gateway acceptance', () => {
         }),
       },
     });
-    renderScreen(client);
+    const firstRender = renderScreen(client);
     const idField = await screen.findByLabelText('Setup Provider id');
     const slotField = screen.getByLabelText('Setup account slot');
     const modelsField = screen.getByLabelText('Setup models');
@@ -3015,6 +3050,41 @@ describe('Unified Gateway acceptance', () => {
     ).not.toBeInTheDocument();
     expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).not.toContain('private-canary');
+
+    // Complete a healthy setup for codex-new on slot-a, unmount and remount on the same client
+    // (store retains the prior commit for codex-new), then try codex-new again with a different
+    // retained slot: Step 1 fails because codex-new exists and MUST NOT launch login.
+    await user.click(screen.getByRole('button', { name: 'Start another setup' }));
+    providerHeadMode = 'absent';
+    await user.clear(await screen.findByLabelText('Setup Provider id'));
+    await user.type(screen.getByLabelText('Setup Provider id'), 'codex-new');
+    await user.clear(screen.getByLabelText('Setup account slot'));
+    await user.type(screen.getByLabelText('Setup account slot'), 'slot-a');
+    await user.clear(screen.getByLabelText('Setup models'));
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+    await waitFor(() =>
+      expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1)
+    );
+    expect(client.operations['provider-subscription.login-start']).toHaveBeenLastCalledWith({
+      subscriptionProviderId: 'openai-codex',
+      accountSlotId: 'slot-a',
+      mode: 'device_code',
+    });
+
+    firstRender.unmount();
+    renderScreen(client);
+    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-new');
+    await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
+    await user.click(screen.getByRole('button', { name: /Setup retained slot/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'Codex primary' })
+    );
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+    expect(await screen.findByText(/Profile creation: source revision changed/i)).toBeVisible();
+    expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledTimes(4);
   });
 
   // DESIGN 9.12. Show the action that is safe for the reported cause on the affected card.

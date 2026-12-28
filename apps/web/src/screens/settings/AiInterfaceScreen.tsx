@@ -2398,7 +2398,14 @@ function ProviderProfileForm({
 
   if (!visible) {
     return changeState.phase === 'refused' && changeState.refusalKind === 'denied' ? (
-      <InlineAlert message="Access denied. The Provider profile was not created." />
+      <InlineAlert
+        variant={changeState.fromRepeat ? 'notice' : 'negative'}
+        message={
+          changeState.fromRepeat
+            ? 'Access denied when repeating provider profile creation. The original outcome cannot be confirmed.'
+            : 'Access denied. The Provider profile was not created.'
+        }
+      />
     ) : null;
   }
 
@@ -2590,16 +2597,22 @@ function ProviderProfileForm({
         <div className="flex flex-col gap-2">
           <InlineAlert
             variant={
-              isKeyReplayRefusal || changeState.refusalKind === 'conflict' ? 'notice' : 'negative'
+              isKeyReplayRefusal || changeState.fromRepeat || changeState.refusalKind === 'conflict'
+                ? 'notice'
+                : 'negative'
             }
             message={
               isKeyReplayRefusal
                 ? changeState.message
-                : changeState.refusalKind === 'conflict'
-                  ? reviewedHeadInfo
-                    ? `Current state reviewed. ${reviewedHeadInfo.summary}`
-                    : 'Settings changed before this save finished. Review the current state before submitting again.'
-                  : dependencyMessage(changeState.error, "Couldn't create that provider profile.")
+                : changeState.fromRepeat
+                  ? changeState.refusalKind === 'denied'
+                    ? 'Access denied when repeating this provider creation. The original outcome cannot be confirmed. Review the current state below.'
+                    : 'The repeated provider creation was refused, so the original outcome cannot be confirmed. Review the current state below.'
+                  : changeState.refusalKind === 'conflict'
+                    ? reviewedHeadInfo
+                      ? `Current state reviewed. ${reviewedHeadInfo.summary}`
+                      : 'Settings changed before this save finished. Review the current state before submitting again.'
+                    : dependencyMessage(changeState.error, "Couldn't create that provider profile.")
             }
           />
           {(isKeyReplayRefusal || changeState.refusalKind !== 'conflict') && reviewedHeadInfo ? (
