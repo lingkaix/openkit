@@ -19,7 +19,9 @@ import {
   ModelCatalogConfigV1Schema,
   ModelPresetsConfigV1Schema,
   ProviderConfigV2Schema,
+  ProviderSubscriptionAccountSlotIdSchema,
   ServerRuntimeConfigV1Schema,
+  SubscriptionProviderIdSchema,
   SupplyCatalogConfigV2Schema,
   UserPreferencesConfigV1Schema,
   WorkspaceDataSourcesConfigV2Schema,
@@ -58,7 +60,12 @@ import {
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
 import {
+  ProviderSubscriptionAccountRecordError,
+  readProviderSubscriptionAccountRecordFromDisk,
+} from '../llm/provider-subscription-account-record.js';
+import {
   ensureProviderSubscriptionAccountsSchema,
+  resolveActiveSubscriptionVaultBindingInTx,
   upsertSubscriptionAccountObservationInTx,
 } from '../llm/provider-subscription-sql.js';
 import { OperationError } from '../operation-error-core.js';
@@ -1598,28 +1605,114 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
     // provider-subscriptions/<provider>/accounts/<slot>/account.json
     const subsRoot = join(options.sourceRoot, 'server', 'files', 'provider-subscriptions');
     if (existsSync(subsRoot)) {
-      for (const providerId of readdirSync(subsRoot).sort()) {
+      for (const providerIdRaw of readdirSync(subsRoot).sort()) {
+        const parsedProvider = SubscriptionProviderIdSchema.safeParse(providerIdRaw);
+        if (!parsedProvider.success) {
+          throw new OperationError(
+            'recovery_required',
+            `Invalid legacy subscription provider directory "${providerIdRaw}" during a1 conversion.`,
+            409
+          );
+        }
+        const providerId = parsedProvider.data;
         const accDir = join(subsRoot, providerId, 'accounts');
         if (!existsSync(accDir)) continue;
-        for (const slotId of readdirSync(accDir).sort()) {
-          const accFile = join(accDir, slotId, 'account.json');
-          if (!existsSync(accFile)) continue;
-          const raw = JSON.parse(readFileSync(accFile, 'utf8')) as Record<string, unknown>;
+        for (const slotIdRaw of readdirSync(accDir).sort()) {
+          const parsedSlot = ProviderSubscriptionAccountSlotIdSchema.safeParse(slotIdRaw);
+          if (!parsedSlot.success) {
+            throw new OperationError(
+              'recovery_required',
+              `Invalid legacy subscription account slot "${slotIdRaw}" under "${providerId}" during a1 conversion.`,
+              409
+            );
+          }
+          const slotId = parsedSlot.data;
+          const pair = { subscriptionProviderId: providerId, accountSlotId: slotId };
+          let record: ReturnType<typeof readProviderSubscriptionAccountRecordFromDisk>;
+          try {
+            record = readProviderSubscriptionAccountRecordFromDisk(options.sourceRoot, pair);
+          } catch (error) {
+            if (error instanceof ProviderSubscriptionAccountRecordError) {
+              throw new OperationError(
+                'recovery_required',
+                `Invalid or unreadable legacy subscription account.json for ${providerId}/${slotId}.`,
+                409,
+                { cause: error }
+              );
+            }
+            throw error;
+          }
+          if (!record) {
+            throw new OperationError(
+              'recovery_required',
+              `Missing legacy subscription account.json for ${providerId}/${slotId}.`,
+              409
+            );
+          }
+
+          // S2 §5.4 #4: cross-check legacy vaultReferenceId and material_version against Core Vault references.
+          const vaultBinding = resolveActiveSubscriptionVaultBindingInTx(tx, pair);
+          if (vaultBinding.status === 'conflict') {
+            throw new OperationError(
+              'recovery_required',
+              `Multiple active Vault references (${vaultBinding.referenceIds.join(', ')}) exist for subscription ${providerId}/${slotId}.`,
+              409
+            );
+          }
+          if (record.vaultReferenceId !== undefined) {
+            if (
+              vaultBinding.status !== 'bound' ||
+              vaultBinding.referenceId !== record.vaultReferenceId
+            ) {
+              throw new OperationError(
+                'recovery_required',
+                `Legacy subscription ${providerId}/${slotId} vaultReferenceId "${record.vaultReferenceId}" does not match active Vault binding in Core Vault storage.`,
+                409
+              );
+            }
+            const vaultRow = tx.get<{ readonly material_version: number }>(
+              `SELECT material_version FROM vault_references
+               WHERE reference_id = ? AND status = 'active' AND secret_kind = 'provider-subscription-oauth'`,
+              record.vaultReferenceId
+            );
+            if (
+              !vaultRow ||
+              typeof vaultRow.material_version !== 'number' ||
+              vaultRow.material_version < 1
+            ) {
+              throw new OperationError(
+                'recovery_required',
+                `Active Vault reference "${record.vaultReferenceId}" for subscription ${providerId}/${slotId} has no valid material_version.`,
+                409
+              );
+            }
+          } else {
+            if (record.status === 'logged_in') {
+              throw new OperationError(
+                'recovery_required',
+                `Legacy subscription ${providerId}/${slotId} is marked logged_in without a vaultReferenceId binding.`,
+                409
+              );
+            }
+            if (vaultBinding.status === 'bound') {
+              throw new OperationError(
+                'recovery_required',
+                `Legacy subscription ${providerId}/${slotId} has no vaultReferenceId while active Vault reference "${vaultBinding.referenceId}" is bound in Core Vault storage.`,
+                409
+              );
+            }
+          }
+
           upsertSubscriptionAccountObservationInTx(tx, {
-            pair: {
-              subscriptionProviderId: raw.subscriptionProviderId as 'openai-codex' | 'xai',
-              accountSlotId: String(raw.accountSlotId),
-            },
-            nowIso: String(raw.updatedAt ?? options.convertedAt),
-            status: raw.status as 'logged_out' | 'pending' | 'logged_in' | 'unavailable' | 'error',
-            accountLabel: (raw.accountLabel as string | undefined) ?? null,
-            planLabel: (raw.planLabel as string | undefined) ?? null,
-            message: (raw.message as string | undefined) ?? null,
+            pair,
+            createdAt: record.createdAt,
+            nowIso: record.updatedAt,
+            status: record.status,
+            accountLabel: record.accountLabel ?? null,
+            planLabel: record.planLabel ?? null,
+            message: record.message ?? null,
           });
-          const instanceId = formatSubscriptionInstanceId(
-            raw.subscriptionProviderId as 'openai-codex' | 'xai',
-            String(raw.accountSlotId)
-          );
+          const instanceId = formatSubscriptionInstanceId(providerId, slotId);
           const subKey = {
             scopeKind: 'server' as const,
             ownerId: 'server',
@@ -1632,17 +1725,17 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
               origin: 'admitted-import',
               document: {
                 schemaVersion: 1,
-                subscriptionProviderId: raw.subscriptionProviderId as 'openai-codex' | 'xai',
-                accountSlotId: String(raw.accountSlotId),
-                ...(raw.displayName !== undefined ? { displayName: String(raw.displayName) } : {}),
-                ...(raw.codexAutoUseWeeklyReset !== undefined
-                  ? { codexAutoUseWeeklyReset: Boolean(raw.codexAutoUseWeeklyReset) }
+                subscriptionProviderId: providerId,
+                accountSlotId: slotId,
+                ...(record.displayName !== undefined ? { displayName: record.displayName } : {}),
+                ...(record.codexAutoUseWeeklyReset !== undefined
+                  ? { codexAutoUseWeeklyReset: record.codexAutoUseWeeklyReset }
                   : {}),
-                ...(raw.codexAutoUseExpiringReset !== undefined
-                  ? { codexAutoUseExpiringReset: Boolean(raw.codexAutoUseExpiringReset) }
+                ...(record.codexAutoUseExpiringReset !== undefined
+                  ? { codexAutoUseExpiringReset: record.codexAutoUseExpiringReset }
                   : {}),
-                ...(raw.codexUseCredits !== undefined
-                  ? { codexUseCredits: Boolean(raw.codexUseCredits) }
+                ...(record.codexUseCredits !== undefined
+                  ? { codexUseCredits: record.codexUseCredits }
                   : {}),
               },
               auditEventId: options.conversionAuditEventId,

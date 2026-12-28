@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { ConfigEntityKeySchema } from '@openkit/config-schema';
 import {
   ActorRefSchema,
   type Item,
@@ -13,6 +14,12 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { isCanonicalUserActiveInTx } from '../auth/canonical-user-records.js';
+import {
+  type CommittedConfigRevisionRef,
+  type ConfigSqlHandle,
+  configEntityRefKey,
+} from '../config/config-spine-contract.js';
+import { recordTurnConfigRefsInTx } from '../config/config-spine-sql.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   occurrenceDelegatedByInTx,
@@ -217,6 +224,57 @@ export interface StartedWorkerTurn {
   readonly toolGrants: ToolGrants;
 }
 
+const CommittedConfigRefSchema = z
+  .object({
+    key: ConfigEntityKeySchema,
+    revisionId: z.string().min(1),
+    documentDigest: z.string().min(1),
+  })
+  .strict();
+
+function parseOptionalAutomationConfigRefs(
+  raw: unknown
+): readonly CommittedConfigRevisionRef[] | undefined {
+  if (raw === undefined) return undefined;
+  const parsedRefs = parsed('configRefs', () => z.array(CommittedConfigRefSchema).parse(raw));
+  const byKey = new Map<string, CommittedConfigRevisionRef>();
+  for (const ref of parsedRefs) {
+    const id = configEntityRefKey(ref.key);
+    const existing = byKey.get(id);
+    if (existing) {
+      if (
+        existing.revisionId !== ref.revisionId ||
+        existing.documentDigest !== ref.documentDigest
+      ) {
+        refuse('invalid_request', 'config-refs-conflict');
+      }
+      continue;
+    }
+    byKey.set(id, ref);
+  }
+  return [...byKey.values()];
+}
+
+function hasTurnConfigRefsTable(tx: StorageReadTx): boolean {
+  return (
+    tx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'turn_config_refs'`
+    )?.ok === 1
+  );
+}
+
+function wrapConfigWriteTx(tx: StorageWriteContext['tx']): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: tx.run(sql, ...params).changes,
+    }),
+  };
+}
+
 interface CreateAutomationTurnInput extends HistoryWriteRequest {
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
   readonly queueEntryId: string;
@@ -228,6 +286,7 @@ interface CreateAutomationTurnInput extends HistoryWriteRequest {
   readonly agentProfileId: string | null;
   readonly reasoningEffort?: z.infer<typeof ReasoningEffortSchema> | undefined;
   readonly captureCoverage: z.infer<typeof StoredCaptureCoverageV1Schema>;
+  readonly configRefs?: readonly CommittedConfigRevisionRef[] | undefined;
 }
 
 function readCommittedAutomationOccurrence(
@@ -454,6 +513,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         'agentProfileId',
         'reasoningEffort',
         'captureCoverage',
+        'configRefs',
       ]);
       if (base.owner.kind !== 'workspace') {
         refuse('invalid_request', 'workspace-owner');
@@ -478,6 +538,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         raw.reasoningEffort === undefined
           ? undefined
           : parsed('reasoningEffort', () => ReasoningEffortSchema.parse(raw.reasoningEffort));
+      const configRefs = parseOptionalAutomationConfigRefs(raw.configRefs);
       return {
         ...base,
         owner: base.owner,
@@ -492,6 +553,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
           StoredCaptureCoverageV1Schema.parse(raw.captureCoverage)
         ),
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        ...(configRefs !== undefined ? { configRefs } : {}),
       };
     },
     authorize: (_ctx: unknown, input: CreateAutomationTurnInput) => authorizeCore(input),
@@ -536,6 +598,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       if (existing) {
         if (decision.kind !== 'accepted') {
           refuseHistoryConflict('automation-occurrence-contradiction');
+        }
+        if (input.configRefs !== undefined && hasTurnConfigRefsTable(ctx.tx)) {
+          recordTurnConfigRefsInTx(wrapConfigWriteTx(ctx.tx), occurrence.turnId, input.configRefs);
         }
         // Existing matched rows with a missing decision use Execution's identical guard.
         recordOccurrenceAcceptanceInTx(ctx.tx, ctx.coreTx!, {
@@ -604,6 +669,9 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
         start: false,
         captureCoverage: input.captureCoverage,
       });
+      if (input.configRefs !== undefined && hasTurnConfigRefsTable(ctx.tx)) {
+        recordTurnConfigRefsInTx(wrapConfigWriteTx(ctx.tx), occurrence.turnId, input.configRefs);
+      }
       // Re-read the created Queued Turn and commit Execution's guarded acceptance in the same tx.
       recordOccurrenceAcceptanceInTx(ctx.tx, ctx.coreTx!, {
         workspaceId,

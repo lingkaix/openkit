@@ -34,6 +34,7 @@ import {
   type WorkspaceConfig,
   WorkspaceConfigSchema,
   type WorkspaceDataSourceCatalog,
+  type WorkspaceDataSourcesConfigV2,
   type WorkspaceMcpServerCatalog,
   type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
@@ -283,10 +284,30 @@ interface LoadedWorkspaceMcpServerCatalog {
 }
 
 /** Entry identity retained only in memory, including entries without a Gateway projection. */
-type WorkspaceMcpEntryIdentity = Pick<
+export type WorkspaceMcpEntryIdentity = Pick<
   ResourceCatalogDocument['mcp']['entries'][number],
   'availability' | 'currentVersionDigest'
 > & { bindingRevision: number | null };
+
+/** S2 SQLite Workspace standing-configuration snapshot loaded off-Main after a Workspace swap. */
+export interface RecoveredWorkspaceSqlConfig {
+  readonly workspaceSettings: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly document: WorkspaceSettingsConfigV2;
+  };
+  readonly workspaceDataSources?: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly document: WorkspaceDataSourcesConfigV2;
+  } | null;
+  readonly workspaceMcpCatalog?: {
+    readonly revisionId: string;
+    readonly documentDigest: string;
+    readonly catalog: WorkspaceMcpServerCatalog;
+    readonly entryIdentities?: ReadonlyMap<string, WorkspaceMcpEntryIdentity>;
+  } | null;
+}
 
 /**
  * Runtime config diagnostic collected while loading a snapshot.
@@ -461,6 +482,15 @@ export interface RuntimeConfigManager {
    * Workspace; it runs immediately before the swap.
    */
   reloadRecoveredWorkspace(workspaceId: string, assertCurrent: () => void): RuntimeConfigSnapshot;
+  /**
+   * Installs the configuration of one restored Workspace from pre-read off-Main S2 SQLite heads
+   * without touching any legacy file on disk. `assertCurrent` runs immediately before the swap.
+   */
+  reloadRecoveredWorkspaceFromSql(
+    workspaceId: string,
+    loaded: RecoveredWorkspaceSqlConfig,
+    assertCurrent?: () => void
+  ): RuntimeConfigSnapshot;
   /**
    * Installs the configuration of one restored Workspace from pre-read off-Main files without any
    * Main-thread filesystem I/O.
@@ -1633,6 +1663,134 @@ export function createRuntimeConfigManager(
           ...current.diagnostics.filter((entry) => !sources.has(entry.source)),
           ...diagnostics,
         ],
+      });
+      installSnapshot(next, assertCurrent);
+      return current;
+    },
+    reloadRecoveredWorkspaceFromSql: (workspaceId, loaded, assertCurrent) => {
+      WorkspaceIdSchema.parse(workspaceId);
+      const dataRoot = requireDataRoot(options.dataRoot);
+      s2ConfigActive = true;
+      const now = new Date().toISOString();
+      const ws = loaded.workspaceSettings.document;
+      const previous = findWorkspaceConfig(current, workspaceId);
+      const mergedConfig = WorkspaceConfigSchema.parse({
+        schemaVersion: 1,
+        workspace: {
+          ...(previous?.config.workspace ?? { name: workspaceId }),
+          ...(ws.channels === 'off' ? { channels: 'off' } : { channels: undefined }),
+          ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
+          ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
+          ...(ws.knowledgeMaintenance !== undefined
+            ? { knowledgeMaintenance: ws.knowledgeMaintenance }
+            : {}),
+          agents: ws.agents,
+          internalRoles: ws.internalRoles,
+          assistant: ws.assistant,
+          roots: ws.roots,
+        },
+      });
+      const nextDataSources: LoadedWorkspaceDataSourceCatalog[] = loaded.workspaceDataSources
+        ? [
+            {
+              workspaceId,
+              path: `sqlite://workspaces/${workspaceId}/workspace.data-sources/default`,
+              catalog: parseWorkspaceDataSourceCatalog({
+                schemaVersion: 1,
+                sources: loaded.workspaceDataSources.document.sources,
+              }),
+            },
+          ]
+        : [];
+      const nextMcpCatalogs: LoadedWorkspaceMcpServerCatalog[] = loaded.workspaceMcpCatalog
+        ? [
+            {
+              workspaceId,
+              path: `sqlite://workspaces/${workspaceId}/supply.catalog/default`,
+              catalog: loaded.workspaceMcpCatalog.catalog,
+              ...(loaded.workspaceMcpCatalog.entryIdentities
+                ? { entryIdentities: loaded.workspaceMcpCatalog.entryIdentities }
+                : {}),
+            },
+          ]
+        : [];
+
+      const nextRefs = new Map(current.committedConfigRefs);
+      const workspacePrefix = `workspace:${workspaceId}:`;
+      for (const refKey of [...nextRefs.keys()]) {
+        if (refKey.startsWith(workspacePrefix)) nextRefs.delete(refKey);
+      }
+      const settingsKey: ConfigEntityKey = {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.settings',
+        instanceId: 'default',
+      };
+      nextRefs.set(configEntityRefKey(settingsKey), {
+        key: settingsKey,
+        revisionId: loaded.workspaceSettings.revisionId,
+        documentDigest: loaded.workspaceSettings.documentDigest,
+      });
+      if (loaded.workspaceDataSources) {
+        const dsKey: ConfigEntityKey = {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.data-sources',
+          instanceId: 'default',
+        };
+        nextRefs.set(configEntityRefKey(dsKey), {
+          key: dsKey,
+          revisionId: loaded.workspaceDataSources.revisionId,
+          documentDigest: loaded.workspaceDataSources.documentDigest,
+        });
+      }
+      if (loaded.workspaceMcpCatalog) {
+        const supplyKey: ConfigEntityKey = {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'supply.catalog',
+          instanceId: 'default',
+        };
+        nextRefs.set(configEntityRefKey(supplyKey), {
+          key: supplyKey,
+          revisionId: loaded.workspaceMcpCatalog.revisionId,
+          documentDigest: loaded.workspaceMcpCatalog.documentDigest,
+        });
+      }
+
+      const sources = new Set([
+        `DATA_ROOT/workspaces/${workspaceId}/config/workspace.jsonc`,
+        `DATA_ROOT/workspaces/${workspaceId}/config/data-sources.jsonc`,
+        `DATA_ROOT/workspaces/${workspaceId}/catalog/catalog.json`,
+      ]);
+      const next = createRuntimeConfigSnapshot({
+        ...current,
+        dataRoot,
+        version: current.version + 1,
+        loadedAt: now,
+        workspaceConfigs: replaceWorkspaceConfigEntries(
+          current.workspaceConfigs,
+          [
+            {
+              workspaceId,
+              path: `sqlite://workspaces/${workspaceId}/workspace.settings/default`,
+              config: mergedConfig,
+            },
+          ],
+          workspaceId
+        ),
+        workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
+          current.workspaceDataSourceCatalogs,
+          nextDataSources,
+          workspaceId
+        ),
+        workspaceMcpServerCatalogs: replaceWorkspaceConfigEntries(
+          current.workspaceMcpServerCatalogs,
+          nextMcpCatalogs,
+          workspaceId
+        ),
+        diagnostics: current.diagnostics.filter((entry) => !sources.has(entry.source)),
+        committedConfigRefs: nextRefs,
       });
       installSnapshot(next, assertCurrent);
       return current;

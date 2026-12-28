@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -27,6 +28,7 @@ import {
 } from '../config/a1-root-converter.js';
 import {
   providerKindDescriptor,
+  subscriptionKindDescriptor,
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
@@ -47,6 +49,7 @@ import {
   StoredLightAppSnapshotV1Schema,
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
+import { readSubscriptionAccountObservationInTx } from '../llm/provider-subscription-sql.js';
 import {
   getChannelRefusalShutdownFence,
   isChannelReleaseBlockedInSql,
@@ -939,5 +942,199 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     expect(snapshotTreeDigests(sourceRoot)).toEqual(tamperedSourceBefore);
     expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
     expect(goodObserver.calls).toEqual([]);
+  });
+
+  it('strictly validates legacy subscription account.json, preserves createdAt, cross-checks active Vault reference and material_version, and refuses malformed or mismatched roots unchanged', () => {
+    const sourceRoot = makeDir('s2-sub-src-');
+    const recoveryRoot = makeDir('s2-sub-rec-');
+    const candRoot = makeDir('s2-sub-cand-');
+    seedBaselineRoots(sourceRoot, recoveryRoot, 'dep_0195f000-0000-7000-8000-000000000019');
+
+    // Seed core.sqlite with a real vault_references table holding an active subscription pair binding.
+    const corePath = join(sourceRoot, 'server', 'db', 'core.sqlite');
+    mkdirSync(join(sourceRoot, 'server', 'db'), { recursive: true });
+    const seedCoreDb = new Database(corePath);
+    seedCoreDb.exec(`
+      CREATE TABLE vault_references (
+        reference_id TEXT PRIMARY KEY,
+        secret_kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        material_version INTEGER NOT NULL,
+        subscription_provider_id TEXT,
+        subscription_account_slot_id TEXT
+      );
+      INSERT INTO vault_references (
+        reference_id, secret_kind, status, material_version,
+        subscription_provider_id, subscription_account_slot_id
+      ) VALUES (
+        'vref_codex_work_1', 'provider-subscription-oauth', 'active', 2,
+        'openai-codex', 'work-slot'
+      );
+    `);
+    seedCoreDb.close();
+
+    const accountDir = join(
+      sourceRoot,
+      'server',
+      'files',
+      'provider-subscriptions',
+      'openai-codex',
+      'accounts',
+      'work-slot'
+    );
+    mkdirSync(accountDir, { recursive: true });
+    const accountFile = join(accountDir, 'account.json');
+    const validAccount = {
+      schemaVersion: 1,
+      subscriptionProviderId: 'openai-codex',
+      accountSlotId: 'work-slot',
+      createdAt: '2026-01-15T10:00:00.000Z',
+      updatedAt: '2026-12-20T09:00:00.000Z',
+      displayName: 'Work Codex',
+      vaultReferenceId: 'vref_codex_work_1',
+      accountLabel: 'team@example.invalid',
+      planLabel: 'Pro',
+      status: 'logged_in',
+      codexAutoUseWeeklyReset: true,
+      codexAutoUseExpiringReset: false,
+      codexUseCredits: true,
+    };
+    writeFileSync(accountFile, `${JSON.stringify(validAccount, null, 2)}\n`);
+
+    const sourceBeforeValid = snapshotTreeDigests(sourceRoot);
+    const converted = convertA1DataRootInStaging({
+      sourceRoot,
+      recoveryCopyRoot: recoveryRoot,
+      candidateRoot: candRoot,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_sub_conv',
+      convertedAt: '2026-12-28T09:50:00.000Z',
+    });
+
+    // Source remains immutable; account.json is retired in candidate.
+    const expectedSubInstanceId = formatSubscriptionInstanceId('openai-codex', 'work-slot');
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceBeforeValid);
+    expect(converted.convertedServerKinds).toContain(`subscription/${expectedSubInstanceId}`);
+    expect(converted.retiredObsoleteFiles).toContain(
+      'server/files/provider-subscriptions/openai-codex/accounts/work-slot/account.json'
+    );
+    expect(
+      existsSync(
+        join(
+          candRoot,
+          'server',
+          'files',
+          'provider-subscriptions',
+          'openai-codex',
+          'accounts',
+          'work-slot',
+          'account.json'
+        )
+      )
+    ).toBe(false);
+
+    // Candidate core.sqlite preserves original createdAt + updatedAt + status in provider_subscription_accounts
+    // AND standing preferences in subscription/openai-codex:work-slot config head.
+    const candCoreDb = new Database(join(candRoot, 'server', 'db', 'core.sqlite'), {
+      readonly: true,
+    });
+    try {
+      const obs = readSubscriptionAccountObservationInTx(wrapDb(candCoreDb), {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'work-slot',
+      });
+      expect(obs).toEqual({
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'work-slot',
+        createdAt: '2026-01-15T10:00:00.000Z',
+        updatedAt: '2026-12-20T09:00:00.000Z',
+        status: 'logged_in',
+        accountLabel: 'team@example.invalid',
+        planLabel: 'Pro',
+        message: null,
+      });
+      const subHead = readConfigHeadInTx(wrapDb(candCoreDb), subscriptionKindDescriptor, {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'subscription',
+        instanceId: expectedSubInstanceId,
+      });
+      expect(subHead?.document).toMatchObject({
+        schemaVersion: 1,
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'work-slot',
+        displayName: 'Work Codex',
+        codexAutoUseWeeklyReset: true,
+        codexAutoUseExpiringReset: false,
+        codexUseCredits: true,
+      });
+    } finally {
+      candCoreDb.close();
+    }
+
+    // Negative 1: Mismatched vaultReferenceId MUST fail closed with source untouched.
+    writeFileSync(
+      accountFile,
+      `${JSON.stringify({ ...validAccount, vaultReferenceId: 'vref_wrong_id' }, null, 2)}\n`
+    );
+    const mismatchBefore = snapshotTreeDigests(sourceRoot);
+    const candMismatch = makeDir('s2-sub-mismatch-');
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candMismatch,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_sub_mismatch',
+        convertedAt: '2026-12-28T09:51:00.000Z',
+      })
+    ).toThrow(/does not match active Vault binding/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(mismatchBefore);
+
+    // Negative 2: Malformed / unknown-field legacy account.json MUST fail closed via strict reader.
+    writeFileSync(
+      accountFile,
+      `${JSON.stringify({ ...validAccount, unexpectedField: 'boom' }, null, 2)}\n`
+    );
+    const malformedBefore = snapshotTreeDigests(sourceRoot);
+    const candMalformed = makeDir('s2-sub-malformed-');
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candMalformed,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_sub_malformed',
+        convertedAt: '2026-12-28T09:52:00.000Z',
+      })
+    ).toThrow(/Invalid or unreadable legacy subscription account\.json/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(malformedBefore);
+
+    // Negative 3: Conflicting duplicate active Vault references for one pair MUST fail closed.
+    writeFileSync(accountFile, `${JSON.stringify(validAccount, null, 2)}\n`);
+    const conflictCoreDb = new Database(corePath);
+    conflictCoreDb.exec(`
+      INSERT INTO vault_references (
+        reference_id, secret_kind, status, material_version,
+        subscription_provider_id, subscription_account_slot_id
+      ) VALUES (
+        'vref_codex_work_2', 'provider-subscription-oauth', 'active', 1,
+        'openai-codex', 'work-slot'
+      );
+    `);
+    conflictCoreDb.close();
+    const conflictBefore = snapshotTreeDigests(sourceRoot);
+    const candConflict = makeDir('s2-sub-conflict-');
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candConflict,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_sub_conflict',
+        convertedAt: '2026-12-28T09:53:00.000Z',
+      })
+    ).toThrow(/Multiple active Vault references/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(conflictBefore);
   });
 });

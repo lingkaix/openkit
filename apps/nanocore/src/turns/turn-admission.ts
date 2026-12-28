@@ -518,7 +518,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
   };
 }
 
-function collectResolvedProviderIds(models: readonly ResolvedLogicalModel[]): readonly string[] {
+export function collectResolvedProviderIds(
+  models: readonly ResolvedLogicalModel[]
+): readonly string[] {
   const providers = new Set<string>();
   const visited = new Set<string>();
   const walk = (model: ResolvedLogicalModel): void => {
