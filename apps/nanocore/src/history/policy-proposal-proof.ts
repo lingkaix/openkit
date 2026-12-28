@@ -279,7 +279,8 @@ export const readAcceptedPolicyProposalInTx: ReadAcceptedPolicyProposalInTx = (c
     command.commandKey !== accepted.commandKey ||
     command.artifactId !== artifact.id ||
     proposal.validation !== 'valid' ||
-    proposal.baseRevision !== candidate.expectedRevision ||
+    proposal.baseRevision !== policyDigest(candidate.before) ||
+    policyDigest(candidate.after) !== policyDigest(candidate.changes.proposed) ||
     policyDigest(proposal.proposer) !== policyDigest(origin.proposer) ||
     proposal.rationale !== candidate.changes.rationale ||
     policyDigest(proposal.proposed) !== policyDigest(candidate.changes.proposed) ||
