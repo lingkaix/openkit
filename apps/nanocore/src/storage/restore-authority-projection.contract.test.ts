@@ -522,10 +522,11 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
     const before = readWorkspaceMembershipForRestoreInTx(db.tx, wsId);
     const restored = db.store.write((tx) =>
       reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-        mode: 'capture',
         workspaceId: wsId,
         ownerUserId: ownerA,
-        activeUserIds: new Set([ownerA]),
+        capturedUsers: serverUsers,
+        capturedServerPolicy: emptyServerPolicy,
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
         now: new Date(NOW),
       })
     );
@@ -620,10 +621,11 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
     // Staged whole-deployment reconcile keeps captured members (no intersection) and clears pending code_digest.
     const res = db.store.write((tx) =>
       reconcileWorkspaceMembershipOnRestoreInTx(tx, {
-        mode: 'capture',
         workspaceId: wsId,
         ownerUserId: ownerA,
-        activeUserIds: new Set([ownerA, memberC]),
+        capturedUsers,
+        capturedServerPolicy: emptyServerPolicy,
+        capturedWorkspacePolicy: { schemaVersion: 1, statements: [] },
         now: new Date(NOW),
       })
     );

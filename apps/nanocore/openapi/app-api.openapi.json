@@ -61,6 +61,9 @@
     "vault.grant-request": "settled",
     "vault.grant-request-list": "settled",
     "vault.grant-issue": "settled",
+    "vault.restore-status": "release-coupled",
+    "vault.restore-confirm": "release-coupled",
+    "vault.restore-declare-place": "release-coupled",
     "vault.status": "settled",
     "vault.unlock": "release-coupled",
     "vault.lock": "release-coupled",
@@ -3262,6 +3265,153 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/vault.grant-issue.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/vault.restore-status": {
+      "post": {
+        "operationId": "vault.restore-status",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "vault"
+        ],
+        "summary": "Review the latest whole restore, its provider settings and earlier holders.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/vault.restore-status.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Review the latest whole restore, its provider settings and earlier holders.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vault.restore-status.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/vault.restore-confirm": {
+      "post": {
+        "operationId": "vault.restore-confirm",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "vault"
+        ],
+        "summary": "Confirm the reviewed settings of one whole restore without issuing any permission.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/vault.restore-confirm.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirm the reviewed settings of one whole restore without issuing any permission.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vault.restore-confirm.output"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Protocol error envelope.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/app/operations/vault.restore-declare-place": {
+      "post": {
+        "operationId": "vault.restore-declare-place",
+        "x-openkit-stability": "release-coupled",
+        "tags": [
+          "vault"
+        ],
+        "summary": "Declare that an earlier computer or container no longer runs the listed holders.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/vault.restore-declare-place.input"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Declare that an earlier computer or container no longer runs the listed holders.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/vault.restore-declare-place.output"
                 }
               }
             }
@@ -38364,6 +38514,341 @@
             ]
           }
         }
+      },
+      "vault.restore-status.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "vault.restore-status.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "restore": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "restoreId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "backupId": {
+                    "type": "string"
+                  },
+                  "backupStartedAt": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  "restoredAt": {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  "confirmedAt": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unreadableOwners": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "owner": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "owner",
+                        "reason"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "accessNotCompared": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "restoreId",
+                  "backupId",
+                  "backupStartedAt",
+                  "restoredAt",
+                  "confirmedAt",
+                  "unreadableOwners",
+                  "accessNotCompared"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "address": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "referenceId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "environmentVariable": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "subscription": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "subscriptionProviderId": {
+                          "type": "string"
+                        },
+                        "accountSlotId": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "subscriptionProviderId",
+                        "accountSlotId"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "address",
+                "referenceId",
+                "environmentVariable",
+                "subscription"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "subscriptionProviderId": {
+                  "type": "string"
+                },
+                "accountSlotId": {
+                  "type": "string"
+                },
+                "referenceId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "subscriptionProviderId",
+                "accountSlotId",
+                "referenceId"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "places": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "placeId": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "place": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "program"
+                        },
+                        "bootId": {
+                          "type": "string"
+                        },
+                        "pidNamespace": {
+                          "type": "string"
+                        },
+                        "initStartTime": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "bootId",
+                        "pidNamespace",
+                        "initStartTime"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "const": "worker"
+                        },
+                        "hostId": {
+                          "type": "string"
+                        },
+                        "receiptStoreId": {
+                          "type": "string"
+                        },
+                        "physicalEpoch": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "hostId",
+                        "receiptStoreId",
+                        "physicalEpoch"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                },
+                "holders": {
+                  "type": "integer",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "placeId",
+                "place",
+                "holders"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "restore",
+          "profiles",
+          "accounts",
+          "places"
+        ],
+        "additionalProperties": false
+      },
+      "vault.restore-confirm.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "restoreId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          }
+        },
+        "required": [
+          "restoreId"
+        ],
+        "additionalProperties": false
+      },
+      "vault.restore-confirm.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "restoreId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "confirmedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "restoreId",
+          "confirmedAt"
+        ],
+        "additionalProperties": false
+      },
+      "vault.restore-declare-place.input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "restoreId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "placeId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "restoreId",
+          "placeId"
+        ],
+        "additionalProperties": false
+      },
+      "vault.restore-declare-place.output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "restoreId": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "placeId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "required": [
+          "restoreId",
+          "placeId"
+        ],
+        "additionalProperties": false
       },
       "vault.status.input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -222046,5 +222531,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:0cd541c6e7cd36a8f75cf3def1a1f97008f27507654ef85eff3a9e93f7d73423"
+  "x-openkit-source-digest": "sha256:4bb5954e4c8bb8e43ba1f2ee7a77c694a67e2572ec30b667e558e894eed7c1b8"
 }

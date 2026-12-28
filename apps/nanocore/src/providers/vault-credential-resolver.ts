@@ -12,6 +12,7 @@ import {
   checkProviderKeyForRemoval,
   checkServerProviderVaultEligibilityOffMain,
   revokeVaultReferenceOffMain,
+  wholeRestorePending,
 } from '../vault/vault-storage.js';
 import type { ProviderCredentialConfigured, ProviderCredentialResolver } from './registry.js';
 
@@ -42,6 +43,14 @@ export function createVaultProviderCredentialResolver(
 ): ProviderCredentialResolver {
   return async (secretRef, context) => {
     if (input.fallback) {
+      if (await wholeRestorePending(input.coreDb.dataRoot)) {
+        throw new OpenAICompatibleProviderError({
+          code: 'restore-confirmation-required',
+          message: 'Confirm the restored deployment settings before using a model provider.',
+          status: 409,
+          type: 'provider_credential_error',
+        });
+      }
       const fallbackValue = await input.fallback(secretRef, context);
 
       if (fallbackValue != null) {
@@ -165,6 +174,8 @@ export function createProviderCredentialAuthorityChecker(
       return { authorized: false, code: 'reference-not-found' };
     }
     if (input.fallback) {
+      if (await wholeRestorePending(input.coreDb.dataRoot))
+        return { authorized: false, code: 'restore-confirmation-required' };
       const fallbackValue = await input.fallback(secretRef);
       if (fallbackValue != null) {
         return fallbackValue.length > 0

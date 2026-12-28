@@ -1,15 +1,22 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
+import { hashPassword } from 'better-auth/crypto';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
 import {
+  type Core,
   copyRoot,
   disposeCores,
   fixtureRoot,
   ok,
   openSession,
+  type Person,
   runRestoreCommand,
   startCore,
+  WEB_ORIGIN,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -23,6 +30,38 @@ import {
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+
+import { coreDbPath } from './fs-layout.js';
+
+// The stopped fixture issues fresh sign-in credentials without changing the three Users or their authority.
+async function renewSignIn(root: string, people: readonly Person[]) {
+  const password = randomUUID();
+  const hash = await hashPassword(password);
+  const db = new Database(coreDbPath(root), { fileMustExist: true });
+  try {
+    expect(db.prepare('SELECT count(*) FROM account').pluck().get()).toBe(0);
+    const issue =
+      db.prepare(`INSERT INTO account (id, account_id, provider_id, user_id, password, created_at, updated_at)
+      VALUES (?, ?, 'credential', ?, ?, ?, ?)`);
+    const now = Date.now();
+    for (const { userId } of people)
+      issue.run(allocateEntityId('acct'), userId, userId, hash, now, now);
+  } finally {
+    db.close();
+  }
+  return async (core: Core, person: Person): Promise<Person> => {
+    const response = await core.send('/api/auth/sign-in/email', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ email: person.email, password }),
+    });
+    expect(response.ok).toBe(true);
+    const cookie = response.headers
+      .getSetCookie()
+      .map((value) => value.split(';')[0])
+      .join('; ');
+    return { ...person, session: { cookie } };
+  };
+}
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -152,6 +191,8 @@ describe('whole-deployment restore settles captured waiting work and pauses sche
       expect(summary.reconciliation.counts.cancelledSchedulerAdmissions).toBeGreaterThanOrEqual(2);
       expect(summary.reconciliation.counts.pausedAutomations).toBeGreaterThanOrEqual(2);
 
+      const renewed =
+        mode === 'none' ? await renewSignIn(targetRoot, [administrator, owner, member]) : null;
       if (mode === 'none') {
         // Restore administrator authority after A-FLT-74 ended all Tokens so we can enroll a fresh Host.
         const recoveryOutput = join(await fixtureRoot(), 'recover-none-host.json');
@@ -184,9 +225,25 @@ describe('whole-deployment restore settles captured waiting work and pauses sche
       const hostId = `restored-host-${mode}`;
       const { core: restoredCore, host: restoredHost } = await configureNewHost(bootCore, hostId);
       try {
-        const adminAfter = await openSession(restoredCore, 'administrator', 'sign-in');
-        const ownerAfter = await openSession(restoredCore, 'owner', 'sign-in');
-        const memberAfter = await openSession(restoredCore, 'member', 'sign-in');
+        const adminAfter = renewed
+          ? await renewed(restoredCore, administrator)
+          : await openSession(restoredCore, 'administrator', 'sign-in');
+        const ownerAfter = renewed
+          ? await renewed(restoredCore, owner)
+          : await openSession(restoredCore, 'owner', 'sign-in');
+        const memberAfter = renewed
+          ? await renewed(restoredCore, member)
+          : await openSession(restoredCore, 'member', 'sign-in');
+        const { restore } = ok(
+          await restoredCore.call('vault.restore-status', {}, adminAfter.session)
+        );
+        ok(
+          await restoredCore.call(
+            'vault.restore-confirm',
+            { restoreId: restore.restoreId },
+            adminAfter.session
+          )
+        );
         await enrollHost(restoredCore, adminAfter, 86_400_000, hostId);
         await restoredHost.connect();
 

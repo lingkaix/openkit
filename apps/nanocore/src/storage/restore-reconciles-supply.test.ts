@@ -128,7 +128,7 @@ async function createAndEnableServerMcp(
 }
 
 describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', () => {
-  it('keeps unchanged Workspace and Server tools on, switches off disabled or narrowed tools, handles unreadable replaced catalogs without refusal, and switches all off with --replaces none', async () => {
+  it('switches off unchanged, disabled and narrowed Workspace and Server tools, including unreadable catalogs and --replaces none', async () => {
     const team = await seedTeam();
     const { workspaceId, administrator } = team;
 
@@ -257,6 +257,15 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
         )
       );
     }
+    // The matching entries are still enabled in the live catalogs immediately before replacement.
+    const currentWorkspace = ok(await core.call('catalog.mcp-list', { workspaceId }, operator));
+    const currentServer = ok(await core.call('administration.server-mcp-list', {}, operator));
+    expect(currentWorkspace.items).toContainEqual(
+      expect.objectContaining({ id: wsKept.mcpId, enabled: true })
+    );
+    expect(currentServer.entries).toContainEqual(
+      expect.objectContaining({ id: srvKept.mcpId, enabled: true })
+    );
     await core.stop();
 
     // Case 1, 2 & 3: Ordinary restore comparing against the modified deployment.
@@ -281,9 +290,22 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
         counts: { disabledSupplyTargets: number };
       };
     };
-    expect(comparedSummary.reconciliation.counts.disabledSupplyTargets).toBe(4);
+    expect(comparedSummary.reconciliation.counts.disabledSupplyTargets).toBe(6);
+    expect(comparedSummary.reconciliation.disabledSupplyTargets).toHaveLength(6);
     expect(comparedSummary.reconciliation.disabledSupplyTargets).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({
+          scope: 'server',
+          workspaceId: null,
+          targetKind: 'mcp',
+          targetId: srvKept.mcpId,
+        }),
+        expect.objectContaining({
+          scope: 'workspace',
+          workspaceId,
+          targetKind: 'mcp',
+          targetId: wsKept.mcpId,
+        }),
         expect.objectContaining({
           scope: 'server',
           workspaceId: null,
@@ -312,13 +334,19 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     );
     expect(
       comparedSummary.notices.some(
-        (n) => n.includes(srvDisabled.mcpId) && n.includes(srvNarrowed.mcpId)
+        (n) =>
+          n.includes(srvKept.mcpId) &&
+          n.includes(srvDisabled.mcpId) &&
+          n.includes(srvNarrowed.mcpId)
       )
     ).toBe(true);
     expect(
       comparedSummary.notices.some(
         (n) =>
-          n.includes(workspaceId) && n.includes(wsDisabled.mcpId) && n.includes(wsNarrowed.mcpId)
+          n.includes(workspaceId) &&
+          n.includes(wsKept.mcpId) &&
+          n.includes(wsDisabled.mcpId) &&
+          n.includes(wsNarrowed.mcpId)
       )
     ).toBe(true);
 
@@ -328,12 +356,13 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
       const adminAfter = await openSession(core, 'administrator', 'sign-in');
       const operatorAfter = await openOperator(core, adminAfter);
 
-      // Confirmed reads prove publication Audit lineage is intact and exact enabled states match!
+      // The published declarations survive, but a matching local entry cannot confirm an outside destination.
       const wsCatalog = ok(
         await core.call('catalog.mcp-list', { workspaceId }, ownerAfter.session)
       ) as { items: Array<{ id: string; enabled: boolean; allowedTools: string[] }> };
       const wsById = new Map(wsCatalog.items.map((entry) => [entry.id, entry]));
-      expect(wsById.get(wsKept.mcpId)?.enabled).toBe(true);
+      expect(wsById.get(wsKept.mcpId)?.enabled).toBe(false);
+      expect(wsById.get(wsKept.mcpId)?.allowedTools).toEqual(['search_docs', 'read_doc']);
       expect(wsById.get(wsDisabled.mcpId)?.enabled).toBe(false);
       expect(wsById.get(wsNarrowed.mcpId)?.enabled).toBe(false);
       // Narrowed tool kept its backup allowedTools (did NOT silently take over present terms) and is OFF.
@@ -343,7 +372,8 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
         await core.call('administration.server-mcp-list', {}, operatorAfter)
       ) as { entries: Array<{ id: string; enabled: boolean; allowedTools: string[] }> };
       const srvById = new Map(srvCatalog.entries.map((entry) => [entry.id, entry]));
-      expect(srvById.get(srvKept.mcpId)?.enabled).toBe(true);
+      expect(srvById.get(srvKept.mcpId)?.enabled).toBe(false);
+      expect(srvById.get(srvKept.mcpId)?.allowedTools).toEqual(['list_items', 'get_item']);
       expect(srvById.get(srvDisabled.mcpId)?.enabled).toBe(false);
       expect(srvById.get(srvNarrowed.mcpId)?.enabled).toBe(false);
       expect(srvById.get(srvNarrowed.mcpId)?.allowedTools).toEqual(['list_items', 'get_item']);
@@ -370,7 +400,7 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
         disabledSupplyTargets: Array<{ scope: string; targetId: string }>;
       };
     };
-    // All 3 Workspace MCPs (including wsKept!) switched OFF because replaced Workspace catalog was unreadable.
+    // The unreadable later catalog cannot authorize any of the three tools.
     expect(
       corruptSummary.reconciliation.disabledSupplyTargets
         .filter((t) => t.scope === 'workspace')
@@ -415,23 +445,29 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     );
     core = await startCore({ dataRoot: noneRoot, mode: 'server', identified: true });
     try {
-      const ownerAfter = await openSession(core, 'owner', 'sign-in');
-      const adminAfter = await openSession(core, 'administrator', 'sign-in');
-      const operatorAfter = await openOperator(core, adminAfter);
-      const wsCatalog = ok(
-        await core.call('catalog.mcp-list', { workspaceId }, ownerAfter.session)
-      ) as { items: Array<{ id: string; enabled: boolean }> };
+      // With no replaced Core there is no sign-in proof. Use the new operator Token for both reads.
+      const recovery = JSON.parse(await readFile(recoveryOutput, 'utf8')) as { token: string };
+      const operatorAfter = { authorization: `Bearer ${recovery.token}` };
+      const wsCatalog = ok(await core.call('catalog.mcp-list', { workspaceId }, operatorAfter)) as {
+        items: Array<{ id: string; enabled: boolean }>;
+      };
+      expect(wsCatalog.items.map((entry) => entry.id)).toEqual(
+        expect.arrayContaining([wsKept.mcpId, wsDisabled.mcpId, wsNarrowed.mcpId])
+      );
       expect(wsCatalog.items.every((entry) => entry.enabled === false)).toBe(true);
       const srvCatalog = ok(
         await core.call('administration.server-mcp-list', {}, operatorAfter)
       ) as { entries: Array<{ id: string; enabled: boolean }> };
+      expect(srvCatalog.entries.map((entry) => entry.id)).toEqual(
+        expect.arrayContaining([srvKept.mcpId, srvDisabled.mcpId, srvNarrowed.mcpId])
+      );
       expect(srvCatalog.entries.every((entry) => entry.enabled === false)).toBe(true);
     } finally {
       await core.stop();
     }
   }, 180_000);
 
-  it('keeps unchanged MCP personActions on, clears personActions when removed after backup, and clears all with --replaces none', async () => {
+  it('clears MCP personActions for matching and later closed bindings and with --replaces none', async () => {
     const team = await seedTeam();
     const { workspaceId, administrator } = team;
     const personTool = {
@@ -531,6 +567,10 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
       return new Map(raw.mcp.bindings.map((binding) => [binding.entryId, binding]));
     };
 
+    const currentBindings = await readBindings(team.dataRoot);
+    expect(currentBindings.get(kept.mcpId)?.personActions).toBeDefined();
+    expect(currentBindings.get(closed.mcpId)?.personActions).toBeUndefined();
+
     const comparedRoot = await copyRoot(team.dataRoot);
     const comparedRun = await runRestoreCommand(
       '--backup-root',
@@ -548,16 +588,17 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
         }>;
       };
     };
-    expect(comparedSummary.reconciliation.disabledSupplyTargets).toEqual([
-      expect.objectContaining({
-        scope: 'workspace',
-        workspaceId,
-        targetId: closed.mcpId,
-      }),
-    ]);
+    expect(comparedSummary.reconciliation.disabledSupplyTargets).toHaveLength(2);
+    expect(comparedSummary.reconciliation.disabledSupplyTargets).toEqual(
+      expect.arrayContaining(
+        [kept.mcpId, closed.mcpId].map((targetId) =>
+          expect.objectContaining({ scope: 'workspace', workspaceId, targetId })
+        )
+      )
+    );
     const comparedBindings = await readBindings(comparedRoot);
     expect(comparedBindings.get(kept.mcpId)?.enabled).toBe(false);
-    expect(comparedBindings.get(kept.mcpId)?.personActions).toBeDefined();
+    expect(comparedBindings.get(kept.mcpId)?.personActions).toBeUndefined();
     expect(comparedBindings.get(closed.mcpId)?.enabled).toBe(false);
     expect(comparedBindings.get(closed.mcpId)?.personActions).toBeUndefined();
 

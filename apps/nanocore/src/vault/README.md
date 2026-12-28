@@ -42,6 +42,10 @@ The stopped upgrade requires known writer provenance, reconciled outstanding req
 
 The stopped restore owner passes one instant to `assertServerRotationHistory`, `readServerRotationSource` and `reconcileServerRotations`. The source is private to one process and one comparison. The receipt owner verifies and transfers the original still-live rows inside the staged transaction. Call `endRestoredGrants` separately in each authorized staged store. These Vault operations do not establish common ancestry or authorize publication.
 
+For a whole deployment, [the stopped restore](../workspace/data-root-restore-vault.ts) compares the verified backup with each readable owner before publication. It preserves withdrawals, rotations, use history and earlier places, ends grants and shares, and excludes earlier Host epochs. For Server MCP rotations, establish common lineage, writer provenance and exclusive custody before restore. The comparison checks compatible histories and original live receipts. Neither the deployment ID nor a `backup.create` Audit proves ancestry.
+
+After a whole restore, an administrator checks `vault.restore-status` for the restore ID, owners that could not be compared, provider destinations, account references and earlier places. Use `vault.restore-confirm` with that ID before using provider credentials or showing values. Confirmation does not reauthorize tools or prove that a holder stopped. A signed-in administrator can use `vault.restore-declare-place` with the restore and place IDs when the earlier place no longer runs. See [restore review](restore-operations.ts) and [the owner records](restore-history.ts).
+
 ## How a Change Is Decided
 
 The transaction in `vault-storage.ts` changes the reference and its encrypted value together. A refused commit leaves the previous version usable. After a lost answer Core reads what was committed. An unreadable result stays unknown. No publication follows a commit.

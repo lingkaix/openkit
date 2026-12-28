@@ -325,6 +325,12 @@ const IDENTITY_ENTRY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(
  * A request for approval is deliberately separate from a response to it.
  */
 const ENTRY_CLASS_RULES = [
+  entryClassRule(
+    'decision',
+    ['vault.restore-status', 'vault.restore-confirm'],
+    ['human', 'server-admin']
+  ),
+  entryClassRule('decision', ['vault.restore-declare-place'], ['human']),
   // Core delivers an existing Turn grant under the exact Worker package's vault.use authority.
   entryClassRule('delivery', ['vault.binding-deliver'], ['human', 'worker']),
   // The Goal owner distinguishes a Coordinator proposal or grant consumption from a human answer.
