@@ -661,6 +661,7 @@ export async function reconcileStagedRestoreEndings(input: {
               'users',
               'account',
               'openkit_access_tokens',
+              'token_workspaces',
               'server_settings',
               'workspace_registry',
               'permission_decisions',

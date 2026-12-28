@@ -84,7 +84,6 @@ export interface OpenKitAccessTokenRow {
   principal_ref_json: string | null;
   run_subject_json: string | null;
   scope: OpenKitAccessTokenScope;
-  workspace_ids_json: string;
   status: OpenKitAccessTokenStatus;
   issued_at: string;
   expires_at: string;
@@ -123,10 +122,61 @@ function parseIssuerRef(value: string | null | undefined): ControlAccessTokenIss
   }
 }
 
-function parseWorkspaceIdsV1(parsed: unknown): string[] {
-  return Array.isArray(parsed)
-    ? parsed.filter((item): item is string => typeof item === 'string')
-    : [];
+const TOKEN_WORKSPACES_QUERY_CHUNK_SIZE = 500;
+
+function listTokenWorkspaceIdsInTx(tx: StorageReadTx, tokenId: string): string[] {
+  return tx
+    .all<{ readonly workspace_id: string }>(
+      `SELECT workspace_id
+       FROM token_workspaces
+       WHERE token_id = ?
+       ORDER BY workspace_id ASC`,
+      tokenId
+    )
+    .map((row) => row.workspace_id);
+}
+
+function loadTokenWorkspaceIdsMapInTx(
+  tx: StorageReadTx,
+  tokenIds: readonly string[]
+): Map<string, string[]> {
+  const byToken = new Map<string, string[]>();
+  for (let start = 0; start < tokenIds.length; start += TOKEN_WORKSPACES_QUERY_CHUNK_SIZE) {
+    const chunk = tokenIds.slice(start, start + TOKEN_WORKSPACES_QUERY_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = tx.all<{ readonly token_id: string; readonly workspace_id: string }>(
+      `SELECT token_id, workspace_id
+       FROM token_workspaces
+       WHERE token_id IN (${placeholders})
+       ORDER BY token_id ASC, workspace_id ASC`,
+      ...chunk
+    );
+    for (const row of rows) {
+      const existing = byToken.get(row.token_id);
+      if (existing) existing.push(row.workspace_id);
+      else byToken.set(row.token_id, [row.workspace_id]);
+    }
+  }
+  return byToken;
+}
+
+function loadAllTokenWorkspaceIdsMapInTx(tx: StorageReadTx): Map<string, string[]> {
+  const byToken = new Map<string, string[]>();
+  const rows = tx.all<{ readonly token_id: string; readonly workspace_id: string }>(
+    `SELECT token_id, workspace_id
+     FROM token_workspaces
+     ORDER BY token_id ASC, workspace_id ASC`
+  );
+  for (const row of rows) {
+    const existing = byToken.get(row.token_id);
+    if (existing) existing.push(row.workspace_id);
+    else byToken.set(row.token_id, [row.workspace_id]);
+  }
+  return byToken;
+}
+
+function sameStringArray(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 const channelWorkspaceIds = z.array(WorkspaceIdSchema);
@@ -168,19 +218,60 @@ function checkChannelPrincipal(
     fields.invalid(new Error('Invalid Channel Token principal.'));
 }
 
-export function readOpenKitAccessTokenRow(row: OpenKitAccessTokenRow): OpenKitAccessTokenRecord {
-  return decodeAccessTokenRow(row, storedRecord);
+export function readOpenKitAccessTokenRowInTx(
+  tx: StorageReadTx,
+  row: OpenKitAccessTokenRow
+): OpenKitAccessTokenRecord {
+  return decodeAccessTokenRow(row, listTokenWorkspaceIdsInTx(tx, row.token_id), storedRecord);
+}
+
+export function readOpenKitAccessTokenRowsInTx(
+  tx: StorageReadTx,
+  rows: readonly OpenKitAccessTokenRow[]
+): OpenKitAccessTokenRecord[] {
+  if (rows.length === 0) return [];
+  const workspaceIdsByToken = loadTokenWorkspaceIdsMapInTx(
+    tx,
+    rows.map((row) => row.token_id)
+  );
+  return rows.map((row) =>
+    decodeAccessTokenRow(row, workspaceIdsByToken.get(row.token_id) ?? [], storedRecord)
+  );
 }
 
 function decodeAccessTokenRow(
   row: OpenKitAccessTokenRow,
+  rawWorkspaceIds: readonly string[],
   fields: typeof storedRecord
 ): OpenKitAccessTokenRecord {
   const record = readRetainedV1(row, () => {
+    const scope = fields.parse(OpenKitAccessTokenScopeSchema, row.scope);
+    const seen = new Set<string>();
+    for (const workspaceId of rawWorkspaceIds) {
+      if (
+        typeof workspaceId !== 'string' ||
+        workspaceId.length === 0 ||
+        workspaceId.trim() !== workspaceId ||
+        seen.has(workspaceId)
+      ) {
+        fields.invalid(new Error('Invalid stored access-token workspace binding.'));
+      }
+      seen.add(workspaceId);
+    }
+    let workspaceIds: string[];
+    try {
+      workspaceIds = normalizeOpenKitAccessTokenScope(scope, rawWorkspaceIds).workspaceIds;
+    } catch (cause) {
+      if (!(cause instanceof AccessTokenScopeError)) throw cause;
+      fields.invalid(cause);
+    }
     const principalRef =
       row.principal_ref_json === null
         ? null
         : fields.parse(ControlAccessTokenPrincipalRefSchema, fields.json(row.principal_ref_json));
+    if (principalRef?.channel) {
+      fields.parse(channelWorkspaceIds, workspaceIds);
+    }
     return {
       expiresAt: row.expires_at,
       issuedAt: row.issued_at,
@@ -197,13 +288,10 @@ function decodeAccessTokenRow(
       predecessorTokenId: row.predecessor_token_id,
       revokedAt: row.revoked_at,
       rotatedGraceExpiresAt: row.rotated_grace_expires_at,
-      scope: row.scope,
+      scope,
       status: row.status,
       tokenId: row.token_id,
-      // The legacy reader drops invalid entries. A Channel must prove its entire original scope.
-      workspaceIds: principalRef?.channel
-        ? fields.parse(channelWorkspaceIds, fields.json(row.workspace_ids_json))
-        : parseWorkspaceIdsV1(fields.json(row.workspace_ids_json)),
+      workspaceIds,
     };
   });
   checkChannelPrincipal(record, fields);
@@ -219,7 +307,7 @@ export function getOpenKitAccessTokenRecordInTx(
     'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens WHERE token_id = ?',
     tokenId
   );
-  return row ? readOpenKitAccessTokenRow(row) : null;
+  return row ? readOpenKitAccessTokenRowInTx(tx, row) : null;
 }
 
 /** Lists all redacted OpenKit access-token records inside an off-Main storage transaction. */
@@ -227,7 +315,11 @@ export function listOpenKitAccessTokenRecordsInTx(tx: StorageReadTx): OpenKitAcc
   const rows = tx.all<OpenKitAccessTokenRow>(
     'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens ORDER BY issued_at DESC, token_id DESC'
   );
-  return rows.map(readOpenKitAccessTokenRow);
+  if (rows.length === 0) return [];
+  const workspaceIdsByToken = loadAllTokenWorkspaceIdsMapInTx(tx);
+  return rows.map((row) =>
+    decodeAccessTokenRow(row, workspaceIdsByToken.get(row.token_id) ?? [], storedRecord)
+  );
 }
 
 /** Lists potentially usable non-run access tokens in SQL so posture scans skip historical run tokens. */
@@ -241,7 +333,7 @@ export function listActiveNonRunOpenKitAccessTokenRecordsInTx(
        AND revoked_at IS NULL
      ORDER BY issued_at DESC, token_id DESC`
   );
-  return rows.map(readOpenKitAccessTokenRow);
+  return readOpenKitAccessTokenRowsInTx(tx, rows);
 }
 
 /** Lists server-admin tokens owned by one user inside an off-Main storage transaction. */
@@ -255,7 +347,7 @@ export function listOwnedServerAdminTokenRecordsInTx(
      ORDER BY issued_at DESC, token_id DESC`,
     ownerUserId
   );
-  return rows.map(readOpenKitAccessTokenRow);
+  return readOpenKitAccessTokenRowsInTx(tx, rows);
 }
 
 /** Reads the stored per-user default server-admin token id inside an off-Main storage transaction. */
@@ -358,26 +450,31 @@ export function insertOpenKitAccessTokenRecordInTx(
         owner_user_id,
         scope,
         schema_version,
-        workspace_ids_json,
         status,
         issued_at,
         expires_at,
         predecessor_token_id,
         issuer_ref_json,
         principal_ref_json, run_subject_json
-      ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)`,
+      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)`,
     input.tokenId,
     input.tokenHash,
     input.ownerUserId,
     binding.scope,
     writeRetainedV1({}).schemaVersion,
-    JSON.stringify(binding.workspaceIds),
     input.issuedAt,
     input.expiresAt,
     input.predecessorTokenId ?? null,
     issuerRef === null ? null : JSON.stringify(issuerRef),
     principalRef === null ? null : JSON.stringify(principalRef)
   );
+  for (const workspaceId of [...binding.workspaceIds].sort()) {
+    tx.run(
+      'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)',
+      input.tokenId,
+      workspaceId
+    );
+  }
   const record = getOpenKitAccessTokenRecordInTx(tx, input.tokenId);
   if (!record) {
     throw new Error(`OpenKit access token record was not created: ${input.tokenId}`);
@@ -413,7 +510,7 @@ export function revokeOpenKitAccessTokenRecordInTx(
       WHERE token_id IN (SELECT token_id FROM rotation_family)`,
       tokenId
     );
-    const records = rows.map(readOpenKitAccessTokenRow);
+    const records = readOpenKitAccessTokenRowsInTx(tx, rows);
     const selected = records.find((record) => record.tokenId === tokenId);
     if (
       !selected ||
@@ -553,7 +650,7 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
   if (!row || row.token_hash !== input.expectedHash) return null;
   return readRetainedV1(row, () => {
     const now = input.now ? new Date(input.now) : new Date();
-    const record = readOpenKitAccessTokenRow(row);
+    const record = readOpenKitAccessTokenRowInTx(tx, row);
     const usability = evaluateOpenKitAccessTokenUsability(
       {
         expiresAt: row.expires_at,
@@ -937,6 +1034,7 @@ export function applyControlAccessTokenLifecycleInTx(
 /** Read-only snapshot of OpenKit access tokens and admin default settings for restore reconciliation. */
 export interface RestoreAccessTokenSnapshot {
   readonly tokens: readonly OpenKitAccessTokenRow[];
+  readonly workspaceIdsByTokenId: ReadonlyMap<string, readonly string[]>;
   readonly usableTokenIds: ReadonlySet<string>;
   readonly defaultAdminSettings: readonly {
     readonly key: string;
@@ -1000,11 +1098,20 @@ export function readAccessTokenSnapshotForRestoreInTx(
   const tokens = tx.all<OpenKitAccessTokenRow>(
     'SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens ORDER BY token_id'
   );
+  const workspaceIdsByTokenId = loadAllTokenWorkspaceIdsMapInTx(tx);
+  const knownTokenIds = new Set(tokens.map((row) => row.token_id));
+  for (const tokenId of workspaceIdsByTokenId.keys()) {
+    if (!knownTokenIds.has(tokenId)) {
+      const fields = source === 'replaced' ? restoreRecord('access Token', 1) : storedRecord;
+      fields.invalid(new Error(`Orphan token_workspaces binding for missing Token ${tokenId}.`));
+    }
+  }
   const reader = txAuthorityReader(tx);
   const usableTokenIds = new Set<string>();
   for (const row of tokens) {
     const record = decodeAccessTokenRow(
       row,
+      workspaceIdsByTokenId.get(row.token_id) ?? [],
       source === 'replaced' ? restoreRecord('access Token', row.schemaVersion) : storedRecord
     );
     // Channel state is excluded at whole-deployment restore (A-STO-123), so Channel Tokens never stay active.
@@ -1028,7 +1135,7 @@ export function readAccessTokenSnapshotForRestoreInTx(
      WHERE key LIKE ?`,
     `${DEFAULT_SERVER_ADMIN_TOKEN_SETTING_KEY_PREFIX}%`
   );
-  return { tokens, usableTokenIds, defaultAdminSettings };
+  return { tokens, workspaceIdsByTokenId, usableTokenIds, defaultAdminSettings };
 }
 
 /**
@@ -1084,9 +1191,11 @@ export function reconcileAccessTokensOnRestoreInTx(
       presentRow.owner_user_id === stagedRow.owner_user_id;
 
     if (inForceOnBoth) {
+      const presentWorkspaceIds = replaced.workspaceIdsByTokenId.get(presentRow.token_id) ?? [];
+      const stagedWorkspaceIds = stagedSnapshot.workspaceIdsByTokenId.get(stagedRow.token_id) ?? [];
       const narrowed =
         presentRow.scope !== stagedRow.scope ||
-        presentRow.workspace_ids_json !== stagedRow.workspace_ids_json ||
+        !sameStringArray(presentWorkspaceIds, stagedWorkspaceIds) ||
         presentRow.principal_ref_json !== stagedRow.principal_ref_json ||
         presentRow.expires_at !== stagedRow.expires_at ||
         presentRow.status !== stagedRow.status ||
@@ -1094,7 +1203,6 @@ export function reconcileAccessTokensOnRestoreInTx(
       stagedTx.run(
         `UPDATE openkit_access_tokens
          SET scope = ?,
-             workspace_ids_json = ?,
              status = ?,
              expires_at = ?,
              revoked_at = ?,
@@ -1107,7 +1215,6 @@ export function reconcileAccessTokensOnRestoreInTx(
              last_used_source = ?
          WHERE token_id = ?`,
         presentRow.scope,
-        presentRow.workspace_ids_json,
         presentRow.status,
         presentRow.expires_at,
         presentRow.revoked_at,
@@ -1120,6 +1227,14 @@ export function reconcileAccessTokensOnRestoreInTx(
         presentRow.last_used_source,
         stagedRow.token_id
       );
+      stagedTx.run('DELETE FROM token_workspaces WHERE token_id = ?', stagedRow.token_id);
+      for (const workspaceId of presentWorkspaceIds) {
+        stagedTx.run(
+          'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)',
+          stagedRow.token_id,
+          workspaceId
+        );
+      }
       if (narrowed) narrowedAccessTokens += 1;
     } else if (stagedRow.status !== 'revoked') {
       stagedTx.run(
@@ -1138,14 +1253,16 @@ export function reconcileAccessTokensOnRestoreInTx(
 
   // Fixed-point lineage pass: revoke any surviving token whose issuer lineage broke after updates.
   for (;;) {
-    const remaining = stagedTx.all<OpenKitAccessTokenRow>(
-      `SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
-       WHERE status <> 'revoked'`
+    const remaining = readOpenKitAccessTokenRowsInTx(
+      stagedTx,
+      stagedTx.all<OpenKitAccessTokenRow>(
+        `SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
+         WHERE status <> 'revoked'`
+      )
     );
     const reader = txAuthorityReader(stagedTx);
     let newlyRevoked = 0;
-    for (const row of remaining) {
-      const record = readOpenKitAccessTokenRow(row);
+    for (const record of remaining) {
       if (
         record.runSubject ||
         record.principalRef?.channel ||
@@ -1157,10 +1274,10 @@ export function reconcileAccessTokensOnRestoreInTx(
            SET status = 'revoked', revoked_at = ?
            WHERE token_id = ?`,
           nowIso,
-          row.token_id
+          record.tokenId
         );
         if (record.principalRef?.channel) {
-          appendRestoredChannelTokenRevokeAuditInTx(stagedTx, row.token_id, now);
+          appendRestoredChannelTokenRevokeAuditInTx(stagedTx, record.tokenId, now);
         }
         endedAccessTokens += 1;
         newlyRevoked += 1;
