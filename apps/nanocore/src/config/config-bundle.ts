@@ -110,7 +110,7 @@ function unbindLocalCredentials(
 }
 
 /** Rebinds `{ unboundCredential: slot }` placeholders from explicit target bindings; records missing ones. */
-function rebindTargetCredentials(
+export function rebindTargetCredentials(
   value: unknown,
   bindings: ConfigBundleTargetBindings,
   missing: Set<string>
@@ -265,6 +265,8 @@ export interface ConfigBundlePreparedCheckMember {
   readonly keyString: string;
   readonly action: 'create' | 'replace';
   readonly expectedRevisionId: string | null;
+  readonly previousDoc: unknown | null;
+  readonly parsedDoc: unknown;
   readonly documentDigest: string;
   readonly widening: boolean;
   readonly removesChannelRefusal: boolean;
@@ -290,9 +292,20 @@ export function applyConfigBundleInTx(args: {
   readonly auditEventIdPrefix: string;
   readonly publishedAt: string;
   readonly authorizer: ConfigPolicyAuthorizer;
-  readonly checkMember?: ((member: ConfigBundlePreparedCheckMember) => void) | undefined;
+  readonly validateResultingSet?:
+    | ((allMembers: readonly ConfigBundlePreparedCheckMember[]) => void)
+    | undefined;
+  readonly checkMember?:
+    | ((
+        member: ConfigBundlePreparedCheckMember,
+        allMembers: readonly ConfigBundlePreparedCheckMember[]
+      ) => void)
+    | undefined;
   readonly recordMember?:
-    | ((member: ConfigBundlePreparedCheckMember) => {
+    | ((
+        member: ConfigBundlePreparedCheckMember,
+        allMembers: readonly ConfigBundlePreparedCheckMember[]
+      ) => {
         readonly decisionId: string;
         readonly auditEventId: string;
       })
@@ -350,6 +363,7 @@ export function applyConfigBundleInTx(args: {
     readonly descriptor: AnyConfigKindDescriptor;
     readonly action: 'create' | 'replace';
     readonly expectedRevisionId: string | null;
+    readonly previousDoc: unknown | null;
     readonly reboundText: string;
     readonly parsedDoc: unknown;
     readonly documentDigest: string;
@@ -490,6 +504,7 @@ export function applyConfigBundleInTx(args: {
       descriptor,
       action,
       expectedRevisionId,
+      previousDoc: currentHead?.document ?? null,
       reboundText: `${JSON.stringify(rebound, null, 2)}\n`,
       parsedDoc: parsed.document,
       documentDigest: descriptor.computeDocumentDigest(parsed.document),
@@ -525,19 +540,25 @@ export function applyConfigBundleInTx(args: {
     );
   }
 
-  // Phase 1b: Authorize EVERY prepared member BEFORE any evidence or revision is written (all-or-none).
+  const preparedChecks: readonly ConfigBundlePreparedCheckMember[] = prepared.map((member) => ({
+    key: member.key,
+    keyString: member.keyString,
+    action: member.action,
+    expectedRevisionId: member.expectedRevisionId,
+    previousDoc: member.previousDoc,
+    parsedDoc: member.parsedDoc,
+    documentDigest: member.documentDigest,
+    widening: member.widening,
+    removesChannelRefusal: member.removesChannelRefusal,
+    unavailableDependents: member.unavailableDependents,
+  }));
+
+  // Phase 1b: Validate the complete resulting set and authorize EVERY prepared member BEFORE any
+  // evidence or revision is written (all-or-none).
+  args.validateResultingSet?.(preparedChecks);
   if (args.checkMember) {
-    for (const member of prepared) {
-      args.checkMember({
-        key: member.key,
-        keyString: member.keyString,
-        action: member.action,
-        expectedRevisionId: member.expectedRevisionId,
-        documentDigest: member.documentDigest,
-        widening: member.widening,
-        removesChannelRefusal: member.removesChannelRefusal,
-        unavailableDependents: member.unavailableDependents,
-      });
+    for (const member of preparedChecks) {
+      args.checkMember(member, preparedChecks);
     }
   }
 
@@ -546,18 +567,9 @@ export function applyConfigBundleInTx(args: {
   const requestKeyPrefix = args.requestKeyPrefix ?? args.requestId;
   const results: ConfigBundleMemberResult[] = [];
   for (const [idx, member] of prepared.entries()) {
-    const checkInput: ConfigBundlePreparedCheckMember = {
-      key: member.key,
-      keyString: member.keyString,
-      action: member.action,
-      expectedRevisionId: member.expectedRevisionId,
-      documentDigest: member.documentDigest,
-      widening: member.widening,
-      removesChannelRefusal: member.removesChannelRefusal,
-      unavailableDependents: member.unavailableDependents,
-    };
+    const checkInput = preparedChecks[idx]!;
     const recordedIds = args.recordMember
-      ? args.recordMember(checkInput)
+      ? args.recordMember(checkInput, preparedChecks)
       : {
           decisionId: `${args.decisionIdPrefix}:${idx}`,
           auditEventId: `${args.auditEventIdPrefix}:${idx}`,

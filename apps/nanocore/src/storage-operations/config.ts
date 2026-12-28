@@ -1,12 +1,20 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
+  type AgentConfigV2,
   CONFIG_KIND_METADATA,
   ConfigBundleManifestV1Schema,
+  ConfigBundleTargetBindingsSchema,
   type ConfigEntityKey,
   ConfigEntityKeySchema,
   type ConfigKindId,
   ConfigKindIdSchema,
   type ConfigScopeKind,
   ConfigScopeKindSchema,
+  formatSubscriptionInstanceId,
+  type GatewayConfigV1,
+  isGatewayLogicalRouteMember,
+  type ProviderConfigV2,
+  type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
 import { type ActorRef, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -15,14 +23,25 @@ import {
   applyConfigBundleInTx,
   type ConfigBundleApplyResult,
   type ConfigBundleMemberResult,
+  type ConfigBundlePreparedCheckMember,
   type ExportedConfigBundle,
   exportConfigBundleInTx,
+  rebindTargetCredentials,
 } from '../config/config-bundle.js';
-import type { AnyConfigKindDescriptor } from '../config/config-kind-descriptors.js';
+import {
+  type AnyConfigKindDescriptor,
+  agentKindDescriptor,
+  findGatewayMembersReferencingProvider,
+  gatewayKindDescriptor,
+  localAiKindDescriptor,
+  providerKindDescriptor,
+  subscriptionKindDescriptor,
+} from '../config/config-kind-descriptors.js';
 import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from '../config/config-kind-registry.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
+  type ConfigKindDescriptor,
   type ConfigSqlHandle,
   type ConfigStoredRevision,
   parseStrictConfigJsonc,
@@ -46,6 +65,7 @@ import {
 import { StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import {
   ANSWERS_NO_RECORD,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
   defineOwnerStorageOperations,
   type EarlierRequest,
   StorageOperationRefusalError,
@@ -411,6 +431,30 @@ type BundleApplyPayload = Omit<z.infer<typeof BundleApplyPayloadRawSchema>, 'cal
   readonly caller: StorageCaller;
 };
 
+function canonicalSingleCandidateValue(input: ApplyPayload): Readonly<Record<string, unknown>> {
+  if (input.remove) {
+    return { remove: true, document: null };
+  }
+  if (typeof input.text !== 'string') {
+    return { remove: false, text: input.text };
+  }
+  const descriptor = CONFIG_KIND_DESCRIPTORS.get(input.key.kind);
+  if (!descriptor) {
+    return { remove: false, invalidText: input.text };
+  }
+  try {
+    const raw = parseStrictConfigJsonc(
+      input.text,
+      undefined,
+      `${input.key.kind}/${input.key.instanceId}`
+    );
+    const parsed = descriptor.parseDocument(raw, input.key);
+    return { remove: false, document: parsed.document };
+  } catch {
+    return { remove: false, invalidText: input.text };
+  }
+}
+
 function canonicalSingleSemanticInput(input: ApplyPayload) {
   return {
     operation: 'config.apply' as const,
@@ -420,7 +464,7 @@ function canonicalSingleSemanticInput(input: ApplyPayload) {
     key: input.key,
     expectedRevisionId: input.expectedRevisionId,
     remove: input.remove,
-    text: input.text,
+    candidate: canonicalSingleCandidateValue(input),
     reason: input.reason,
     targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
@@ -437,6 +481,68 @@ function singleCommandInputHash(input: ApplyPayload): string {
 }
 
 function canonicalBundleSemanticInput(input: BundleApplyPayload) {
+  const normalizedBindings = {
+    credentials: Object.fromEntries(
+      Object.entries(input.bindings?.credentials ?? {}).sort(([a], [b]) =>
+        a < b ? -1 : a > b ? 1 : 0
+      )
+    ),
+    principals: Object.fromEntries(
+      Object.entries(input.bindings?.principals ?? {}).sort(([a], [b]) =>
+        a < b ? -1 : a > b ? 1 : 0
+      )
+    ),
+    resources: Object.fromEntries(
+      Object.entries(input.bindings?.resources ?? {}).sort(([a], [b]) =>
+        a < b ? -1 : a > b ? 1 : 0
+      )
+    ),
+  };
+  const parsedManifest = ConfigBundleManifestV1Schema.safeParse(input.manifest);
+  const parsedBindings = ConfigBundleTargetBindingsSchema.safeParse(normalizedBindings);
+  const normalizedMembers = parsedManifest.success
+    ? parsedManifest.data.documents.map((doc) => {
+        const rawText = input.files[doc.path];
+        const descriptor = CONFIG_KIND_DESCRIPTORS.get(doc.kind);
+        if (typeof rawText === 'string' && descriptor && parsedBindings.success) {
+          try {
+            const key = ConfigEntityKeySchema.parse({
+              scopeKind: input.scopeKind,
+              ownerId: input.ownerId,
+              kind: doc.kind,
+              instanceId: doc.instanceId,
+            });
+            const rawObj = parseStrictConfigJsonc(rawText, undefined, doc.path);
+            const missing = new Set<string>();
+            const rebound = rebindTargetCredentials(rawObj, parsedBindings.data, missing);
+            if (missing.size === 0) {
+              const parsedDoc = descriptor.parseDocument(rebound, key).document;
+              return {
+                kind: doc.kind,
+                instanceId: doc.instanceId,
+                documentVersion: doc.documentVersion,
+                document: parsedDoc,
+              };
+            }
+          } catch {
+            // Fall back to raw text when invalid JSONC/schema; validation will reject before commit.
+          }
+        }
+        return {
+          kind: doc.kind,
+          instanceId: doc.instanceId,
+          documentVersion: doc.documentVersion,
+          path: doc.path,
+          rawText: rawText ?? null,
+        };
+      })
+    : {
+        invalidManifest: input.manifest,
+        files: Object.fromEntries(
+          Object.entries(input.files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        ),
+      };
+
   return {
     operation: 'config.bundle-apply' as const,
     actor: input.actorRef,
@@ -446,27 +552,10 @@ function canonicalBundleSemanticInput(input: BundleApplyPayload) {
     expectedRevisions: Object.fromEntries(
       Object.entries(input.expectedRevisions).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     ),
-    manifest: input.manifest,
-    files: Object.fromEntries(
-      Object.entries(input.files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    ),
-    bindings: {
-      credentials: Object.fromEntries(
-        Object.entries(input.bindings?.credentials ?? {}).sort(([a], [b]) =>
-          a < b ? -1 : a > b ? 1 : 0
-        )
-      ),
-      principals: Object.fromEntries(
-        Object.entries(input.bindings?.principals ?? {}).sort(([a], [b]) =>
-          a < b ? -1 : a > b ? 1 : 0
-        )
-      ),
-      resources: Object.fromEntries(
-        Object.entries(input.bindings?.resources ?? {}).sort(([a], [b]) =>
-          a < b ? -1 : a > b ? 1 : 0
-        )
-      ),
-    },
+    requiredFeatures: parsedManifest.success ? parsedManifest.data.requiredFeatures : [],
+    content: parsedManifest.success ? (parsedManifest.data.content ?? []) : [],
+    members: normalizedMembers,
+    bindings: normalizedBindings,
     reason: input.reason,
   };
 }
@@ -488,22 +577,422 @@ function expectedBundleKeyStrings(manifestUnknown: unknown): readonly string[] |
   return parsed.data.documents.map((doc) => `${doc.kind}/${doc.instanceId}`);
 }
 
+interface StagedResultingEntry {
+  readonly key: ConfigEntityKey;
+  readonly document: unknown | null;
+  readonly documentDigest: string | null;
+  readonly removed: boolean;
+}
+
+interface ResolvedDependencyRecord {
+  readonly kind: string;
+  readonly target: string;
+  readonly status: 'resolved' | 'retained-unavailable' | 'dependent-unavailable';
+  readonly revisionId?: string | null | undefined;
+  readonly digest?: string | null | undefined;
+  readonly detail?: string | undefined;
+}
+
+function extractGatewayConcreteRoutes(gateway: GatewayConfigV1 | null): readonly {
+  readonly routePath: string;
+  readonly providerProfileId: string;
+  readonly providerModel: string;
+}[] {
+  if (!gateway) return [];
+  const routes: {
+    readonly routePath: string;
+    readonly providerProfileId: string;
+    readonly providerModel: string;
+  }[] = [];
+  for (const model of gateway.logicalModels) {
+    if (!Array.isArray(model.routes)) continue;
+    for (const member of model.routes) {
+      if (!isGatewayLogicalRouteMember(member)) {
+        routes.push({
+          routePath: `gateway.logicalModels.${model.id}.routes.${member.id}`,
+          providerProfileId: member.providerProfileId,
+          providerModel: member.providerModel,
+        });
+      }
+    }
+  }
+  for (const member of gateway.transcription?.routes ?? []) {
+    routes.push({
+      routePath: `gateway.transcription.routes.${member.id}`,
+      providerProfileId: member.providerProfileId,
+      providerModel: member.providerModel,
+    });
+  }
+  return routes;
+}
+
+function readResultingEntityInTx<K extends ConfigKindId, T>(
+  sql: ConfigSqlHandle,
+  staged: ReadonlyMap<string, StagedResultingEntry>,
+  key: ConfigEntityKey,
+  descriptor: ConfigKindDescriptor<K, T>
+): {
+  readonly revisionId: string | null;
+  readonly documentDigest: string;
+  readonly document: T;
+} | null {
+  const stagedEntry = staged.get(`${key.kind}/${key.instanceId}`);
+  if (stagedEntry) {
+    if (stagedEntry.removed || stagedEntry.document === null || !stagedEntry.documentDigest) {
+      return null;
+    }
+    return {
+      revisionId: null,
+      documentDigest: stagedEntry.documentDigest,
+      document: stagedEntry.document as T,
+    };
+  }
+  const head = readConfigHeadInTx(sql, descriptor, key);
+  if (!head || head.removed || head.document === null) return null;
+  return {
+    revisionId: head.revisionId,
+    documentDigest: head.documentDigest,
+    document: head.document,
+  };
+}
+
+/**
+ * Validates and hashes the concrete resolved dependency occurrences of one member against the
+ * COMPLETE resulting view (`staged` overlay + SQLite heads + Core Vault references) BEFORE any
+ * decision, Audit, or revision write (S2 §4.8:209-211).
+ */
+function resolveAndValidateDependenciesInTx(args: {
+  readonly sql: ConfigSqlHandle;
+  readonly coreTx?: StorageReadTx | undefined;
+  readonly staged: ReadonlyMap<string, StagedResultingEntry>;
+  readonly key: ConfigEntityKey;
+  readonly nextDoc: unknown | null;
+  readonly previousDoc: unknown | null;
+  readonly remove: boolean;
+}): {
+  readonly resolvedDependencies: readonly ResolvedDependencyRecord[];
+  readonly unavailableDependents: readonly string[];
+} {
+  const { sql, coreTx, staged, key, nextDoc, previousDoc, remove } = args;
+  const resolved: ResolvedDependencyRecord[] = [];
+  const unavailableDependents: string[] = [];
+
+  if (key.kind === 'gateway' && !remove && nextDoc) {
+    const prevRoutes = new Set(
+      extractGatewayConcreteRoutes(previousDoc as GatewayConfigV1 | null).map(
+        (r) => `${r.providerProfileId}::${r.providerModel}`
+      )
+    );
+    for (const route of extractGatewayConcreteRoutes(nextDoc as GatewayConfigV1)) {
+      const provKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: route.providerProfileId,
+      };
+      const resultingProvider = readResultingEntityInTx(
+        sql,
+        staged,
+        provKey,
+        providerKindDescriptor
+      );
+      if (resultingProvider && resultingProvider.document.models.includes(route.providerModel)) {
+        resolved.push({
+          kind: 'gateway-provider-route',
+          target: `${route.routePath}->${route.providerProfileId}/${route.providerModel}`,
+          status: 'resolved',
+          revisionId: resultingProvider.revisionId,
+          digest: resultingProvider.documentDigest,
+        });
+        continue;
+      }
+      // Permit an unchanged reference that was ALREADY broken in the pre-change DB (made
+      // unavailable by an earlier Provider removal, S2 §4.8); refuse any newly introduced or
+      // newly broken Gateway -> Provider reference before writing.
+      const pairKey = `${route.providerProfileId}::${route.providerModel}`;
+      const preExistingProvider = readConfigHeadInTx(sql, providerKindDescriptor, provKey);
+      const alreadyUnavailableBefore =
+        prevRoutes.has(pairKey) &&
+        (!preExistingProvider ||
+          preExistingProvider.removed ||
+          !preExistingProvider.document?.models.includes(route.providerModel));
+      if (alreadyUnavailableBefore) {
+        resolved.push({
+          kind: 'gateway-provider-route',
+          target: `${route.routePath}->${route.providerProfileId}/${route.providerModel}`,
+          status: 'retained-unavailable',
+        });
+        continue;
+      }
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-dependency-unavailable',
+        stage: 'validate',
+      });
+    }
+  } else if (key.kind === 'provider') {
+    const gatewayKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const resultingGateway = readResultingEntityInTx(
+      sql,
+      staged,
+      gatewayKey,
+      gatewayKindDescriptor
+    );
+    if (remove) {
+      const deps = findGatewayMembersReferencingProvider(
+        resultingGateway?.document ?? null,
+        key.instanceId
+      );
+      for (const dep of deps) {
+        unavailableDependents.push(dep);
+        resolved.push({
+          kind: 'provider-removed-gateway-dependent',
+          target: dep,
+          status: 'dependent-unavailable',
+          revisionId: resultingGateway?.revisionId ?? null,
+          digest: resultingGateway?.documentDigest ?? null,
+        });
+      }
+    } else if (nextDoc) {
+      const nextProvider = nextDoc as ProviderConfigV2;
+      const prevProvider = previousDoc as ProviderConfigV2 | null;
+      const cred = nextProvider.credentialSource;
+      if (cred.kind === 'vault-key') {
+        const vaultReferenceId = cred.secretRef.startsWith('vault://')
+          ? cred.secretRef.slice('vault://'.length)
+          : cred.secretRef;
+        const hasVaultTable =
+          sql.get<{ readonly ok: number }>(
+            `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'vault_references'`
+          )?.ok === 1;
+        if (hasVaultTable) {
+          const vaultRow = sql.get<{
+            readonly reference_id: string;
+            readonly status: string;
+            readonly current_version: number;
+          }>(
+            `SELECT reference_id, status, current_version FROM vault_references WHERE reference_id = ?`,
+            vaultReferenceId
+          );
+          if (vaultRow && vaultRow.status === 'active') {
+            resolved.push({
+              kind: 'provider-vault-key',
+              target: cred.secretRef,
+              status: 'resolved',
+              detail: `v${vaultRow.current_version}`,
+            });
+          } else if (
+            prevProvider?.credentialSource.kind === 'vault-key' &&
+            prevProvider.credentialSource.secretRef === cred.secretRef
+          ) {
+            resolved.push({
+              kind: 'provider-vault-key',
+              target: cred.secretRef,
+              status: 'retained-unavailable',
+            });
+          } else {
+            throw new StorageOperationRefusalError('conflict', {
+              owner: 'Entry',
+              check: 'config-dependency-unavailable',
+              stage: 'validate',
+            });
+          }
+        }
+      } else if (cred.kind === 'subscription') {
+        const subId = formatSubscriptionInstanceId(cred.subscriptionProviderId, cred.accountSlotId);
+        const subKey: ConfigEntityKey = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'subscription',
+          instanceId: subId,
+        };
+        const subHead = readResultingEntityInTx(sql, staged, subKey, subscriptionKindDescriptor);
+        if (subHead) {
+          resolved.push({
+            kind: 'provider-subscription',
+            target: subId,
+            status: 'resolved',
+            revisionId: subHead.revisionId,
+            digest: subHead.documentDigest,
+          });
+        } else if (
+          prevProvider?.credentialSource.kind === 'subscription' &&
+          prevProvider.credentialSource.subscriptionProviderId === cred.subscriptionProviderId &&
+          prevProvider.credentialSource.accountSlotId === cred.accountSlotId
+        ) {
+          resolved.push({
+            kind: 'provider-subscription',
+            target: subId,
+            status: 'retained-unavailable',
+          });
+        } else {
+          throw new StorageOperationRefusalError('conflict', {
+            owner: 'Entry',
+            check: 'config-dependency-unavailable',
+            stage: 'validate',
+          });
+        }
+      } else if (cred.kind === 'local-backend') {
+        const localKey: ConfigEntityKey = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'local-ai',
+          instanceId: cred.backendId,
+        };
+        const localHead = readResultingEntityInTx(sql, staged, localKey, localAiKindDescriptor);
+        if (localHead) {
+          resolved.push({
+            kind: 'provider-local-backend',
+            target: cred.backendId,
+            status: 'resolved',
+            revisionId: localHead.revisionId,
+            digest: localHead.documentDigest,
+          });
+        } else if (
+          prevProvider?.credentialSource.kind === 'local-backend' &&
+          prevProvider.credentialSource.backendId === cred.backendId
+        ) {
+          resolved.push({
+            kind: 'provider-local-backend',
+            target: cred.backendId,
+            status: 'retained-unavailable',
+          });
+        } else {
+          throw new StorageOperationRefusalError('conflict', {
+            owner: 'Entry',
+            check: 'config-dependency-unavailable',
+            stage: 'validate',
+          });
+        }
+      }
+
+      // If a non-removal Provider replacement drops a model still referenced by the resulting
+      // Gateway, refuse before writing (S2 §4.8 / configuration-candidate.ts).
+      if (resultingGateway) {
+        const nextModels = new Set(nextProvider.models);
+        const prevModels = new Set(prevProvider?.models ?? []);
+        for (const route of extractGatewayConcreteRoutes(resultingGateway.document)) {
+          if (route.providerProfileId !== nextProvider.id) continue;
+          if (nextModels.has(route.providerModel)) {
+            resolved.push({
+              kind: 'provider-gateway-route-bound',
+              target: `${route.routePath}->${route.providerModel}`,
+              status: 'resolved',
+              revisionId: resultingGateway.revisionId,
+              digest: resultingGateway.documentDigest,
+            });
+          } else if (prevModels.has(route.providerModel)) {
+            throw new StorageOperationRefusalError('conflict', {
+              owner: 'Entry',
+              check: 'config-dependency-unavailable',
+              stage: 'validate',
+            });
+          }
+        }
+      }
+    }
+  } else if (key.kind === 'agent' && !remove && nextDoc) {
+    const agent = nextDoc as AgentConfigV2;
+    const gatewayKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const resultingGateway = readResultingEntityInTx(
+      sql,
+      staged,
+      gatewayKey,
+      gatewayKindDescriptor
+    );
+    const modelIds = new Set<string>([
+      agent.models.preferredLogicalModelId,
+      ...agent.models.allowedLogicalModelIds,
+    ]);
+    const gwModels = new Set(resultingGateway?.document.logicalModels.map((m) => m.id) ?? []);
+    for (const modelId of [...modelIds].sort()) {
+      resolved.push({
+        kind: 'agent-logical-model',
+        target: modelId,
+        status: gwModels.has(modelId) ? 'resolved' : 'retained-unavailable',
+        revisionId: resultingGateway?.revisionId ?? null,
+        digest: resultingGateway?.documentDigest ?? null,
+      });
+    }
+  } else if (key.kind === 'workspace.settings' && !remove && nextDoc && coreTx) {
+    const settings = nextDoc as WorkspaceSettingsConfigV2;
+    const agentIds = new Set<string>();
+    if (settings.defaultAgentId) agentIds.add(settings.defaultAgentId);
+    for (const entry of settings.agents) {
+      if (typeof entry === 'string') agentIds.add(entry);
+    }
+    const coreSql = wrapReadTx(coreTx);
+    if (hasConfigTables(coreTx)) {
+      for (const agentId of [...agentIds].sort()) {
+        const agentHead = readConfigHeadInTx(coreSql, agentKindDescriptor, {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'agent',
+          instanceId: agentId,
+        });
+        resolved.push({
+          kind: 'workspace-agent-ref',
+          target: agentId,
+          status: agentHead && !agentHead.removed ? 'resolved' : 'retained-unavailable',
+          revisionId: agentHead?.revisionId ?? null,
+          digest: agentHead?.documentDigest ?? null,
+        });
+      }
+    }
+  }
+
+  resolved.sort((a, b) =>
+    a.kind !== b.kind
+      ? a.kind < b.kind
+        ? -1
+        : 1
+      : a.target < b.target
+        ? -1
+        : a.target > b.target
+          ? 1
+          : 0
+  );
+  return {
+    resolvedDependencies: resolved,
+    unavailableDependents: [...new Set(unavailableDependents)].sort(),
+  };
+}
+
 interface StoredRevisionEvidenceRow {
   readonly scope_kind: ConfigScopeKind;
   readonly owner_id: string;
   readonly kind: ConfigKindId;
   readonly instance_id: string;
   readonly revision_id: string;
+  readonly predecessor_id: string | null;
   readonly document_digest: string;
+  readonly removed: number;
+  readonly published_at: string;
   readonly decision_id: string | null;
   readonly audit_event_id: string;
+  readonly target_generation: string;
   readonly request_key: string | null;
   readonly input_hash: string | null;
+  readonly rollback_source_revision_id: string | null;
 }
 
 /**
- * Verifies durable reciprocal evidence (`config_revisions` <-> `permission_decisions` <-> `audit_events`)
- * for one prior single or bundle publication command (used on BOTH active replay and post-pruning lookup).
+ * Verifies durable reciprocal evidence (`config_revisions` <-> `permission_decisions` <-> `audit_events`),
+ * full decision target/action/rollback/input summary binding, orphan Audit absence, and 7-day
+ * publication-age / receipt-lifetime parity (A-PRT-106/109, S2 §4.8).
+ *
+ * Proof completeness ALWAYS precedes input-hash conflict classification so damaged evidence
+ * fails closed as `'unknown'` (`409 recovery_required`) even when the retry changes input.
  */
 function verifyConfigPublicationEvidenceInTx(
   tx: StorageReadTx,
@@ -516,14 +1005,19 @@ function verifyConfigPublicationEvidenceInTx(
     readonly commandInputHash: string;
     readonly expectedSingleKey?: ConfigEntityKey | undefined;
     readonly expectedBundleKeys?: readonly string[] | null | undefined;
+    readonly mode: 'live-receipt' | 'miss';
+    readonly nowMs: number;
+    readonly expiredReceipt: StoredIdempotencyReceipt | null;
   }
 ): EarlierRequest {
   if (!hasConfigTables(tx)) return 'never-happened';
+  const expectedWorkspaceId = args.scopeKind === 'workspace' ? args.ownerId : null;
   const rows =
     args.operation === 'config.apply'
       ? tx.all<StoredRevisionEvidenceRow>(
-          `SELECT scope_kind, owner_id, kind, instance_id, revision_id, document_digest,
-                  decision_id, audit_event_id, request_key, input_hash
+          `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+                  document_digest, removed, published_at, decision_id, audit_event_id,
+                  target_generation, request_key, input_hash, rollback_source_revision_id
            FROM config_revisions
            WHERE scope_kind = ? AND owner_id = ? AND request_key = ?
            ORDER BY kind ASC, instance_id ASC`,
@@ -534,8 +1028,9 @@ function verifyConfigPublicationEvidenceInTx(
       : (() => {
           const prefix = `${args.commandRequestKey}:`;
           return tx.all<StoredRevisionEvidenceRow>(
-            `SELECT scope_kind, owner_id, kind, instance_id, revision_id, document_digest,
-                    decision_id, audit_event_id, request_key, input_hash
+            `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+                    document_digest, removed, published_at, decision_id, audit_event_id,
+                    target_generation, request_key, input_hash, rollback_source_revision_id
              FROM config_revisions
              WHERE scope_kind = ? AND owner_id = ? AND substr(request_key, 1, ?) = ?
              ORDER BY request_key ASC`,
@@ -546,17 +1041,173 @@ function verifyConfigPublicationEvidenceInTx(
           );
         })();
 
-  if (rows.length === 0) return 'never-happened';
+  const requestAudits = tx.all<{
+    readonly audit_event_id: string;
+    readonly workspace_id: string | null;
+    readonly request_id: string | null;
+    readonly action: string;
+    readonly outcome: string;
+    readonly resource: string | null;
+    readonly permission_decision_id: string | null;
+  }>(
+    `SELECT audit_event_id, workspace_id, request_id, action, outcome, resource, permission_decision_id
+     FROM audit_events
+     WHERE action = ? AND request_id = ? AND ((? IS NULL AND workspace_id IS NULL) OR workspace_id = ?)`,
+    args.operation,
+    args.requestId,
+    expectedWorkspaceId,
+    expectedWorkspaceId
+  );
 
+  if (rows.length === 0) {
+    // Surviving Audit or expired receipt with missing revision is uncertain -> recovery_required.
+    if (requestAudits.length > 0 || args.expiredReceipt !== null) {
+      return 'unknown';
+    }
+    return 'never-happened';
+  }
+
+  // 1. Verify full reciprocal proof & decision summary binding FIRST (before comparing input_hash!).
+  if (args.operation === 'config.apply' && rows.length !== 1) {
+    return 'unknown';
+  }
+  if (requestAudits.length !== rows.length) {
+    return 'unknown';
+  }
+  const auditById = new Map(requestAudits.map((a) => [a.audit_event_id, a]));
+  const storedInputHash = rows[0]!.input_hash;
+  if (!storedInputHash) return 'unknown';
+
+  let earliestPublishedMs = Number.POSITIVE_INFINITY;
   for (const row of rows) {
-    if (row.input_hash !== args.commandInputHash) {
-      return 'key-used';
+    if (
+      !row.decision_id ||
+      !row.audit_event_id ||
+      !row.input_hash ||
+      row.input_hash !== storedInputHash
+    ) {
+      return 'unknown';
+    }
+    const publishedMs = Date.parse(row.published_at);
+    if (!Number.isFinite(publishedMs)) {
+      return 'unknown';
+    }
+    if (publishedMs < earliestPublishedMs) {
+      earliestPublishedMs = publishedMs;
+    }
+
+    const decision = tx.get<{
+      readonly decision_id: string;
+      readonly owner_scope: string;
+      readonly workspace_id: string | null;
+      readonly audit_event_id: string | null;
+      readonly result: string;
+      readonly resource_summary_json: string | null;
+      readonly context_summary_json: string | null;
+    }>(
+      `SELECT decision_id, owner_scope, workspace_id, audit_event_id, result,
+              resource_summary_json, context_summary_json
+       FROM permission_decisions
+       WHERE decision_id = ?`,
+      row.decision_id
+    );
+    if (
+      !decision ||
+      decision.owner_scope !== args.scopeKind ||
+      decision.workspace_id !== expectedWorkspaceId ||
+      decision.audit_event_id !== row.audit_event_id ||
+      decision.result !== 'allow' ||
+      !decision.resource_summary_json ||
+      !decision.context_summary_json
+    ) {
+      return 'unknown';
+    }
+
+    let resourceSummary: Record<string, unknown>;
+    let contextSummary: Record<string, unknown>;
+    try {
+      resourceSummary = JSON.parse(decision.resource_summary_json) as Record<string, unknown>;
+      contextSummary = JSON.parse(decision.context_summary_json) as Record<string, unknown>;
+    } catch {
+      return 'unknown';
+    }
+
+    const rowKey = {
+      scopeKind: row.scope_kind,
+      ownerId: row.owner_id,
+      kind: row.kind,
+      instanceId: row.instance_id,
+    };
+    const expectedAction: ConfigPublicationMember['action'] =
+      row.removed === 1
+        ? 'remove'
+        : row.predecessor_id === null
+          ? 'create'
+          : row.rollback_source_revision_id !== null
+            ? 'rollback'
+            : 'replace';
+    const expectedDocDigest = row.removed === 1 ? null : row.document_digest;
+
+    if (
+      !isDeepStrictEqual(resourceSummary.key, rowKey) ||
+      resourceSummary.action !== expectedAction ||
+      resourceSummary.expectedRevisionId !== row.predecessor_id ||
+      resourceSummary.documentDigest !== expectedDocDigest ||
+      resourceSummary.rollbackSourceRevisionId !== row.rollback_source_revision_id ||
+      contextSummary.operation !== args.operation ||
+      contextSummary.requestId !== args.requestId ||
+      contextSummary.targetGeneration !== row.target_generation ||
+      contextSummary.inputHash !== row.input_hash
+    ) {
+      return 'unknown';
+    }
+
+    const audit = auditById.get(row.audit_event_id);
+    const expectedResource = `${row.scope_kind}:${row.owner_id}:${row.kind}:${row.instance_id}`;
+    if (
+      !audit ||
+      audit.workspace_id !== expectedWorkspaceId ||
+      audit.request_id !== args.requestId ||
+      audit.action !== args.operation ||
+      audit.outcome !== 'succeeded' ||
+      audit.permission_decision_id !== row.decision_id ||
+      audit.resource !== expectedResource
+    ) {
+      return 'unknown';
     }
   }
 
+  // 2. On receipt miss (expired or absent), verify publication age & receipt lifetime (A-PRT-106/109).
+  if (args.mode === 'miss') {
+    const ttlExpiredByPublishedAt = args.nowMs >= earliestPublishedMs + DEFAULT_IDEMPOTENCY_TTL_MS;
+    if (args.expiredReceipt !== null) {
+      const createdAtMs = Date.parse(args.expiredReceipt.createdAt);
+      const expiresAtMs = args.expiredReceipt.expiresAt
+        ? Date.parse(args.expiredReceipt.expiresAt)
+        : Number.NaN;
+      if (
+        !Number.isFinite(createdAtMs) ||
+        !Number.isFinite(expiresAtMs) ||
+        expiresAtMs - createdAtMs !== DEFAULT_IDEMPOTENCY_TTL_MS ||
+        expiresAtMs > args.nowMs ||
+        !ttlExpiredByPublishedAt
+      ) {
+        return 'unknown';
+      }
+    } else if (!ttlExpiredByPublishedAt) {
+      // Missing required receipt before 7-day retention elapsed is premature loss -> recovery_required.
+      return 'unknown';
+    }
+  }
+
+  // 3. Compare command input hash ONLY after proof completeness and lifetime checks pass.
+  if (storedInputHash !== args.commandInputHash) {
+    return 'key-used';
+  }
+
+  // 4. Verify matching key(s) for same-input replay.
   if (args.operation === 'config.apply') {
     if (
-      rows.length !== 1 ||
       !args.expectedSingleKey ||
       rows[0]!.kind !== args.expectedSingleKey.kind ||
       rows[0]!.instance_id !== args.expectedSingleKey.instanceId
@@ -572,57 +1223,6 @@ function verifyConfigPublicationEvidenceInTx(
     if (
       expectedSorted.length !== actualSorted.length ||
       expectedSorted.some((k, idx) => actualSorted[idx] !== k)
-    ) {
-      return 'unknown';
-    }
-  }
-
-  const expectedWorkspaceId = args.scopeKind === 'workspace' ? args.ownerId : null;
-  for (const row of rows) {
-    if (!row.decision_id || !row.audit_event_id) {
-      return 'unknown';
-    }
-    const decision = tx.get<{
-      readonly decision_id: string;
-      readonly owner_scope: string;
-      readonly workspace_id: string | null;
-      readonly audit_event_id: string | null;
-      readonly result: string;
-    }>(
-      `SELECT decision_id, owner_scope, workspace_id, audit_event_id, result
-       FROM permission_decisions
-       WHERE decision_id = ?`,
-      row.decision_id
-    );
-    if (
-      !decision ||
-      decision.owner_scope !== args.scopeKind ||
-      decision.workspace_id !== expectedWorkspaceId ||
-      decision.audit_event_id !== row.audit_event_id ||
-      decision.result !== 'allow'
-    ) {
-      return 'unknown';
-    }
-    const audit = tx.get<{
-      readonly audit_event_id: string;
-      readonly workspace_id: string | null;
-      readonly request_id: string | null;
-      readonly action: string;
-      readonly outcome: string;
-      readonly permission_decision_id: string | null;
-    }>(
-      `SELECT audit_event_id, workspace_id, request_id, action, outcome, permission_decision_id
-       FROM audit_events
-       WHERE audit_event_id = ?`,
-      row.audit_event_id
-    );
-    if (
-      !audit ||
-      audit.workspace_id !== expectedWorkspaceId ||
-      audit.request_id !== args.requestId ||
-      audit.action !== args.operation ||
-      audit.outcome !== 'succeeded' ||
-      audit.permission_decision_id !== row.decision_id
     ) {
       return 'unknown';
     }
@@ -797,13 +1397,35 @@ function executeOrderedSingleApply(
         ? 'rollback'
         : 'replace';
 
+  const singleStaged = new Map<string, StagedResultingEntry>([
+    [
+      `${input.key.kind}/${input.key.instanceId}`,
+      {
+        key: input.key,
+        document: parsedDoc,
+        documentDigest,
+        removed: input.remove,
+      },
+    ],
+  ]);
+  const depCheck = resolveAndValidateDependenciesInTx({
+    sql,
+    coreTx: ctx.scope === 'core' ? ctx.readTx : ctx.coreTx,
+    staged: singleStaged,
+    key: input.key,
+    nextDoc: parsedDoc,
+    previousDoc: currentHead?.document ?? null,
+    remove: input.remove,
+  });
+
   const commandRequestKey = singleCommandRequestKey(input);
   const commandInputHash = singleCommandInputHash(input);
   const dependenciesDigest = policyDigest([
-    'openkit.config-apply.dependencies.v1',
+    'openkit.config-apply.dependencies.v2',
     trustedGeneration,
     rollbackSourceRevisionId,
-    [...diff.unavailableDependents].sort(),
+    depCheck.resolvedDependencies,
+    [...new Set([...diff.unavailableDependents, ...depCheck.unavailableDependents])].sort(),
   ]);
 
   const member: ConfigPublicationMember = {
@@ -851,7 +1473,7 @@ function executeOrderedSingleApply(
 function projectSingleApplyAnswer(
   tx: StorageReadTx,
   input: ApplyPayload,
-  _source: {
+  source: {
     readonly written?: ConfigApplyTextResult | undefined;
     readonly receipt?: StoredIdempotencyReceipt | null | undefined;
   }
@@ -865,6 +1487,9 @@ function projectSingleApplyAnswer(
     commandRequestKey,
     commandInputHash: singleCommandInputHash(input),
     expectedSingleKey: input.key,
+    mode: source.receipt ? 'live-receipt' : 'miss',
+    nowMs: Date.now(),
+    expiredReceipt: null,
   });
   if (typeof evidence !== 'object') {
     throw new StorageOperationRefusalError('recovery_required', {
@@ -954,30 +1579,73 @@ function executeOrderedBundleApply(
   const commandRequestKey = bundleCommandRequestKey(input);
   const commandInputHash = bundleCommandInputHash(input);
   const bindingsDigest = policyDigest(['openkit.config-bundle.bindings.v1', input.bindings ?? {}]);
+  const writeSql = wrapWriteTx(ctx.tx);
+  const coreReadTx = ctx.scope === 'core' ? ctx.readTx : ctx.coreTx;
+  const memberDependencyDigests = new Map<string, string>();
 
-  const toPolicyMember = (
-    m: Parameters<NonNullable<Parameters<typeof applyConfigBundleInTx>[0]['checkMember']>>[0]
-  ): ConfigPublicationMember => ({
-    key: m.key,
-    action: m.action,
-    expectedRevisionId: m.expectedRevisionId,
-    documentDigest: m.documentDigest,
-    widening: m.widening,
-    removesChannelRefusal: m.removesChannelRefusal,
-    rollbackSourceRevisionId: null,
-    targetGeneration: trustedGeneration,
-    inputHash: commandInputHash,
-    dependenciesDigest: policyDigest([
-      'openkit.config-bundle.dependencies.v1',
-      trustedGeneration,
-      bindingsDigest,
-      [...m.unavailableDependents].sort(),
-    ]),
-  });
+  const validateAndBindResultingSet = (
+    allMembers: readonly ConfigBundlePreparedCheckMember[]
+  ): void => {
+    const staged = new Map<string, StagedResultingEntry>(
+      allMembers.map((m) => [
+        m.keyString,
+        {
+          key: m.key,
+          document: m.parsedDoc,
+          documentDigest: m.documentDigest,
+          removed: false,
+        },
+      ])
+    );
+    for (const m of allMembers) {
+      const depCheck = resolveAndValidateDependenciesInTx({
+        sql: writeSql,
+        coreTx: coreReadTx,
+        staged,
+        key: m.key,
+        nextDoc: m.parsedDoc,
+        previousDoc: m.previousDoc,
+        remove: false,
+      });
+      memberDependencyDigests.set(
+        m.keyString,
+        policyDigest([
+          'openkit.config-bundle.dependencies.v2',
+          trustedGeneration,
+          bindingsDigest,
+          depCheck.resolvedDependencies,
+          [...new Set([...m.unavailableDependents, ...depCheck.unavailableDependents])].sort(),
+        ])
+      );
+    }
+  };
+
+  const toPolicyMember = (m: ConfigBundlePreparedCheckMember): ConfigPublicationMember => {
+    const dependenciesDigest = memberDependencyDigests.get(m.keyString);
+    if (!dependenciesDigest) {
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Entry',
+        check: 'config-bundle-dependencies-unverified',
+        stage: 'validate',
+      });
+    }
+    return {
+      key: m.key,
+      action: m.action,
+      expectedRevisionId: m.expectedRevisionId,
+      documentDigest: m.documentDigest,
+      widening: m.widening,
+      removesChannelRefusal: m.removesChannelRefusal,
+      rollbackSourceRevisionId: null,
+      targetGeneration: trustedGeneration,
+      inputHash: commandInputHash,
+      dependenciesDigest,
+    };
+  };
 
   try {
     return applyConfigBundleInTx({
-      tx: wrapWriteTx(ctx.tx),
+      tx: writeSql,
       scopeKind: input.scopeKind,
       ownerId: input.ownerId,
       targetGeneration: trustedGeneration,
@@ -1001,6 +1669,7 @@ function executeOrderedBundleApply(
       auditEventIdPrefix: 'unused',
       publishedAt: ctx.now,
       authorizer: () => ({ allowed: true }),
+      validateResultingSet: validateAndBindResultingSet,
       checkMember: (m) => grant.check(toPolicyMember(m)),
       recordMember: (m) => grant.record(ctx, toPolicyMember(m)),
       descriptors: CONFIG_KIND_DESCRIPTORS,
@@ -1013,7 +1682,7 @@ function executeOrderedBundleApply(
 function projectBundleApplyAnswer(
   tx: StorageReadTx,
   input: BundleApplyPayload,
-  _source: {
+  source: {
     readonly written?: ConfigBundleApplyResult | undefined;
     readonly receipt?: StoredIdempotencyReceipt | null | undefined;
   }
@@ -1035,6 +1704,9 @@ function projectBundleApplyAnswer(
     commandRequestKey,
     commandInputHash: bundleCommandInputHash(input),
     expectedBundleKeys: expectedBundleKeyStrings(input.manifest),
+    mode: source.receipt ? 'live-receipt' : 'miss',
+    nowMs: Date.now(),
+    expiredReceipt: null,
   });
   if (typeof evidence !== 'object') {
     throw new StorageOperationRefusalError('recovery_required', {
@@ -1175,9 +1847,10 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         input: ApplyPayload,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const prior = verifyConfigPublicationEvidenceInTx(tx, {
+        expiredReceipt: StoredIdempotencyReceipt | null,
+        nowMs: number
+      ): EarlierRequest =>
+        verifyConfigPublicationEvidenceInTx(tx, {
           operation: 'config.apply',
           scopeKind: input.key.scopeKind,
           ownerId: input.key.ownerId,
@@ -1185,11 +1858,10 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
           commandRequestKey: singleCommandRequestKey(input),
           commandInputHash: singleCommandInputHash(input),
           expectedSingleKey: input.key,
-        });
-        if (prior !== 'never-happened') return prior;
-        if (expiredReceipt) return 'unknown';
-        return 'never-happened';
-      },
+          mode: 'miss',
+          nowMs,
+          expiredReceipt,
+        }),
     },
     answer: {
       requested: (_ctx: StorageReadContext, input: ApplyPayload) => singleCommandRequestKey(input),
@@ -1288,9 +1960,10 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         input: BundleApplyPayload,
-        expiredReceipt: StoredIdempotencyReceipt | null
-      ): EarlierRequest => {
-        const prior = verifyConfigPublicationEvidenceInTx(tx, {
+        expiredReceipt: StoredIdempotencyReceipt | null,
+        nowMs: number
+      ): EarlierRequest =>
+        verifyConfigPublicationEvidenceInTx(tx, {
           operation: 'config.bundle-apply',
           scopeKind: input.scopeKind,
           ownerId: input.ownerId,
@@ -1298,11 +1971,10 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
           commandRequestKey: bundleCommandRequestKey(input),
           commandInputHash: bundleCommandInputHash(input),
           expectedBundleKeys: expectedBundleKeyStrings(input.manifest),
-        });
-        if (prior !== 'never-happened') return prior;
-        if (expiredReceipt) return 'unknown';
-        return 'never-happened';
-      },
+          mode: 'miss',
+          nowMs,
+          expiredReceipt,
+        }),
     },
     answer: {
       requested: (_ctx: StorageReadContext, input: BundleApplyPayload) =>

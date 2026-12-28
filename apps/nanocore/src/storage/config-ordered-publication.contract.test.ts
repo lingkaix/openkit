@@ -651,12 +651,34 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     expect(liveAfterReplay?.defaultAgentId).toBe('agent-r2');
     expect(liveAfterReplay?.channels).toBe('off');
 
-    // 2. Age receipt past 7-day expiry: checkPriorEffectOnMiss recovers exact R1 without double write.
+    // 2. Aging ONLY the receipt while published_at is still fresh (< 7 days) fails closed (recovery_required)!
     const wsDbPath = workspaceGenerationPath(
       join(h.dataRoot, 'workspaces', h.workspaceId),
       h.workspaceId,
       1
     );
+    const backdateConfigRevisionPublishedAt = (
+      db: Database.Database,
+      revisionIds: readonly string[],
+      publishedAtIso: string
+    ): void => {
+      const triggerRow = db
+        .prepare(
+          `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
+        )
+        .get() as { sql: string } | undefined;
+      if (triggerRow) db.exec(`DROP TRIGGER config_revisions_no_update`);
+      try {
+        for (const revId of revisionIds) {
+          db.prepare(`UPDATE config_revisions SET published_at = ? WHERE revision_id = ?`).run(
+            publishedAtIso,
+            revId
+          );
+        }
+      } finally {
+        if (triggerRow) db.exec(triggerRow.sql);
+      }
+    };
     const runRawWsArrange = (fn: (db: Database.Database) => void): void => {
       const arrangeDb = new Database(wsDbPath, { fileMustExist: true });
       try {
@@ -673,16 +695,52 @@ describe('Ordered configuration publication with real authority, reciprocal evid
          WHERE request_id = ?`
       ).run(req1);
     });
-    const r1ReplayExpired = await h.ops['config.apply'](
+    await expect(
+      h.ops['config.apply'](
+        r1Input,
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 2b. Deleting a FRESH receipt (< 7 days from published_at) is premature receipt loss -> recovery_required!
+    runRawWsArrange((db) => {
+      db.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(req1);
+    });
+    await expect(
+      h.ops['config.apply'](
+        r1Input,
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 3. Genuine day-7+ expiry & pruning (published_at aged past 7 days): expired retained receipt
+    // AND pruned receipt BOTH recover exact R1 without double-writing!
+    runRawWsArrange((db) => {
+      backdateConfigRevisionPublishedAt(db, [r1.revisionId], '2019-12-25T00:00:00.000Z');
+      db.prepare(
+        `INSERT INTO idempotency_requests (
+           request_key, command_name, request_id, scope_json, input_hash,
+           response_kind, response_id, response_json, created_at, expires_at
+         ) VALUES (
+           ?, 'config.apply.workspace', ?, ?, ?, 'config-apply', ?, NULL,
+           '2019-12-25T00:00:00.000Z', '2020-01-01T00:00:00.000Z'
+         )`
+      ).run(
+        `expired:${req1}`,
+        req1,
+        JSON.stringify({ kind: 'config.apply', scopeKind: 'workspace', ownerId: h.workspaceId }),
+        'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+        `config.apply:workspace:${h.workspaceId}:${req1}`
+      );
+    });
+    const r1ReplayExpiredRetained = await h.ops['config.apply'](
       r1Input,
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
-    expect(r1ReplayExpired.replayed).toBe(true);
-    expect(r1ReplayExpired.revisionId).toBe(r1.revisionId);
-    expect(r1ReplayExpired.decisionId).toBe(r1.decisionId);
-    expect(r1ReplayExpired.auditEventId).toBe(r1.auditEventId);
-
-    // 3. Prune receipt completely (simulates post-7-day prune or lost receipt): still recovers exact R1!
+    expect(r1ReplayExpiredRetained.replayed).toBe(true);
+    expect(r1ReplayExpiredRetained.revisionId).toBe(r1.revisionId);
+    expect(r1ReplayExpiredRetained.decisionId).toBe(r1.decisionId);
+    expect(r1ReplayExpiredRetained.auditEventId).toBe(r1.auditEventId);
     runRawWsArrange((db) => {
       db.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(req1);
     });
@@ -692,9 +750,11 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     );
     expect(r1ReplayPruned.replayed).toBe(true);
     expect(r1ReplayPruned.revisionId).toBe(r1.revisionId);
+    expect(r1ReplayPruned.decisionId).toBe(r1.decisionId);
+    expect(r1ReplayPruned.auditEventId).toBe(r1.auditEventId);
     expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(2);
 
-    // 4. Reusing req1 after pruning with different input refuses idempotency_key_conflict.
+    // 4. Reusing req1 after genuine 7-day pruning with different input refuses idempotency_key_conflict.
     await expect(
       h.ops['config.apply'](
         { ...r1Input, reason: 'Changed reason after prune' },
@@ -702,18 +762,68 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
-    // 5. Corrupting/deleting linked permission_decisions row turns replay into fail-closed recovery_required
-    // (never re-executes or fabricates).
+    // 5. Proof completeness precedes conflict: deleting linked permission_decisions row + CHANGED
+    // reason MUST return recovery_required (NOT idempotency_key_conflict!), never re-executing!
     runRawWsArrange((db) => {
       db.prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`).run(r1.decisionId);
     });
+    await expect(
+      h.ops['config.apply'](
+        { ...r1Input, reason: 'Changed reason with damaged decision' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
     await expect(
       h.ops['config.apply'](
         r1Input,
         h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
       )
     ).rejects.toMatchObject({ code: 'recovery_required' });
-    // Also verify tampered evidence with a LIVE receipt fails closed on projection.
+
+    // 5b. Surviving orphan Audit row with missing config_revisions row fails closed (recovery_required)!
+    const orphanReqId = randomUUID();
+    runRawWsArrange((db) => {
+      const orphanAudit = prepareAuditEvent({
+        auditEventId: allocateEntityId('aud'),
+        workspaceId: h.workspaceId,
+        requestId: orphanReqId,
+        actor: { kind: 'user', id: h.userId },
+        category: 'approval',
+        action: 'config.apply',
+        severity: 'info',
+        outcome: 'succeeded',
+        now: new Date(),
+        resource: `workspace:${h.workspaceId}:workspace.settings:default`,
+        summary: 'Orphan audit without revision',
+      });
+      db.prepare(
+        `INSERT INTO audit_events (
+           audit_event_id, workspace_id, request_id, actor_json, category, action, severity,
+           outcome, resource, summary, created_at, occurred_at, schema_version
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+      ).run(
+        orphanAudit.id,
+        h.workspaceId,
+        orphanReqId,
+        JSON.stringify(orphanAudit.actor),
+        orphanAudit.category,
+        orphanAudit.action,
+        orphanAudit.severity,
+        orphanAudit.outcome,
+        orphanAudit.resource,
+        orphanAudit.summary,
+        orphanAudit.createdAt,
+        orphanAudit.occurredAt
+      );
+    });
+    await expect(
+      h.ops['config.apply'](
+        { ...r1Input, expectedRevisionId: r2.revisionId, requestId: orphanReqId },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // 5c. Also verify tampered evidence with a LIVE receipt fails closed on projection.
     runRawWsArrange((db) => {
       db.prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`).run(r2.decisionId);
     });
@@ -1331,5 +1441,638 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     );
     expect(serverR1Replay.replayed).toBe(true);
     expect(serverR1Replay.revisionId).toBe(serverR1.revisionId);
+  });
+
+  it('validates complete resulting-set dependencies (Gateway->Provider, Vault binding, retained removal) before writing (54147d2c Finding 1)', async () => {
+    const h = createOrderedPubHarness('server');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+    const gwKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const provKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_bound',
+    };
+    const activeVaultRefId = allocateEntityId('vault');
+    const activeVaultRef = `vault://${activeVaultRefId}`;
+    const nowIso = new Date().toISOString();
+    h.fixture.core
+      .prepare(
+        `INSERT INTO vault_references (
+           reference_id, owner_scope, display_name, secret_kind,
+           status, current_version, created_at, updated_at
+         ) VALUES (?, 'server', 'Provider API Key', 'api-key', 'active', 1, ?, ?)`
+      )
+      .run(activeVaultRefId, nowIso, nowIso);
+
+    const gwDocTo = (
+      providerId: string,
+      model: string,
+      extraRoute?: { id: string; providerId: string; model: string }
+    ) =>
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          enabled: true,
+          logicalModels: [
+            {
+              id: 'core',
+              displayName: 'Core',
+              contextManagement: [{ type: 'compaction', compactThreshold: 120_000 }],
+              routes: [
+                {
+                  id: 'r1',
+                  providerProfileId: providerId,
+                  providerModel: model,
+                },
+                ...(extraRoute
+                  ? [
+                      {
+                        id: extraRoute.id,
+                        providerProfileId: extraRoute.providerId,
+                        providerModel: extraRoute.model,
+                      },
+                    ]
+                  : []),
+              ],
+            },
+          ],
+        },
+        null,
+        2
+      );
+
+    // 1. Unresolved new Gateway -> Provider refuses BEFORE any write.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: gwKey,
+          expectedRevisionId: null,
+          text: gwDocTo('prov_absent', 'gpt-5'),
+          remove: false,
+          reason: 'Unresolved gateway route',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toEqual([]);
+
+    // 2. Unresolved Provider Vault binding refuses BEFORE any write.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: provKey,
+          expectedRevisionId: null,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            id: 'prov_bound',
+            kind: 'direct',
+            vendor: 'openai',
+            displayName: 'Bound Provider',
+            models: ['gpt-5'],
+            credentialSource: {
+              kind: 'vault-key',
+              secretRef: `vault://${allocateEntityId('vault')}`,
+            },
+          }),
+          remove: false,
+          reason: 'Unresolved vault ref',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+
+    // 3. Intact bound Provider + Gateway pair in ONE bundle succeeds cleanly and hashes resolved occurrences!
+    const intactBundle = buildBundle('server', [
+      {
+        kind: 'provider',
+        instanceId: 'prov_bound',
+        text: JSON.stringify(
+          {
+            schemaVersion: 2,
+            id: 'prov_bound',
+            kind: 'direct',
+            vendor: 'openai',
+            displayName: 'Bound Provider',
+            models: ['gpt-5'],
+            credentialSource: {
+              kind: 'vault-key',
+              secretRef: { unboundCredential: 'provider:prov_bound.credentialSource:secretRef' },
+            },
+          },
+          null,
+          2
+        ),
+      },
+      {
+        kind: 'gateway',
+        instanceId: 'default',
+        documentVersion: 1,
+        text: gwDocTo('prov_bound', 'gpt-5'),
+      },
+    ]);
+    const bundleReqId = randomUUID();
+    const intactApplied = await h.ops['config.bundle-apply'](
+      {
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: serverGen,
+        expectedRevisions: { 'provider/prov_bound': null, 'gateway/default': null },
+        manifest: intactBundle.manifest,
+        files: intactBundle.files,
+        bindings: {
+          credentials: { 'provider:prov_bound.credentialSource:secretRef': activeVaultRef },
+          principals: {},
+          resources: {},
+        },
+        dryRun: false,
+        reason: 'Apply intact Provider + Gateway pair',
+        requestId: bundleReqId,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(intactApplied.results).toHaveLength(2);
+    const provRevId = intactApplied.results.find((r) => r.key.kind === 'provider')!.revisionId!;
+    const gwRevId = intactApplied.results.find((r) => r.key.kind === 'gateway')!.revisionId!;
+
+    // 4. Replacing Provider binding with a missing Vault ref refuses BEFORE any write.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: provKey,
+          expectedRevisionId: provRevId,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            id: 'prov_bound',
+            kind: 'direct',
+            vendor: 'openai',
+            displayName: 'Bound Provider',
+            models: ['gpt-5'],
+            credentialSource: {
+              kind: 'vault-key',
+              secretRef: `vault://${allocateEntityId('vault')}`,
+            },
+          }),
+          remove: false,
+          reason: 'Replace with absent vault ref',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // 5. Removing Provider IS permitted per S2 §4.8, leaving Gateway's route as a retained unavailable reference.
+    const removedProv = await h.ops['config.apply'](
+      {
+        key: provKey,
+        expectedRevisionId: provRevId,
+        text: null,
+        remove: true,
+        reason: 'Remove bound provider',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(removedProv.removed).toBe(true);
+
+    // 6. Editing Gateway while keeping the retained unavailable reference unchanged STILL succeeds,
+    // whereas introducing a NEW unresolved route refuses before any write!
+    const gwKeptRetained = await h.ops['config.apply'](
+      {
+        key: gwKey,
+        expectedRevisionId: gwRevId,
+        text: gwDocTo('prov_bound', 'gpt-5'),
+        remove: false,
+        reason: 'Keep retained broken route after removal',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(gwKeptRetained.replayed).toBe(false);
+
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: gwKey,
+          expectedRevisionId: gwKeptRetained.revisionId,
+          text: gwDocTo('prov_bound', 'gpt-5', {
+            id: 'r2',
+            providerId: 'prov_new_missing',
+            model: 'gpt-6',
+          }),
+          remove: false,
+          reason: 'Add new unresolved route',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+  });
+
+  it('refuses replay live and post-7d-pruned when only decision rollbackSourceRevisionId is tampered, and replays JSONC comments-only retries (54147d2c Findings 3 & 4)', async () => {
+    const h = createOrderedPubHarness('server');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+    const agentKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_sem',
+    };
+
+    const r1ReqId = randomUUID();
+    const r1Text = sampleAgentText('agent_sem', 'Canonical One');
+    const r1 = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: null,
+        text: r1Text,
+        remove: false,
+        reason: 'Publish canonical v1',
+        requestId: r1ReqId,
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+
+    // Finding 4: JSONC comments-only & formatting-only retry with same requestId REPLAYS (not conflicts!).
+    const commentedRetryText = `// JSONC retry comment\n  ${r1Text.replace(/\n/g, '\n  ')} /* trailing */\n`;
+    const r1CommentReplay = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: null,
+        text: commentedRetryText,
+        remove: false,
+        reason: 'Publish canonical v1',
+        requestId: r1ReqId,
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(r1CommentReplay.replayed).toBe(true);
+    expect(r1CommentReplay.revisionId).toBe(r1.revisionId);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(1);
+
+    // Genuinely different semantic content with same requestId STILL refuses idempotency_key_conflict.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: agentKey,
+          expectedRevisionId: null,
+          text: sampleAgentText('agent_sem', 'Different Name'),
+          remove: false,
+          reason: 'Publish canonical v1',
+          requestId: r1ReqId,
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // Publish R2, then rollback R3 -> R1.
+    const r2 = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: r1.revisionId,
+        text: sampleAgentText('agent_sem', 'Canonical Two'),
+        remove: false,
+        reason: 'Publish v2',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    const r3ReqId = randomUUID();
+    const r3Input = {
+      key: agentKey,
+      expectedRevisionId: r2.revisionId,
+      text: r1Text,
+      remove: false,
+      reason: 'Rollback to v1',
+      requestId: r3ReqId,
+      targetGeneration: serverGen,
+      rollbackSourceRevisionId: r1.revisionId,
+    };
+    const r3 = await h.ops['config.apply'](r3Input, h.makeContext({ kind: 'server' }));
+
+    // Finding 3: Mutate ONLY resource_summary_json.rollbackSourceRevisionId while keeping ALL IDs
+    // (decision_id, audit_event_id, revision_id) intact -> replay MUST refuse BOTH live AND pruned!
+    const runRawCoreArrange = (fn: (db: Database.Database) => void): void => {
+      const arrangeDb = new Database(coreDbPath(h.dataRoot), { fileMustExist: true });
+      try {
+        fn(arrangeDb);
+      } finally {
+        arrangeDb.close();
+      }
+    };
+    runRawCoreArrange((db) => {
+      const row = db
+        .prepare(`SELECT resource_summary_json FROM permission_decisions WHERE decision_id = ?`)
+        .get(r3.decisionId) as { resource_summary_json: string };
+      const parsed = JSON.parse(row.resource_summary_json) as Record<string, unknown>;
+      parsed.rollbackSourceRevisionId = r2.revisionId;
+      db.prepare(
+        `UPDATE permission_decisions SET resource_summary_json = ? WHERE decision_id = ?`
+      ).run(JSON.stringify(parsed), r3.decisionId);
+    });
+
+    // Live receipt replay fails closed with recovery_required!
+    await expect(
+      h.ops['config.apply'](r3Input, h.makeContext({ kind: 'server' }))
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+
+    // Genuine day-7+ pruned replay ALSO fails closed with recovery_required!
+    runRawCoreArrange((db) => {
+      const triggerRow = db
+        .prepare(
+          `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
+        )
+        .get() as { sql: string } | undefined;
+      if (triggerRow) db.exec(`DROP TRIGGER config_revisions_no_update`);
+      try {
+        db.prepare(
+          `UPDATE config_revisions SET published_at = '2019-12-25T00:00:00.000Z' WHERE revision_id = ?`
+        ).run(r3.revisionId);
+      } finally {
+        if (triggerRow) db.exec(triggerRow.sql);
+      }
+      db.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(r3ReqId);
+    });
+    await expect(
+      h.ops['config.apply'](r3Input, h.makeContext({ kind: 'server' }))
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+  });
+
+  it('proves true mid-write member-2 rollback, lost-ack replay recovery, and bundle R1 replay after R2 + 7-day pruning (54147d2c Finding 5)', async () => {
+    const h = createOrderedPubHarness('server');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+
+    // 1. True mid-write rollback: install SQLite trigger that aborts member #2's INSERT INTO
+    // config_revisions AFTER member #1 (gateway/default) has ALREADY inserted its revision, head,
+    // body, decision, and audit inside the transaction!
+    const runRawCoreArrange = (fn: (db: Database.Database) => void): void => {
+      const arrangeDb = new Database(coreDbPath(h.dataRoot), { fileMustExist: true });
+      try {
+        fn(arrangeDb);
+      } finally {
+        arrangeDb.close();
+      }
+    };
+    runRawCoreArrange((db) => {
+      db.exec(`
+        CREATE TRIGGER test_fail_member2_after_member1
+        BEFORE INSERT ON config_revisions
+        WHEN NEW.kind = 'agent' AND NEW.instance_id = 'agent_bundle_boom'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated mid-write member 2 failure after member 1 inserted');
+        END;
+      `);
+    });
+
+    const boomBundle = buildBundle('server', [
+      {
+        kind: 'gateway',
+        instanceId: 'default',
+        documentVersion: 1,
+        text: JSON.stringify(
+          {
+            schemaVersion: 1,
+            requiredFeatures: ['gateway.routing.v1'],
+            enabled: true,
+            logicalModels: [],
+          },
+          null,
+          2
+        ),
+      },
+      {
+        kind: 'agent',
+        instanceId: 'agent_bundle_boom',
+        text: sampleAgentText('agent_bundle_boom', 'Boom Agent'),
+      },
+    ]);
+    const boomReqId = randomUUID();
+    await expect(
+      h.ops['config.bundle-apply'](
+        {
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: serverGen,
+          expectedRevisions: { 'gateway/default': null, 'agent/agent_bundle_boom': null },
+          manifest: boomBundle.manifest,
+          files: boomBundle.files,
+          bindings: { credentials: {}, principals: {}, resources: {} },
+          dryRun: false,
+          reason: 'Fail mid-write on member 2',
+          requestId: boomReqId,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toThrow();
+
+    // ZERO rows or heads survive from member #1!
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_heads`).all()).toEqual([]);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toEqual([]);
+    expect(
+      h.fixture.core.prepare(`SELECT 1 FROM audit_events WHERE request_id = ?`).all(boomReqId)
+    ).toEqual([]);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
+        .all(boomReqId)
+    ).toEqual([]);
+
+    runRawCoreArrange((db) => {
+      db.exec(`DROP TRIGGER test_fail_member2_after_member1;`);
+    });
+
+    // 2. Lost-ack (lost reply) recovery: Storage Worker commits R1 (with receipt) while Main never
+    // receives the reply (so runtimeConfig is still empty); client retries exact requestId -> gets
+    // exact committed R1 with replayed=true, zero duplicate rows, and reconciles runtimeConfig!
+    const lostAckReqId = randomUUID();
+    const lostAckKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_lost_ack',
+    };
+    const lostAckText = sampleAgentText('agent_lost_ack', 'Lost Ack Agent');
+    const directCommitted = await getCoreStorageClient(h.dataRoot).write(
+      coreTarget(h.dataRoot),
+      configStorageOperations.ops.applyTextCore,
+      {
+        actor: {
+          kind: 'session',
+          userId: h.userId,
+          sessionId: h.actor.kind === 'session' ? h.actor.sessionId : '',
+          adminTokenId: h.adminTokenId,
+        },
+        actorRef: { kind: 'user', id: h.userId },
+        caller: { kind: 'user', userId: h.userId, isDeploymentAdministrator: true },
+        serverMode: true,
+        requestId: lostAckReqId,
+        key: lostAckKey,
+        expectedRevisionId: null,
+        text: lostAckText,
+        remove: false,
+        reason: 'Commit before lost reply',
+        targetGeneration: serverGen,
+      }
+    );
+    expect(directCommitted.replayed).toBe(false);
+    // Main runtimeConfig does NOT have agent_lost_ack yet (reply was lost before Main applied it).
+    expect(
+      h.runtimeConfig.current().agentManifests.find((a) => a.id === 'agent_lost_ack')
+    ).toBeUndefined();
+
+    const recovered = await h.ops['config.apply'](
+      {
+        key: lostAckKey,
+        expectedRevisionId: null,
+        text: lostAckText,
+        remove: false,
+        reason: 'Commit before lost reply',
+        requestId: lostAckReqId,
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(recovered.replayed).toBe(true);
+    expect(recovered.revisionId).toBe(directCommitted.value.revision.revisionId);
+    expect(recovered.decisionId).toBe(directCommitted.value.revision.decisionId);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(1);
+    expect(
+      h.runtimeConfig.current().agentManifests.find((a) => a.id === 'agent_lost_ack')?.displayName
+    ).toBe('Lost Ack Agent');
+
+    // 3. Bundle R1 replay AFTER later R2 committed AND AFTER genuine 7-day pruning keeps live
+    // runtimeConfig at R2 (channels: 'off', defaultAgentId: 'agent-b2')!
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const wsBundle1 = buildBundle('workspace', [
+      {
+        kind: 'workspace.settings',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-b1' }, null, 2),
+      },
+      {
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+        text: JSON.stringify({ schemaVersion: 2, sources: [] }, null, 2),
+      },
+    ]);
+    const b1ReqId = randomUUID();
+    const b1Input = {
+      scopeKind: 'workspace' as const,
+      ownerId: h.workspaceId,
+      targetGeneration: wsGen,
+      expectedRevisions: {
+        'workspace.settings/default': null,
+        'workspace.data-sources/default': null,
+      },
+      manifest: wsBundle1.manifest,
+      files: wsBundle1.files,
+      bindings: { credentials: {}, principals: {}, resources: {} },
+      dryRun: false,
+      reason: 'Apply Workspace Bundle B1',
+      requestId: b1ReqId,
+    };
+    const b1 = await h.ops['config.bundle-apply'](
+      b1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    const b1SettingsRev = b1.results.find((r) => r.key.kind === 'workspace.settings')!.revisionId!;
+
+    // Commit newer R2 updating workspace.settings to agent-b2 with channels: 'off'.
+    await h.ops['config.apply'](
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: h.workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+        expectedRevisionId: b1SettingsRev,
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-b2', channels: 'off' }),
+        remove: false,
+        reason: 'Advance workspace settings to R2',
+        requestId: randomUUID(),
+        targetGeneration: wsGen,
+      },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+
+    // Replay B1 while live receipt exists: returns B1 IDs, zero new rows, runtimeConfig stays at R2!
+    const b1ReplayLive = await h.ops['config.bundle-apply'](
+      b1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(b1ReplayLive.results.map((r) => r.revisionId)).toEqual(
+      b1.results.map((r) => r.revisionId)
+    );
+    expect(
+      h.runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === h.workspaceId)
+        ?.config.workspace
+    ).toMatchObject({ defaultAgentId: 'agent-b2', channels: 'off' });
+
+    // Age B1 published_at > 7 days and prune receipt: replay STILL returns B1 IDs and keeps R2 live!
+    const wsDbPath = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const arrangeWsDb = new Database(wsDbPath, { fileMustExist: true });
+    try {
+      const triggerRow = arrangeWsDb
+        .prepare(
+          `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
+        )
+        .get() as { sql: string } | undefined;
+      if (triggerRow) arrangeWsDb.exec(`DROP TRIGGER config_revisions_no_update`);
+      try {
+        arrangeWsDb
+          .prepare(
+            `UPDATE config_revisions SET published_at = '2019-12-25T00:00:00.000Z' WHERE revision_id IN (?, ?)`
+          )
+          .run(b1.results[0]!.revisionId, b1.results[1]!.revisionId);
+      } finally {
+        if (triggerRow) arrangeWsDb.exec(triggerRow.sql);
+      }
+      arrangeWsDb.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(b1ReqId);
+    } finally {
+      arrangeWsDb.close();
+    }
+
+    const b1ReplayPruned = await h.ops['config.bundle-apply'](
+      b1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(b1ReplayPruned.results.map((r) => r.revisionId)).toEqual(
+      b1.results.map((r) => r.revisionId)
+    );
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(3);
+    expect(
+      h.runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === h.workspaceId)
+        ?.config.workspace
+    ).toMatchObject({ defaultAgentId: 'agent-b2', channels: 'off' });
   });
 });
