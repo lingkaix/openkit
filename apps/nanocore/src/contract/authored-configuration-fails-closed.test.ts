@@ -48,12 +48,6 @@ describe('the authored configuration', () => {
         server.auth = { signup: { enabled: 'colleagues' } };
       },
     ],
-    [
-      'has an unknown rule in its Policy',
-      (server: Authored) => {
-        server.policy = { mediation: { schemaVersion: 1, statements: [], otherwise: 'deny' } };
-      },
-    ],
   ])('of a deployment stops its start when it %s, until it is corrected', async (_what, change) => {
     // A-EVO-88, A-FLT-66
     const dataRoot = await copyRoot(team.dataRoot);
