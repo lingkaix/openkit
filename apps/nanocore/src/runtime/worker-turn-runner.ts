@@ -140,6 +140,7 @@ import {
   evaluateCreatorSharingEnvelope,
   evaluateSandboxSharingAdmission,
   evaluateSharedSandboxCallParity,
+  type IncarnationExposure,
   isRestrictedPlacement,
   type OpenSharingWorkerContext,
   type SandboxStaticManifest,
@@ -620,6 +621,7 @@ interface LiveSharedSandbox {
   readonly sandboxCompatibilityKey: string;
   readonly maxActiveTurns: number;
   readonly staticManifest: SandboxStaticManifest;
+  readonly initialExposure: IncarnationExposure | undefined;
   readonly creatorIdentity: {
     readonly backendSessionId: string;
     readonly packageSnapshotId: string;
@@ -629,6 +631,8 @@ interface LiveSharedSandbox {
   readonly knownParticipants: Map<string, OpenSharingWorkerContext>;
   /** Participants whose stored row is currently open (claimed or closing), keyed by participantId. */
   readonly storedOpenParticipants: Map<string, OpenSharingWorkerContext>;
+  /** Count of participants disposed on this Sandbox incarnation; exposure parity holds until Sandbox end. */
+  disposedParticipantCount: number;
   /** Participant IDs whose `join-participant` write is currently in flight on SQLite. */
   readonly joiningParticipantIds: Set<string>;
   /** In-flight join-attempt promises awaited before whole-Sandbox `begin-stop`. */
@@ -2017,11 +2021,13 @@ export function createWorkerTurnRunner(deps: {
       };
     }
     // Zero-cost fast path ONLY for an unfenced, non-draining Sandbox with at most one non-disposed
-    // participant and no join currently in flight. An unproved/closing neighbour remains in
-    // `storedOpenParticipants`, so a lone surviving Worker never bypasses comparison.
+    // participant, zero disposed participants, and no join currently in flight. An unproved/closing
+    // neighbour remains in `storedOpenParticipants`, and any disposed participant keeps
+    // `disposedParticipantCount > 0`, so a lone surviving Worker never bypasses comparison.
     if (
       !live.draining &&
       live.storedOpenParticipants.size <= 1 &&
+      live.disposedParticipantCount === 0 &&
       live.joiningParticipantIds.size === 0
     ) {
       return { allowed: true };
@@ -2041,6 +2047,7 @@ export function createWorkerTurnRunner(deps: {
     const decision = await evaluateSharedSandboxCallParity({
       owner: { dataRoot, runtimeConfig },
       sandboxRuntimeId: live.sandboxRuntimeId,
+      initialExposure: live.initialExposure,
       storedState: stored,
       openWorkers,
     });
@@ -4269,6 +4276,7 @@ export function createWorkerTurnRunner(deps: {
           // Only remove from storedOpenParticipants / knownParticipants once DB disposal succeeded.
           target.storedOpenParticipants.delete(rejectedParticipantId);
           target.knownParticipants.delete(rejectedParticipantId);
+          target.disposedParticipantCount += 1;
         } catch (error) {
           // If the last sibling ended concurrently, escalate to whole-Sandbox stop AFTER removing
           // `closeWork` from `closingPromises` (avoids awaiting ourselves). Otherwise keep this
@@ -4694,6 +4702,7 @@ export function createWorkerTurnRunner(deps: {
               const parity = await evaluateSharedSandboxCallParity({
                 owner: { dataRoot, runtimeConfig },
                 sandboxRuntimeId: candidate.sandboxRuntimeId,
+                initialExposure: candidate.initialExposure,
                 storedState: storedFence,
                 openWorkers: workersForStoredOpenParticipants(
                   candidate,
@@ -5105,10 +5114,12 @@ export function createWorkerTurnRunner(deps: {
         sandboxCompatibilityKey: creatorCompatibilityKey,
         maxActiveTurns: effectiveMaxActiveTurns,
         staticManifest: creatorManifest,
+        initialExposure: creatorSharing?.initialExposure,
         creatorIdentity: identity,
         creatorAttemptId: attemptId,
         knownParticipants: new Map(),
         storedOpenParticipants: new Map(),
+        disposedParticipantCount: 0,
         joiningParticipantIds: new Set(),
         joiningPromises: new Set(),
         activeTurnIds: new Set([turnId]),
@@ -5942,6 +5953,7 @@ export function createWorkerTurnRunner(deps: {
         }
         if (
           liveSandbox.storedOpenParticipants.size > 1 ||
+          liveSandbox.disposedParticipantCount > 0 ||
           liveSandbox.fenced ||
           liveSandbox.draining
         ) {
@@ -6511,6 +6523,7 @@ export function createWorkerTurnRunner(deps: {
             // Only remove from live open-participant tracking once DB disposal committed!
             liveSandbox.storedOpenParticipants.delete(participantId);
             liveSandbox.knownParticipants.delete(participantId);
+            liveSandbox.disposedParticipantCount += 1;
             if (backendSessionState !== 'none') {
               await advanceBackendSessionToCleaned(attemptId, backendSessionState);
               backendSessionState = 'cleaned';

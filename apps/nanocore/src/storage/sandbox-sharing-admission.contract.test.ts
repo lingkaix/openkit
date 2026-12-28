@@ -1820,9 +1820,17 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
 
     // Disposed participant's Thread audience (`disposedAudiences`) still applies: when the ended
     // Worker's Thread is visible to the joiner it admits; when that Thread is unreadable it refuses.
+    const { sharingGroup, exposureDigest, exposureVersion } = (await evaluateCreatorSharingEnvelope(
+      {
+        owner,
+        creator: residentA,
+      }
+    ))!;
+    const envelope = { sharingGroup, exposureDigest, exposureVersion };
+    const openA = { ...f.makeOpenSandbox(residentA).participants[0]!, ...envelope };
     const withDisposed = f.makeOpenSandbox(residentA, {
       participants: [
-        ...f.makeOpenSandbox(residentA).participants,
+        openA,
         {
           participantId: 'sp_disposed_1',
           state: 'disposed',
@@ -1834,9 +1842,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
           launchId: allocateEntityId('launch'),
           agentId: 'agent-a',
           principalId: f.userId,
-          sharingGroup: SHARING_GROUP_TOKEN,
-          exposureDigest: EXPOSURE_DIGEST,
-          exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+          ...envelope,
           workSlotRef: 'slot_disposed',
           harnessInstanceId: 'h_disposed',
           harnessHandleId: 'hnd_disposed',
@@ -1857,7 +1863,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
 
     const withMissingDisposedThread = f.makeOpenSandbox(residentA, {
       participants: [
-        ...f.makeOpenSandbox(residentA).participants,
+        openA,
         {
           participantId: 'sp_disposed_missing_thread',
           state: 'disposed',
@@ -1869,9 +1875,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
           launchId: allocateEntityId('launch'),
           agentId: 'agent-a',
           principalId: f.userId,
-          sharingGroup: SHARING_GROUP_TOKEN,
-          exposureDigest: EXPOSURE_DIGEST,
-          exposureVersion: SHARED_SANDBOX_EXPOSURE_VERSION,
+          ...envelope,
           workSlotRef: 'slot_disposed_missing',
           harnessInstanceId: 'h_disposed_missing',
           harnessHandleId: 'hnd_disposed_missing',
