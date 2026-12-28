@@ -152,13 +152,6 @@ export async function previewMcpDiscovery(
         if (!entry || entry.availability === 'removed' || !version) {
           throw new OperationError('not_found', 'MCP preview configuration is unavailable.', 404);
         }
-        if (version.declaration.kind !== 'http') {
-          throw new OperationError(
-            'forbidden',
-            'Retained stdio is inactive. Create a new HTTP entry.',
-            403
-          );
-        }
         return { catalog, version };
       });
 

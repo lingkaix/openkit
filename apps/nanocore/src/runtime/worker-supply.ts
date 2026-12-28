@@ -1,9 +1,13 @@
 import type { AgentEnvironmentPackage, WorkerCredentialFileBinding } from '@openkit/config-schema';
+import {
+  isGeneralConnectorConnection,
+  isGeneralConnectorDeclaration,
+} from '@openkit/config-schema/action-declaration';
 import type { PolicyDecision } from '@openkit/policy-kernel';
 import { responsibleUserIdForActor, type Turn } from '@openkit/protocol';
 import type { ResolvedAgentSetup } from '../agents/setup-resolver.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { readToolServersOffMain } from '../catalog/supply-storage.js';
+import { readServerCatalogOffMain, readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import {
@@ -44,11 +48,48 @@ export interface WorkerSupply {
   readonly environment: ImageEnvironment;
   readonly skills: WorkerSkills;
   readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
+  /** Exact Server connector bindings enabled for Workers in this Workspace (`Design §11`). */
+  readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
   readonly secrets: WorkerSecretSupply;
   /** The secret files that the Host prepares when it makes the Sandbox. */
   readonly secretFiles: readonly WorkerCredentialFileBinding[];
   readonly policy: WorkerSandboxPolicy;
   readonly observability: AgentEnvironmentPackage['observability'];
+}
+
+/**
+ * Resolves the exact Server general connector pins authorized for Workers in `workspaceId`
+ * at Turn start (`Design §11`). Never widens to people-only connectors or unconfirmed entries.
+ */
+export async function readWorkerConnectorSupply(
+  dataRoot: string,
+  workspaceId: string,
+  signal?: AbortSignal
+): Promise<NonNullable<AgentEnvironmentPackage['supply']['connectors']>> {
+  const catalog = await readServerCatalogOffMain(dataRoot, CORE_CALLER, signal, {
+    confirmedTargetKinds: ['connector'],
+  });
+  const entries = catalog.connectors?.entries ?? [];
+  const versions = catalog.connectors?.versions ?? [];
+  const pins: NonNullable<AgentEnvironmentPackage['supply']['connectors']> = [];
+  for (const entry of entries) {
+    const binding = entry.binding;
+    if (!binding?.enabled || !entry.currentDigest) continue;
+    if (!isGeneralConnectorConnection(binding.connection)) continue;
+    if (!binding.connection.audiences.workers) continue;
+    if (!binding.connection.workspaceIds.includes(workspaceId)) continue;
+    const versionRecord = versions.find(
+      (version) => version.entryId === entry.id && version.digest === entry.currentDigest
+    );
+    if (!versionRecord || !isGeneralConnectorDeclaration(versionRecord.declaration)) continue;
+    pins.push({
+      scope: 'server',
+      entryId: entry.id,
+      version: entry.currentDigest,
+      bindingRevision: binding.revision,
+    });
+  }
+  return pins;
 }
 
 /**
@@ -158,6 +199,7 @@ export async function readWorkerSupply(
 
   const selected = (manifest.mcp ?? []).map(({ id }) => id);
   const teamServers = await readTeamToolSupply(dataRoot, workspaceId, selected, signal);
+  const connectors = await readWorkerConnectorSupply(dataRoot, workspaceId, signal);
   const config = owner.runtimeConfig.current();
   const policy = workerSandboxPolicy(
     manifest,
@@ -190,6 +232,7 @@ export async function readWorkerSupply(
     environment,
     policy,
     teamServers,
+    ...(connectors.length > 0 ? { connectors } : {}),
     skills: await readWorkerSkills(
       dataRoot,
       { workspaceId, launchId, skillSelections: turn.skillSelections },

@@ -39,6 +39,7 @@ import {
 import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.js';
 import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { compiledPolicyDigest } from './compiled-policy.js';
 import {
   isPolicyRestriction,
   isServerUserProhibitionStatement,
@@ -272,8 +273,8 @@ export async function preparePolicyConfiguration(input: {
   const config = OpenKitConfigSchema.parse(raw);
   const currentDocument = validatePolicyDocument(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT);
   if (
-    policyDigest(currentDocument) !==
-    policyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
+    compiledPolicyDigest(currentDocument) !==
+    compiledPolicyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
   )
     throw new RuntimeConfigFileServiceError(
       'policy_reload_required',

@@ -772,13 +772,14 @@ export function forgetCopiedHolders(copy: { exec(sql: string): unknown }) {
 /** Owner databases have different columns. Copy their complete rows, including additive fields. */
 export function writeRestoredVaultRow(
   tx: StorageWriteTx,
-  table: 'vault_references' | 'vault_grants' | 'vault_use_records',
+  table: 'vault_references' | 'vault_grants' | 'vault_use_records' | 'vault_shares',
   row: Record<string, unknown>
 ) {
   const [insert, key] = {
     vault_references: ['INSERT INTO vault_references', 'reference_id'],
     vault_grants: ['INSERT INTO vault_grants', 'grant_id'],
     vault_use_records: ['INSERT INTO vault_use_records', 'use_id'],
+    vault_shares: ['INSERT INTO vault_shares', 'share_id'],
   }[table];
   const columns = Object.keys(row);
   if (columns.some((column) => !/^[a-z][a-z0-9_]*$/.test(column)))
@@ -795,6 +796,14 @@ export function endRestoredGrants(tx: StorageWriteTx, restoreId: string, now: st
   tx.run(
     `UPDATE vault_grants SET status='revoked', ended_reason='restore',
     ended_at=?, ended_by_json=? WHERE status='active' AND ended_at IS NULL`,
+    now,
+    JSON.stringify({ kind: 'system', id: restoreId, responsibleUserId: null })
+  );
+}
+
+export function endRestoredShares(tx: StorageWriteTx, restoreId: string, now: string) {
+  tx.run(
+    `UPDATE vault_shares SET ended_reason='restore', ended_at=?, ended_by_json=? WHERE ended_at IS NULL`,
     now,
     JSON.stringify({ kind: 'system', id: restoreId, responsibleUserId: null })
   );

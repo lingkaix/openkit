@@ -194,6 +194,7 @@ const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
 
 /** Reads that show Actions. Only who may call an Action now learns that it exists. */
 const SHOWS_ACTIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'action.connector-check',
   'action.search',
   'action.describe',
 ]);
@@ -1212,14 +1213,17 @@ async function permitWorkspace(
     !(await permits(policyOperation === 'action.execute' ? 'workspace.write' : 'workspace.read'))
   )
     return null;
-  // Shipped default Policy (ENG-POLICY-DEFAULTS-1226, A-POL-102): external MCP writes require
-  // per-call human confirmation by default even when no authored require_approval statement applies.
-  const externalMcpWrite =
+  // Shipped default Policy (ENG-POLICY-DEFAULTS-1226, A-POL-102): external MCP and general
+  // connector writes require per-call human confirmation by default unless M2's scoped Policy
+  // statement explicitly waives confirmation.
+  const actionOrigin =
+    typeof input?.key === 'object' && input.key !== null
+      ? (input.key as { readonly origin?: unknown }).origin
+      : undefined;
+  const externalActionWrite =
     policyOperation === 'action.execute' &&
-    typeof input?.key === 'object' &&
-    input.key !== null &&
-    (input.key as { readonly origin?: unknown }).origin === 'mcp';
-  return conditions.length === 0 && !externalMcpWrite
+    (actionOrigin === 'mcp' || actionOrigin === 'connector');
+  return conditions.length === 0 && !externalActionWrite
     ? permission
     : {
         ...permission,

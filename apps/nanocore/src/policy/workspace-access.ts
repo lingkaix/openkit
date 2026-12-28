@@ -10,7 +10,11 @@ import {
 import {
   type AccessRequest,
   evaluateAccess,
+  type PolicyAssignment,
+  type PolicyAssociation,
   type PolicyDecision,
+  type PolicyElement,
+  type PolicyProhibition,
   type PolicyState,
 } from '@openkit/policy-kernel';
 import {
@@ -500,6 +504,30 @@ function requiredClasses(
   };
 }
 
+/** Input for evaluating an Action (read/write/discover) through the NGAC Policy Kernel. */
+export interface ActionPolicyKernelFacts {
+  readonly workspaceId: string;
+  readonly userId: string;
+  /** Mapped execution process ID when called by a Worker or scheduled run. */
+  readonly processId?: string | undefined;
+  readonly operation: 'action.discover' | 'action.read' | 'action.execute';
+  readonly origin: 'light-app' | 'mcp' | 'connector';
+  readonly connectionId: string;
+  readonly actionId: string;
+  readonly actionVersion: string;
+  readonly effect: 'read' | 'write';
+  /** Primary ordinary baseline Kernel decision (membership, Server Policy, credential, issuer chain). */
+  readonly ordinaryKernel: PolicyDecision;
+  /** Independent Worker grant check when executing as a Worker; omitted for direct human calls. */
+  readonly workerGrantAllowed?: boolean | undefined;
+  /** Admitted Server Policy document supplying matched conditions and exceptions. */
+  readonly policyDocument: PolicyDocumentV1;
+  /** Active human Action conditions (`prohibit` / `require_approval`) matching this call. */
+  readonly conditions: readonly z.infer<typeof PolicyPermissionV1Schema>[];
+  /** Active outside-write exception statements (`allow`) matching this exact call and current author. */
+  readonly writeExceptions: readonly z.infer<typeof PolicyPermissionV1Schema>[];
+}
+
 /** Evaluates the shared projection once; native callers retain admission and fact ownership. */
 export function evaluatePolicyKernel(
   input:
@@ -510,6 +538,7 @@ export function evaluatePolicyKernel(
       }
     | ProductPolicyInput
     | ThreadGraphFacts
+    | { readonly actionExecution: ActionPolicyKernelFacts }
     | {
         readonly binding: {
           readonly principal: ActorRef & { readonly kind: 'integration' };
@@ -650,6 +679,11 @@ export function evaluatePolicyKernel(
     }
   }
   let complete = !isDiagnostic;
+  if ('actionExecution' in input) {
+    if (!propagateKernelRules(input.actionExecution.ordinaryKernel, decision.effect, evaluated)) {
+      complete = false;
+    }
+  }
   if ('goal' in input) {
     if (!propagateKernelRules(input.goal.humanKernel, decision.effect, evaluated)) {
       complete = false;
@@ -747,6 +781,125 @@ function compilePolicyGraphInternal(
       ),
       ruleIndex,
     };
+  if ('actionExecution' in input) {
+    const facts = input.actionExecution;
+    const user = `user:${facts.userId}`;
+    const target = `object:action:${facts.workspaceId}:${facts.origin}:${facts.connectionId}:${facts.actionId}:${facts.actionVersion}`;
+    const subject = 'ua:action-subject';
+    const ordinaryGranted = 'ua:action-ordinary-granted';
+    const objects = 'oa:action-target';
+    const policyClass = 'pc:action-authority';
+    const accessRights: string[] = ['ar:ordinary'];
+    const elements: PolicyElement[] = [
+      { id: user, kind: 'user' },
+      { id: subject, kind: 'userAttribute' },
+      { id: ordinaryGranted, kind: 'userAttribute' },
+      { id: target, kind: 'object' },
+      { id: objects, kind: 'objectAttribute' },
+      { id: policyClass, kind: 'policyClass' },
+    ];
+    const assignments: PolicyAssignment[] = [
+      { child: user, parent: subject },
+      { child: subject, parent: policyClass },
+      { child: ordinaryGranted, parent: policyClass },
+      ...(facts.ordinaryKernel.effect === 'allow'
+        ? [{ child: user, parent: ordinaryGranted }]
+        : []),
+      { child: target, parent: objects },
+      { child: objects, parent: policyClass },
+    ];
+    const associations: PolicyAssociation[] = [
+      {
+        id: 'assoc:action-ordinary-rights',
+        userAttribute: ordinaryGranted,
+        targetAttribute: objects,
+        accessRights: ['ar:ordinary'],
+      },
+    ];
+    if (facts.workerGrantAllowed !== undefined) {
+      accessRights.push('ar:worker-grant');
+      const workerGranted = 'ua:action-worker-granted';
+      elements.push({ id: workerGranted, kind: 'userAttribute' });
+      assignments.push(
+        { child: workerGranted, parent: policyClass },
+        ...(facts.workerGrantAllowed ? [{ child: user, parent: workerGranted }] : [])
+      );
+      associations.push({
+        id: 'assoc:action-worker-grant',
+        userAttribute: workerGranted,
+        targetAttribute: objects,
+        accessRights: ['ar:worker-grant'],
+      });
+    }
+    const approvalConditions = facts.conditions.filter((c) => c.effect === 'require_approval');
+    if (approvalConditions.length > 0) {
+      // Explicit require_approval conditions remain stronger than any outside-write exception.
+      accessRights.push('ar:no-approval-condition');
+    }
+    const requiresExternalWriteApprovalByDefault =
+      facts.operation === 'action.execute' &&
+      facts.effect === 'write' &&
+      facts.origin !== 'light-app';
+    if (requiresExternalWriteApprovalByDefault) {
+      const writeDefaultRight = 'ar:external-write-exception';
+      accessRights.push(writeDefaultRight);
+      for (const exception of facts.writeExceptions) {
+        const ua = `ua:action-write-exception:${exception.id}`;
+        elements.push({ id: ua, kind: 'userAttribute' });
+        assignments.push({ child: user, parent: ua }, { child: ua, parent: policyClass });
+        const assoc = {
+          id: `action-write-exception:${exception.id}`,
+          userAttribute: ua,
+          targetAttribute: objects,
+          accessRights: [writeDefaultRight],
+        };
+        associations.push(assoc);
+        ruleIndex.associations.set(assoc, [
+          {
+            document: 'server',
+            statement: exception,
+            sourceDocument: facts.policyDocument,
+          },
+        ]);
+      }
+    }
+    const prohibitions: PolicyProhibition[] = [];
+    for (const condition of facts.conditions) {
+      if (condition.effect !== 'prohibit') continue;
+      const prohibition = {
+        id: `action-prohibit:${condition.id}`,
+        kind: 'user' as const,
+        subject: user,
+        accessRights: ['ar:ordinary'],
+        range: { type: 'disjunctive' as const, include: [objects] },
+      };
+      prohibitions.push(prohibition);
+      ruleIndex.prohibitions.set(prohibition, [
+        {
+          document: 'server',
+          statement: condition,
+          sourceDocument: facts.policyDocument,
+        },
+      ]);
+    }
+    return {
+      policy: {
+        elements,
+        assignments,
+        associations,
+        operations: [{ id: facts.operation, accessRights }],
+        ...(facts.processId ? { processUsers: [{ process: facts.processId, user }] } : {}),
+        ...(prohibitions.length > 0 ? { prohibitions } : {}),
+      },
+      request: {
+        user,
+        ...(facts.processId ? { process: facts.processId } : {}),
+        operation: facts.operation,
+        target,
+      },
+      ruleIndex,
+    };
+  }
   if ('thread' in input) {
     const facts = input.thread;
 
@@ -1529,7 +1682,7 @@ function compilePolicyGraphInternal(
     attributes.add(id);
     policy.elements = [...policy.elements, { id, kind: 'objectAttribute' }];
     let parent: z.infer<typeof PolicyResourceV1Schema> | null;
-    if (resource.kind === 'mcp-tool') {
+    if (resource.kind === 'mcp-tool' || resource.kind === 'external-action') {
       parent = {
         kind: 'container',
         container: {

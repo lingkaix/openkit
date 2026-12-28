@@ -57,6 +57,17 @@ export type OperationInvocationContext = OperationRequestFacts &
         /** Set by Core alone, for a call that a person approved and whose Turn can be over. */
         readonly turnMayBeOver?: boolean;
         readonly requestId: string;
+        /** Exact connector version/binding pins frozen in the Worker's accepted Turn package (`Design §11`). */
+        readonly workerConnectorPins?:
+          | readonly {
+              readonly scope:
+                | { readonly kind: 'server' }
+                | { readonly kind: 'workspace'; readonly workspaceId: string };
+              readonly entryId: string;
+              readonly version: string;
+              readonly bindingRevision: number;
+            }[]
+          | undefined;
         readonly bindings: Readonly<
           Partial<Record<'workspaceId' | 'threadId' | 'turnId' | 'requestId', string>>
         >;

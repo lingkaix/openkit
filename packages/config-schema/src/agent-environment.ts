@@ -1019,10 +1019,10 @@ export const WorkerSandboxNetworkGrantSchema = z
         path: ['host'],
       });
     }
-    if (isPrivateWorkerSandboxNetworkHost(value.host)) {
+    if (isNonPublicWorkerSandboxNetworkHost(value.host)) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Worker sandbox network grants cannot target private network hosts.',
+        message: 'Worker sandbox network grants cannot target private or non-public network hosts.',
         path: ['host'],
       });
     }
@@ -1994,47 +1994,6 @@ export function isNonPublicWorkerSandboxNetworkHost(host: string): boolean {
     }
   }
   return false;
-}
-
-/**
- * Retained stored-file check for `WorkerSandboxNetworkGrantSchema` (DA-1).
- *
- * Keeps previously readable authored files parseable so existing Agents and Workspaces stay
- * listed; stricter non-public host enforcement runs at write time, Turn admission, and Host render.
- */
-function isPrivateWorkerSandboxNetworkHost(host: string): boolean {
-  const lower = host.trim().toLowerCase();
-  const normalized = lower.startsWith('[') && lower.endsWith(']') ? lower.slice(1, -1) : lower;
-
-  if (normalized === 'localhost' || normalized.endsWith('.localhost')) {
-    return true;
-  }
-
-  if (
-    normalized.includes(':') &&
-    (normalized === '::1' ||
-      normalized.startsWith('fc') ||
-      normalized.startsWith('fd') ||
-      normalized.startsWith('fe80:'))
-  ) {
-    return true;
-  }
-
-  const octets = normalized.split('.').map((part) => Number(part));
-
-  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part))) {
-    return false;
-  }
-
-  const [first = 0, second = 0] = octets;
-
-  return (
-    first === 10 ||
-    first === 127 ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168) ||
-    (first === 169 && second === 254)
-  );
 }
 
 /**
