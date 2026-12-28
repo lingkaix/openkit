@@ -33,7 +33,6 @@ import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import { importWorkspaceSkill, readWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
@@ -2648,18 +2647,134 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(lstatSync(nestedDir).mode & 0o777).toBe(0o750);
   });
 
-  it('review2-n1-b3b95754f A1: loads restored config off-Main with MCP execution disabled, and fences scope with recovery_required when post-W1 reload fails', async () => {
-    const { dataRoot, seedUser } = createTestRoot();
+  it('disables restored Workspace MCP servers while preserving declarations and backup, requires explicit re-authorization per server, and fences scope with recovery_required when post-W1 reload fails', async () => {
+    const { dataRoot, seedUser } = createTestRoot({ currentRoot: true });
     const adminId = allocateEntityId('usr');
     seedUser(adminId, 'rev-b3b9-a1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
     const actor = seedRestoreActor(dataRoot, admin);
+    const adminCtx = makeAdmittedContext(adminId, true);
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
       requestId: randomUUID(),
       name: 'Restore Config Off-Main',
     });
+
+    const catalogOps = createCatalogOperationImplementations({
+      dataRoot,
+      runtimeConfig: {
+        current: () => ({ version: 1 }) as never,
+        reload: async () => ({
+          status: 'applied' as const,
+          runtimeConfig: {
+            currentVersion: 1,
+            loadedAt: '2026-01-01T00:00:00.000Z',
+            lastReload: null,
+            lastFailedReload: null,
+            pendingRestart: [],
+          },
+          plan: {
+            previousVersion: 1,
+            nextVersion: 1,
+            applied: [],
+            deferred: [],
+            requiresRestart: [],
+            rejected: [],
+            warnings: [],
+          },
+        }),
+        matchesWorkspaceMcpEntry: () => true,
+      },
+    });
+    const runCatalog = <T>(fn: () => Promise<T>) =>
+      withWorkerWorkspaceMembership(
+        { dataRoot },
+        { mode: 'workspace', workspaceId: ws.id, memberUserIds: [adminId] },
+        fn
+      );
+
+    // Seed two enabled Workspace MCP servers through the SQLite Supply owner before capture.
+    const echoCreated = await runCatalog(() =>
+      catalogOps['catalog.mcp-create'](
+        {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          id: 'mcp-echo',
+          displayName: 'Echo MCP',
+          allowedTools: ['echo'],
+          declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp' },
+        },
+        adminCtx
+      )
+    );
+    const betaCreated = await runCatalog(() =>
+      catalogOps['catalog.mcp-create'](
+        {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          expectedRevision: echoCreated.revision,
+          id: 'mcp-beta',
+          displayName: 'Beta MCP',
+          allowedTools: ['beta'],
+          declaration: { kind: 'http', endpoint: 'https://beta.example.test/mcp' },
+        },
+        adminCtx
+      )
+    );
+    const createdCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    const echoInitialBinding = createdCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
+    const betaInitialBinding = createdCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-beta')!;
+    const enabledEcho = await runCatalog(() =>
+      catalogOps['catalog.mcp-binding'](
+        {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          mcpId: 'mcp-echo',
+          expectedRevision: betaCreated.revision,
+          bindingRevision: echoInitialBinding.revision,
+          allowedTools: ['echo'],
+          enabled: true,
+          schemaPolicy: echoInitialBinding.schemaPolicy,
+          timeoutMs: echoInitialBinding.timeoutMs,
+        },
+        adminCtx
+      )
+    );
+    await runCatalog(() =>
+      catalogOps['catalog.mcp-binding'](
+        {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          mcpId: 'mcp-beta',
+          expectedRevision: enabledEcho.revision,
+          bindingRevision: betaInitialBinding.revision,
+          allowedTools: ['beta'],
+          enabled: true,
+          schemaPolicy: betaInitialBinding.schemaPolicy,
+          timeoutMs: betaInitialBinding.timeoutMs,
+        },
+        adminCtx
+      )
+    );
+    const preBackupCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    expect(
+      [...preBackupCatalog.mcp.bindings]
+        .sort((a, b) => a.entryId.localeCompare(b.entryId))
+        .map((b) => ({ id: b.entryId, enabled: b.enabled }))
+    ).toEqual([
+      { id: 'mcp-beta', enabled: true },
+      { id: 'mcp-echo', enabled: true },
+    ]);
+    const supplySignal = new AbortController().signal;
+    const preBackupSupplied = await readTeamToolSupply(
+      dataRoot,
+      ws.id,
+      ['mcp-echo', 'mcp-beta'],
+      supplySignal
+    );
+    expect(preBackupSupplied.map((entry) => entry.id)).toEqual(['mcp-echo', 'mcp-beta']);
 
     const bakId = allocateEntityId('wsbak');
     await captureWorkspaceBackupOffMain(dataRoot, {
@@ -2669,7 +2784,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       purpose: 'backup',
       requestId: randomUUID(),
     });
-    const configManager = createRuntimeConfigManager({ dataRoot });
+    const backupBundleDir = join(dataRoot, 'server', 'backups', 'workspaces', ws.id, bakId);
+    const backupManifestBefore = readFileSync(
+      join(backupBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE),
+      'utf8'
+    );
+    const backupSealBefore = readFileSync(
+      join(backupBundleDir, WORKSPACE_BACKUP_SEAL_FILE),
+      'utf8'
+    );
 
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
@@ -2690,9 +2813,63 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(restored.disposition).toBe('restored');
     expect(isScopeAdmitted(dataRoot, 'workspace', ws.id)).toBe(true);
 
-    // Worker package selection (readTeamToolSupply) MUST also refuse BOTH restored servers
-    // immediately after restore before explicit re-authorization (review2-n1-2625ed8bb A1).
-    const supplySignal = new AbortController().signal;
+    // (a) Restore switches every restored Workspace MCP server off while keeping its declaration,
+    // and leaves the captured backup bundle untouched.
+    expect(readFileSync(join(backupBundleDir, WORKSPACE_BACKUP_MANIFEST_FILE), 'utf8')).toBe(
+      backupManifestBefore
+    );
+    expect(readFileSync(join(backupBundleDir, WORKSPACE_BACKUP_SEAL_FILE), 'utf8')).toBe(
+      backupSealBefore
+    );
+    const backupVerifiedAfterRestore = await verifyWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bakId,
+    });
+    expect(backupVerifiedAfterRestore.disposition).toBe('verified');
+
+    const restoredCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    expect(
+      [...restoredCatalog.mcp.entries]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((entry) => ({
+          id: entry.id,
+          displayName: entry.displayName,
+        }))
+    ).toEqual([
+      { id: 'mcp-beta', displayName: 'Beta MCP' },
+      { id: 'mcp-echo', displayName: 'Echo MCP' },
+    ]);
+    expect(
+      [...restoredCatalog.mcp.versions]
+        .sort((a, b) => a.entryId.localeCompare(b.entryId))
+        .map((version) => ({
+          entryId: version.entryId,
+          declaration: version.declaration,
+        }))
+    ).toEqual([
+      {
+        entryId: 'mcp-beta',
+        declaration: { kind: 'http', endpoint: 'https://beta.example.test/mcp', headers: {} },
+      },
+      {
+        entryId: 'mcp-echo',
+        declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
+      },
+    ]);
+    expect(
+      [...restoredCatalog.mcp.bindings]
+        .sort((a, b) => a.entryId.localeCompare(b.entryId))
+        .map((binding) => ({
+          id: binding.entryId,
+          enabled: binding.enabled,
+        }))
+    ).toEqual([
+      { id: 'mcp-beta', enabled: false },
+      { id: 'mcp-echo', enabled: false },
+    ]);
+
+    // (b) Worker tool supply refuses each restored server until it is explicitly re-authorized.
     await expect(
       readTeamToolSupply(dataRoot, ws.id, ['mcp-echo'], supplySignal)
     ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
@@ -2700,31 +2877,37 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       readTeamToolSupply(dataRoot, ws.id, ['mcp-beta'], supplySignal)
     ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
 
-    // Re-authorizing ONLY mcp-echo through the Supply owner re-enables mcp-echo across BOTH
-    // RuntimeConfig AND Worker package selection while leaving mcp-beta refused.
-    const currentCatalog = readWorkspaceResourceCatalog(dataRoot, ws.id);
-    const echoBinding = currentCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
-    await withWorkerWorkspaceMembership(
-      { dataRoot },
-      { mode: 'workspace', workspaceId: ws.id, memberUserIds: [adminId] },
-      () =>
-        createCatalogOperationImplementations({ dataRoot, runtimeConfig: configManager })[
-          'catalog.mcp-binding'
-        ](
-          {
-            workspaceId: ws.id,
-            requestId: randomUUID(),
-            mcpId: 'mcp-echo',
-            expectedRevision: currentCatalog.revision,
-            bindingRevision: echoBinding.revision,
-            allowedTools: echoBinding.allowedTools,
-            enabled: true,
-            schemaPolicy: echoBinding.schemaPolicy,
-            timeoutMs: echoBinding.timeoutMs,
-          },
-          makeAdmittedContext(adminId, true)
-        )
+    // (c) Re-authorizing ONLY mcp-echo through catalog.mcp-binding enables ONLY mcp-echo
+    // while leaving mcp-beta disabled and refused.
+    const echoBinding = restoredCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
+    await runCatalog(() =>
+      catalogOps['catalog.mcp-binding'](
+        {
+          workspaceId: ws.id,
+          requestId: randomUUID(),
+          mcpId: 'mcp-echo',
+          expectedRevision: restoredCatalog.revision,
+          bindingRevision: echoBinding.revision,
+          allowedTools: echoBinding.allowedTools,
+          enabled: true,
+          schemaPolicy: echoBinding.schemaPolicy,
+          timeoutMs: echoBinding.timeoutMs,
+        },
+        adminCtx
+      )
     );
+    const afterReauthCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
+    expect(
+      [...afterReauthCatalog.mcp.bindings]
+        .sort((a, b) => a.entryId.localeCompare(b.entryId))
+        .map((binding) => ({
+          id: binding.entryId,
+          enabled: binding.enabled,
+        }))
+    ).toEqual([
+      { id: 'mcp-beta', enabled: false },
+      { id: 'mcp-echo', enabled: true },
+    ]);
     const suppliedEcho = await readTeamToolSupply(dataRoot, ws.id, ['mcp-echo'], supplySignal);
     expect(suppliedEcho.map((entry) => entry.id)).toEqual(['mcp-echo']);
     await expect(
