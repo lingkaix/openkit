@@ -129,7 +129,7 @@ export function serverRotationHistory(tx: StorageReadTx, id: string) {
 }
 
 /** Reconstruct the admitted scope before trusting it to identify a different owner. */
-function receiptOwner(receipt: StoredIdempotencyReceipt) {
+function receiptOwner(receipt: StoredIdempotencyReceipt, referenceId?: string) {
   if (
     !z.uuid().safeParse(receipt.requestId).success ||
     receipt.responseKind !== 'vault-reference' ||
@@ -153,11 +153,21 @@ function receiptOwner(receipt: StoredIdempotencyReceipt) {
       id: parsed.data.actorId,
       ...(parsed.data.actorKind === 'user' ? {} : { responsibleUserId: null }),
     }).success ||
-    ('referenceId' in parsed.data && parsed.data.referenceId !== receipt.responseId) ||
     storageIdempotencyKey(receipt.commandName, receipt.requestId, parsed.data) !==
       receipt.requestKey
   )
     invalidHistory();
+  if ('referenceId' in parsed.data) {
+    // A fresh command concerns either end of a broken link. Only the stopped
+    // inventory needs to check links wholly outside the requested reference.
+    if (
+      referenceId !== undefined &&
+      parsed.data.referenceId !== referenceId &&
+      receipt.responseId !== referenceId
+    )
+      return null;
+    if (parsed.data.referenceId !== receipt.responseId) invalidHistory();
+  }
   return parsed.data.owner;
 }
 
@@ -314,15 +324,13 @@ function assertReceiptLinks(
   referenceId?: string
 ) {
   if (!Number.isSafeInteger(nowMs)) invalidHistory();
-  const filter = referenceId === undefined ? 'command_name=?' : 'command_name=? AND response_id=?';
-  const params = referenceId === undefined ? [command] : [command, referenceId];
   if (
     tx.get(
-      `SELECT 1 FROM idempotency_requests WHERE ${filter} AND
+      `SELECT 1 FROM idempotency_requests WHERE command_name=? AND
     2048 + 2 * (octet_length(request_key)+octet_length(command_name)+octet_length(request_id)
       +octet_length(scope_json)+octet_length(input_hash)+octet_length(response_kind)
       +octet_length(response_id)+octet_length(created_at)+coalesce(octet_length(expires_at),0)) > ? LIMIT 1`,
-      ...params,
+      command,
       MAX_TRANSFER_BYTES
     )
   )
@@ -333,14 +341,15 @@ function assertReceiptLinks(
       `SELECT request_key AS requestKey, command_name AS commandName, request_id AS requestId,
         scope_json AS scopeJson, input_hash AS inputHash, response_kind AS responseKind,
         response_id AS responseId, created_at AS createdAt, expires_at AS expiresAt
-       FROM idempotency_requests WHERE ${filter} ${after === undefined ? '' : 'AND request_key>?'}
+       FROM idempotency_requests WHERE command_name=? ${after === undefined ? '' : 'AND request_key>?'}
        ORDER BY request_key LIMIT 1`,
-      ...params,
+      command,
       ...(after === undefined ? [] : [after])
     );
     if (!receipt) return;
-    const owner = receiptOwner(receipt);
+    const owner = receiptOwner(receipt, referenceId);
     after = receipt.requestKey;
+    if (owner === null) continue;
     if (owner !== 'core') {
       if (
         tx.get(

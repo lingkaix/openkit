@@ -1424,3 +1424,102 @@ for (const side of ['source', 'stage'] as const) {
       })
   );
 }
+
+it('checks the scoped rotation even when only its result names a different reference (A-PRT-102/106/109)', () =>
+  scenario(async ({ core, create, context, caller, rotate, effects }) => {
+    const target = await create();
+    const independent = await create();
+    const other = await create();
+    const requestId = randomUUID();
+    for (const item of [target, independent]) {
+      await rotate(
+        {
+          referenceId: item.referenceId,
+          requestId: item === target ? requestId : randomUUID(),
+          expectedVersion: 1,
+          material: value(),
+        },
+        context
+      );
+    }
+    const receipt = () =>
+      core
+        .prepare(
+          'SELECT request_key AS key, scope_json AS scope, response_id AS result, expires_at AS expiry FROM idempotency_requests WHERE command_name=? AND request_id=?'
+        )
+        .get(command, requestId) as { key: string; scope: string; result: string; expiry: string };
+    const original = receipt();
+    expect(original.result).toBe(target.referenceId);
+    const scope = JSON.parse(original.scope);
+    expect(scope.referenceId).toBe(target.referenceId);
+    expect(storageIdempotencyKey(command, requestId, scope)).toBe(original.key);
+    const expiry = Date.parse(original.expiry);
+    const registry = createStorageOperationRegistry([vaultStorageOperations]);
+    const fresh = randomUUID();
+    const lookup = (
+      referenceId: string,
+      authority: AdmittedOperationContext['caller'] = caller
+    ) => {
+      const fields = JSON.parse(
+        core
+          .prepare('SELECT fields_json FROM vault_references WHERE reference_id=?')
+          .pluck()
+          .get(referenceId) as string
+      );
+      return executeRegisteredStorageWrite(
+        registry,
+        core,
+        'core',
+        'core',
+        1,
+        vaultStorageOperations.ops.serverRotationCommand.op,
+        {
+          ownerScope: 'server',
+          referenceId,
+          requestId: fresh,
+          caller: authority,
+          actor: context.actorRef,
+          fields,
+          serverReplacement: { expectedVersion: 2, confirmedAccounts: [] },
+        },
+        { replayOnly: true }
+      );
+    };
+    const before = await effects();
+    try {
+      vi.useFakeTimers({ toFake: ['Date'], now: expiry - 1 });
+      expect(lookup(target.referenceId).replayed).toBe(false);
+      expect(lookup(independent.referenceId).replayed).toBe(false);
+      expect(
+        core
+          .prepare(
+            'UPDATE vault_server_rotations SET request_key=NULL,input_hash=NULL,created_at=NULL WHERE request_key=?'
+          )
+          .run(original.key).changes
+      ).toBe(1);
+      const recovery = expect.objectContaining({ code: 'recovery_required' });
+      expect(() => lookup(target.referenceId)).toThrow(recovery);
+      vi.setSystemTime(expiry);
+      expect(lookup(target.referenceId).replayed).toBe(false);
+      vi.setSystemTime(expiry - 1);
+      const inspection = new Database(core.name);
+      try {
+        expect(
+          inspection
+            .prepare('UPDATE idempotency_requests SET response_id=? WHERE request_key=?')
+            .run(other.referenceId, original.key).changes
+        ).toBe(1);
+      } finally {
+        inspection.close();
+      }
+      expect(receipt()).toEqual({ ...original, result: other.referenceId });
+      expect(() =>
+        lookup(target.referenceId, { ...caller, isDeploymentAdministrator: false })
+      ).toThrow(expect.objectContaining({ code: 'forbidden' }));
+      expect.soft(() => lookup(target.referenceId)).toThrow(recovery);
+      expect(lookup(independent.referenceId).replayed).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await effects()).toEqual(before);
+  }));
