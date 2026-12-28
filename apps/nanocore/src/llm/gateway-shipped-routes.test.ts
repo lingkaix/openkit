@@ -29,14 +29,19 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { createInternalAgentGatewayProvider } from '../internal-agents/gateway-provider.js';
 import { prepareInternalAgentContext } from '../internal-agents/rolling-context.js';
-import { compileServerPolicy, registerLoadedServerPolicy } from '../policy/admitted-document.js';
-import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import { compileServerPolicy } from '../policy/admitted-document.js';
 import { resolveProviderProfileToLLMConfig } from '../providers/llm-config.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
-import { leaf, link, model, subscriptions } from '../test-support/gateway-routing-fixture.js';
+import {
+  leaf,
+  link,
+  model,
+  publishGatewayPolicy,
+  subscriptions,
+} from '../test-support/gateway-routing-fixture.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { planLogicalModel } from './gateway-execution.js';
 import { registerLlmGatewayRoutes, registerWorkerInferenceRoutes } from './gateway-routes.js';
@@ -699,7 +704,8 @@ it('explains empty preset tier expansions in readiness, setup diagnostics, and 5
 
 it('enforces Policy and Agent allowlists on expanded preset members at call time and records synthetic routeMemberId in usage and lineage', async () => {
   const userId = allocateEntityId('usr');
-  const fixture = await createWorkspaceFixture([userId]);
+  const adminId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId, adminId]);
   onTestFinished(fixture.close);
   const openaiOfficial = directProfile('openai-official', {
     vendor: 'openai',
@@ -816,7 +822,6 @@ it('enforces Policy and Agent allowlists on expanded preset members at call time
   );
 
   // 2. Policy revoked after discovery: call to shipped tier and parent wrapper are both refused 403 with zero Provider contact.
-  const adminId = allocateEntityId('usr');
   const compiled = compileServerPolicy({
     schemaVersion: 1,
     statements: [
@@ -844,21 +849,7 @@ it('enforces Policy and Agent allowlists on expanded preset members at call time
     ],
   });
   expect(compiled.invalidError).toBeUndefined();
-  await recordProductPermissionDecision({
-    coreDb: { dataRoot: fixture.dataRoot },
-    decisionId: allocateEntityId('pd'),
-    ownerScope: 'server',
-    policyEngineVersion: 'openkit-policy-kernel:v1',
-    policySnapshotId: compiled.revision,
-    subjectSummary: { kind: 'human', id: adminId },
-    action: 'workspace.configure',
-    resourceSummary: { kind: 'policy-document', policyRevision: compiled.revision },
-    contextSummary: { operation: 'policy.write' },
-    result: 'allow',
-    reasonCode: 'policy_write_admitted',
-    enforcementPoint: 'administration.configuration.apply',
-  });
-  onTestFinished(registerLoadedServerPolicy(fixture.dataRoot, () => compiled));
+  await publishGatewayPolicy(fixture.dataRoot, adminId, compiled.document);
 
   const deniedDirect = await app.request('/v1/responses', {
     method: 'POST',
