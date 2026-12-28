@@ -11,6 +11,7 @@ import {
   NANOHOST_OBJECTS_PER_SANDBOX_BUDGET,
 } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { readCredentialSnapshotOffMain } from '../auth/identity-storage.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
@@ -39,6 +40,7 @@ import {
 import { OperationError } from '../operation-error.js';
 import { ControlStoreBusyError } from '../storage/control-store-config.js';
 import { commandInputHash } from '../storage/control-store-input.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
@@ -48,11 +50,14 @@ import { seedWorkers, WORKER_AGENT, type WorkerSeed } from '../test-support/outs
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';
 import { runAutomationScanOnce } from './automation-admission.js';
 import { AutomationStore } from './automation-store.js';
+import * as execution from './execution-turn-storage-ops.js';
 import {
   listOpenExecutionSandboxesOffMain,
   listOpenWorkerAttemptsOffMain,
   updateWorkerAttemptOffMain,
 } from './execution-turn-storage-ops.js';
+import * as permission from './launch-permission.js';
+import * as sharing from './sandbox-sharing-admission.js';
 import type { TurnStart } from './turn-execution.js';
 import {
   createWorkerEnvironmentRuntimeEffects,
@@ -67,6 +72,7 @@ import {
   type WorkerStorageLayout,
   workerStorageLayoutDigest,
 } from './worker-storage-binding-records.js';
+import * as volumes from './worker-storage-binding-storage-ops.js';
 import { listWorkerStorageBindingsOffMain } from './worker-storage-binding-storage-ops.js';
 import { createWorkerTurnRunner } from './worker-turn-runner.js';
 
@@ -154,6 +160,7 @@ interface StartedTurn {
 
 async function setupCapacityAndPressureRunner(options: {
   readonly slotCount: number;
+  readonly shareOwnerSession?: boolean;
   readonly useRealInspectImage?: boolean;
   readonly disconnected?: () => boolean;
   readonly observeImageDeadline?: (deadline: AbortSignal | undefined) => void;
@@ -206,6 +213,16 @@ async function setupCapacityAndPressureRunner(options: {
   seed.needHost();
   const dataRoot = await copyRoot(seed.team.dataRoot);
   const { workspaceId, owner } = seed.team;
+  let credential: TurnStart['credential'] = null;
+  if (options.shareOwnerSession) {
+    const { sessions } = await readCredentialSnapshotOffMain(dataRoot, {
+      actor: { kind: 'session', userId: owner.userId },
+      serverMode: true,
+    });
+    const [session] = sessions;
+    if (!session) throw new Error('Missing seeded owner session.');
+    credential = { kind: 'session', id: session.id };
+  }
   const runtimeConfig = createRuntimeConfigManager({ dataRoot });
 
   const target = await readNanoHostRuntimeTargetOffMain(dataRoot);
@@ -945,7 +962,7 @@ async function setupCapacityAndPressureRunner(options: {
         requestId: randomUUID(),
         modelId: null,
         storageChoice: turnOptions?.storageChoice ?? null,
-        credential: null,
+        credential,
         serverAdminTokenId: null,
       }
     );
@@ -1181,6 +1198,7 @@ async function setupCapacityAndPressureRunner(options: {
     getInspectStorageCalls: () => inspectStorageCalls,
     enqueueTurn,
     enqueueAutomationTurn,
+    lineageByTurn,
     waitForStart,
     seedRemovingObjects,
     seedLargeRemovingObjects,
@@ -2688,6 +2706,261 @@ describe('NanoHost pressure reasons and desired-object capacity (sprint-host Sta
       await ctx.close();
     }
   }, 120_000);
+});
+
+describe('T1/T2 and J2: reservation inside the original preparation allowance', () => {
+  const poll = { timeout: 10_000, interval: 50 };
+
+  function preparationClock() {
+    const deadline = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) =>
+      ms === 300_000 ? deadline.signal : timeout(ms)
+    );
+    return () => deadline.abort(new DOMException('Preparation expired', 'TimeoutError'));
+  }
+
+  it.each(['binding', 'creator parity'])(
+    'A-FLT-95: expires during the %s read',
+    async (stage) => {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 1 });
+      const held = Promise.withResolvers<null>();
+      try {
+        const initial = await ctx.enqueueTurn('Seed a selected Volume');
+        (await ctx.waitForStart(initial.turnId)).finish();
+        const volume = async () =>
+          (await listWorkerStorageBindingsOffMain(ctx.dataRoot, seed.team.workspaceId))[0]!;
+        await expect.poll(async () => (await volume()).state, poll).toBe('idle');
+        const { storageRef, revision } = await volume();
+        const expire = preparationClock();
+        if (stage === 'creator parity') {
+          vi.spyOn(sharing, 'evaluateCreatorSharingEnvelope').mockImplementationOnce(() => {
+            expire();
+            return held.promise;
+          });
+        } else {
+          vi.spyOn(volumes, 'readWorkerStorageBindingOffMain').mockImplementationOnce(
+            async (_root, _ref, signal) => {
+              expire();
+              if (!signal?.aborted) await held.promise;
+              signal?.throwIfAborted();
+              return null;
+            }
+          );
+        }
+        const { turnId } = await ctx.enqueueTurn('Reserve the selected Volume', {
+          storageChoice: {
+            kind: 'selected',
+            storageRef,
+            expectedRevision: revision,
+            purpose: 'work',
+          },
+        });
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).error?.code, poll)
+          .toBe('worker_image_unavailable');
+        expect(await volume()).toMatchObject({ revision, state: 'idle' });
+      } finally {
+        held.resolve(null);
+        vi.restoreAllMocks();
+        await ctx.close();
+      }
+    },
+    60_000
+  );
+
+  it('A-FLT-96: does not publish a contributor after the allowance expires', async () => {
+    const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
+    try {
+      const resident = await ctx.waitForStart((await ctx.enqueueTurn('Resident')).turnId);
+      const expire = preparationClock();
+      const publish = volumes.mutateWorkerStorageBindingOffMain;
+      let reachedPublication = false;
+      vi.spyOn(volumes, 'mutateWorkerStorageBindingOffMain').mockImplementation((...args) => {
+        if (args[1].kind === 'admit-contributor') {
+          reachedPublication = true;
+          expire();
+        }
+        return publish(...args);
+      });
+      const { threadId, turnId } = await ctx.enqueueTurn('Expire at contributor publication');
+      await expect
+        .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).error?.code, poll)
+        .toBe('worker_image_unavailable');
+      expect(reachedPublication).toBe(true);
+      const [binding] = await listWorkerStorageBindingsOffMain(ctx.dataRoot, seed.team.workspaceId);
+      expect(binding!.contributors.some((one) => one.threadId === threadId)).toBe(false);
+      resident.finish();
+    } finally {
+      vi.restoreAllMocks();
+      await ctx.close();
+    }
+  }, 60_000);
+
+  it.each(['committed', 'unreadable'])(
+    'A-PRT-104/106: loses the contributor reply with %s membership',
+    async (outcome) => {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
+      try {
+        const resident = await ctx.waitForStart((await ctx.enqueueTurn('Resident')).turnId);
+        const publish = volumes.mutateWorkerStorageBindingOffMain;
+        const attempts = vi.spyOn(execution, 'updateWorkerAttemptOffMain');
+        const launches: string[] = [];
+        vi.spyOn(volumes, 'mutateWorkerStorageBindingOffMain').mockImplementation(
+          async (...args) => {
+            const result = await publish(...args);
+            const input = args[1];
+            if (input.kind !== 'admit-contributor') return result;
+            const open = await listOpenWorkerAttemptsOffMain(ctx.dataRoot);
+            launches.push(open.find((one) => one.threadId === input.threadId)!.launchId!);
+            if (outcome === 'unreadable') {
+              vi.spyOn(volumes, 'readWorkerStorageBindingOffMain').mockRejectedValueOnce(
+                new Error('Read unavailable')
+              );
+            }
+            throw new ControlStoreWorkerError('unavailable', 'unknown');
+          }
+        );
+        const { turnId } = await ctx.enqueueTurn('Lose the contributor reply');
+        await expect.poll(() => launches.length, poll).toBe(1);
+        if (outcome === 'committed') {
+          const joined = await ctx.waitForStart(turnId);
+          expect(joined.sandboxBindingRef).toBe(resident.sandboxBindingRef);
+          expect(joined.launchId).toBe(launches[0]);
+          joined.finish();
+        } else {
+          await expect
+            .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).error?.code, poll)
+            .toBe('recovery_required');
+          expect(ctx.lineageByTurn.has(turnId)).toBe(false);
+        }
+        expect(attempts.mock.calls.some(([, command]) => command.kind === 'replace-pre-t1')).toBe(
+          false
+        );
+        expect(ctx.createCalls).toHaveLength(1);
+        resident.finish();
+      } finally {
+        vi.restoreAllMocks();
+        await ctx.close();
+      }
+    },
+    60_000
+  );
+
+  it.each(['absent', 'committed'])(
+    'J2: keeps residents working when a join has no reply (%s)',
+    async (outcome) => {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
+      try {
+        const resident = await ctx.waitForStart((await ctx.enqueueTurn('Resident')).turnId);
+        const peer = await ctx.waitForStart((await ctx.enqueueTurn('Peer')).turnId);
+        expect(peer.sandboxBindingRef).toBe(resident.sandboxBindingRef);
+        const expire = preparationClock();
+        const mutate = execution.mutateExecutionSandboxLifecycleOffMain;
+        let participantId: string | undefined;
+        vi.spyOn(execution, 'mutateExecutionSandboxLifecycleOffMain').mockImplementation(
+          async (...args) => {
+            const input = args[1];
+            if (input.kind !== 'join-participant' || !input.sharing) return mutate(...args);
+            participantId = input.participantId;
+            if (outcome === 'committed') await mutate(...args);
+            expire();
+            throw new ControlStoreWorkerError('unavailable', 'unknown');
+          }
+        );
+        const { turnId } = await ctx.enqueueTurn('Lose the join reply');
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).status, poll)
+          .toBe('failed');
+        expect(participantId).toBeDefined();
+        const [sandbox] = await listOpenExecutionSandboxesOffMain(ctx.dataRoot);
+        expect(sandbox?.drainState).toBe('accepting');
+        expect(
+          sandbox?.participants.find((row) => row.participantId === participantId)?.state
+        ).toBe(outcome === 'committed' ? 'disposed' : undefined);
+        expect(
+          await ctx.runner.checkSharedSandboxParity({
+            lineage: ctx.lineageByTurn.get(resident.turnId)!,
+            sandboxBindingRef: resident.sandboxBindingRef,
+            route: 'inference',
+          })
+        ).toEqual({ allowed: true });
+        peer.finish();
+        resident.finish();
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, resident.turnId)).status, poll)
+          .toBe('completed');
+      } finally {
+        vi.restoreAllMocks();
+        await ctx.close();
+      }
+    },
+    60_000
+  );
+
+  it.each([
+    ['refused', 'workspace_access_denied'],
+    ['unavailable', 'operation_unavailable'],
+    ['stopped', 'turn_interrupted'],
+  ] as const)(
+    'T2: %s survives expiry during join disposal',
+    async (reason, code) => {
+      const ctx = await setupCapacityAndPressureRunner({ slotCount: 2, shareOwnerSession: true });
+      try {
+        const resident = await ctx.waitForStart((await ctx.enqueueTurn('Resident')).turnId);
+        const expire = preparationClock();
+        const mutate = execution.mutateExecutionSandboxLifecycleOffMain;
+        const joined = Promise.withResolvers<void>();
+        let disposed = false;
+        vi.spyOn(execution, 'mutateExecutionSandboxLifecycleOffMain').mockImplementation(
+          async (...args) => {
+            const input = args[1];
+            if (input.kind === 'join-participant') {
+              const result = await mutate(...args);
+              joined.resolve();
+              if (reason === 'stopped') {
+                await ctx.runner.turnExecution.stop({
+                  workspaceId: input.workspaceId,
+                  threadId: input.threadId,
+                  turnId: input.turnId,
+                });
+              } else if (reason === 'unavailable') {
+                vi.spyOn(permission, 'checkLaunchPermission').mockResolvedValue({
+                  kind: 'unavailable',
+                  cause: new Error('Authority unavailable'),
+                });
+              } else {
+                vi.spyOn(permission, 'checkLaunchPermission').mockResolvedValueOnce({
+                  kind: 'refused',
+                  refusal: { code: 'workspace_access_denied', message: 'Turn refused.' },
+                });
+              }
+              return result;
+            }
+            if (input.kind === 'dispose-participant') {
+              expire();
+              const result = await mutate(...args);
+              disposed = true;
+              return result;
+            }
+            return mutate(...args);
+          }
+        );
+        const { turnId } = await ctx.enqueueTurn('Refuse before expiry');
+        await joined.promise;
+        await expect
+          .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).status, poll)
+          .toBe(reason === 'stopped' ? 'cancelled' : 'failed');
+        expect(disposed).toBe(true);
+        expect((await getTurnMetadata(ctx.scope, turnId)).error?.code).toBe(code);
+        resident.finish();
+      } finally {
+        vi.restoreAllMocks();
+        await ctx.close();
+      }
+    },
+    60_000
+  );
 });
 
 // A-FLT-95/96. Expire the original image timer while the selected storage's Host is offline.

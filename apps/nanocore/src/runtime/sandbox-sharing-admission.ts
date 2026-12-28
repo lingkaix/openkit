@@ -572,6 +572,7 @@ function resolveLiveAgentSetupLimits(
 ): {
   readonly allowedLogicalModelIds: 'all' | readonly string[];
   readonly liveMcpServerIds: readonly string[];
+  readonly liveConnectorIds: readonly string[];
   readonly liveNetworkGrants: ReturnType<typeof resolveAgentSandboxNetwork>;
 } | null {
   const snapshot = owner.runtimeConfig.current();
@@ -606,7 +607,12 @@ function resolveLiveAgentSetupLimits(
 
   const liveNetworkGrants = resolveAgentSandboxNetwork(manifest.sandbox, workspaceBinding?.sandbox);
 
-  return { allowedLogicalModelIds, liveMcpServerIds, liveNetworkGrants };
+  return {
+    allowedLogicalModelIds,
+    liveMcpServerIds,
+    liveConnectorIds: manifest.connectors ?? [],
+    liveNetworkGrants,
+  };
 }
 
 /**
@@ -1280,6 +1286,14 @@ async function evaluateWorkerReachInSnapshot(input: {
     nowMs,
   });
 
+  // Operation admission requires both the Turn pin and the Agent's current Server selection.
+  const suppliedConnectors = aep.supply.connectors
+    ?.map((pin) => ({
+      ...pin,
+      selected: pin.scope === 'server' && liveSetup.liveConnectorIds.includes(pin.entryId),
+    }))
+    .sort((a, b) => compareCodeUnits(a.scope, b.scope) || compareCodeUnits(a.entryId, b.entryId));
+
   // Compare everything reachable by the Worker's tokens and Sandbox while leaving Agent-specific
   // default model (`preferredLogicalModelId`) and Harness/adapter choice out so two different
   // Agents of one person with equal rights still share.
@@ -1299,6 +1313,8 @@ async function evaluateWorkerReachInSnapshot(input: {
     ),
     llmMode: aep.llm.mode,
     suppliedMcpServers: canonicalSuppliedMcpServers(aep),
+    // Preserve the v2 exposure digest for participants with no connector pins.
+    ...(suppliedConnectors?.length ? { suppliedConnectors } : {}),
     liveTeamToolAccess: projectLiveTeamToolAccess({
       worker,
       liveServerIds: liveSetup.liveMcpServerIds,

@@ -1072,7 +1072,7 @@ export async function readRestoreCopy(input: RestoreCopyInput): Promise<Inspecte
       const message = backupVersionMismatchMessage(
         error instanceof WorkerTaskError ? error.cause : error
       );
-      if (message) throw new WorkerTaskError('recovery_required', message);
+      if (message) throw new WorkerTaskError('recovery_required', message, { cause: error });
     }
     if (!provesDamage(error) && (error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       return {

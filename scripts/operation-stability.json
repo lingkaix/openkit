@@ -1759,6 +1759,10 @@
       "stability": "release-coupled",
       "state": "active"
     },
+    "workspace.backup-restore-preview": {
+      "stability": "release-coupled",
+      "state": "active"
+    },
     "workspace.backup-verify": {
       "stability": "release-coupled",
       "state": "active"

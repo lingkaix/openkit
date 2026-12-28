@@ -427,7 +427,7 @@ export async function selectWorkerPlace(
     { signal }
   );
   const bindingOf = async (storageRef: string) => {
-    const [found] = await readWorkerStorageBindingsByRefsOffMain(dataRoot, [storageRef]);
+    const [found] = await readWorkerStorageBindingsByRefsOffMain(dataRoot, [storageRef], signal);
     return found?.workspaceId === workspaceId ? found : null;
   };
   const existing = async (
