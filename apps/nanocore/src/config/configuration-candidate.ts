@@ -10,17 +10,21 @@ import {
   GatewayConfigSchema,
   GatewayLogicalModelSchema,
   isGatewayConcreteRouteMember,
+  ModelPresetsConfigSchema,
+  ModelPresetTiersSchema,
   OpenKitConfigSchema,
   ProviderModelMetadataSchema,
   ProviderProfileSchema,
 } from '@openkit/config-schema';
 import { PolicyDocumentV1Schema, readRetainedV1, writeRetainedV1 } from '@openkit/protocol';
+import { applyEdits, modify } from 'jsonc-parser';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { describeShippedDefaults, preparePolicyConfiguration } from '../policy/configuration.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { parseJsoncObject } from './jsonc.js';
 import type { CoreMode } from './mode.js';
+import { parseModelPresetsJsonc } from './model-presets.js';
 import type { RuntimeConfigSnapshot } from './runtime-config.js';
 import {
   type AsyncRuntimeConfigFileService,
@@ -63,6 +67,10 @@ export interface PublishedCandidate {
 
 const APPLY_COMMAND = 'administration.configuration.apply';
 
+const modelPresetsChangeSchema = z.strictObject({
+  tiers: ModelPresetTiersSchema,
+});
+
 /** Editable fields leave out secret references, account bindings and open extensions. */
 const changeSchemas = {
   provider: z.strictObject({
@@ -88,10 +96,14 @@ function fail(code: string): never {
 }
 
 /** Shows only the fields that a candidate may change; the others stay private in the file. */
-function project(family: CatalogFamily, value: object): Record<string, unknown> {
+function project(family: CatalogFamily, value: object, targetId?: string): Record<string, unknown> {
   if (family === 'policy') return { ...PolicyDocumentV1Schema.parse(value) };
+  const schema =
+    family === 'gateway' && targetId === 'model-presets'
+      ? modelPresetsChangeSchema
+      : changeSchemas[family];
   return Object.fromEntries(
-    Object.entries(value).filter(([key]) => Object.hasOwn(changeSchemas[family].shape, key))
+    Object.entries(value).filter(([key]) => Object.hasOwn(schema.shape, key))
   );
 }
 
@@ -123,10 +135,22 @@ async function catalogFilesAsync(
   family: 'provider' | 'gateway'
 ) {
   const listed = await files.listFiles();
-  const entries = listed.files.filter((file) => file.kind === family);
+  const entries = listed.files.filter((file) =>
+    family === 'gateway'
+      ? file.kind === 'gateway' || file.kind === 'model-preset'
+      : file.kind === family
+  );
   return await Promise.all(
     entries.map(async (file) => {
       const read = await files.readFile(file.id);
+      if (file.kind === 'model-preset') {
+        const parsed = parseModelPresetsJsonc(read.content, 'DATA_ROOT/config/model-presets.jsonc');
+        return {
+          targetId: 'model-presets',
+          read,
+          value: () => readRetainedV1(parsed, (record) => ModelPresetsConfigSchema.parse(record)),
+        };
+      }
       const parsed = parseJsoncObject(read.content, file.id);
       if (family === 'gateway')
         return { targetId: 'gateway', read, value: () => GatewayConfigSchema.parse(parsed) };
@@ -186,8 +210,9 @@ export async function readCatalogConfiguration(
     return {
       targetFamily,
       targetId,
+      fileId: read.file.id,
       expectedRevision: read.file.revision,
-      configuration: project(targetFamily, value),
+      configuration: project(targetFamily, value, targetId),
       ...(shippedDefaults ? { shippedDefaults } : {}),
     };
   }
@@ -199,32 +224,56 @@ export async function readCatalogConfiguration(
     targetFamily,
     targets: targets.map((target) => ({
       targetId: target.targetId,
+      fileId: target.read.file.id,
       expectedRevision: target.read.file.revision,
     })),
   };
 }
 
-/** Describes the changes that a candidate of this family may contain. */
-export function catalogChangeSchema(targetFamily: CatalogFamily) {
+function toEditableJsonSchema(schema: z.ZodType) {
+  return z.toJSONSchema(schema, {
+    override: ({ zodSchema, jsonSchema }) => {
+      if (!(zodSchema instanceof z.ZodObject)) return;
+      // A field that is always refused is not offered.
+      for (const [name, field] of Object.entries(zodSchema.shape)) {
+        if (field instanceof z.ZodOptional && field.unwrap() instanceof z.ZodNever)
+          delete jsonSchema.properties?.[name];
+      }
+    },
+  });
+}
+
+/** Describes the changes that a candidate of this family (or exact Gateway target) may contain. */
+export function catalogChangeSchema(targetFamily: CatalogFamily, targetId?: string) {
+  const excludedFields = [
+    'credentials',
+    'extensions',
+    'endpoint',
+    ...(targetFamily === 'policy' ? [] : ['policy']),
+  ];
+  if (targetFamily === 'gateway' && targetId === 'model-presets') {
+    return {
+      targetFamily,
+      targetId,
+      fileId: 'model-presets.jsonc' as const,
+      schema: toEditableJsonSchema(modelPresetsChangeSchema),
+      operation: 'update',
+      excludedFields,
+    };
+  }
   return {
     targetFamily,
-    schema: z.toJSONSchema(changeSchemas[targetFamily], {
-      override: ({ zodSchema, jsonSchema }) => {
-        if (!(zodSchema instanceof z.ZodObject)) return;
-        // A field that is always refused is not offered.
-        for (const [name, field] of Object.entries(zodSchema.shape)) {
-          if (field instanceof z.ZodOptional && field.unwrap() instanceof z.ZodNever)
-            delete jsonSchema.properties?.[name];
+    ...(targetId === undefined ? {} : { targetId }),
+    schema: toEditableJsonSchema(changeSchemas[targetFamily]),
+    ...(targetFamily === 'gateway' && targetId === undefined
+      ? {
+          targetSchemas: {
+            'model-presets': toEditableJsonSchema(modelPresetsChangeSchema),
+          },
         }
-      },
-    }),
+      : {}),
     operation: 'update',
-    excludedFields: [
-      'credentials',
-      'extensions',
-      'endpoint',
-      ...(targetFamily === 'policy' ? [] : ['policy']),
-    ],
+    excludedFields,
   };
 }
 
@@ -265,6 +314,26 @@ export async function prepareConfigurationCandidate(
   const { targetFamily, targetId } = request;
   const current = await sourceAsync(owner, targetFamily, targetId);
   if (current.read.file.revision !== request.expectedRevision) fail('config_revision_conflict');
+  if (targetFamily === 'gateway' && targetId === 'model-presets') {
+    if (current.read.file.id !== 'model-presets.jsonc') fail('configuration_target_not_found');
+    const changes = modelPresetsChangeSchema.parse(request.changes);
+    const merged = ModelPresetsConfigSchema.parse({ ...current.value, ...changes });
+    const content = applyEdits(
+      current.read.content,
+      modify(current.read.content, ['tiers'], merged.tiers, {
+        formattingOptions: { insertSpaces: true, tabSize: 2 },
+      })
+    );
+    const restartRequired = await validated(files, current.read.file.id, content);
+    return {
+      current,
+      changes,
+      content,
+      before: project(targetFamily, current.value, targetId),
+      after: project(targetFamily, merged, targetId),
+      restartRequired,
+    };
+  }
   const changes: Record<string, unknown> = changeSchemas[targetFamily].parse(request.changes);
   if (Object.keys(changes).length === 0) fail('configuration_changes_required');
   const merged = { ...current.value, ...changes };
@@ -292,8 +361,8 @@ export async function prepareConfigurationCandidate(
     current,
     changes,
     content,
-    before: project(targetFamily, current.value),
-    after: project(targetFamily, provider ?? gateway),
+    before: project(targetFamily, current.value, targetId),
+    after: project(targetFamily, provider ?? gateway, targetId),
     restartRequired,
   };
 }
@@ -323,6 +392,9 @@ export async function proposeConfiguration(
   const prepared = await prepareConfigurationCandidate(owner, request);
   const preview = ConfigurationCandidateArtifactSchema.parse({
     ...request,
+    ...(request.targetFamily === 'gateway' && request.targetId === 'model-presets'
+      ? { fileId: 'model-presets.jsonc' as const }
+      : {}),
     changes: prepared.changes,
     kind: 'administration-configuration-candidate',
     before: prepared.before,

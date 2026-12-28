@@ -9,7 +9,7 @@ import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
 import type { NotebookHeadRecord } from './knowledge-records.js';
-import type { KnowledgeNotebook, NotebookCommitMetadata } from './notebook.js';
+import type { KnowledgeNotebook, NotebookCommitMetadata, NotebookRevision } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';
 import { pageScopeOf } from './notebook-edit.js';
 import { workReference } from './notebook-origins.js';
@@ -349,7 +349,7 @@ async function readCurrent(
       suppressionKey,
       stored,
     });
-  return openNotebook(stored, open, isOpenSource, refresh, closed, suppressions);
+  return openNotebook(stored, open, isOpenSource, refresh, closed, suppressions, signal);
 }
 
 /**
@@ -366,7 +366,8 @@ export function openNotebook(
   closed: ReadonlySet<string> = new Set(),
   suppressions: ActiveNotebookSuppressions = emptySuppressions(
     stored.ownerScope.kind === 'server' ? 'server-knowledge' : stored.ownerScope.kind
-  )
+  ),
+  signal?: AbortSignal
 ): NotebookPages {
   const { notebook, pageScopeId, scopeSchemaText, metadata, pointers, pointerTexts } = stored;
   const { revision } = stored;
@@ -497,10 +498,39 @@ export function openNotebook(
     )
   );
 
+  const delegatedPaths = [...all.values()]
+    .filter(
+      (candidate) =>
+        !candidate.isSensitive &&
+        candidate.isOpen &&
+        candidate.document !== null &&
+        candidate.conformance === 'scope-schema-valid' &&
+        stringFrontmatterField(candidate.document, OKF_PROFILE_KEYS.reviewState) === 'delegated'
+    )
+    .map(({ id }) => `${id}.md`);
+  const delegatedPathSet = new Set(delegatedPaths);
+  let delegatedOrigins: Promise<ReadonlyMap<string, Omit<NotebookRevision, 'files'>>> | null = null;
+
+  function loadDelegatedOrigins(): Promise<ReadonlyMap<string, Omit<NotebookRevision, 'files'>>> {
+    if (!delegatedOrigins) {
+      delegatedOrigins = notebook
+        .introducingRevisionsAsync(revision, delegatedPaths, signal)
+        .catch((error: unknown) => {
+          delegatedOrigins = null;
+          throw error;
+        });
+    }
+    return delegatedOrigins;
+  }
+
   /** Whether an Agent wrote these bytes on the authority of a person. The page cannot claim it. */
   async function isDelegated({ id }: NotebookPage): Promise<boolean> {
-    const { metadata } = await notebook.introducingRevisionAsync(revision, `${id}.md`);
-    const { producer, authority } = metadata;
+    const path = `${id}.md`;
+    const record = delegatedPathSet.has(path)
+      ? (await loadDelegatedOrigins()).get(path)
+      : await notebook.introducingRevisionAsync(revision, path, signal);
+    if (!record) return false;
+    const { producer, authority } = record.metadata;
     return (
       (producer.kind === 'agent' || producer.kind === 'integration') &&
       producer.responsibleUserId !== null &&

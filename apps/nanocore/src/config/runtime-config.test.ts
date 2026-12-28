@@ -527,14 +527,16 @@ describe('runtime config loading and reload planning', () => {
       snapshot.gatewayConfig,
       snapshot.providerRegistry,
       undefined,
-      providerCredentialConfigured
+      providerCredentialConfigured,
+      snapshot.modelPresets
     );
     expect(catalog.map((model) => model.id)).toEqual(['pro', 'core', 'flash', 'lite']);
     expect(snapshot.gatewayConfig.defaultLogicalModelId).toBe('core');
     expect(snapshot.gatewayConfig.titleLogicalModelId).toBe('lite');
-    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'shipped')).toBe(
+    expect(snapshot.gatewayConfig.logicalModels.every((model) => model.routes === 'preset')).toBe(
       true
     );
+    expect(snapshot.modelPresets).not.toBeNull();
     expect(catalog.every((model) => model.routes.length === 0)).toBe(true);
   });
 
@@ -1431,8 +1433,24 @@ describe('runtime config loading and reload planning', () => {
       })
     );
 
-    expect(loadRuntimeConfig(authored, { version: 1 }).diagnostics).toEqual([]);
-    expect(createRuntimeConfigManager({ dataRoot: authored }).current().diagnostics).toEqual([]);
+    const loadedAuthored = loadRuntimeConfig(authored, { version: 1 });
+    expect(loadedAuthored.diagnostics.filter((entry) => entry.severity !== 'info')).toEqual([]);
+    expect(loadedAuthored.diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'gateway.model_defaulted_output_limit',
+        severity: 'info',
+        message: expect.stringContaining('2048'),
+      }),
+      expect.objectContaining({
+        code: 'gateway.model_defaulted_text_only_input',
+        severity: 'info',
+      }),
+    ]);
+    expect(
+      createRuntimeConfigManager({ dataRoot: authored })
+        .current()
+        .diagnostics.filter((entry) => entry.severity === 'error')
+    ).toEqual([]);
   });
 
   it('loads an unrouted model without known context with a warning', async () => {

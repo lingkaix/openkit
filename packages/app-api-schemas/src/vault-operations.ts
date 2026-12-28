@@ -408,7 +408,8 @@ export const VAULT_OPERATION_DEFINITIONS = {
   // The native owner validates the profile id with ProviderApiKeyProfileIdSchema so its exact typed refusal and audited no-write outcome stay reachable.
   'vault.provider-api-key-set': {
     stability: 'release-coupled',
-    description: 'Store or replace one provider profile API key in the unlocked vault.',
+    description:
+      'Store or replace a provider API key only if its secretRef still matches expectedSecretRef. Pass null for an absent reference.',
     binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,

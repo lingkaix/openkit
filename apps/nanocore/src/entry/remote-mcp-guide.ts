@@ -3,7 +3,8 @@ import { INLINE_ARTIFACT_MAX_BYTES } from '@openkit/app-api-schemas';
 const INLINE_ARTIFACT_MAX_MIB = INLINE_ARTIFACT_MAX_BYTES / (1024 * 1024);
 
 /** The first words that a client shows its agent when it connects. */
-export const REMOTE_MCP_INSTRUCTIONS = 'Search OpenKit Skills before acting.';
+export const REMOTE_MCP_INSTRUCTIONS =
+  'Start by calling openkit_guide to see your Workspace, pinned Skills, active Tasks, and Knowledge overview (if several Workspaces appear, pick one and call openkit_guide again with its workspaceId). Check matching Skills with openkit_search (kind "skill"). Answer team questions with knowledge.ask through openkit_read and cite returned sources. Record results the person wants to keep (visible to the team; a read-only connection cannot record) via openkit_call with a new UUID requestId. Leave approvals, questions, and reviews to the person in OpenKit.';
 
 /** How an outside agent works with this deployment. It names Tools and operations, never authority. */
 export const REMOTE_MCP_GUIDE = `# Work with OpenKit from an outside agent
@@ -25,18 +26,26 @@ Give every change a new UUID as requestId: in the input of a listed Tool, or bes
 
 When the answer is approval_required, a person has to agree first, and nothing was done yet. Tell the person what waits in OpenKit. OpenKit goes on by itself after the answer of the person: do not send the work again under a new requestId. The same call with the same requestId tells you what became of it.
 
+## Answer from team Knowledge
+
+Call knowledge.ask through openkit_read with { workspaceId, question }. Answer from what it returns and cite the returned sources. If Knowledge has no answer, say so plainly instead of guessing.
+
 ## Answer a question about recorded work
 
 Find the Thread with thread_list or app.search, then read it with thread_read and turn_read. Answer from what is recorded there, and say which Thread and Turn you read.
 
+## Find recorded work in a later session
+
+In a new session, call openkit_guide with the workspaceId to orient. Find earlier Threads with thread_list or app.search through openkit_read and read them with thread_read and turn_read, or list Materials with material.list and read them with material.revision-read through openkit_read. Say which Thread, Turn, or Material you read.
+
 ## Save work that you did
 
-Do not start a Task for work that you did yourself. Leave a record of it that another member can read and check:
+Do not start a Task for work that you did yourself. Record results the person wants to keep so another member can read and check them. Recorded results are visible to the team, and a read-only connection cannot record.
 
-- A message says what you did and where the result is. Open a Thread with thread.create and visibility "workspace", or use the one that the work belongs to, and send the text with thread.message-append through openkit_call. No Agent reads it as an order and nobody answers it. A Thread where work runs does not take a message; wait for the end of that Turn.
-- A file of up to ${INLINE_ARTIFACT_MAX_MIB} MiB goes into the Workspace with artifact.import-inline: its bytes as base64, its exact byteLength and its contentDigest ("sha256:" and the SHA-256 in hex). Read it back with artifact.file-read and compare the digest.
-- A text that people go on editing is a Material. Create it with material_create, then save its text with material.revision-save through openkit_call. Read the revision back with material.revision-read and compare it. A Material without a revision holds nothing yet.
-- A fact for the Knowledge of a Workspace goes to knowledge.tell, with its source. Ask with knowledge.ask.
+- A message says what you did and where the result is. Open a Thread with thread.create and visibility "workspace" through openkit_call (with a new UUID requestId), or use the one that the work belongs to, and send the text with thread.message-append through openkit_call. No Agent reads it as an order and nobody answers it. A Thread where work runs does not take a message; wait for the end of that Turn.
+- A file of up to ${INLINE_ARTIFACT_MAX_MIB} MiB goes into the Workspace with artifact.import-inline through openkit_call: its bytes as base64, its exact byteLength and its contentDigest ("sha256:" and the SHA-256 in hex). Read it back with artifact.file-read and compare the digest.
+- A text that people go on editing is a Material. Create it with the listed Tool material_create (with a new UUID requestId in its input), then save its text with material.revision-save through openkit_call. Read the revision back with material.revision-read and compare it. A Material without a revision holds nothing yet.
+- A fact for the Knowledge of a Workspace goes to knowledge.tell through openkit_call with a new UUID requestId and its source. Ask with knowledge.ask through openkit_read.
 
 ## Talk in a Chat
 

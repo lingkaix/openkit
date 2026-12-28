@@ -144,6 +144,12 @@ mkdirp(path.join(dataRoot, 'config', 'providers'));
 mkdirp(path.join(dataRoot, 'workspaces'));
 
 const serverConfigPath = path.join(dataRoot, 'config', 'server.jsonc');
+const layoutMarkerPath = path.join(dataRoot, 'server', 'layout.json');
+if (fs.existsSync(layoutMarkerPath) && !fs.existsSync(serverConfigPath)) {
+  throw new Error(
+    `Missing required configuration file ${serverConfigPath}. Restore ${serverConfigPath} before starting NanoCore.`
+  );
+}
 const wroteServerConfig = writeFileIfMissing(serverConfigPath, serverConfig());
 readJsoncObject(serverConfigPath);
 

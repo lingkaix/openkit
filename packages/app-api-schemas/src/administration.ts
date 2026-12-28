@@ -160,8 +160,44 @@ const ShippedDefaultsSchema = z
     'A shipped preset has one place, in the shipped order.'
   );
 
+const ProviderConfigurationCandidateArtifactSchema = z
+  .object({
+    targetFamily: z.literal('provider'),
+    targetId: z.string().min(1),
+    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    changes: z.record(z.string(), z.unknown()),
+    ...CandidateFields,
+  })
+  .strict();
+
+const GatewayModelPresetsCandidateArtifactSchema = z
+  .object({
+    targetFamily: z.literal('gateway'),
+    targetId: z.literal('model-presets'),
+    fileId: z.literal('model-presets.jsonc'),
+    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    changes: z.record(z.string(), z.unknown()),
+    ...CandidateFields,
+  })
+  .strict();
+
+const GatewayRoutingCandidateArtifactSchema = z
+  .object({
+    targetFamily: z.literal('gateway'),
+    targetId: z
+      .string()
+      .min(1)
+      .refine((id) => id !== 'model-presets', {
+        message: 'Gateway model-presets candidates require fileId "model-presets.jsonc".',
+      }),
+    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    changes: z.record(z.string(), z.unknown()),
+    ...CandidateFields,
+  })
+  .strict();
+
 /** Immutable private candidate with server-derived retained failure evidence for Worker repairs. */
-export const ConfigurationCandidateArtifactSchema = z.discriminatedUnion('targetFamily', [
+export const ConfigurationCandidateArtifactSchema = z.union([
   PolicyConfigurationProposalSchema.extend({
     ...CandidateFields,
     policyProposal: PolicyWriteProposalV1Schema,
@@ -169,7 +205,9 @@ export const ConfigurationCandidateArtifactSchema = z.discriminatedUnion('target
     /** Present exactly while the shipped defaults apply. Core writes it, and no proposal can. */
     shippedDefaults: ShippedDefaultsSchema.optional(),
   }).strict(),
-  CatalogConfigurationProposalSchema.extend(CandidateFields).strict(),
+  ProviderConfigurationCandidateArtifactSchema,
+  GatewayModelPresetsCandidateArtifactSchema,
+  GatewayRoutingCandidateArtifactSchema,
   WorkerGitReadConfigurationProposalSchema.extend({
     ...CandidateFields,
     failureEvidence: z

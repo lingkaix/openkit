@@ -4,6 +4,10 @@ This directory owns encrypted values in the databases of their owners, unlock st
 
 A quarantined Login is visible in the list of Logins and in the Audit of its person. Core sends no notification about it.
 
+The provider key operation compares the required `expectedSecretRef` with the authored provider before reserving a write. It uses that same reference for creation or rotation. A mismatch returns HTTP 409 with `provider_api_key_reference_changed` and leaves both items unchanged. A matching null still requires the administrator to configure a supported Vault reference first.
+
+A provider key save and removal reserve the same reference until the write or file removal ends. Core checks the Server record and its value together. Only a confirmed absence of both lets removal skip withdrawal. An interrupted removal can withdraw an already revoked key again.
+
 ## Boundaries
 
 - `../storage/schema/` owns Vault table definitions and migrations.

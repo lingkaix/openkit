@@ -340,7 +340,12 @@ async function applyCandidate(
             invoke('turn.read', turn, { kind: 'public', actor, ...untilStopped }),
         };
         const prepared = await prepareConfigurationCandidate(candidateOwner, body);
+        const isModelPresetsCandidate =
+          body.targetFamily === 'gateway' && body.targetId === 'model-presets';
         if (
+          (isModelPresetsCandidate &&
+            ('fileId' in body ? body.fileId : undefined) !== 'model-presets.jsonc') ||
+          (isModelPresetsCandidate && prepared.current.read.file.id !== 'model-presets.jsonc') ||
           JSON.stringify(prepared.after) !== JSON.stringify(body.after) ||
           prepared.restartRequired !== body.restartRequired
         ) {
@@ -445,7 +450,7 @@ async function applyCandidate(
           const written = await files.updateFile(
             {
               id: prepared.current.read.file.id,
-              kind: body.targetFamily === 'policy' ? 'server' : body.targetFamily,
+              kind: prepared.current.read.file.kind,
               content: prepared.content,
               expectedRevision: body.expectedRevision,
             },

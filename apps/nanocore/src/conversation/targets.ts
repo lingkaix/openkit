@@ -168,6 +168,7 @@ export function listConversationTargets(
       supportedRequiredFeatures: execution?.supportedFeatures ?? [],
       releaseWorkerImage: services.releaseWorkerImage,
       gatewayConfig: snapshot.gatewayConfig,
+      modelPresets: snapshot.modelPresets,
       providerRegistry: snapshot.providerRegistry,
       providerCredentialConfigured,
       subscriptionAccounts: providerSubscriptionAccountManager,

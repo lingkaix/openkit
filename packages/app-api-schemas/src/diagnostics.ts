@@ -136,6 +136,40 @@ const LogicalModelRouteDiagnosticSchema = z.union([
   NestedLogicalRouteDiagnosticSchema,
 ]);
 
+/** Closed server reasons why one authored preset entry is not currently serving a tier. */
+export const PresetEntryUnusedReasonSchema = z.enum([
+  'provider_not_connected',
+  'provider_temporarily_unavailable',
+  'provider_non_official_endpoint',
+  'model_not_listed',
+  'model_context_unknown',
+  'model_context_too_small',
+]);
+
+/** Server-emitted unused reason for one authored preset entry. */
+export type PresetEntryUnusedReason = z.infer<typeof PresetEntryUnusedReasonSchema>;
+
+function presetEntryDiagnosticSchema<T extends z.ZodType>(reason: T) {
+  return z
+    .object({
+      provider: z.string().min(1),
+      model: z.string().min(1),
+      status: z.enum(['active', 'unused']),
+      reason: reason.optional(),
+    })
+    .strict()
+    .refine(
+      (entry) =>
+        entry.status === 'active' ? entry.reason === undefined : entry.reason !== undefined,
+      'Unused preset entries require a reason and active entries omit it.'
+    );
+}
+
+const ServerPresetEntryDiagnosticSchema = presetEntryDiagnosticSchema(
+  PresetEntryUnusedReasonSchema
+);
+const ClientPresetEntryDiagnosticSchema = presetEntryDiagnosticSchema(z.string().min(1));
+
 /** Effective per-layer chat routing configuration projected on diagnostics.app. */
 const LogicalModelRoutingDiagnosticSchema = z
   .object({
@@ -461,7 +495,10 @@ export type OperationalReadiness = z.infer<typeof OperationalReadinessSchema>;
  * @param build Release-identity field. The server requires it; an older client tolerates its absence.
  * @returns Strict App Diagnostics response schema.
  */
-function appDiagnosticsResponseSchema<T extends z.ZodType>(build: T) {
+function appDiagnosticsResponseSchema<TBuild extends z.ZodType, TPresetEntry extends z.ZodType>(
+  build: TBuild,
+  presetEntry: TPresetEntry
+) {
   return z
     .object({
       service: z.string().min(1),
@@ -484,6 +521,7 @@ function appDiagnosticsResponseSchema<T extends z.ZodType>(build: T) {
               modelFamilyId: z.string().min(1).nullable().optional(),
               routing: LogicalModelRoutingDiagnosticSchema.optional(),
               routes: z.array(LogicalModelRouteDiagnosticSchema).optional(),
+              presetEntries: z.array(presetEntry).optional(),
               contract: LogicalModelContractDiagnosticSchema.optional(),
               reasoningEffortLevels: z.array(ReasoningEffortSchema).optional(),
               contextManagement: z
@@ -517,16 +555,18 @@ function appDiagnosticsResponseSchema<T extends z.ZodType>(build: T) {
 
 /** App-facing diagnostics response schema for diagnostics.app. The server always emits build. */
 export const AppDiagnosticsResponseSchema = appDiagnosticsResponseSchema(
-  ReleaseBuildIdentitySchema
+  ReleaseBuildIdentitySchema,
+  ServerPresetEntryDiagnosticSchema
 );
 
 /**
  * Client parse of diagnostics.app.
  *
- * An older server omits build. The server schema stays required; this reader only tolerates that absence.
+ * An older server omits build, and a newer server may emit new preset unused reasons.
  */
 export const AppDiagnosticsClientResponseSchema = appDiagnosticsResponseSchema(
-  ReleaseBuildIdentityReaderSchema.optional()
+  ReleaseBuildIdentityReaderSchema.optional(),
+  ClientPresetEntryDiagnosticSchema
 );
 
 /** Provider diagnostic row returned by App Diagnostics. */

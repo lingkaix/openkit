@@ -1,13 +1,30 @@
 import {
-  type AppDiagnosticsResponse,
   ProviderApiKeyProfileIdSchema,
   type ProviderRegistryEntry,
+  type RuntimeConfigFileDiagnostic,
+  type RuntimeConfigFileWriteResponse,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { writeRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { applyEdits, modify, type ParseError, parse } from 'jsonc-parser';
-import { createContext, type Ref, useContext, useEffect, useRef, useState } from 'react';
+import {
+  applyEdits,
+  getNodeValue,
+  type Node as JsoncNode,
+  modify,
+  type ParseError,
+  parse,
+  parseTree,
+} from 'jsonc-parser';
+import {
+  createContext,
+  type Ref,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -28,12 +45,36 @@ import {
 } from '../../primitives';
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
-import { projectSafeValue } from './secret-safe';
+import { useFileDraft } from './file-draft';
+import { projectSafeValue, redactSecretShapedText } from './secret-safe';
 
-type Gateway = AppDiagnosticsResponse['gateway'];
 const PROVIDER_READINESS_STALE_AFTER_MS = 5 * 60_000;
 type ClientAppDiagnostics = Awaited<ReturnType<CoreClient['operations']['diagnostics.app']>>;
+type Gateway = ClientAppDiagnostics['gateway'];
 type FileRead = Awaited<ReturnType<CoreClient['operations']['runtime.file-read']>>;
+
+/** Announce each save message once. A warning takes precedence over the same advice. */
+export function SaveDiagnostics({
+  diagnostics = [],
+}: {
+  diagnostics?: RuntimeConfigFileDiagnostic[];
+}) {
+  const messages = new Map<string, 'warning' | 'info'>();
+  for (const { severity, message } of diagnostics) {
+    if (severity !== 'warning' && severity !== 'info') continue;
+    const text = redactSecretShapedText(message);
+    if (severity === 'warning' || !messages.has(text)) messages.set(text, severity);
+  }
+  return Array.from(messages, ([text, severity]) =>
+    severity === 'warning' ? (
+      <InlineAlert key={text} variant="notice" message={text} />
+    ) : (
+      <p key={text} role="status" className="text-xs text-fg-muted">
+        {text}
+      </p>
+    )
+  );
+}
 
 type GatewayRouteMember = NonNullable<GatewayModel['routes']>[number];
 type GatewayRoutingStrategy = 'order' | 'manual' | 'rotate' | 'smart';
@@ -77,6 +118,28 @@ const ROUTE_REASON_CLASS: Record<string, string> = {
   local_backend_starting: 'local backend starting',
   local_backend_unhealthy: 'local backend unhealthy',
 };
+
+/** Closed admin reason classes for unused preset entries; unknown future reasons render as "not used". */
+const PRESET_UNUSED_REASON_LABEL: Record<string, string> = {
+  provider_not_connected: 'not used: provider not connected',
+  provider_temporarily_unavailable: 'not used: temporarily unavailable',
+  provider_non_official_endpoint: 'not used: not at official address',
+  model_not_listed: 'not used: model not listed by provider',
+  model_context_unknown: 'not used: context size unknown',
+  model_context_too_small: 'not used: context too small',
+};
+
+/** User-facing status for one authored preset entry from diagnostics.app. */
+export function presetEntryStatusText(entry: {
+  status: 'active' | 'unused';
+  reason?: string | undefined;
+}): string {
+  if (entry.status === 'active') return 'active';
+  if (entry.reason && Object.hasOwn(PRESET_UNUSED_REASON_LABEL, entry.reason)) {
+    return PRESET_UNUSED_REASON_LABEL[entry.reason]!;
+  }
+  return 'not used';
+}
 
 /** User-facing member availability from the admin resolver projection. */
 export function routeAvailabilityText(route: {
@@ -215,8 +278,14 @@ function accessDenied(error: unknown): boolean {
 function failureMessage(error: unknown, action: string): string {
   if (accessDenied(error))
     return `Access denied: ${action}. Retry with deployment-admin authority.`;
-  if (error instanceof ApiCallError && error.status === 409)
-    return `${action}: source revision changed. Reload the source explicitly; your draft is retained.`;
+  if (error instanceof ApiCallError) {
+    if (error.code === 'provider_api_key_update_active')
+      return 'The provider key is being updated or removed. Reload the provider before saving the key.';
+    if (error.code === 'provider_not_found')
+      return 'The provider no longer exists. Reload Models and providers.';
+    if (error.code === 'config_revision_conflict' || (error.status === 409 && error.code === null))
+      return `${action}: source revision changed. Reload the source explicitly; your draft is retained.`;
+  }
   return `${action} failed. Inspect the owning configuration or account and retry explicitly.`;
 }
 
@@ -257,6 +326,30 @@ export function ProviderHeader({
       </ul>
     </div>
   );
+}
+
+function removalFailure(error: unknown): string {
+  if (accessDenied(error)) return 'The Provider was not removed. Access denied.';
+  if (error instanceof ApiCallError) {
+    switch (error.code) {
+      case 'config_revision_conflict':
+        return 'The provider settings changed. Reload the provider before removing it.';
+      case 'provider_api_key_update_active':
+        return 'The provider key is being updated. Wait for the update to finish before removing the provider.';
+      case 'vault_mutation_failed':
+        return 'Core could not verify or remove the provider key. Check the Vault before trying again.';
+      case 'recovery_required':
+        return 'Core could not confirm whether the provider key was removed. Check the Vault before trying again.';
+      case 'vault_backend_not_available':
+      case 'vault_storage_unavailable':
+        return 'The Vault is unavailable. Check the Vault before removing the provider.';
+      case 'config_file_delete_failed':
+        return 'Core could not confirm file removal. Check the provider file and the Vault before trying again.';
+      case 'config_file_not_found':
+        return 'The provider file was not found. Reload Models and providers.';
+    }
+  }
+  return 'Core could not confirm provider removal. Check the provider settings and the Vault before trying again.';
 }
 
 /** Removes the exact authored profile through the contained CAS owner; account slots remain separate. */
@@ -305,10 +398,7 @@ export function ProfileRemoval({
       {refusal ? (
         <InlineAlert message={refusal.message} />
       ) : remove.isError ? (
-        <InlineAlert
-          message={failureMessage(remove.error, 'Profile removal')}
-          onRetry={() => remove.mutate()}
-        />
+        <InlineAlert message={removalFailure(remove.error)} />
       ) : null}
       {remove.isSuccess ? (
         <p role="status" className="text-xs text-fg-muted">
@@ -325,7 +415,7 @@ export function ProfileRemoval({
           onPress={() => {
             if (
               window.confirm(
-                `Remove Provider ${profile.displayName}? Its model routes will stay authored. Subscription slots are retained.`
+                `Remove Provider ${profile.displayName}? Its model routes will stay authored. Subscription slots are retained. Any API key saved for this provider in OpenKit will be withdrawn. Restoring the provider file cannot bring that key back.`
               )
             )
               remove.mutate();
@@ -336,6 +426,59 @@ export function ProfileRemoval({
       </div>
     </div>
   );
+}
+
+type ProviderSource = {
+  fileId: string;
+  revision: string;
+  content: string;
+  secretRef: string | null;
+};
+
+// One read per provider across all cards. The file name need not match the profile ID.
+async function readProviderSources(client: CoreClient) {
+  const { files } = await client.operations['runtime.file-list']({});
+  const sources = new Map<string, ProviderSource>();
+  // An unreadable file leaves its own card unavailable. Other providers remain editable.
+  await Promise.allSettled(
+    files
+      .filter((file) => file.kind === 'provider')
+      .map(async ({ id }) => {
+        const { file, content } = await client.operations['runtime.file-read']({ id });
+        const profile = parseObject(content);
+        if (typeof profile.id !== 'string' || !file.revision) return;
+        sources.set(profile.id, {
+          fileId: id,
+          revision: file.revision,
+          content,
+          secretRef: typeof profile.secretRef === 'string' ? profile.secretRef : null,
+        });
+      })
+  );
+  return sources;
+}
+
+type RemovedKeyRecoveryState =
+  | ({ phase: 'ready' } & ProviderSource)
+  | {
+      phase: 'key-save-pending';
+      fileId: string;
+      newRef: string;
+      message: string;
+    }
+  | {
+      phase: 'binding-changed';
+      message: string;
+    }
+  | {
+      phase: 'reload-pending';
+      fileId: string;
+      newRef: string;
+      message: string;
+    };
+
+function isRemovedProviderKeyError(error: unknown): boolean {
+  return error instanceof ApiCallError && error.code === 'provider_api_key_reference_removed';
 }
 
 /** Submit-only API-key replacement, with its typed response as the sole success proof. */
@@ -355,33 +498,199 @@ export function KeyProviderCard({
   retained?: boolean;
 }) {
   const [key, setKey] = useState('');
+  const [recovery, setRecovery] = useState<RemovedKeyRecoveryState | null>(null);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
   const queryClient = useQueryClient();
   const mutationKey = ['settings', 'provider-api-key-set', profile.id];
+
+  const acceptsKey = ['direct', 'llm-gateway', 'custom'].includes(profile.kind);
+  const sources = useQuery({
+    queryKey: [...settingsKeys.aiInterface, 'provider-sources'],
+    queryFn: () => readProviderSources(client),
+    enabled: acceptsKey && !disconnected,
+    staleTime: Infinity,
+    refetchOnMount: 'always',
+    gcTime: 0,
+    retry: false,
+  });
+  const current = sources.data?.get(profile.id);
+  const [draft, setDraft] = useState<ProviderSource | null>(null);
+  function bindingChanged(error: unknown) {
+    if (!(error instanceof ApiCallError && error.code === 'provider_api_key_reference_changed'))
+      return false;
+    setRecovery({ phase: 'binding-changed', message: error.message });
+    return true;
+  }
+
   const save = useMutation({
     mutationKey,
     retry: false,
+    onMutate: () => {
+      setSavedNotice(null);
+    },
     onError: (error) => {
       setKey('');
-      if (accessDenied(error))
+      if (accessDenied(error)) {
         feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+        return;
+      }
+      if (bindingChanged(error)) return;
+      if (isRemovedProviderKeyError(error) && draft) setRecovery({ phase: 'ready', ...draft });
     },
-    mutationFn: () =>
-      client.operations['vault.provider-api-key-set']({
+    mutationFn: () => {
+      if (!draft) throw new Error('Provider source unavailable.');
+      return client.operations['vault.provider-api-key-set']({
         providerId: profile.id,
+        expectedSecretRef: draft.secretRef,
         apiKey: key,
-      }),
+      });
+    },
     onSuccess: () => {
       setKey('');
+      setRecovery(null);
+      setDraft(null);
+      setSavedNotice('API key saved.');
+      void sources.refetch();
       onChanged();
     },
   });
+
+  const saveAsNewKey = useMutation({
+    mutationKey: ['settings', 'provider-api-key-new-ref', profile.id],
+    retry: false,
+    onMutate: () => {
+      setSavedNotice(null);
+    },
+    mutationFn: async () => {
+      const state = recovery;
+      if (
+        !state ||
+        (state.phase !== 'ready' &&
+          state.phase !== 'key-save-pending' &&
+          state.phase !== 'reload-pending')
+      ) {
+        throw new Error('Provider recovery state is not ready.');
+      }
+      const submittedKey = key;
+      const fileId = state.fileId;
+      let newRef: string;
+      if (state.phase === 'ready') {
+        newRef = `vault://${allocateEntityId('vault')}`;
+        const updatedContent = applyEdits(
+          state.content,
+          modify(state.content, ['secretRef'], newRef, {
+            formattingOptions: { insertSpaces: true, tabSize: 2 },
+          })
+        );
+        await client.operations['runtime.file-update']({
+          id: state.fileId,
+          kind: 'provider',
+          expectedRevision: state.revision,
+          content: updatedContent,
+        });
+      } else {
+        newRef = state.newRef;
+      }
+
+      if (state.phase !== 'reload-pending') {
+        try {
+          await client.operations['vault.provider-api-key-set']({
+            providerId: profile.id,
+            expectedSecretRef: newRef,
+            apiKey: submittedKey,
+          });
+        } catch (error) {
+          setKey('');
+          if (bindingChanged(error)) return { completed: false as const };
+          setRecovery({
+            phase: 'key-save-pending',
+            fileId,
+            newRef,
+            message: accessDenied(error)
+              ? `Updated ${fileId} to new Vault reference ${newRef}, but saving the API key was denied. Sign in with Vault authority and choose Save as a new key without creating another reference.`
+              : `Updated ${fileId} to new Vault reference ${newRef}, but saving the API key did not finish or its outcome is unknown. Enter the API key again and choose Save as a new key to finish storing it without creating another reference.`,
+          });
+          return { completed: false as const };
+        }
+      }
+
+      try {
+        const reloaded = await client.operations['runtime.reload']({ mode: 'safe' });
+        if (reloaded.status === 'failed' || reloaded.status === 'rejected') {
+          throw new Error('Configuration reload did not apply.');
+        }
+        const heldProviders = reloaded.plan?.requiresRestart?.find(
+          (entry) => entry.path === 'providers'
+        );
+        if (heldProviders) {
+          setKey('');
+          setRecovery({
+            phase: 'reload-pending',
+            fileId,
+            newRef,
+            message: `Updated ${fileId} to ${newRef} and stored the API key, but the provider registry change is held (${heldProviders.summary}). Resolve the held provider or restart NanoCore, then choose Reload configuration without creating another reference.`,
+          });
+          return { completed: false as const };
+        }
+      } catch {
+        setKey('');
+        setRecovery({
+          phase: 'reload-pending',
+          fileId,
+          newRef,
+          message: `Updated ${fileId} to ${newRef} and stored the API key, but reloading configuration did not finish. Reload configuration to activate the new key without creating another reference.`,
+        });
+        return { completed: false as const };
+      }
+
+      return { completed: true as const };
+    },
+    onError: (error) => {
+      setKey('');
+      if (accessDenied(error)) {
+        setRecovery(null);
+        feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+      } else if (error instanceof ApiCallError && error.code === 'config_revision_conflict') {
+        setRecovery({
+          phase: 'binding-changed',
+          message: `Provider "${profile.id}" changed. Reload the provider before saving the API key.`,
+        });
+      }
+    },
+    onSuccess: (result) => {
+      if (!result.completed) return;
+      setKey('');
+      setRecovery(null);
+      save.reset();
+      setDraft(null);
+      void sources.refetch();
+      setSavedNotice('API key saved under a new Vault reference and configuration reloaded.');
+      onChanged();
+    },
+  });
+
+  const busy = save.isPending || saveAsNewKey.isPending;
+  const inNewKeyFlow =
+    recovery?.phase === 'ready' ||
+    recovery?.phase === 'key-save-pending' ||
+    recovery?.phase === 'reload-pending';
+
   return (
     <Card>
       <section aria-label={profile.displayName} className="flex min-w-0 flex-col gap-3">
         <ProviderHeader profile={profile} retained={retained} />
         <p className="text-sm text-fg">Used by: {affected.join(', ') || 'None'}</p>
-        {['direct', 'llm-gateway', 'custom'].includes(profile.kind) ? (
+        {acceptsKey && !current && !draft ? (
+          sources.isPending ? (
+            <Skeleton />
+          ) : (
+            <InlineAlert
+              message="Could not read the provider file. Reload the provider before saving an API key."
+              onRetry={() => void sources.refetch()}
+            />
+          )
+        ) : acceptsKey ? (
           <>
             <TextField
               label="Provider API key"
@@ -389,30 +698,103 @@ export function KeyProviderCard({
               autoComplete="off"
               value={key}
               onChange={(value) => {
+                if (!draft && current) setDraft(current);
                 setKey(value);
                 feedback?.setRefusal(profile.id, null);
+                setSavedNotice(null);
                 save.reset();
+                saveAsNewKey.reset();
               }}
-              isDisabled={disconnected || save.isPending}
+              isDisabled={
+                disconnected ||
+                busy ||
+                recovery?.phase === 'reload-pending' ||
+                recovery?.phase === 'binding-changed'
+              }
             />
-            {save.isError && !(feedback && accessDenied(save.error)) ? (
+            {save.isError &&
+            !isRemovedProviderKeyError(save.error) &&
+            recovery?.phase !== 'binding-changed' &&
+            !(feedback && accessDenied(save.error)) ? (
               <InlineAlert message={failureMessage(save.error, 'API-key replacement')} />
             ) : null}
-            {save.isSuccess ? (
+            {saveAsNewKey.isError &&
+            recovery?.phase !== 'binding-changed' &&
+            !(feedback && accessDenied(saveAsNewKey.error)) ? (
+              <InlineAlert message={failureMessage(saveAsNewKey.error, 'Save as a new key')} />
+            ) : null}
+            {recovery?.phase === 'ready' ? (
+              <InlineAlert
+                message={`This provider API-key Vault reference was removed and cannot be reused. Enter a new API key and choose Save as a new key to update ${recovery.fileId} with a fresh reference and store the key.`}
+              />
+            ) : null}
+            {recovery?.phase === 'key-save-pending' ||
+            recovery?.phase === 'reload-pending' ||
+            recovery?.phase === 'binding-changed' ? (
+              <InlineAlert message={recovery.message} />
+            ) : null}
+            {savedNotice ? (
               <p role="status" className="text-xs text-positive-fg">
-                API key saved.
+                {savedNotice}
               </p>
             ) : null}
-            <div>
-              <Button
-                size="sm"
-                isDisabled={disconnected || save.isPending || !key.trim()}
-                onPress={() => {
-                  if (!queryClient.isMutating({ mutationKey })) save.mutate();
-                }}
-              >
-                Save or Replace API key
-              </Button>
+            <div className="flex flex-wrap gap-2">
+              {recovery?.phase === 'binding-changed' ? (
+                <Button
+                  size="sm"
+                  isDisabled={disconnected || sources.isFetching}
+                  onPress={async () => {
+                    const result = await sources.refetch();
+                    if (result.isError) return;
+                    setDraft(null);
+                    setRecovery(null);
+                    save.reset();
+                    saveAsNewKey.reset();
+                  }}
+                >
+                  Reload provider
+                </Button>
+              ) : recovery?.phase === 'reload-pending' ? (
+                <Button
+                  size="sm"
+                  isDisabled={disconnected || busy}
+                  onPress={() => {
+                    if (
+                      !queryClient.isMutating({
+                        mutationKey: ['settings', 'provider-api-key-new-ref', profile.id],
+                      })
+                    )
+                      saveAsNewKey.mutate();
+                  }}
+                >
+                  Reload configuration
+                </Button>
+              ) : inNewKeyFlow ? (
+                <Button
+                  size="sm"
+                  isDisabled={disconnected || busy || !key.trim()}
+                  onPress={() => {
+                    if (
+                      !queryClient.isMutating({
+                        mutationKey: ['settings', 'provider-api-key-new-ref', profile.id],
+                      })
+                    )
+                      saveAsNewKey.mutate();
+                  }}
+                >
+                  Save as a new key
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  isDisabled={disconnected || busy || !key.trim()}
+                  onPress={() => {
+                    if (!queryClient.isMutating({ mutationKey })) save.mutate();
+                  }}
+                >
+                  Save or Replace API key
+                </Button>
+              )}
             </div>
           </>
         ) : null}
@@ -462,7 +844,7 @@ export function GuidedSubscriptionSetup({
   const [request, setRequest] = useState<SetupRequest | null>(null);
   const [completed, setCompleted] = useState(0);
   const [failedStep, setFailedStep] = useState<number | null>(null);
-  const [revision, setRevision] = useState<string | null>(null);
+  const [profile, setProfile] = useState<RuntimeConfigFileWriteResponse | null>(null);
   const queryClient = useQueryClient();
   const [loginSubject, setLoginSubject] = useState<{
     provider: keyof typeof VENDORS;
@@ -501,7 +883,7 @@ export function GuidedSubscriptionSetup({
               2
             )}\n`,
           });
-          setRevision(result.file.revision);
+          setProfile(result);
         }
         if (step === 2) {
           const result = await client.operations['provider-subscription.login-start']({
@@ -600,7 +982,11 @@ export function GuidedSubscriptionSetup({
           value={models}
           onChange={setModels}
           isDisabled={frozen || disconnected}
-          description="Exact native IDs, separated by commas. The first model is the authored default."
+          description={
+            provider === 'openai-codex'
+              ? 'Exact native IDs, separated by commas (for example: openai-codex/gpt-6.3-astra, openai-codex/gpt-6.2-sol, openai-codex/gpt-6.1-terra, openai-codex/gpt-6-luna). Include a model for the Assistant’s default tier (core).'
+              : 'Exact native IDs, separated by commas (for example: grok-4.7). Include a model for the Assistant’s default tier (core).'
+          }
         />
         {request ? (
           <div role="status" className="flex flex-col gap-1 text-xs text-fg-muted">
@@ -620,11 +1006,14 @@ export function GuidedSubscriptionSetup({
             ))}
           </div>
         ) : null}
-        {revision ? (
+        {profile?.file.revision ? (
           <>
-            <p className="text-xs text-fg">Profile persisted revision: {revision}</p>
+            <p className="text-xs text-fg">Profile persisted revision: {profile.file.revision}</p>
+            <SaveDiagnostics diagnostics={profile.diagnostics} />
             <p className="text-xs text-fg-muted">
-              Provider activation: restart required. Device login does not activate the profile.
+              Provider activation: reload configuration after device login completes (or restart
+              required if the provider registry is held). Device login alone does not activate the
+              profile.
             </p>
           </>
         ) : null}
@@ -688,7 +1077,7 @@ export function GuidedSubscriptionSetup({
               setRequest(null);
               setCompleted(0);
               setFailedStep(null);
-              setRevision(null);
+              setProfile(null);
               nextStep.current = 0;
               setup.reset();
               setLoginSubject(null);
@@ -751,10 +1140,234 @@ function tryParseRoutes(draft: string): Array<Record<string, unknown>> | null {
   return value as Array<Record<string, unknown>>;
 }
 
-function isShippedRoutesDraft(draft: string): boolean {
+function isPresetRoutesDraft(draft: string): boolean {
   const errors: ParseError[] = [];
   const value: unknown = parse(draft, errors, { allowTrailingComma: true });
-  return !errors.length && value === 'shipped';
+  return !errors.length && value === 'preset';
+}
+
+const PRESET_ROOT_CONTROL_KEYS = new Set([
+  'schemaVersion',
+  'requiredFeatures',
+  'tiers',
+  'extensions',
+]);
+
+interface StructuredPresetRow {
+  readonly key: string;
+  readonly rawProvider: string;
+  readonly rawModel: string;
+  readonly displayProvider: string;
+  readonly displayModel: string;
+  readonly opaqueProvider: boolean;
+  readonly opaqueModel: boolean;
+}
+
+function assertNoDuplicateJsoncKeys(node: JsoncNode, onlyKeys?: ReadonlySet<string>): void {
+  if (node.type !== 'object' || !node.children) throw new Error('Expected JSONC object.');
+  const seen = new Set<string>();
+  for (const prop of node.children) {
+    if (prop.type !== 'property' || !prop.children || prop.children.length < 1) continue;
+    const key = prop.children[0]?.value;
+    if (typeof key !== 'string') continue;
+    if (onlyKeys && !onlyKeys.has(key)) continue;
+    if (seen.has(key)) throw new Error(`Duplicate key ${key}.`);
+    seen.add(key);
+  }
+}
+
+/**
+ * Strictly parses one preset tier from raw JSONC AST without losing untouched values or accepting
+ * duplicate control keys or unknown entry fields.
+ */
+function parseStrictPresetTier(content: string, tier: string): StructuredPresetRow[] {
+  const errors: ParseError[] = [];
+  const root = parseTree(content, errors, {
+    allowTrailingComma: true,
+    disallowComments: false,
+  });
+  if (errors.length > 0 || !root || root.type !== 'object') {
+    throw new Error('Preset source is not valid JSONC.');
+  }
+  assertNoDuplicateJsoncKeys(root, PRESET_ROOT_CONTROL_KEYS);
+  const tiersProp = root.children?.find(
+    (child) =>
+      child.type === 'property' && child.children?.[0]?.value === 'tiers' && child.children[1]
+  );
+  const tiersNode = tiersProp?.children?.[1];
+  if (!tiersNode || tiersNode.type !== 'object') {
+    throw new Error('Preset tiers object is missing.');
+  }
+  assertNoDuplicateJsoncKeys(tiersNode);
+  const tierProp = tiersNode.children?.find(
+    (child) => child.type === 'property' && child.children?.[0]?.value === tier && child.children[1]
+  );
+  const tierNode = tierProp?.children?.[1];
+  if (!tierNode || tierNode.type !== 'array') {
+    throw new Error(`Preset tier ${tier} not found.`);
+  }
+  const rows: StructuredPresetRow[] = [];
+  for (const itemNode of tierNode.children ?? []) {
+    if (itemNode.type !== 'object' || !itemNode.children) {
+      throw new Error('Preset entry must be an object.');
+    }
+    assertNoDuplicateJsoncKeys(itemNode);
+    const keys = itemNode.children
+      .filter((prop) => prop.type === 'property' && prop.children?.[0])
+      .map((prop) => String(prop.children![0]!.value));
+    if (keys.length !== 2 || !keys.includes('provider') || !keys.includes('model')) {
+      throw new Error('Preset entry contains unsupported or missing fields.');
+    }
+    const value = getNodeValue(itemNode) as Record<string, unknown>;
+    if (typeof value.provider !== 'string' || typeof value.model !== 'string') {
+      throw new Error('Preset entry provider and model must be strings.');
+    }
+    const rawProvider = value.provider;
+    const rawModel = value.model;
+    const displayProvider = String(projectSafeValue(rawProvider));
+    const displayModel = String(projectSafeValue(rawModel));
+    rows.push({
+      key: crypto.randomUUID(),
+      rawProvider,
+      rawModel,
+      displayProvider,
+      displayModel,
+      opaqueProvider: displayProvider !== rawProvider,
+      opaqueModel: displayModel !== rawModel,
+    });
+  }
+  return rows;
+}
+
+/** Minimal ordered preset-tier editor (see, reorder, add, remove; raw editing stays in Configuration). */
+function PresetTierEditor({
+  rows,
+  onChange,
+  disabled,
+}: {
+  rows: readonly StructuredPresetRow[];
+  onChange: (value: StructuredPresetRow[]) => void;
+  disabled: boolean;
+}) {
+  const move = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= rows.length) return;
+    const next = rows.slice();
+    const [item] = next.splice(index, 1);
+    next.splice(target, 0, item!);
+    onChange(next);
+  };
+  return (
+    <ol aria-label="Preset models" className="flex flex-col gap-3">
+      {rows.map((entry, index) => {
+        const place = memberPlace(index);
+        const update = (field: 'provider' | 'model', value: string) => {
+          const next = rows.slice();
+          const current = next[index]!;
+          const displayValue = String(projectSafeValue(value));
+          next[index] =
+            field === 'provider'
+              ? {
+                  ...current,
+                  rawProvider: value,
+                  displayProvider: displayValue,
+                  opaqueProvider: displayValue !== value,
+                }
+              : {
+                  ...current,
+                  rawModel: value,
+                  displayModel: displayValue,
+                  opaqueModel: displayValue !== value,
+                };
+          onChange(next);
+        };
+        return (
+          <li key={entry.key} className="flex flex-col gap-2">
+            <p className="text-base text-fg">
+              {index + 1} {place}
+            </p>
+            <TextField
+              label={`Provider, ${place}`}
+              value={entry.displayProvider}
+              onChange={(value) => {
+                if (!entry.opaqueProvider) update('provider', value);
+              }}
+              isReadOnly={entry.opaqueProvider}
+              description={
+                entry.opaqueProvider
+                  ? 'Preserved verbatim on reorder; edit this value in Configuration.'
+                  : undefined
+              }
+              isDisabled={disabled}
+            />
+            <TextField
+              label={`Model, ${place}`}
+              value={entry.displayModel}
+              onChange={(value) => {
+                if (!entry.opaqueModel) update('model', value);
+              }}
+              isReadOnly={entry.opaqueModel}
+              description={
+                entry.opaqueModel
+                  ? 'Preserved verbatim on reorder; edit this value in Configuration.'
+                  : undefined
+              }
+              isDisabled={disabled}
+            />
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="secondary"
+                isDisabled={disabled || index === 0}
+                aria-label={`Move up ${place}`}
+                onPress={() => move(index, -1)}
+              >
+                Move up
+              </Button>
+              <Button
+                variant="secondary"
+                isDisabled={disabled || index === rows.length - 1}
+                aria-label={`Move down ${place}`}
+                onPress={() => move(index, 1)}
+              >
+                Move down
+              </Button>
+              <Button
+                variant="negative"
+                fillStyle="outline"
+                isDisabled={disabled}
+                aria-label={`Remove ${place}`}
+                onPress={() => onChange(rows.filter((_, item) => item !== index))}
+              >
+                Remove
+              </Button>
+            </div>
+          </li>
+        );
+      })}
+      <div>
+        <Button
+          variant="secondary"
+          isDisabled={disabled}
+          onPress={() =>
+            onChange([
+              ...rows,
+              {
+                key: crypto.randomUUID(),
+                rawProvider: '',
+                rawModel: '',
+                displayProvider: '',
+                displayModel: '',
+                opaqueProvider: false,
+                opaqueModel: false,
+              },
+            ])
+          }
+        >
+          Add model
+        </Button>
+      </div>
+    </ol>
+  );
 }
 
 /** Ordered member chain. Move controls rewrite the same routes draft the JSONC save writes. */
@@ -768,11 +1381,11 @@ function RouteChainEditor({
   disabled: boolean;
 }) {
   const rowKeys = useRef<string[]>([]);
-  if (isShippedRoutesDraft(draft)) {
+  if (isPresetRoutesDraft(draft)) {
     return (
       <p className="text-sm text-fg-muted">
-        OpenKit chooses the models for this name from the providers you connected. To choose them
-        yourself, replace the route source with a list.
+        OpenKit chooses the models for this name from the default model preset and the providers you
+        connected. To choose them yourself, replace the route source with a list.
       </p>
     );
   }
@@ -916,75 +1529,73 @@ function GatewayEditor({
   visible: boolean;
   target:
     | { type: 'metadata'; key: string; model: string }
+    | { type: 'preset'; tier: string }
     | { type: 'routing'; id: string }
     | { type: 'transcription' };
   onChanged: () => void;
 }) {
-  const id = target.type === 'metadata' ? 'model-catalog.jsonc' : 'gateway.jsonc';
-  const kind = target.type === 'metadata' ? 'model-catalog' : 'gateway';
-  const read = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'source', id],
-    queryFn: () => client.operations['runtime.file-read']({ id }),
-    retry: false,
-    gcTime: 0,
-  });
-  const [base, setBase] = useState<FileRead | null>(null);
-  const [draft, setDraft] = useState('');
-  const [strategy, setStrategy] = useState<GatewayRoutingStrategy>('order');
-  const [pick, setPick] = useState('');
-  const [autoFailover, setAutoFailover] = useState(true);
-  const [persisted, setPersisted] = useState<string | null>(null);
-  const [invalid, setInvalid] = useState(false);
-  function acceptBase({ data: file, isError }: typeof read) {
-    if (!file || isError) return;
-    try {
-      const source = parseObject(file.content);
-      if (target.type === 'metadata' && !base) {
+  const id =
+    target.type === 'metadata'
+      ? 'model-catalog.jsonc'
+      : target.type === 'preset'
+        ? 'model-presets.jsonc'
+        : 'gateway.jsonc';
+  const kind =
+    target.type === 'metadata'
+      ? 'model-catalog'
+      : target.type === 'preset'
+        ? 'model-preset'
+        : 'gateway';
+  const decode = useCallback(
+    (content: string) => {
+      const fields = {
+        draft: '',
+        masked: false,
+        presetRows: [] as StructuredPresetRow[],
+        strategy: 'order' as GatewayRoutingStrategy,
+        pick: '',
+        autoFailover: true,
+      };
+      if (target.type === 'preset') {
+        fields.presetRows = parseStrictPresetTier(content, target.tier);
+        return fields;
+      }
+      const source = parseObject(content);
+      let value: unknown;
+      if (target.type === 'metadata') {
         const providers = source.providers as
           | Record<string, { models?: Record<string, unknown> }>
           | undefined;
-        setDraft(
-          JSON.stringify(
-            projectSafeValue(providers?.[target.key]?.models?.[target.model] ?? {}),
-            null,
-            2
-          )
-        );
-      } else if (target.type === 'routing' && !base) {
+        value = providers?.[target.key]?.models?.[target.model] ?? {};
+      } else if (target.type === 'routing') {
         const model = (
           source.logicalModels as {
             id: string;
-            routes: 'shipped' | unknown[];
+            routes: 'preset' | unknown[];
             routing?: { strategy?: GatewayRoutingStrategy; pick?: string };
           }[]
         ).find((model) => model.id === target.id);
-        if (!model) throw new Error('Model route no longer authored.');
-        setDraft(JSON.stringify(projectSafeValue(model.routes), null, 2));
-        setStrategy(model.routing?.strategy ?? 'order');
-        setPick(model.routing?.pick ?? '');
-      } else if (target.type === 'transcription') {
+        if (!model || (model.routes !== 'preset' && !Array.isArray(model.routes))) {
+          throw new Error('Expected a preset or an ordered list of routes.');
+        }
+        value = model.routes;
+        fields.strategy = model.routing?.strategy ?? 'order';
+        fields.pick = model.routing?.pick ?? '';
+      } else {
         const authored = source.transcription as
           | { routes?: unknown; routing?: { autoFailover?: boolean } }
           | null
           | undefined;
-        const routes = authored === undefined ? [] : authored?.routes;
-        if (!Array.isArray(routes))
-          throw new Error('Expected transcription.routes to be an array.');
-        if (!base) {
-          setDraft(JSON.stringify(projectSafeValue(routes), null, 2));
-          setAutoFailover(authored?.routing?.autoFailover ?? true);
-        }
+        value = authored === undefined ? [] : authored?.routes;
+        if (!Array.isArray(value)) throw new Error('Expected transcription.routes to be an array.');
+        fields.autoFailover = authored?.routing?.autoFailover ?? true;
       }
-      setInvalid(false);
-      setBase(file);
-    } catch {
-      setBase(null);
-      setInvalid(true);
-    }
-  }
-  useEffect(() => {
-    if (!base && !invalid) acceptBase(read);
-  });
+      fields.draft = JSON.stringify(projectSafeValue(value), null, 2);
+      fields.masked = fields.draft !== JSON.stringify(value, null, 2);
+      return fields;
+    },
+    [target]
+  );
   const reload = useMutation({
     mutationFn: async () => {
       const result = await client.operations['runtime.reload']({ mode: 'safe' });
@@ -992,33 +1603,47 @@ function GatewayEditor({
       return projectSafeValue(result) as typeof result;
     },
   });
-  const save = useMutation({
-    mutationFn: async () => {
-      if (!base?.file.revision) throw new Error('Source revision unavailable.');
-      const source = parseObject(base.content);
+  type Fields = ReturnType<typeof decode>;
+  function encode(
+    content: string,
+    { presetRows, draft, masked, strategy, pick, autoFailover }: Fields
+  ) {
+    const options = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
+    if (target.type === 'preset') {
+      const serializedEntries = presetRows.map((row) => ({
+        provider: row.rawProvider,
+        model: row.rawModel,
+      }));
+      content = applyEdits(
+        content,
+        modify(content, ['tiers', target.tier], serializedEntries, options)
+      );
+    } else {
+      const source = parseObject(content);
       const errors: ParseError[] = [];
       const value: unknown = parse(draft, errors, { allowTrailingComma: true });
       if (errors.length) throw new Error('Invalid JSON.');
-      const options = { formattingOptions: { insertSpaces: true, tabSize: 2 } };
-      let content = base.content;
       if (target.type === 'metadata') {
-        if (!value || typeof value !== 'object' || Array.isArray(value))
-          throw new Error('Metadata must be an object.');
+        if (masked || !value || typeof value !== 'object' || Array.isArray(value))
+          throw new Error('An editable metadata object is required.');
         content = applyEdits(
           content,
           modify(content, ['providers', target.key, 'models', target.model], value, options)
         );
       } else if (target.type === 'routing') {
-        if (value !== 'shipped' && !Array.isArray(value))
-          throw new Error('Routes must be "shipped" or a list of route members.');
+        if (value !== 'preset' && !Array.isArray(value))
+          throw new Error('Routes must be "preset" or a list of route members.');
         const index = (source.logicalModels as { id: string }[]).findIndex(
           (model) => model.id === target.id
         );
         if (index < 0) throw new Error('Model route no longer authored.');
-        content = applyEdits(
-          content,
-          modify(content, ['logicalModels', index, 'routes'], value, options)
-        );
+        // A display projection cannot replace the authored routes, even on a strategy-only save.
+        if (!masked) {
+          content = applyEdits(
+            content,
+            modify(content, ['logicalModels', index, 'routes'], value, options)
+          );
+        }
         const trimmedPick = pick.trim();
         // Setting the strategy first creates a missing routing block; a removal inside one would throw.
         content = applyEdits(
@@ -1034,12 +1659,18 @@ function GatewayEditor({
           modify(
             content,
             ['logicalModels', index, 'routing', 'pick'],
-            value !== 'shipped' && strategy === 'manual' && trimmedPick ? trimmedPick : undefined,
+            value !== 'preset' && strategy === 'manual' && trimmedPick ? trimmedPick : undefined,
             options
           )
         );
       } else {
         if (!Array.isArray(value)) throw new Error('Routes must be an ordered array.');
+        if (masked) {
+          return applyEdits(
+            content,
+            modify(content, ['transcription', 'routing', 'autoFailover'], autoFailover, options)
+          );
+        }
         content = applyEdits(
           content,
           modify(
@@ -1050,28 +1681,33 @@ function GatewayEditor({
           )
         );
       }
-      const validation = await client.operations['runtime.validate']({
-        files: [{ id, content }],
-        mode: 'safe',
-      });
-      if (!validation.valid) throw new Error('Candidate validation failed.');
-      const result = await client.operations['runtime.file-update']({
-        id,
-        kind,
-        content,
-        expectedRevision: base.file.revision,
-      });
-      setPersisted(result.file.revision);
-      // Re-read after the write before advancing the next CAS base; the active catalog is a separate read.
-      // A denied observation owns its own read retry; the successful write must not be replayed.
-      acceptBase(await read.refetch());
+    }
+    return content;
+  }
+  const editor = useFileDraft(
+    client,
+    id,
+    [...settingsKeys.aiInterface, 'source', id],
+    decode,
+    encode
+  );
+  const { current, read, save, invalid } = editor;
+  const fields = current?.value;
+  function edit(change: Partial<Fields>) {
+    if (fields) editor.edit({ ...fields, ...change });
+  }
+  const cannotSave =
+    disconnected || editor.blocked || (target.type === 'metadata' && fields?.masked === true);
+  function submit() {
+    if (cannotSave) return;
+    editor.submit(() => {
+      void read.refetch();
       onChanged();
-    },
-  });
+    });
+  }
   const create = useMutation({
     mutationFn: () => client.operations['runtime.file-create']({ id, kind }),
     onSuccess: () => {
-      setInvalid(false);
       void read.refetch();
     },
   });
@@ -1086,21 +1722,21 @@ function GatewayEditor({
     <div className="flex min-w-0 flex-col gap-3">
       {read.isLoading ? (
         <Skeleton lines={3} />
-      ) : read.isError ? (
+      ) : read.isError && !invalid ? (
         <>
-          <InlineAlert
-            message={failureMessage(read.error, 'Source read')}
-            onRetry={async () => acceptBase(await read.refetch())}
-          />
-          {read.error instanceof ApiCallError &&
+          <InlineAlert message={failureMessage(read.error, 'Source read')} onRetry={editor.check} />
+          {!current &&
+          read.error instanceof ApiCallError &&
           read.error.status === 404 &&
-          target.type === 'metadata' ? (
+          (target.type === 'metadata' || target.type === 'preset') ? (
             <Button
               size="sm"
               isDisabled={disconnected || create.isPending}
               onPress={() => create.mutate()}
             >
-              Create extension catalog
+              {target.type === 'preset'
+                ? 'Create default model preset'
+                : 'Create extension catalog'}
             </Button>
           ) : null}
         </>
@@ -1113,37 +1749,67 @@ function GatewayEditor({
       ) : null}
       {invalid ? (
         <InlineAlert
-          message="Authored source is invalid or the selected model route is missing. Inspect Configuration and retry."
-          onRetry={async () => acceptBase(await read.refetch())}
+          message={
+            target.type === 'preset'
+              ? 'model-presets.jsonc contains invalid structure, duplicate keys, or unsupported fields and cannot be edited here. Inspect model-presets.jsonc in Configuration and retry.'
+              : 'Authored source is invalid or the selected model route is missing. Inspect Configuration and retry.'
+          }
+          onRetry={editor.check}
         />
       ) : null}
-      {base ? (
+      {editor.notice((latest) =>
+        target.type === 'preset'
+          ? latest.presetRows
+              .map((row) => `${row.displayProvider} / ${row.displayModel}`)
+              .join('\n') || 'No entries'
+          : [
+              latest.draft,
+              target.type === 'routing'
+                ? `${latest.strategy} ${latest.pick}`
+                : target.type === 'transcription'
+                  ? `Automatic failover: ${latest.autoFailover}`
+                  : '',
+            ].join('\n')
+      )}
+      {current && fields ? (
         <>
-          <p className="text-sm text-fg-muted">Read revision: {base.file.revision}</p>
-          {target.type === 'routing' || target.type === 'transcription' ? (
-            <RouteChainEditor
-              draft={draft}
-              onChange={(value) => {
-                setDraft(value);
-                save.reset();
-              }}
+          <p role="status" className="text-sm text-fg-muted">
+            Read revision: {current.base.file.revision}
+          </p>
+          {target.type === 'preset' ? (
+            <PresetTierEditor
+              rows={fields.presetRows}
+              onChange={(presetRows) => edit({ presetRows })}
               disabled={disconnected || save.isPending}
             />
           ) : null}
-          <details {...(target.type === 'metadata' ? { open: true } : {})}>
-            <summary className="cursor-pointer text-sm text-fg">
-              {target.type === 'metadata' ? 'Extension source' : 'Route source'}
-            </summary>
-            <JsonDraft
-              label={target.type === 'metadata' ? 'Extension metadata JSON' : 'Ordered routes JSON'}
-              value={draft}
-              onChange={(value) => {
-                setDraft(value);
-                save.reset();
-              }}
-              disabled={disconnected || save.isPending}
+          {fields.masked ? (
+            <p className="text-sm text-fg-muted">
+              Some values are hidden. Edit the source in Configuration.
+            </p>
+          ) : null}
+          {target.type === 'routing' || target.type === 'transcription' ? (
+            <RouteChainEditor
+              draft={fields.draft}
+              onChange={(draft) => edit({ draft })}
+              disabled={fields.masked || disconnected || save.isPending}
             />
-          </details>
+          ) : null}
+          {target.type !== 'preset' ? (
+            <details {...(target.type === 'metadata' ? { open: true } : {})}>
+              <summary className="cursor-pointer text-sm text-fg">
+                {target.type === 'metadata' ? 'Extension source' : 'Route source'}
+              </summary>
+              <JsonDraft
+                label={
+                  target.type === 'metadata' ? 'Extension metadata JSON' : 'Ordered routes JSON'
+                }
+                value={fields.draft}
+                onChange={(draft) => edit({ draft })}
+                disabled={fields.masked || disconnected || save.isPending}
+              />
+            </details>
+          ) : null}
           {target.type === 'routing' ? (
             <div className="flex flex-col gap-2">
               <Picker
@@ -1154,31 +1820,27 @@ function GatewayEditor({
                   { id: 'rotate', label: 'Rotate' },
                   { id: 'smart', label: 'Smart' },
                 ]}
-                selectedKey={strategy}
+                selectedKey={fields.strategy}
                 onSelectionChange={(key) => {
                   if (key === 'order' || key === 'manual' || key === 'rotate' || key === 'smart') {
-                    setStrategy(key);
-                    save.reset();
+                    edit({ strategy: key });
                   }
                 }}
                 isDisabled={disconnected || save.isPending}
               />
-              {strategy === 'manual' && !isShippedRoutesDraft(draft) ? (
+              {fields.strategy === 'manual' && !isPresetRoutesDraft(fields.draft) ? (
                 <TextField
                   label="Pinned direct member id (optional)"
-                  value={pick}
-                  onChange={(value) => {
-                    setPick(value);
-                    save.reset();
-                  }}
+                  value={fields.pick}
+                  onChange={(pick) => edit({ pick })}
                   isDisabled={disconnected || save.isPending}
                 />
               ) : null}
             </div>
           ) : target.type === 'transcription' ? (
             <Switch
-              isSelected={autoFailover}
-              onChange={setAutoFailover}
+              isSelected={fields.autoFailover}
+              onChange={(autoFailover) => edit({ autoFailover })}
               isDisabled={disconnected || save.isPending}
             >
               Automatic failover
@@ -1190,38 +1852,43 @@ function GatewayEditor({
               inheritance.
             </p>
           ) : null}
-          {save.isError ? (
+          {(save.isError || save.data?.checked.valid === false) && !editor.issue ? (
             <InlineAlert
               message={failureMessage(save.error, 'Configuration save')}
-              onRetry={() => save.mutate()}
+              onRetry={cannotSave ? undefined : submit}
             />
           ) : null}
-          {persisted ? (
-            <p role="status" className="text-xs text-fg">
-              Persisted revision: {persisted}
-            </p>
+          {save.data?.revision ? (
+            <>
+              <p role="status" className="text-xs text-fg">
+                Persisted revision: {save.data.revision}
+              </p>
+              <SaveDiagnostics diagnostics={save.data.diagnostics} />
+            </>
           ) : null}
           <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              isDisabled={disconnected || save.isPending || read.isError || read.isFetching}
-              onPress={() => save.mutate()}
-            >
-              {target.type === 'metadata'
-                ? 'Save extension'
-                : target.type === 'transcription'
-                  ? 'Save transcription chain'
-                  : 'Save routes'}
-            </Button>
+            {!invalid ? (
+              <Button size="sm" isDisabled={cannotSave} onPress={submit}>
+                {target.type === 'metadata'
+                  ? 'Save extension'
+                  : target.type === 'preset'
+                    ? 'Save preset'
+                    : target.type === 'transcription'
+                      ? 'Save transcription chain'
+                      : 'Save routes'}
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="secondary"
               isDisabled={read.isFetching || save.isPending}
-              onPress={async () => acceptBase(await read.refetch())}
+              onPress={editor.check}
             >
               Reload source revision
             </Button>
-            {target.type === 'routing' || target.type === 'transcription' ? (
+            {target.type === 'routing' ||
+            target.type === 'preset' ||
+            target.type === 'transcription' ? (
               <Button
                 variant="secondary"
                 isDisabled={disconnected || reload.isPending}
@@ -1234,7 +1901,9 @@ function GatewayEditor({
           <p className="text-sm text-fg-muted">
             {target.type === 'metadata'
               ? 'Activation requires restart; the active values above remain authoritative.'
-              : 'Persisting routes does not apply them. Use Reload configuration to apply them.'}
+              : target.type === 'preset'
+                ? 'Saving the preset does not apply it. Use Reload configuration to apply it.'
+                : 'Persisting routes does not apply them. Use Reload configuration to apply them.'}
           </p>
         </>
       ) : null}
@@ -1379,6 +2048,7 @@ function LogicalModelCard({
   metadataProfiles,
   anchorRef,
   onEditRoute,
+  onEditPreset,
   onEditMetadata,
 }: {
   model: GatewayModel;
@@ -1387,6 +2057,7 @@ function LogicalModelCard({
   metadataProfiles: ProviderRegistryEntry[];
   anchorRef?: Ref<HTMLElement>;
   onEditRoute: () => void;
+  onEditPreset?: () => void;
   onEditMetadata: (target: { type: 'metadata'; key: string; model: string }) => void;
 }) {
   const routes = model.routes ?? [];
@@ -1462,8 +2133,29 @@ function LogicalModelCard({
             </ul>
           </details>
         ) : null}
+        {model.presetEntries !== undefined ? (
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-bold text-fg-strong">Default model preset</p>
+            {model.presetEntries.length > 0 ? (
+              <ol className="flex flex-col gap-1">
+                {model.presetEntries.map((entry, index) => (
+                  <li key={`${entry.provider}:${entry.model}`} className="text-sm text-fg">
+                    {index + 1}. {entry.provider} · {entry.model} — {presetEntryStatusText(entry)}
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="text-sm text-fg-muted">No preset entries configured.</p>
+            )}
+          </div>
+        ) : null}
         <ModelMetadata profiles={metadataProfiles} onEdit={onEditMetadata} />
-        <div>
+        <div className="flex flex-wrap gap-2">
+          {onEditPreset ? (
+            <Button variant="secondary" onPress={onEditPreset}>
+              Edit preset
+            </Button>
+          ) : null}
           <Button variant="secondary" onPress={onEditRoute}>
             Edit route
           </Button>
@@ -1627,6 +2319,13 @@ export function LocalSmallLlmCard({
   );
 }
 
+function titleChoice(content: string): string | null {
+  const id = parseObject(content).titleLogicalModelId;
+  if (id === undefined) return null;
+  if (typeof id !== 'string' || !id) throw new Error('Invalid title model.');
+  return id;
+}
+
 /** Binds fresh thread titles to one logical model through the existing Gateway save and reload. */
 export function TitleModelBinding({
   client,
@@ -1639,11 +2338,23 @@ export function TitleModelBinding({
   diagnostics: ClientAppDiagnostics | undefined;
   onChanged: () => void;
 }) {
-  const saved = diagnostics?.gateway.titleModelId ?? 'off';
-  const [draft, setDraft] = useState<{ base: string; value: string } | null>(null);
-  const selected = draft?.base === saved ? draft.value : saved;
-  const [written, setWritten] = useState<{ base: string; value: string } | null>(null);
-  const persisted = written?.base === saved ? written.value : saved;
+  const active = diagnostics?.gateway.titleModelId ?? null;
+  const editor = useFileDraft(
+    client,
+    diagnostics ? 'gateway.jsonc' : null,
+    [...settingsKeys.aiInterface, 'source', 'gateway.jsonc'],
+    titleChoice,
+    (content, selected) =>
+      applyEdits(
+        content,
+        modify(content, ['titleLogicalModelId'], selected ?? undefined, {
+          formattingOptions: { insertSpaces: true, tabSize: 2 },
+        })
+      )
+  );
+  const { current, read, save } = editor;
+  const selected = current?.value;
+  const persisted = current && titleChoice(current.base.content);
   const reload = useMutation({
     mutationFn: async () => {
       try {
@@ -1661,78 +2372,77 @@ export function TitleModelBinding({
       if (message === null) onChanged();
     },
   });
-  const save = useMutation({
-    onMutate: () => reload.reset(),
-    mutationFn: async () => {
-      const read = await client.operations['runtime.file-read']({ id: 'gateway.jsonc' });
-      if (!read.file.revision) throw new Error('Source revision unavailable.');
-      const content = applyEdits(
-        read.content,
-        modify(read.content, ['titleLogicalModelId'], selected === 'off' ? undefined : selected, {
-          formattingOptions: { insertSpaces: true, tabSize: 2 },
-        })
-      );
-      const validation = await client.operations['runtime.validate']({
-        files: [{ id: 'gateway.jsonc', content }],
-        mode: 'safe',
-      });
-      if (!validation.valid) throw new Error('Candidate validation failed.');
-      await client.operations['runtime.file-update']({
-        id: 'gateway.jsonc',
-        kind: 'gateway',
-        content,
-        expectedRevision: read.file.revision,
-      });
-      return { base: saved, value: selected };
-    },
-    onSuccess: (choice) => {
-      setWritten(choice);
-      reload.mutate();
-    },
-  });
   const pending = save.isPending || reload.isPending;
-  const showReload = !diagnostics || (written?.base === saved && selected === persisted);
+  const blocked = disconnected || editor.blocked || pending || selected === persisted;
+  function submit() {
+    if (blocked) return;
+    reload.reset();
+    editor.submit(() => reload.mutate());
+  }
+  const showReload = !diagnostics || (save.data?.revision && selected === persisted);
   const feedback = reload.isPending ? (
     <p role="status">Title model saved. Reloading configuration…</p>
   ) : showReload && reload.data ? (
     <InlineAlert
       message={reload.data}
-      onRetry={diagnostics && !disconnected && !pending ? () => reload.mutate() : undefined}
+      onRetry={
+        diagnostics && !disconnected && !pending && !editor.blocked
+          ? () => reload.mutate()
+          : undefined
+      }
     />
-  ) : save.isError ? (
+  ) : (save.isError || save.data?.checked.valid === false) && !editor.issue ? (
     <InlineAlert
       message={failureMessage(save.error, 'Save title model')}
-      onRetry={diagnostics && !disconnected && !pending ? () => save.mutate() : undefined}
+      onRetry={diagnostics && !blocked ? submit : undefined}
     />
   ) : null;
   if (!diagnostics) return feedback;
   const items = [
-    { id: 'off', label: 'Off' },
-    ...diagnostics.gateway.models.map((model) => ({ id: model.id, label: model.displayName })),
+    { id: 'none', model: null, label: 'Off' },
+    ...diagnostics.gateway.models.map(({ id, displayName }) => ({
+      id: `model:${id}`,
+      model: id,
+      label: displayName,
+    })),
   ];
-  if (!items.some((item) => item.id === saved)) items.push({ id: saved, label: saved });
+  if (selected && !items.some((item) => item.model === selected))
+    items.push({ id: `model:${selected}`, model: selected, label: selected });
+  const label = (id: string | null) => items.find((item) => item.model === id)?.label ?? id;
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <Picker
-        label="Title model"
-        items={items}
-        selectedKey={selected}
-        onSelectionChange={(key) => {
-          if (typeof key === 'string') {
-            setDraft({ base: saved, value: key });
-            save.reset();
-          }
-        }}
-        isDisabled={disconnected || pending}
-      />
-      <Button
-        className="w-fit"
-        variant="secondary"
-        isDisabled={disconnected || pending || selected === persisted}
-        onPress={() => save.mutate()}
-      >
-        Save title model
-      </Button>
+      <p>Active title model: {label(active)}</p>
+      {read.isLoading ? (
+        <Skeleton lines={2} />
+      ) : read.isError ? (
+        <InlineAlert
+          message={failureMessage(read.error, 'Title model read')}
+          onRetry={editor.check}
+        />
+      ) : null}
+      {editor.notice(label)}
+      {selected !== undefined ? (
+        <>
+          <Picker
+            label="Title model"
+            items={items}
+            selectedKey={selected === null ? 'none' : `model:${selected}`}
+            onSelectionChange={(key) => {
+              const choice = items.find((item) => item.id === key);
+              if (choice) editor.edit(choice.model);
+            }}
+            isDisabled={disconnected || pending}
+          />
+          <Button className="w-fit" variant="secondary" isDisabled={blocked} onPress={submit}>
+            Save title model
+          </Button>
+          {editor.issue === 'changed' && !read.isError ? (
+            <Button variant="secondary" isDisabled={read.isFetching} onPress={editor.check}>
+              Reload source revision
+            </Button>
+          ) : null}
+        </>
+      ) : null}
       {feedback}
     </div>
   );
@@ -1927,13 +2637,17 @@ export function GatewayConfiguration({
   const editingModel =
     editing?.type === 'routing'
       ? diagnostics?.gateway.models.find((model) => model.id === editing.id)
-      : undefined;
+      : editing?.type === 'preset'
+        ? diagnostics?.gateway.models.find((model) => model.id === editing.tier)
+        : undefined;
   const editorTitle =
     editing?.type === 'metadata'
       ? `Edit metadata ${editing.key} / ${editing.model}`
-      : editing?.type === 'transcription'
-        ? 'Edit transcription chain'
-        : 'Edit route';
+      : editing?.type === 'preset'
+        ? 'Edit preset'
+        : editing?.type === 'transcription'
+          ? 'Edit transcription chain'
+          : 'Edit route';
   const gatewayModelNotice = diagnostics?.gateway.modelNotice;
   return (
     <section
@@ -2013,6 +2727,9 @@ export function GatewayConfiguration({
                 metadataProfiles={metadataProfiles}
                 anchorRef={model.id === requestedModel ? anchorRef : undefined}
                 onEditRoute={() => setEditing({ type: 'routing', id: model.id })}
+                {...(model.presetEntries !== undefined
+                  ? { onEditPreset: () => setEditing({ type: 'preset', tier: model.id }) }
+                  : {})}
                 onEditMetadata={setEditing}
               />
             ))

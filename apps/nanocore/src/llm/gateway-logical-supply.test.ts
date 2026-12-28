@@ -119,7 +119,7 @@ it('native all skips empty and mixed groups and keeps recursively unambiguous Co
   expect(() => resolveHarnessLogicalModelCatalog(config, registry, ['mixed'])).toThrow(/mixed/);
 });
 
-it('intersects the known 64k and 128k leaves including offline supply, excluding a leaf without context', () => {
+it('excludes a missing-key leaf and an unknown-context leaf from the shared contract while intersecting both when keyed', () => {
   const small = {
     ...profile('small', 'native-small', 64000),
     kind: 'direct' as const,
@@ -136,16 +136,18 @@ it('intersects the known 64k and 128k leaves including offline supply, excluding
     model('known', [leaf('small'), leaf('large')])
   );
   const registry = new ProviderRegistry([small, profile('large'), unknown]);
-  const root = resolveLogicalModel(config, registry, 'combined', undefined, () => false);
-  expect(root?.contract?.context).toBe(64000);
-  expect(root?.capabilities).toContain('tool-calling');
-  expect(root?.routes).toContainEqual(
+  const unkeyed = resolveLogicalModel(config, registry, 'combined', undefined, () => false);
+  expect(unkeyed?.contract?.context).toBe(128000);
+  expect(unkeyed?.capabilities).toContain('tool-calling');
+  expect(unkeyed?.routes).toContainEqual(
     expect.objectContaining({
       providerProfileId: 'unknown',
       available: false,
       unavailableReason: 'provider_not_dispatchable',
     })
   );
+  const keyed = resolveLogicalModel(config, registry, 'combined', undefined, () => true);
+  expect(keyed?.contract?.context).toBe(64000);
 });
 
 async function publicRoutes(config: ReturnType<typeof gateway>, registry = available) {

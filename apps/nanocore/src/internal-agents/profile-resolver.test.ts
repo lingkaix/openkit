@@ -130,7 +130,16 @@ describe('internal role profile resolution', () => {
         secretRef: 'vault://vault_openai',
       },
     ]);
-    const shippedGateway = {
+    const presetConfig = {
+      schemaVersion: 1 as const,
+      tiers: {
+        pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
+        core: [{ provider: 'openai', model: 'gpt-6.2-sol' }],
+        flash: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
+        lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
+      },
+    };
+    const presetGateway = {
       schemaVersion: 1 as const,
       enabled: true,
       defaultLogicalModelId: 'core',
@@ -140,19 +149,19 @@ describe('internal role profile resolution', () => {
           id: 'core',
           displayName: 'Core',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
         {
           id: 'flash',
           displayName: 'Flash',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
         {
           id: 'pro',
           displayName: 'Pro',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
       ],
     };
@@ -164,21 +173,56 @@ describe('internal role profile resolution', () => {
     const wsId = 'ws_00000000-0000-7000-8000-000000000001';
     const connected = (ref: string | undefined) => ref === 'vault://vault_openai';
 
-    // Untouched shipped Knowledge Manager default prefers flash (empty shipped tier) -> falls back to core.
+    // Untouched shipped Knowledge Manager default prefers flash (empty preset tier) -> falls back to core.
     const kmFallback = resolveInternalRoleProfile({
       roleId: 'knowledge-manager',
       workspaceId: wsId,
-      gatewayConfig: shippedGateway,
+      gatewayConfig: presetGateway,
       providerRegistry: coreOnlyProviders,
       providerCredentialConfigured: connected,
+      modelPresets: presetConfig,
       profilesConfig,
     });
     expect(kmFallback?.logicalModel.id).toBe('core');
+
+    // When model-presets.jsonc is missing (modelPresets: null), there is no fallback to core.
+    const explicitCoreGateway = {
+      ...presetGateway,
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
+          routes: [
+            { id: 'direct-core', providerProfileId: 'openai', providerModel: 'gpt-6.2-sol' },
+          ],
+        },
+        {
+          id: 'flash',
+          displayName: 'Flash',
+          contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
+          routes: 'preset' as const,
+        },
+      ],
+    };
+    expect(
+      resolveInternalRoleProfile({
+        roleId: 'knowledge-manager',
+        workspaceId: wsId,
+        gatewayConfig: explicitCoreGateway,
+        providerRegistry: coreOnlyProviders,
+        providerCredentialConfigured: connected,
+        modelPresets: null,
+        profilesConfig,
+      })
+    ).toBeNull();
+
     const disconnected = {
       roleId: 'knowledge-manager',
-      gatewayConfig: shippedGateway,
+      gatewayConfig: presetGateway,
       providerRegistry: coreOnlyProviders,
       providerCredentialConfigured: () => false,
+      modelPresets: presetConfig,
       profilesConfig,
     };
     expect(inspectInternalRoleModel(disconnected)).toMatchObject({
@@ -197,9 +241,10 @@ describe('internal role profile resolution', () => {
     const serverAuthoredDefault = resolveInternalRoleProfile({
       roleId: 'goal-orchestrator',
       workspaceId: wsId,
-      gatewayConfig: shippedGateway,
+      gatewayConfig: presetGateway,
       providerRegistry: coreOnlyProviders,
       providerCredentialConfigured: connected,
+      modelPresets: presetConfig,
       profilesConfig: { schemaVersion: 1, defaultLogicalModelId: 'flash', profiles: [] },
     });
     expect(serverAuthoredDefault?.logicalModel.id).toBe('flash');
@@ -211,9 +256,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'assistant',
         workspaceId: wsId,
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: {
           schemaVersion: 1,
           defaultLogicalModelId: 'core',
@@ -237,9 +283,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'assistant',
         workspaceId: wsId,
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: {
           schemaVersion: 1,
           defaultLogicalModelId: 'core',
@@ -260,9 +307,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'knowledge-manager',
         workspaceId: wsId,
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: {
           schemaVersion: 1,
           defaultLogicalModelId: 'core',
@@ -286,9 +334,10 @@ describe('internal role profile resolution', () => {
         roleId: 'assistant',
         workspaceId: wsId,
         requestedLogicalModelId: 'pro',
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig,
       })
     ).toBeNull();
@@ -298,9 +347,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'knowledge-manager',
         workspaceId: wsId,
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig,
         workspaceConfig: {
           schemaVersion: 1,
@@ -321,9 +371,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'knowledge-manager',
         workspaceId: wsId,
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig,
         userConfig: {
           schemaVersion: 1,
@@ -342,9 +393,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'knowledge-manager',
         workspaceId: wsId,
-        gatewayConfig: shippedGateway,
+        gatewayConfig: presetGateway,
         providerRegistry: coreOnlyProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig,
         workspaceConfig: {
           schemaVersion: 1,
@@ -392,6 +444,15 @@ describe('internal role profile resolution', () => {
 
     // 1. Workspace selects profile `explicit-private` preferring `only-private` with `routes: []`
     // and compatible `['core']`: must stay null (never silently switch to `core`).
+    const presetConfig = {
+      schemaVersion: 1 as const,
+      tiers: {
+        pro: [{ provider: 'openai', model: 'gpt-6.3-astra' }],
+        core: [{ provider: 'openai', model: 'gpt-6.2-sol' }],
+        flash: [{ provider: 'openai', model: 'gpt-6.1-terra' }],
+        lite: [{ provider: 'openai', model: 'gpt-6-luna' }],
+      },
+    };
     const privateGateway = {
       schemaVersion: 1 as const,
       enabled: true,
@@ -402,7 +463,7 @@ describe('internal role profile resolution', () => {
           id: 'core',
           displayName: 'Core',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
         {
           id: 'only-private',
@@ -433,6 +494,7 @@ describe('internal role profile resolution', () => {
         gatewayConfig: privateGateway,
         providerRegistry: richProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: privateProfiles,
         workspaceConfig: {
           schemaVersion: 1,
@@ -455,11 +517,12 @@ describe('internal role profile resolution', () => {
         gatewayConfig: privateGateway,
         providerRegistry: richProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: privateProfiles,
       })
     ).toBeNull();
 
-    // 2. An authored `flash` with `routes: []` (not `routes: 'shipped'`) stays empty and never falls back to `core`.
+    // 2. An authored `flash` with `routes: []` (not `routes: 'preset'`) stays empty and never falls back to `core`.
     const authoredEmptyFlashGateway = {
       schemaVersion: 1 as const,
       enabled: true,
@@ -470,7 +533,7 @@ describe('internal role profile resolution', () => {
           id: 'core',
           displayName: 'Core',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
         {
           id: 'flash',
@@ -492,11 +555,12 @@ describe('internal role profile resolution', () => {
         gatewayConfig: authoredEmptyFlashGateway,
         providerRegistry: richProviders,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: kmProfiles,
       })
     ).toBeNull();
 
-    // 3. A shipped tier that HAS computed supply but lacks a required capability stays refused
+    // 3. A preset tier that HAS computed supply but lacks a required capability stays refused
     // instead of switching to `core`.
     const shippedWithNonToolFlash = new ProviderRegistry([
       {
@@ -521,7 +585,7 @@ describe('internal role profile resolution', () => {
         secretRef: 'vault://vault_openai',
       },
     ]);
-    const shippedBothGateway = {
+    const presetBothGateway = {
       schemaVersion: 1 as const,
       enabled: true,
       defaultLogicalModelId: 'core',
@@ -531,13 +595,13 @@ describe('internal role profile resolution', () => {
           id: 'core',
           displayName: 'Core',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
         {
           id: 'flash',
           displayName: 'Flash',
           contextManagement: [{ type: 'compaction' as const, compactThreshold: 128_000 }],
-          routes: 'shipped' as const,
+          routes: 'preset' as const,
         },
       ],
     };
@@ -545,9 +609,10 @@ describe('internal role profile resolution', () => {
       resolveInternalRoleProfile({
         roleId: 'knowledge-manager',
         workspaceId: wsId,
-        gatewayConfig: shippedBothGateway,
+        gatewayConfig: presetBothGateway,
         providerRegistry: shippedWithNonToolFlash,
         providerCredentialConfigured: connected,
+        modelPresets: presetConfig,
         profilesConfig: kmProfiles,
       })
     ).toBeNull();

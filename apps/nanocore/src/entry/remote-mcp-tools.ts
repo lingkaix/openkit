@@ -11,7 +11,6 @@ import { compareCodeUnits, RequestIdSchema, WorkspaceIdSchema } from '@openkit/p
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { modelToolInputSchema } from '../tool-input.js';
-import { REMOTE_MCP_INSTRUCTIONS } from './remote-mcp-guide.js';
 import { compactInputContract } from './remote-mcp-input-contract.js';
 
 /*
@@ -51,7 +50,8 @@ const effectOf = (mutating: boolean) => ({
 const FIXED_TOOLS = [
   {
     name: 'openkit_search',
-    description: `${REMOTE_MCP_INSTRUCTIONS} Use kind "skill" to find Skills, with workspaceId when you know it. Leave kind out to find operations. A result is not a permission.`,
+    description:
+      'Search Workspace Skills (kind "skill", with workspaceId when you know it) or OpenKit operations (leave kind out). A result shows what exists, not a permission.',
     inputSchema: toolInput(searchInput),
     annotations: effectOf(false),
   },

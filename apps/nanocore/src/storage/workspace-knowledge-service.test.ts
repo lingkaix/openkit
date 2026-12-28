@@ -1,17 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { allocateEntityId, formatReferenceUri } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  formatReferenceUri,
+  KnowledgeContentReferenceSchema,
+} from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
 import { createAppSearchOperation } from '../entry/app-search.js';
+import { appendThreadMessage, openThread } from '../history/thread-commands.js';
+import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { serializeSourcePointer } from '../knowledge/source-pointers.js';
 import {
   createKnowledgeOperationImplementations,
   createKnowledgeReviewAttentionSource,
@@ -25,7 +32,11 @@ import {
   workspaceNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import { CoreStorageClient, getCoreStorageClient } from './core-write-entry.js';
-import { fileWorkerExists, shutdownFileWorker } from './file-worker-client.js';
+import {
+  fileWorkerExists,
+  fileWorkerSearchKnowledgePages,
+  shutdownFileWorker,
+} from './file-worker-client.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
@@ -2340,6 +2351,446 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       () => appSearch['app.search']({ query: 'needle-broken-page' }, searchCtx)
     );
     expect(result.items).toEqual([]);
+  });
+
+  it('keeps one-pass app.search exact across two readers, withdrawal, multi-page damage, and cancellation', async () => {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ownerCtx = makeContext(fixture.workspaceId, ownerId);
+    const memberCtx = makeContext(fixture.workspaceId, memberId);
+    const nb0 = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+
+    const ownerHist = workspaceHistory(fixture.dataRoot, fixture.workspaceId, ownerCtx.caller);
+    const privateThread = await openThread(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      userId: ownerId,
+      visibility: 'private',
+      name: 'Private Search Source',
+    });
+    const sharedThread = await openThread(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      userId: ownerId,
+      visibility: 'workspace',
+      name: 'Shared Search Source',
+    });
+    const privMsg = await appendThreadMessage(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      threadId: privateThread.id,
+      text: 'Private source note.',
+    });
+    const sharedMsg = await appendThreadMessage(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      threadId: sharedThread.id,
+      text: 'Shared source note.',
+    });
+
+    const repoPath = join(
+      fixture.dataRoot,
+      'workspaces',
+      fixture.workspaceId,
+      'knowledge',
+      'notebook.git'
+    );
+    const makeSourcePage = (title: string, body: string, sourceRef: string) =>
+      makePage(title, body, fixture.workspaceId).replace(
+        'sources: []',
+        `sources: ${JSON.stringify([{ resource: sourceRef }])}`
+      );
+    const publish = (baseRevision: string, changes: Record<string, string | null>) => {
+      const nb = new KnowledgeNotebook({
+        repositoryPath: repoPath,
+        selectedRevision: baseRevision,
+      });
+      const rev = nb.prepareAndPublishSync({
+        baseRevision,
+        changes,
+        metadata: {
+          summary: 'Seed search access test',
+          changeRequest: { requestId: randomUUID(), inputDigest: digestOf(randomUUID()) },
+          producer: ownerCtx.actorRef,
+          authority: { kind: 'direct', instructionReference: 'test:search-access' },
+          sourceReferences: [],
+          externallyInfluenced: false,
+        },
+      });
+      fixture.workspace
+        .prepare('UPDATE notebook_heads SET notebook_commit = ? WHERE knowledge_base_id = ?')
+        .run(rev, nb0.knowledgeBaseId);
+      return rev;
+    };
+
+    // 60 private-source pages (page-000..page-059) followed by 50 shared-source pages (page-060..page-109).
+    const initialPages: Record<string, string> = {};
+    for (let i = 0; i < 110; i++) {
+      const id = `page-${String(i).padStart(3, '0')}`;
+      initialPages[`${id}.md`] = makeSourcePage(
+        `Lantern ${i}`,
+        `Common lantern word on page ${i}.`,
+        i < 60 ? `item:${privMsg.itemId}` : `item:${sharedMsg.itemId}`
+      );
+    }
+    const rev1 = publish(nb0.notebookRevision, initialPages);
+
+    const makeSnapshot = (actorUserId: string, sessionId: string) => ({
+      snapshots: [
+        {
+          dataRoot: fixture.dataRoot,
+          workspaceId: fixture.workspaceId,
+          generation: 1,
+          members: [ownerId, memberId].map((userId) => ({
+            workspace_id: fixture.workspaceId,
+            user_id: userId,
+            status: 'active' as const,
+            invitation_id: null,
+            joined_at: '2026-12-22T00:00:00.000Z',
+            removed_at: null,
+            revision: 1,
+            created_at: '2026-12-22T00:00:00.000Z',
+            updated_at: '2026-12-22T00:00:00.000Z',
+          })),
+          invitations: [],
+        },
+      ],
+      authority: {
+        dataRoot: fixture.dataRoot,
+        mode: 'workspace' as const,
+        targetWorkspaceId: fixture.workspaceId,
+        workspaces: {
+          [fixture.workspaceId]: {
+            workspaceId: fixture.workspaceId,
+            ownerUserId: ownerId,
+            status: 'active' as const,
+            lifecycleState: 'active' as const,
+            generation: 1,
+            deleteAfter: 0 as const,
+            revision: 1,
+          },
+        },
+        workspacesComplete: true,
+        actor: { kind: 'session' as const, userId: actorUserId, sessionId },
+        presentedSession: { userId: actorUserId, expiresAt: Date.now() + 60_000 },
+        users: {
+          [ownerId]: { active: true, kind: 'human' as const },
+          [memberId]: { active: true, kind: 'human' as const },
+        },
+        tokensById: {},
+      },
+    });
+
+    const search = searchWorkspaceKnowledge(fixture.dataRoot);
+    const runSearch = (ctx: AdmittedOperationContext, userId: string) =>
+      runInAdmission(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        async () =>
+          makeSnapshot(userId, ctx.actor.kind === 'session' ? (ctx.actor.sessionId ?? '') : ''),
+        () => search({ workspaceId: fixture.workspaceId, query: 'lantern', context: ctx })
+      );
+
+    // Owner sees first 50 pages + truncated: true; member sees exact 50 shared pages with truncated omitted.
+    const ownerRes = await runSearch(ownerCtx, ownerId);
+    expect(ownerRes.items.map(({ id }) => id)).toEqual(
+      Array.from({ length: 50 }, (_, i) => `page-${String(i).padStart(3, '0')}`)
+    );
+    expect(ownerRes.truncated).toBe(true);
+
+    const memberRes = await runSearch(memberCtx, memberId);
+    expect(memberRes.items.map(({ id }) => id)).toEqual(
+      Array.from({ length: 50 }, (_, i) => `page-${String(i + 60).padStart(3, '0')}`)
+    );
+    expect(memberRes.truncated).toBeUndefined();
+
+    // Withdrawing one shared page immediately removes it from the member's next search.
+    const rev2 = publish(rev1, { 'page-060.md': null });
+    const afterWithdraw = await runSearch(memberCtx, memberId);
+    expect(afterWithdraw.items).toHaveLength(49);
+    expect(afterWithdraw.items.map(({ id }) => id)).not.toContain('page-060');
+
+    // A cancelled request aborts cleanly without reporting recovery_required.
+    const cancelled = new AbortController();
+    cancelled.abort(new Error('search-cancelled'));
+    await expect(runSearch({ ...ownerCtx, signal: cancelled.signal }, ownerId)).rejects.toThrow(
+      'search-cancelled'
+    );
+
+    // Adding one unparseable page alongside many healthy matching pages still fails closed with recovery_required.
+    publish(rev2, {
+      'page-999-broken.md': '---\ntitle: [unterminated\n---\nUnparseable lantern body\n',
+    });
+    await expect(runSearch(ownerCtx, ownerId)).rejects.toMatchObject({
+      status: 503,
+      code: 'recovery_required',
+    });
+  });
+
+  it('search checks the same pages for every word with distinct registered Source pointers', async () => {
+    const ownerId = allocateEntityId('usr');
+    const memberId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId, memberId]);
+    fixtures.push(fixture);
+    const ops = createKnowledgeOperationImplementations({
+      dataRoot: fixture.dataRoot,
+      reviewRequiredPageIds: () => [],
+    });
+    const ownerCtx = makeContext(fixture.workspaceId, ownerId);
+    const memberCtx = makeContext(fixture.workspaceId, memberId);
+    const ownerScope = { kind: 'workspace' as const, workspaceId: fixture.workspaceId };
+
+    const ownerHist = workspaceHistory(fixture.dataRoot, fixture.workspaceId, ownerCtx.caller);
+    const privateThread = await openThread(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      userId: ownerId,
+      visibility: 'private',
+      name: 'Private registered source thread',
+    });
+    const sharedThread = await openThread(ownerHist, {
+      actor: ownerCtx.actorRef,
+      authentication: null,
+      requestId: randomUUID(),
+      userId: ownerId,
+      visibility: 'workspace',
+      name: 'Shared registered source thread',
+    });
+
+    const nb0 = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    const repoPath = join(
+      fixture.dataRoot,
+      'workspaces',
+      fixture.workspaceId,
+      'knowledge',
+      'notebook.git'
+    );
+    const notebook = new KnowledgeNotebook({
+      repositoryPath: repoPath,
+      selectedRevision: nb0.notebookRevision,
+    });
+    const scopeSchemaText = notebook.readScopeSchema(nb0.notebookRevision);
+    const now = '2026-12-01T00:00:00.000Z';
+
+    const changes: Record<string, string> = {};
+    const sourcePointers: Record<string, string> = {};
+    let firstPrivateSourceId = '';
+    for (let i = 0; i < 130; i++) {
+      const isPrivate = i < 120;
+      const sourceId = allocateEntityId('ks');
+      if (i === 0) firstPrivateSourceId = sourceId;
+      const raw = `Registered source content ${i}`;
+      const contentDigest = digestOf(raw);
+      const threadId = isPrivate ? privateThread.id : sharedThread.id;
+      sourcePointers[sourceId] = serializeSourcePointer({
+        ownerScope,
+        knowledgeBaseId: nb0.knowledgeBaseId,
+        scopeSchemaText,
+        source: {
+          id: sourceId,
+          kind: 'transcript',
+          title: `Source ${i}`,
+          uri: null,
+          contentDigest,
+          originatingThreadId: threadId,
+          originatingTurnId: null,
+          originatingFileId: null,
+          capturedAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        fields: {
+          uri: null,
+          capturedAt: now,
+          originatingThreadId: threadId,
+          originatingTurnId: null,
+          originatingFileId: null,
+          contentRef: KnowledgeContentReferenceSchema.parse({
+            knowledgeBaseId: nb0.knowledgeBaseId,
+            contentDigest,
+            range: null,
+            availability: 'available',
+            locator: { ownerScope, mount: 'managed', path: `sources/${sourceId}.txt` },
+          }),
+          byteLength: Buffer.byteLength(raw, 'utf8'),
+          mediaType: 'text/plain',
+          sourceKind: 'transcript',
+          captureChannel: 'knowledge.source.register',
+        },
+      });
+      const id = `src-page-${String(i).padStart(3, '0')}`;
+      const marker = isPrivate ? 'obsidian vaultnote' : 'shared beacon vaultnote';
+      changes[`${id}.md`] = makePage(
+        `Registered Page ${i}`,
+        `Entry ${i} carrying ${marker}.`,
+        fixture.workspaceId
+      ).replace(
+        'sources: []',
+        `sources: ${JSON.stringify([{ resource: `source:${sourceId}@${contentDigest}` }])}`
+      );
+    }
+
+    const rev1 = notebook.prepareAndPublishSync({
+      baseRevision: nb0.notebookRevision,
+      changes,
+      sourcePointers,
+      metadata: {
+        summary: 'Seed 120 private + 10 shared distinct registered source pages',
+        changeRequest: { requestId: randomUUID(), inputDigest: digestOf(randomUUID()) },
+        producer: { kind: 'user', id: ownerId },
+        authority: { kind: 'direct', instructionReference: 'test:distinct-sources' },
+        sourceReferences: [],
+      },
+    });
+    fixture.workspace
+      .prepare('UPDATE notebook_heads SET notebook_commit = ? WHERE knowledge_base_id = ?')
+      .run(rev1, nb0.knowledgeBaseId);
+
+    const makeSnapshot = (actorUserId: string, sessionId: string) => ({
+      snapshots: [
+        {
+          dataRoot: fixture.dataRoot,
+          workspaceId: fixture.workspaceId,
+          generation: 1,
+          members: [ownerId, memberId].map((id) => ({
+            workspace_id: fixture.workspaceId,
+            user_id: id,
+            status: 'active' as const,
+            invitation_id: null,
+            joined_at: '2026-12-22T00:00:00.000Z',
+            removed_at: null,
+            revision: 1,
+            created_at: '2026-12-22T00:00:00.000Z',
+            updated_at: '2026-12-22T00:00:00.000Z',
+          })),
+          invitations: [],
+        },
+      ],
+      authority: {
+        dataRoot: fixture.dataRoot,
+        mode: 'workspace' as const,
+        targetWorkspaceId: fixture.workspaceId,
+        workspaces: {
+          [fixture.workspaceId]: {
+            workspaceId: fixture.workspaceId,
+            ownerUserId: ownerId,
+            status: 'active' as const,
+            lifecycleState: 'active' as const,
+            generation: 1,
+            deleteAfter: 0 as const,
+            revision: 1,
+          },
+        },
+        workspacesComplete: true,
+        actor: { kind: 'session' as const, userId: actorUserId, sessionId },
+        presentedSession: { userId: actorUserId, expiresAt: Date.now() + 60_000 },
+        users: {
+          [ownerId]: { active: true, kind: 'human' },
+          [memberId]: { active: true, kind: 'human' },
+        },
+        tokensById: {},
+      },
+    });
+
+    const search = searchWorkspaceKnowledge(fixture.dataRoot);
+    const runQuery = (ctx: AdmittedOperationContext, userId: string, query: string) =>
+      runInAdmission(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        async () =>
+          makeSnapshot(userId, ctx.actor.kind === 'session' ? (ctx.actor.sessionId ?? '') : ''),
+        () => search({ workspaceId: fixture.workspaceId, query, context: ctx })
+      );
+
+    // Search checks the same pages for every word before filtering by match.
+    const identity = {
+      ownerScope,
+      knowledgeBaseId: nb0.knowledgeBaseId,
+      scopeSchemaText,
+    };
+    const absentRows = await fileWorkerSearchKnowledgePages({
+      repoPath,
+      revision: rev1,
+      query: 'nonexistent-quasar-term',
+      identity,
+    });
+    const presentRows = await fileWorkerSearchKnowledgePages({
+      repoPath,
+      revision: rev1,
+      query: 'obsidian',
+      identity,
+    });
+    expect(absentRows).toHaveLength(130);
+    expect(presentRows).toHaveLength(130);
+    expect(absentRows.map(({ id, origins }) => ({ id, origins }))).toEqual(
+      presentRows.map(({ id, origins }) => ({ id, origins }))
+    );
+    expect(absentRows.filter(({ matched }) => matched)).toHaveLength(0);
+    expect(presentRows.filter(({ matched }) => matched)).toHaveLength(120);
+
+    expect(await runQuery(memberCtx, memberId, 'nonexistent-quasar-term')).toEqual({ items: [] });
+    expect(await runQuery(memberCtx, memberId, 'obsidian')).toEqual({ items: [] });
+    const ownerPriv = await runQuery(ownerCtx, ownerId, 'obsidian');
+    expect(ownerPriv.items).toHaveLength(50);
+    expect(ownerPriv.truncated).toBe(true);
+    const memberMixed = await runQuery(memberCtx, memberId, 'vaultnote');
+    expect(memberMixed.items.map(({ id }) => id)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `src-page-${String(i + 120).padStart(3, '0')}`)
+    );
+    expect(memberMixed.truncated).toBeUndefined();
+
+    // Access rights are checked live on every search.
+    const closedSharedCtx: AdmittedOperationContext = {
+      ...memberCtx,
+      caller: {
+        kind: 'user',
+        userId: memberId,
+        isDeploymentAdministrator: false,
+        closed: {
+          threadIds: [sharedThread.id],
+          restrictedThreadIds: [sharedThread.id],
+          workspaceIds: [],
+        },
+      },
+    };
+    expect(await runQuery(closedSharedCtx, memberId, 'vaultnote')).toEqual({ items: [] });
+
+    // Aborting a search cancels cleanly without reporting recovery_required.
+    const cancelled = new AbortController();
+    cancelled.abort(new Error('registered-source-search-cancelled'));
+    await expect(
+      runQuery({ ...memberCtx, signal: cancelled.signal }, memberId, 'obsidian')
+    ).rejects.toThrow('registered-source-search-cancelled');
+
+    // A damaged registered Source pointer fails closed consistently across queries.
+    const objects = await notebook.objectsAsync(rev1);
+    const targetBlob = objects[`@sources/${firstPrivateSourceId}.md`]!;
+    unlinkSync(join(repoPath, 'objects', targetBlob.slice(0, 2), targetBlob.slice(2)));
+    await expect(runQuery(ownerCtx, ownerId, 'obsidian')).rejects.toMatchObject({
+      status: 503,
+      code: 'recovery_required',
+    });
+    await expect(runQuery(memberCtx, memberId, 'nonexistent-quasar-term')).rejects.toMatchObject({
+      status: 503,
+      code: 'recovery_required',
+    });
   });
 
   it('lists nested notebook pages with the digest and the updated time of each', async () => {
