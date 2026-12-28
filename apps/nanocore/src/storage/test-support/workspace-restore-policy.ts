@@ -172,10 +172,18 @@ export function managedBoundaryDocument(
   };
 }
 
-export async function createScopedPolicyRestoreFixture(roots: string[]) {
+export async function createScopedPolicyRestoreFixture(
+  roots: string[],
+  options?: { readonly seedLegacyConfigTemplates?: boolean }
+) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-scoped-policy-restore-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot);
+  ensureLayout(
+    dataRoot,
+    options?.seedLegacyConfigTemplates === undefined
+      ? undefined
+      : { seedLegacyConfigTemplates: options.seedLegacyConfigTemplates }
+  );
 
   const admin1 = allocateEntityId('usr');
   const member1 = allocateEntityId('usr');

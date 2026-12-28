@@ -38,6 +38,7 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
+import { mapVaultReferenceRow, type VaultReferenceRow } from '../vault/vault-native-codecs.js';
 import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
@@ -2035,7 +2036,9 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
   });
 
   it('A-POL-75 per-side Thread disclosure: evaluates each side Policy independently and fails closed when settings are unreadable', async () => {
-    const fx = await createScopedPolicyRestoreFixture(roots);
+    const fx = await createScopedPolicyRestoreFixture(roots, {
+      seedLegacyConfigTemplates: false,
+    });
     const { dataRoot, workspaceId, admin1, member1, threadId } = fx;
     const backupId = await fx.backupNow();
     const restricted = managedBoundaryDocument(
@@ -2242,11 +2245,15 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     const createdAt = new Date(capturedAt + 1).toISOString();
     const rotatedAt = new Date(capturedAt + 2).toISOString();
     const endedAt = new Date(capturedAt + 3).toISOString();
-    const inspectAfterChange = async (sql: string, at: string) => {
+    const inspectAfterChange = async (
+      sql: string,
+      at: string,
+      extraParams: Record<string, unknown> = {}
+    ) => {
       await shutdownAllCoreStorageClients({ drain: true });
       const db = new Database(fx.liveDbPath(1));
       try {
-        expect(db.prepare(sql).run({ refId, at }).changes).toBe(1);
+        expect(db.prepare(sql).run({ refId, at, ...extraParams }).changes).toBe(1);
       } finally {
         db.close();
       }
@@ -2301,12 +2308,14 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       withdrawnAfterCaptureReferenceIds: [],
     });
 
+    const expectedEndedBy = { kind: 'user', id: caller1.userId } as const;
     const withdrawn = await inspectAfterChange(
       `UPDATE vault_references
        SET status = 'revoked', updated_at = @at, ended_at = @at,
-           ended_by_json = '{"kind":"user","id":"usr_1"}', ended_reason = 'withdrawn'
+           ended_by_json = @endedByJson, ended_reason = 'withdrawn'
        WHERE reference_id = @refId`,
-      endedAt
+      endedAt,
+      { endedByJson: JSON.stringify(expectedEndedBy) }
     );
     const revoked = { ...v2, status: 'revoked', updatedAt: endedAt, endedAt };
     const withdrawnRefs = withdrawn.live.inventory.vaultMetadata.references;
@@ -2390,6 +2399,20 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
         );
         expect(restoredDs?.revisionId).toBe(publishedDataSourcesRevisionId);
         expect(restoredDs?.documentDigest).toBe(publishedDataSourcesDigest);
+        const revokedRow = db
+          .prepare('SELECT * FROM vault_references WHERE reference_id = ?')
+          .get(refId) as VaultReferenceRow | undefined;
+        expect(revokedRow).toBeDefined();
+        const mappedRevoked = mapVaultReferenceRow(revokedRow!);
+        expect(mappedRevoked).toMatchObject({
+          referenceId: refId,
+          status: 'revoked',
+          currentVersion: 2,
+          updatedAt: endedAt,
+          endedAt,
+          endedBy: expectedEndedBy,
+          createdBy: null,
+        });
       } finally {
         db.close();
       }
