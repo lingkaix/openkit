@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, readlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,15 +16,21 @@ import { disposeCores, ok, runRestoreCommand, startCore } from '../test-support/
  */
 const ARCHIVES = fileURLToPath(new URL('../test-support/older-data-roots/', import.meta.url));
 
-/** Every file under one directory with the digest of its bytes. */
+/** Every directory, symlink target, and regular-file digest under one directory. */
 async function digests(root: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile()) continue;
     const path = join(entry.parentPath, entry.name);
-    files[path.slice(root.length)] = createHash('sha256')
-      .update(await readFile(path))
-      .digest('hex');
+    const rel = path.slice(root.length);
+    if (entry.isDirectory()) {
+      files[rel] = 'directory';
+    } else if (entry.isSymbolicLink()) {
+      files[rel] = `symlink:${await readlink(path)}`;
+    } else if (entry.isFile()) {
+      files[rel] = `file:${createHash('sha256')
+        .update(await readFile(path))
+        .digest('hex')}`;
+    }
   }
   return files;
 }

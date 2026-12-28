@@ -6,15 +6,22 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
+import { acquireDataRootLock, dataRootLockPath } from '../bootstrap/lock.js';
+import { createBootId } from '../bootstrap/readiness.js';
+import {
+  assertEarlierReleaseRootRefused,
+  bootConfigPath,
+  legacyMixedServerConfigPath,
+} from '../config/boot-config.js';
 import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
 import { coreDbPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -33,7 +40,7 @@ afterEach(() => {
 
 afterAll(disposeCores);
 
-/** SHA-256 digest map of every regular file under a root (skipping unreadable entries cleanly). */
+/** Snapshot of directories, symlink targets, and regular-file SHA-256 digests under a root. */
 function treeDigests(root: string): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (dir: string) => {
@@ -42,14 +49,35 @@ function treeDigests(root: string): Record<string, string> {
     )) {
       const full = join(dir, entry.name);
       const rel = full.slice(root.length);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.isFile())
-        out[rel] = createHash('sha256').update(readFileSync(full)).digest('hex');
-      else if (entry.isSymbolicLink()) out[rel] = 'symlink';
+      if (entry.isDirectory()) {
+        out[rel] = 'directory';
+        walk(full);
+      } else if (entry.isFile()) {
+        out[rel] = `file:${createHash('sha256').update(readFileSync(full)).digest('hex')}`;
+      } else if (entry.isSymbolicLink()) {
+        out[rel] = `symlink:${readlinkSync(full)}`;
+      }
     }
   };
   if (existsSync(root)) walk(root);
   return out;
+}
+
+/** Asserts the owner throws exact `unconverted_root_requires_stopped_conversion` (409). */
+function assertOwnerEarlierReleaseCode(dataRoot: string, expectUnsafeMarker = false): void {
+  let caught: unknown;
+  try {
+    assertEarlierReleaseRootRefused(dataRoot);
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toMatchObject({
+    status: 409,
+    code: 'unconverted_root_requires_stopped_conversion',
+  });
+  const message = (caught as Error).message;
+  if (expectUnsafeMarker) assertUnreadableOrNonRegularServerConfigRefusal(message);
+  else assertEarlierReleaseRootRefusal(message);
 }
 
 /** Asserts the design-confirm operator refusal for any root carrying regular `config/server.jsonc`. */
@@ -169,21 +197,24 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     mkdirSync(join(dataRoot, 'config'), { recursive: true });
     writeFileSync(strayLegacyPath, strayLegacyBytes);
 
-    // 3. Full real Core boot MUST fail closed during the critical "config" phase with
-    //    unconverted_mixed_root BEFORE any legacy template, auth secret, listener, Vault, or
-    //    recovery step runs.
+    // 3. Full real Core boot MUST fail closed during data-root-admission with the earlier-release
+    //    refusal (code unconverted_root_requires_stopped_conversion) BEFORE any legacy template,
+    //    auth secret, listener, Vault, or recovery step runs.
+    assertOwnerEarlierReleaseCode(dataRoot);
     let bootFailureMessage = '';
     try {
       await startCore({
         dataRoot,
         env: { OPENKIT_CORE_MODE: '' },
       });
-      throw new Error('Expected full Core boot to refuse mixed fileless S2 root.');
+      throw new Error(
+        'Expected full Core boot to refuse earlier-release marker on fileless S2 root.'
+      );
     } catch (error) {
       bootFailureMessage = error instanceof Error ? error.message : String(error);
     }
-    expect(bootFailureMessage).toContain('critical phase "config"');
-    expect(bootFailureMessage).toContain('unconverted mixed config/server.jsonc');
+    expect(bootFailureMessage).toContain('critical phase "data-root-admission"');
+    assertEarlierReleaseRootRefusal(bootFailureMessage);
     expect(bootFailureMessage).not.toContain('BETTER_AUTH_SECRET');
     expect(bootFailureMessage).not.toContain('nonexistent-legacy-vault.key');
 
@@ -232,6 +263,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       `${JSON.stringify({ schemaVersion: 1, mode: 'local' })}\n`
     );
     const aloneBefore = treeDigests(aloneRoot);
+    assertOwnerEarlierReleaseCode(aloneRoot);
     const aloneErr = await startCore({
       dataRoot: aloneRoot,
       env: { OPENKIT_CORE_MODE: '' },
@@ -255,6 +287,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
       `${JSON.stringify({ schemaVersion: 1, mode: 'local' })}\n`
     );
     const besideBefore = treeDigests(besideRoot);
+    assertOwnerEarlierReleaseCode(besideRoot);
     const besideErr = await startCore({
       dataRoot: besideRoot,
       env: { OPENKIT_CORE_MODE: '' },
@@ -265,15 +298,17 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${besideDbPath}-shm`)).toBe(false);
     expect(treeDigests(besideRoot)).toEqual(besideBefore);
 
-    // 3c. Linked (symlink) config/server.jsonc: lstat refuses before DB open, digests identical.
+    // 3c. Linked (symlink) config/server.jsonc: lstat refuses before DB open, root and link target unchanged.
     const linkParent = await fixtureRoot();
     const linkRoot = join(linkParent, 'symlink');
     const linkDbPath = seedRollbackJournalCore(linkRoot);
     const linkTarget = join(linkParent, 'outside.jsonc');
-    writeFileSync(linkTarget, '{"schemaVersion":1,"mode":"local"}\n');
+    const linkTargetBytes = '{"schemaVersion":1,"mode":"local"}\n';
+    writeFileSync(linkTarget, linkTargetBytes);
     mkdirSync(join(linkRoot, 'config'), { recursive: true });
     symlinkSync(linkTarget, legacyMixedServerConfigPath(linkRoot));
     const linkBefore = treeDigests(linkRoot);
+    assertOwnerEarlierReleaseCode(linkRoot, true);
     const linkErr = await startCore({
       dataRoot: linkRoot,
       env: { OPENKIT_CORE_MODE: '' },
@@ -283,12 +318,14 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${linkDbPath}-wal`)).toBe(false);
     expect(existsSync(`${linkDbPath}-shm`)).toBe(false);
     expect(treeDigests(linkRoot)).toEqual(linkBefore);
+    expect(readFileSync(linkTarget, 'utf8')).toBe(linkTargetBytes);
 
     // 3d. Non-regular (directory) config/server.jsonc: refuses closed before DB open, digests identical.
     const dirRoot = join(await fixtureRoot(), 'dir-entry');
     const dirDbPath = seedRollbackJournalCore(dirRoot);
     mkdirSync(legacyMixedServerConfigPath(dirRoot), { recursive: true });
     const dirBefore = treeDigests(dirRoot);
+    assertOwnerEarlierReleaseCode(dirRoot, true);
     const dirErr = await startCore({
       dataRoot: dirRoot,
       env: { OPENKIT_CORE_MODE: '' },
@@ -299,45 +336,69 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
     expect(existsSync(`${dirDbPath}-shm`)).toBe(false);
     expect(treeDigests(dirRoot)).toEqual(dirBefore);
 
-    // 3e. Unreadable parent config/ directory: fails closed before DB open, DB bytes unchanged.
+    // 3e. Unreadable parent config/ directory: fails closed before DB open, entire root tree unchanged.
     const unreadableRoot = join(await fixtureRoot(), 'unreadable-parent');
     const unreadableDbPath = seedRollbackJournalCore(unreadableRoot);
     const configDir = join(unreadableRoot, 'config');
     mkdirSync(configDir, { recursive: true });
-    const dbBytesBefore = readFileSync(unreadableDbPath);
+    const unreadableBefore = treeDigests(unreadableRoot);
     chmodSync(configDir, 0o000);
     chmodRestore.push({ path: configDir, mode: 0o700 });
+    assertOwnerEarlierReleaseCode(unreadableRoot, true);
     const unreadableErr = await startCore({
       dataRoot: unreadableRoot,
       env: { OPENKIT_CORE_MODE: '' },
     }).catch((error: unknown) => error);
     expect(unreadableErr).toBeInstanceOf(Error);
     assertUnreadableOrNonRegularServerConfigRefusal((unreadableErr as Error).message);
+    chmodSync(configDir, 0o700);
     expect(existsSync(`${unreadableDbPath}-wal`)).toBe(false);
     expect(existsSync(`${unreadableDbPath}-shm`)).toBe(false);
-    expect(readFileSync(unreadableDbPath)).toEqual(dbBytesBefore);
+    expect(treeDigests(unreadableRoot)).toEqual(unreadableBefore);
   });
 
-  it('refuses a restore hold beside the Data Root before acquiring the Data Root lock (consensus 7)', async () => {
-    const parent = await fixtureRoot();
-    const dataRoot = join(parent, 'held-root');
-    const dbPath = seedRollbackJournalCore(dataRoot);
-    const holdPath = `${dataRoot}.restore-in-progress`;
-    writeFileSync(
-      holdPath,
-      JSON.stringify({
-        backupId: 'bak_0195f000-0000-7000-8000-000000000007',
-        startedAt: '2026-12-28T15:00:00.000Z',
-      })
-    );
-    const before = treeDigests(dataRoot);
-    const err = await startCore({ dataRoot }).catch((error: unknown) => error);
-    expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toMatch(/restore/i);
-    expect((err as Error).message).not.toMatch(/already locked/i);
-    expect(existsSync(join(dataRoot, 'server', 'nanocore.lock'))).toBe(false);
-    expect(existsSync(`${dbPath}-wal`)).toBe(false);
-    expect(treeDigests(dataRoot)).toEqual(before);
+  it('refuses restore holds (.restore-in-progress and .restore-previous) before acquiring a contested Data Root lock (consensus 7)', async () => {
+    for (const variant of [
+      {
+        name: 'in-progress',
+        suffix: '.restore-in-progress',
+        expectedMessage: /previous restore did not finish[\s\S]*Recovery is required/i,
+        createMarker: (path: string) =>
+          writeFileSync(
+            path,
+            JSON.stringify({
+              backupId: 'bak_0195f000-0000-7000-8000-000000000007',
+              startedAt: '2026-12-28T15:00:00.000Z',
+            })
+          ),
+      },
+      {
+        name: 'previous',
+        suffix: '.restore-previous',
+        expectedMessage: /Restore predecessor already exists[\s\S]*Recovery is required/i,
+        createMarker: (path: string) => mkdirSync(path, { recursive: true }),
+      },
+    ]) {
+      const parent = await fixtureRoot();
+      const dataRoot = join(parent, `held-root-${variant.name}`);
+      const dbPath = seedRollbackJournalCore(dataRoot);
+      const lockPath = dataRootLockPath(dataRoot);
+      mkdirSync(dirname(lockPath), { recursive: true });
+      const heldLock = acquireDataRootLock(dataRoot, { bootId: createBootId() });
+      try {
+        variant.createMarker(`${dataRoot}${variant.suffix}`);
+        const before = treeDigests(dataRoot);
+        const err = await startCore({ dataRoot }).catch((error: unknown) => error);
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toMatch(variant.expectedMessage);
+        expect((err as Error).message).not.toMatch(/already locked/i);
+        expect(existsSync(lockPath)).toBe(true);
+        expect(existsSync(`${dbPath}-wal`)).toBe(false);
+        expect(treeDigests(dataRoot)).toEqual(before);
+      } finally {
+        heldLock.release();
+      }
+    }
   });
 
   it('reports the Data Root lock error first when a second Core starts on a locked root (consensus 8)', async () => {

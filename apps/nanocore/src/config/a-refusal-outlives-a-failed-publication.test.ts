@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { createRuntimeConfigManager } from './runtime-config.js';
 
 let dataRoot: string;
@@ -25,4 +26,21 @@ it('refuses Channels until the whole choice is stored, whether its publication f
   expect(manager.refusesChannels(workspaceId)).toBe(true);
   manager.unblockChannels(workspaceId);
   expect(manager.refusesChannels(workspaceId)).toBe(false);
+});
+
+it('fences new Channel updates on shutdown, drains admitted updates, and reports live-only refusals', async () => {
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000002';
+  const fence = getChannelRefusalShutdownFence(dataRoot);
+  fence.resetForTest();
+  try {
+    const leave = fence.enterAdmittedUpdate(workspaceId);
+    fence.recordLiveOnlyRefusal(workspaceId);
+    const drainPromise = fence.fenceAndDrainForShutdown();
+    expect(() => fence.enterAdmittedUpdate(workspaceId)).toThrow(/fencing updates for shutdown/i);
+    leave();
+    const drained = await drainPromise;
+    expect(drained.liveOnlyRefusals).toEqual([workspaceId]);
+  } finally {
+    fence.resetForTest();
+  }
 });
