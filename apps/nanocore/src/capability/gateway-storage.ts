@@ -23,6 +23,7 @@ import {
   DelegatedBySchema,
   type GatewayRouteLineageEntry,
   GatewayRouteLineageEntrySchema,
+  type Item,
   type ReasoningEffort,
   RequestIdSchema,
   readRetainedV1,
@@ -43,7 +44,8 @@ import {
   actionApprovalIds,
   externalWriteOwner,
 } from '../history/action-request.js';
-import { putItems } from '../history/history-items.js';
+import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
+import { putItems, sealInterruptedItem } from '../history/history-items.js';
 import { readThreadRow, readTurnRow } from '../history/history-records.js';
 import { retainedItemState } from '../history/retained-work-items-v1.js';
 import { type ShownCall, serverCallItem, serverCallItemId } from '../history/server-call-item.js';
@@ -90,6 +92,12 @@ const WORKER_RAW_OUTPUT_POSITION_BYTES = 262_144;
 export const ACTION_RECEIPT_EXTENSION_KEY = 'openkit.action/receipt' as const;
 /** Maximum UTF-8 serialized bytes kept for an external MCP Action write result inside the receipt. */
 export const ACTION_RECEIPT_RESULT_MAX_BYTES = 16 * 1024;
+/** Capability family for bound Administration Policy proposal tool calls. */
+export const ADMINISTRATION_POLICY_PROPOSE_FAMILY = 'workspace' as const;
+/** Capability and operation identifier for bound Administration Policy proposal tool calls. */
+export const ADMINISTRATION_POLICY_PROPOSE_TOOL = 'administration.configuration.propose' as const;
+
+const INVOCATION_INPUT_HASH_REGEX = /^sha256:[0-9a-f]{64}$/;
 
 /** Pins belong in the closed target so readers that cannot check them refuse the target. */
 const receiptPins = {
@@ -553,7 +561,167 @@ export interface CodexResetAuditCheckResult {
   readonly previousWindowExists: boolean;
 }
 
-const CapabilityFamilySchema = z.enum(['llm', 'mcp', 'network', 'tool', 'storage', 'system']);
+/** Durable status allowed on a bound Administration Policy proposal tool call. */
+export type AdministrationToolCallStatus = Exclude<CapabilityCall['status'], 'queued'>;
+
+/** Terminal status allowed when settling a bound Administration Policy proposal tool call. */
+export type AdministrationToolCallTerminalStatus = Exclude<AdministrationToolCallStatus, 'running'>;
+
+/** Verified bound Administration Tool call record with its paired Audit attribution. */
+export interface BoundAdministrationToolCall {
+  readonly callId: string;
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly itemId: string;
+  readonly requestId: string;
+  readonly stepOrdinal: number;
+  readonly invocationInputHash: string;
+  readonly family: typeof ADMINISTRATION_POLICY_PROPOSE_FAMILY;
+  readonly capabilityId: typeof ADMINISTRATION_POLICY_PROPOSE_TOOL;
+  readonly operation: typeof ADMINISTRATION_POLICY_PROPOSE_TOOL;
+  readonly status: AdministrationToolCallStatus;
+  readonly errorCode: string | null;
+  readonly startedAt: string;
+  readonly completedAt: string | null;
+  readonly agentId: string | null;
+  readonly summary: string | null;
+  readonly redactionClass: string;
+  readonly admitAuditEventId: string;
+  readonly authorityActor: ActorRef;
+  readonly delegatedBy?: AuditEvent['delegatedBy'];
+  readonly authentication?: AuditEvent['authentication'];
+  readonly finishAuditEventId: string | null;
+  readonly finishAuditOutcome: AuditEvent['outcome'] | null;
+}
+
+/** Input for freshly admitting one bound Administration Tool call inside a Workspace transaction. */
+export interface AdmitBoundAdministrationToolCallInput {
+  readonly workspaceId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly stepOrdinal: number;
+  readonly requestId: string;
+  readonly invocationInputHash: string;
+  readonly authorityActor: ActorRef;
+  readonly delegatedBy?: AuditEvent['delegatedBy'];
+  readonly authentication?: AuditEvent['authentication'];
+  readonly agentId?: string | null | undefined;
+  readonly callId?: string | undefined;
+  readonly itemId?: string | undefined;
+  readonly summary?: string | null | undefined;
+  readonly redactionClass?: string | undefined;
+  readonly decision?: PreparedControlPermissionDecision | undefined;
+  readonly admissionProof?: CapabilityCallAdmissionProof | undefined;
+  readonly auditLineage?: CapabilityAuditLineage | undefined;
+  readonly now?: string | undefined;
+}
+
+/** Result returned only when a bound Administration Tool call was freshly inserted in this tx. */
+export interface AdmittedBoundAdministrationToolCall {
+  readonly inserted: true;
+  readonly call: BoundAdministrationToolCall;
+}
+
+/** Query for verifying an existing bound Administration Tool call and its Audit evidence. */
+export interface VerifyBoundAdministrationToolCallQuery {
+  readonly workspaceId: string;
+  readonly callId: string;
+  readonly threadId?: string | undefined;
+  readonly turnId?: string | undefined;
+  readonly itemId?: string | undefined;
+  readonly requestId?: string | undefined;
+  readonly stepOrdinal?: number | undefined;
+  readonly invocationInputHash?: string | undefined;
+  readonly authorityActor?: ActorRef | undefined;
+  readonly agentId?: string | null | undefined;
+  readonly expectedStatus?:
+    | AdministrationToolCallStatus
+    | 'terminal'
+    | readonly AdministrationToolCallStatus[]
+    | undefined;
+}
+
+/** Query for classifying a bound Administration Tool call on recovery or duplicate inspection. */
+export interface InspectBoundAdministrationToolCallQuery {
+  readonly workspaceId: string;
+  readonly turnId: string;
+  readonly stepOrdinal: number;
+  readonly requestId: string;
+  readonly callId?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly invocationInputHash?: string | undefined;
+  readonly authorityActor?: ActorRef | undefined;
+  readonly agentId?: string | null | undefined;
+}
+
+/** Structural or Audit integrity failure on a bound Administration Tool call. */
+export type BoundAdministrationToolCallDamageReason =
+  | 'legacy-unbound-collision'
+  | 'damaged-call-record'
+  | 'missing-admit-audit'
+  | 'contradictory-admit-audit'
+  | 'missing-finish-audit'
+  | 'contradictory-finish-audit';
+
+/** Recovery-precedence classification of an inspected bound Administration Tool call. */
+export type BoundAdministrationToolCallInspection =
+  | { readonly kind: 'absent' }
+  | {
+      readonly kind: 'matched';
+      readonly call: BoundAdministrationToolCall;
+      readonly terminal: true;
+    }
+  | {
+      readonly kind: 'conflict';
+      readonly call: BoundAdministrationToolCall;
+      readonly mismatch:
+        | 'call-id'
+        | 'thread-id'
+        | 'turn-id'
+        | 'step-ordinal'
+        | 'request-id'
+        | 'invocation-input-hash'
+        | 'authority-actor'
+        | 'agent-id';
+    }
+  | {
+      readonly kind: 'recovery_required';
+      readonly reason:
+        | 'multiple-matching-calls'
+        | BoundAdministrationToolCallDamageReason
+        | 'running-unsettled'
+        | 'uncertain-outcome';
+      readonly callId?: string | undefined;
+      readonly call?: BoundAdministrationToolCall | undefined;
+    };
+
+/** Input for conditionally settling one verified running bound Administration Tool call. */
+export interface FinishBoundAdministrationToolCallInput {
+  readonly workspaceId: string;
+  readonly callId: string;
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly itemId: string;
+  readonly requestId: string;
+  readonly stepOrdinal: number;
+  readonly invocationInputHash: string;
+  readonly authorityActor?: ActorRef | undefined;
+  readonly status: AdministrationToolCallTerminalStatus;
+  readonly errorCode?: string | null | undefined;
+  readonly summary?: string | null | undefined;
+  readonly now?: string | undefined;
+}
+
+const CapabilityFamilySchema = z.enum([
+  'llm',
+  'mcp',
+  'network',
+  'tool',
+  'storage',
+  'system',
+  'workspace',
+]);
 
 const TerminalStatusSchema = z.enum([
   'succeeded',
@@ -1126,6 +1294,50 @@ export function assertWorkspaceCapabilityActor(input: {
   }
 }
 
+function isBoundAdministrationCallRow(
+  row: Pick<CapabilityCallRow, 'step_ordinal' | 'invocation_input_hash'>
+): boolean {
+  return row.step_ordinal != null || row.invocation_input_hash != null;
+}
+
+function isBoundAdministrationToolTarget(target: {
+  readonly capabilityId: string;
+  readonly operation: string;
+}): boolean {
+  return (
+    target.capabilityId === ADMINISTRATION_POLICY_PROPOSE_TOOL ||
+    target.operation === ADMINISTRATION_POLICY_PROPOSE_TOOL
+  );
+}
+
+function isUncertainBoundStatus(status: AdministrationToolCallStatus): boolean {
+  return status === 'unknown' || status === 'interrupted' || status === 'timed-out';
+}
+
+function assertValidBoundRowColumns(call: CapabilityCallRow, server: boolean): void {
+  if (!isBoundAdministrationCallRow(call)) return;
+  if (server) {
+    throw new Error('Bound Administration capability call cannot belong to Server scope.');
+  }
+  if (
+    call.schema_version !== 1 ||
+    call.family !== ADMINISTRATION_POLICY_PROPOSE_FAMILY ||
+    call.capability_id !== ADMINISTRATION_POLICY_PROPOSE_TOOL ||
+    call.operation !== ADMINISTRATION_POLICY_PROPOSE_TOOL ||
+    typeof call.step_ordinal !== 'number' ||
+    !Number.isSafeInteger(call.step_ordinal) ||
+    call.step_ordinal < 1 ||
+    typeof call.invocation_input_hash !== 'string' ||
+    !INVOCATION_INPUT_HASH_REGEX.test(call.invocation_input_hash) ||
+    !call.thread_id ||
+    !call.turn_id ||
+    !call.item_id ||
+    !call.request_id
+  ) {
+    throw new Error('Bound Administration capability call record is damaged.');
+  }
+}
+
 /** Reads one capability call row by id inside an open storage transaction (P48). */
 export function findCapabilityCallByIdInTx(
   tx: StorageReadTx,
@@ -1269,7 +1481,14 @@ export function restoreGatewayHistoryInTx(copyTx: StorageWriteTx, replacedTx: St
       if (
         existing.family !== row.family ||
         existing.operation !== row.operation ||
-        existing.capability_id !== row.capability_id
+        existing.capability_id !== row.capability_id ||
+        ((isBoundAdministrationCallRow(existing) || isBoundAdministrationCallRow(row)) &&
+          (existing.step_ordinal !== row.step_ordinal ||
+            existing.invocation_input_hash !== row.invocation_input_hash ||
+            existing.thread_id !== row.thread_id ||
+            existing.turn_id !== row.turn_id ||
+            existing.item_id !== row.item_id ||
+            existing.request_id !== row.request_id))
       ) {
         throw new Error(`Restored capability call ${row.call_id} contradicts replaced history.`);
       }
@@ -1357,6 +1576,7 @@ export function capabilityCallFromRow(row: unknown, server = false): CapabilityC
     throw new Error('Server capability call database owner mismatch.');
   }
   readRetainedV1({ schemaVersion: call.schema_version }, () => undefined);
+  assertValidBoundRowColumns(call, server);
   const extensions =
     call.extensions_json === null
       ? undefined
@@ -1523,6 +1743,16 @@ export function startCapabilityCallInTx(
   }
 ): StartedCapabilityCall<GatewayCallContext | ServerGatewayCallContext> {
   const { context } = input;
+  // Bound Administration Tool calls cannot be created or reused through generic start.
+  if (isBoundAdministrationToolTarget(context)) {
+    refuse('invalid_request', 'bound-call-requires-governed-admission', 'validate');
+  }
+  if (input.callId) {
+    const existingById = findCapabilityCallByIdInTx(tx, input.callId);
+    if (existingById && isBoundAdministrationCallRow(existingById)) {
+      refuse('capability_call_conflict', 'bound-call-generic-start-forbidden');
+    }
+  }
   const incomingActor =
     context.authorityActor == null ? null : ActorRefSchema.parse(context.authorityActor);
   assertWorkspaceCapabilityActor({
@@ -1870,6 +2100,9 @@ export function startCapabilityCallInTx(
     }
     refuse('capability_call_not_found', 'call-not-stored');
   }
+  if (isBoundAdministrationCallRow(stored)) {
+    refuse('capability_call_conflict', 'bound-call-generic-start-forbidden');
+  }
 
   if (
     stored.capability_id !== protocolCall.capabilityId ||
@@ -2106,6 +2339,822 @@ export function recordUsageInTx(
   return ids;
 }
 
+function verifyBoundAdministrationCallRowInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  row: CapabilityCallRow
+):
+  | { readonly ok: true; readonly call: BoundAdministrationToolCall }
+  | { readonly ok: false; readonly reason: BoundAdministrationToolCallDamageReason } {
+  if (!isBoundAdministrationCallRow(row)) {
+    return { ok: false, reason: 'legacy-unbound-collision' };
+  }
+  if (row.workspace_id !== workspaceId || row.schema_version !== 1) {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+  if (
+    typeof row.step_ordinal !== 'number' ||
+    !Number.isSafeInteger(row.step_ordinal) ||
+    row.step_ordinal < 1 ||
+    typeof row.invocation_input_hash !== 'string' ||
+    !INVOCATION_INPUT_HASH_REGEX.test(row.invocation_input_hash) ||
+    row.family !== ADMINISTRATION_POLICY_PROPOSE_FAMILY ||
+    row.capability_id !== ADMINISTRATION_POLICY_PROPOSE_TOOL ||
+    row.operation !== ADMINISTRATION_POLICY_PROPOSE_TOOL ||
+    !row.thread_id ||
+    !row.turn_id ||
+    !row.item_id ||
+    !row.request_id ||
+    !row.started_at ||
+    row.item_id !== serverCallItemId(row.call_id) ||
+    !RequestIdSchema.safeParse(row.request_id).success
+  ) {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+  const parsedStatus = CapabilityCallStatusSchema.safeParse(row.status);
+  if (!parsedStatus.success || parsedStatus.data === 'queued') {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+  const status: AdministrationToolCallStatus = parsedStatus.data;
+  if (status === 'running' && (row.completed_at !== null || row.error_code !== null)) {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+  if (status !== 'running' && row.completed_at === null) {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+  if (status === 'succeeded' && row.error_code !== null) {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+  try {
+    capabilityCallFromRow(row, false);
+  } catch {
+    return { ok: false, reason: 'damaged-call-record' };
+  }
+
+  const expectedResource = `capability:${ADMINISTRATION_POLICY_PROPOSE_TOOL}`;
+  const admitRows = tx.all(
+    "SELECT * FROM audit_events WHERE capability_call_id = ? AND action = 'capability.admit' ORDER BY created_at, audit_event_id",
+    row.call_id
+  );
+  if (admitRows.length === 0) {
+    return { ok: false, reason: 'missing-admit-audit' };
+  }
+  if (admitRows.length > 1) {
+    return { ok: false, reason: 'contradictory-admit-audit' };
+  }
+  let admitEvent: AuditEvent;
+  try {
+    admitEvent = readAuditEventRowV1(admitRows[0]);
+  } catch {
+    return { ok: false, reason: 'contradictory-admit-audit' };
+  }
+  if (
+    !admitEvent.actor ||
+    admitEvent.workspaceId !== workspaceId ||
+    admitEvent.threadId !== row.thread_id ||
+    admitEvent.turnId !== row.turn_id ||
+    admitEvent.itemId !== row.item_id ||
+    admitEvent.requestId !== row.request_id ||
+    admitEvent.agentId !== row.agent_id ||
+    admitEvent.resource !== expectedResource
+  ) {
+    return { ok: false, reason: 'contradictory-admit-audit' };
+  }
+
+  const finishRows = tx.all(
+    "SELECT * FROM audit_events WHERE capability_call_id = ? AND action = 'capability.finish' ORDER BY created_at, audit_event_id",
+    row.call_id
+  );
+  let finishEvent: AuditEvent | null = null;
+  if (status === 'running') {
+    if (finishRows.length !== 0) {
+      return { ok: false, reason: 'contradictory-finish-audit' };
+    }
+  } else {
+    if (finishRows.length === 0) {
+      return { ok: false, reason: 'missing-finish-audit' };
+    }
+    if (finishRows.length > 1) {
+      return { ok: false, reason: 'contradictory-finish-audit' };
+    }
+    try {
+      finishEvent = readAuditEventRowV1(finishRows[0]);
+    } catch {
+      return { ok: false, reason: 'contradictory-finish-audit' };
+    }
+    if (
+      finishEvent.workspaceId !== workspaceId ||
+      finishEvent.threadId !== row.thread_id ||
+      finishEvent.turnId !== row.turn_id ||
+      finishEvent.itemId !== row.item_id ||
+      finishEvent.requestId !== row.request_id ||
+      finishEvent.agentId !== row.agent_id ||
+      finishEvent.resource !== expectedResource ||
+      finishEvent.outcome !== capabilityAuditOutcome(status) ||
+      !isDeepStrictEqual(finishEvent.actor, admitEvent.actor)
+    ) {
+      return { ok: false, reason: 'contradictory-finish-audit' };
+    }
+  }
+
+  return {
+    ok: true,
+    call: {
+      callId: row.call_id,
+      workspaceId,
+      threadId: row.thread_id,
+      turnId: row.turn_id,
+      itemId: row.item_id,
+      requestId: row.request_id,
+      stepOrdinal: row.step_ordinal,
+      invocationInputHash: row.invocation_input_hash,
+      family: ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+      capabilityId: ADMINISTRATION_POLICY_PROPOSE_TOOL,
+      operation: ADMINISTRATION_POLICY_PROPOSE_TOOL,
+      status,
+      errorCode: row.error_code,
+      startedAt: row.started_at,
+      completedAt: row.completed_at,
+      agentId: row.agent_id,
+      summary: row.summary,
+      redactionClass: row.redaction_class,
+      admitAuditEventId: admitEvent.id,
+      authorityActor: admitEvent.actor,
+      ...(admitEvent.delegatedBy ? { delegatedBy: admitEvent.delegatedBy } : {}),
+      ...(admitEvent.authentication ? { authentication: admitEvent.authentication } : {}),
+      finishAuditEventId: finishEvent?.id ?? null,
+      finishAuditOutcome: finishEvent?.outcome ?? null,
+    },
+  };
+}
+
+/**
+ * Classifies an existing bound Administration Tool call for recovery or duplicate inspection
+ * inside a Workspace read/write transaction. Recovery-required states (uncertain, running,
+ * legacy collisions, multiple rows, or damaged evidence) take precedence over mismatch.
+ * Never authorizes dispatch.
+ */
+export function inspectBoundAdministrationToolCallInTx(
+  tx: StorageReadTx,
+  query: InspectBoundAdministrationToolCallQuery
+): BoundAdministrationToolCallInspection {
+  if (
+    !query.workspaceId ||
+    !query.turnId ||
+    typeof query.stepOrdinal !== 'number' ||
+    !Number.isSafeInteger(query.stepOrdinal) ||
+    query.stepOrdinal < 1 ||
+    !RequestIdSchema.safeParse(query.requestId).success ||
+    (query.invocationInputHash !== undefined &&
+      !INVOCATION_INPUT_HASH_REGEX.test(query.invocationInputHash))
+  ) {
+    refuse('invalid_request', 'bound-inspect-query', 'validate');
+  }
+
+  const matchedById = new Map<string, CapabilityCallRow>();
+  const addRows = (rows: readonly CapabilityCallRow[]) => {
+    for (const row of rows) {
+      readRetainedV1({ schemaVersion: row.schema_version }, () => undefined);
+      matchedById.set(row.call_id, row);
+    }
+  };
+  addRows(
+    tx.all<CapabilityCallRow>(
+      `SELECT * FROM capability_calls
+       WHERE workspace_id = ? AND turn_id = ? AND step_ordinal = ?`,
+      query.workspaceId,
+      query.turnId,
+      query.stepOrdinal
+    )
+  );
+  addRows(
+    tx.all<CapabilityCallRow>(
+      `SELECT * FROM capability_calls
+       WHERE workspace_id = ? AND request_id = ?
+         AND (capability_id = ? OR operation = ?)`,
+      query.workspaceId,
+      query.requestId,
+      ADMINISTRATION_POLICY_PROPOSE_TOOL,
+      ADMINISTRATION_POLICY_PROPOSE_TOOL
+    )
+  );
+  if (query.callId) {
+    const byId = findCapabilityCallByIdInTx(tx, query.callId);
+    if (byId) matchedById.set(byId.call_id, byId);
+  }
+
+  if (matchedById.size === 0) {
+    return { kind: 'absent' };
+  }
+  if (matchedById.size > 1) {
+    return { kind: 'recovery_required', reason: 'multiple-matching-calls' };
+  }
+  const [row] = matchedById.values();
+  if (!row) {
+    return { kind: 'absent' };
+  }
+  if (!isBoundAdministrationCallRow(row)) {
+    return {
+      kind: 'recovery_required',
+      reason: 'legacy-unbound-collision',
+      callId: row.call_id,
+    };
+  }
+  const verified = verifyBoundAdministrationCallRowInTx(tx, query.workspaceId, row);
+  if (!verified.ok) {
+    return {
+      kind: 'recovery_required',
+      reason: verified.reason,
+      callId: row.call_id,
+    };
+  }
+  const { call } = verified;
+  if (call.status === 'running') {
+    return {
+      kind: 'recovery_required',
+      reason: 'running-unsettled',
+      callId: call.callId,
+      call,
+    };
+  }
+  if (isUncertainBoundStatus(call.status)) {
+    return {
+      kind: 'recovery_required',
+      reason: 'uncertain-outcome',
+      callId: call.callId,
+      call,
+    };
+  }
+  if (query.callId !== undefined && call.callId !== query.callId) {
+    return { kind: 'conflict', call, mismatch: 'call-id' };
+  }
+  if (query.threadId !== undefined && call.threadId !== query.threadId) {
+    return { kind: 'conflict', call, mismatch: 'thread-id' };
+  }
+  if (call.turnId !== query.turnId) {
+    return { kind: 'conflict', call, mismatch: 'turn-id' };
+  }
+  if (call.stepOrdinal !== query.stepOrdinal) {
+    return { kind: 'conflict', call, mismatch: 'step-ordinal' };
+  }
+  if (call.requestId !== query.requestId) {
+    return { kind: 'conflict', call, mismatch: 'request-id' };
+  }
+  if (
+    query.invocationInputHash !== undefined &&
+    call.invocationInputHash !== query.invocationInputHash
+  ) {
+    return { kind: 'conflict', call, mismatch: 'invocation-input-hash' };
+  }
+  if (
+    query.authorityActor !== undefined &&
+    !isDeepStrictEqual(call.authorityActor, query.authorityActor)
+  ) {
+    return { kind: 'conflict', call, mismatch: 'authority-actor' };
+  }
+  if (query.agentId !== undefined && call.agentId !== query.agentId) {
+    return { kind: 'conflict', call, mismatch: 'agent-id' };
+  }
+  return { kind: 'matched', call, terminal: true };
+}
+
+/**
+ * Verifies an existing bound Administration Tool call row and its paired Audit evidence inside
+ * a Workspace read/write transaction. Fails closed with `recovery_required` on missing, unbound,
+ * damaged, or mismatched evidence.
+ */
+export function verifyBoundAdministrationToolCallInTx(
+  tx: StorageReadTx,
+  query: VerifyBoundAdministrationToolCallQuery
+): BoundAdministrationToolCall {
+  if (!query.workspaceId || !query.callId) {
+    refuse('invalid_request', 'bound-verify-query', 'validate');
+  }
+  const row = findCapabilityCallByIdInTx(tx, query.callId);
+  if (!row) {
+    refuse('recovery_required', 'bound-call-missing');
+  }
+  const verified = verifyBoundAdministrationCallRowInTx(tx, query.workspaceId, row);
+  if (!verified.ok) {
+    refuse('recovery_required', verified.reason);
+  }
+  const { call } = verified;
+  if (query.threadId !== undefined && call.threadId !== query.threadId) {
+    refuse('recovery_required', 'bound-call-thread-mismatch');
+  }
+  if (query.turnId !== undefined && call.turnId !== query.turnId) {
+    refuse('recovery_required', 'bound-call-turn-mismatch');
+  }
+  if (query.itemId !== undefined && call.itemId !== query.itemId) {
+    refuse('recovery_required', 'bound-call-item-mismatch');
+  }
+  if (query.requestId !== undefined && call.requestId !== query.requestId) {
+    refuse('recovery_required', 'bound-call-request-mismatch');
+  }
+  if (query.stepOrdinal !== undefined && call.stepOrdinal !== query.stepOrdinal) {
+    refuse('recovery_required', 'bound-call-ordinal-mismatch');
+  }
+  if (
+    query.invocationInputHash !== undefined &&
+    call.invocationInputHash !== query.invocationInputHash
+  ) {
+    refuse('recovery_required', 'bound-call-hash-mismatch');
+  }
+  if (
+    query.authorityActor !== undefined &&
+    !isDeepStrictEqual(call.authorityActor, query.authorityActor)
+  ) {
+    refuse('recovery_required', 'bound-call-actor-mismatch');
+  }
+  if (query.agentId !== undefined && call.agentId !== query.agentId) {
+    refuse('recovery_required', 'bound-call-agent-mismatch');
+  }
+  if (query.expectedStatus !== undefined) {
+    const allowed =
+      query.expectedStatus === 'terminal'
+        ? call.status !== 'running'
+        : Array.isArray(query.expectedStatus)
+          ? query.expectedStatus.includes(call.status)
+          : call.status === query.expectedStatus;
+    if (!allowed) {
+      refuse('recovery_required', 'bound-call-status-mismatch');
+    }
+  }
+  return call;
+}
+
+/**
+ * Inserts and attributes a brand-new bound Administration Tool call inside the History owner's
+ * Workspace write transaction. Never returns an existing row: duplicates, collisions, or
+ * uncertain prior rows refuse before insert.
+ */
+export function admitBoundAdministrationToolCallInTx(
+  tx: StorageWriteTx,
+  input: AdmitBoundAdministrationToolCallInput
+): AdmittedBoundAdministrationToolCall {
+  if (
+    !input.workspaceId ||
+    !input.threadId ||
+    !input.turnId ||
+    typeof input.stepOrdinal !== 'number' ||
+    !Number.isSafeInteger(input.stepOrdinal) ||
+    input.stepOrdinal < 1 ||
+    typeof input.invocationInputHash !== 'string' ||
+    !INVOCATION_INPUT_HASH_REGEX.test(input.invocationInputHash)
+  ) {
+    refuse('invalid_request', 'bound-admit-input', 'validate');
+  }
+  let requestId: string;
+  let authorityActor: ActorRef;
+  let delegatedBy: AuditEvent['delegatedBy'];
+  try {
+    requestId = RequestIdSchema.parse(input.requestId);
+    authorityActor = ActorRefSchema.parse(input.authorityActor);
+    delegatedBy =
+      input.delegatedBy !== undefined ? DelegatedBySchema.parse(input.delegatedBy) : undefined;
+  } catch (cause) {
+    refuse('invalid_request', 'bound-admit-attribution', 'validate', cause);
+  }
+  if (
+    authorityActor.kind === 'agent' &&
+    input.agentId !== undefined &&
+    input.agentId !== null &&
+    input.agentId !== authorityActor.id
+  ) {
+    refuse('invalid_request', 'bound-admit-agent-mismatch', 'validate');
+  }
+  const agentId =
+    input.agentId !== undefined
+      ? input.agentId
+      : authorityActor.kind === 'agent'
+        ? authorityActor.id
+        : null;
+  const callId = input.callId ?? allocateEntityId('cap');
+  const expectedItemId = serverCallItemId(callId);
+  if (input.itemId !== undefined && input.itemId !== expectedItemId) {
+    refuse('invalid_request', 'bound-admit-item-id-mismatch', 'validate');
+  }
+  const itemId = expectedItemId;
+  const redactionClass = input.redactionClass ?? 'metadata';
+  const summary = input.summary ?? 'Administration configuration proposal tool call.';
+  assertNoUnsafeLedgerValue({ summary, redactionClass });
+
+  let resolvedPolicySnapshotId: string | null = null;
+  let resolvedAdmissionDecisionId: string | null = null;
+  if (input.admissionProof) {
+    if (input.admissionProof.kind === 'baseline') {
+      if (input.decision) {
+        refuse('invalid_request', 'admit-proof-conflicting-decision', 'validate');
+      }
+      if (!input.admissionProof.policySnapshotId || !input.admissionProof.enforcementPoint) {
+        refuse('invalid_request', 'admit-proof-baseline-incomplete', 'validate');
+      }
+      resolvedPolicySnapshotId = input.admissionProof.policySnapshotId;
+    } else {
+      if (
+        input.decision &&
+        input.decision.decisionId !== input.admissionProof.admissionDecisionId
+      ) {
+        refuse('invalid_request', 'admit-proof-decision-mismatch', 'validate');
+      }
+      if (!input.admissionProof.admissionDecisionId) {
+        refuse('invalid_request', 'admit-proof-decision-missing', 'validate');
+      }
+      resolvedAdmissionDecisionId = input.admissionProof.admissionDecisionId;
+    }
+  } else if (input.decision) {
+    resolvedAdmissionDecisionId = input.decision.decisionId;
+  }
+  if (resolvedPolicySnapshotId !== null && resolvedAdmissionDecisionId !== null) {
+    refuse('invalid_request', 'admit-proof-xor-violation', 'validate');
+  }
+
+  const startedAt = input.now ?? new Date().toISOString();
+  let protocolCall: CapabilityCall;
+  try {
+    protocolCall = CapabilityCallSchema.parse({
+      id: callId,
+      owner: { kind: 'workspace', workspaceId: input.workspaceId },
+      threadId: input.threadId,
+      turnId: input.turnId,
+      itemId,
+      agentId,
+      launchId: null,
+      packageSnapshotId: null,
+      schemaSnapshotId: null,
+      runtimeOriginRef: null,
+      runtimeCacheLineageRef: null,
+      requestId,
+      sourceIds: [],
+      capabilityId: ADMINISTRATION_POLICY_PROPOSE_TOOL,
+      status: 'running',
+      summary,
+      errorCode: null,
+      startedAt,
+      completedAt: null,
+    });
+  } catch (cause) {
+    refuse('invalid_request', 'bound-admit-schema', 'validate', cause);
+  }
+
+  const existing = inspectBoundAdministrationToolCallInTx(tx, {
+    workspaceId: input.workspaceId,
+    turnId: input.turnId,
+    stepOrdinal: input.stepOrdinal,
+    requestId,
+    ...(input.callId !== undefined ? { callId: input.callId } : {}),
+    threadId: input.threadId,
+    invocationInputHash: input.invocationInputHash,
+    authorityActor,
+    agentId,
+  });
+  if (existing.kind === 'recovery_required') {
+    refuse('recovery_required', existing.reason);
+  }
+  if (existing.kind === 'conflict') {
+    refuse('idempotency_key_conflict', `bound-admit-${existing.mismatch}`);
+  }
+  if (existing.kind === 'matched') {
+    refuse('capability_call_conflict', 'bound-call-already-admitted');
+  }
+
+  const initialExtensionsJson =
+    input.admissionProof?.kind === 'baseline'
+      ? JSON.stringify(
+          CanonicalCapabilityCallExtensionsSchema.parse({
+            [ADMISSION_PROOF_EXTENSION_KEY]: AdmissionProofExtensionSchema.parse({
+              policySnapshotId: input.admissionProof.policySnapshotId,
+              enforcementPoint: input.admissionProof.enforcementPoint,
+            }),
+          })
+        )
+      : null;
+
+  const hasProofColumns = hasCapabilityAdmissionProofColumnsInTx(tx);
+  const insertion = hasProofColumns
+    ? tx.run(
+        `INSERT INTO capability_calls (
+           schema_version,
+           call_id,
+           workspace_id,
+           thread_id,
+           turn_id,
+           item_id,
+           agent_id,
+           launch_id,
+           request_id,
+           step_ordinal,
+           invocation_input_hash,
+           source_ids_json,
+           capability_id,
+           family,
+           operation,
+           status,
+           summary,
+           provider_ref,
+           service_ref,
+           redaction_class,
+           error_code,
+           started_at,
+           completed_at,
+           package_snapshot_id,
+           schema_snapshot_id,
+           runtime_origin_ref,
+           runtime_cache_lineage_ref,
+           system_prompt_digest,
+           policy_snapshot_id,
+           admission_decision_id,
+           extensions_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, ?, ?, 'running', ?, NULL, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)`,
+        writeRetainedV1(protocolCall).schemaVersion,
+        protocolCall.id,
+        input.workspaceId,
+        input.threadId,
+        input.turnId,
+        itemId,
+        agentId,
+        requestId,
+        input.stepOrdinal,
+        input.invocationInputHash,
+        ADMINISTRATION_POLICY_PROPOSE_TOOL,
+        ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+        ADMINISTRATION_POLICY_PROPOSE_TOOL,
+        summary,
+        redactionClass,
+        startedAt,
+        resolvedPolicySnapshotId,
+        resolvedAdmissionDecisionId,
+        initialExtensionsJson
+      )
+    : tx.run(
+        `INSERT INTO capability_calls (
+           schema_version,
+           call_id,
+           workspace_id,
+           thread_id,
+           turn_id,
+           item_id,
+           agent_id,
+           launch_id,
+           request_id,
+           step_ordinal,
+           invocation_input_hash,
+           source_ids_json,
+           capability_id,
+           family,
+           operation,
+           status,
+           summary,
+           provider_ref,
+           service_ref,
+           redaction_class,
+           error_code,
+           started_at,
+           completed_at,
+           package_snapshot_id,
+           schema_snapshot_id,
+           runtime_origin_ref,
+           runtime_cache_lineage_ref,
+           system_prompt_digest,
+           extensions_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, '[]', ?, ?, ?, 'running', ?, NULL, NULL, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?)`,
+        writeRetainedV1(protocolCall).schemaVersion,
+        protocolCall.id,
+        input.workspaceId,
+        input.threadId,
+        input.turnId,
+        itemId,
+        agentId,
+        requestId,
+        input.stepOrdinal,
+        input.invocationInputHash,
+        ADMINISTRATION_POLICY_PROPOSE_TOOL,
+        ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+        ADMINISTRATION_POLICY_PROPOSE_TOOL,
+        summary,
+        redactionClass,
+        startedAt,
+        initialExtensionsJson
+      );
+  if (insertion.changes !== 1) {
+    refuse('capability_call_conflict', 'bound-admit-not-inserted');
+  }
+
+  const auditEvent = prepareAuditEvent({
+    action: 'capability.admit',
+    actor: authorityActor,
+    ...(delegatedBy ? { delegatedBy } : {}),
+    ...(input.authentication ? { authentication: input.authentication } : {}),
+    agentId,
+    launchId: null,
+    capabilityCallId: protocolCall.id,
+    ...(resolvedAdmissionDecisionId ? { permissionDecisionId: resolvedAdmissionDecisionId } : {}),
+    category: 'capability',
+    itemId,
+    now: new Date(startedAt),
+    occurredAt: new Date(startedAt),
+    outcome: 'unknown',
+    requestId,
+    resource: `capability:${ADMINISTRATION_POLICY_PROPOSE_TOOL}`,
+    summary:
+      'Administration configuration proposal tool call admitted; effect outcome is not yet known.',
+    threadId: input.threadId,
+    turnId: input.turnId,
+    workspaceId: input.workspaceId,
+  });
+  appendAuditEvent(tx, auditEvent);
+
+  if (input.decision) {
+    recordProductPermissionDecisionInTx(tx, {
+      ownerScope: 'workspace',
+      workspaceId: input.workspaceId,
+      decision: input.decision,
+    });
+  }
+
+  return {
+    inserted: true,
+    call: {
+      callId: protocolCall.id,
+      workspaceId: input.workspaceId,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      itemId,
+      requestId,
+      stepOrdinal: input.stepOrdinal,
+      invocationInputHash: input.invocationInputHash,
+      family: ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+      capabilityId: ADMINISTRATION_POLICY_PROPOSE_TOOL,
+      operation: ADMINISTRATION_POLICY_PROPOSE_TOOL,
+      status: 'running',
+      errorCode: null,
+      startedAt,
+      completedAt: null,
+      agentId,
+      summary,
+      redactionClass,
+      admitAuditEventId: auditEvent.id,
+      authorityActor,
+      ...(delegatedBy ? { delegatedBy } : {}),
+      ...(input.authentication ? { authentication: input.authentication } : {}),
+      finishAuditEventId: null,
+      finishAuditOutcome: null,
+    },
+  };
+}
+
+/**
+ * Conditionally settles one verified running bound Administration Tool call inside the History
+ * owner's Workspace write transaction and appends its linked `capability.finish` Audit atomically.
+ * Refuses already-terminal, uncertain, damaged, or attribution-mismatched rows.
+ */
+export function finishBoundAdministrationToolCallInTx(
+  tx: StorageWriteTx,
+  input: FinishBoundAdministrationToolCallInput
+): BoundAdministrationToolCall {
+  const parsedStatus = TerminalStatusSchema.safeParse(input.status);
+  if (
+    !parsedStatus.success ||
+    !input.workspaceId ||
+    !input.callId ||
+    !input.threadId ||
+    !input.turnId ||
+    !input.itemId ||
+    !RequestIdSchema.safeParse(input.requestId).success ||
+    typeof input.stepOrdinal !== 'number' ||
+    !Number.isSafeInteger(input.stepOrdinal) ||
+    input.stepOrdinal < 1 ||
+    typeof input.invocationInputHash !== 'string' ||
+    !INVOCATION_INPUT_HASH_REGEX.test(input.invocationInputHash) ||
+    input.itemId !== serverCallItemId(input.callId)
+  ) {
+    refuse('invalid_request', 'bound-finish-input', 'validate');
+  }
+  const status = parsedStatus.data;
+  const errorCode = input.errorCode ?? null;
+  if (status === 'succeeded' && errorCode !== null) {
+    refuse('invalid_request', 'bound-finish-succeeded-error', 'validate');
+  }
+  if (input.summary != null) {
+    assertNoUnsafeLedgerValue({ summary: input.summary });
+  }
+
+  const row = findCapabilityCallByIdInTx(tx, input.callId);
+  if (!row || row.workspace_id !== input.workspaceId) {
+    refuse('capability_call_not_found', 'bound-finish-call-missing');
+  }
+  if (!isBoundAdministrationCallRow(row)) {
+    refuse('recovery_required', 'legacy-unbound-collision');
+  }
+  const verified = verifyBoundAdministrationCallRowInTx(tx, input.workspaceId, row);
+  if (!verified.ok) {
+    refuse('recovery_required', verified.reason);
+  }
+  const { call } = verified;
+  if (isUncertainBoundStatus(call.status)) {
+    refuse('recovery_required', 'bound-call-already-uncertain');
+  }
+  if (call.status !== 'running') {
+    refuse('capability_call_conflict', 'bound-call-already-finished');
+  }
+  if (
+    call.threadId !== input.threadId ||
+    call.turnId !== input.turnId ||
+    call.itemId !== input.itemId ||
+    call.requestId !== input.requestId ||
+    call.stepOrdinal !== input.stepOrdinal ||
+    call.invocationInputHash !== input.invocationInputHash ||
+    (input.authorityActor !== undefined &&
+      !isDeepStrictEqual(call.authorityActor, input.authorityActor))
+  ) {
+    refuse('capability_call_conflict', 'bound-finish-attribution-mismatch');
+  }
+
+  const completedAt = input.now ?? new Date().toISOString();
+  try {
+    capabilityCallFromRow(
+      {
+        ...row,
+        status,
+        error_code: errorCode,
+        completed_at: completedAt,
+      },
+      false
+    );
+  } catch (cause) {
+    refuse('invalid_request', 'bound-finish-state', 'validate', cause);
+  }
+
+  const updated = tx.run(
+    `UPDATE capability_calls
+     SET status = ?, error_code = ?, completed_at = ?
+     WHERE call_id = ?
+       AND workspace_id = ?
+       AND thread_id = ?
+       AND turn_id = ?
+       AND item_id = ?
+       AND request_id = ?
+       AND step_ordinal = ?
+       AND invocation_input_hash = ?
+       AND family = ?
+       AND capability_id = ?
+       AND operation = ?
+       AND status = 'running'
+       AND completed_at IS NULL`,
+    status,
+    errorCode,
+    completedAt,
+    call.callId,
+    call.workspaceId,
+    call.threadId,
+    call.turnId,
+    call.itemId,
+    call.requestId,
+    call.stepOrdinal,
+    call.invocationInputHash,
+    ADMINISTRATION_POLICY_PROPOSE_FAMILY,
+    ADMINISTRATION_POLICY_PROPOSE_TOOL,
+    ADMINISTRATION_POLICY_PROPOSE_TOOL
+  );
+  if (updated.changes !== 1) {
+    refuse('capability_call_conflict', 'bound-call-concurrent-finish');
+  }
+
+  const nowDate = new Date(completedAt);
+  const auditEvent = prepareAuditEvent({
+    action: 'capability.finish',
+    actor: call.authorityActor,
+    ...(call.delegatedBy ? { delegatedBy: call.delegatedBy } : {}),
+    ...(call.authentication ? { authentication: call.authentication } : {}),
+    agentId: call.agentId,
+    launchId: null,
+    capabilityCallId: call.callId,
+    category: 'capability',
+    errorCode,
+    itemId: call.itemId,
+    now: nowDate,
+    occurredAt: nowDate,
+    outcome: capabilityAuditOutcome(status),
+    requestId: call.requestId,
+    resource: `capability:${ADMINISTRATION_POLICY_PROPOSE_TOOL}`,
+    severity: capabilityAuditSeverity(status),
+    summary: input.summary ?? capabilityAuditSummary(status, row, errorCode, {}),
+    threadId: call.threadId,
+    turnId: call.turnId,
+    workspaceId: call.workspaceId,
+  });
+  appendAuditEvent(tx, auditEvent);
+
+  return {
+    ...call,
+    status,
+    errorCode,
+    completedAt,
+    finishAuditEventId: auditEvent.id,
+    finishAuditOutcome: auditEvent.outcome,
+  };
+}
+
 /**
  * Links a running call to the Item of the request that holds it, and to the request id that the
  * caller used for it. The link tells a repeat of the call which request it already has.
@@ -2115,6 +3164,10 @@ export function linkCapabilityCallInTx(
   callId: string,
   link: { readonly itemId: string; readonly requestId?: string | undefined }
 ): void {
+  const existing = findCapabilityCallByIdInTx(tx, callId);
+  if (existing && isBoundAdministrationCallRow(existing)) {
+    refuse('capability_call_conflict', 'bound-call-generic-link-forbidden');
+  }
   const { changes } = tx.run(
     `UPDATE capability_calls SET item_id = ?, request_id = COALESCE(request_id, ?)
      WHERE call_id = ? AND status = 'running' AND item_id IS NULL`,
@@ -2127,11 +3180,10 @@ export function linkCapabilityCallInTx(
 
 /** Clears item linkage on a running capability call inside a write transaction. */
 export function clearCapabilityCallItemInTx(tx: StorageWriteTx, callId: string): void {
-  const retainedCall = tx.get<{ schema_version: number }>(
-    "SELECT schema_version FROM capability_calls WHERE call_id = ? AND status = 'running'",
-    callId
-  );
-  if (retainedCall) readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
+  const existing = findCapabilityCallByIdInTx(tx, callId);
+  if (existing && isBoundAdministrationCallRow(existing)) {
+    refuse('capability_call_conflict', 'bound-call-generic-clear-forbidden');
+  }
   tx.run(
     "UPDATE capability_calls SET item_id = NULL WHERE call_id = ? AND status = 'running'",
     callId
@@ -2166,6 +3218,10 @@ export function finishCapabilityCallInTx(
       : call.workspace_id !== null)
   ) {
     refuse('capability_call_not_found', 'finish-call-missing');
+  }
+  // Bound Administration Tool calls must settle atomically with their paired History Item.
+  if (isBoundAdministrationCallRow(call)) {
+    refuse('capability_call_conflict', 'bound-call-generic-finish-forbidden');
   }
   if (call.completed_at) {
     return;
@@ -2269,6 +3325,9 @@ export function stampCapabilityCallSchemaSnapshotInTx(
   schemaSnapshotId: string
 ): void {
   const call = findCapabilityCallByIdInTx(tx, callId);
+  if (call && isBoundAdministrationCallRow(call)) {
+    refuse('capability_call_conflict', 'bound-call-generic-update-forbidden');
+  }
   const parsed = CapabilityCallSchema.shape.schemaSnapshotId.unwrap().parse(schemaSnapshotId);
   if (call?.schema_snapshot_id === parsed) return;
   const result = tx.run(
@@ -2324,6 +3383,9 @@ export function writeGatewayRouteLineageInTx(
   }
 ): number {
   const row = findCapabilityCallByIdInTx(tx, input.callId);
+  if (row && isBoundAdministrationCallRow(row)) {
+    refuse('capability_call_conflict', 'bound-call-generic-update-forbidden');
+  }
   if (!row || row.status !== 'running') {
     refuse('capability_call_conflict', 'route-lineage-requires-running');
   }
@@ -2390,19 +3452,30 @@ export function writeCapabilityCallCacheInTx(
   }
 ): void {
   const retainedCall = input.workspaceId
-    ? tx.get<{ schema_version: number }>(
-        'SELECT schema_version FROM capability_calls WHERE call_id = ? AND workspace_id = ?',
+    ? tx.get<{
+        schema_version: number;
+        step_ordinal?: number | null;
+        invocation_input_hash?: string | null;
+      }>(
+        'SELECT schema_version, step_ordinal, invocation_input_hash FROM capability_calls WHERE call_id = ? AND workspace_id = ?',
         input.callId,
         input.workspaceId
       )
-    : tx.get<{ schema_version: number }>(
-        'SELECT schema_version FROM capability_calls WHERE call_id = ?',
+    : tx.get<{
+        schema_version: number;
+        step_ordinal?: number | null;
+        invocation_input_hash?: string | null;
+      }>(
+        'SELECT schema_version, step_ordinal, invocation_input_hash FROM capability_calls WHERE call_id = ?',
         input.callId
       );
   if (!retainedCall) {
     refuse('capability_call_not_found', 'cache-call-missing');
   }
   readRetainedV1({ schemaVersion: retainedCall.schema_version }, () => undefined);
+  if (isBoundAdministrationCallRow(retainedCall)) {
+    refuse('capability_call_conflict', 'bound-call-generic-update-forbidden');
+  }
   tx.run(
     'UPDATE capability_calls SET runtime_cache_lineage_ref = ?, summary = ? WHERE call_id = ?',
     input.runtimeCacheLineageRef,
@@ -2668,6 +3741,98 @@ function readRunningCallsInTx(
       );
 }
 
+/** Reads the open paired `tool-call` Item of a running bound Administration Tool call, if still Open. */
+function boundAdministrationCallRecoveryItem(
+  ctx: Pick<StorageReadContext, 'tx' | 'dataRoot'>,
+  workspaceId: string,
+  call: CapabilityCallRow
+): Extract<Item, { readonly type: 'tool-call' }> | null {
+  if (!isBoundAdministrationCallRow(call) || !call.item_id || !call.thread_id || !call.turn_id) {
+    return null;
+  }
+  const stored = readStoredItem(ctx.tx, call.item_id);
+  if (!stored || stored.turn_id !== call.turn_id || stored.thread_id !== call.thread_id) {
+    return null;
+  }
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const contentRoot = ctx.dataRoot ? contentMount(ctx.dataRoot, owner).root : null;
+  let item: Item;
+  try {
+    item = decodeStoredItem({ tx: ctx.tx, owner, contentRoot }, stored);
+  } catch {
+    return null;
+  }
+  if (
+    item.type !== 'tool-call' ||
+    item.causationId !== call.call_id ||
+    retainedItemState[item.status] !== 'Open'
+  ) {
+    return null;
+  }
+  return item;
+}
+
+/**
+ * Closes one running bound Administration Tool call after restart as `unknown` and seals its
+ * paired open `tool-call` Item as `failed` (`Incomplete`) in the same transaction. Never reopens
+ * a sealed Item, never creates a replacement Item, and never invents success.
+ */
+function recoverRunningBoundAdministrationCallInTx(
+  ctx: ItemWriteContext,
+  workspaceId: string,
+  call: CapabilityCallRow,
+  completedAt: string
+): void {
+  const effectiveCompletedAt =
+    call.started_at && Date.parse(completedAt) < Date.parse(call.started_at)
+      ? call.started_at
+      : completedAt;
+  const openItem = boundAdministrationCallRecoveryItem(ctx, workspaceId, call);
+  if (openItem) {
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const contentRoot = ctx.dataRoot ? contentMount(ctx.dataRoot, owner).root : null;
+    sealInterruptedItem(
+      { tx: ctx.tx, owner, contentRoot, requestId: null, now: effectiveCompletedAt },
+      { ...openItem, error: openItem.error ?? LEFT_BEHIND.shown.error } as Item
+    );
+  }
+  const updated = ctx.tx.run(
+    `UPDATE capability_calls
+     SET status = 'unknown', error_code = ?, completed_at = ?
+     WHERE call_id = ? AND workspace_id = ? AND status = 'running' AND completed_at IS NULL`,
+    LEFT_BEHIND.errorCode,
+    effectiveCompletedAt,
+    call.call_id,
+    workspaceId
+  );
+  if (updated.changes !== 1) {
+    refuse('capability_call_conflict', 'bound-call-concurrent-recovery');
+  }
+  const admittedAttribution = readCapabilityAdmissionAttributionInTx(ctx.tx, call.call_id);
+  const nowDate = new Date(effectiveCompletedAt);
+  const auditEvent = prepareAuditEvent({
+    action: 'capability.finish',
+    ...admittedAttribution,
+    agentId: call.agent_id,
+    launchId: call.launch_id,
+    capabilityCallId: call.call_id,
+    category: 'capability',
+    errorCode: LEFT_BEHIND.errorCode,
+    itemId: call.item_id,
+    now: nowDate,
+    occurredAt: nowDate,
+    outcome: 'unknown',
+    requestId: call.request_id ?? admittedAttribution.requestId,
+    resource: `capability:${call.capability_id}`,
+    severity: 'warning',
+    summary: capabilityAuditSummary('unknown', call, LEFT_BEHIND.errorCode, {}),
+    threadId: call.thread_id,
+    turnId: call.turn_id,
+    workspaceId,
+  });
+  appendAuditEvent(ctx.tx, auditEvent);
+}
+
 /** Terminates non-terminal capability calls left behind by a prior process inside a write tx. */
 export function recoverRunningCapabilityCallsInTx(
   ctx: ItemWriteContext,
@@ -2678,6 +3843,10 @@ export function recoverRunningCapabilityCallsInTx(
   const calls = readRunningCallsInTx(ctx.tx, scope, workspaceId);
   const completedAt = now ?? new Date().toISOString();
   for (const call of calls) {
+    if (scope === 'workspace' && workspaceId && isBoundAdministrationCallRow(call)) {
+      recoverRunningBoundAdministrationCallInTx(ctx, workspaceId, call, completedAt);
+      continue;
+    }
     const end = { ...LEFT_BEHIND, callId: call.call_id, now: completedAt };
     showServerCallInTx(ctx, end);
     finishCapabilityCallInTx(ctx.tx, scope, workspaceId, end);
@@ -3463,6 +4632,9 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
       ) {
         refuse('capability_call_not_found', 'finish-call-missing');
       }
+      if (isBoundAdministrationCallRow(targetCall)) {
+        refuse('capability_call_conflict', 'bound-call-generic-finish-forbidden');
+      }
       if (targetCall.completed_at !== null) {
         // Only a fresh Action finish may authorize disclosure of its local reply.
         // Equal receipts do not identify the winner, especially for omitted results.
@@ -3652,14 +4824,30 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     op: 'gateway.capability-call.recover-running',
     families: ['core', 'workspace'],
     lifecycleObjects: ['Turn', 'Item'],
-    effects: (ctx: StorageReadContext, payload: z.infer<typeof CallRecoverRunningInputSchema>) =>
-      serverCallEffects(
-        ctx.tx,
-        readRunningCallsInTx(ctx.tx, payload.scope, payload.workspaceId ?? null).map((call) => ({
-          ...LEFT_BEHIND,
-          callId: call.call_id,
-        }))
-      ),
+    effects: (ctx: StorageReadContext, payload: z.infer<typeof CallRecoverRunningInputSchema>) => {
+      const running = readRunningCallsInTx(ctx.tx, payload.scope, payload.workspaceId ?? null);
+      const boundEffects: LifecycleEffect[] = [];
+      const otherEnds: ShownEnd[] = [];
+      for (const call of running) {
+        if (
+          payload.scope === 'workspace' &&
+          payload.workspaceId &&
+          isBoundAdministrationCallRow(call)
+        ) {
+          const openItem = boundAdministrationCallRecoveryItem(ctx, payload.workspaceId, call);
+          if (openItem) {
+            boundEffects.push({
+              object: 'Item',
+              subjectKey: { id: openItem.id },
+              endsIn: ['Incomplete'],
+            });
+          }
+          continue;
+        }
+        otherEnds.push({ ...LEFT_BEHIND, callId: call.call_id });
+      }
+      return [...boundEffects, ...serverCallEffects(ctx.tx, otherEnds)];
+    },
     validateInput: (payload: unknown): z.infer<typeof CallRecoverRunningInputSchema> =>
       CallRecoverRunningInputSchema.parse(payload),
     bindSubject: (payload: z.infer<typeof CallRecoverRunningInputSchema>) => scopeDbKey(payload),
