@@ -175,6 +175,7 @@ import {
   readWorkspaceMemberStatusInGenerationReadOnly,
   stageNewWorkspaceGeneration,
   verifyExistingWorkspaceGeneration,
+  type WorkspaceGenerationVerifyContext,
   withReadOnlyTxInWorker,
 } from '../storage/migrate.js';
 import {
@@ -6437,15 +6438,18 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
 
       const verifySeededRows = (
-        wsReadTx: StorageReadTx
+        wsReadTx: StorageReadTx,
+        context?: WorkspaceGenerationVerifyContext
       ): {
         readonly kind: z.infer<typeof WorkspaceKindSchema>;
         readonly name: string | undefined;
       } => {
-        readActiveCompiledPolicyInTx(wsReadTx, {
-          kind: 'workspace',
-          workspaceId: stage.workspaceId,
-        });
+        if (!context?.prePolicyLedger) {
+          readActiveCompiledPolicyInTx(wsReadTx, {
+            kind: 'workspace',
+            workspaceId: stage.workspaceId,
+          });
+        }
         const wsRow = wsReadTx.get<{
           readonly schemaVersion: unknown;
           readonly record_json: string;
@@ -6500,7 +6504,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             'Staged Workspace generation is missing active owner membership.'
           );
         }
-        if (isS2Root) {
+        if (isS2Root && !context?.prePolicyLedger) {
           let identity: ReturnType<typeof readWorkspaceIdentityInTx>;
           try {
             identity = readWorkspaceIdentityInTx(wsReadTx, stage.workspaceId);
@@ -6635,8 +6639,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
               readonly name: string | undefined;
             }
           | undefined;
-        const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
-          discovered = verifySeededRows(wsReadTx);
+        const dbInspection = inspectExistingWorkspaceGeneration(targetPath, (wsReadTx, context) => {
+          discovered = verifySeededRows(wsReadTx, context);
         });
         if (configInspection.status === 'unverifiable' || dbInspection.status === 'unverifiable') {
           return recordUnverifiable(configInspection, dbInspection);
@@ -6687,8 +6691,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         | undefined;
       const dbInspection = dbAbsent
         ? null
-        : inspectExistingWorkspaceGeneration(targetPath, (wsReadTx) => {
-            discovered = verifySeededRows(wsReadTx);
+        : inspectExistingWorkspaceGeneration(targetPath, (wsReadTx, context) => {
+            discovered = verifySeededRows(wsReadTx, context);
           });
       if (configInspection.status === 'unverifiable' || dbInspection?.status === 'unverifiable') {
         return recordUnverifiable(configInspection, dbInspection);
@@ -6997,7 +7001,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
       // Migrate a staged pre-upgrade generation before W1 makes it active (startup migrations skip Restoring).
       try {
-        migrateWorkspaceGenerationFile(genPath, { requireCleanAtRest: true });
+        migrateWorkspaceGenerationFile(genPath, {
+          workspaceId: activate.workspaceId,
+          requireCleanAtRest: true,
+        });
       } catch (error) {
         logRedactedErrorCause('workspace-activate-migration-failed', error, {
           workspaceId: activate.workspaceId,
@@ -7325,6 +7332,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       );
       try {
         migrateWorkspaceGenerationFile(dbPath, {
+          workspaceId: prepare.workspaceId,
           requireCleanAtRest: row.lifecycle_state !== 'active',
         });
       } catch (error) {
