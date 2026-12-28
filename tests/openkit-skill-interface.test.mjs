@@ -1118,6 +1118,8 @@ test('one catalog covers the checked App API and public Core projection', async 
       'user.disable',
       'vault.lock',
       'vault.provider-api-key-set',
+      'vault.restore-confirm',
+      'vault.restore-status',
       'vault.server-mcp-grant-create',
       'vault.server-mcp-grant-list',
       'vault.server-mcp-grant-narrow',
@@ -1163,7 +1165,7 @@ test('one catalog covers the checked App API and public Core projection', async 
   );
   assert.deepEqual(
     idsWithAccess('implicit local actor; bundled CLI operation is local-mode only'),
-    []
+    ['vault.restore-declare-place']
   );
   assert.deepEqual(idsWithAccess('public metadata read; no authenticated actor'), []);
   assert.ok(!operationCatalog.some(({ id }) => id === 'connection.meta'));
