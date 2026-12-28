@@ -639,16 +639,18 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await shutdownCoreStorageClient(freshRoot, { drain: true });
       applyPendingS2ScopedDdl(wsDbTarget.dbPath, 'workspace');
 
+      const wsSettingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: workspaceId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const initialWsHead = await boot1.client.operations['config.read']({ key: wsSettingsKey });
       const appliedWs = await boot1.client.operations['config.apply']({
         requestId: randomUUID(),
-        key: {
-          scopeKind: 'workspace',
-          ownerId: workspaceId,
-          kind: 'workspace.settings',
-          instanceId: 'default',
-        },
+        key: wsSettingsKey,
         targetGeneration: 'gen_1',
-        expectedRevisionId: null,
+        expectedRevisionId: initialWsHead.currentRevisionId,
         text: JSON.stringify({
           schemaVersion: 2,
           channels: 'off',
@@ -898,6 +900,218 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       ).toBe(true);
     } finally {
       convBoot2.vault.lock();
+    }
+  });
+
+  it('refuses mixed fileless local S2 root when legacy config/server.jsonc appears alone, both live and after restart, without activation, lost heads, or legacy edits', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-fileless-mixed-'));
+    tempRoots.push(dataRoot);
+    const freshInit = await admitDataRootForBoot(dataRoot);
+    ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
+    await prepareDatabases(dataRoot, {
+      freshInitialization: freshInit,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const localUserId = await ensureLocalUserOffMain(dataRoot, { freshInitialization: freshInit });
+    ensureUserLayout(dataRoot, localUserId);
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    applyPendingS2ScopedDdl(userDbPath(dataRoot, localUserId), 'user');
+
+    // Confirm fileless local root has NEITHER config/boot.jsonc NOR config/server.jsonc.
+    expect(existsSync(bootConfigPath(dataRoot))).toBe(false);
+    expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
+
+    const buildCoreInstance = (env: Record<string, string>) => {
+      const startup = loadStartupBootAndConfig({ dataRoot, env });
+      const bootId = createBootId();
+      const stopping = new AbortController();
+      const vault = createVaultUnlockState({ dataRoot });
+      const runtimeConfig = createRuntimeConfigManager({
+        dataRoot,
+        initialSnapshot: startup.initialSnapshot,
+        s2ConfigActive: startup.s2ConfigActive,
+      });
+      const composition = composeCore(
+        {
+          dataRoot,
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000000109',
+          mode: startup.mode,
+          bootId,
+          releaseIdentity: readBootReleaseIdentity().build,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+          runtimeConfig,
+          vault,
+          fileAdmission: new FileStorageAdmission(dataRoot, () =>
+            BigInt(DEFAULT_FILE_RESERVE_BYTES)
+          ),
+          readiness: () => computeBootReadinessSnapshot({ bootId }),
+          listenerPosture: () => ({
+            app: {
+              bindHost: '127.0.0.1',
+              port: 0,
+              loopback: true,
+              tlsEnabled: false,
+              certificateNotAfter: null,
+            },
+            nanoHost: null,
+          }),
+          shutdown: stopping.signal,
+        },
+        {}
+      );
+      const app = createApp({ composition, localUserId });
+      const client = createCoreClient({
+        baseUrl: 'http://localhost',
+        fetch: (input, init) => Promise.resolve(app.fetch(new Request(input, init))),
+      });
+      return { startup, runtimeConfig, vault, composition, client };
+    };
+
+    const strayLegacyContent = `${JSON.stringify({ schemaVersion: 1, mode: 'local' })}\n`;
+    const strayLegacyPath = legacyMixedServerConfigPath(dataRoot);
+    let workspaceId: string;
+    let committedRevisionId: string;
+
+    // 1. Live fileless local S2 root commits a real SQLite head, then acquires config/server.jsonc ALONE.
+    const live = buildCoreInstance({ OPENKIT_CORE_MODE: 'local' });
+    try {
+      for (const module of live.composition.modules) await module.recover?.();
+      expect(live.startup.authority).toBe('s2-sqlite');
+
+      const ws = await live.client.operations['workspace.create']({
+        name: 'Fileless Mixed WS',
+        requestId: randomUUID(),
+      });
+      workspaceId = ws.id;
+      const wsSettingsKey = {
+        scopeKind: 'workspace' as const,
+        ownerId: workspaceId,
+        kind: 'workspace.settings' as const,
+        instanceId: 'default',
+      };
+      const initialWsHead = await live.client.operations['config.read']({ key: wsSettingsKey });
+      const applied = await live.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: wsSettingsKey,
+        targetGeneration: 'gen_1',
+        expectedRevisionId: initialWsHead.currentRevisionId,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          channels: 'off',
+          agents: [],
+          internalRoles: [],
+          roots: [],
+        }),
+        remove: false,
+        reason: 'Commit real S2 head on fileless local root',
+      });
+      committedRevisionId = applied.revisionId;
+      expect(live.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+
+      // Introduce legacy config/server.jsonc ALONE (still NO config/boot.jsonc!).
+      mkdirSync(dirname(strayLegacyPath), { recursive: true });
+      writeFileSync(strayLegacyPath, strayLegacyContent);
+      expect(existsSync(bootConfigPath(dataRoot))).toBe(false);
+
+      // Live path MUST refuse ALL legacy reads/validate/writes/reload AND new S2 writes as unconverted_mixed_root!
+      await expect(live.client.operations['runtime.file-list']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_mixed_root',
+      });
+      await expect(
+        live.client.operations['runtime.file-read']({ id: 'server.jsonc' })
+      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+      await expect(
+        live.client.operations['runtime.file-update']({
+          id: 'server.jsonc',
+          kind: 'server',
+          content: '{"schemaVersion":1,"mode":"server"}\n',
+          expectedRevision: 'rev-1',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+      await expect(live.client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_mixed_root',
+      });
+      await expect(
+        live.client.operations['config.apply']({
+          requestId: randomUUID(),
+          key: wsSettingsKey,
+          targetGeneration: 'gen_1',
+          expectedRevisionId: committedRevisionId,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          }),
+          remove: false,
+          reason: 'Must fail closed while stray server.jsonc exists',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+
+      // Neither legacy file nor committed SQLite head was mutated.
+      expect(readFileSync(strayLegacyPath, 'utf8')).toBe(strayLegacyContent);
+      const headAfterLiveRefusal = await live.client.operations['config.read']({
+        key: wsSettingsKey,
+      });
+      expect(headAfterLiveRefusal.currentRevisionId).toBe(committedRevisionId);
+    } finally {
+      live.vault.lock();
+    }
+
+    // 2. Restart with stray config/server.jsonc still present and NO config/boot.jsonc:
+    // Config.recover() MUST fail closed with unconverted_mixed_root instead of reverting to file authority!
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    const restartedMixed = buildCoreInstance({ OPENKIT_CORE_MODE: 'local' });
+    try {
+      const configModule = restartedMixed.composition.modules.find((m) => m.owner === 'Config');
+      expect(configModule?.recover).toBeDefined();
+      await expect(configModule!.recover!()).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_mixed_root',
+      });
+
+      // Even after catching startup recovery failure, every legacy read/write/reload and S2 write refuses closed!
+      await expect(restartedMixed.client.operations['runtime.file-list']({})).rejects.toMatchObject(
+        { status: 409, code: 'unconverted_mixed_root' }
+      );
+      await expect(restartedMixed.client.operations['runtime.reload']({})).rejects.toMatchObject({
+        status: 409,
+        code: 'unconverted_mixed_root',
+      });
+      await expect(
+        restartedMixed.client.operations['runtime.file-update']({
+          id: 'server.jsonc',
+          kind: 'server',
+          content: '{"schemaVersion":1,"mode":"server"}\n',
+          expectedRevision: 'rev-1',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
+      expect(readFileSync(strayLegacyPath, 'utf8')).toBe(strayLegacyContent);
+    } finally {
+      restartedMixed.vault.lock();
+    }
+
+    // 3. Removing the stray config/server.jsonc restores clean S2 restart with ZERO lost SQLite heads!
+    rmSync(strayLegacyPath, { force: true });
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    const recoveredClean = buildCoreInstance({ OPENKIT_CORE_MODE: 'local' });
+    try {
+      for (const module of recoveredClean.composition.modules) await module.recover?.();
+      expect(recoveredClean.startup.authority).toBe('s2-sqlite');
+      expect(recoveredClean.runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+      const headAfterCleanRestart = await recoveredClean.client.operations['config.read']({
+        key: {
+          scopeKind: 'workspace',
+          ownerId: workspaceId,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+      });
+      expect(headAfterCleanRestart.currentRevisionId).toBe(committedRevisionId);
+    } finally {
+      recoveredClean.vault.lock();
     }
   });
 });

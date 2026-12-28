@@ -68,6 +68,7 @@ import {
   type WorkspaceInvitationRowData,
   type WorkspaceMemberRowData,
 } from '../auth/workspace-membership-context.js';
+import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
 import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
@@ -6229,7 +6230,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             wsTx.get<{ readonly ok: number }>(
               `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
             )?.ok === 1;
-          if (hasConfigSpine) {
+          if (
+            hasConfigSpine &&
+            (!ctx.dataRoot || classifyDataRootConfigAuthority(ctx.dataRoot) === 's2-sqlite')
+          ) {
             const wsSql = {
               get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
                 wsTx.get<T>(sql, ...params),
