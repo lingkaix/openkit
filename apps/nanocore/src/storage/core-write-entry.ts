@@ -114,12 +114,16 @@ interface PendingCall {
   readonly mutating: boolean;
   readonly resolve: (reply: Extract<StorageWorkerReply, { ok: true }>) => void;
   readonly reject: (error: Error) => void;
+  readonly stopWaiting: () => void;
   readonly cleanup: () => void;
 }
 
 interface WorkerSlot {
   readonly worker: Worker;
   readonly pending: Map<number, PendingCall>;
+  exited: boolean;
+  /** True after a worker error. Replacement stays forbidden until confirmed exit. */
+  failed: boolean;
 }
 
 const mapOperationRefusal: OperationRefusalMapper = (wire) => {
@@ -183,6 +187,9 @@ const fileWriter = new AsyncLocalStorage<{ readonly client: object; isOver: bool
  */
 export class CoreStorageClient {
   private activeWorker: WorkerSlot | undefined;
+  /** Every worker incarnation that has not confirmed exit. Occupancy is read from these slots. */
+  private readonly liveSlots = new Set<WorkerSlot>();
+  private shutdownInFlight: Promise<void> | undefined;
   private nextId = 1;
   private closed = false;
   private readonly holds = new Map<string, Promise<void>>();
@@ -486,7 +493,8 @@ export class CoreStorageClient {
     const deadline = this.resolveSubmissionDeadline(FILE_WRITERS_END_MS);
     this.pauses += 1;
     try {
-      const isQuiet = () => [...this.inside.values()].every(({ entries }) => entries === 0);
+      const isQuiet = () =>
+        [...this.inside.values()].every(({ entries }) => entries === 0) && !this.holdsOccupancy();
       await this.waitUntil(isQuiet, deadline, undefined);
       return await fn();
     } finally {
@@ -509,7 +517,7 @@ export class CoreStorageClient {
   /** Orders the end of a freeze behind every earlier call. A lost worker has ended them all. */
   private async thaw(workspaceId: string): Promise<void> {
     this.frozen.delete(workspaceId);
-    while (this.activeWorker && !this.closed) {
+    while (this.activeWorker && !this.activeWorker.failed && !this.closed) {
       try {
         await this.send(
           { id: this.allocateId(), kind: 'thaw', workspaceId },
@@ -535,37 +543,82 @@ export class CoreStorageClient {
    */
   async shutdown(options: CoreStorageShutdownOptions = {}): Promise<void> {
     this.closed = true;
-    const slot = this.activeWorker;
-    if (!slot) return;
+    // A second shutdown during a pending terminate must see the same occupancy, not an idle root.
+    if (this.shutdownInFlight) return this.shutdownInFlight;
+    this.shutdownInFlight = this.runShutdown(options).finally(() => {
+      this.shutdownInFlight = undefined;
+    });
+    return this.shutdownInFlight;
+  }
+
+  private async runShutdown(options: CoreStorageShutdownOptions): Promise<void> {
+    const slots = [...this.liveSlots];
+    if (slots.length === 0) {
+      // A missing worker handle is not settlement while occupancy remains.
+      if (this.keepsRoot()) {
+        throw new ControlStoreWorkerError('unavailable', 'unknown');
+      }
+      return;
+    }
 
     const drainTimeoutMs = options.drainTimeoutMs ?? 5_000;
     let shutdownError: unknown;
-
-    if (options.drain === true && slot.pending.size > 0) {
-      await this.waitForPendingDrain(slot, drainTimeoutMs);
-    }
-
-    if (slot.pending.size > 0) {
-      shutdownError = new ControlStoreWorkerError('busy', 'unknown');
-    } else if (this.activeWorker === slot) {
-      try {
-        await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
-      } catch (error) {
-        shutdownError = error;
+    for (const slot of slots) {
+      if (options.drain === true && slot.pending.size > 0) {
+        await this.waitForPendingDrain(slot, drainTimeoutMs);
       }
+      if (slot.pending.size > 0) {
+        shutdownError ??= new ControlStoreWorkerError('busy', 'unknown');
+      } else if (this.activeWorker === slot && !slot.failed) {
+        try {
+          await this.closeDb('*', { checkpoint: true, timeoutMs: drainTimeoutMs });
+        } catch (error) {
+          shutdownError ??= error;
+        }
+      } else if (slot.failed) {
+        // Error before exit skipped the verified close: at-rest state stays unproved.
+        shutdownError ??= new ControlStoreWorkerError('unavailable', 'unknown');
+      }
+      let terminateConfirmed = false;
+      try {
+        terminateConfirmed = await this.waitForTerminate(slot, drainTimeoutMs);
+      } catch (error) {
+        if (!slot.exited && shutdownError === undefined) {
+          shutdownError = new ControlStoreWorkerError(
+            'unavailable',
+            'unknown',
+            undefined,
+            undefined,
+            null,
+            { cause: error }
+          );
+        }
+      }
+      const confirmedExit = slot.exited || terminateConfirmed;
+      this.settleWorkerPending(slot.pending, { confirmedExit });
+      if (confirmedExit) this.observeWorkerExit(slot);
     }
-
-    if (this.activeWorker === slot) {
-      this.activeWorker = undefined;
+    this.releaseClosedClientIfIdle();
+    if (this.keepsRoot()) {
+      throw shutdownError ?? new ControlStoreWorkerError('unavailable', 'unknown');
     }
-    try {
-      await slot.worker.terminate();
-    } catch {
-      // Ignore already-terminated worker.
-    }
-    this.settleWorkerPending(slot.pending);
     if (shutdownError !== undefined) {
       throw shutdownError;
+    }
+  }
+
+  /** Bound terminate so a hung stop reports unknown occupancy instead of waiting without end. */
+  private async waitForTerminate(slot: WorkerSlot, timeoutMs: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        slot.worker.terminate().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -796,12 +849,20 @@ export class CoreStorageClient {
     if (this.closed) {
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     }
-    if (this.activeWorker) return this.activeWorker;
+    if (this.activeWorker && !this.activeWorker.failed && !this.activeWorker.exited) {
+      return this.activeWorker;
+    }
+    // A-FLT-55: start a replacement only after confirmed exit of the previous incarnation.
+    for (const slot of this.liveSlots) {
+      if (!slot.exited) {
+        throw new ControlStoreWorkerError('unavailable', 'not-committed');
+      }
+    }
 
     const worker = this.spawnWorker(this.dataRoot);
     worker.unref();
     const pending = new Map<number, PendingCall>();
-    const slot: WorkerSlot = { worker, pending };
+    const slot: WorkerSlot = { worker, pending, exited: false, failed: false };
 
     worker.on('message', (reply: StorageWorkerReply) => {
       // The write is committed even when its caller stopped waiting for the answer.
@@ -828,13 +889,14 @@ export class CoreStorageClient {
     });
 
     worker.on('error', () => {
-      if (this.activeWorker === slot) this.activeWorker = undefined;
-      this.settleWorkerPending(pending);
+      slot.failed = true;
+      // Error is not exit: keep occupancy and refuse a replacement until confirmed exit.
+      this.settleWorkerPending(pending, { confirmedExit: slot.exited });
     });
 
     worker.on('exit', () => {
-      if (this.activeWorker === slot) this.activeWorker = undefined;
-      this.settleWorkerPending(pending);
+      this.settleWorkerPending(pending, { confirmedExit: true });
+      this.observeWorkerExit(slot);
     });
 
     for (const workspaceId of this.frozen) {
@@ -850,6 +912,7 @@ export class CoreStorageClient {
           step,
         } satisfies StorageWorkerRequest);
     }
+    this.liveSlots.add(slot);
     this.activeWorker = slot;
     return slot;
   }
@@ -886,7 +949,7 @@ export class CoreStorageClient {
       };
       const onPostDispatchAbort = () => {
         if (!slot.pending.has(request.id)) return;
-        if (!leave) slot.pending.delete(request.id);
+        if (!options.mutating) slot.pending.delete(request.id);
         stopWaiting();
         rejectPromise(
           new ControlStoreWorkerError('unavailable', options.mutating ? 'unknown' : 'not-committed')
@@ -901,6 +964,7 @@ export class CoreStorageClient {
         mutating: options.mutating,
         resolve: resolvePromise,
         reject: rejectPromise,
+        stopWaiting,
         cleanup,
       });
 
@@ -935,7 +999,7 @@ export class CoreStorageClient {
         }
         const entry = slot.pending.get(request.id);
         if (!entry) return;
-        if (!leave) slot.pending.delete(request.id);
+        if (!options.mutating) slot.pending.delete(request.id);
         stopWaiting();
         entry.reject(
           new ControlStoreWorkerError(
@@ -948,17 +1012,68 @@ export class CoreStorageClient {
     });
   }
 
-  private settleWorkerPending(pending: Map<number, PendingCall>): void {
-    const entries = [...pending.values()];
-    pending.clear();
-    for (const entry of entries) {
-      entry.cleanup();
+  private settleWorkerPending(
+    pending: Map<number, PendingCall>,
+    options: { readonly confirmedExit: boolean }
+  ): void {
+    const entries = [...pending.entries()];
+    if (options.confirmedExit) {
+      pending.clear();
+    }
+    for (const [id, entry] of entries) {
+      if (options.confirmedExit || !entry.mutating) {
+        pending.delete(id);
+        entry.cleanup();
+      } else {
+        // Worker error or rejected termination is not settlement: bound the caller
+        // with unknown and keep occupancy until reply or confirmed exit.
+        entry.stopWaiting();
+      }
       entry.reject(
         new ControlStoreWorkerError('unavailable', entry.mutating ? 'unknown' : 'not-committed')
       );
     }
     // A lost worker may have committed a write that it could not report.
     this.wakeTurnStreamReaders([...this.turnStreamReaders.keys()]);
+  }
+
+  /** True while admitted work may still change this root. */
+  private holdsOccupancy(): boolean {
+    for (const slot of this.liveSlots) {
+      for (const entry of slot.pending.values()) {
+        if (entry.mutating) return true;
+      }
+    }
+    return false;
+  }
+
+  /** True after shutdown closed admission on this client. */
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** The registry keeps this client while occupancy remains or a worker has not exited. */
+  keepsRoot(): boolean {
+    if (this.holdsOccupancy()) return true;
+    for (const slot of this.liveSlots) {
+      if (!slot.exited) return true;
+    }
+    return false;
+  }
+
+  /** Confirmed exit ends occupancy for that incarnation and permits a later replacement. */
+  private observeWorkerExit(slot: WorkerSlot): void {
+    slot.exited = true;
+    this.liveSlots.delete(slot);
+    if (this.activeWorker === slot) this.activeWorker = undefined;
+    this.releaseClosedClientIfIdle();
+  }
+
+  /** After confirmed exit, a closed client must not block ordinary reuse of a healthy root. */
+  private releaseClosedClientIfIdle(): void {
+    if (!this.closed || this.keepsRoot()) return;
+    const key = resolve(this.dataRoot);
+    if (clientsByRoot.get(key) === this) clientsByRoot.delete(key);
   }
 }
 
@@ -992,6 +1107,10 @@ const clientsByRoot = new Map<string, CoreStorageClient>();
 export function getCoreStorageClient(dataRoot: string): CoreStorageClient {
   const key = resolve(dataRoot);
   let client = clientsByRoot.get(key);
+  if (client?.isClosed() && !client.keepsRoot()) {
+    clientsByRoot.delete(key);
+    client = undefined;
+  }
   if (!client) {
     client = new CoreStorageClient(key);
     clientsByRoot.set(key, client);
@@ -1013,7 +1132,9 @@ export async function shutdownCoreStorageClient(
   try {
     await client.shutdown(options);
   } finally {
-    if (clientsByRoot.get(key) === client) {
+    // Keep the client while occupancy remains or a worker has not confirmed exit.
+    // A failed close after a confirmed stop must not leave a closed client in the way.
+    if (clientsByRoot.get(key) === client && !client.keepsRoot()) {
       clientsByRoot.delete(key);
     }
   }
@@ -1028,7 +1149,8 @@ export async function shutdownAllCoreStorageClients(
     await Promise.all(entries.map(([, client]) => client.shutdown(options)));
   } finally {
     for (const [key, client] of entries) {
-      if (clientsByRoot.get(key) === client) {
+      // Dropping the client while occupancy remains or a worker has not exited lets a successor start too early.
+      if (clientsByRoot.get(key) === client && !client.keepsRoot()) {
         clientsByRoot.delete(key);
       }
     }

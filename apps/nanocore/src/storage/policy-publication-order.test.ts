@@ -381,6 +381,96 @@ afterEach(async () => {
   await shutdownAllCoreStorageClients();
 });
 
+/**
+ * A Core storage client whose in-process storage worker holds the next posted write at the
+ * barrier, so a test decides when its reply comes and which worker terminal events happen.
+ */
+function controlledWorkerClient(dataRoot: string) {
+  const writePosted = deferred<void>();
+  const releaseWrite = deferred<void>();
+  const terminalListeners = {
+    error: [] as Array<(e: Error) => void>,
+    exit: [] as Array<(c: number) => void>,
+  };
+  let holdNextWrite = false;
+  let terminate: () => Promise<number> = async () => 0;
+  let ports: MessageChannel | undefined;
+
+  const client = new CoreStorageClient(dataRoot, (root) => {
+    const channel = new MessageChannel();
+    ports = channel;
+    wireStorageWorker(channel.port2, storageOperationRegistry, { dataRoot: root });
+    const post = channel.port1.postMessage.bind(channel.port1);
+    channel.port1.postMessage = ((msg: unknown) => {
+      if (
+        holdNextWrite &&
+        typeof msg === 'object' &&
+        msg !== null &&
+        (msg as { kind?: unknown }).kind === 'write'
+      ) {
+        holdNextWrite = false;
+        writePosted.resolve();
+        void releaseWrite.promise.then(() => post(msg));
+        return;
+      }
+      post(msg);
+    }) as typeof channel.port1.postMessage;
+    const on = channel.port1.on.bind(channel.port1);
+    return Object.assign(channel.port1, {
+      on: (event: string, listener: (value: unknown) => void) => {
+        if (event === 'error' || event === 'exit') {
+          terminalListeners[event].push(listener);
+          return channel.port1;
+        }
+        return on('message', listener);
+      },
+      terminate: () => terminate(),
+      unref: () => channel.port1,
+      ref: () => channel.port1,
+    }) as unknown as Worker;
+  });
+
+  const closePorts = () => {
+    ports?.port1.close();
+    ports?.port2.close();
+  };
+  terminate = async () => {
+    closePorts();
+    return 0;
+  };
+
+  return {
+    client,
+    writePosted: writePosted.promise,
+    holdNextWrite: () => {
+      holdNextWrite = true;
+    },
+    releaseWrite: () => releaseWrite.resolve(),
+    rejectTerminate: () => {
+      terminate = async () => {
+        throw new Error('worker did not stop');
+      };
+    },
+    raiseWorkerError: () => {
+      for (const listener of terminalListeners.error) listener(new Error('worker failed'));
+    },
+    exitWorker: () => {
+      for (const listener of terminalListeners.exit) listener(1);
+    },
+    closePorts,
+  };
+}
+
+/** Starts a backup pause and reports whether it has entered after the current turn of the loop. */
+async function startBackup(client: CoreStorageClient) {
+  let entered = false;
+  const done = client.withoutFileWriters(async () => {
+    entered = true;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  return { done, entered: () => entered };
+}
+
 describe('Storage admission ordering for Policy publication (A-STO-10/11/12/14/15/17, A-POL-87/124, A-PRT-103..106)', () => {
   it('supports distinct personal History H and affected Workspace W, coincident H === W, and refuses unavailable, frozen, changed-membership, changed-binding, and new-generation views before any effect', async () => {
     const h = trackHarness(createMultiWorkspaceHarness());
@@ -1293,74 +1383,36 @@ describe('Storage admission ordering for Policy publication (A-STO-10/11/12/14/1
 
   it('keeps backup paused until an aborted posted write settles and reads the result after restart', async () => {
     const h = trackHarness(createMultiWorkspaceHarness());
-
-    // Build an in-process controlled storage worker channel so we can hold a posted write reply at an exact barrier.
-    const workerPosted = deferred<void>();
-    const releaseWorkerReply = deferred<void>();
-    let interceptWrite = false;
-
-    const customClient = new CoreStorageClient(h.dataRoot, (root) => {
-      const channel = new MessageChannel();
-      wireStorageWorker(channel.port2, storageOperationRegistry, { dataRoot: root });
-      const origPost = channel.port1.postMessage.bind(channel.port1);
-      channel.port1.postMessage = ((msg: unknown) => {
-        if (
-          interceptWrite &&
-          typeof msg === 'object' &&
-          msg !== null &&
-          (msg as { kind?: unknown }).kind === 'write'
-        ) {
-          interceptWrite = false;
-          workerPosted.resolve();
-          void releaseWorkerReply.promise.then(() => origPost(msg));
-          return;
-        }
-        origPost(msg);
-      }) as typeof channel.port1.postMessage;
-      return Object.assign(channel.port1, {
-        terminate: async () => {
-          channel.port1.close();
-          channel.port2.close();
-          return 0;
-        },
-        unref: () => channel.port1,
-        ref: () => channel.port1,
-      }) as unknown as Worker;
-    });
-
+    const w = controlledWorkerClient(h.dataRoot);
     try {
       const ac = new AbortController();
-      interceptWrite = true;
-      const initial = await customClient.read(
+      const initial = await w.client.read(
         coreTarget(h.dataRoot),
         policyStorageOperations.ops.reviewedGenerationRead,
         {}
       );
-      const postedAdmission = customClient.write(
+      w.holdNextWrite();
+      const postedAdmission = w.client.write(
         coreTarget(h.dataRoot),
         policyStorageOperations.ops.policyWriteAdmit,
         pendingAdmission(h, initial.reviewedGeneration),
         { signal: ac.signal }
       );
-      await workerPosted.promise;
+      await w.writePosted;
       ac.abort();
       await expect(postedAdmission).rejects.toMatchObject({
         code: 'unavailable',
         commit: 'unknown',
       });
 
-      let backupEntered = false;
-      const backup = customClient.withoutFileWriters(async () => {
-        backupEntered = true;
-      });
-      await new Promise((resolve) => setImmediate(resolve));
-      expect(backupEntered).toBe(false);
-      releaseWorkerReply.resolve();
-      await backup;
-      expect(backupEntered).toBe(true);
+      const backup = await startBackup(w.client);
+      expect(backup.entered()).toBe(false);
+      w.releaseWrite();
+      await backup.done;
+      expect(backup.entered()).toBe(true);
     } finally {
-      releaseWorkerReply.resolve();
-      await customClient.shutdown();
+      w.releaseWrite();
+      await w.client.shutdown();
     }
     expect((await readPolicyReviewedGenerationOffMain(h.dataRoot)).count).toBe(1);
     const doc = makeWorkspacePolicyDoc(
@@ -1394,6 +1446,78 @@ describe('Storage admission ordering for Policy publication (A-STO-10/11/12/14/1
     await shutdownCoreStorageClient(h.dataRoot);
     const afterRestartGen = await readPolicyReviewedGenerationOffMain(h.dataRoot);
     expect(afterRestartGen.count).toBe(2);
+  });
+
+  it('keeps backup paused after a posted write when the worker errors before exit, until the write replies', async () => {
+    const h = trackHarness(createMultiWorkspaceHarness());
+    const w = controlledWorkerClient(h.dataRoot);
+    try {
+      const initial = await w.client.read(
+        coreTarget(h.dataRoot),
+        policyStorageOperations.ops.reviewedGenerationRead,
+        {}
+      );
+      w.holdNextWrite();
+      const postedAdmission = w.client.write(
+        coreTarget(h.dataRoot),
+        policyStorageOperations.ops.policyWriteAdmit,
+        pendingAdmission(h, initial.reviewedGeneration)
+      );
+      await w.writePosted;
+      w.raiseWorkerError();
+      await expect(postedAdmission).rejects.toMatchObject({
+        code: 'unavailable',
+        commit: 'unknown',
+      });
+
+      const backup = await startBackup(w.client);
+      expect(backup.entered()).toBe(false);
+      w.releaseWrite();
+      await backup.done;
+      expect(backup.entered()).toBe(true);
+    } finally {
+      w.releaseWrite();
+      w.closePorts();
+    }
+  });
+
+  it('keeps backup out after a posted write when terminate is rejected without exit, until the worker exits', async () => {
+    const h = trackHarness(createMultiWorkspaceHarness());
+    const w = controlledWorkerClient(h.dataRoot);
+    try {
+      const initial = await w.client.read(
+        coreTarget(h.dataRoot),
+        policyStorageOperations.ops.reviewedGenerationRead,
+        {}
+      );
+      w.holdNextWrite();
+      const postedAdmission = w.client.write(
+        coreTarget(h.dataRoot),
+        policyStorageOperations.ops.policyWriteAdmit,
+        pendingAdmission(h, initial.reviewedGeneration)
+      );
+      await w.writePosted;
+      w.rejectTerminate();
+      await expect(w.client.shutdown()).rejects.toMatchObject({ commit: 'unknown' });
+      await expect(postedAdmission).rejects.toMatchObject({
+        code: 'unavailable',
+        commit: 'unknown',
+      });
+
+      // The client is shut down, so a backup that would have to wait is refused, never run.
+      let backupRan = false;
+      const backup = () =>
+        w.client.withoutFileWriters(async () => {
+          backupRan = true;
+        });
+      await expect(backup()).rejects.toMatchObject({ code: 'unavailable' });
+      expect(backupRan).toBe(false);
+      w.exitWorker();
+      await backup();
+      expect(backupRan).toBe(true);
+    } finally {
+      w.closePorts();
+    }
   });
 
   it('requires original confirmed reviewedGeneration: refuses confirmed G1 when G2 is already present before inserting d, succeeds on unchanged G1, and stops governed writes on absent reviewed evidence', async () => {
