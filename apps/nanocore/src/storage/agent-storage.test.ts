@@ -9,7 +9,7 @@ import { createThread, createTurn, endTurn, recordTurn } from '../history/work-h
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { assertLifecycleEffects, declareLifecycleEffects } from './lifecycle-commit-p03.js';
-import { CORE_CALLER } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -17,6 +17,7 @@ const caller = {
   kind: 'user' as const,
   userId: 'usr_00000000-0000-7000-8000-000000000001',
   isDeploymentAdministrator: false,
+  closed: EMPTY_CLOSED_THREADS,
 };
 const other = { ...caller, userId: 'usr_00000000-0000-7000-8000-000000000002' };
 const now = '2026-12-22T00:00:00.000Z';

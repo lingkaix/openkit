@@ -110,7 +110,7 @@ import {
 } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
-import { CORE_CALLER, type UserStorageCaller } from './storage-caller.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS, type UserStorageCaller } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
@@ -641,7 +641,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
 
     // A-STO-32: captured Running work fails. The completed attempt records the interruptions.
     expect(restored.capture?.interruptedTurnIds).toContain(turnId);
-    const restoredTurn = await getTurn(workspaceHistory(dataRoot, workspaceId, admin), turnId);
+    const restoredTurn = await getTurn(
+      workspaceHistory(dataRoot, workspaceId, { ...admin, closed: EMPTY_CLOSED_THREADS }),
+      turnId
+    );
     expect(restoredTurn.status).toBe('failed');
     expect(restoredTurn.error?.code).toBe('restored_from_snapshot');
     expect(restoredTurn.completedAt).not.toBeNull();

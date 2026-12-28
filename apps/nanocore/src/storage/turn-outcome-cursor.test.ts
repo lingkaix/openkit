@@ -8,6 +8,7 @@ import {
   createStorageOperationRegistry,
   executeRegisteredStorageRead,
 } from './core-write-operation-table.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
 const OWNER_ID = 'usr_00000000-0000-7000-8000-000000000001';
@@ -30,6 +31,7 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       kind: 'user' as const,
       userId: OWNER_ID,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
 
     workspace
@@ -142,11 +144,13 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       kind: 'user' as const,
       userId: OWNER_ID,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const memberCaller = {
       kind: 'user' as const,
       userId: MEMBER_ID,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
 
     workspace
@@ -324,11 +328,13 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       kind: 'user' as const,
       userId: OWNER_ID,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
     const memberCaller = {
       kind: 'user' as const,
       userId: MEMBER_ID,
       isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
     };
 
     workspace
