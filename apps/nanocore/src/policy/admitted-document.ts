@@ -76,6 +76,7 @@ export interface PolicyAdmissionSnapshot {
   readonly serverPolicy?: CompiledServerPolicy | undefined;
   /** Active Workspace Policies read from Workspace SQLite (`policy_heads`) in this request snapshot. */
   readonly workspacePolicies?: ReadonlyMap<string, PolicyDocumentV1> | undefined;
+  readonly workspaceHeadRevisionIds?: ReadonlyMap<string, string> | undefined;
   /** Whether shipped defaults apply (initial `'shipped-defaults'` origin with empty statements). */
   readonly shippedDefaultsApply?: boolean | undefined;
   /** Derived Policy write-effect posture (`'none'` when untouched shipped defaults apply). */
@@ -119,12 +120,8 @@ export function resolveLoadedServerPolicy(dataRoot: string): CompiledServerPolic
   return fallbackTestPolicies.get(resolve(dataRoot))?.();
 }
 
-/** Extracts fallback compiled Server Policy from `RuntimeConfigManager` when present. */
-export function compiledServerPolicyFromRuntimeConfig(
-  runtimeConfig: CompiledServerPolicyRuntimeConfig | undefined
-): CompiledServerPolicy | undefined {
-  return runtimeConfig?.current().compiledServerPolicy;
-}
+/** Only the static index is reusable. The Worker validates the rows and digest on every read. */
+let lastServerIndex: { digest: string; compiled: CompiledServerPolicy } | undefined;
 
 /** Builds a `PolicyAdmissionSnapshot` directly from the ordered Core authority read result. */
 export function buildPolicySnapshotFromActiveServerPolicy(
@@ -136,16 +133,24 @@ export function buildPolicySnapshotFromActiveServerPolicy(
     readonly shippedDefaultsApply: boolean;
     readonly writes: number;
   },
-  workspacePolicies?: ReadonlyMap<string, PolicyDocumentV1>
+  workspacePolicies?: ReadonlyMap<string, PolicyDocumentV1>,
+  workspaceHeadRevisionIds?: ReadonlyMap<string, string>
 ): PolicyAdmissionSnapshot {
-  const compiled = compileServerPolicy(active.document);
+  const compiled =
+    lastServerIndex?.digest === active.contentDigest
+      ? lastServerIndex.compiled
+      : compileServerPolicy(active.document);
+  if (!compiled.invalidError && compiled.revision === active.contentDigest) {
+    lastServerIndex = { digest: active.contentDigest, compiled };
+  }
   return {
     dataRoot,
     headRevisionId: active.headRevisionId,
     admittedRevisions: new Set([active.contentDigest, compiled.revision]),
     writes: active.writes,
     serverPolicy: compiled,
-    ...(workspacePolicies && workspacePolicies.size > 0 ? { workspacePolicies } : {}),
+    workspacePolicies,
+    workspaceHeadRevisionIds,
     shippedDefaultsApply: active.shippedDefaultsApply,
     policyWriteEffect: active.shippedDefaultsApply ? 'none' : 'took-effect',
     fromRevisionStore: true,
@@ -161,6 +166,40 @@ export function readAdmittedWorkspacePolicy(
   workspaceId: string
 ): PolicyDocumentV1 | undefined {
   return resolveAdmittedPolicySnapshot(owner.dataRoot)?.workspacePolicies?.get(workspaceId);
+}
+
+/** The two immutable heads and documents selected by the current authority read. */
+export function requireScopedPolicy(dataRoot: string, workspaceId: string) {
+  const snapshot = requireSnapshot({ dataRoot });
+  const workspace = snapshot.workspacePolicies?.get(workspaceId);
+  const workspaceHead = snapshot.workspaceHeadRevisionIds?.get(workspaceId);
+  if (!snapshot.headRevisionId || !snapshot.serverPolicy || !workspace || !workspaceHead) {
+    throw unadmittedPolicyError();
+  }
+  return {
+    server: verifyCompiledPolicy(snapshot.serverPolicy, snapshot),
+    serverHead: snapshot.headRevisionId,
+    workspace,
+    workspaceHead,
+  };
+}
+
+/** A damaged active revision makes admission unavailable, not an empty Policy or a denial. */
+export function policyAdmissionFailure(error: unknown): never {
+  if (
+    error instanceof OperationError &&
+    error.code === 'recovery_required' &&
+    (error.storageCheck?.startsWith('policy-revision-') ||
+      error.storageCheck === 'policy-head-missing-with-revisions' ||
+      error.storageCheck === 'core-authority-server-policy-missing' ||
+      error.storageCheck === 'active-server-policy-missing' ||
+      error.storageCheck === 'workspace-membership-policy-missing')
+  ) {
+    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
+      cause: error,
+    });
+  }
+  throw error;
 }
 
 /** Whether a decision failed because active Policy revision state was unavailable. */
@@ -189,10 +228,11 @@ export function runWithAdmittedPolicySnapshot<T>(
  * Never scans `permission_decisions` history to decide live authorization.
  */
 export async function readAdmittedPolicyRevisionsOffMain(
-  dataRoot: string,
-  fallbackPrecompiled?: CompiledServerPolicy | undefined
+  dataRoot: string
 ): Promise<PolicyAdmissionSnapshot> {
-  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER).catch(
+    policyAdmissionFailure
+  );
   if (active.initialized && active.headRevisionId && active.contentDigest && active.document) {
     return buildPolicySnapshotFromActiveServerPolicy(dataRoot, {
       headRevisionId: active.headRevisionId,
@@ -202,17 +242,7 @@ export async function readAdmittedPolicyRevisionsOffMain(
       writes: active.writes,
     });
   }
-  const serverPolicy = fallbackPrecompiled ?? resolveLoadedServerPolicy(dataRoot);
-  return {
-    dataRoot,
-    headRevisionId: null,
-    admittedRevisions: new Set(),
-    writes: 0,
-    shippedDefaultsApply:
-      serverPolicy === undefined || serverPolicy.document.statements.length === 0,
-    fromRevisionStore: false,
-    ...(serverPolicy !== undefined ? { serverPolicy } : {}),
-  };
+  throw unadmittedPolicyError();
 }
 
 /** Loads active Server Policy revision off-Main and runs `fn` with that snapshot bound. */
@@ -221,11 +251,7 @@ export async function withAdmittedPolicySnapshot<T>(
   fn: () => T | Promise<T>
 ): Promise<T> {
   const dataRoot = typeof ownerOrDataRoot === 'string' ? ownerOrDataRoot : ownerOrDataRoot.dataRoot;
-  const fallback =
-    typeof ownerOrDataRoot === 'string'
-      ? undefined
-      : compiledServerPolicyFromRuntimeConfig(ownerOrDataRoot.runtimeConfig);
-  const snapshot = await readAdmittedPolicyRevisionsOffMain(dataRoot, fallback);
+  const snapshot = await readAdmittedPolicyRevisionsOffMain(dataRoot);
   return policyAdmissionStorage.run(snapshot, fn);
 }
 
@@ -299,35 +325,11 @@ function verifyCompiledPolicy(
  */
 export function readAdmittedPolicyDocument(
   owner: AuthorityDataRoot,
-  input: unknown
+  _input: unknown
 ): PolicyDocumentV1 {
-  const snapshot = resolveAdmittedPolicySnapshot(owner.dataRoot);
-  if (snapshot?.fromRevisionStore && snapshot.serverPolicy) {
-    return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
-  }
-  if (snapshot?.serverPolicy && input !== undefined && input !== null) {
-    if (input === snapshot.serverPolicy.document) {
-      return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
-    }
-    if (snapshot.serverPolicy.invalidError && input === snapshot.serverPolicy.rawInput) {
-      return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
-    }
-  }
-  let document: PolicyDocumentV1;
-  try {
-    document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
-  } catch (error) {
-    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
-      cause: error,
-    });
-  }
-  const compiled = compiledPolicyDocument(document);
-  if (!compiled.hasActiveStatements) return document;
-  const admitted = snapshot ?? requireSnapshot(owner);
-  if (admitted.admittedRevisions.has(compiledPolicyDigest(document))) {
-    return document;
-  }
-  throw unadmittedPolicyError();
+  const snapshot = requireSnapshot(owner);
+  if (!snapshot.serverPolicy || !snapshot.headRevisionId) throw unadmittedPolicyError();
+  return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
 }
 
 /**
@@ -351,31 +353,13 @@ export function readAdmittedServerPolicy(owner: AuthorityDataRoot): PolicyDocume
 /** Async off-Main read of the active Server Policy revision from Core SQLite. */
 export async function readAdmittedPolicyDocumentOffMain(
   dataRoot: string,
-  input?: unknown,
-  fallbackPrecompiled?: CompiledServerPolicy | undefined
+  _input?: unknown,
+  _compiled?: CompiledServerPolicy | undefined
 ): Promise<PolicyDocumentV1> {
-  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
-  if (active.initialized && active.document) {
-    return active.document;
-  }
-  const compiled = fallbackPrecompiled ?? resolveLoadedServerPolicy(dataRoot);
-  if (compiled && input !== undefined && input !== null && input === compiled.document) {
-    if (compiled.invalidError) {
-      throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
-        cause: compiled.invalidError,
-      });
-    }
-    if (!compiled.hasActiveStatements) return compiled.document;
-  }
-  let document: PolicyDocumentV1;
-  try {
-    document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
-  } catch (error) {
-    throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
-      cause: error,
-    });
-  }
-  const parsed = compiledPolicyDocument(document);
-  if (!parsed.hasActiveStatements) return document;
-  throw unadmittedPolicyError();
+  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER).catch(
+    policyAdmissionFailure
+  );
+  if (!active.initialized || !active.headRevisionId || !active.document)
+    throw unadmittedPolicyError();
+  return active.document;
 }

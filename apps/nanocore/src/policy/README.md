@@ -12,6 +12,10 @@ This directory decides whether a subject may do something now, and records that 
 - `operations-agent-policy.ts` uses the same evaluation for the Assistant's administration entry. It needs `status`, `image-diff` and `failed-step` in one grant's `agentOperations`. Reading Server Knowledge and proposing a finding each need their own operation in that grant. The approval text lists the permitted operations. Omitting the list allows only mechanical selection.
 - `permission-decisions.ts` and `policy-storage.ts` store decisions and their audit events. `retained-records-v1.ts` reads the stored form. `decision-rules.ts` compares the statements that a stored decision names with the present Policy, for an administrator.
 
+`policy-proposal.ts` binds the original proposer, submitted edit and prepared edit to the reviewed predecessor, installation and affected Workspace generations. Candidate publication refuses a missing History reader. `resource-policy-edit.ts` reconstructs the approved change using the recorded requester and time. It checks the deciding credential separately from the applying credential.
+
+Only creation initializes a fresh scope. A missing head on an existing scope requires recovery. Stopped conversion retires authored Policy sections only after their database commits.
+
 ## Rules
 
 - A decision is stored in the database of its owner: server, person or Workspace. Its summaries hold no secret and no content.

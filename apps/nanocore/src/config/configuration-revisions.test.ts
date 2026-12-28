@@ -111,6 +111,7 @@ function createMockKind<TKind extends string>(kindName: TKind) {
           expectedHeadRevisionId: input.expectedHeadRevisionId,
           proposed,
           canonicalInput,
+          semanticInput: canonicalInput,
           originalInputHash: sha256CanonicalJson(canonicalInput),
         };
       },

@@ -1,15 +1,19 @@
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import {
-  allocateEntityId,
-  type PolicyBindingV1Schema,
-  type PolicyPermissionV1Schema,
+import { randomUUID } from 'node:crypto';
+import type {
+  PolicyBindingV1Schema,
+  PolicyDocumentV1,
+  PolicyPermissionV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
-import { recordServerAuditEvent } from '../audit-events.js';
-import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import { resolveSessionDeploymentAdminTokenIdOffMain } from '../auth/identity-storage.js';
+import {
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from '../config/index.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 
 const personOf = (id: string) => ({ kind: 'human' as const, id });
 
@@ -237,32 +241,51 @@ export async function admitPolicy(
       authoredAt,
     })),
   };
-  const policyRevision = policyDigest(document);
-  const decisionId = allocateEntityId('pd');
-  await recordProductPermissionDecision({
-    coreDb: { dataRoot },
-    decisionId,
-    ownerScope: 'server',
-    policyEngineVersion: 'openkit-policy-kernel:v1',
-    policySnapshotId: policyRevision,
-    subjectSummary: person,
-    action: 'workspace.configure',
-    resourceSummary: { kind: 'policy-document', policyRevision },
-    contextSummary: { operation: 'policy.write' },
-    result: 'allow',
-    reasonCode: 'policy_write_admitted',
-    enforcementPoint: 'administration.configuration.apply',
-  } as Parameters<typeof recordProductPermissionDecision>[0]);
-  await recordServerAuditEvent(dataRoot, {
-    action: 'policy.write',
-    actor: { kind: 'user', id: administratorId },
-    category: 'system',
-    outcome: 'succeeded',
-    permissionDecisionId: decisionId,
-    resource: 'policy:server',
-    summary: 'The arranged Policy took effect.',
-  });
+  await publishServerPolicy(dataRoot, administratorId, document);
   return document;
+}
+
+/** Publish through the real owner and check the active body before exercising a Policy consumer. */
+export async function publishServerPolicy(
+  dataRoot: string,
+  administratorId: string,
+  document: PolicyDocumentV1
+): Promise<void> {
+  const revisions = createConfigurationRevisionService(
+    createConfigurationRevisionRegistry([policyRevisionKind])
+  );
+  const scope = { kind: 'server' } as const;
+  const tokenId = await resolveSessionDeploymentAdminTokenIdOffMain(dataRoot, administratorId);
+  if (!tokenId) throw new Error('Policy setup requires a current administrator credential.');
+  const head = await revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', scope, CORE_CALLER);
+  const edit = {
+    expectedHeadRevisionId: head.headRevisionId,
+    proposed: document,
+    rationale: 'Arrange the Server Policy for the scenario.',
+    proposer: personOf(administratorId),
+    serverMode: true,
+  };
+  const preview = await revisions.preview(dataRoot, 'policy', scope, edit, CORE_CALLER);
+  const published = await revisions.publish(
+    dataRoot,
+    'policy',
+    scope,
+    {
+      ...edit,
+      requestId: randomUUID(),
+      actor: { kind: 'token', userId: administratorId, tokenId, tokenScope: 'server-admin' },
+      reviewContextDigest: preview.reviewContextDigest,
+    },
+    CORE_CALLER
+  );
+  const active = await revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', scope, CORE_CALLER);
+  if (
+    active.headRevisionId !== published.revisionId ||
+    active.revision.contentDigest !== policyDigest(document) ||
+    active.revision.document.statements.length !== document.statements.length
+  ) {
+    throw new Error('Policy setup did not activate the requested statements.');
+  }
 }
 
 /**
@@ -276,10 +299,9 @@ export async function arrangePolicy(
   written: Parameters<typeof admitPolicy>[2],
   authoredAt?: string
 ): Promise<void> {
-  const document = await admitPolicy(dataRoot, administratorId, written, authoredAt);
-  const path = join(dataRoot, 'config', 'server.jsonc');
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  config.policy = { ...config.policy, mediation: document };
-  await writeFile(path, JSON.stringify(config));
-  await shutdownCoreStorageClient(dataRoot);
+  try {
+    await admitPolicy(dataRoot, administratorId, written, authoredAt);
+  } finally {
+    await shutdownCoreStorageClient(dataRoot);
+  }
 }

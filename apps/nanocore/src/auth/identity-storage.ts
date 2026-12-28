@@ -486,23 +486,21 @@ function readCoreAuthorityInTx(
         stage: 'load',
       });
     }
-    getCachedCompiledPolicyDocument(
+    const compiled = getCachedCompiledPolicyDocument(
       'server',
       revision.documentSchemaVersion,
       revision.contentDigest,
       revision.document
     );
-    for (const statement of revision.document.statements) {
-      if (statement.state !== 'inactive' && statement.author.kind === 'human') {
-        collectCoreUserFactInTx(
-          tx,
-          userMap,
-          statement.author.id,
-          true,
-          tokensById,
-          collectTokenLineage
-        );
-      }
+    for (const id of compiled.referencedHumanIds) {
+      collectCoreUserFactInTx(
+        tx,
+        userMap,
+        id,
+        compiled.authorIds.includes(id),
+        tokensById,
+        collectTokenLineage
+      );
     }
     const writes = countPublishedPolicyRevisionsInTx(tx, { kind: 'server' });
     const installationAuditId = readInstallationAuditIdInTx(tx);
@@ -538,6 +536,7 @@ function readCoreAuthorityInTx(
 }
 
 export interface WorkspaceMembershipWithPolicy extends WorkspaceMembershipSnapshot {
+  readonly workspacePolicyHeadId?: string | undefined;
   readonly workspacePolicy?: PolicyDocumentV1 | undefined;
 }
 
@@ -666,7 +665,9 @@ function readWorkspaceMembershipInTx(
     generation: input.generation,
     members,
     invitations,
-    ...(workspacePolicy !== undefined ? { workspacePolicy } : {}),
+    ...(workspacePolicy !== undefined && wsPolicyHeadId
+      ? { workspacePolicy, workspacePolicyHeadId: wsPolicyHeadId }
+      : {}),
   };
 }
 

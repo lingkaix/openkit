@@ -6,6 +6,7 @@ import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { readPolicyHeadIdInTx } from '../policy/policy-revision-sql.js';
 import { readRestoreSlotForBoot } from '../storage-operations/workspace.js';
 import { verifyKeptWorkspace } from '../workspace/workspace-damage.js';
 import { preflightWorkspaceRestores } from '../workspace/workspace-provisioning.js';
@@ -71,6 +72,13 @@ export async function prepareDatabases(
       controlStoreFor(core.sqlite).write((tx) => {
         ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
       });
+    } else if (
+      !controlStoreFor(core.sqlite).read((tx) => readPolicyHeadIdInTx(tx, { kind: 'server' }))
+    ) {
+      throw new BootConfigError(
+        'policy_upgrade_required',
+        'Server Policy has no active revision. Verify the stopped Policy conversion before startup.'
+      );
     }
     prepareServerOwnerDatabase(core, 'nanohost', options);
     prepareServerOwnerDatabase(core, 'server-knowledge', { freshInitialization: false });
@@ -294,13 +302,25 @@ function prepareScope(
     const database = open();
     try {
       applyScopedMigrations(database);
+      if (
+        scope === 'workspace' &&
+        !controlStoreFor(database.sqlite).read((tx) =>
+          readPolicyHeadIdInTx(tx, { kind: 'workspace', workspaceId: id })
+        )
+      ) {
+        throw new BootConfigError(
+          'policy_upgrade_required',
+          'Workspace Policy has no active revision. Verify the stopped Policy conversion before startup.'
+        );
+      }
       if (options.requireCleanAtRest) {
         controlStoreFor(database.sqlite).closeClean({ requireCleanAtRest: true });
       }
     } finally {
       if (database.sqlite.open) database.sqlite.close();
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof BootConfigError && error.code === 'policy_upgrade_required') throw error;
     refuseScope(dataRoot, { scope, id, check: 'database' });
   }
 }

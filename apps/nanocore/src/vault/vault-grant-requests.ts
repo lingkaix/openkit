@@ -27,7 +27,6 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { runApprovedCommand } from '../history/approved-commands.js';
 import {
   createGate,
@@ -38,7 +37,7 @@ import {
   preflightPendingRequest,
 } from '../history/gate.js';
 import { PendingRequestCommandError } from '../history/pending-request-error.js';
-import { policyAuthorFacts } from '../history/thread-access.js';
+import { policyAuthorFacts, workspaceResourcePolicy } from '../history/thread-access.js';
 import {
   getActiveTurn,
   getThread,
@@ -57,7 +56,6 @@ import {
   type AuthorityDataRoot,
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
-  readCurrentWorkspacePolicy,
   requireCurrentDeploymentAdmin,
 } from '../policy/operation-authorizer.js';
 import { evaluatePolicyKernel, readThreadPolicyFacts } from '../policy/policy-port.js';
@@ -515,7 +513,7 @@ export async function checkVaultGrantCommandIntentAsync(
   const reference = await findVaultReferenceOffMain(dataRoot, terms.referenceId);
 
   const policyAuthors = dependencies.runtimeConfig
-    ? policyAuthorFacts({ runtimeConfig: dependencies.runtimeConfig }, record.workspaceId)
+    ? policyAuthorFacts(owner, record.workspaceId)
     : {};
   const memberUserIds = [actor.userId, record.responsibleUserId];
   const requesterUserId =
@@ -651,18 +649,9 @@ export async function checkVaultGrantCommandIntentAsync(
             origin.actor.adminTokenId ||
             origin.actor.tokenScope === 'server-admin'
         );
-      const loadedPolicy = dependencies.runtimeConfig
-        ? findWorkspaceConfig(dependencies.runtimeConfig.current(), record.workspaceId)?.config
-            .workspace.policy?.mediation
-        : undefined;
-      const workspacePolicy = loadedPolicy?.statements.length
-        ? readCurrentWorkspacePolicy({
-            coreDb: owner,
-            workspaceId: record.workspaceId,
-            policy: loadedPolicy,
-          })
-        : ({ schemaVersion: 1, statements: [] } as const);
+      const workspacePolicy = workspaceResourcePolicy(owner, record.workspaceId);
       const visible =
+        workspacePolicy !== null &&
         typeof requesterUserId === 'string' &&
         evaluatePolicyKernel(
           readThreadPolicyFacts({

@@ -14,6 +14,8 @@ This directory reads the authored configuration, checks it, keeps the current sn
 - `agent-native-environment.ts` gives an administrator the environment file of an Agent.
 - `knowledge-base.ts` reads which Knowledge Base belongs to the server, a person or a Workspace.
 
+`preparePolicyCandidate` returns the preview for History acceptance, not a published artifact. A plain configuration artifact cannot authorize publication. On retry, `configuration-apply.ts` inspects the original Policy request before comparing the reviewed predecessor to the current head.
+
 ## Rules
 
 - Values are chosen in this order: an explicit choice, the person, the Workspace, the server.

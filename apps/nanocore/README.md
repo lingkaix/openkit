@@ -28,6 +28,8 @@ Light App discovery and calls check the App and exported Action against current 
 
 `src/generative-kernel/action-calls.ts` checks the original Action request before asking for consent or dispatching it. The [catalog](src/catalog/README.md) checks current restrictions when a binding or version changes. For a Server connector that needs a credential, the approval preview checks current Vault metadata without opening the value. The Gateway checks the selected version again at use. External writes share a Workspace request ID across MCP and connectors. If a repeat returns `recovery_required`, inspect the outside system. Changing the arguments does not clear an uncertain outcome.
 
+[Policy](src/policy/README.md) reads each active revision in its owning database. [Configuration](src/config/README.md) publishes a reviewed change and inspects the original request after a lost reply. Reloading bootstrap files does not change the active Policy.
+
 ## How The Process Is Built
 
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.

@@ -7,7 +7,7 @@ import {
   ApplyDelegatedAdministrationConfigurationRequestSchema,
   ConfigurationCandidateArtifactSchema,
 } from '@openkit/app-api-schemas';
-import { type ActorRef, PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
+import { type ActorRef, PolicyDocumentV1Schema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
@@ -30,6 +30,7 @@ import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
+import { extractReferencedWorkspaceIds } from '../policy/policy-proposal.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import {
   findConfigApplyReplayOffMain,
@@ -312,6 +313,59 @@ async function applyCandidate(
         }
         if (running && body.targetFamily !== 'agent') throw delegationRequired();
 
+        const policyPublication =
+          body.targetFamily === 'policy'
+            ? (() => {
+                if (body.scope && body.scope.kind !== 'server')
+                  fail('configuration_candidate_conflict');
+                const target = { kind: 'server' } as const;
+                const before = PolicyDocumentV1Schema.safeParse(body.before);
+                if (!before.success) fail('configuration_candidate_conflict');
+                const input = {
+                  requestId: request.requestId,
+                  expectedHeadRevisionId: body.expectedRevision,
+                  ...body.changes,
+                  proposer: body.policyProposal.proposer,
+                  actor: toStoragePolicyActor(actor),
+                  serverMode: services.mode === 'server',
+                  candidate: request.candidate,
+                  threadId,
+                  turnId,
+                  historyWorkspaceId: workspaceId,
+                  reviewContextDigest: body.reviewContextDigest,
+                  affectedWorkspaces: extractReferencedWorkspaceIds(target, before.data).map(
+                    (workspaceId) => ({ workspaceId })
+                  ),
+                };
+                const revisions = resolveRevisionService(configurationRevisions);
+                const result = (revision: string) =>
+                  ApplyAdministrationConfigurationResponseSchema.parse({
+                    candidate: request.candidate,
+                    persisted: true,
+                    revision,
+                    reload: 'applied',
+                    restartRequired: false,
+                  });
+                return { target, input, revisions, result };
+              })()
+            : null;
+        if (policyPublication) {
+          // Inspect the original request before preparation: a committed publication moved the head.
+          const { target, input, revisions, result } = policyPublication;
+          const canonical = policyRevisionKind.kind.compare.canonicalPublishInput(target, input);
+          const prior = await revisions.inspectRequest(
+            dataRoot,
+            'policy',
+            target,
+            {
+              requestKey: canonical.requestKey,
+              expectedInputHash: canonical.originalInputHash,
+            },
+            caller,
+            { signal }
+          );
+          if (prior.status === 'active') return result(prior.result.revisionId);
+        }
         const scope = { actorId: actor.userId, workspaceId };
         const semanticInput: Record<string, unknown> = {
           request,
@@ -328,17 +382,19 @@ async function applyCandidate(
           requestId: request.requestId,
         });
 
-        const replay = await findConfigApplyReplayOffMain(dataRoot, {
-          caller: caller,
-          sender,
-          requestId: request.requestId,
-          scope,
-          semanticInput,
-          outcomeArtifactId: expectedOutcomeArtifactId,
-          action,
-          resource,
-          signal,
-        });
+        const replay =
+          !policyPublication &&
+          (await findConfigApplyReplayOffMain(dataRoot, {
+            caller: caller,
+            sender,
+            requestId: request.requestId,
+            scope,
+            semanticInput,
+            outcomeArtifactId: expectedOutcomeArtifactId,
+            action,
+            resource,
+            signal,
+          }));
         if (replay) {
           const replayed = await readReplayOutcome(replay.outcomeArtifactId);
           await requireHome(threadId, turnId);
@@ -360,7 +416,9 @@ async function applyCandidate(
         if (
           (isModelPresetsCandidate &&
             ('fileId' in body ? body.fileId : undefined) !== 'model-presets.jsonc') ||
-          (isModelPresetsCandidate && prepared.current.read.file.id !== 'model-presets.jsonc') ||
+          (isModelPresetsCandidate &&
+            (!('current' in prepared) ||
+              prepared.current.read.file.id !== 'model-presets.jsonc')) ||
           JSON.stringify(prepared.after) !== JSON.stringify(body.after) ||
           prepared.restartRequired !== body.restartRequired
         ) {
@@ -386,92 +444,17 @@ async function applyCandidate(
           fail('configuration_candidate_conflict');
         }
 
-        if (body.targetFamily === 'policy' && 'policyProposal' in prepared) {
+        if (policyPublication && 'policyProposal' in prepared) {
           await requireHome(threadId, turnId);
-          const revisions = resolveRevisionService(configurationRevisions);
-          const published = await revisions.publish(
-            dataRoot,
-            'policy',
-            { kind: 'server' },
-            {
-              requestId: request.requestId,
-              expectedHeadRevisionId: body.expectedRevision,
-              proposed: prepared.policyProposal.proposed,
-              rationale: body.changes.rationale,
-              proposer: { kind: 'human', id: actor.userId },
-              actor: toStoragePolicyActor(actor),
-              serverMode: services.mode === 'server',
-              candidate: request.candidate,
-              threadId,
-              turnId,
-              historyWorkspaceId: workspaceId,
-            },
-            caller,
-            { signal }
-          );
-
-          const result = ApplyAdministrationConfigurationResponseSchema.parse({
-            candidate: request.candidate,
-            persisted: true,
-            revision: published.revisionId,
-            reload: 'applied',
-            restartRequired: false,
-          });
-          const { artifactId: outcomeArtifactId } = await keepConfigurationOutcome(settling, {
-            actor: actorRef,
-            authentication,
-            requestId: request.requestId,
-            threadId,
-            title: 'Configuration candidate and outcome',
-            body: JSON.stringify(result),
-          });
-          const policyWriteOutcome = PolicyWriteOutcomeV1Schema.parse({
-            candidate: {
-              artifactId: request.candidate.artifactId,
-              version: request.candidate.artifactVersion,
-              digest: request.candidate.contentDigest,
-            },
-            decider: { kind: 'human', id: actor.userId },
-            decidedAt: published.publishedAt,
-            approval: {
-              proposalDigest: request.candidate.contentDigest,
-              policyRevision: prepared.policyProposal.baseRevision,
-              authorizationRevision: published.targetGenerationDigest,
-            },
-            validation: 'valid',
-            persistedRevision: published.contentDigest,
-            activeRevision: published.contentDigest,
-            outcome: 'active',
-          });
-          const { startAuditEventId } = await recordConfigApplyStartOffMain(dataRoot, {
-            caller: caller,
-            sender,
-            requestId: request.requestId,
-            scope,
-            semanticInput,
-            resource,
-            summary: `Request ${request.requestId} published Server Policy revision ${published.revisionId}.`,
+          const { revisions, target, input, result } = policyPublication;
+          const published = await revisions.publish(dataRoot, 'policy', target, input, caller, {
             signal,
           });
-          await finishConfigApplyOffMain(dataRoot, {
-            caller: caller,
-            sender,
-            startAuditEventId,
-            requestId: request.requestId,
-            scope,
-            semanticInput,
-            outcomeArtifactId,
-            action,
-            resource,
-            outcome: 'succeeded',
-            summary: `Candidate ${request.candidate.contentDigest}; revision ${published.revisionId}; active in Core SQLite.`,
-            permissionDecisionId: published.decisionId,
-            policyWriteOutcome,
-          });
-          await withAdmittedPolicySnapshot(admission, () => requireHome(threadId, turnId));
-          return result;
+          return result(published.revisionId);
         }
 
+        if ('policyProposal' in prepared || body.targetFamily === 'policy')
+          fail('configuration_candidate_conflict');
         let permissionDecisionId: string | null = null;
         await requireHome(threadId, turnId);
         const currentPrepared = await prepareConfigurationCandidate(candidateOwner, body);

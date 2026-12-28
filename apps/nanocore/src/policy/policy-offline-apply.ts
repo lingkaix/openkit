@@ -19,8 +19,7 @@ export interface OfflinePolicyApplyInput {
   readonly rationale: string;
   readonly actor: PolicyPublishInput['actor'];
   readonly decidingActor?: PolicyPublishInput['decidingActor'] | undefined;
-  readonly serverMode: boolean;
-  readonly reviewContextDigest?: string | undefined;
+  readonly reviewContextDigest: string;
   readonly approvalRequestId?: string | undefined;
   readonly humanConfirmation?: string | undefined;
   readonly rollbackSourceRevisionId?: string | undefined;
@@ -48,8 +47,9 @@ export async function applyPolicyOffline(
     proposer: { kind: 'human', id: input.actor.userId },
     actor: input.actor,
     ...(input.decidingActor ? { decidingActor: input.decidingActor } : {}),
-    serverMode: input.serverMode,
-    ...(input.reviewContextDigest ? { reviewContextDigest: input.reviewContextDigest } : {}),
+    // Only Configuration can establish local mode, after taking the exclusive lock.
+    serverMode: true,
+    reviewContextDigest: input.reviewContextDigest,
     ...(input.approvalRequestId ? { approvalRequestId: input.approvalRequestId } : {}),
     ...(input.humanConfirmation ? { humanConfirmation: input.humanConfirmation } : {}),
     ...(input.rollbackSourceRevisionId

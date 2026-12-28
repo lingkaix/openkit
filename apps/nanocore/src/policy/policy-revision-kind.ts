@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   type ActorRef,
   ApprovalRequestIdSchema,
@@ -37,6 +39,7 @@ import {
   type RevisionScope,
   type StoredRevisionRecord,
 } from '../config/index.js';
+import { CoreModeSchema, resolveMode } from '../config/mode.js';
 import { OperationError } from '../operation-error-core.js';
 import type {
   EarlierRequest,
@@ -46,6 +49,7 @@ import type {
 } from '../storage/core-write-operation-table.js';
 import {
   readInstallationAuditIdInTx,
+  readRevisionGenerationContextInTx,
   writeInstallationAuditIdInTx,
 } from '../storage/installation-audit.js';
 import { authorizeServerCaller, authorizeWorkspaceCaller } from '../storage/storage-caller.js';
@@ -55,6 +59,12 @@ import {
   isServerUserProhibitionStatement,
   type PolicyStatement,
 } from './default-policy.js';
+import {
+  canonicalPolicyReviewInput,
+  computePolicyProposalReviewInTx,
+  extractReferencedWorkspaceIds,
+  type ReadAcceptedPolicyProposalInTx,
+} from './policy-proposal.js';
 import {
   findPolicyRevisionByRequestKeyInTx,
   getCachedCompiledPolicyDocument,
@@ -74,6 +84,7 @@ import {
   StoragePolicyActorSchema,
   toRuntimeActor,
 } from './policy-storage.js';
+import { verifyResourcePolicyGrantInTx } from './resource-policy-edit.js';
 import {
   buildEvaluatedRulesOrUndefined,
   canPersonChangePolicy,
@@ -215,7 +226,11 @@ interface PolicyPublishAuthResult {
 }
 
 function isActiveRestriction(statement: PolicyStatement): boolean {
-  return statement.state === 'active' && isPolicyRestriction(statement);
+  return (
+    statement.state === 'active' &&
+    (!statement.lifetime.notAfter || Date.parse(statement.lifetime.notAfter) > Date.now()) &&
+    isPolicyRestriction(statement)
+  );
 }
 
 function preservesRestriction(
@@ -268,39 +283,6 @@ function resolveProposedDocument(
     : parsePolicyDocumentForScope(scope, proposed);
 }
 
-/** Extracts all Workspace IDs referenced in a Policy document or affected-Workspace list. */
-export function extractReferencedWorkspaceIds(
-  scope: RevisionScope,
-  document: PolicyDocumentV1,
-  extras?: readonly string[]
-): readonly string[] {
-  const ids = new Set<string>(extras ?? []);
-  if (scope.kind === 'workspace') ids.add(scope.workspaceId);
-  for (const statement of document.statements) {
-    if (statement.lifetime.anchor.owner.kind === 'workspace') {
-      ids.add(statement.lifetime.anchor.owner.workspaceId);
-    }
-    const scopes =
-      statement.kind === 'binding'
-        ? [statement.scope, statement.inputDisclosure]
-        : [statement.scope];
-    for (const s of scopes) {
-      for (const sub of s.subjects) {
-        if (sub.kind === 'process') ids.add(sub.workspaceId);
-      }
-      for (const res of s.resources) {
-        if (res.kind === 'container' && res.container.owner.kind === 'workspace') {
-          ids.add(res.container.owner.workspaceId);
-        } else if (res.kind !== 'container') {
-          ids.add(res.workspaceId);
-        }
-      }
-    }
-    if (statement.kind === 'delegation') ids.add(statement.source.workspaceId);
-  }
-  return [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-}
-
 function collectPrincipals(document: PolicyDocumentV1): readonly string[] {
   const principals = new Set<string>();
   for (const g of document.groups ?? []) {
@@ -330,7 +312,6 @@ function coreTxForScope(ctx: StorageReadContext, scope: RevisionScope): StorageR
 function computeAuthorityExpiresAtMs(
   coreTx: StorageReadTx,
   actor: Actor,
-  serverPolicy: PolicyDocumentV1,
   now: Date
 ): number | null {
   let minExpiry: number | null = null;
@@ -366,16 +347,7 @@ function computeAuthorityExpiresAtMs(
   } else if (actor.kind === 'token' && actor.tokenId) {
     walkToken(actor.tokenId);
   }
-  for (const statement of serverPolicy.statements) {
-    if (
-      statement.state === 'active' &&
-      statement.kind === 'permission' &&
-      statement.effect === 'allow' &&
-      statement.lifetime.notAfter !== undefined
-    ) {
-      note(Date.parse(statement.lifetime.notAfter));
-    }
-  }
+  // Policy is evaluated again at commit. An unrelated allowance is not a credential expiry.
   return minExpiry;
 }
 
@@ -582,7 +554,7 @@ function verifyWorkspaceConfigureHumanInTx(
 ): { readonly expiresAtMs: number | null; readonly isAdmin: boolean } {
   const runtimeActor = toRuntimeActor(actor);
   const now = new Date(nowMs);
-  const expiresAtMs = computeAuthorityExpiresAtMs(coreTx, runtimeActor, serverPolicy, now);
+  const expiresAtMs = computeAuthorityExpiresAtMs(coreTx, runtimeActor, now);
   if (expiresAtMs !== null && nowMs >= expiresAtMs) {
     throw new StorageOperationRefusalError('session_invalid', {
       owner: 'Policy',
@@ -856,7 +828,120 @@ export function buildPolicyInitialSourceIdentity(input: {
  * Handles both Server (`core.sqlite`) and Workspace (`ws_<id>.gen_<n>.sqlite`) scopes over
  * normalized `policy_*` tables without any second discriminator or JSON authority bag.
  */
-export const policyRevisionKindDefinition: ConfigurationRevisionKind<
+function verifyPublicationProof(
+  ctx: StorageReadContext,
+  scope: RevisionScope,
+  input: PolicyPublishInput,
+  base: StoredRevisionRecord<PolicyDocumentV1>,
+  proposed: PolicyDocumentV1,
+  generationDigest: string,
+  readProposal?: ReadAcceptedPolicyProposalInTx,
+  writtenRevisionId?: string
+): void {
+  const core = coreTxForScope(ctx, scope);
+  const ids = relevantWorkspaces(scope, input, base.document);
+  if (
+    readRevisionGenerationContextInTx(core, ids).generationDigest !== generationDigest ||
+    ids.some((id) => !ctx.workspaceViews?.has(id))
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'policy-affected-workspace-view',
+      stage: 'authorize',
+    });
+  }
+  for (const actor of [input.actor, input.decidingActor]) {
+    if (
+      actor?.kind === 'local' &&
+      (input.serverMode ||
+        !core.get(
+          "SELECT 1 FROM users WHERE id = ? AND kind = 'local' AND status = 'active'",
+          actor.userId
+        ))
+    ) {
+      throw new StorageOperationRefusalError('deployment_admin_required', {
+        owner: 'Policy',
+        check: 'policy-local-actor',
+        stage: 'authorize',
+      });
+    }
+  }
+  if (scope.kind === 'workspace')
+    verifyResourcePolicyGrantInTx(
+      ctx.tx,
+      scope.workspaceId,
+      base.document,
+      proposed,
+      input,
+      writtenRevisionId
+    );
+  if (!input.candidate && !input.historyWorkspaceId) return;
+  if (
+    !readProposal ||
+    !input.candidate ||
+    !input.historyWorkspaceId ||
+    !input.reviewContextDigest
+  ) {
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Policy',
+      check: 'policy-original-proposal-required',
+      stage: 'authorize',
+    });
+  }
+  const proof = readProposal(ctx, {
+    ...input.candidate,
+    historyWorkspaceId: input.historyWorkspaceId,
+  });
+  if (
+    proof.origin.historyWorkspaceId !== input.historyWorkspaceId ||
+    proof.origin.threadId !== input.threadId ||
+    proof.origin.turnId !== input.turnId ||
+    proof.expectedHeadRevisionId !== base.revisionId ||
+    policyDigest(proof.scope) !== policyDigest(scope) ||
+    policyDigest(proof.origin.proposer) !== policyDigest(input.proposer) ||
+    policyDigest(proof.edit.proposed) !== policyDigest(proposed) ||
+    proof.edit.rationale !== input.rationale ||
+    proof.edit.rollbackSourceRevisionId !== input.rollbackSourceRevisionId ||
+    computePolicyProposalReviewInTx(ctx, proof, input.reviewContextDigest, writtenRevisionId) !==
+      proof.originalReviewHash
+  ) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Policy',
+      check: 'policy-original-proposal-mismatch',
+      stage: 'authorize',
+    });
+  }
+}
+
+function relevantWorkspaces(
+  scope: RevisionScope,
+  input: PolicyPreviewInput,
+  base?: PolicyDocumentV1
+): readonly string[] {
+  const extras = [
+    ...(input.affectedWorkspaces?.map((w) => w.workspaceId) ?? []),
+    ...(input.historyWorkspaceId ? [input.historyWorkspaceId] : []),
+  ];
+  return extractReferencedWorkspaceIds(
+    scope,
+    resolveProposedDocument(scope, input.proposed),
+    base ? extractReferencedWorkspaceIds(scope, base, extras) : extras
+  );
+}
+
+function workspaceReads(scope: RevisionScope, input: PolicyPreviewInput) {
+  const expected = new Map(
+    input.affectedWorkspaces?.map((w) => [w.workspaceId, w.expectedGeneration])
+  );
+  return relevantWorkspaces(scope, input).map((workspaceId) => ({
+    workspaceId,
+    expectedGeneration: expected.get(workspaceId),
+  }));
+}
+
+function createPolicyRevisionKindDefinition(
+  readProposal?: ReadAcceptedPolicyProposalInTx
+): ConfigurationRevisionKind<
   'policy',
   PolicyDocumentV1,
   PolicyRevisionDiff,
@@ -864,802 +949,759 @@ export const policyRevisionKindDefinition: ConfigurationRevisionKind<
   PolicyPublishInput,
   PolicyInitInput,
   PolicyPublishAuthResult
-> = {
-  kind: 'policy',
-  ownerModule: 'Policy',
-  supportedScopes: ['server', 'workspace'],
-  schemaVersion: 1,
-  requiredFormatVersion: 1,
-  maxTextBytes: MAX_POLICY_TEXT_BYTES,
+> {
+  return {
+    kind: 'policy',
+    ownerModule: 'Policy',
+    supportedScopes: ['server', 'workspace'],
+    schemaVersion: 1,
+    requiredFormatVersion: 1,
+    maxTextBytes: MAX_POLICY_TEXT_BYTES,
 
-  codec: {
-    parseDocument: parsePolicyDocumentForScope,
-    parseText: parsePolicyTextForScope,
-    formatExportText: (_scope, document) => `${JSON.stringify(document, null, 2)}\n`,
-    contentDigest: (document) => policyDigest(document),
-    validateExtensions: validatePolicyRevisionExtensions,
-  },
+    codec: {
+      parseDocument: parsePolicyDocumentForScope,
+      parseText: parsePolicyTextForScope,
+      formatExportText: (_scope, document) => `${JSON.stringify(document, null, 2)}\n`,
+      contentDigest: (document) => policyDigest(document),
+      validateExtensions: validatePolicyRevisionExtensions,
+    },
 
-  store: {
-    readHeadIdInTx: readPolicyHeadIdInTx,
-    readRevisionInTx: readPolicyRevisionInTx,
-    listRevisionsInTx: listPolicyRevisionsInTx,
-    findByRequestKeyInTx: findPolicyRevisionByRequestKeyInTx,
-    writeInitialInTx: writeInitialPolicyRevisionInTx,
-    writePublicationInTx: writePublishedPolicyRevisionInTx,
-  },
+    store: {
+      readHeadIdInTx: readPolicyHeadIdInTx,
+      readRevisionInTx: readPolicyRevisionInTx,
+      listRevisionsInTx: listPolicyRevisionsInTx,
+      findByRequestKeyInTx: findPolicyRevisionByRequestKeyInTx,
+      writeInitialInTx: writeInitialPolicyRevisionInTx,
+      writePublicationInTx: writePublishedPolicyRevisionInTx,
+    },
 
-  compare: {
-    diff: (ctx, scope, base, proposed, options) =>
-      computePolicyRevisionDiffInTx(ctx, scope, base, proposed, options),
+    compare: {
+      diff: (ctx, scope, base, proposed, options) =>
+        computePolicyRevisionDiffInTx(ctx, scope, base, proposed, options),
 
-    canonicalPreviewInput: (scope, input) => {
-      const proposed = resolveProposedDocument(scope, input.proposed);
-      return {
-        proposed,
-        expectedHeadRevisionId: input.expectedHeadRevisionId,
-        rollbackSourceRevisionId: input.rollbackSourceRevisionId,
-        canonicalInput: {
+      canonicalPreviewInput: (scope, input) => {
+        const proposed = resolveProposedDocument(scope, input.proposed);
+        return {
+          proposed,
+          expectedHeadRevisionId: input.expectedHeadRevisionId,
+          rollbackSourceRevisionId: input.rollbackSourceRevisionId,
+          canonicalInput: canonicalPolicyReviewInput(
+            scope,
+            input.expectedHeadRevisionId,
+            { ...input, proposed },
+            input.proposer
+          ),
+        };
+      },
+
+      canonicalPublishInput: (scope, input) => {
+        const proposed = resolveProposedDocument(scope, input.proposed);
+        const scopeTag = scope.kind === 'server' ? 'server' : `workspace:${scope.workspaceId}`;
+        const requestKey = `policy.publish:${scopeTag}:${input.requestId}`;
+        const canonicalInput = canonicalPolicyReviewInput(
           scope,
+          input.expectedHeadRevisionId,
+          { ...input, proposed },
+          input.proposer
+        );
+        const semanticInput = {
+          ...canonicalInput,
+          candidate: input.candidate ?? null,
+          historyWorkspaceId: input.historyWorkspaceId ?? null,
+          actor: input.actor,
+          decidingActor: input.decidingActor ?? null,
+          approvalRequestId: input.approvalRequestId ?? null,
+          humanConfirmation: input.humanConfirmation ?? null,
+          reviewContextDigest: input.reviewContextDigest ?? null,
+          offlineReason: input.offlineReason ?? null,
+        };
+        const originalInputHash = `sha256:${sha256CanonicalJson(semanticInput)}`;
+        return {
+          requestId: input.requestId,
+          requestKey,
           expectedHeadRevisionId: input.expectedHeadRevisionId,
           proposed,
-          rationale: input.rationale,
-          proposer: input.proposer,
-          rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
-        },
-      };
+          canonicalInput,
+          semanticInput,
+          originalInputHash,
+          rollbackSourceRevisionId: input.rollbackSourceRevisionId,
+          reviewContextDigest: input.reviewContextDigest,
+          candidate: input.candidate,
+          approvalRequestId: input.approvalRequestId,
+        };
+      },
+
+      derivePublicationRevisionId: derivePolicyPublicationRevisionId,
+      deriveInitialRevisionId: derivePolicyInitialRevisionId,
     },
 
-    canonicalPublishInput: (scope, input) => {
-      const proposed = resolveProposedDocument(scope, input.proposed);
-      const scopeTag = scope.kind === 'server' ? 'server' : `workspace:${scope.workspaceId}`;
-      const requestKey = `policy.publish:${scopeTag}:${input.requestId}`;
-      const canonicalInput: Record<string, unknown> = {
-        scope,
-        expectedHeadRevisionId: input.expectedHeadRevisionId,
-        proposed,
-        rationale: input.rationale,
-        proposer: input.proposer,
-        rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
-      };
-      const originalInputHash = `sha256:${sha256CanonicalJson({
-        ...canonicalInput,
-        candidate: input.candidate ?? null,
-        approvalRequestId: input.approvalRequestId ?? null,
-      })}`;
-      return {
-        requestId: input.requestId,
-        requestKey,
-        expectedHeadRevisionId: input.expectedHeadRevisionId,
-        proposed,
-        canonicalInput,
-        originalInputHash,
-        rollbackSourceRevisionId: input.rollbackSourceRevisionId,
-        reviewContextDigest: input.reviewContextDigest,
-        candidate: input.candidate,
-        approvalRequestId: input.approvalRequestId,
-      };
-    },
+    authority: {
+      previewInputSchema: PolicyPreviewInputSchema,
+      publishInputSchema: PolicyPublishInputSchema,
+      initInputSchema: PolicyInitInputSchema,
 
-    derivePublicationRevisionId: derivePolicyPublicationRevisionId,
-    deriveInitialRevisionId: derivePolicyInitialRevisionId,
-  },
+      readsWorkspacesForPreview: workspaceReads,
+      readsWorkspacesForPublish: workspaceReads,
+      relevantWorkspaceIdsForPreview: relevantWorkspaces,
+      relevantWorkspaceIdsForPublish: relevantWorkspaces,
 
-  authority: {
-    previewInputSchema: PolicyPreviewInputSchema,
-    publishInputSchema: PolicyPublishInputSchema,
-    initInputSchema: PolicyInitInputSchema,
-
-    readsWorkspacesForPreview: (scope, input) => {
-      const reqs = new Map<string, number | undefined>();
-      for (const req of input.affectedWorkspaces ?? []) {
-        reqs.set(req.workspaceId, req.expectedGeneration);
-      }
-      if (input.historyWorkspaceId && !reqs.has(input.historyWorkspaceId)) {
-        reqs.set(input.historyWorkspaceId, undefined);
-      }
-      if (scope.kind === 'workspace' && !reqs.has(scope.workspaceId)) {
-        reqs.set(scope.workspaceId, undefined);
-      }
-      return [...reqs.entries()].map(([workspaceId, expectedGeneration]) => ({
-        workspaceId,
-        ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
-      }));
-    },
-
-    readsWorkspacesForPublish: (scope, input) => {
-      const reqs = new Map<string, number | undefined>();
-      for (const req of input.affectedWorkspaces ?? []) {
-        reqs.set(req.workspaceId, req.expectedGeneration);
-      }
-      if (input.historyWorkspaceId && !reqs.has(input.historyWorkspaceId)) {
-        reqs.set(input.historyWorkspaceId, undefined);
-      }
-      if (scope.kind === 'workspace' && !reqs.has(scope.workspaceId)) {
-        reqs.set(scope.workspaceId, undefined);
-      }
-      return [...reqs.entries()].map(([workspaceId, expectedGeneration]) => ({
-        workspaceId,
-        ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
-      }));
-    },
-
-    relevantWorkspaceIdsForPreview: (scope, input) => {
-      const proposed = resolveProposedDocument(scope, input.proposed);
-      const extras = [
-        ...(input.affectedWorkspaces?.map((w) => w.workspaceId) ?? []),
-        ...(input.historyWorkspaceId ? [input.historyWorkspaceId] : []),
-      ];
-      return extractReferencedWorkspaceIds(scope, proposed, extras);
-    },
-
-    relevantWorkspaceIdsForPublish: (scope, input) => {
-      const proposed = resolveProposedDocument(scope, input.proposed);
-      const extras = [
-        ...(input.affectedWorkspaces?.map((w) => w.workspaceId) ?? []),
-        ...(input.historyWorkspaceId ? [input.historyWorkspaceId] : []),
-      ];
-      return extractReferencedWorkspaceIds(scope, proposed, extras);
-    },
-
-    authorizeReadInTx: (ctx, scope, caller, mode) => {
-      if (caller.kind === 'core') return;
-      if (scope.kind === 'server') {
-        const decision = authorizeServerCaller(caller);
+      authorizeReadInTx: (ctx, scope, caller, mode) => {
+        if (caller.kind === 'core') return;
+        if (scope.kind === 'server') {
+          const decision = authorizeServerCaller(caller);
+          if (!decision.allowed) {
+            throw new StorageOperationRefusalError(decision.refusal ?? 'forbidden', {
+              owner: 'Policy',
+              check: `policy-server-read-${mode}`,
+              stage: 'authorize',
+            });
+          }
+          return;
+        }
+        // Workspace scope: full export requires administrator or active Workspace member with configure access;
+        // redacted-only callers (non-member or readonly token) are refused on full export.
+        const decision = authorizeWorkspaceCaller(ctx, scope.workspaceId, caller);
         if (!decision.allowed) {
           throw new StorageOperationRefusalError(decision.refusal ?? 'forbidden', {
             owner: 'Policy',
-            check: `policy-server-read-${mode}`,
+            check: `policy-workspace-read-${mode}`,
             stage: 'authorize',
           });
         }
-        return;
-      }
-      // Workspace scope: full export requires administrator or active Workspace member with configure access;
-      // redacted-only callers (non-member or readonly token) are refused on full export.
-      const decision = authorizeWorkspaceCaller(ctx, scope.workspaceId, caller);
-      if (!decision.allowed) {
-        throw new StorageOperationRefusalError(decision.refusal ?? 'forbidden', {
-          owner: 'Policy',
-          check: `policy-workspace-read-${mode}`,
-          stage: 'authorize',
-        });
-      }
-      if (mode === 'export' && caller.kind === 'user' && !caller.isDeploymentAdministrator) {
-        // Active member may inspect/export unless caller carries a restricted scope; verify active membership row.
-        const member = ctx.tx.get<{ readonly status: string }>(
-          'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
-          scope.workspaceId,
-          caller.userId
-        );
-        if (!member || member.status !== 'active') {
-          throw new StorageOperationRefusalError('forbidden', {
-            owner: 'Policy',
-            check: 'policy-workspace-export-redacted-only',
-            stage: 'authorize',
-          });
+        if (mode === 'export' && caller.kind === 'user' && !caller.isDeploymentAdministrator) {
+          // Active member may inspect/export unless caller carries a restricted scope; verify active membership row.
+          const member = ctx.tx.get<{ readonly status: string }>(
+            'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
+            scope.workspaceId,
+            caller.userId
+          );
+          if (!member || member.status !== 'active') {
+            throw new StorageOperationRefusalError('forbidden', {
+              owner: 'Policy',
+              check: 'policy-workspace-export-redacted-only',
+              stage: 'authorize',
+            });
+          }
         }
-      }
-    },
+      },
 
-    evaluatePublishInTx: (ctx, scope, head, _generation, _reviewContextDigest, input, nowMs) => {
-      const proposed = resolveProposedDocument(scope, input.proposed);
-      if (input.rollbackSourceRevisionId) {
-        const source = readPolicyRevisionInTx(ctx.tx, scope, input.rollbackSourceRevisionId);
-        if (!source) {
-          throw new StorageOperationRefusalError('not_found', {
-            owner: 'Policy',
-            check: 'policy-rollback-source-missing',
-            stage: 'validate',
-          });
+      evaluatePublishInTx: (ctx, scope, head, generation, _reviewContextDigest, input, nowMs) => {
+        const proposed = resolveProposedDocument(scope, input.proposed);
+        verifyPublicationProof(
+          ctx,
+          scope,
+          input,
+          head,
+          proposed,
+          generation.generationDigest,
+          readProposal
+        );
+        if (input.rollbackSourceRevisionId) {
+          const source = readPolicyRevisionInTx(ctx.tx, scope, input.rollbackSourceRevisionId);
+          if (!source) {
+            throw new StorageOperationRefusalError('not_found', {
+              owner: 'Policy',
+              check: 'policy-rollback-source-missing',
+              stage: 'validate',
+            });
+          }
+          if (policyDigest(proposed) !== source.contentDigest) {
+            throw new StorageOperationRefusalError('conflict', {
+              owner: 'Policy',
+              check: 'policy-rollback-source-digest-mismatch',
+              stage: 'validate',
+            });
+          }
         }
-        if (policyDigest(proposed) !== source.contentDigest) {
+
+        const diff = computePolicyRevisionDiffInTx(ctx, scope, head, proposed, {
+          rollbackSourceRevisionId: input.rollbackSourceRevisionId,
+          serverMode: input.serverMode,
+        });
+        if (diff.classification === 'unchanged' && !diff.shippedDefaultsEnded) {
           throw new StorageOperationRefusalError('conflict', {
             owner: 'Policy',
-            check: 'policy-rollback-source-digest-mismatch',
+            check: 'policy-changes-required',
             stage: 'validate',
           });
         }
-      }
+        assertNoForbiddenRouteGroupSwitches(proposed, diff);
+        assertNoSelfWidening(head.document, proposed, diff, input.actor.userId);
 
-      const diff = computePolicyRevisionDiffInTx(ctx, scope, head, proposed, {
-        rollbackSourceRevisionId: input.rollbackSourceRevisionId,
-        serverMode: input.serverMode,
-      });
-      if (diff.classification === 'unchanged' && !diff.shippedDefaultsEnded) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Policy',
-          check: 'policy-changes-required',
-          stage: 'validate',
-        });
-      }
-      assertNoForbiddenRouteGroupSwitches(proposed, diff);
-      assertNoSelfWidening(head.document, proposed, diff, input.actor.userId);
+        const coreTx = coreTxForScope(ctx, scope);
 
-      const coreTx = coreTxForScope(ctx, scope);
-
-      if (scope.kind === 'server') {
-        const runtimeActor = toRuntimeActor(input.actor);
-        const now = new Date(nowMs);
-        let kernel: ReturnType<typeof evaluateCoreAuthorizationInTx>;
-        try {
-          kernel = evaluateCoreAuthorizationInTx(
-            coreTx,
-            runtimeActor,
-            { kind: 'server' },
-            'workspace.configure',
-            true,
-            now,
-            head.document
-          );
-        } catch (error) {
-          if (error instanceof DeploymentAdminRequiredError) {
-            throw new StorageOperationRefusalError(
-              'deployment_admin_required',
-              { owner: 'Policy', check: 'policy-server-admin-required', stage: 'authorize' },
-              { cause: error }
+        if (scope.kind === 'server') {
+          const runtimeActor = toRuntimeActor(input.actor);
+          const now = new Date(nowMs);
+          let kernel: ReturnType<typeof evaluateCoreAuthorizationInTx>;
+          try {
+            kernel = evaluateCoreAuthorizationInTx(
+              coreTx,
+              runtimeActor,
+              { kind: 'server' },
+              'workspace.configure',
+              true,
+              now,
+              head.document
             );
+          } catch (error) {
+            if (error instanceof DeploymentAdminRequiredError) {
+              throw new StorageOperationRefusalError(
+                'deployment_admin_required',
+                { owner: 'Policy', check: 'policy-server-admin-required', stage: 'authorize' },
+                { cause: error }
+              );
+            }
+            throw error;
           }
-          throw error;
+          const expiresAtMs = computeAuthorityExpiresAtMs(coreTx, runtimeActor, now);
+          if (expiresAtMs !== null && nowMs >= expiresAtMs) {
+            throw new StorageOperationRefusalError('session_invalid', {
+              owner: 'Policy',
+              check: 'policy-server-authority-expired',
+              stage: 'authorize',
+            });
+          }
+          if (kernel.effect !== 'allow') {
+            throw new StorageOperationRefusalError('forbidden', {
+              owner: 'Policy',
+              check: 'policy-server-kernel-denied',
+              stage: 'authorize',
+            });
+          }
+          if (!diff.preservesAdminAccess) {
+            throw new StorageOperationRefusalError('policy_no_administrator_left', {
+              owner: 'Policy',
+              check: 'policy-server-non-lockout',
+              stage: 'authorize',
+            });
+          }
+          const adminTokenId =
+            runtimeActor.kind === 'local'
+              ? null
+              : runtimeActor.kind === 'session'
+                ? resolveSessionDeploymentAdminTokenIdInTx(coreTx, runtimeActor.userId, now)
+                : (runtimeActor.tokenId ?? null);
+          const authorizationRevision = policyDigest({
+            administrator: { tokenId: adminTokenId, userId: runtimeActor.userId },
+            credentialKind: runtimeActor.kind,
+            operation: 'workspace.configure',
+            kernel,
+          });
+          return {
+            authorizationRevision,
+            expiresAtMs,
+            kernelEffect: 'allow',
+            kernelReason: kernel.reasons[0]?.code ?? 'granted',
+            evaluatedRules: buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel)),
+            actor: input.actor,
+            proposer: input.proposer,
+            rationale: input.rationale,
+            decidingActor: { kind: 'user', id: input.actor.userId },
+            approvalId: input.approvalRequestId ?? null,
+            diff,
+          };
         }
-        const expiresAtMs = computeAuthorityExpiresAtMs(coreTx, runtimeActor, head.document, now);
-        if (expiresAtMs !== null && nowMs >= expiresAtMs) {
-          throw new StorageOperationRefusalError('session_invalid', {
+
+        // Workspace scope: verify owning Workspace, Server Policy head, A-POL-33 approval & confirmation,
+        // and BOTH deciding human + applying human current `workspace.configure` authority.
+        verifyOwningWorkspaceInTx(coreTx, ctx.tx, scope.workspaceId);
+        const serverHeadId = readPolicyHeadIdInTx(coreTx, { kind: 'server' });
+        const serverHead = serverHeadId
+          ? readPolicyRevisionInTx(coreTx, { kind: 'server' }, serverHeadId)
+          : null;
+        if (!serverHead)
+          throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Policy',
-            check: 'policy-server-authority-expired',
+            check: 'policy-server-head-missing',
             stage: 'authorize',
           });
+        const activeServerPolicy = serverHead.document;
+
+        const applying = verifyWorkspaceConfigureHumanInTx(
+          coreTx,
+          ctx.tx,
+          scope.workspaceId,
+          input.actor,
+          activeServerPolicy,
+          nowMs,
+          'policy-workspace-applier'
+        );
+        let minExpiry = applying.expiresAtMs;
+        const decidingActorInput = input.decidingActor ?? input.actor;
+        const deciding = verifyWorkspaceConfigureHumanInTx(
+          coreTx,
+          ctx.tx,
+          scope.workspaceId,
+          decidingActorInput,
+          activeServerPolicy,
+          nowMs,
+          'policy-workspace-decider'
+        );
+        if (deciding.expiresAtMs !== null) {
+          minExpiry =
+            minExpiry === null ? deciding.expiresAtMs : Math.min(minExpiry, deciding.expiresAtMs);
         }
-        if (kernel.effect !== 'allow') {
-          throw new StorageOperationRefusalError('forbidden', {
-            owner: 'Policy',
-            check: 'policy-server-kernel-denied',
-            stage: 'authorize',
-          });
-        }
-        if (!diff.preservesAdminAccess) {
-          throw new StorageOperationRefusalError('policy_no_administrator_left', {
-            owner: 'Policy',
-            check: 'policy-server-non-lockout',
-            stage: 'authorize',
-          });
-        }
-        const adminTokenId =
-          runtimeActor.kind === 'local'
-            ? null
-            : runtimeActor.kind === 'session'
-              ? resolveSessionDeploymentAdminTokenIdInTx(coreTx, runtimeActor.userId, now)
-              : (runtimeActor.tokenId ?? null);
+
         const authorizationRevision = policyDigest({
-          administrator: { tokenId: adminTokenId, userId: runtimeActor.userId },
-          credentialKind: runtimeActor.kind,
-          operation: 'workspace.configure',
-          kernel,
+          scope,
+          applyingUserId: input.actor.userId,
+          decidingUserId: decidingActorInput.userId,
+          approvalRequestId: input.approvalRequestId ?? null,
+          serverPolicyRevisionId: serverHeadId,
         });
+
         return {
           authorizationRevision,
-          expiresAtMs,
+          expiresAtMs: minExpiry,
           kernelEffect: 'allow',
-          kernelReason: kernel.reasons[0]?.code ?? 'granted',
-          evaluatedRules: buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel)),
+          kernelReason: 'granted',
+          evaluatedRules: undefined,
           actor: input.actor,
           proposer: input.proposer,
           rationale: input.rationale,
-          decidingActor: { kind: 'user', id: input.actor.userId },
+          decidingActor: { kind: 'user', id: decidingActorInput.userId },
           approvalId: input.approvalRequestId ?? null,
           diff,
         };
-      }
+      },
 
-      // Workspace scope: verify owning Workspace, Server Policy head, A-POL-33 approval & confirmation,
-      // and BOTH deciding human + applying human current `workspace.configure` authority.
-      verifyOwningWorkspaceInTx(coreTx, ctx.tx, scope.workspaceId);
-      const serverHeadId = readPolicyHeadIdInTx(coreTx, { kind: 'server' });
-      const serverHead = serverHeadId
-        ? readPolicyRevisionInTx(coreTx, { kind: 'server' }, serverHeadId)
-        : null;
-      const activeServerPolicy = serverHead?.document ?? EMPTY_POLICY_DOCUMENT;
+      recordPublicationEvidenceInTx: (ctx, scope, auth, prepared, nowMs) => {
+        const decisionId = allocateEntityId('pd');
+        const auditEventId = allocateEntityId('aud');
+        const nowDate = new Date(nowMs);
+        const nowIso = nowDate.toISOString();
+        const ownerScope = scope.kind === 'server' ? 'server' : 'workspace';
+        const workspaceId = scope.kind === 'workspace' ? scope.workspaceId : null;
+        const subject = {
+          principal: { kind: 'human' as const, id: auth.actor.userId },
+          onBehalfOf: null,
+          actor: { kind: 'user' as const, id: auth.actor.userId },
+          process: null,
+          credentialKind: auth.actor.kind,
+          responsibleHumanId: auth.actor.userId,
+        };
+        const proposalDigest = prepared.candidate?.contentDigest ?? prepared.contentDigest;
 
-      if (diff.requiresWorkspaceHumanApproval) {
-        if (!input.approvalRequestId) {
-          throw new StorageOperationRefusalError('forbidden', {
-            owner: 'Policy',
-            check: 'policy-workspace-approval-required',
-            stage: 'authorize',
-          });
-        }
-        if (input.humanConfirmation !== 'APPLY WORKSPACE RESOURCE POLICY') {
-          throw new StorageOperationRefusalError('forbidden', {
-            owner: 'Policy',
-            check: 'policy-workspace-confirmation-required',
-            stage: 'authorize',
-          });
-        }
-        const gateRow = ctx.tx.get<{
-          readonly workspace_id: string;
-          readonly kind: string;
-          readonly state: string;
-          readonly resolution: string | null;
-          readonly deciding_actor_kind: string | null;
-          readonly deciding_actor_id: string | null;
-        }>(
-          `SELECT workspace_id, kind, state, resolution, deciding_actor_kind, deciding_actor_id
-           FROM pending_requests
-           WHERE request_id = ?`,
-          input.approvalRequestId
-        );
+        const auditEvent = prepareAuditEvent({
+          auditEventId,
+          workspaceId,
+          category: 'approval',
+          action: 'policy.write',
+          actor: subject.actor,
+          resource:
+            scope.kind === 'server' ? 'policy:server' : `policy:workspace:${scope.workspaceId}`,
+          outcome: 'succeeded',
+          severity: 'info',
+          permissionDecisionId: decisionId,
+          summary: `Published ${scope.kind} Policy revision (base ${prepared.predecessorRevisionId}, content ${prepared.contentDigest}).`,
+          occurredAt: nowDate,
+          now: nowDate,
+        });
+        appendAuditEvent(ctx.tx, auditEvent);
+
+        recordProductPermissionDecisionInTx(ctx.tx, {
+          ownerScope,
+          workspaceId,
+          decision: {
+            decisionId,
+            action: 'workspace.configure',
+            result: auth.kernelEffect,
+            reasonCode: auth.kernelReason,
+            policyEngineVersion: 'nanocore-policy:v1',
+            policySnapshotId: prepared.predecessorRevisionId,
+            subjectSummary: {
+              principal: subject.principal,
+              responsibleHumanId: subject.responsibleHumanId,
+              decidingActor: auth.decidingActor,
+            },
+            resourceSummary: {
+              kind: 'policy',
+              scope,
+              policyRevision: prepared.contentDigest,
+              ...(prepared.candidate ? { candidateArtifactId: prepared.candidate.artifactId } : {}),
+            },
+            contextSummary: {
+              operation: 'policy.write',
+              requestKey: prepared.requestKey,
+              targetGenerationDigest: prepared.targetGenerationDigest,
+              rollbackSourceRevisionId: prepared.rollbackSourceRevisionId,
+            },
+            enforcementPoint: 'policy.write@decide',
+            ...(auth.evaluatedRules !== undefined ? { evaluatedRules: auth.evaluatedRules } : {}),
+            ...(auth.approvalId ? { approvalId: auth.approvalId } : {}),
+            mediation: {
+              operation: 'policy.write',
+              stage: 'decide',
+              proposalDigest,
+              authorizationRevision: auth.authorizationRevision,
+              subject,
+              role: 'final',
+              kernel: { effect: auth.kernelEffect, reason: auth.kernelReason },
+              invocations: [],
+              consumedStatements: [],
+            },
+            auditEventId,
+            auditActor: subject.actor,
+            now: nowIso,
+          },
+        });
+
+        return {
+          decisionId,
+          auditEventId,
+          decidingActor: auth.decidingActor,
+          proposer: auth.proposer,
+          rationale: auth.rationale,
+        };
+      },
+
+      recheckBeforeCommitInTx: (ctx, scope, input, writtenRevisionId, nowMs) => {
+        const written = readPolicyRevisionInTx(ctx.tx, scope, writtenRevisionId);
         if (
-          !gateRow ||
-          gateRow.workspace_id !== scope.workspaceId ||
-          gateRow.kind !== 'approval' ||
-          gateRow.state !== 'resolved' ||
-          gateRow.resolution !== 'granted' ||
-          gateRow.deciding_actor_kind !== 'user' ||
-          !gateRow.deciding_actor_id
+          !written ||
+          written.origin !== 'publication' ||
+          !written.publication ||
+          written.predecessorRevisionId !== input.expectedHeadRevisionId
         ) {
           throw new StorageOperationRefusalError('conflict', {
             owner: 'Policy',
-            check: 'policy-workspace-approval-not-approved',
-            stage: 'authorize',
+            check: 'policy-before-commit-revision-mismatch',
+            stage: 'commit',
           });
         }
-        if (!input.decidingActor || input.decidingActor.userId !== gateRow.deciding_actor_id) {
-          throw new StorageOperationRefusalError('conflict', {
+        const predecessor = readPolicyRevisionInTx(ctx.tx, scope, written.predecessorRevisionId);
+        if (!predecessor) {
+          throw new StorageOperationRefusalError('recovery_required', {
             owner: 'Policy',
-            check: 'policy-workspace-deciding-actor-mismatch',
-            stage: 'authorize',
+            check: 'policy-before-commit-predecessor-missing',
+            stage: 'commit',
           });
         }
-      }
-
-      const applying = verifyWorkspaceConfigureHumanInTx(
-        coreTx,
-        ctx.tx,
-        scope.workspaceId,
-        input.actor,
-        activeServerPolicy,
-        nowMs,
-        'policy-workspace-applier'
-      );
-      let minExpiry = applying.expiresAtMs;
-      const decidingActorInput = input.decidingActor ?? input.actor;
-      const deciding = verifyWorkspaceConfigureHumanInTx(
-        coreTx,
-        ctx.tx,
-        scope.workspaceId,
-        decidingActorInput,
-        activeServerPolicy,
-        nowMs,
-        'policy-workspace-decider'
-      );
-      if (deciding.expiresAtMs !== null) {
-        minExpiry =
-          minExpiry === null ? deciding.expiresAtMs : Math.min(minExpiry, deciding.expiresAtMs);
-      }
-
-      const authorizationRevision = policyDigest({
-        scope,
-        applyingUserId: input.actor.userId,
-        decidingUserId: decidingActorInput.userId,
-        approvalRequestId: input.approvalRequestId ?? null,
-        serverPolicyRevisionId: serverHeadId,
-      });
-
-      return {
-        authorizationRevision,
-        expiresAtMs: minExpiry,
-        kernelEffect: 'allow',
-        kernelReason: 'granted',
-        evaluatedRules: undefined,
-        actor: input.actor,
-        proposer: input.proposer,
-        rationale: input.rationale,
-        decidingActor: { kind: 'user', id: decidingActorInput.userId },
-        approvalId: input.approvalRequestId ?? null,
-        diff,
-      };
-    },
-
-    recordPublicationEvidenceInTx: (ctx, scope, auth, prepared, nowMs) => {
-      const decisionId = allocateEntityId('pd');
-      const auditEventId = allocateEntityId('aud');
-      const nowDate = new Date(nowMs);
-      const nowIso = nowDate.toISOString();
-      const ownerScope = scope.kind === 'server' ? 'server' : 'workspace';
-      const workspaceId = scope.kind === 'workspace' ? scope.workspaceId : null;
-      const subject = {
-        principal: { kind: 'human' as const, id: auth.actor.userId },
-        onBehalfOf: null,
-        actor: { kind: 'user' as const, id: auth.actor.userId },
-        process: null,
-        credentialKind: auth.actor.kind,
-        responsibleHumanId: auth.actor.userId,
-      };
-      const proposalDigest = prepared.candidate?.contentDigest ?? prepared.contentDigest;
-
-      const auditEvent = prepareAuditEvent({
-        auditEventId,
-        workspaceId,
-        category: 'approval',
-        action: 'policy.write',
-        actor: subject.actor,
-        resource:
-          scope.kind === 'server' ? 'policy:server' : `policy:workspace:${scope.workspaceId}`,
-        outcome: 'succeeded',
-        severity: 'info',
-        permissionDecisionId: decisionId,
-        summary: `Published ${scope.kind} Policy revision (base ${prepared.predecessorRevisionId}, content ${prepared.contentDigest}).`,
-        occurredAt: nowDate,
-        now: nowDate,
-      });
-      appendAuditEvent(ctx.tx, auditEvent);
-
-      recordProductPermissionDecisionInTx(ctx.tx, {
-        ownerScope,
-        workspaceId,
-        decision: {
-          decisionId,
-          action: 'workspace.configure',
-          result: auth.kernelEffect,
-          reasonCode: auth.kernelReason,
-          policyEngineVersion: 'nanocore-policy:v1',
-          policySnapshotId: prepared.predecessorRevisionId,
-          subjectSummary: {
-            principal: subject.principal,
-            responsibleHumanId: subject.responsibleHumanId,
-            decidingActor: auth.decidingActor,
-          },
-          resourceSummary: {
-            kind: 'policy',
-            scope,
-            policyRevision: prepared.contentDigest,
-            ...(prepared.candidate ? { candidateArtifactId: prepared.candidate.artifactId } : {}),
-          },
-          contextSummary: {
-            operation: 'policy.write',
-            requestKey: prepared.requestKey,
-            targetGenerationDigest: prepared.targetGenerationDigest,
-            rollbackSourceRevisionId: prepared.rollbackSourceRevisionId,
-          },
-          enforcementPoint: 'policy.write@decide',
-          ...(auth.evaluatedRules !== undefined ? { evaluatedRules: auth.evaluatedRules } : {}),
-          ...(auth.approvalId ? { approvalId: auth.approvalId } : {}),
-          mediation: {
-            operation: 'policy.write',
-            stage: 'decide',
-            proposalDigest,
-            authorizationRevision: auth.authorizationRevision,
-            subject,
-            role: 'final',
-            kernel: { effect: auth.kernelEffect, reason: auth.kernelReason },
-            invocations: [],
-            consumedStatements: [],
-          },
-          auditEventId,
-          auditActor: subject.actor,
-          now: nowIso,
-        },
-      });
-
-      return {
-        decisionId,
-        auditEventId,
-        decidingActor: auth.decidingActor,
-        proposer: auth.proposer,
-        rationale: auth.rationale,
-      };
-    },
-
-    recheckBeforeCommitInTx: (ctx, scope, input, writtenRevisionId, nowMs) => {
-      const written = readPolicyRevisionInTx(ctx.tx, scope, writtenRevisionId);
-      if (
-        !written ||
-        written.origin !== 'publication' ||
-        !written.publication ||
-        written.predecessorRevisionId !== input.expectedHeadRevisionId
-      ) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: 'Policy',
-          check: 'policy-before-commit-revision-mismatch',
-          stage: 'commit',
-        });
-      }
-      const predecessor = readPolicyRevisionInTx(ctx.tx, scope, written.predecessorRevisionId);
-      if (!predecessor) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Policy',
-          check: 'policy-before-commit-predecessor-missing',
-          stage: 'commit',
-        });
-      }
-      const coreTx = coreTxForScope(ctx, scope);
-      // Re-verify installation audit ID & current clock authority immediately before SQLite COMMIT.
-      const installId = readInstallationAuditIdInTx(coreTx);
-      if (!installId) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Policy',
-          check: 'policy-before-commit-installation-missing',
-          stage: 'commit',
-        });
-      }
-
-      if (scope.kind === 'server') {
-        const runtimeActor = toRuntimeActor(input.actor);
-        const now = new Date(nowMs);
-        let kernel: ReturnType<typeof evaluateCoreAuthorizationInTx>;
-        try {
-          kernel = evaluateCoreAuthorizationInTx(
-            coreTx,
-            runtimeActor,
-            { kind: 'server' },
-            'workspace.configure',
-            true,
-            now,
-            predecessor.document
-          );
-        } catch (error) {
-          if (error instanceof DeploymentAdminRequiredError) {
-            throw new StorageOperationRefusalError(
-              'deployment_admin_required',
-              { owner: 'Policy', check: 'policy-before-commit-admin', stage: 'commit' },
-              { cause: error }
-            );
-          }
-          throw error;
-        }
-        const expiresAtMs = computeAuthorityExpiresAtMs(
-          coreTx,
-          runtimeActor,
-          predecessor.document,
-          now
+        const coreTx = coreTxForScope(ctx, scope);
+        verifyPublicationProof(
+          ctx,
+          scope,
+          input,
+          predecessor,
+          written.document,
+          written.publication.targetGenerationDigest,
+          readProposal,
+          writtenRevisionId
         );
-        if (expiresAtMs !== null && nowMs >= expiresAtMs) {
-          throw new StorageOperationRefusalError('session_invalid', {
-            owner: 'Policy',
-            check: 'policy-before-commit-expired',
-            stage: 'commit',
-          });
-        }
-        if (kernel.effect !== 'allow') {
-          throw new StorageOperationRefusalError('forbidden', {
-            owner: 'Policy',
-            check: 'policy-before-commit-kernel',
-            stage: 'commit',
-          });
-        }
-        if (!checkPreservesAdminAccessInTx(coreTx, written.document, input.serverMode, nowMs)) {
-          throw new StorageOperationRefusalError('policy_no_administrator_left', {
-            owner: 'Policy',
-            check: 'policy-before-commit-non-lockout',
-            stage: 'commit',
-          });
-        }
-        return;
-      }
 
-      verifyOwningWorkspaceInTx(coreTx, ctx.tx, scope.workspaceId);
-      const serverHeadId = readPolicyHeadIdInTx(coreTx, { kind: 'server' });
-      const serverHead = serverHeadId
-        ? readPolicyRevisionInTx(coreTx, { kind: 'server' }, serverHeadId)
-        : null;
-      const activeServerPolicy = serverHead?.document ?? EMPTY_POLICY_DOCUMENT;
-      verifyWorkspaceConfigureHumanInTx(
-        coreTx,
-        ctx.tx,
-        scope.workspaceId,
-        input.actor,
-        activeServerPolicy,
-        nowMs,
-        'policy-before-commit-workspace-applier'
-      );
-      if (input.decidingActor) {
+        if (scope.kind === 'server') {
+          const runtimeActor = toRuntimeActor(input.actor);
+          const now = new Date(nowMs);
+          let kernel: ReturnType<typeof evaluateCoreAuthorizationInTx>;
+          try {
+            kernel = evaluateCoreAuthorizationInTx(
+              coreTx,
+              runtimeActor,
+              { kind: 'server' },
+              'workspace.configure',
+              true,
+              now,
+              predecessor.document
+            );
+          } catch (error) {
+            if (error instanceof DeploymentAdminRequiredError) {
+              throw new StorageOperationRefusalError(
+                'deployment_admin_required',
+                { owner: 'Policy', check: 'policy-before-commit-admin', stage: 'commit' },
+                { cause: error }
+              );
+            }
+            throw error;
+          }
+          const expiresAtMs = computeAuthorityExpiresAtMs(coreTx, runtimeActor, now);
+          if (expiresAtMs !== null && nowMs >= expiresAtMs) {
+            throw new StorageOperationRefusalError('session_invalid', {
+              owner: 'Policy',
+              check: 'policy-before-commit-expired',
+              stage: 'commit',
+            });
+          }
+          if (kernel.effect !== 'allow') {
+            throw new StorageOperationRefusalError('forbidden', {
+              owner: 'Policy',
+              check: 'policy-before-commit-kernel',
+              stage: 'commit',
+            });
+          }
+          if (!checkPreservesAdminAccessInTx(coreTx, written.document, input.serverMode, nowMs)) {
+            throw new StorageOperationRefusalError('policy_no_administrator_left', {
+              owner: 'Policy',
+              check: 'policy-before-commit-non-lockout',
+              stage: 'commit',
+            });
+          }
+          return;
+        }
+
+        verifyOwningWorkspaceInTx(coreTx, ctx.tx, scope.workspaceId);
+        const serverHeadId = readPolicyHeadIdInTx(coreTx, { kind: 'server' });
+        const serverHead = serverHeadId
+          ? readPolicyRevisionInTx(coreTx, { kind: 'server' }, serverHeadId)
+          : null;
+        if (!serverHead)
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Policy',
+            check: 'policy-server-head-missing',
+            stage: 'commit',
+          });
+        const activeServerPolicy = serverHead.document;
         verifyWorkspaceConfigureHumanInTx(
           coreTx,
           ctx.tx,
           scope.workspaceId,
-          input.decidingActor,
+          input.actor,
           activeServerPolicy,
           nowMs,
-          'policy-before-commit-workspace-decider'
+          'policy-before-commit-workspace-applier'
         );
-      }
-    },
+        if (input.decidingActor) {
+          verifyWorkspaceConfigureHumanInTx(
+            coreTx,
+            ctx.tx,
+            scope.workspaceId,
+            input.decidingActor,
+            activeServerPolicy,
+            nowMs,
+            'policy-before-commit-workspace-decider'
+          );
+        }
+      },
 
-    inspectPriorRequestOnMissInTx: (tx, scope, requestKey, expectedInputHash): EarlierRequest => {
-      const existing = findPolicyRevisionByRequestKeyInTx(tx, scope, requestKey);
-      if (existing) {
-        if (!existing.publication || !existing.auditEventId) return 'unknown';
-        const auditExists = tx.get(
-          'SELECT 1 FROM audit_events WHERE audit_event_id = ?',
-          existing.auditEventId
-        );
-        const decisionExists = tx.get(
-          'SELECT 1 FROM permission_decisions WHERE decision_id = ?',
-          existing.publication.decisionId
-        );
-        if (!auditExists || !decisionExists) return 'unknown';
-        return existing.publication.originalInputHash === expectedInputHash
-          ? { repeats: requestKey }
-          : 'key-used';
-      }
-      // Check if an orphaned permission_decisions row names this requestKey without a committed revision -> uncertain effect!
-      const orphanDecision = tx.get<{ readonly decision_id: string }>(
-        `SELECT decision_id FROM permission_decisions
+      inspectPriorRequestOnMissInTx: (tx, scope, requestKey, expectedInputHash): EarlierRequest => {
+        const existing = findPolicyRevisionByRequestKeyInTx(tx, scope, requestKey);
+        if (existing) {
+          if (!existing.publication || !existing.auditEventId) return 'unknown';
+          const auditExists = tx.get(
+            'SELECT 1 FROM audit_events WHERE audit_event_id = ?',
+            existing.auditEventId
+          );
+          const decisionExists = tx.get(
+            'SELECT 1 FROM permission_decisions WHERE decision_id = ?',
+            existing.publication.decisionId
+          );
+          if (!auditExists || !decisionExists) return 'unknown';
+          return existing.publication.originalInputHash === expectedInputHash
+            ? { repeats: requestKey }
+            : 'key-used';
+        }
+        // Check if an orphaned permission_decisions row names this requestKey without a committed revision -> uncertain effect!
+        const orphanDecision = tx.get<{ readonly decision_id: string }>(
+          `SELECT decision_id FROM permission_decisions
          WHERE owner_scope = ?
            AND action = 'workspace.configure'
            AND json_valid(context_summary_json)
            AND json_extract(context_summary_json, '$.requestKey') = ?
          LIMIT 1`,
-        scope.kind === 'server' ? 'server' : 'workspace',
-        requestKey
-      );
-      if (orphanDecision) return 'unknown';
-      return 'never-happened';
-    },
-
-    prepareInitialInTx: (ctx, scope, input, nowMs) => {
-      if (scope.kind === 'workspace') {
-        const wsRow = ctx.tx.get<{ readonly id: string }>(
-          'SELECT id FROM control_workspaces WHERE id = ?',
-          scope.workspaceId
+          scope.kind === 'server' ? 'server' : 'workspace',
+          requestKey
         );
-        if (!wsRow || wsRow.id !== scope.workspaceId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Policy',
-            check: 'policy-init-workspace-owner-mismatch',
-            stage: 'validate',
-          });
-        }
-      }
-      const document =
-        input.origin === 'shipped-defaults'
-          ? parsePolicyDocumentForScope(scope, input.document ?? EMPTY_POLICY_DOCUMENT)
-          : parsePolicyDocumentForScope(scope, input.document);
-      const contentDigest = policyDigest(document);
-      const sourceIdentity = buildPolicyInitialSourceIdentity({
-        scope,
-        sourceFormat: input.sourceFormat,
-        sourceDigest: input.sourceDigest,
-      });
+        if (orphanDecision) return 'unknown';
+        return 'never-happened';
+      },
 
-      const existingHeadId = readPolicyHeadIdInTx(ctx.tx, scope);
-      const existingInitial = readInitialPolicyRevisionInTx(ctx.tx, scope);
-      if (existingInitial) {
-        if (!existingHeadId) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Policy',
-            check: 'policy-init-head-missing',
-            stage: 'validate',
-          });
-        }
-        const matches =
-          existingInitial.origin === input.origin &&
-          existingInitial.contentDigest === contentDigest &&
-          existingInitial.initial?.sourceIdentity === sourceIdentity &&
-          existingInitial.initial.sourceFormat === input.sourceFormat &&
-          existingInitial.initial.sourceDigest === input.sourceDigest;
-        if (!matches) {
-          throw new StorageOperationRefusalError('conflict', {
-            owner: 'Policy',
-            check: 'policy-init-source-mismatch',
-            stage: 'apply',
-          });
-        }
-        // Verify referenced initialization Audit exists (and for Core, installation-audit-id is set).
-        const auditRow = ctx.tx.get(
-          'SELECT 1 FROM audit_events WHERE audit_event_id = ? AND outcome = ?',
-          existingInitial.auditEventId,
-          'succeeded'
-        );
-        if (!auditRow) {
-          throw new StorageOperationRefusalError('recovery_required', {
-            owner: 'Policy',
-            check: 'policy-init-audit-missing',
-            stage: 'validate',
-          });
-        }
-        if (scope.kind === 'server') {
-          const installId = readInstallationAuditIdInTx(ctx.readTx);
-          if (!installId) {
+      prepareInitialInTx: (ctx, scope, input, nowMs) => {
+        if (scope.kind === 'workspace') {
+          const wsRow = ctx.tx.get<{ readonly id: string }>(
+            'SELECT id FROM control_workspaces WHERE id = ?',
+            scope.workspaceId
+          );
+          if (!wsRow || wsRow.id !== scope.workspaceId) {
             throw new StorageOperationRefusalError('recovery_required', {
               owner: 'Policy',
-              check: 'policy-init-install-id-missing',
+              check: 'policy-init-workspace-owner-mismatch',
               stage: 'validate',
             });
           }
         }
-        return { alreadyCommitted: existingInitial };
-      }
-      if (existingHeadId) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Policy',
-          check: 'policy-init-head-without-initial',
-          stage: 'validate',
-        });
-      }
-
-      const nowDate = new Date(nowMs);
-      const nowIso = nowDate.toISOString();
-      const auditAction = input.auditAction ?? 'core.initialize';
-      const workspaceId = scope.kind === 'workspace' ? scope.workspaceId : null;
-      const auditEvent = prepareAuditEvent({
-        workspaceId,
-        category: 'system',
-        action: auditAction,
-        actor: { kind: 'system', id: 'nanocore-policy-init', responsibleUserId: null },
-        resource:
-          scope.kind === 'server' ? 'policy:server' : `policy:workspace:${scope.workspaceId}`,
-        outcome: 'succeeded',
-        severity: 'info',
-        summary: `Initialized ${scope.kind} Policy (${input.origin}, ${input.sourceFormat}, ${contentDigest}).`,
-        occurredAt: nowDate,
-        now: nowDate,
-      });
-      appendAuditEvent(ctx.tx, auditEvent);
-
-      if (scope.kind === 'server') {
-        const existingInstallId = readInstallationAuditIdInTx(ctx.readTx);
-        if (existingInstallId === null) {
-          writeInstallationAuditIdInTx(ctx.tx, {
-            auditEventId: auditEvent.id,
-            now: nowIso,
-          });
-        }
-      }
-
-      const revisionId = derivePolicyInitialRevisionId({
-        origin: input.origin,
-        scope,
-        sourceIdentity,
-        documentSchemaVersion: 1,
-        contentDigest,
-        auditEventId: auditEvent.id,
-      });
-
-      const record: StoredRevisionRecord<PolicyDocumentV1> = {
-        scope,
-        revisionId,
-        predecessorRevisionId: null,
-        origin: input.origin,
-        contentDigest,
-        documentSchemaVersion: 1,
-        requiredFormatVersion: 1,
-        document,
-        initial: {
-          sourceIdentity,
+        const document =
+          input.origin === 'shipped-defaults'
+            ? parsePolicyDocumentForScope(scope, input.document ?? EMPTY_POLICY_DOCUMENT)
+            : parsePolicyDocumentForScope(scope, input.document);
+        const contentDigest = policyDigest(document);
+        const sourceIdentity = buildPolicyInitialSourceIdentity({
+          scope,
           sourceFormat: input.sourceFormat,
           sourceDigest: input.sourceDigest,
-          sourceReason:
-            input.origin === 'shipped-defaults' ? input.sourceReason : (input.sourceReason ?? null),
-          sourceActor: input.origin === 'admitted-import' ? (input.sourceActor ?? null) : null,
-          sourceDecisionId:
-            input.origin === 'admitted-import' ? (input.sourceDecisionId ?? null) : null,
-        },
-        publication: null,
-        auditEventId: auditEvent.id,
-        publishedAt: nowIso,
-        extensions: null,
-      };
-      return { record };
-    },
+        });
 
-    verifyOfflineConfirmation: (_scope, input, confirmation: OfflineApplyConfirmation) => {
-      if (input.offlineReason !== confirmation.reason) {
-        throw new OperationError(
-          'invalid_request',
-          'Offline apply confirmation reason must match the submitted Policy rationale.',
-          400
+        const existingHeadId = readPolicyHeadIdInTx(ctx.tx, scope);
+        const existingInitial = readInitialPolicyRevisionInTx(ctx.tx, scope);
+        if (existingInitial) {
+          if (!existingHeadId) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Policy',
+              check: 'policy-init-head-missing',
+              stage: 'validate',
+            });
+          }
+          const matches =
+            existingInitial.origin === input.origin &&
+            existingInitial.contentDigest === contentDigest &&
+            existingInitial.initial?.sourceIdentity === sourceIdentity &&
+            existingInitial.initial.sourceFormat === input.sourceFormat &&
+            existingInitial.initial.sourceDigest === input.sourceDigest;
+          if (!matches) {
+            throw new StorageOperationRefusalError('conflict', {
+              owner: 'Policy',
+              check: 'policy-init-source-mismatch',
+              stage: 'apply',
+            });
+          }
+          // Verify referenced initialization Audit exists (and for Core, installation-audit-id is set).
+          const auditRow = ctx.tx.get(
+            'SELECT 1 FROM audit_events WHERE audit_event_id = ? AND outcome = ?',
+            existingInitial.auditEventId,
+            'succeeded'
+          );
+          if (!auditRow) {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Policy',
+              check: 'policy-init-audit-missing',
+              stage: 'validate',
+            });
+          }
+          if (scope.kind === 'server') {
+            const installId = readInstallationAuditIdInTx(ctx.readTx);
+            if (!installId) {
+              throw new StorageOperationRefusalError('recovery_required', {
+                owner: 'Policy',
+                check: 'policy-init-install-id-missing',
+                stage: 'validate',
+              });
+            }
+          }
+          return { alreadyCommitted: existingInitial };
+        }
+        if (existingHeadId) {
+          throw new StorageOperationRefusalError('recovery_required', {
+            owner: 'Policy',
+            check: 'policy-init-head-without-initial',
+            stage: 'validate',
+          });
+        }
+
+        const nowDate = new Date(nowMs);
+        const nowIso = nowDate.toISOString();
+        const auditAction = input.auditAction ?? 'core.initialize';
+        const workspaceId = scope.kind === 'workspace' ? scope.workspaceId : null;
+        const auditEvent = prepareAuditEvent({
+          workspaceId,
+          category: 'system',
+          action: auditAction,
+          actor: { kind: 'system', id: 'nanocore-policy-init', responsibleUserId: null },
+          resource:
+            scope.kind === 'server' ? 'policy:server' : `policy:workspace:${scope.workspaceId}`,
+          outcome: 'succeeded',
+          severity: 'info',
+          summary: `Initialized ${scope.kind} Policy (${input.origin}, ${input.sourceFormat}, ${contentDigest}).`,
+          occurredAt: nowDate,
+          now: nowDate,
+        });
+        appendAuditEvent(ctx.tx, auditEvent);
+
+        if (scope.kind === 'server') {
+          const existingInstallId = readInstallationAuditIdInTx(ctx.readTx);
+          if (existingInstallId === null) {
+            writeInstallationAuditIdInTx(ctx.tx, {
+              auditEventId: auditEvent.id,
+              now: nowIso,
+            });
+          }
+        }
+
+        const revisionId = derivePolicyInitialRevisionId({
+          origin: input.origin,
+          scope,
+          sourceIdentity,
+          documentSchemaVersion: 1,
+          contentDigest,
+          auditEventId: auditEvent.id,
+        });
+
+        const record: StoredRevisionRecord<PolicyDocumentV1> = {
+          scope,
+          revisionId,
+          predecessorRevisionId: null,
+          origin: input.origin,
+          contentDigest,
+          documentSchemaVersion: 1,
+          requiredFormatVersion: 1,
+          document,
+          initial: {
+            sourceIdentity,
+            sourceFormat: input.sourceFormat,
+            sourceDigest: input.sourceDigest,
+            sourceReason:
+              input.origin === 'shipped-defaults'
+                ? input.sourceReason
+                : (input.sourceReason ?? null),
+            sourceActor: input.origin === 'admitted-import' ? (input.sourceActor ?? null) : null,
+            sourceDecisionId:
+              input.origin === 'admitted-import' ? (input.sourceDecisionId ?? null) : null,
+          },
+          publication: null,
+          auditEventId: auditEvent.id,
+          publishedAt: nowIso,
+          extensions: null,
+        };
+        return { record };
+      },
+
+      verifyOfflineConfirmation: (
+        dataRoot,
+        _scope,
+        input,
+        confirmation: OfflineApplyConfirmation
+      ) => {
+        if (input.offlineReason !== confirmation.reason) {
+          throw new OperationError(
+            'invalid_request',
+            'Offline apply confirmation reason must match the submitted Policy rationale.',
+            400
+          );
+        }
+        const config = parseStrictRevisionJsonc(
+          readFileSync(join(dataRoot, 'config', 'server.jsonc'), 'utf8'),
+          2 * 1024 * 1024,
+          'server.jsonc'
         );
-      }
+        const mode = resolveMode(
+          process.env,
+          z.object({ mode: CoreModeSchema.optional() }).parse(config)
+        );
+        if (
+          mode === 'server' &&
+          (input.actor.kind === 'local' || input.decidingActor?.kind === 'local')
+        ) {
+          throw new OperationError(
+            'deployment_admin_required',
+            'Offline Server publication requires a current administrator credential.',
+            403
+          );
+        }
+        return { ...input, serverMode: mode === 'server' };
+      },
     },
-  },
-};
+  };
+}
 
-/** Sealed registered Policy kind entry (definition + off-Main Storage Worker operations). */
+const policyRevisionKindDefinition = createPolicyRevisionKindDefinition();
 export const policyRevisionKind = defineConfigurationRevisionKind(policyRevisionKindDefinition);
 
-/** Off-Main Storage Worker operation bundle for Policy revisions (registered by `storage-operations/policy.ts`). */
-export const policyRevisionStorageOperations = policyRevisionKind.storage;
+/** Only the Worker composition root can supply the synchronous History reader. */
+export function createPolicyRevisionStorageOperations(
+  readProposal?: ReadAcceptedPolicyProposalInTx
+) {
+  return readProposal
+    ? defineConfigurationRevisionKind(createPolicyRevisionKindDefinition(readProposal)).storage
+    : policyRevisionKind.storage;
+}
 
 /**
  * Helper for fresh initialization of Server or Workspace Policy directly inside an exclusive SQLite
