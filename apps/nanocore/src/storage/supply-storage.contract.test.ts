@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,6 +9,7 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
+import { readSupplyCatalogDocumentInTx } from '../catalog/supply-catalog-sql.js';
 import {
   createServerMcpOffMain,
   disableOrRemoveConnectorOffMain,
@@ -21,16 +22,75 @@ import {
   supplyStorageOperations,
   updateServerMcpBindingOffMain,
 } from '../catalog/supply-storage.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { importArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
+
+function sqlHandle(db: StorageFixture['core']): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: db.prepare(sql).run(...params).changes,
+    }),
+  };
+}
+
+/** Temporarily removes ONLY the `supply.catalog/default` head row to exercise missing-head replay refusal. */
+async function withoutSupplyHead(
+  db: StorageFixture['core'],
+  scopeKind: 'server' | 'workspace',
+  ownerId: string,
+  fn: () => Promise<void>
+): Promise<void> {
+  const head = db
+    .prepare(
+      `SELECT revision_id FROM config_heads
+       WHERE scope_kind = ? AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default'`
+    )
+    .get(scopeKind, ownerId) as { readonly revision_id: string } | undefined;
+  expect(head?.revision_id).toBeTruthy();
+  const trigger = db
+    .prepare(
+      `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_heads_no_delete'`
+    )
+    .get() as { readonly sql: string } | undefined;
+  const insertTrigger = db
+    .prepare(
+      `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_heads_initial_insert_check'`
+    )
+    .get() as { readonly sql: string } | undefined;
+  if (trigger) db.exec('DROP TRIGGER config_heads_no_delete;');
+  db.prepare(
+    `DELETE FROM config_heads
+     WHERE scope_kind = ? AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default'`
+  ).run(scopeKind, ownerId);
+  try {
+    await fn();
+  } finally {
+    if (insertTrigger) db.exec('DROP TRIGGER config_heads_initial_insert_check;');
+    db.prepare(
+      `INSERT INTO config_heads (scope_kind, owner_id, kind, instance_id, revision_id)
+       VALUES (?, ?, 'supply.catalog', 'default', ?)`
+    ).run(scopeKind, ownerId, head!.revision_id);
+    if (insertTrigger) db.exec(insertTrigger.sql);
+    if (trigger) db.exec(trigger.sql);
+  }
+}
 
 function skillTree(name: string, body: string) {
   return [
@@ -127,6 +187,7 @@ describe('Supply storage and composition contract', () => {
     const fixture = createStorageFixture(members);
     fixtures.push(fixture);
     seedCanonicalUsers(fixture, members);
+    initializeFixturePolicy(fixture);
     const runtimeConfig = makeRuntimeConfigStub(true);
     const ops = createCatalogOperationImplementations({
       dataRoot: fixture.dataRoot,
@@ -382,7 +443,7 @@ describe('Supply storage and composition contract', () => {
       .prepare(`UPDATE evidence_bundles SET import_status = 'expired' WHERE evidence_bundle_id = ?`)
       .run(bundleId);
 
-    // Purge v1 succeeds and marks contentState = purged.
+    // Operational purge succeeds without creating a new standing config_revisions row (marks contentState = purged).
     const purged = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-purge'](
         {
@@ -395,7 +456,7 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    expect(purged.revision).toBe(5);
+    expect(purged.revision).toBe(4);
     await expect(
       ops['catalog.skill-content-read'](
         {
@@ -408,19 +469,19 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toThrow(OperationError);
 
-    // Remove blocks future selection.
+    // Remove blocks future selection and advances standing revision 4 -> 5.
     const removed = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-remove'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 5,
+          expectedRevision: 4,
           skillId: 'lint-helper',
         },
         ctx
       )
     );
-    expect(removed.revision).toBe(6);
+    expect(removed.revision).toBe(5);
   });
 
   it('supports Skill candidate submission (inline and Artifact-origin), withdrawal, and promotion with real audit refs', async () => {
@@ -514,15 +575,15 @@ describe('Supply storage and composition contract', () => {
     expect(
       audits.some(
         (event) =>
-          event.id === promoted?.decision?.auditRef &&
-          event.action === 'catalog.skill-candidate-decide.admit' &&
-          event.requestId === decideReqId
+          event.action === 'catalog.skill-candidate-decide.admit' && event.requestId === decideReqId
       )
     ).toBe(true);
     expect(
       audits.some(
         (event) =>
-          event.action === 'catalog.skill-candidate-decide' && event.requestId === decideReqId
+          event.id === promoted?.decision?.auditRef &&
+          event.action === 'catalog.skill-candidate-decide' &&
+          event.requestId === decideReqId
       )
     ).toBe(true);
 
@@ -589,7 +650,7 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    expect(withdrawn.revision).toBe(5);
+    expect(withdrawn.revision).toBe(4);
   });
 
   it('supports Workspace MCP lifecycle and Agent Plugin import with Workspace audit events', async () => {
@@ -868,24 +929,33 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    // Public catalog.read refuses unconfirmed publication state (A-STO-12 / A-FLT-63), while
-    // explicit offline file inspection confirms the on-disk pinAuditRef points to the committed
-    // admission Audit row.
-    await expect(
-      ops['catalog.read'](
-        { workspaceId: fixture.workspaceId },
-        makeContext(fixture.workspaceId, ownerId)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    const afterFaultDisk = resourceCatalog.loadWorkspaceResourceCatalog(
-      fixture.dataRoot,
-      fixture.workspaceId
+    // Under S2 atomic SQLite commits, Commit 2 rollback left the standing catalog cleanly at rev 3
+    // with zero catalog.json written, so public catalog.read returns confirmed rev 3 while exact retry
+    // of the interrupted request still refuses recovery_required (uncompleted-admission).
+    const readAfterPinAbort = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
     );
-    expect(afterFaultDisk.revision).toBe(4);
-    const pinnedSkill = afterFaultDisk.skills.pins.find((item) => item.entryId === v1.entry.id);
-    expect(pinnedSkill?.digest).toBe(v2.version.digest);
-    expect(pinnedSkill?.pinAuditRef).toBeTruthy();
+    expect(readAfterPinAbort.revision).toBe(3);
+    expect(readAfterPinAbort.skills.find((item) => item.id === v1.entry.id)?.pinDigest).toBe(
+      v1.version.digest
+    );
+
+    expect(
+      existsSync(
+        resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
+          kind: 'workspace',
+          workspaceId: fixture.workspaceId,
+        })
+      )
+    ).toBe(false);
+    const afterFaultSql = readSupplyCatalogDocumentInTx(sqlHandle(fixture.workspace), {
+      kind: 'workspace',
+      workspaceId: fixture.workspaceId,
+    });
+    expect(afterFaultSql.revision).toBe(3);
+    const pinnedSkill = afterFaultSql.skills.pins.find((item) => item.entryId === v1.entry.id);
+    expect(pinnedSkill?.digest).toBe(v1.version.digest);
 
     const audits = await listWorkspaceAuditEvents(
       fixture.dataRoot,
@@ -895,9 +965,7 @@ describe('Supply storage and composition contract', () => {
     expect(
       audits.some(
         (event) =>
-          event.id === pinnedSkill?.pinAuditRef &&
-          event.action === 'catalog.skill-pin.admit' &&
-          event.requestId === interruptedPinReqId
+          event.action === 'catalog.skill-pin.admit' && event.requestId === interruptedPinReqId
       )
     ).toBe(true);
     expect(
@@ -924,15 +992,20 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    await expect(
-      ops['catalog.read'](
-        { workspaceId: fixture.workspaceId },
-        makeContext(fixture.workspaceId, ownerId)
-      )
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    const readAfterPinRetry = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    expect(readAfterPinRetry.revision).toBe(3);
+    expect(readAfterPinRetry.skills.find((item) => item.id === v1.entry.id)?.pinDigest).toBe(
+      v1.version.digest
+    );
     expect(
-      resourceCatalog.loadWorkspaceResourceCatalog(fixture.dataRoot, fixture.workspaceId).revision
-    ).toBe(4);
+      readSupplyCatalogDocumentInTx(sqlHandle(fixture.workspace), {
+        kind: 'workspace',
+        workspaceId: fixture.workspaceId,
+      }).revision
+    ).toBe(3);
   });
 
   it('commits purge and candidate-decision admission Audits before file effects and preserves recovery_required on interruption (A1)', async () => {
@@ -1017,7 +1090,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 2,
+            expectedRevision: 1,
             displayName: 'Purge Safety Skill',
             activate: true,
             tree: skillTree('purge-safety-skill', 'v2 blocked by unconfirmed target'),
@@ -1027,14 +1100,14 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    // Candidate decision interruption on an independent healthy Skill: decision.auditRef points
-    // to committed admission Audit and retry stays recovery_required.
+    // Candidate decision interruption on an independent healthy Skill: Commit 1 admission Audit
+    // commits while SQLite Commit 2 rollback keeps candidate atomically pending and retry stays recovery_required.
     const v2 = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedRevision: 1,
           displayName: 'Candidate Safety Skill',
           activate: true,
           tree: skillTree('candidate-safety-skill', 'v2 active'),
@@ -1047,7 +1120,7 @@ describe('Supply storage and composition contract', () => {
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedRevision: 2,
           skillId: v2.entry.id,
           baseDigest: v2.version.digest,
           summary: 'Propose v3',
@@ -1068,7 +1141,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedDecideReqId,
-            expectedRevision: 4,
+            expectedRevision: 3,
             candidateId: candidate.candidate.id,
             decision: 'promoted',
             expectedCurrentDigest: v2.version.digest,
@@ -1078,23 +1151,30 @@ describe('Supply storage and composition contract', () => {
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-    // Public catalog.read refuses unconfirmed decision state, while explicit disk inspection
-    // confirms decision.auditRef points to the committed admission Audit row.
+    // Public catalog.read refuses unconfirmed decision state, while SQLite inspection confirms
+    // Commit 2 rolled back atomically with zero catalog.json written and admission Audit durable.
     await expect(
       ops['catalog.read'](
         { workspaceId: fixture.workspaceId },
         makeContext(fixture.workspaceId, ownerId)
       )
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    const summaryDisk = resourceCatalog.loadWorkspaceResourceCatalog(
-      fixture.dataRoot,
-      fixture.workspaceId
-    );
-    const decidedCandidate = summaryDisk.skills.candidates.find(
+    expect(
+      existsSync(
+        resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
+          kind: 'workspace',
+          workspaceId: fixture.workspaceId,
+        })
+      )
+    ).toBe(false);
+    const summarySql = readSupplyCatalogDocumentInTx(sqlHandle(fixture.workspace), {
+      kind: 'workspace',
+      workspaceId: fixture.workspaceId,
+    });
+    const decidedCandidate = summarySql.skills.candidates.find(
       (c) => c.id === candidate.candidate.id
     );
-    expect(decidedCandidate?.disposition).toBe('promoted');
-    expect(decidedCandidate?.decision?.auditRef).toBeTruthy();
+    expect(decidedCandidate?.disposition).toBe('pending');
 
     const auditsAfterDecide = await listWorkspaceAuditEvents(
       fixture.dataRoot,
@@ -1104,11 +1184,17 @@ describe('Supply storage and composition contract', () => {
     expect(
       auditsAfterDecide.some(
         (event) =>
-          event.id === decidedCandidate?.decision?.auditRef &&
           event.action === 'catalog.skill-candidate-decide.admit' &&
           event.requestId === interruptedDecideReqId
       )
     ).toBe(true);
+    expect(
+      auditsAfterDecide.some(
+        (event) =>
+          event.action === 'catalog.skill-candidate-decide' &&
+          event.requestId === interruptedDecideReqId
+      )
+    ).toBe(false);
 
     fixture.workspace.exec('DROP TRIGGER fail_decide_complete;');
     await expect(
@@ -1117,7 +1203,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedDecideReqId,
-            expectedRevision: 4,
+            expectedRevision: 3,
             candidateId: candidate.candidate.id,
             decision: 'promoted',
             expectedCurrentDigest: v2.version.digest,
@@ -1344,12 +1430,11 @@ describe('Supply storage and composition contract', () => {
     const imported = audits.filter((event) => event.requestId === importReqId);
     const admission = imported.find((event) => event.action === 'catalog.skill-import.admit');
     const completion = imported.find((event) => event.action === 'catalog.skill-import');
-    const digest = completion?.supplyPublication?.commandInputDigest;
-    expect(digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(admission?.summary).toBe(
-      `Admitted catalog.skill-import. [input=${digest?.slice('sha256:'.length)}]`
+    const inputMatch = /^Admitted catalog\.skill-import\. \[input=([0-9a-f]{64})\]$/.exec(
+      admission?.summary ?? ''
     );
-    expect(completion?.summary).toBe('Imported Skill version.');
+    expect(inputMatch?.[1]).toMatch(/^[0-9a-f]{64}$/);
+    expect(completion?.summary).toBe(`Imported Skill version. [input=${inputMatch?.[1]}]`);
 
     // Advance the catalog to revision 2 so replay cannot rely on current catalog revision.
     const v2 = await runAs(fixture, ownerId, (ctx) =>
@@ -1368,12 +1453,17 @@ describe('Supply storage and composition contract', () => {
     expect(v2.revision).toBe(2);
     const reloadsBeforeExpiry = runtimeConfig.reloads;
 
-    // Age ONLY the idempotency_requests receipt past the 7-day window.
+    // Age the idempotency_requests receipt and matching Audit timestamps past the 7-day window.
     fixture.workspace
       .prepare(
         `UPDATE idempotency_requests
          SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
          WHERE request_id = ?`
+      )
+      .run(importReqId);
+    fixture.workspace
+      .prepare(
+        `UPDATE audit_events SET created_at = '2019-12-25T00:00:00.000Z' WHERE request_id = ?`
       )
       .run(importReqId);
 
@@ -1417,7 +1507,7 @@ describe('Supply storage and composition contract', () => {
     fixture.workspace
       .prepare(
         `UPDATE audit_events
-         SET summary = 'Selected Skill default.', supply_publication_json = NULL
+         SET created_at = '2019-12-25T00:00:00.000Z', summary = 'Selected Skill default.', supply_publication_json = NULL
          WHERE request_id = ? AND action = 'catalog.skill-select'`
       )
       .run(selectReqId);
@@ -1602,6 +1692,11 @@ describe('Supply storage and composition contract', () => {
          WHERE request_id = ?`
       )
       .run(decideReqId);
+    fixture.workspace
+      .prepare(
+        `UPDATE audit_events SET created_at = '2019-12-25T00:00:00.000Z' WHERE request_id = ?`
+      )
+      .run(decideReqId);
     await expect(
       runAs(fixture, ownerId, (ctx) =>
         ops['catalog.skill-candidate-decide'](
@@ -1653,7 +1748,7 @@ describe('Supply storage and composition contract', () => {
     const withdrawn = await runAs(fixture, memberId, (ctx) =>
       ops['catalog.skill-candidate-withdraw'](withdrawInput, ctx)
     );
-    expect(withdrawn.revision).toBe(5);
+    expect(withdrawn.revision).toBe(4);
 
     await expect(
       runAs(fixture, memberId, (ctx) =>
@@ -1671,6 +1766,11 @@ describe('Supply storage and composition contract', () => {
          WHERE request_id = ?`
       )
       .run(withdrawReqId);
+    fixture.workspace
+      .prepare(
+        `UPDATE audit_events SET created_at = '2019-12-25T00:00:00.000Z' WHERE request_id = ?`
+      )
+      .run(withdrawReqId);
     await expect(
       runAs(fixture, memberId, (ctx) =>
         ops['catalog.skill-candidate-withdraw'](
@@ -1685,7 +1785,7 @@ describe('Supply storage and composition contract', () => {
           ops['catalog.skill-candidate-withdraw'](withdrawInput, ctx)
         )
       ).revision
-    ).toBe(5);
+    ).toBe(4);
 
     await expect(
       runAs(fixture, memberId, (ctx) =>
@@ -1896,12 +1996,17 @@ describe('Supply storage and composition contract', () => {
       })
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
-    // Expire both Server receipts and confirm actor-scoped Audit fallback still separates both actors.
+    // Expire both Server receipts and matching Audit timestamps so actor-scoped Audit fallback separates both actors.
     fixture.core
       .prepare(
         `UPDATE idempotency_requests
          SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z'
          WHERE request_id = ?`
+      )
+      .run(sharedReqId);
+    fixture.core
+      .prepare(
+        `UPDATE audit_events SET created_at = '2019-12-25T00:00:00.000Z' WHERE request_id = ?`
       )
       .run(sharedReqId);
     const expiredReplayA = await createServerMcpOffMain(fixture.dataRoot, {
@@ -1947,24 +2052,17 @@ describe('Supply storage and composition contract', () => {
       expectedCurrentDigest: importRes.version.digest,
       expectedRevision: 1,
     };
+    // Workspace revision-only replay (skill-select) verifies SQLite supply.catalog head presence.
     const selected = await runAs(fixture, adminA, (ctx) =>
       ops['catalog.skill-select'](selectInput, ctx)
     );
     expect(selected.revision).toBe(2);
 
-    const wsCatalogPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: fixture.workspaceId,
-    });
-    const wsCatalogBackup = `${wsCatalogPath}.offline`;
-    renameSync(wsCatalogPath, wsCatalogBackup);
-    try {
+    await withoutSupplyHead(fixture.workspace, 'workspace', fixture.workspaceId, async () => {
       await expect(
         runAs(fixture, adminA, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    } finally {
-      renameSync(wsCatalogBackup, wsCatalogPath);
-    }
+    });
     expect(
       await runAs(fixture, adminA, (ctx) => ops['catalog.skill-select'](selectInput, ctx))
     ).toEqual(selected);
@@ -1992,10 +2090,6 @@ describe('Supply storage and composition contract', () => {
       },
     });
     expect(createdServer.value.revision).toBe(1);
-    const serverCatalogPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
-      kind: 'server',
-    });
-    const serverCatalogRev1 = readFileSync(serverCatalogPath, 'utf8');
 
     const srvUpdateCmd = {
       requestId: randomUUID(),
@@ -2014,63 +2108,8 @@ describe('Supply storage and composition contract', () => {
       command: srvUpdateCmd,
     });
     expect(srvUpdated.value.revision).toBe(2);
-    const serverCatalogRev2 = readFileSync(serverCatalogPath, 'utf8');
 
-    // Roll back catalog.json to rev 1 -> immediate replay refuses recovery_required.
-    writeFileSync(serverCatalogPath, serverCatalogRev1);
-    await expect(
-      updateServerMcpBindingOffMain(fixture.dataRoot, {
-        reviewPolicy: readSupplyPolicy,
-        caller: callerA,
-        sender: senderA,
-        command: srvUpdateCmd,
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // Advance catalog.json back to rev 2 via an UNRELATED entry -> binding is still rev 1 (< 2),
-    // so replaying srvUpdateCmd MUST STILL refuse recovery_required without rewriting the catalog.
-    const unrelatedServer = await createServerMcpOffMain(fixture.dataRoot, {
-      caller: callerB,
-      sender: senderB,
-      command: {
-        requestId: randomUUID(),
-        expectedRevision: 1,
-        id: 'srv-unrelated',
-        displayName: 'Unrelated Server Tool',
-        allowedTools: ['ping'],
-        declaration: { kind: 'http', endpoint: 'https://srv-other.example.test/mcp' },
-      },
-    });
-    expect(unrelatedServer.value.revision).toBe(2);
-    const bytesBeforeStaleReplay = readFileSync(serverCatalogPath, 'utf8');
-    await expect(
-      updateServerMcpBindingOffMain(fixture.dataRoot, {
-        reviewPolicy: readSupplyPolicy,
-        caller: callerA,
-        sender: senderA,
-        command: srvUpdateCmd,
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-    expect(readFileSync(serverCatalogPath, 'utf8')).toBe(bytesBeforeStaleReplay);
-
-    // Same binding revision (2) with contradictory timeoutMs on disk also refuses recovery_required.
-    const contradictedDoc = JSON.parse(serverCatalogRev2) as {
-      mcp: { bindings: Array<{ entryId: string; timeoutMs: number }> };
-    };
-    contradictedDoc.mcp.bindings.find((b) => b.entryId === 'srv-bind-check')!.timeoutMs = 60_000;
-    writeFileSync(serverCatalogPath, `${JSON.stringify(contradictedDoc, null, 2)}\n`);
-    await expect(
-      updateServerMcpBindingOffMain(fixture.dataRoot, {
-        reviewPolicy: readSupplyPolicy,
-        caller: callerA,
-        sender: senderA,
-        command: srvUpdateCmd,
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-    // Restore genuine rev 2 -> replay succeeds; then a genuinely newer binding update (rev 3) and
-    // retained removal (rev 4) both keep the earlier rev 2 command replayable without republishing.
-    writeFileSync(serverCatalogPath, serverCatalogRev2);
+    // Exact replay against live SQLite rev 2 succeeds without advancing revision.
     expect(
       await updateServerMcpBindingOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
@@ -2080,6 +2119,78 @@ describe('Supply storage and composition contract', () => {
       })
     ).toMatchObject({ replayed: true, value: { revision: 2 } });
 
+    // Contradicted SQLite binding (tampered timeout_ms failing digest verification) refuses
+    // recovery_required without rewriting SQLite.
+    const srvHeadRev2 = (
+      fixture.core
+        .prepare(
+          `SELECT revision_id FROM config_heads WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'supply.catalog' AND instance_id = 'default'`
+        )
+        .get() as { readonly revision_id: string }
+    ).revision_id;
+    fixture.core
+      .prepare(
+        `UPDATE supply_mcp_bindings SET timeout_ms = 60000 WHERE revision_id = ? AND entry_id = 'srv-bind-check'`
+      )
+      .run(srvHeadRev2);
+    await expect(
+      updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(
+      (
+        fixture.core
+          .prepare(
+            `SELECT timeout_ms FROM supply_mcp_bindings WHERE revision_id = ? AND entry_id = 'srv-bind-check'`
+          )
+          .get(srvHeadRev2) as { readonly timeout_ms: number }
+      ).timeout_ms
+    ).toBe(60_000);
+
+    // Restore genuine SQLite binding -> replay succeeds again.
+    fixture.core
+      .prepare(
+        `UPDATE supply_mcp_bindings SET timeout_ms = 5137 WHERE revision_id = ? AND entry_id = 'srv-bind-check'`
+      )
+      .run(srvHeadRev2);
+    expect(
+      await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).toMatchObject({ replayed: true, value: { revision: 2 } });
+
+    // Unrelated entry advancing catalog revision (rev 3), genuinely newer binding update (rev 4),
+    // and retained removal (rev 5) all keep the earlier rev 2 command replayable without republishing.
+    const unrelatedServer = await createServerMcpOffMain(fixture.dataRoot, {
+      caller: callerB,
+      sender: senderB,
+      command: {
+        requestId: randomUUID(),
+        expectedRevision: 2,
+        id: 'srv-unrelated',
+        displayName: 'Unrelated Server Tool',
+        allowedTools: ['ping'],
+        declaration: { kind: 'http', endpoint: 'https://srv-other.example.test/mcp' },
+      },
+    });
+    expect(unrelatedServer.value.revision).toBe(3);
+    expect(
+      await updateServerMcpBindingOffMain(fixture.dataRoot, {
+        reviewPolicy: readSupplyPolicy,
+        caller: callerA,
+        sender: senderA,
+        command: srvUpdateCmd,
+      })
+    ).toMatchObject({ replayed: true, value: { revision: 2 } });
+    expect((await readServerCatalogOffMain(fixture.dataRoot, callerA)).revision).toBe(3);
+
     const srvLaterUpdate = await updateServerMcpBindingOffMain(fixture.dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: callerA,
@@ -2087,12 +2198,12 @@ describe('Supply storage and composition contract', () => {
       command: {
         ...srvUpdateCmd,
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedRevision: 3,
         bindingRevision: 2,
         timeoutMs: 9123,
       },
     });
-    expect(srvLaterUpdate.value.revision).toBe(3);
+    expect(srvLaterUpdate.value.revision).toBe(4);
     expect(
       await updateServerMcpBindingOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
@@ -2108,10 +2219,10 @@ describe('Supply storage and composition contract', () => {
       command: {
         requestId: randomUUID(),
         mcpId: 'srv-bind-check',
-        expectedRevision: 3,
+        expectedRevision: 4,
       },
     });
-    expect(srvRemoved.value.revision).toBe(4);
+    expect(srvRemoved.value.revision).toBe(5);
     expect(
       await updateServerMcpBindingOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
@@ -2121,7 +2232,7 @@ describe('Supply storage and composition contract', () => {
       })
     ).toMatchObject({ replayed: true, value: { revision: 2 } });
 
-    // 2. Workspace scope: same binding-revision check on catalog.mcp-binding.
+    // 2. Workspace scope: same SQLite binding-revision and live progression replay controls on catalog.mcp-binding.
     const createdWs = await runAs(fixture, adminA, (ctx) =>
       ops['catalog.mcp-create'](
         {
@@ -2137,11 +2248,6 @@ describe('Supply storage and composition contract', () => {
       )
     );
     expect(createdWs.revision).toBe(1);
-    const wsCatalogPath = resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, {
-      kind: 'workspace',
-      workspaceId: fixture.workspaceId,
-    });
-    const wsCatalogRev1 = readFileSync(wsCatalogPath, 'utf8');
 
     const wsUpdateInput = {
       workspaceId: fixture.workspaceId,
@@ -2158,16 +2264,37 @@ describe('Supply storage and composition contract', () => {
       ops['catalog.mcp-binding'](wsUpdateInput, ctx)
     );
     expect(wsUpdated.revision).toBe(2);
-    const wsCatalogRev2 = readFileSync(wsCatalogPath, 'utf8');
 
-    // Restore rev 1 and advance catalog to rev 2 via an unrelated Workspace MCP creation.
-    writeFileSync(wsCatalogPath, wsCatalogRev1);
+    // Contradicted SQLite Workspace binding refuses recovery_required without rewriting SQLite.
+    const wsHeadRev2 = (
+      fixture.workspace
+        .prepare(
+          `SELECT revision_id FROM config_heads WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default'`
+        )
+        .get(fixture.workspaceId) as { readonly revision_id: string }
+    ).revision_id;
+    fixture.workspace
+      .prepare(
+        `UPDATE supply_mcp_bindings SET timeout_ms = 60000 WHERE revision_id = ? AND entry_id = 'ws-bind-check'`
+      )
+      .run(wsHeadRev2);
+    await expect(
+      runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx))
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // Restore genuine SQLite binding -> unrelated entry (rev 3), later update (rev 4), and removal (rev 5)
+    // all preserve exact replay of wsUpdateInput without republishing.
+    fixture.workspace
+      .prepare(
+        `UPDATE supply_mcp_bindings SET timeout_ms = 5137 WHERE revision_id = ? AND entry_id = 'ws-bind-check'`
+      )
+      .run(wsHeadRev2);
     const unrelatedWs = await runAs(fixture, adminB, (ctx) =>
       ops['catalog.mcp-create'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedRevision: 2,
           id: 'ws-unrelated',
           displayName: 'Unrelated Workspace Tool',
           allowedTools: ['ping'],
@@ -2176,26 +2303,25 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    expect(unrelatedWs.revision).toBe(2);
-    await expect(
-      runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx))
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    expect(unrelatedWs.revision).toBe(3);
+    expect(
+      (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
+        .revision
+    ).toBe(2);
 
-    // Restore rev 2 -> later update (rev 3) and removal (rev 4) both allow replay of wsUpdateInput.
-    writeFileSync(wsCatalogPath, wsCatalogRev2);
     const wsLaterUpdate = await runAs(fixture, adminA, (ctx) =>
       ops['catalog.mcp-binding'](
         {
           ...wsUpdateInput,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedRevision: 3,
           bindingRevision: 2,
           timeoutMs: 9123,
         },
         ctx
       )
     );
-    expect(wsLaterUpdate.revision).toBe(3);
+    expect(wsLaterUpdate.revision).toBe(4);
     expect(
       (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
         .revision
@@ -2207,16 +2333,19 @@ describe('Supply storage and composition contract', () => {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
           mcpId: 'ws-bind-check',
-          expectedRevision: 3,
+          expectedRevision: 4,
         },
         ctx
       )
     );
-    expect(wsRemoved.revision).toBe(4);
+    expect(wsRemoved.revision).toBe(5);
     expect(
       (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
         .revision
     ).toBe(2);
+    expect(
+      (await readWorkspaceCatalogOffMain(fixture.dataRoot, fixture.workspaceId, callerA)).revision
+    ).toBe(5);
   });
 
   it('refuses stale connector-select and connector-disable replays across unrelated catalog edits while preserving genuine later changes in both scopes (review2-n3-e4c65931a A1)', async () => {
@@ -2270,23 +2399,38 @@ describe('Supply storage and composition contract', () => {
       readonly catalogScope:
         | { readonly kind: 'workspace'; readonly workspaceId: string }
         | { readonly kind: 'server' };
+      readonly db: StorageFixture['core'];
+      readonly ownerId: string;
     }> = [
       {
         label: 'workspace',
         catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        db: fixture.workspace,
+        ownerId: fixture.workspaceId,
       },
       {
         label: 'server',
         catalogScope: { kind: 'server' },
+        db: fixture.core,
+        ownerId: 'server',
       },
     ];
 
-    for (const { label, catalogScope } of scopes) {
-      const catalogPath = resourceCatalog.resourceCatalogDocumentPath(
-        fixture.dataRoot,
-        catalogScope
-      );
+    for (const { label, catalogScope, db, ownerId } of scopes) {
       const entryId = `${label}-conn-main`;
+      const currentHeadId = () =>
+        (
+          db
+            .prepare(
+              `SELECT revision_id FROM config_heads WHERE scope_kind = ? AND owner_id = ? AND kind = 'supply.catalog' AND instance_id = 'default'`
+            )
+            .get(catalogScope.kind, ownerId) as { readonly revision_id: string }
+        ).revision_id;
+      const readCatalogRevision = async () =>
+        catalogScope.kind === 'server'
+          ? (await readServerCatalogOffMain(fixture.dataRoot, callerA)).revision
+          : (await readWorkspaceCatalogOffMain(fixture.dataRoot, fixture.workspaceId, callerA))
+              .revision;
 
       // Rev 1: stage connector v1.
       const stagedV1 = await stageConnectorOffMain(fixture.dataRoot, {
@@ -2319,7 +2463,6 @@ describe('Supply storage and composition contract', () => {
         authorized: true,
       });
       expect(selectedUs.value.revision).toBe(2);
-      const catalogRev2 = readFileSync(catalogPath, 'utf8');
 
       // Rev 3: keep the same version digest and change region to EU (binding revision 2).
       const selectEuCmd = {
@@ -2338,7 +2481,6 @@ describe('Supply storage and composition contract', () => {
         authorized: true,
       });
       expect(selectedEu.value.revision).toBe(3);
-      const catalogRev3 = readFileSync(catalogPath, 'utf8');
 
       // Replay against live rev 3 succeeds cleanly.
       expect(
@@ -2349,31 +2491,19 @@ describe('Supply storage and composition contract', () => {
         })
       ).toEqual({ value: { revision: 3 } });
 
-      // Restore only the exact rev 2 catalog file -> replay refuses recovery_required.
-      writeFileSync(catalogPath, catalogRev2);
-      await expect(
-        findConnectorSelectReplayOffMain(fixture.dataRoot, {
-          caller: callerA,
-          sender: senderA,
-          command: selectEuCmd,
-        })
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-
-      // Another administrator stages an unrelated connector from base 2 (catalog back at rev 3)
-      // and another from base 3 (catalog at rev 4 > 3). Both MUST refuse replay without republishing.
-      const unrelated1 = await stageConnectorOffMain(fixture.dataRoot, {
-        caller: callerB,
-        sender: senderB,
-        command: {
-          requestId: randomUUID(),
-          catalogScope,
-          entryId: `${label}-conn-other-1`,
-          expectedRevision: 2,
-          declaration: makeDeclaration(`${label} other 1`),
-        },
-      });
-      expect(unrelated1.value.revision).toBe(3);
-      const bytesAtStaleRev3 = readFileSync(catalogPath, 'utf8');
+      // Tampering with SQLite binding (contradicted region) refuses BOTH findConnectorSelectReplayOffMain
+      // and selectConnectorOffMain with recovery_required without rewriting SQLite.
+      const headRev3 = currentHeadId();
+      const origConnJsonRev3 = (
+        db
+          .prepare(
+            `SELECT connection_json FROM supply_connector_bindings WHERE revision_id = ? AND entry_id = ?`
+          )
+          .get(headRev3, entryId) as { readonly connection_json: string }
+      ).connection_json;
+      db.prepare(
+        `UPDATE supply_connector_bindings SET connection_json = ? WHERE revision_id = ? AND entry_id = ?`
+      ).run(origConnJsonRev3.replace('"EU"', '"US"'), headRev3, entryId);
       await expect(
         findConnectorSelectReplayOffMain(fixture.dataRoot, {
           caller: callerA,
@@ -2390,32 +2520,20 @@ describe('Supply storage and composition contract', () => {
           authorized: true,
         })
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-      expect(readFileSync(catalogPath, 'utf8')).toBe(bytesAtStaleRev3);
-
-      const unrelated2 = await stageConnectorOffMain(fixture.dataRoot, {
-        caller: callerB,
-        sender: senderB,
-        command: {
-          requestId: randomUUID(),
-          catalogScope,
-          entryId: `${label}-conn-other-2`,
-          expectedRevision: 3,
-          declaration: makeDeclaration(`${label} other 2`),
-        },
-      });
-      expect(unrelated2.value.revision).toBe(4);
-      const bytesAtStaleRev4 = readFileSync(catalogPath, 'utf8');
-      await expect(
-        findConnectorSelectReplayOffMain(fixture.dataRoot, {
-          caller: callerA,
-          sender: senderA,
-          command: selectEuCmd,
-        })
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
-      expect(readFileSync(catalogPath, 'utf8')).toBe(bytesAtStaleRev4);
+      expect(
+        (
+          db
+            .prepare(
+              `SELECT connection_json FROM supply_connector_bindings WHERE revision_id = ? AND entry_id = ?`
+            )
+            .get(headRev3, entryId) as { readonly connection_json: string }
+        ).connection_json
+      ).toBe(origConnJsonRev3.replace('"EU"', '"US"'));
 
       // Restore genuine rev 3 -> replay succeeds again.
-      writeFileSync(catalogPath, catalogRev3);
+      db.prepare(
+        `UPDATE supply_connector_bindings SET connection_json = ? WHERE revision_id = ? AND entry_id = ?`
+      ).run(origConnJsonRev3, headRev3, entryId);
       expect(
         await findConnectorSelectReplayOffMain(fixture.dataRoot, {
           caller: callerA,
@@ -2424,7 +2542,29 @@ describe('Supply storage and composition contract', () => {
         })
       ).toEqual({ value: { revision: 3 } });
 
-      // Rev 4: stage v2 of the same connector, then Rev 5: source-only switch (same region EU, binding rev stays 2).
+      // Another administrator stages an unrelated connector advancing revision to 4: replay stays valid without rewriting.
+      const unrelated1 = await stageConnectorOffMain(fixture.dataRoot, {
+        caller: callerB,
+        sender: senderB,
+        command: {
+          requestId: randomUUID(),
+          catalogScope,
+          entryId: `${label}-conn-other-1`,
+          expectedRevision: 3,
+          declaration: makeDeclaration(`${label} other 1`),
+        },
+      });
+      expect(unrelated1.value.revision).toBe(4);
+      expect(
+        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
+          caller: callerA,
+          sender: senderA,
+          command: selectEuCmd,
+        })
+      ).toEqual({ value: { revision: 3 } });
+      expect(await readCatalogRevision()).toBe(4);
+
+      // Rev 5: stage v2 of the same connector, then Rev 6: source-only switch (same region EU).
       const stagedV2 = await stageConnectorOffMain(fixture.dataRoot, {
         caller: callerA,
         sender: senderA,
@@ -2432,18 +2572,17 @@ describe('Supply storage and composition contract', () => {
           requestId: randomUUID(),
           catalogScope,
           entryId,
-          expectedRevision: 3,
+          expectedRevision: 4,
           declaration: makeDeclaration(`${label} v2`),
         },
       });
-      expect(stagedV2.value.revision).toBe(4);
-      const catalogRev4 = readFileSync(catalogPath, 'utf8');
+      expect(stagedV2.value.revision).toBe(5);
 
       const selectV2Cmd = {
         requestId: randomUUID(),
         catalogScope,
         entryId,
-        expectedRevision: 4,
+        expectedRevision: 5,
         versionDigest: stagedV2.value.versionDigest,
         connection: makeConnection('EU'),
       };
@@ -2454,42 +2593,21 @@ describe('Supply storage and composition contract', () => {
         command: selectV2Cmd,
         authorized: true,
       });
-      expect(selectedV2.value.revision).toBe(5);
-      const catalogRev5 = readFileSync(catalogPath, 'utf8');
+      expect(selectedV2.value.revision).toBe(6);
 
-      // Stale rev 4 + unrelated edit back to rev 5 must refuse replay of source-only v2 switch.
-      writeFileSync(catalogPath, catalogRev4);
-      const unrelated3 = await stageConnectorOffMain(fixture.dataRoot, {
-        caller: callerB,
-        sender: senderB,
-        command: {
-          requestId: randomUUID(),
-          catalogScope,
-          entryId: `${label}-conn-other-3`,
-          expectedRevision: 4,
-          declaration: makeDeclaration(`${label} other 3`),
-        },
+      // Missing head on rev 6 refuses replay of source-only v2 switch, then restoring preserves replay.
+      await withoutSupplyHead(db, catalogScope.kind, ownerId, async () => {
+        await expect(
+          findConnectorSelectReplayOffMain(fixture.dataRoot, {
+            caller: callerA,
+            sender: senderA,
+            command: selectV2Cmd,
+          })
+        ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
       });
-      expect(unrelated3.value.revision).toBe(5);
-      await expect(
-        findConnectorSelectReplayOffMain(fixture.dataRoot, {
-          caller: callerA,
-          sender: senderA,
-          command: selectV2Cmd,
-        })
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-      // Restore genuine rev 5 -> genuine later connection change (rev 6), disable (rev 7), and remove (rev 8)
-      // all preserve replay of earlier selectEuCmd and selectV2Cmd.
-      writeFileSync(catalogPath, catalogRev5);
-      expect(
-        await findConnectorSelectReplayOffMain(fixture.dataRoot, {
-          caller: callerA,
-          sender: senderA,
-          command: selectEuCmd,
-        })
-      ).toEqual({ value: { revision: 3 } });
-
+      // Genuine later connection change (rev 7), disable (rev 8), and removal (rev 9) all preserve
+      // replay of earlier selectEuCmd, selectV2Cmd, and disableCmd without rewriting SQLite.
       const selectSea = await selectConnectorOffMain(fixture.dataRoot, {
         reviewPolicy: readSupplyPolicy,
         caller: callerA,
@@ -2498,14 +2616,13 @@ describe('Supply storage and composition contract', () => {
           requestId: randomUUID(),
           catalogScope,
           entryId,
-          expectedRevision: 5,
+          expectedRevision: 6,
           versionDigest: stagedV2.value.versionDigest,
           connection: makeConnection('SEA'),
         },
         authorized: true,
       });
-      expect(selectSea.value.revision).toBe(6);
-      const catalogRev6 = readFileSync(catalogPath, 'utf8');
+      expect(selectSea.value.revision).toBe(7);
       expect(
         await findConnectorSelectReplayOffMain(fixture.dataRoot, {
           caller: callerA,
@@ -2519,13 +2636,13 @@ describe('Supply storage and composition contract', () => {
           sender: senderA,
           command: selectV2Cmd,
         })
-      ).toEqual({ value: { revision: 5 } });
+      ).toEqual({ value: { revision: 6 } });
 
       const disableCmd = {
         requestId: randomUUID(),
         catalogScope,
         entryId,
-        expectedRevision: 6,
+        expectedRevision: 7,
       };
       const disabled = await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
         kind: 'disable',
@@ -2533,23 +2650,13 @@ describe('Supply storage and composition contract', () => {
         sender: senderA,
         command: disableCmd,
       });
-      expect(disabled.value.revision).toBe(7);
-      const catalogRev7 = readFileSync(catalogPath, 'utf8');
+      expect(disabled.value.revision).toBe(8);
 
-      // Stale rev 6 (still enabled) + unrelated edit to rev 7 must refuse replay of disableCmd.
-      writeFileSync(catalogPath, catalogRev6);
-      const unrelated4 = await stageConnectorOffMain(fixture.dataRoot, {
-        caller: callerB,
-        sender: senderB,
-        command: {
-          requestId: randomUUID(),
-          catalogScope,
-          entryId: `${label}-conn-other-4`,
-          expectedRevision: 6,
-          declaration: makeDeclaration(`${label} other 4`),
-        },
-      });
-      expect(unrelated4.value.revision).toBe(7);
+      // Tampering enabled flag in SQLite refuses disableCmd replay without rewriting SQLite.
+      const headRev8 = currentHeadId();
+      db.prepare(
+        `UPDATE supply_connector_bindings SET enabled = 1 WHERE revision_id = ? AND entry_id = ?`
+      ).run(headRev8, entryId);
       await expect(
         disableOrRemoveConnectorOffMain(fixture.dataRoot, {
           kind: 'disable',
@@ -2559,8 +2666,10 @@ describe('Supply storage and composition contract', () => {
         })
       ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-      // Restore genuine rev 7 -> both earlier select and disable replay cleanly.
-      writeFileSync(catalogPath, catalogRev7);
+      // Restore genuine rev 8 -> both earlier select and disable replay cleanly.
+      db.prepare(
+        `UPDATE supply_connector_bindings SET enabled = 0 WHERE revision_id = ? AND entry_id = ?`
+      ).run(headRev8, entryId);
       expect(
         await findConnectorSelectReplayOffMain(fixture.dataRoot, {
           caller: callerA,
@@ -2575,9 +2684,9 @@ describe('Supply storage and composition contract', () => {
           sender: senderA,
           command: disableCmd,
         })
-      ).toMatchObject({ replayed: true, value: { revision: 7 } });
+      ).toMatchObject({ replayed: true, value: { revision: 8 } });
 
-      // Genuine later removal (rev 8) also preserves replay of selectEuCmd and disableCmd.
+      // Genuine later removal (rev 9) also preserves replay of selectEuCmd and disableCmd.
       const removed = await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
         kind: 'remove',
         caller: callerA,
@@ -2586,10 +2695,10 @@ describe('Supply storage and composition contract', () => {
           requestId: randomUUID(),
           catalogScope,
           entryId,
-          expectedRevision: 7,
+          expectedRevision: 8,
         },
       });
-      expect(removed.value.revision).toBe(8);
+      expect(removed.value.revision).toBe(9);
       expect(
         await findConnectorSelectReplayOffMain(fixture.dataRoot, {
           caller: callerA,
@@ -2604,7 +2713,11 @@ describe('Supply storage and composition contract', () => {
           sender: senderA,
           command: disableCmd,
         })
-      ).toMatchObject({ replayed: true, value: { revision: 7 } });
+      ).toMatchObject({ replayed: true, value: { revision: 8 } });
+      expect(await readCatalogRevision()).toBe(9);
+      expect(
+        existsSync(resourceCatalog.resourceCatalogDocumentPath(fixture.dataRoot, catalogScope))
+      ).toBe(false);
     }
   });
 });
