@@ -33,7 +33,6 @@ import type {
   KnowledgeValidationError,
   OkfDocument,
 } from '../knowledge/okf.js';
-import type { SubscriptionAccountStep } from '../llm/provider-subscription-account-steps.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
@@ -663,11 +662,6 @@ export type FileWorkerRequest =
       readonly workspaceId: string;
     }
   | { readonly id: number; readonly kind: 'vault'; readonly step: VaultStep }
-  | {
-      readonly id: number;
-      readonly kind: 'subscription-account';
-      readonly step: SubscriptionAccountStep;
-    }
   | {
       readonly id: number;
       readonly kind: 'match-history-items';

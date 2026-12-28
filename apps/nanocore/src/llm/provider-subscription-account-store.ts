@@ -1,40 +1,43 @@
 import { type SubscriptionProviderId, SubscriptionProviderIdSchema } from '@openkit/config-schema';
+import type { ActorRef } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { fileWorkerSubscriptionAccount } from '../storage/file-worker-client.js';
 import {
+  type CodexSubscriptionSettings,
   type ProviderSubscriptionAccountPair,
-  type ProviderSubscriptionAccountRecord,
   ProviderSubscriptionAccountRecordError,
+  type ProviderSubscriptionAccountStatus,
 } from './provider-subscription-account-record.js';
 import {
-  changesSubscriptionAccounts,
-  type SubscriptionAccountAnswer,
-  type SubscriptionAccountStep,
-} from './provider-subscription-account-steps.js';
-
-type Use = SubscriptionAccountStep extends infer Step
-  ? Step extends unknown
-    ? Omit<Step, 'dataRoot'>
-    : never
-  : never;
+  createSubscriptionAccountOffMain,
+  deleteSubscriptionAccountOffMain,
+  readAllSubscriptionAccountsOffMain,
+  readSubscriptionAccountOffMain,
+  type SubscriptionAccountBindingView,
+  type SubscriptionAccountRuntimeRecord,
+  subscriptionAccountSlotsOffMain,
+  updateSubscriptionStandingOffMain,
+  upsertSubscriptionObservationOffMain,
+} from './provider-subscription-sql.js';
 
 const keyOf = ({ subscriptionProviderId, accountSlotId }: ProviderSubscriptionAccountPair) =>
   `${subscriptionProviderId}/${accountSlotId}`;
 
-/** The records of the subscription accounts. The file worker holds the files. */
+/**
+ * Subscription account store backed by C SQLite (`provider_subscription_accounts` operational
+ * observations and `subscription/<pair>` standing revisions) through the serialized Storage Worker.
+ */
 export class SubscriptionAccountStore {
   readonly #dataRoot: string;
-  /** What Core last read or wrote of each account. Null stands for a record that cannot be read. */
-  readonly #known = new Map<string, ProviderSubscriptionAccountRecord | null>();
-  /** Providers of which Core knows every account. */
+  /** Latest read or committed runtime projection per pair. Null marks an unreadable account. */
+  readonly #known = new Map<string, SubscriptionAccountRuntimeRecord | null>();
+  /** Providers whose slot set has been read into `#known`. */
   readonly #listed = new Set<SubscriptionProviderId>();
 
   constructor(dataRoot: string) {
     this.#dataRoot = dataRoot;
   }
 
-  /** Reads every account once, so that `known` can answer. One damaged account hides no other. */
+  /** Reads every account once so synchronous readiness checks can answer off Main. */
   async load(): Promise<void> {
     for (const subscriptionProviderId of SubscriptionProviderIdSchema.options) {
       try {
@@ -48,12 +51,12 @@ export class SubscriptionAccountStore {
   }
 
   /**
-   * The record as Core last saw it, for answers that cannot wait. It permits nothing: each use of an
-   * account reads the record again.
+   * The account as Core last saw it, for synchronous readiness checks. It permits nothing: each use
+   * of an account reads C SQLite again.
    *
    * @throws ProviderSubscriptionAccountRecordError when Core has not read the account.
    */
-  known(pair: ProviderSubscriptionAccountPair): ProviderSubscriptionAccountRecord | null {
+  known(pair: ProviderSubscriptionAccountPair): SubscriptionAccountRuntimeRecord | null {
     const record = this.#known.get(keyOf(pair));
     if (record) return record;
     if (record === null || !this.#listed.has(pair.subscriptionProviderId))
@@ -61,60 +64,154 @@ export class SubscriptionAccountStore {
     return null;
   }
 
-  async slots(providerId: SubscriptionProviderId): Promise<readonly string[]> {
-    return (await this.#run({ kind: 'slots', providerId })).slots!;
+  /** Updates the in-memory readiness projection after an atomic Vault+observation C commit. */
+  noteKnown(
+    record: SubscriptionAccountRuntimeRecord | null,
+    pair?: ProviderSubscriptionAccountPair
+  ): void {
+    const key = keyOf(record ?? pair!);
+    if (record) this.#known.set(key, record);
+    else this.#known.delete(key);
   }
 
-  /** Reads one record, or null when there is no such account. */
+  async slots(providerId: SubscriptionProviderId): Promise<readonly string[]> {
+    return subscriptionAccountSlotsOffMain(this.#dataRoot, providerId);
+  }
+
+  /** Reads one combined runtime record from C SQLite, or null when absent. */
   async read(
     pair: ProviderSubscriptionAccountPair
-  ): Promise<ProviderSubscriptionAccountRecord | null> {
+  ): Promise<SubscriptionAccountRuntimeRecord | null> {
     try {
-      const [record] = (await this.#run({ kind: 'read', pair })).records!;
-      if (record) this.#known.set(keyOf(pair), record);
+      const view = await readSubscriptionAccountOffMain(this.#dataRoot, pair);
+      if (view?.vaultConflict) this.#known.set(keyOf(pair), null);
+      else if (view) this.#known.set(keyOf(pair), view.record);
       else this.#known.delete(keyOf(pair));
-      return record ?? null;
+      return view?.record ?? null;
     } catch (error) {
       this.#known.set(keyOf(pair), null);
       throw error;
     }
   }
 
-  /** Reads all records of a provider, or fails when one of them cannot be read. */
+  /** Reads all combined runtime records for one provider, failing closed if any row is corrupt. */
   async readAll(
     providerId: SubscriptionProviderId
-  ): Promise<readonly ProviderSubscriptionAccountRecord[]> {
-    return (await this.#run({ kind: 'read-all', providerId })).records!;
+  ): Promise<readonly SubscriptionAccountRuntimeRecord[]> {
+    const views = await this.readAllWithBindings(providerId);
+    return views.map((view) => view.record);
   }
 
-  async write(record: ProviderSubscriptionAccountRecord, create: boolean): Promise<void> {
-    await this.#change(record, { kind: 'write', record, create });
-    this.#known.set(keyOf(record), record);
+  /** Reads all combined records together with their active `vault_references` pair binding. */
+  async readAllWithBindings(
+    providerId: SubscriptionProviderId
+  ): Promise<readonly SubscriptionAccountBindingView[]> {
+    const views = await readAllSubscriptionAccountsOffMain(this.#dataRoot, providerId);
+    for (const view of views) {
+      this.#known.set(keyOf(view.record), view.vaultConflict ? null : view.record);
+    }
+    this.#listed.add(providerId);
+    return views;
   }
 
-  async remove(pair: ProviderSubscriptionAccountPair): Promise<void> {
-    await this.#change(pair, { kind: 'remove', pair });
-    this.#known.delete(keyOf(pair));
-  }
-
-  /** After a change that did not come to its end, Core reads the account again before it answers. */
-  async #change(pair: ProviderSubscriptionAccountPair, use: Use): Promise<void> {
+  async create(input: {
+    readonly pair: ProviderSubscriptionAccountPair;
+    readonly nowIso: string;
+    readonly displayName?: string | undefined;
+    readonly actor?: ActorRef | undefined;
+  }): Promise<SubscriptionAccountRuntimeRecord> {
     try {
-      await this.#run(use);
+      const created = await createSubscriptionAccountOffMain(this.#dataRoot, {
+        subscriptionProviderId: input.pair.subscriptionProviderId,
+        accountSlotId: input.pair.accountSlotId,
+        nowIso: input.nowIso,
+        ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      });
+      this.#known.set(keyOf(input.pair), created);
+      return created;
     } catch (error) {
-      await this.read(pair).catch(() => undefined);
+      await this.read(input.pair).catch(() => undefined);
       throw error;
     }
   }
 
-  async #run(use: Use): Promise<SubscriptionAccountAnswer> {
-    const step = { ...use, dataRoot: this.#dataRoot } as SubscriptionAccountStep;
-    const run = () => fileWorkerSubscriptionAccount(step);
-    // A copy of the whole deployment holds a change with all that belongs to it, or nothing of it.
-    const answer = changesSubscriptionAccounts(step)
-      ? await getCoreStorageClient(this.#dataRoot).asFileWriter(run)
-      : await run();
-    if (answer.failed) throw new ProviderSubscriptionAccountRecordError();
-    return answer;
+  async updateStanding(input: {
+    readonly pair: ProviderSubscriptionAccountPair;
+    readonly nowIso: string;
+    readonly displayName?: string | undefined;
+    readonly codexSettings?: CodexSubscriptionSettings | undefined;
+    readonly actor?: ActorRef | undefined;
+    readonly reason: string;
+  }): Promise<SubscriptionAccountRuntimeRecord> {
+    try {
+      const updated = await updateSubscriptionStandingOffMain(this.#dataRoot, {
+        subscriptionProviderId: input.pair.subscriptionProviderId,
+        accountSlotId: input.pair.accountSlotId,
+        nowIso: input.nowIso,
+        ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
+        ...(input.codexSettings?.codexAutoUseWeeklyReset !== undefined
+          ? { codexAutoUseWeeklyReset: input.codexSettings.codexAutoUseWeeklyReset }
+          : {}),
+        ...(input.codexSettings?.codexAutoUseExpiringReset !== undefined
+          ? { codexAutoUseExpiringReset: input.codexSettings.codexAutoUseExpiringReset }
+          : {}),
+        ...(input.codexSettings?.codexUseCredits !== undefined
+          ? { codexUseCredits: input.codexSettings.codexUseCredits }
+          : {}),
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+        reason: input.reason,
+      });
+      this.#known.set(keyOf(input.pair), updated);
+      return updated;
+    } catch (error) {
+      await this.read(input.pair).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async upsertObservation(input: {
+    readonly pair: ProviderSubscriptionAccountPair;
+    readonly nowIso: string;
+    readonly status: ProviderSubscriptionAccountStatus;
+    readonly accountLabel?: string | null | undefined;
+    readonly planLabel?: string | null | undefined;
+    readonly message?: string | null | undefined;
+  }): Promise<SubscriptionAccountRuntimeRecord> {
+    try {
+      const updated = await upsertSubscriptionObservationOffMain(this.#dataRoot, {
+        subscriptionProviderId: input.pair.subscriptionProviderId,
+        accountSlotId: input.pair.accountSlotId,
+        nowIso: input.nowIso,
+        status: input.status,
+        accountLabel: input.accountLabel ?? null,
+        planLabel: input.planLabel ?? null,
+        message: input.message ?? null,
+      });
+      this.#known.set(keyOf(input.pair), updated);
+      return updated;
+    } catch (error) {
+      await this.read(input.pair).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async remove(input: {
+    readonly pair: ProviderSubscriptionAccountPair;
+    readonly nowIso: string;
+    readonly actor?: ActorRef | undefined;
+  }): Promise<void> {
+    try {
+      await deleteSubscriptionAccountOffMain(this.#dataRoot, {
+        subscriptionProviderId: input.pair.subscriptionProviderId,
+        accountSlotId: input.pair.accountSlotId,
+        nowIso: input.nowIso,
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      });
+      this.#known.delete(keyOf(input.pair));
+    } catch (error) {
+      await this.read(input.pair).catch(() => undefined);
+      throw error;
+    }
   }
 }

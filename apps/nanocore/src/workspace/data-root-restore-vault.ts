@@ -3,7 +3,10 @@ import {
   ProviderSubscriptionAccountSlotIdSchema,
   SubscriptionProviderIdSchema,
 } from '@openkit/config-schema';
-import { readProviderSubscriptionAccountRecordFromDisk } from '../llm/provider-subscription-account-record.js';
+import {
+  listSubscriptionAccountObservationsInTx,
+  reconcileRestoredSubscriptionObservationsInTx,
+} from '../llm/provider-subscription-sql.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import { transferServerVaultReceipt } from '../storage/core-write-operation-table.js';
 import {
@@ -158,21 +161,52 @@ export function wholeVaultRestore(input: {
             keepRestoreHistory(copy, current);
             carryVaultKeyCheck(copy, current);
           }
+          const copySql = {
+            get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+              copy.get<T>(sql, ...params),
+            all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+              copy.all<T>(sql, ...params),
+            run: (sql: string, ...params: unknown[]) => ({
+              changes: copy.run(sql, ...params).changes,
+            }),
+          };
+          const backupObservationPairs = new Set<string>(
+            listSubscriptionAccountObservationsInTx(copySql).map(
+              (row) => `${row.subscriptionProviderId}\0${row.accountSlotId}`
+            )
+          );
+          const backupActiveRefsByPair = new Map<string, string[]>();
+          for (const row of copy.all<{
+            readonly reference_id: string;
+            readonly subscription_provider_id: string | null;
+            readonly subscription_account_slot_id: string | null;
+          }>(
+            `SELECT reference_id, subscription_provider_id, subscription_account_slot_id
+             FROM vault_references
+             WHERE secret_kind = 'provider-subscription-oauth'
+               AND status <> 'revoked'
+               AND subscription_provider_id IS NOT NULL
+               AND subscription_account_slot_id IS NOT NULL
+             ORDER BY reference_id ASC`
+          )) {
+            const key = `${row.subscription_provider_id}\0${row.subscription_account_slot_id}`;
+            const list = backupActiveRefsByPair.get(key) ?? [];
+            list.push(row.reference_id);
+            backupActiveRefsByPair.set(key, list);
+          }
           merge(copy, current, (item) => {
             if (item.secret_kind !== 'provider-subscription-oauth') return false;
-            const pair = {
-              subscriptionProviderId: SubscriptionProviderIdSchema.parse(
-                item.subscription_provider_id
-              ),
-              accountSlotId: ProviderSubscriptionAccountSlotIdSchema.parse(
-                item.subscription_account_slot_id
-              ),
-            };
-            return (
-              readProviderSubscriptionAccountRecordFromDisk(stagingRoot, pair)?.vaultReferenceId !==
-              item.reference_id
+            const provider = SubscriptionProviderIdSchema.safeParse(item.subscription_provider_id);
+            const slot = ProviderSubscriptionAccountSlotIdSchema.safeParse(
+              item.subscription_account_slot_id
             );
+            if (!provider.success || !slot.success) return true;
+            const key = `${provider.data}\0${slot.data}`;
+            if (!backupObservationPairs.has(key)) return true;
+            const backupRefs = backupActiveRefsByPair.get(key) ?? [];
+            return backupRefs.length !== 1 || backupRefs[0] !== item.reference_id;
           });
+          reconcileRestoredSubscriptionObservationsInTx(copySql, now);
           const userIds = new Set(
             copy.all<{ id: string }>('SELECT id FROM users ORDER BY id').map(({ id }) => id)
           );

@@ -39,11 +39,6 @@ import type {
   NotebookIdentity,
 } from '../knowledge/notebook-origins.js';
 import type { ParseScopeKnowledgeSchemaResult } from '../knowledge/okf.js';
-import {
-  changesSubscriptionAccounts,
-  type SubscriptionAccountAnswer,
-  type SubscriptionAccountStep,
-} from '../llm/provider-subscription-account-steps.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
@@ -225,14 +220,12 @@ type FileWorkerCallRequest =
       readonly workspaceId: string;
     }
   | { readonly kind: 'vault'; readonly step: VaultStep }
-  | { readonly kind: 'subscription-account'; readonly step: SubscriptionAccountStep }
   | Omit<Extract<FileWorkerRequest, { kind: 'match-history-items' }>, 'id'>;
 
 function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
   if (request.kind === 'user-kb-config') return request.ensure;
   if (request.kind === 'exec-notebook-git') return request.mutating;
   if (request.kind === 'measure-derived-tree') return request.ensure;
-  if (request.kind === 'subscription-account') return changesSubscriptionAccounts(request.step);
   return (
     request.kind === 'write-atomic' ||
     request.kind === 'write-content-verified' ||
@@ -1610,13 +1603,6 @@ export function fileWorkerInspectWorkspaceBackupPosture(
   signal?: AbortSignal
 ): Promise<WorkspaceBackupPostureSummary> {
   return sharedFileWorker.call({ kind: 'inspect-workspace-backup-posture', ...input }, signal);
-}
-
-/** Runs one step on the files of the subscription accounts. */
-export function fileWorkerSubscriptionAccount(
-  step: SubscriptionAccountStep
-): Promise<SubscriptionAccountAnswer> {
-  return sharedFileWorker.call({ kind: 'subscription-account', step });
 }
 
 /** Reads, verifies, matches, and projects file-backed history Items off the main loop. */
