@@ -8,6 +8,7 @@ import { Server as TlsServer } from 'node:tls';
 import { type ServerType, serve } from '@hono/node-server';
 import { isLoopbackHost } from '../auth/loopback-host.js';
 import type { CoreApp } from '../composition/core-module.js';
+import type { ListenerTlsRenewalOutcome } from '../config/config-spine-contract.js';
 import type { CoreMode } from '../config/mode.js';
 import { type OpenKitConfig, resolveBindHost, resolveBindPort } from '../config/openkit-config.js';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from '../http-server-options.js';
@@ -32,12 +33,6 @@ export interface CoreListenerEndpointSnapshot {
 export interface CoreListenerSnapshot {
   readonly app: CoreListenerEndpointSnapshot;
   readonly nanoHost: CoreListenerEndpointSnapshot | null;
-}
-
-/** Listener-only same-path TLS renewal outcome (S2 §4.6 / `runtime.tls-renew`). */
-export interface ListenerTlsRenewalOutcome {
-  readonly status: 'unchanged' | 'renewed' | 'restart_required';
-  readonly certificateNotAfter: string | null;
 }
 
 /** The two listeners of Core: one for people and tools, one for NanoHosts. */
