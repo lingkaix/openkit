@@ -199,6 +199,8 @@ export class CoreStorageClient {
   private shutdownInFlight: Promise<void> | undefined;
   private nextId = 1;
   private closed = false;
+  /** True while disk proof is running or the last proof left the root unproved. */
+  private atRestProofPending = false;
   private readonly holds = new Map<string, Promise<void>>();
   /** Workspaces that the worker keeps closed; a new worker learns them before any other call. */
   private readonly frozen = new Set<string>();
@@ -415,10 +417,7 @@ export class CoreStorageClient {
           }
         }
         await take('hold');
-        if (
-          !options.tolerateCorruptCold &&
-          !(await workspaceDatabasesAreAtRest(this.dataRoot, workspaceId))
-        ) {
+        if (!(await workspaceDatabasesAreAtRest(this.dataRoot, workspaceId))) {
           throw atRestUnproved();
         }
         const freeze: WorkspaceFreeze = Object.freeze({ workspaceId });
@@ -557,6 +556,7 @@ export class CoreStorageClient {
    */
   async shutdown(options: CoreStorageShutdownOptions = {}): Promise<void> {
     this.closed = true;
+    this.atRestProofPending = true;
     // A second shutdown during a pending terminate must see the same occupancy, not an idle root.
     if (this.shutdownInFlight) return this.shutdownInFlight;
     this.shutdownInFlight = this.runShutdown(options).finally(() => {
@@ -570,9 +570,14 @@ export class CoreStorageClient {
     if (slots.length === 0) {
       // A missing worker handle is not settlement while occupancy remains.
       if (this.keepsRoot()) {
+        this.atRestProofPending = false;
         throw new ControlStoreWorkerError('unavailable', 'unknown');
       }
-      await this.proveRootAtRest();
+      try {
+        await this.proveRootAtRest();
+      } finally {
+        this.releaseClosedClientIfIdle();
+      }
       return;
     }
 
@@ -610,17 +615,26 @@ export class CoreStorageClient {
       this.settleWorkerPending(slot.pending, { confirmedExit });
       if (confirmedExit) this.observeWorkerExit(slot);
     }
-    this.releaseClosedClientIfIdle();
     if (this.keepsRoot()) {
+      this.atRestProofPending = false;
       throw shutdownError ?? new ControlStoreWorkerError('unavailable', 'unknown');
     }
     // Confirmed exit ends occupancy. Clean close is proved only from the databases on disk.
-    await this.proveRootAtRest();
+    try {
+      await this.proveRootAtRest();
+    } finally {
+      this.releaseClosedClientIfIdle();
+    }
   }
 
   /** Verify-only: a sidecar or an inspection error leaves the root unproved. */
   private async proveRootAtRest(): Promise<void> {
-    if (!(await canonicalDatabasesAreAtRest(this.dataRoot))) throw atRestUnproved();
+    this.atRestProofPending = true;
+    try {
+      if (!(await canonicalDatabasesAreAtRest(this.dataRoot))) throw atRestUnproved();
+    } finally {
+      this.atRestProofPending = false;
+    }
   }
 
   private async proveDatabaseAtRest(dbKey: string): Promise<void> {
@@ -824,7 +838,7 @@ export class CoreStorageClient {
     deadline: AbsoluteMonotonicDeadline,
     allowWhileClosed = false
   ): void {
-    if ((!allowWhileClosed && this.closed) || signal?.aborted) {
+    if ((!allowWhileClosed && this.closed) || this.atRestProofPending || signal?.aborted) {
       throw new ControlStoreWorkerError('unavailable', 'not-committed');
     }
     if (!hasRemainingTime(deadline)) {
@@ -1093,9 +1107,13 @@ export class CoreStorageClient {
 
   /** After confirmed exit, a closed client must not block ordinary reuse of a healthy root. */
   private releaseClosedClientIfIdle(): void {
-    if (!this.closed || this.keepsRoot()) return;
+    if (!this.closed || this.keepsRoot() || this.atRestProofPending) return;
     const key = resolve(this.dataRoot);
     if (clientsByRoot.get(key) === this) clientsByRoot.delete(key);
+  }
+
+  keepsUnprovedRoot(): boolean {
+    return this.atRestProofPending;
   }
 }
 
@@ -1137,7 +1155,7 @@ const clientsByRoot = new Map<string, CoreStorageClient>();
 export function getCoreStorageClient(dataRoot: string): CoreStorageClient {
   const key = resolve(dataRoot);
   let client = clientsByRoot.get(key);
-  if (client?.isClosed() && !client.keepsRoot()) {
+  if (client?.isClosed() && !client.keepsRoot() && !client.keepsUnprovedRoot()) {
     clientsByRoot.delete(key);
     client = undefined;
   }
@@ -1158,13 +1176,15 @@ export async function shutdownCoreStorageClient(
 ): Promise<void> {
   const key = resolve(dataRoot);
   const client = clientsByRoot.get(key);
-  if (!client) return;
+  if (!client) {
+    if (!(await canonicalDatabasesAreAtRest(key))) throw atRestUnproved();
+    return;
+  }
   try {
     await client.shutdown(options);
   } finally {
-    // Keep the client while occupancy remains or a worker has not confirmed exit.
-    // A failed close after a confirmed stop must not leave a closed client in the way.
-    if (clientsByRoot.get(key) === client && !client.keepsRoot()) {
+    // Keep the client while occupancy remains, proof is running, or the root is unproved.
+    if (clientsByRoot.get(key) === client && !client.keepsRoot() && !client.keepsUnprovedRoot()) {
       clientsByRoot.delete(key);
     }
   }

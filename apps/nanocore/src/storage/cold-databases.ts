@@ -1,5 +1,5 @@
 import { lstat, readdir } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   coreDbPath,
   lightAppDbPath,
@@ -144,12 +144,7 @@ async function listGenerations(root: string, workspaceId: string): Promise<numbe
   const names = new Set(await readdir(directory).catch(whenMissing([])));
   return [...names]
     .map((name) => Number(/\.gen_(\d+)\./.exec(name)?.[1]))
-    .filter(
-      (generation, index, all) =>
-        generation >= 1 &&
-        all.indexOf(generation) === index &&
-        names.has(basename(workspaceGenerationPath(root, workspaceId, generation)))
-    );
+    .filter((generation, index, all) => generation >= 1 && all.indexOf(generation) === index);
 }
 
 async function isUnclean(path: string): Promise<boolean> {

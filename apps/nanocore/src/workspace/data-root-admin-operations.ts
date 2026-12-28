@@ -195,14 +195,12 @@ export function createDataRootAdminOperationImplementations(
       };
       let sealed: VerifiedDataRootBackup;
       try {
-        // Most of the copy is made while people work, so that the databases stay closed only shortly.
-        const earlier = await fileWorkerCaptureDataRoot({
-          ...places,
-          earlier: null,
-          isHeld: false,
-        });
         sealed = await withDataRootStorageHold(dataRoot, async () => {
-          const captured = await fileWorkerCaptureDataRoot({ ...places, earlier, isHeld: true });
+          const captured = await fileWorkerCaptureDataRoot({
+            ...places,
+            earlier: null,
+            isHeld: true,
+          });
           return fileWorkerSealDataRootBackup({ backupRoot, backupId, startedAt, captured });
         });
       } catch (error) {

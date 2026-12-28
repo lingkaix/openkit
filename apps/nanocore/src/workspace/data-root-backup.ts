@@ -21,6 +21,7 @@ import {
 } from '@openkit/storage';
 import type Database from 'better-sqlite3';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
+import { canonicalDatabasesAreAtRest } from '../storage/cold-databases.js';
 import {
   inspectServerOwnerFile,
   openSupportedScopeReadOnlySqlite,
@@ -105,6 +106,12 @@ export async function sealDataRootBackup({
     .map(([path, { bytes, digest }]) => ({ bytes, digest, path }))
     .sort((left, right) => compareCodeUnits(left.path, right.path));
   try {
+    if (!(await canonicalDatabasesAreAtRest(backupRoot))) {
+      throw new WorkerTaskError(
+        'recovery_required',
+        'databases not proved closed at rest; the next start recovers them'
+      );
+    }
     await assertDatabasesAdmitted(backupRoot, contentInventory, 'seal');
   } catch (cause) {
     if (cause instanceof MissingRecordedServerOwnerError) {
