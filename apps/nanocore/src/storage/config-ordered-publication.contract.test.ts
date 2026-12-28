@@ -51,6 +51,7 @@ import {
 } from './core-write-operation-table.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { writeInstallationAuditIdInTx } from './installation-audit.js';
+import { pruneExpiredReceiptsInTx } from './receipt-pruning.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import {
   addUserDatabase,
@@ -900,6 +901,12 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       expect(Date.parse(realReceiptRow!.expires_at)).toBe(t0 + DEFAULT_IDEMPOTENCY_TTL_MS);
 
       vi.setSystemTime(t0 + 60_000);
+      const agedReq2 = randomUUID();
+      const derivedAgedR2Key = storageIdempotencyKey('config.apply.workspace', agedReq2, {
+        kind: 'config.apply',
+        scopeKind: 'workspace',
+        ownerId: agedH.workspaceId,
+      });
       const agedR2 = runAgedApply(
         makeAgedPayload({
           expectedRevisionId: agedR1.value.revision.revisionId,
@@ -909,7 +916,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
             channels: 'off',
           }),
           reason: 'Publish R2 with channels off',
-          requestId: randomUUID(),
+          requestId: agedReq2,
         })
       );
       expect(agedR2.replayed).toBe(false);
@@ -944,15 +951,28 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         'idempotency_key_conflict'
       );
 
-      // Actual owner pruning of that exact derived key on the SAME aged publication:
-      controlStoreFor(agedH.fixture.workspace).write((tx) => {
-        executeRunnerIdempotencyReceiptDelete(tx, expiryIso, [derivedAgedKey]);
-      });
+      // Actual owner pruning (eligibility selection + runner private delete) on the SAME aged publication:
+      // selects and deletes ONLY expired agedR1 while leaving still-live agedR2 (t0+60s+7d) intact.
+      const prunePass = controlStoreFor(agedH.fixture.workspace).write((tx) =>
+        pruneExpiredReceiptsInTx(tx, {
+          scope: 'workspace',
+          nowIso: expiryIso,
+          legalHold: false,
+          executePrivateDelete: (deleteNowIso, keys) =>
+            executeRunnerIdempotencyReceiptDelete(tx, deleteNowIso, keys).changes,
+        })
+      );
+      expect(prunePass.deletedKeys).toEqual([derivedAgedKey]);
       expect(
         agedH.fixture.workspace
           .prepare(`SELECT 1 FROM idempotency_requests WHERE request_key = ?`)
           .all(derivedAgedKey)
       ).toHaveLength(0);
+      expect(
+        agedH.fixture.workspace
+          .prepare(`SELECT 1 FROM idempotency_requests WHERE request_key = ?`)
+          .all(derivedAgedR2Key)
+      ).toHaveLength(1);
 
       const r1ReplayPruned = runAgedApply(agedR1Payload);
       expect(r1ReplayPruned.replayed).toBe(true);
@@ -1983,8 +2003,9 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         arrangeDb.close();
       }
     };
-    // Trigger fires ONLY when member 1 (gateway/default) ALREADY wrote its revision, head,
-    // permission_decisions, and audit_events inside the same SQLite transaction.
+    const boomReqId = randomUUID();
+    // Trigger fires ONLY when member 1 (gateway/default) ALREADY wrote its SAME-REQUEST revision,
+    // head, permission_decisions, and audit_events inside the same SQLite transaction.
     runRawCoreArrange((db) => {
       db.exec(`
         CREATE TRIGGER test_fail_member2_after_member1
@@ -1992,15 +2013,23 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         WHEN NEW.kind = 'agent'
           AND NEW.instance_id = 'agent_bundle_boom'
           AND EXISTS (
-            SELECT 1 FROM config_revisions
-            WHERE kind = 'gateway' AND instance_id = 'default'
+            SELECT 1
+            FROM config_revisions r
+            JOIN config_heads h
+              ON h.scope_kind = r.scope_kind
+             AND h.owner_id = r.owner_id
+             AND h.kind = r.kind
+             AND h.instance_id = r.instance_id
+             AND h.revision_id = r.revision_id
+            JOIN permission_decisions d
+              ON d.decision_id = r.decision_id
+            JOIN audit_events a
+              ON a.audit_event_id = r.audit_event_id
+            WHERE r.kind = 'gateway'
+              AND r.instance_id = 'default'
+              AND a.request_id = '${boomReqId}'
+              AND a.action = 'config.bundle-apply'
           )
-          AND EXISTS (
-            SELECT 1 FROM config_heads
-            WHERE kind = 'gateway' AND instance_id = 'default'
-          )
-          AND (SELECT COUNT(*) FROM permission_decisions) >= 2
-          AND (SELECT COUNT(*) FROM audit_events WHERE action = 'config.bundle-apply') >= 2
         BEGIN
           SELECT RAISE(ABORT, 'TEST_MEMBER2_FAULT_AFTER_MEMBER1_WRITTEN');
         END;
@@ -2029,7 +2058,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         text: sampleAgentText('agent_bundle_boom', 'Boom Agent'),
       },
     ]);
-    const boomReqId = randomUUID();
     const boomBundleInput = {
       scopeKind: 'server' as const,
       ownerId: 'server',
@@ -2100,6 +2128,8 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const originalClientWrite = storageClient.write.bind(storageClient);
     let committedBeforeLostReply: ConfigApplyTextResult | undefined;
     const writeSpy = vi.spyOn(storageClient, 'write').mockImplementationOnce(async (...args) => {
+      expect(args[1]).toBe(configStorageOperations.ops.applyTextCore);
+      expect((args[2] as { readonly requestId?: string }).requestId).toBe(lostAckReqId);
       const committed = await originalClientWrite(...args);
       expect(committed.replayed).toBe(false);
       committedBeforeLostReply = committed.value as ConfigApplyTextResult;
@@ -2114,6 +2144,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       commit: 'unknown',
     });
     expect(writeSpy).toHaveBeenCalledTimes(1);
+    writeSpy.mockRestore();
     expect(committedBeforeLostReply).toBeDefined();
     // Main runtimeConfig does NOT have agent_lost_ack yet (reply was lost before Main applied it).
     expect(
@@ -2466,8 +2497,24 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.workspaceId,
       1
     );
+    const derivedBundleKey = storageIdempotencyKey('config.bundle-apply.workspace', reqId, {
+      kind: 'config.bundle-apply',
+      scopeKind: 'workspace',
+      ownerId: h.workspaceId,
+    });
     const damageDb = new Database(wsDbPath, { fileMustExist: true });
+    let member2OriginalPublishedAt: string;
     try {
+      const member1Before = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[0]!.revisionId) as { readonly published_at: string } | undefined;
+      const member2Before = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[1]!.revisionId) as { readonly published_at: string } | undefined;
+      expect(member1Before?.published_at).toBeTruthy();
+      expect(member2Before?.published_at).toBe(member1Before?.published_at);
+      member2OriginalPublishedAt = member2Before!.published_at;
+
       const triggerRow = damageDb
         .prepare(
           `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
@@ -2475,13 +2522,29 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         .get() as { sql: string } | undefined;
       if (triggerRow) damageDb.exec(`DROP TRIGGER config_revisions_no_update`);
       try {
-        damageDb
+        const agedUpdate = damageDb
           .prepare(`UPDATE config_revisions SET published_at = ? WHERE revision_id = ?`)
           .run('2019-12-25T00:00:00.000Z', committed.results[0]!.revisionId);
+        expect(agedUpdate.changes).toBe(1);
       } finally {
         if (triggerRow) damageDb.exec(triggerRow.sql);
       }
-      damageDb.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(reqId);
+      const deletedReceipt = damageDb
+        .prepare(`DELETE FROM idempotency_requests WHERE request_key = ?`)
+        .run(derivedBundleKey);
+      expect(deletedReceipt.changes).toBe(1);
+
+      const member1After = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[0]!.revisionId) as { readonly published_at: string } | undefined;
+      const member2After = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[1]!.revisionId) as { readonly published_at: string } | undefined;
+      expect(member1After?.published_at).toBe('2019-12-25T00:00:00.000Z');
+      expect(member2After?.published_at).toBe(member2OriginalPublishedAt);
+      expect(
+        damageDb.prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`).all(reqId)
+      ).toHaveLength(0);
     } finally {
       damageDb.close();
     }
@@ -2559,8 +2622,24 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.workspaceId,
       1
     );
+    const derivedBundleKey = storageIdempotencyKey('config.bundle-apply.workspace', reqId, {
+      kind: 'config.bundle-apply',
+      scopeKind: 'workspace',
+      ownerId: h.workspaceId,
+    });
     const damageDb = new Database(wsDbPath, { fileMustExist: true });
+    let member2OriginalPublishedAt: string;
     try {
+      const member1Before = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[0]!.revisionId) as { readonly published_at: string } | undefined;
+      const member2Before = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[1]!.revisionId) as { readonly published_at: string } | undefined;
+      expect(member1Before?.published_at).toBeTruthy();
+      expect(member2Before?.published_at).toBe(member1Before?.published_at);
+      member2OriginalPublishedAt = member2Before!.published_at;
+
       const triggerRow = damageDb
         .prepare(
           `SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'config_revisions_no_update'`
@@ -2568,13 +2647,29 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         .get() as { sql: string } | undefined;
       if (triggerRow) damageDb.exec(`DROP TRIGGER config_revisions_no_update`);
       try {
-        damageDb
+        const agedUpdate = damageDb
           .prepare(`UPDATE config_revisions SET published_at = ? WHERE revision_id = ?`)
           .run('2019-12-25T00:00:00.000Z', committed.results[0]!.revisionId);
+        expect(agedUpdate.changes).toBe(1);
       } finally {
         if (triggerRow) damageDb.exec(triggerRow.sql);
       }
-      damageDb.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(reqId);
+      const deletedReceipt = damageDb
+        .prepare(`DELETE FROM idempotency_requests WHERE request_key = ?`)
+        .run(derivedBundleKey);
+      expect(deletedReceipt.changes).toBe(1);
+
+      const member1After = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[0]!.revisionId) as { readonly published_at: string } | undefined;
+      const member2After = damageDb
+        .prepare(`SELECT published_at FROM config_revisions WHERE revision_id = ?`)
+        .get(committed.results[1]!.revisionId) as { readonly published_at: string } | undefined;
+      expect(member1After?.published_at).toBe('2019-12-25T00:00:00.000Z');
+      expect(member2After?.published_at).toBe(member2OriginalPublishedAt);
+      expect(
+        damageDb.prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`).all(reqId)
+      ).toHaveLength(0);
     } finally {
       damageDb.close();
     }
