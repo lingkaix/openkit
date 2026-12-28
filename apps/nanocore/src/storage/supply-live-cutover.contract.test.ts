@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import {
@@ -12,7 +12,7 @@ import type {
   ConnectorDeclaration,
   ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
-import { type ActorRef, allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -82,6 +82,7 @@ import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { StorageOperationRefusalError } from './core-write-operation-table.js';
 import type { StorageCaller } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
@@ -398,7 +399,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         schemaPolicy: 'tracking',
         timeoutMs: 15_000,
       },
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     expect(serverBindingOn.value.revision).toBe(2);
 
@@ -417,7 +418,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         mcpId: 'shared-mcp',
         disabled: true,
       },
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     expect(masked.value.revision).toBe(5);
     const joinedAfterMask = await readToolServersOffMain(dataRoot, workspaceId, adminCaller);
@@ -471,7 +472,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           credentialBindings: [],
         },
       },
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     expect(wsMcpDisabledWithPerson.value.revision).toBe(7);
 
@@ -624,7 +625,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         connection: conn,
       },
       authorized: true,
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     const srvSql = sqlHandle(fixture.core);
     const rev1Head = readSupplyCatalogHeadStateInTx(srvSql, srvOwner);
@@ -679,7 +680,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         connection: conn,
       },
       authorized: true,
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     expect(reenabled.value.revision).toBe(5);
     const afterReenable = await readServerCatalogOffMain(dataRoot, adminCaller);
@@ -736,7 +737,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         mcpId: 'shared-masked',
         disabled: true,
       },
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     await createMcpOffMain(dataRoot, {
       caller: adminCaller,
@@ -807,7 +808,6 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     const v1Producer = imp1.value.version.producer;
 
     // Member submits candidate v2 (producer = agent, submitter = member).
-    const agentProducer: ActorRef = { kind: 'agent', id: 'worker-agent-1' };
     const sub1 = await submitSkillCandidateOffMain(dataRoot, {
       caller: memberCaller,
       sender: memberSender,
@@ -820,7 +820,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         summary: 'Propose v2',
       },
       tree: skillTree('skill-one', 'candidate v2'),
-      producer: { kind: 'agent', id: agentProducer.id },
+      producer: { kind: 'agent', id: 'worker-agent-1' },
       uploadedSourceId: null,
       evidenceRefs: ['ev:1', 'ev:2'],
     });
@@ -1372,7 +1372,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         digest: wsMcp.value.versionDigest,
         expectedCurrentDigest: wsMcp.value.versionDigest,
       },
-      reviewPolicy: () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
     });
     expect(selWsMcp.value.revision).toBe(wsMcp.value.revision + 1);
     assertNoCatalogJson(dataRoot, workspaceId);
@@ -1381,15 +1381,126 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
   it('keeps Supply writes atomic inside one SQLite transaction: rolled-back tx leaves no head or selection even if snapshot bytes exist on disk', async () => {
     const { fixture, adminCaller, adminSender } = setupFixture();
     const { dataRoot, workspaceId } = fixture;
+    const wsKey = supplyCatalogConfigKey({ kind: 'workspace', workspaceId });
 
-    // Force an SQLite error during idempotency_requests write inside the SAME tx as supply.catalog/default.
-    fixture.workspace.exec(
-      `CREATE TRIGGER fail_receipt_once BEFORE INSERT ON idempotency_requests
-       WHEN NEW.command_name = 'catalog.skill-import'
-       BEGIN SELECT RAISE(ABORT, 'simulated-tx-failure'); END`
-    );
-
+    // Arm an INSERT-only expression index in `onAfterAdmit` (AFTER Commit 1 durable admission
+    // commits, BEFORE Commit 2 runs). Unlike a trigger on protected `idempotency_requests` (which
+    // fails connection admission in `control-store.ts`), SQLite evaluates this index ONLY at the
+    // `INSERT INTO idempotency_requests` inside Commit 2 after disk staging and SQLite publication.
+    let admitHookCalls = 0;
     const failedReqId = randomUUID();
+    let caughtError: unknown;
+    try {
+      await importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: failedReqId,
+          expectedRevision: 0,
+          activate: true,
+          displayName: 'Atomic Skill',
+          id: 'atomic-skill',
+        },
+        tree: skillTree('atomic-skill', 'atomic body'),
+        onAfterAdmit: () => {
+          admitHookCalls += 1;
+          fixture.workspace.exec(
+            `CREATE INDEX refuse_receipt
+             ON idempotency_requests(json_extract(command_name, '$.name'))
+             WHERE command_name = 'catalog.skill-import'`
+          );
+        },
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    // Prove Commit 1 ran and Commit 2 reached receipt INSERT and failed with commit-unknown.
+    expect(admitHookCalls).toBe(1);
+    expect(caughtError).toBeInstanceOf(ControlStoreWorkerError);
+    expect(caughtError).toMatchObject({
+      code: 'commit-unknown',
+      commit: 'unknown',
+    });
+
+    // Separate earlier durable admission (Commit 1) persisted, while Commit 2 rolled back cleanly
+    // with the failed receipt INSERT: zero completion audit, zero receipt, zero supply.catalog rows.
+    const admissionRows = fixture.workspace
+      .prepare(
+        `SELECT action, outcome FROM audit_events
+         WHERE request_id = ? AND action = 'catalog.skill-import.admit'`
+      )
+      .all(failedReqId) as Array<{ readonly action: string; readonly outcome: string }>;
+    expect(admissionRows).toEqual([{ action: 'catalog.skill-import.admit', outcome: 'succeeded' }]);
+
+    const completionCount = (
+      fixture.workspace
+        .prepare(
+          `SELECT COUNT(*) AS count FROM audit_events
+           WHERE request_id = ? AND action = 'catalog.skill-import'`
+        )
+        .get(failedReqId) as { readonly count: number }
+    ).count;
+    expect(completionCount).toBe(0);
+
+    const receiptCount = (
+      fixture.workspace
+        .prepare(`SELECT COUNT(*) AS count FROM idempotency_requests WHERE request_id = ?`)
+        .get(failedReqId) as { readonly count: number }
+    ).count;
+    expect(receiptCount).toBe(0);
+
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(0);
+    for (const table of [
+      'config_heads',
+      'supply_versions',
+      'supply_entries',
+      'supply_revision_versions',
+      'supply_skill_inventory',
+      'supply_payload_state',
+    ] as const) {
+      const count = (
+        fixture.workspace.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as {
+          readonly count: number;
+        }
+      ).count;
+      expect(count, `expected 0 rows in ${table} after Commit 2 rollback`).toBe(0);
+    }
+
+    // Staged Skill snapshot bytes WERE written on disk inside Commit 2 handler before the receipt
+    // INSERT aborted — proving Commit 2 handler executed AND that unreferenced disk bytes alone
+    // confer zero catalog selection or Worker visibility.
+    const stagedSkillDir = join(
+      dataRoot,
+      'workspaces',
+      workspaceId,
+      'catalog',
+      'skill-snapshots',
+      'atomic-skill'
+    );
+    expect(existsSync(stagedSkillDir)).toBe(true);
+    const stagedDigests = readdirSync(stagedSkillDir);
+    expect(stagedDigests).toHaveLength(1);
+    expect(existsSync(join(stagedSkillDir, stagedDigests[0]!, 'SKILL.md'))).toBe(true);
+
+    const afterRollback = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(afterRollback.revision).toBe(0);
+    expect(afterRollback.skills.entries).toEqual([]);
+    expect(afterRollback.skills.versions).toEqual([]);
+    await expect(
+      readWorkerSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        workspaceId,
+        entryId: 'atomic-skill',
+      })
+    ).rejects.toThrow();
+    assertNoCatalogJson(dataRoot, workspaceId);
+
+    // Drop the fault index and verify replay consequences through the real owner:
+    // 1) Replaying the SAME failed requestId fails closed (`recovery_required`) on the prior
+    //    Commit 1 admission without selecting the Skill or mutating the catalog.
+    fixture.workspace.exec(`DROP INDEX refuse_receipt`);
     await expect(
       importSkillOffMain(dataRoot, {
         caller: adminCaller,
@@ -1404,18 +1515,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         },
         tree: skillTree('atomic-skill', 'atomic body'),
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    const afterSameIdReplay = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
+    expect(afterSameIdReplay.revision).toBe(0);
+    expect(afterSameIdReplay.skills.entries).toEqual([]);
 
-    // Even if snapshot bytes were staged on disk before SQL commit, SQLite rolled back cleanly:
-    // zero supply.catalog head, zero selected entry, zero catalog.json!
-    const afterRollback = await readWorkspaceCatalogOffMain(dataRoot, workspaceId, adminCaller);
-    expect(afterRollback.revision).toBe(0);
-    expect(afterRollback.skills.entries).toEqual([]);
-    expect(afterRollback.skills.versions).toEqual([]);
-    assertNoCatalogJson(dataRoot, workspaceId);
-
-    // Drop the fault trigger and retry with a fresh request: durable reopen succeeds cleanly!
-    fixture.workspace.exec(`DROP TRIGGER fail_receipt_once`);
+    // 2) Retrying with a FRESH requestId succeeds cleanly and serves the exact digest.
     const succeeded = await importSkillOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -1436,6 +1543,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       entryId: 'atomic-skill',
     });
     expect(workerSkill.version.digest).toBe(succeeded.value.version.digest);
+    expect(`sha256:${stagedDigests[0]}`).toBe(succeeded.value.version.digest);
     assertNoCatalogJson(dataRoot, workspaceId);
   });
 });
