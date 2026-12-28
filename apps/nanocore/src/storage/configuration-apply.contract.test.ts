@@ -17,11 +17,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposeConversationDefaults,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
@@ -33,7 +33,9 @@ let core: Core;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
   core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 });
 

@@ -15,9 +15,9 @@ import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { restrictionOf } from '../test-support/conversation-policy.js';
 import { copyRoot, disposeCores, seedTeam, startCore } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
@@ -36,9 +36,9 @@ beforeAll(async () => {
   const { dataRoot, administrator, member, workspaceId } = team;
   const provider = await startModelProvider();
   try {
-    await useModelProvider(dataRoot, provider);
     const core = await startCore({ dataRoot, mode: 'server' });
     try {
+      await configureModelProvider(core, administrator.session, provider);
       const rule = restrictionOf(member.userId, ['workspace.write']);
       const result = await proposePolicy(core, provider, administrator, (document) => ({
         ...document,

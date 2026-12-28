@@ -24,11 +24,11 @@ import {
 import { workerDelegation } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   standInProviderFields,
   startModelProvider,
-  useModelProvider,
   withStandInRoutes,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
@@ -53,7 +53,9 @@ const finish = {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
   seed = team.dataRoot;
 });
 beforeEach(async () => {

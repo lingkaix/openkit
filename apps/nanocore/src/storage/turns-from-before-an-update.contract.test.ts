@@ -14,11 +14,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { workspaceGenerationPath } from './fs-layout.js';
@@ -46,9 +46,9 @@ const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identif
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
 });
 
 beforeEach(async () => {

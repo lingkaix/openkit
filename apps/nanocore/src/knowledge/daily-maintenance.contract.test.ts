@@ -18,9 +18,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 const DAY_MS = 86_400_000;
@@ -162,8 +162,8 @@ async function untilScheduled(day: Day, count: number): Promise<Run[]> {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   const { token } = ok(
     await core.call(
       'token.create',

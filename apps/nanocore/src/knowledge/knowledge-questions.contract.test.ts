@@ -14,6 +14,7 @@ import {
 } from '../test-support/core-process.js';
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
@@ -36,8 +37,8 @@ const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identif
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   await write('ferry', 'Ferry timetable', 'The ferry to the island leaves at nine.');
   await write('bread', 'Bread', 'Knead the dough for ten minutes.');
 });

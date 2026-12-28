@@ -6,9 +6,9 @@ import { readAcceptedPolicyProposalInTx } from '../history/policy-proposal-proof
 import { switchOf } from '../test-support/conversation-policy.js';
 import { disposeCores, seedTeam, startCore } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   proposePolicy,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import type { StorageReadTx } from './control-store.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
@@ -28,9 +28,9 @@ it('A-POL-104, A-EVD-4: only a Policy proposal bound to the original private con
   const provider = await startModelProvider();
   let candidate: { artifactId: string; contentDigest: string };
   try {
-    await useModelProvider(dataRoot, provider);
     const core = await startCore({ dataRoot, mode: 'server' });
     try {
+      await configureModelProvider(core, administrator.session, provider);
       const result = await proposePolicy(core, provider, administrator, (document) => ({
         ...document,
         statements: [switchOf(administrator.userId, 'channel')],

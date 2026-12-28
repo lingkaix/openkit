@@ -13,9 +13,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { openUserDb } from './db.js';
@@ -43,7 +43,6 @@ beforeAll(async () => {
   provider.answer = () => ({
     toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Nothing.' } }],
   });
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   // The database of a person and the Server Knowledge store exist before their notebooks do.
   const personal = openUserDb(team.dataRoot, team.owner.userId);
@@ -56,6 +55,7 @@ beforeAll(async () => {
     coreSqlite.close();
   }
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   administered = ok(await call('workspace.list', {}, team.administrator)).items[0].workspace.id;
 });
 afterAll(async () => {

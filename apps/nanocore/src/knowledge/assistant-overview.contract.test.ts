@@ -23,12 +23,12 @@ import {
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { contentDigest, page } from '../test-support/workspace-content.js';
 
@@ -64,9 +64,9 @@ const toldChangesOf = (request: ModelRequest): Any => {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   await joinWorkspace(core, team.workspaceId, team.owner, team.administrator);
 });
 

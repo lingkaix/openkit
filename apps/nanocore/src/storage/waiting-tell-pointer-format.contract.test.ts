@@ -13,11 +13,11 @@ import { workspaceNotebookStorageOperations } from '../storage-operations/knowle
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -47,9 +47,9 @@ const maintenanceTaskOf = (request: ModelRequest): Any | null => {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
 });
 
 afterAll(async () => {

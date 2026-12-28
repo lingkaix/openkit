@@ -15,11 +15,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   proposeConversationDefaults,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
@@ -37,8 +37,8 @@ const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server' });
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   const core = await start(team.dataRoot);
+  await configureModelProvider(core, team.administrator.session, provider);
   policy = await proposeConversationDefaults(core, provider, team.administrator);
   const target = { targetFamily: 'provider', targetId: 'provider_stand_in' };
   provider.answer = (request) => {

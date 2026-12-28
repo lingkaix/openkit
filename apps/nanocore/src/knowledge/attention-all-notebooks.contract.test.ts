@@ -13,11 +13,11 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -89,8 +89,8 @@ function draftOnePageWithModel(
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   await joinWorkspace(core, team.workspaceId, team.owner, team.administrator);
 
   // Trigger personal Workspace creation for each person via workspace.list.

@@ -13,13 +13,13 @@ import {
 import { patient, recordOf } from '../test-support/goals.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   proposeConversationDefaults,
   startModelProvider,
   toolNames,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 
@@ -93,8 +93,8 @@ async function openGoal(intent = 'Publish one field guide') {
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider(answer);
-  await useModelProvider(team.dataRoot, provider);
   core = await start();
+  await configureModelProvider(core, team.administrator.session, provider);
   const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
   const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
   const content = page('Ferry timetable', 'The ferry to the island leaves at nine.', owner);

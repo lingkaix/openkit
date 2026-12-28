@@ -10,12 +10,12 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelReply,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { contentDigest, page } from '../test-support/workspace-content.js';
 
@@ -33,9 +33,9 @@ let conversation: string;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   await remember('tea', 'Tea', 'My favourite tea is jasmine. 我最喜欢茉莉花茶。', 'confidential');
 });
 beforeEach(() => {

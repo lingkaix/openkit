@@ -14,11 +14,11 @@ import {
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openOperator } from '../test-support/stored-credentials.js';
 
@@ -58,9 +58,9 @@ async function importSkill(operator: Caller, id: string, files: Record<string, s
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   const { workspaceId } = team;
   const operator = await openOperator(core, team.administrator);
   pinned = await importSkill(operator, SKILL, {

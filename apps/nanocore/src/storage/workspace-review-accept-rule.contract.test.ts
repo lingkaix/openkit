@@ -20,9 +20,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
@@ -441,7 +441,9 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
   beforeAll(async () => {
     provider = await startModelProvider();
     team = await seedTeam();
-    await useModelProvider(team.dataRoot, provider);
+    const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+    await configureModelProvider(setup, team.administrator.session, provider);
+    await setup.stop();
   });
 
   afterAll(async () => {

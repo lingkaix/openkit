@@ -20,10 +20,10 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
@@ -40,7 +40,9 @@ beforeAll(async () => {
   team = await seedTeam();
   seed = team.dataRoot;
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
   await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
 });
 beforeEach(async () => {

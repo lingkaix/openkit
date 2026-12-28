@@ -22,9 +22,9 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -221,8 +221,10 @@ async function recordDecisions(threads: { readonly shared: string; readonly hidd
 beforeAll(async () => {
   provider = await startModelProvider();
   team = await seedTeam();
-  await useModelProvider(team.dataRoot, provider);
   const { dataRoot, workspaceId, administrator, owner } = team;
+  const setup = await startCore({ dataRoot, mode: 'server' });
+  await configureModelProvider(setup, administrator.session, provider);
+  await setup.stop();
   try {
     const { document } = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
     if (!document) throw new Error('Missing initial Server Policy.');
