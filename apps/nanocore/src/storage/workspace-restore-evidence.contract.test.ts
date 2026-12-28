@@ -13,11 +13,18 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { WorkspaceDataSourcesConfigV2Schema } from '@openkit/config-schema';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { refuseScope } from '../bootstrap/readiness.js';
+import {
+  workspaceDataSourcesKindDescriptor,
+  workspaceSettingsKindDescriptor,
+} from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { publishConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { artifactFilePayloadPath } from '../files/file-records.js';
@@ -104,10 +111,22 @@ function makePage(workspaceId: string, title: string, body: string): string {
   ].join('\n');
 }
 
+function toConfigSqlHandle(db: Database.Database): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).get(...params) as T | undefined,
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      db.prepare(sql).all(...params) as T[],
+    run: (sql: string, ...params: unknown[]) => ({
+      changes: db.prepare(sql).run(...params).changes,
+    }),
+  };
+}
+
 async function createRestoreFixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-m1-evidence-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, { seedLegacyConfigTemplates: false });
 
   const admin1 = allocateEntityId('usr');
   const admin2 = allocateEntityId('usr');
@@ -2039,14 +2058,50 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(cmp.live.inventory.permittedThreadIds).not.toBeNull();
     expect(cmp.live.inventory.permittedThreadIds).not.toContain(threadId);
 
-    // Damage only the settings. The live restriction must still be enforced.
-    const liveConfigPath = join(
-      workspaceLiveDir(dataRoot, workspaceId),
-      'config',
-      'workspace.jsonc'
-    );
-    const originalSettings = readFileSync(liveConfigPath);
-    writeFileSync(liveConfigPath, '{ not valid jsonc !!!', 'utf8');
+    // Damage only the selected SQLite workspace.settings/default row. The live restriction must still be enforced.
+    const settingsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+    await shutdownAllCoreStorageClients({ drain: true });
+    let settingsRevisionId = '';
+    let settingsDigest = '';
+    let originalRequiredFeaturesJson = '';
+    {
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        const sql = toConfigSqlHandle(db);
+        const head = readConfigHeadInTx(sql, workspaceSettingsKindDescriptor, settingsKey);
+        expect(head).not.toBeNull();
+        settingsRevisionId = head!.revisionId;
+        settingsDigest = head!.documentDigest;
+        const bodyRow = db
+          .prepare(
+            `SELECT required_features_json FROM config_workspace_settings_bodies
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
+               AND instance_id = 'default' AND revision_id = ?`
+          )
+          .get(workspaceId, settingsRevisionId) as
+          | { readonly required_features_json: string }
+          | undefined;
+        expect(bodyRow).toBeDefined();
+        originalRequiredFeaturesJson = bodyRow!.required_features_json;
+        expect(
+          db
+            .prepare(
+              `UPDATE config_workspace_settings_bodies
+               SET required_features_json = '{ not valid json !!!'
+               WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
+                 AND instance_id = 'default' AND revision_id = ?`
+            )
+            .run(workspaceId, settingsRevisionId).changes
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
     const corruptCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
       workspaceId,
@@ -2061,8 +2116,32 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(corruptCmp.live.inventory.permittedThreadIds).not.toContain(threadId);
     expect(corruptCmp.backup.inventory.permittedThreadIds).toContain(threadId);
 
-    // With the original settings restored, loss of the live head alone makes disclosure unknown.
-    writeFileSync(liveConfigPath, originalSettings);
+    // With the exact healthy settings selection restored, loss of the live head alone makes disclosure unknown.
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        expect(
+          db
+            .prepare(
+              `UPDATE config_workspace_settings_bodies
+               SET required_features_json = ?
+               WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings'
+                 AND instance_id = 'default' AND revision_id = ?`
+            )
+            .run(originalRequiredFeaturesJson, workspaceId, settingsRevisionId).changes
+        ).toBe(1);
+        const restoredHead = readConfigHeadInTx(
+          toConfigSqlHandle(db),
+          workspaceSettingsKindDescriptor,
+          settingsKey
+        );
+        expect(restoredHead?.revisionId).toBe(settingsRevisionId);
+        expect(restoredHead?.documentDigest).toBe(settingsDigest);
+      } finally {
+        db.close();
+      }
+    }
     await removeRestorePolicyHead(fx.liveDbPath(1), workspaceId);
     const missing = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
@@ -2090,33 +2169,59 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     expect(baseCmp.canonicalChoice).not.toBeNull();
     const baseChoiceHash = sha256CanonicalJson(baseCmp.canonicalChoice);
 
-    // 1. Add an external link in config/data-sources.jsonc (distinct from collected bytes in files/).
-    const liveDir = workspaceLiveDir(dataRoot, workspaceId);
-    const dsPath = join(liveDir, 'config', 'data-sources.jsonc');
-    writeFileSync(
-      dsPath,
-      JSON.stringify({
-        schemaVersion: 1,
-        requiredFeatures: [],
-        sources: [
-          {
-            id: 'repo-main',
-            kind: 'git',
-            displayName: 'Main Repo',
-            status: 'active',
-            access: 'read-only',
-            sensitivity: 'internal',
-            allowedSlotKinds: ['data'],
-            requiredFeatures: [],
-            locator: {
-              url: 'https://example.test/openkit/repo.git',
-              commit: 'a'.repeat(40),
-            },
-          },
-        ],
-      }),
-      'utf8'
-    );
+    // 1. Publish an external link in SQLite workspace.data-sources/default via the owner (distinct from collected bytes in files/).
+    const dataSourcesKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: workspaceId,
+      kind: 'workspace.data-sources' as const,
+      instanceId: 'default',
+    };
+    await shutdownAllCoreStorageClients({ drain: true });
+    let publishedDataSourcesRevisionId = '';
+    let publishedDataSourcesDigest = '';
+    {
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        const sql = toConfigSqlHandle(db);
+        const dsHead = readConfigHeadInTx(sql, workspaceDataSourcesKindDescriptor, dataSourcesKey);
+        const published = publishConfigRevisionInTx(sql, workspaceDataSourcesKindDescriptor, {
+          key: dataSourcesKey,
+          expectedRevisionId: dsHead?.revisionId ?? null,
+          document: WorkspaceDataSourcesConfigV2Schema.parse({
+            schemaVersion: 2,
+            sources: [
+              {
+                id: 'repo-main',
+                kind: 'git',
+                displayName: 'Main Repo',
+                status: 'active',
+                access: 'read-only',
+                sensitivity: 'internal',
+                allowedSlotKinds: ['worktree'],
+                repository: { role: 'primary', worktreeMode: 'public-readonly' },
+                locator: {
+                  kind: 'git',
+                  url: 'https://example.test/openkit/repo.git',
+                  commit: 'a'.repeat(40),
+                },
+              },
+            ],
+          }),
+          proposer: { kind: 'user', id: caller1.userId },
+          reason: 'Attach external git repository source',
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+          publishedAt: new Date().toISOString(),
+          targetGeneration: '1',
+          requestKey: randomUUID(),
+          inputHash: sha256CanonicalJson({ workspaceId, step: 'repo-main' }),
+        });
+        publishedDataSourcesRevisionId = published.revision.revisionId;
+        publishedDataSourcesDigest = published.revision.documentDigest;
+      } finally {
+        db.close();
+      }
+    }
     const linkCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
       workspaceId,
@@ -2222,8 +2327,37 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
     );
     expect(new Set(hashes).size).toBe(4);
 
-    // 3. Partial unreadability: corrupt config/data-sources.jsonc -> liveUnreadableFamilies includes 'data sources'.
-    writeFileSync(dsPath, '{ corrupt data sources !!!', 'utf8');
+    // 3. Partial unreadability: corrupt only the selected SQLite workspace.data-sources/default row -> liveUnreadableFamilies includes 'data sources'.
+    await shutdownAllCoreStorageClients({ drain: true });
+    let originalLocatorJson = '';
+    {
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        const dsRow = db
+          .prepare(
+            `SELECT locator_json FROM config_workspace_data_sources
+             WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.data-sources'
+               AND instance_id = 'default' AND revision_id = ? AND source_id = 'repo-main'`
+          )
+          .get(workspaceId, publishedDataSourcesRevisionId) as
+          | { readonly locator_json: string }
+          | undefined;
+        expect(dsRow).toBeDefined();
+        originalLocatorJson = dsRow!.locator_json;
+        expect(
+          db
+            .prepare(
+              `UPDATE config_workspace_data_sources
+               SET locator_json = '{ corrupt data sources !!!'
+               WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.data-sources'
+                 AND instance_id = 'default' AND revision_id = ? AND source_id = 'repo-main'`
+            )
+            .run(workspaceId, publishedDataSourcesRevisionId).changes
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
     const partialCmp = await inspectWorkspaceRestoreComparison(dataRoot, {
       ...fx.restore1,
       workspaceId,
@@ -2234,8 +2368,32 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
       sha256CanonicalJson(withdrawn.canonicalChoice)
     );
 
-    // 4. Typed needsNewReview on legacy choice-less stopped W7 attempt.
-    rmSync(dsPath, { force: true });
+    // 4. Restore valid SQLite workspace.data-sources/default state before choice-less preservation capture.
+    await shutdownAllCoreStorageClients({ drain: true });
+    {
+      const db = new Database(fx.liveDbPath(1));
+      try {
+        expect(
+          db
+            .prepare(
+              `UPDATE config_workspace_data_sources
+               SET locator_json = ?
+               WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.data-sources'
+                 AND instance_id = 'default' AND revision_id = ? AND source_id = 'repo-main'`
+            )
+            .run(originalLocatorJson, workspaceId, publishedDataSourcesRevisionId).changes
+        ).toBe(1);
+        const restoredDs = readConfigHeadInTx(
+          toConfigSqlHandle(db),
+          workspaceDataSourcesKindDescriptor,
+          dataSourcesKey
+        );
+        expect(restoredDs?.revisionId).toBe(publishedDataSourcesRevisionId);
+        expect(restoredDs?.documentDigest).toBe(publishedDataSourcesDigest);
+      } finally {
+        db.close();
+      }
+    }
     const legacyReqId = randomUUID();
     const legacyCommand = {
       workspaceId,
