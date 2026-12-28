@@ -16,10 +16,6 @@ import {
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
-import {
-  type AsyncRuntimeConfigFileService,
-  RuntimeConfigFileService,
-} from '../config/runtime-config-files.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
@@ -104,12 +100,14 @@ import type { ReplaceSecretFile } from '../vault/worker-secret-bindings.js';
 import {
   createWorkerEnvironmentActivation,
   createWorkerEnvironmentAffectedStorageDeriver,
+  publishSelectedAgentConfigurationOffMain,
   type ReplaceWorkerEnvironmentResidentWork,
 } from '../worker-environments/worker-environment-activation.js';
 import { createWorkerEnvironmentOperationImplementations } from '../worker-environments/worker-environment-operation-implementations.js';
 import { createWorkerEnvironmentOperations } from '../worker-environments/worker-environment-operations.js';
 import {
   createWorkerEnvironmentPreparation,
+  readSelectedAgentConfigurationOffMain,
   type WorkerEnvironmentPreparationContext,
 } from '../worker-environments/worker-environment-preparation.js';
 import {
@@ -314,16 +312,16 @@ export function createExecutionModule(
     return reader(userId);
   };
 
-  const configFilesForUser = (userId: string, actor?: Actor): AsyncRuntimeConfigFileService =>
-    new RuntimeConfigFileService({
-      actor: { kind: 'user', id: actor?.userId ?? userId },
-      dataRoot,
-      workspaceIds: [],
-      userId,
-      runtimeConfigManager: runtimeConfig,
-      readRuntimeConfigStatus: () => runtimeConfig.status(),
-      releaseWorkerImage: services.releaseWorkerImage,
-    }).asyncView();
+  const readSelectedAgentConfig = (agentId: string, signal?: AbortSignal) =>
+    readSelectedAgentConfigurationOffMain(dataRoot, agentId, signal ?? shutdown);
+
+  const publishAgentConfig = (
+    input: Parameters<typeof publishSelectedAgentConfigurationOffMain>[1]
+  ) =>
+    publishSelectedAgentConfigurationOffMain(
+      { dataRoot, mode, runtimeConfig },
+      { ...input, signal: input.signal ?? shutdown }
+    );
 
   let volumePurgeExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   let volumePurgeScheduledAtMs: number | null = null;
@@ -478,7 +476,7 @@ export function createExecutionModule(
     resumeActor: resumePreparationActor,
     resolvePersonalWorkspaceId,
     deriveAffectedStorage,
-    configFilesForUser: (userId) => configFilesForUser(userId),
+    readSelectedAgentConfig,
     runtimeEffects: workerEnvironmentRuntimeEffects,
   });
 
@@ -768,7 +766,7 @@ export function createExecutionModule(
     runtimeConfig,
     shutdown,
     release,
-    files: configFilesForUser,
+    readSelectedAgentConfig,
     exchange: hosts.objectExchange,
     effects: workerEnvironmentRuntimeEffects,
     notice: reportWorkerImageNotice,
@@ -779,11 +777,11 @@ export function createExecutionModule(
     release,
     admission,
     runtimeEffects: workerEnvironmentRuntimeEffects,
-    configFilesForActor: (actor) => configFilesForUser(actor.userId, actor),
+    readSelectedAgentConfig,
+    publishAgentConfig,
     preparation: workerEnvironmentPreparation,
     requireCurrentAdministrator,
     replaceResidentWork,
-    reloadRuntimeConfig: () => runtimeConfig.reload({ dryRun: false, mode: 'safe' }),
   });
   const readWorkerAdmission: WorkerToolPorts['readWorkerAdmission'] = (scope) =>
     findWorkerAdmissionForInferenceOffMain(dataRoot, scope, shutdown);

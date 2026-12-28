@@ -5,10 +5,14 @@ import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
   GetWorkerEnvironmentStatusResponseSchema,
+  isLegacyWorkerEnvironmentConfiguration,
   ListWorkerEnvironmentsResponseSchema,
   PrepareWorkerEnvironmentRequestSchema,
   PrepareWorkerEnvironmentResponseSchema,
   PurgeWorkerEnvironmentRequestSchema,
+  RetainedActivateWorkerEnvironmentResponseSchema,
+  RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema,
+  RetainedWorkerEnvironmentResolvedCandidateArtifactSchema,
   SelectWorkerEnvironmentRequestSchema,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   WorkerEnvironmentImageDeclarationSchema,
@@ -209,7 +213,6 @@ describe('Worker environment App API schemas', () => {
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
       configuration: {
         expectedRevision: CONFIG_REVISION,
-        fileId: 'agents/codex.agent.jsonc',
       },
       declaration: { kind: 'reference', pullPolicy: 'never', ref: DIGEST },
       mode: 'prepare',
@@ -223,10 +226,26 @@ describe('Worker environment App API schemas', () => {
     }
     expect(prepared.declaration).toMatchObject({ kind: 'reference', ref: DIGEST });
     expect(prepared.replaceNow).toBeNull();
+    // Reject retired fileId and extra fields on new writes.
     expect(
       PrepareWorkerEnvironmentRequestSchema.safeParse({
         ...prepared,
-        configuration: { expectedRevision: CONFIG_REVISION, fileId: '/etc/agents.jsonc' },
+        configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+      }).success
+    ).toBe(false);
+    expect(
+      WorkerEnvironmentPrepareInputSchema.safeParse({
+        administrationThreadId: prepared.administrationThreadId,
+        configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+        declaration: prepared.declaration,
+        requestId: REQUEST_ID,
+        target: prepared.target,
+      }).success
+    ).toBe(false);
+    expect(
+      PrepareWorkerEnvironmentRequestSchema.safeParse({
+        ...prepared,
+        configuration: { expectedRevision: CONFIG_REVISION, extra: true },
       }).success
     ).toBe(false);
     expect(
@@ -304,7 +323,6 @@ describe('Worker environment App API schemas', () => {
       affectedStorage: [{ expectedRevision: 4, storageRef: STORAGE_REF }],
       configuration: {
         expectedRevision: CONFIG_REVISION,
-        fileId: 'agents/codex.agent.jsonc',
       },
       replaceNow: {
         prompt: 'Continue the implementation with the prepared image.',
@@ -334,7 +352,24 @@ describe('Worker environment App API schemas', () => {
     };
 
     expect(ActivateWorkerEnvironmentRequestSchema.parse(request)).toEqual(request);
+    // Reject fileId on live activation requests and confirmations.
+    expect(
+      ActivateWorkerEnvironmentRequestSchema.safeParse({
+        ...request,
+        configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+      }).success
+    ).toBe(false);
     const payload = JSON.parse(request.confirmation.slice('activate-worker-environment:'.length));
+    expect(payload.configuration).toEqual({ expectedRevision: CONFIG_REVISION });
+    expect(
+      ActivateWorkerEnvironmentRequestSchema.safeParse({
+        ...request,
+        confirmation: `activate-worker-environment:${JSON.stringify({
+          ...payload,
+          configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+        })}`,
+      }).success
+    ).toBe(false);
     for (const field of ['imageDigest', 'defaultsDigest']) {
       const unbound = { ...payload };
       delete unbound[field];
@@ -363,7 +398,6 @@ describe('Worker environment App API schemas', () => {
         },
         affectedStorage: [{ storageRef: STORAGE_REF, expectedRevision: 4 }],
         configuration: {
-          fileId: exact.configuration.fileId,
           expectedRevision: exact.configuration.expectedRevision,
         },
         replaceNow: {
@@ -385,29 +419,43 @@ describe('Worker environment App API schemas', () => {
         affectedStorage: [{ expectedRevision: 5, storageRef: STORAGE_REF }],
       }).success
     ).toBe(false);
-    expect(
-      WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
-        affectedStorage: exact.affectedStorage,
-        authoredCandidate: exact.resolvedCandidate,
-        configuration: exact.configuration,
-        image: {
-          digest: DIGEST,
-          platform: layout.platform,
-          storageLayout: {
-            family: layout.family,
-            gid: layout.gid,
-            targets: layout.targets,
-            uid: layout.uid,
-            version: layout.version,
-            workingDirectory: layout.workingDirectory,
-          },
+    const resolvedArtifact = {
+      affectedStorage: exact.affectedStorage,
+      authoredCandidate: exact.resolvedCandidate,
+      configuration: exact.configuration,
+      image: {
+        digest: DIGEST,
+        platform: layout.platform,
+        storageLayout: {
+          family: layout.family,
+          gid: layout.gid,
+          targets: layout.targets,
+          uid: layout.uid,
+          version: layout.version,
+          workingDirectory: layout.workingDirectory,
         },
-        kind: 'worker-environment-resolved-candidate',
-        replaceNow: exact.replaceNow,
-        schemaVersion: 1,
-        target: exact.target,
-      }).authoredCandidate.artifactId
+      },
+      kind: 'worker-environment-resolved-candidate' as const,
+      replaceNow: exact.replaceNow,
+      schemaVersion: 1 as const,
+      target: exact.target,
+    };
+    expect(
+      WorkerEnvironmentResolvedCandidateArtifactSchema.parse(resolvedArtifact).authoredCandidate
+        .artifactId
     ).toBe('ar_00000000-0000-7fd1-9bc1-cf5509dbe80c');
+    // Historic file-based resolved Artifacts stay readable ONLY through the retained evidence reader.
+    const historicResolvedArtifact = {
+      ...resolvedArtifact,
+      configuration: { expectedRevision: CONFIG_REVISION, fileId: 'agents/codex.agent.jsonc' },
+    };
+    expect(
+      WorkerEnvironmentResolvedCandidateArtifactSchema.safeParse(historicResolvedArtifact).success
+    ).toBe(false);
+    const retainedResolved =
+      RetainedWorkerEnvironmentResolvedCandidateArtifactSchema.parse(historicResolvedArtifact);
+    expect(isLegacyWorkerEnvironmentConfiguration(retainedResolved.configuration)).toBe(true);
+
     expect(
       ActivateWorkerEnvironmentResponseSchema.parse({
         affected: [{ expectedRevision: 4, storageRef: STORAGE_REF, disposition: 'unknown' }],
@@ -418,6 +466,30 @@ describe('Worker environment App API schemas', () => {
         target: exact.target,
       }).configuration
     ).toBeNull();
+    expect(
+      ActivateWorkerEnvironmentResponseSchema.parse({
+        affected: [{ expectedRevision: 4, storageRef: STORAGE_REF, disposition: 'fenced' }],
+        configuration: { revision: CONFIG_REVISION },
+        replaceNow: exact.replaceNow,
+        requestId: REQUEST_ID,
+        resolvedCandidate: exact.resolvedCandidate,
+        target: exact.target,
+      }).configuration
+    ).toEqual({ revision: CONFIG_REVISION });
+    const historicActivationResult = {
+      affected: [{ expectedRevision: 4, storageRef: STORAGE_REF, disposition: 'fenced' as const }],
+      configuration: { fileId: 'agents/codex.agent.jsonc', revision: CONFIG_REVISION },
+      replaceNow: exact.replaceNow,
+      requestId: REQUEST_ID,
+      resolvedCandidate: exact.resolvedCandidate,
+      target: exact.target,
+    };
+    expect(
+      ActivateWorkerEnvironmentResponseSchema.safeParse(historicActivationResult).success
+    ).toBe(false);
+    expect(
+      RetainedActivateWorkerEnvironmentResponseSchema.parse(historicActivationResult).configuration
+    ).toEqual({ fileId: 'agents/codex.agent.jsonc', revision: CONFIG_REVISION });
 
     const response = {
       ...exact,
@@ -466,7 +538,6 @@ describe('Worker environment App API schemas', () => {
       affectedStorage: [],
       configuration: {
         expectedRevision: CONFIG_REVISION,
-        fileId: 'agents/codex.agent.jsonc',
       },
       replaceNow: null,
       resolvedCandidate,
@@ -549,7 +620,6 @@ describe('Worker environment App API schemas', () => {
       administrationThreadId: 'th_00000000-0000-79b7-9009-e76cfeceddee',
       configuration: {
         expectedRevision: CONFIG_REVISION,
-        fileId: 'agents/codex.agent.jsonc',
       },
       declaration: baseDeclaration(content),
       requestId: REQUEST_ID,
@@ -584,13 +654,13 @@ describe('Worker environment App API schemas', () => {
       expect(multiByteOver.error.issues[0]?.message).toContain(String(HOST_OBJECT_BLOB_MAX_BYTES));
     }
 
-    // DA-1 / DA-2: Already-stored authored candidates larger than 262,144 bytes remain readable.
+    // DA-1 / DA-2: Already-stored authored candidates larger than 262,144 bytes remain readable
+    // (both current shape and pre-9007 historic file-based shape via retained evidence reader).
     expect(
       WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse({
         affectedStorage: [],
         configuration: {
           expectedRevision: CONFIG_REVISION,
-          fileId: 'agents/codex.agent.jsonc',
         },
         declaration: baseDeclaration('a'.repeat(300_000)),
         kind: 'worker-environment-authored-candidate',
@@ -599,5 +669,23 @@ describe('Worker environment App API schemas', () => {
         target: { agentId: 'codex', kind: 'agent' as const },
       }).success
     ).toBe(true);
+    const historicOversized = {
+      affectedStorage: [],
+      configuration: {
+        expectedRevision: CONFIG_REVISION,
+        fileId: 'agents/codex.agent.jsonc',
+      },
+      declaration: baseDeclaration('a'.repeat(300_000)),
+      kind: 'worker-environment-authored-candidate' as const,
+      replaceNow: null,
+      schemaVersion: 1 as const,
+      target: { agentId: 'codex', kind: 'agent' as const },
+    };
+    expect(
+      WorkerEnvironmentAuthoredCandidateArtifactSchema.safeParse(historicOversized).success
+    ).toBe(false);
+    const retainedOversized =
+      RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema.parse(historicOversized);
+    expect(isLegacyWorkerEnvironmentConfiguration(retainedOversized.configuration)).toBe(true);
   });
 });

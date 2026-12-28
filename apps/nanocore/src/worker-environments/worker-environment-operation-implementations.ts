@@ -1,5 +1,4 @@
 import type { WORKER_ENVIRONMENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import { RuntimeConfigFileServiceError } from '../config/runtime-config-files.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { DeploymentAdminRequiredError } from '../policy/operation-authorizer.js';
@@ -8,6 +7,7 @@ import {
   WorkerImageSettlementDeferred,
 } from '../runtime/execution-step-journal.js';
 import { WorkerStorageBindingError } from '../runtime/worker-storage-bindings.js';
+import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { WorkerEnvironmentActivation } from './worker-environment-activation.js';
 import {
   WorkerEnvironmentOperationError,
@@ -42,11 +42,21 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
         );
       }
       if (
-        error instanceof RuntimeConfigFileServiceError ||
         error instanceof IdempotencyKeyConflictError ||
         error instanceof WorkerImageSettlementDeferred
       ) {
         throw new OperationError(error.code, error.message, error.status, { cause: error });
+      }
+      if (error instanceof StorageOperationRefusalError) {
+        const status =
+          error.code === 'forbidden' || error.code === 'workspace_access_denied'
+            ? 403
+            : error.code === 'invalid_request'
+              ? 400
+              : error.code === 'not_found'
+                ? 404
+                : 409;
+        throw new OperationError(error.code, error.message, status, { cause: error });
       }
       if (error instanceof WorkerImageSettlementConflict) {
         throw new OperationError(
@@ -185,6 +195,7 @@ export function createWorkerEnvironmentOperationImplementations(dependencies: {
               dependencies.activation!.activate(
                 {
                   actor: publicOperationActor(context),
+                  actorRef: context.actorRef,
                   caller: context.caller,
                   signal: context.signal,
                 },

@@ -5,7 +5,6 @@ import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import type { OperationsAgentStartResult } from '../administration/operations-agent.js';
 import type { AgentManifest } from '../agents/manifest.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import type { AsyncRuntimeConfigFileService } from '../config/runtime-config-files.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import {
   admitWorkerImageEnvironmentOffMain,
@@ -19,7 +18,10 @@ import type {
 } from '../runtime/worker-environment-runtime-effects.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { activeWorkerDigest, planWorkerImageSelection } from './worker-environment-activation.js';
-import { materializeRuntimeImage } from './worker-environment-preparation.js';
+import {
+  materializeRuntimeImage,
+  type ReadSelectedAgentConfiguration,
+} from './worker-environment-preparation.js';
 import { workerImageSelections } from './worker-environment-storage-ops.js';
 import { workerImageChoice } from './worker-image-choice.js';
 import {
@@ -39,7 +41,7 @@ interface Upkeep {
   runtimeConfig: RuntimeConfigManager;
   release: PairedWorkerImage | null;
   shutdown: AbortSignal;
-  files: (author: string) => AsyncRuntimeConfigFileService;
+  readSelectedAgentConfig: ReadSelectedAgentConfiguration;
   exchange: Pick<NanoHostObjectExchange, 'waitForSessionReady' | 'runImageObject'>;
   effects: Pick<WorkerEnvironmentRuntimeEffects, 'inspectImage'>;
   notice: (agent: AgentManifest, notice: WorkerImageNotice) => void;
@@ -196,9 +198,19 @@ export function createWorkerImageUpkeep(input: Upkeep) {
             },
           };
         },
-        plan: (author, digest) => planWorkerImageSelection(input.files(author), agent, digest),
-        reload: async () =>
-          (await runtimeConfig.reload({ dryRun: false, mode: 'safe' })).status === 'applied',
+        plan: (_author, digest) =>
+          planWorkerImageSelection(input.readSelectedAgentConfig, agent, digest, signal),
+        reload: async () => {
+          const selected = await input.readSelectedAgentConfig(agent.id, signal);
+          if (!selected) return false;
+          runtimeConfig.publishCommittedConfigRevision(
+            { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: agent.id },
+            selected.document,
+            false,
+            { revisionId: selected.revisionId, documentDigest: selected.documentDigest }
+          );
+          return true;
+        },
       });
       if (!notice) continue;
       notices.set(agent, notice);

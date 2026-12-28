@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentResponse,
+  RetainedWorkerEnvironmentAuthoredCandidateArtifact,
+  RetainedWorkerEnvironmentResolvedCandidateArtifact,
   WorkerEnvironmentAccepted,
   WorkerEnvironmentAffectedStorage,
   WorkerEnvironmentAuthoredCandidateArtifact,
@@ -163,6 +165,27 @@ export type RawObservedWorkerEnvironmentPreparation = { readonly turn: Turn } & 
 
 const directorySchema = z.string().refine(isAbsolute);
 const sha256DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const retainedCurrentWorkerEnvConfigSchema = z
+  .object({ expectedRevision: sha256DigestSchema })
+  .strict();
+const retainedLegacyWorkerEnvConfigSchema = z
+  .object({
+    expectedRevision: sha256DigestSchema,
+    fileId: z
+      .string()
+      .regex(/^agents\/[A-Za-z0-9._-]+\.agent\.jsonc$/)
+      .refine((value) => !value.includes('..')),
+  })
+  .strict();
+const retainedWorkerEnvConfigSchema = z.union([
+  retainedCurrentWorkerEnvConfigSchema,
+  retainedLegacyWorkerEnvConfigSchema,
+]);
+function isLegacyWorkerEnvConfigShape(
+  value: z.infer<typeof retainedWorkerEnvConfigSchema>
+): boolean {
+  return 'fileId' in value;
+}
 const candidateRefSchema = z.strictObject({
   artifactId: ArtifactIdSchema,
   artifactVersion: z.literal(1),
@@ -237,11 +260,17 @@ export function canonicalWorkerEnvAffectedStorage(
     .sort((left, right) => compareCodeUnits(left.storageRef, right.storageRef));
 }
 
-/** Compares baseline facts copied from authored candidate into resolved candidate. */
+/** Compares baseline facts copied from authored candidate into resolved candidate, preserving historic vs current lineage distinction. */
 export function sameWorkerEnvCandidateBaseline(
-  authored: WorkerEnvironmentAuthoredCandidateArtifact,
-  resolved: WorkerEnvironmentResolvedCandidateArtifact
+  authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact,
+  resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact
 ): boolean {
+  if (
+    isLegacyWorkerEnvConfigShape(authored.configuration) !==
+    isLegacyWorkerEnvConfigShape(resolved.configuration)
+  ) {
+    return false;
+  }
   return (
     JSON.stringify({
       affectedStorage: resolved.affectedStorage,
@@ -577,16 +606,13 @@ function readDirectPreparationAcceptanceInTx(
   } catch {
     return null;
   }
-  if (
-    body.configuration === undefined ||
-    body.declaration === undefined ||
-    body.target === undefined
-  ) {
+  const parsedConfiguration = retainedWorkerEnvConfigSchema.safeParse(body.configuration);
+  if (!parsedConfiguration.success || body.declaration === undefined || body.target === undefined) {
     return null;
   }
   const canonicalRequest = {
     administrationThreadId: input.threadId,
-    configuration: body.configuration,
+    configuration: parsedConfiguration.data,
     declaration: body.declaration,
     mode: 'prepare',
     replaceNow: body.replaceNow ?? null,
@@ -1066,14 +1092,25 @@ function classifyEarlierPrepare(
     refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
   }
   const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
+  const storedConfig = retainedWorkerEnvConfigSchema.safeParse(stored.configuration);
+  const incomingConfig = retainedWorkerEnvConfigSchema.safeParse(input.semanticInput.configuration);
+  if (!storedConfig.success || !incomingConfig.success) {
+    refuseWorkerEnv('recovery_required', 'prepare-earlier-config-shape', 'load');
+  }
+  if (
+    isLegacyWorkerEnvConfigShape(storedConfig.data) !==
+    isLegacyWorkerEnvConfigShape(incomingConfig.data)
+  ) {
+    return 'key-used';
+  }
   const storedComparison = sha256CanonicalJson({
-    configuration: stored.configuration,
+    configuration: storedConfig.data,
     declaration: stored.declaration,
     replaceNow: stored.replaceNow,
     target: stored.target,
   });
   const incomingComparison = sha256CanonicalJson({
-    configuration: input.semanticInput.configuration,
+    configuration: incomingConfig.data,
     declaration: input.semanticInput.declaration,
     replaceNow: input.semanticInput.replaceNow,
     target: input.semanticInput.target,

@@ -1,20 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   type PrepareWorkerEnvironmentRequest,
+  RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
+import { type AgentConfigV2, AgentConfigV2Schema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { createExecutionModule } from '../composition/execution.js';
-import {
-  type AsyncRuntimeConfigFileService,
-  RuntimeConfigFileService,
-} from '../config/runtime-config-files.js';
+import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
+import { initializeConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
@@ -22,28 +24,44 @@ import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identit
 import { NanoHostObjectExchangeError } from '../hosts/nanohost-object-exchange.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { mutateExecutionSandboxLifecycleOffMain } from '../runtime/execution-turn-storage-ops.js';
 import type { PreparedWorkerEnvironmentImage } from '../runtime/worker-environment-runtime-effects.js';
 import { prepareWorkerStorageContributor } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
-import { createWorkerEnvironmentActivation } from '../worker-environments/worker-environment-activation.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import {
+  createWorkerEnvironmentActivation,
+  parseRetainedActivationResultBody,
+  publishSelectedAgentConfigurationOffMain,
+} from '../worker-environments/worker-environment-activation.js';
 import {
   type CreateWorkerEnvironmentPreparationInput,
   createWorkerEnvironmentPreparation,
   materializeRuntimeImage,
+  parseRetainedWorkerEnvironmentCandidatePair,
+  readSelectedAgentConfigurationOffMain,
   readWorkerEnvironmentTargetManifest,
+  type SelectedAgentConfigurationSnapshot,
 } from '../worker-environments/worker-environment-preparation.js';
 import {
   acceptWorkerEnvironmentPrepareOffMain,
   checkWorkerEnvironmentPrepareOffMain,
+  completeWorkerEnvironmentPrepareOffMain,
   listPendingWorkerEnvironmentPreparationsOffMain,
   readWorkerEnvironmentPreparationOffMain,
   verifyPendingWorkerEnvironmentPrepareOffMain,
 } from '../worker-environments/worker-environment-storage-ops.js';
 import { controlStoreFor } from './control-store.js';
 import { commandInputHash } from './control-store-input.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
+import {
+  readRevisionGenerationContextInTx,
+  writeInstallationAuditIdInTx,
+} from './installation-audit.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
   bringHostOnline,
@@ -55,6 +73,109 @@ import {
   sampleAgentManifestJson,
   setupAdminFixture,
 } from './test-support/worker-environment-fixture.js';
+import { coreTarget } from './workspace-target.js';
+
+function sampleAgentV2(
+  imageRef = 'openkit/codex:latest',
+  agentId = 'agent_codex_host'
+): AgentConfigV2 {
+  const { extensions: _legacyExtensions, ...parsed } = JSON.parse(
+    sampleAgentManifestJson(imageRef)
+  ) as Record<string, unknown>;
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent' as const,
+    instanceId: agentId,
+  };
+  return agentKindDescriptor.parseDocument(
+    AgentConfigV2Schema.parse({
+      ...parsed,
+      id: agentId,
+      schemaVersion: 2,
+    }),
+    key
+  ).document;
+}
+
+function makeSelectedAgentSnapshot(
+  expectedRevision: string,
+  imageRef = 'openkit/codex:latest',
+  agentId = 'agent_codex_host'
+): SelectedAgentConfigurationSnapshot {
+  const doc = sampleAgentV2(imageRef, agentId);
+  return {
+    agentId,
+    revisionId: expectedRevision,
+    documentDigest: agentKindDescriptor.computeDocumentDigest(doc),
+    targetGeneration: `sha256:${'f'.repeat(64)}`,
+    document: doc,
+    text: agentKindDescriptor.formatExportText(doc),
+  };
+}
+
+function seedCoreAgentInSqlite(
+  fixture: { readonly dataRoot: string; readonly core: Database.Database },
+  agentDoc: AgentConfigV2
+): {
+  readonly revisionId: string;
+  readonly documentDigest: string;
+  readonly targetGeneration: string;
+} {
+  writeFileSync(
+    join(fixture.dataRoot, 'boot.jsonc'),
+    JSON.stringify({ schemaVersion: 1, mode: 'server' }, null, 2),
+    'utf8'
+  );
+  let seeded!: { readonly revisionId: string; readonly documentDigest: string };
+  let targetGeneration!: string;
+  controlStoreFor(fixture.core).write((tx) => {
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const initAuditId = allocateEntityId('aud');
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        auditEventId: initAuditId,
+        action: 'core.initialize',
+        actor: null,
+        summary: 'Initialized Core for worker environment tests.',
+        now,
+        outcome: 'succeeded',
+      })
+    );
+    writeInstallationAuditIdInTx(tx, { auditEventId: initAuditId, now: nowIso });
+    targetGeneration = readRevisionGenerationContextInTx(tx, []).generationDigest;
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+    const key = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: agentDoc.id,
+    };
+    const existing = readConfigHeadInTx(tx, agentKindDescriptor, key);
+    if (!existing) {
+      const initialized = initializeConfigRevisionInTx(tx, agentKindDescriptor, {
+        key,
+        origin: 'shipped-defaults',
+        document: agentDoc,
+        auditEventId: initAuditId,
+        publishedAt: nowIso,
+        targetGeneration,
+      });
+      seeded = {
+        revisionId: initialized.revisionId,
+        documentDigest: initialized.documentDigest,
+      };
+    } else {
+      seeded = {
+        revisionId: existing.revisionId,
+        documentDigest: existing.documentDigest,
+      };
+    }
+  });
+  return { ...seeded, targetGeneration };
+}
 
 afterEach(closeWorkerEnvironmentFixtures);
 
@@ -63,17 +184,9 @@ describe('The preparation of a Worker environment', () => {
     const env = await setupAdminFixture();
     const { fixture, actor, caller, adminThreadId } = env;
     const expectedRevision = `sha256:${'1'.repeat(64)}`;
-    const readFileMock = vi.fn(async () => ({
-      file: {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent' as const,
-        path: 'config/agents/codex.agent.jsonc',
-        exists: true,
-        revision: expectedRevision,
-        updatedAt: null,
-      },
-      content: sampleAgentManifestJson(),
-    }));
+    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
+      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
+    );
 
     const storedDesires = new Map<
       string,
@@ -144,7 +257,7 @@ describe('The preparation of a Worker environment', () => {
           : null,
       resolvePersonalWorkspaceId: async () => fixture.workspaceId,
       deriveAffectedStorage: async () => [],
-      configFilesForUser: () => ({ readFile: readFileMock }),
+      readSelectedAgentConfig,
       runtimeEffects: {
         prepareImage: vi.fn(),
         inspectImage,
@@ -159,7 +272,6 @@ describe('The preparation of a Worker environment', () => {
       mode: 'prepare',
       administrationThreadId: adminThreadId,
       configuration: {
-        fileId: 'agents/codex.agent.jsonc',
         expectedRevision,
       },
       declaration: {
@@ -342,58 +454,26 @@ describe('The preparation of a Worker environment', () => {
     }
   });
 
-  it('reads and changes the configuration only outside the main thread', async () => {
+  it('reads and changes the selected Agent revision only outside the main thread', async () => {
     const env = await setupAdminFixture();
     const { fixture, actor, caller, admission, adminThreadId } = env;
     const expectedRevision = `sha256:${'2'.repeat(64)}`;
     const updatedRevision = `sha256:${'3'.repeat(64)}`;
 
-    // Verify RuntimeConfigFileService.asyncView exposes async readFile/updateFile.
-    const asyncView = new RuntimeConfigFileService({
-      dataRoot: fixture.dataRoot,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      userId: env.adminUserId,
-      workspaceIds: [fixture.workspaceId],
-      runtimeConfigManager: {} as never,
-      readRuntimeConfigStatus: () => ({}) as never,
-    }).asyncView();
-    expect(typeof asyncView.readFile).toBe('function');
-    expect(typeof asyncView.updateFile).toBe('function');
-
-    // Strictly async-only config service: returning a Promise (sync caller would fail immediately).
-    const readFile = vi.fn(async () => ({
-      file: {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent' as const,
-        path: 'config/agents/codex.agent.jsonc',
-        exists: true,
-        revision: expectedRevision,
-        updatedAt: null,
-      },
-      content: sampleAgentManifestJson(),
+    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
+      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
+    );
+    const publishAgentConfig = vi.fn(async () => ({
+      revisionId: updatedRevision,
+      reconciled: true,
     }));
-    const updateFile = vi.fn(async () => ({
-      file: {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent' as const,
-        path: 'config/agents/codex.agent.jsonc',
-        exists: true,
-        revision: updatedRevision,
-        updatedAt: null,
-      },
-      diagnostics: [],
-    }));
-    const asyncConfig: Pick<AsyncRuntimeConfigFileService, 'readFile' | 'updateFile'> = {
-      readFile,
-      updateFile,
-    };
 
-    const manifest = await readWorkerEnvironmentTargetManifest(asyncConfig, {
-      configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+    const selected = await readWorkerEnvironmentTargetManifest(readSelectedAgentConfig, {
+      configuration: { expectedRevision },
       target: { kind: 'agent', agentId: 'agent_codex_host' },
     });
-    expect(manifest.id).toBe('agent_codex_host');
-    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(selected.agentId).toBe('agent_codex_host');
+    expect(readSelectedAgentConfig).toHaveBeenCalledTimes(1);
 
     const authoredCandidate = {
       artifactId: allocateEntityId('ar'),
@@ -407,7 +487,7 @@ describe('The preparation of a Worker environment', () => {
     };
     const authored: WorkerEnvironmentAuthoredCandidateArtifact = {
       affectedStorage: [],
-      configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+      configuration: { expectedRevision },
       declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:latest' },
       kind: 'worker-environment-authored-candidate',
       replaceNow: null,
@@ -466,7 +546,8 @@ describe('The preparation of a Worker environment', () => {
           },
         })),
       },
-      configFilesForActor: () => asyncConfig,
+      readSelectedAgentConfig,
+      publishAgentConfig,
       preparation: {
         readResolved: async () => ({
           authored,
@@ -487,7 +568,6 @@ describe('The preparation of a Worker environment', () => {
         }),
       },
       requireCurrentAdministrator: async () => {},
-      reloadRuntimeConfig: async () => ({ status: 'applied' }) as never,
     });
 
     const activationRequest = {
@@ -508,11 +588,18 @@ describe('The preparation of a Worker environment', () => {
     };
     const activated = await activation.activate({ actor, caller }, activationRequest);
     expect(activated.configuration).toEqual({
-      fileId: 'agents/codex.agent.jsonc',
       revision: updatedRevision,
     });
-    expect(readFile).toHaveBeenCalledTimes(3);
-    expect(updateFile).toHaveBeenCalledTimes(1);
+    expect(readSelectedAgentConfig).toHaveBeenCalledTimes(3);
+    expect(publishAgentConfig).toHaveBeenCalledTimes(1);
+
+    // Uncertain storage commit stays explicit rather than claiming configuration: null.
+    publishAgentConfig.mockRejectedValueOnce(
+      new ControlStoreWorkerError('commit-unknown', 'unknown')
+    );
+    await expect(
+      activation.activate({ actor, caller }, { ...activationRequest, requestId: randomUUID() })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
   });
 
   it('replaces a running environment with the supply that the Gateway observed outside the main thread', async () => {
@@ -671,20 +758,15 @@ describe('The preparation of a Worker environment', () => {
       participantId: `sp_${randomUUID()}`,
     });
 
-    controlStoreFor(fixture.core).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
-    );
+    const initialAgentV2 = sampleAgentV2();
+    const seededAgent = seedCoreAgentInSqlite(fixture, initialAgentV2);
     controlStoreFor(fixture.workspace).write((tx) =>
       ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
     );
+    // Fileless S2 root: zero disk config/agents/*.agent.jsonc file exists.
+    expect(existsSync(join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc'))).toBe(false);
 
-    // Write real authored agent config file so RuntimeConfigFileService.asyncView() runs off Main.
-    const agentConfigPath = join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc');
-    mkdirSync(dirname(agentConfigPath), { recursive: true });
-    const initialManifestText = sampleAgentManifestJson();
-    writeFileSync(agentConfigPath, initialManifestText, 'utf8');
-
-    const parsedManifest = JSON.parse(initialManifestText);
+    const parsedManifest = JSON.parse(sampleAgentManifestJson());
     const subscriptionProviders = new ProviderRegistry([
       {
         id: 'codex-sub',
@@ -698,7 +780,7 @@ describe('The preparation of a Worker environment', () => {
         },
       },
     ]);
-    const runtimeSnapshot = {
+    let runtimeSnapshot = {
       version: 1,
       openKitConfig: { security: {} },
       gatewayConfig: {
@@ -728,32 +810,35 @@ describe('The preparation of a Worker environment', () => {
     };
     const runtimeConfigMock = {
       current: () => runtimeSnapshot,
+      hasActiveS2Config: () => true,
+      publishCommittedConfigRevision: (
+        key: { readonly kind: string; readonly instanceId: string },
+        document: unknown,
+        removed: boolean
+      ) => {
+        if (key.kind !== 'agent') return;
+        const nextAgents = runtimeSnapshot.agentManifests.filter((a) => a.id !== key.instanceId);
+        if (!removed && document) {
+          nextAgents.push({ ...(document as Record<string, unknown>), schemaVersion: 1 });
+        }
+        runtimeSnapshot = {
+          ...runtimeSnapshot,
+          version: runtimeSnapshot.version + 1,
+          agentManifests: nextAgents,
+        };
+      },
       status: () => ({
-        version: 1,
+        version: runtimeSnapshot.version,
         loadedAt: new Date().toISOString(),
         files: [],
         diagnostics: [],
         restartRequired: false,
       }),
-      reload: async () => ({
-        status: 'applied',
-        version: 2,
-        diagnostics: [],
-        restartRequired: false,
-      }),
+      reload: async () => {
+        throw new Error('LEGACY_FILE_RELOAD_FORBIDDEN');
+      },
     };
-    const initialConfigRead = await new RuntimeConfigFileService({
-      dataRoot: fixture.dataRoot,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      userId: env.adminUserId,
-      workspaceIds: [fixture.workspaceId],
-      runtimeConfigManager: runtimeConfigMock as never,
-      readRuntimeConfigStatus: () => runtimeConfigMock.status() as never,
-    })
-      .asyncView()
-      .readFile('agents/codex.agent.jsonc');
-    const expectedRevision = initialConfigRead.file.revision;
-    if (!expectedRevision) throw new Error('Expected initial agent config revision.');
+    const expectedRevision = seededAgent.revisionId;
 
     const syncCredentialSpy = vi.fn(() => {
       throw new Error('SYNC_CREDENTIAL_READ_ON_MAIN_FORBIDDEN');
@@ -865,7 +950,7 @@ describe('The preparation of a Worker environment', () => {
     const prepAccepted = (await prepOp(
       {
         administrationThreadId: adminThreadId,
-        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        configuration: { expectedRevision },
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -875,7 +960,7 @@ describe('The preparation of a Worker environment', () => {
         requestId: randomUUID(),
         target: { kind: 'agent', agentId: 'agent_codex_host' },
       },
-      { kind: 'public', actor, caller } as never
+      { kind: 'public', actor, actorRef: { kind: 'user', id: env.adminUserId }, caller } as never
     )) as { workspaceId: string; turnId: string };
 
     // Wait for preparation to resolve using the mocked objectExchange.
@@ -948,16 +1033,34 @@ describe('The preparation of a Worker environment', () => {
         resolvedCandidate,
         target: resolved.target,
       },
-      { kind: 'public', actor, caller } as never
-    )) as { affected: readonly { storageRef: string; disposition: string }[] };
+      { kind: 'public', actor, actorRef: { kind: 'user', id: env.adminUserId }, caller } as never
+    )) as {
+      affected: readonly { storageRef: string; disposition: string }[];
+      configuration: { readonly revision: string } | null;
+    };
     shutdown.abort();
     await execution.stop?.();
 
+    expect(activated.configuration?.revision).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(activated.configuration?.revision).not.toBe(expectedRevision);
     expect(activated.affected).toHaveLength(1);
     expect(observeSupply).toHaveBeenCalled();
     expect(observedSubscriptionSpy).toHaveBeenCalled();
     expect(syncSubscriptionSpy).not.toHaveBeenCalled();
     expect(syncCredentialSpy).not.toHaveBeenCalled();
+
+    // Committed revision persisted in Core SQLite with real decision + Audit and zero disk files.
+    const persistedAfter = await readSelectedAgentConfigurationOffMain(
+      fixture.dataRoot,
+      'agent_codex_host'
+    );
+    expect(persistedAfter?.revisionId).toBe(activated.configuration?.revision);
+    expect(persistedAfter?.document.runtime.image).toEqual({
+      kind: 'reference',
+      pullPolicy: 'never',
+      ref: IMAGE_DIGEST,
+    });
+    expect(existsSync(join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc'))).toBe(false);
 
     // Successor Turn was durably admitted on workThreadId with the replaceNow prompt!
     const turns = await listThreadTurns(
@@ -971,17 +1074,9 @@ describe('The preparation of a Worker environment', () => {
     const env = await setupAdminFixture();
     const { fixture, actor, caller, adminThreadId } = env;
     const expectedRevision = `sha256:${'2'.repeat(64)}`;
-    const readFileMock = vi.fn(async () => ({
-      file: {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent' as const,
-        path: 'config/agents/codex.agent.jsonc',
-        exists: true,
-        revision: expectedRevision,
-        updatedAt: null,
-      },
-      content: sampleAgentManifestJson(),
-    }));
+    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
+      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
+    );
 
     let mode: 'lasting' | 'transient' = 'lasting';
     const lastingReason =
@@ -1013,7 +1108,7 @@ describe('The preparation of a Worker environment', () => {
           : null,
       resolvePersonalWorkspaceId: async () => fixture.workspaceId,
       deriveAffectedStorage: async () => [],
-      configFilesForUser: () => ({ readFile: readFileMock }),
+      readSelectedAgentConfig,
       runtimeEffects: {
         prepareImage: vi.fn(),
         inspectImage: vi.fn(),
@@ -1028,7 +1123,7 @@ describe('The preparation of a Worker environment', () => {
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        configuration: { expectedRevision },
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -1067,7 +1162,7 @@ describe('The preparation of a Worker environment', () => {
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        configuration: { expectedRevision },
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -1097,24 +1192,16 @@ describe('The preparation of a Worker environment', () => {
     const env = await setupAdminFixture();
     const { fixture, actor, caller, adminThreadId } = env;
     const expectedRevision = `sha256:${'3'.repeat(64)}`;
-    const readFileMock = vi.fn(async () => ({
-      file: {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent' as const,
-        path: 'config/agents/codex.agent.jsonc',
-        exists: true,
-        revision: expectedRevision,
-        updatedAt: null,
-      },
-      content: sampleAgentManifestJson(),
-    }));
+    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
+      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
+    );
 
     const prefix = 'FROM node:24\n# ';
     const oversized = prefix + 'a'.repeat(300_000 - Buffer.byteLength(prefix, 'utf8'));
     const oversizedDigest = `sha256:${createHash('sha256').update(oversized, 'utf8').digest('hex')}`;
     const retainedAuthored = WorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
       affectedStorage: [],
-      configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+      configuration: { expectedRevision },
       declaration: {
         arguments: {},
         contextDigest: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
@@ -1199,7 +1286,7 @@ describe('The preparation of a Worker environment', () => {
           : null,
       resolvePersonalWorkspaceId: async () => fixture.workspaceId,
       deriveAffectedStorage: async () => [],
-      configFilesForUser: () => ({ readFile: readFileMock }),
+      readSelectedAgentConfig,
       runtimeEffects: {
         prepareImage: vi.fn(),
         inspectImage: vi.fn(),
@@ -1236,17 +1323,9 @@ describe('The preparation of a Worker environment', () => {
     const env = await setupAdminFixture();
     const { fixture, actor, caller, adminThreadId } = env;
     const expectedRevision = `sha256:${'4'.repeat(64)}`;
-    const readFileMock = vi.fn(async () => ({
-      file: {
-        id: 'agents/codex.agent.jsonc',
-        kind: 'agent' as const,
-        path: 'config/agents/codex.agent.jsonc',
-        exists: true,
-        revision: expectedRevision,
-        updatedAt: null,
-      },
-      content: sampleAgentManifestJson(),
-    }));
+    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
+      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
+    );
 
     let storeBusy = true;
     let admittedRecord: Awaited<
@@ -1297,7 +1376,7 @@ describe('The preparation of a Worker environment', () => {
           : null,
       resolvePersonalWorkspaceId: async () => fixture.workspaceId,
       deriveAffectedStorage: async () => [],
-      configFilesForUser: () => ({ readFile: readFileMock }),
+      readSelectedAgentConfig,
       runtimeEffects: {
         prepareImage: vi.fn(),
         inspectImage: vi.fn(
@@ -1322,7 +1401,7 @@ describe('The preparation of a Worker environment', () => {
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { fileId: 'agents/codex.agent.jsonc', expectedRevision },
+        configuration: { expectedRevision },
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -1364,6 +1443,466 @@ describe('The preparation of a Worker environment', () => {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     expect(resolved?.preparation.state).toBe('resolved');
+    shutdown.abort();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+
+  it('refuses stale equal-content A->B->A revisions, wrong-Agent and historic fileId candidates while keeping historic evidence readable and persisting committed activation across restart', async () => {
+    const env = await setupAdminFixture();
+    const { fixture, actor, caller, admission, adminThreadId } = env;
+    const actorRef = { kind: 'user' as const, id: env.adminUserId };
+    const agentKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'agent' as const,
+      instanceId: 'agent_codex_host',
+    };
+    const docA = sampleAgentV2('openkit/codex:v1');
+    const docB = sampleAgentV2('openkit/codex:v2');
+    const seeded = seedCoreAgentInSqlite(fixture, docA);
+    const revA1 = seeded.revisionId;
+
+    const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
+    runtimeConfig.publishCommittedConfigRevision(agentKey, docA, false, {
+      revisionId: revA1,
+      documentDigest: seeded.documentDigest,
+    });
+
+    const readSelectedAgentConfig = (agentId: string, signal?: AbortSignal) =>
+      readSelectedAgentConfigurationOffMain(fixture.dataRoot, agentId, signal);
+    const publishAgentConfig = (
+      input: Parameters<typeof publishSelectedAgentConfigurationOffMain>[1]
+    ) =>
+      publishSelectedAgentConfigurationOffMain(
+        { dataRoot: fixture.dataRoot, mode: 'server', runtimeConfig },
+        input
+      );
+
+    const storedDesires = new Map<string, Record<string, unknown>>();
+    const shutdown = new AbortController();
+    const preparation = createWorkerEnvironmentPreparation({
+      dataRoot: fixture.dataRoot,
+      shutdown: shutdown.signal,
+      imageObjects: {
+        waitForReady: async () => {},
+        describe: () => ({
+          spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:v3' },
+        }),
+        read: async (objectId) => (storedDesires.get(objectId) as never) ?? null,
+        admit: async (binding) => {
+          storedDesires.set(binding.objectId, {
+            targetId: 'nh_1',
+            objectId: binding.objectId,
+            kind: 'image',
+            spec: binding.spec,
+            settlementMeta: binding.settlementMeta,
+            settledAt: new Date().toISOString(),
+            lastStatus: {
+              id: binding.objectId,
+              kind: 'image',
+              phase: 'succeeded',
+              attempt: 1,
+              result: { digest: IMAGE_DIGEST },
+            },
+          });
+        },
+        result: async () => ({ digest: IMAGE_DIGEST }),
+      },
+      requireCurrentAdministrator: async () => {},
+      resumeActor: async (_ws, _uid, originalAuth) =>
+        originalAuth.kind === 'session' && originalAuth.id === env.sessionId
+          ? { actor, caller }
+          : null,
+      resolvePersonalWorkspaceId: async () => fixture.workspaceId,
+      deriveAffectedStorage: async () => [],
+      readSelectedAgentConfig,
+      runtimeEffects: {
+        prepareImage: vi.fn(),
+        inspectImage: vi.fn(
+          async (): Promise<PreparedWorkerEnvironmentImage> => ({
+            imageDigest: IMAGE_DIGEST,
+            layout: SAMPLE_LAYOUT,
+            layoutDigest: `sha256:${'c'.repeat(64)}`,
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          })
+        ),
+        recoverImageEffect: vi.fn(),
+        inspectStorage: vi.fn(),
+        purgeStorage: vi.fn(),
+      },
+    });
+    const activation = createWorkerEnvironmentActivation({
+      dataRoot: fixture.dataRoot,
+      release: null,
+      admission,
+      runtimeEffects: {
+        inspectImage: vi.fn(
+          async (): Promise<PreparedWorkerEnvironmentImage> => ({
+            imageDigest: IMAGE_DIGEST,
+            layout: SAMPLE_LAYOUT,
+            layoutDigest: `sha256:${'c'.repeat(64)}`,
+            environmentDefaults: {
+              defaultsDigest: DEFAULTS_DIGEST,
+              values: { NODE_ENV: 'test' },
+            },
+          })
+        ),
+      },
+      readSelectedAgentConfig,
+      publishAgentConfig,
+      preparation,
+      requireCurrentAdministrator: async () => {},
+    });
+
+    // Wrong Agent target and retired fileId input refuse without effect.
+    await expect(
+      preparation.accept(
+        { actor, caller },
+        {
+          mode: 'prepare',
+          administrationThreadId: adminThreadId,
+          configuration: { expectedRevision: revA1 },
+          declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
+          replaceNow: null,
+          requestId: randomUUID(),
+          target: { kind: 'agent', agentId: 'agent_other_host' },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'revision_conflict' });
+    await expect(
+      preparation.accept(
+        { actor, caller },
+        {
+          mode: 'prepare',
+          administrationThreadId: adminThreadId,
+          configuration: {
+            expectedRevision: revA1,
+            fileId: 'agents/codex.agent.jsonc',
+          } as unknown as { expectedRevision: string },
+          declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
+          replaceNow: null,
+          requestId: randomUUID(),
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
+        }
+      )
+    ).rejects.toThrow();
+
+    // Prepare candidate bound to revA1, then edit A -> B -> equal-content A (revA2).
+    const stalePrepAccepted = await preparation.accept(
+      { actor, caller },
+      {
+        mode: 'prepare',
+        administrationThreadId: adminThreadId,
+        configuration: { expectedRevision: revA1 },
+        declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
+        replaceNow: null,
+        requestId: randomUUID(),
+        target: { kind: 'agent', agentId: 'agent_codex_host' },
+      }
+    );
+    let staleView: Awaited<ReturnType<typeof preparation.observe>>;
+    for (let i = 0; i < 40; i += 1) {
+      staleView = await preparation.observe(
+        { actor, caller },
+        { ...stalePrepAccepted, threadId: adminThreadId }
+      );
+      if (staleView?.preparation.state === 'resolved') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(staleView?.preparation.state).toBe('resolved');
+    if (staleView?.preparation.state !== 'resolved') throw new Error('expected resolved');
+    const staleResult = staleView.preparation.result;
+
+    // Publish B and then equal-content A through ordered applyTextCore.
+    const client = getCoreStorageClient(fixture.dataRoot);
+    const beforeB = await readSelectedAgentConfig('agent_codex_host');
+    const applyB = await client.write(
+      coreTarget(fixture.dataRoot),
+      configStorageOperations.ops.applyTextCore,
+      {
+        actor: toStoragePolicyActor(actor),
+        actorRef,
+        caller,
+        serverMode: true,
+        requestId: randomUUID(),
+        key: agentKey,
+        expectedRevisionId: revA1,
+        text: agentKindDescriptor.formatExportText(docB),
+        remove: false,
+        reason: 'Switch to B',
+        targetGeneration: beforeB!.targetGeneration,
+        rollbackSourceRevisionId: null,
+        approvedCandidateId: null,
+      }
+    );
+    const revB = applyB.value.revision.revisionId;
+    const applyA2 = await client.write(
+      coreTarget(fixture.dataRoot),
+      configStorageOperations.ops.applyTextCore,
+      {
+        actor: toStoragePolicyActor(actor),
+        actorRef,
+        caller,
+        serverMode: true,
+        requestId: randomUUID(),
+        key: agentKey,
+        expectedRevisionId: revB,
+        text: agentKindDescriptor.formatExportText(docA),
+        remove: false,
+        reason: 'Return to equal-content A',
+        targetGeneration: beforeB!.targetGeneration,
+        rollbackSourceRevisionId: null,
+        approvedCandidateId: null,
+      }
+    );
+    const revA2 = applyA2.value.revision.revisionId;
+    expect(applyA2.value.revision.documentDigest).toBe(seeded.documentDigest);
+    expect(revA2).not.toBe(revA1);
+
+    // Stale A1 candidate MUST fail activation even though revA2 has identical documentDigest to revA1.
+    await expect(
+      activation.activate(
+        { actor, actorRef, caller },
+        {
+          affectedStorage: [],
+          configuration: { expectedRevision: revA1 },
+          confirmation: staleResult.activationConfirmation,
+          replaceNow: null,
+          requestId: randomUUID(),
+          resolvedCandidate: staleResult.resolvedCandidate,
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'revision_conflict' });
+    expect((await readSelectedAgentConfig('agent_codex_host'))?.revisionId).toBe(revA2);
+
+    // Historic pre-9007 candidate stays readable as immutable evidence, never authorizes current recovery/activation,
+    // and never replays for a current-shape prepare with the same requestId.
+    const historicRequestId = randomUUID();
+    const historicAuthored = RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
+      affectedStorage: [],
+      configuration: { expectedRevision: revA2, fileId: 'agents/codex.agent.jsonc' },
+      declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
+      kind: 'worker-environment-authored-candidate',
+      replaceNow: null,
+      schemaVersion: 1,
+      target: { kind: 'agent', agentId: 'agent_codex_host' },
+    });
+    const historicAccepted = await acceptWorkerEnvironmentPrepareOffMain(fixture.dataRoot, {
+      workspaceId: fixture.workspaceId,
+      caller,
+      threadId: adminThreadId,
+      requestId: historicRequestId,
+      authoredBody: historicAuthored as unknown as WorkerEnvironmentAuthoredCandidateArtifact,
+      credentialRef: { kind: 'session', id: env.sessionId },
+      semanticInput: {
+        administrationThreadId: adminThreadId,
+        configuration: historicAuthored.configuration,
+        declaration: historicAuthored.declaration,
+        mode: 'prepare',
+        replaceNow: null,
+        requestId: historicRequestId,
+        target: historicAuthored.target,
+      },
+    });
+    const historicAuthoredRef = {
+      artifactId: historicAccepted.authoredArtifactId,
+      artifactVersion: 1 as const,
+      contentDigest: `sha256:${createHash('sha256').update(JSON.stringify(historicAuthored)).digest('hex')}`,
+    };
+    const historicResolvedBody = {
+      affectedStorage: [],
+      authoredCandidate: historicAuthoredRef,
+      configuration: historicAuthored.configuration,
+      image: staleResult.image,
+      kind: 'worker-environment-resolved-candidate' as const,
+      replaceNow: null,
+      schemaVersion: 1 as const,
+      target: historicAuthored.target,
+    };
+    await completeWorkerEnvironmentPrepareOffMain(fixture.dataRoot, {
+      workspaceId: fixture.workspaceId,
+      userId: env.adminUserId,
+      threadId: adminThreadId,
+      turnId: historicAccepted.turnId,
+      requestId: historicRequestId,
+      authoredCandidate: historicAuthoredRef,
+      resolvedBody: historicResolvedBody as never,
+    });
+    const rawHistoric = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+      workspaceId: fixture.workspaceId,
+      caller,
+      threadId: adminThreadId,
+      turnId: historicAccepted.turnId,
+    });
+    expect(rawHistoric?.state).toBe('resolved');
+    if (rawHistoric?.state !== 'resolved') throw new Error('expected raw historic resolved pair');
+    const decodedHistoric = parseRetainedWorkerEnvironmentCandidatePair(rawHistoric.pair);
+    expect(decodedHistoric.isLegacy).toBe(true);
+    expect(decodedHistoric.authored.configuration).toEqual({
+      expectedRevision: revA2,
+      fileId: 'agents/codex.agent.jsonc',
+    });
+    const historicResultJson = JSON.stringify({
+      affected: [],
+      configuration: { fileId: 'agents/codex.agent.jsonc', revision: revA2 },
+      replaceNow: null,
+      requestId: randomUUID(),
+      resolvedCandidate: rawHistoric.pair.resolvedCandidate,
+      target: { agentId: 'agent_codex_host', kind: 'agent' },
+    });
+    expect(parseRetainedActivationResultBody(historicResultJson).configuration).toEqual({
+      fileId: 'agents/codex.agent.jsonc',
+      revision: revA2,
+    });
+    expect(
+      await preparation.observe(
+        { actor, caller },
+        {
+          workspaceId: fixture.workspaceId,
+          threadId: adminThreadId,
+          turnId: historicAccepted.turnId,
+        }
+      )
+    ).toBeUndefined();
+    await expect(
+      preparation.readResolved({ actor, caller }, rawHistoric.pair.resolvedCandidate)
+    ).rejects.toMatchObject({ code: 'candidate_conflict' });
+    await expect(
+      preparation.recover(
+        { actor, caller },
+        {
+          mode: 'recover',
+          administrationThreadId: adminThreadId,
+          recoverFrom: historicAuthoredRef,
+          requestId: randomUUID(),
+        }
+      )
+    ).rejects.toMatchObject({ code: 'candidate_conflict' });
+    await expect(
+      preparation.accept(
+        { actor, caller },
+        {
+          mode: 'prepare',
+          administrationThreadId: adminThreadId,
+          configuration: { expectedRevision: revA2 },
+          declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
+          replaceNow: null,
+          requestId: historicRequestId,
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // Fresh candidate bound to current revA2 activates cleanly through ordered applyTextCore and survives restart.
+    const freshPrepAccepted = await preparation.accept(
+      { actor, caller },
+      {
+        mode: 'prepare',
+        administrationThreadId: adminThreadId,
+        configuration: { expectedRevision: revA2 },
+        declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
+        replaceNow: null,
+        requestId: randomUUID(),
+        target: { kind: 'agent', agentId: 'agent_codex_host' },
+      }
+    );
+    let freshView: Awaited<ReturnType<typeof preparation.observe>>;
+    for (let i = 0; i < 40; i += 1) {
+      freshView = await preparation.observe(
+        { actor, caller },
+        { ...freshPrepAccepted, threadId: adminThreadId }
+      );
+      if (freshView?.preparation.state === 'resolved') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(freshView?.preparation.state).toBe('resolved');
+    if (freshView?.preparation.state !== 'resolved') throw new Error('expected fresh resolved');
+    const freshResult = freshView.preparation.result;
+
+    const nh = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'));
+    try {
+      nh.prepare(
+        `INSERT INTO worker_image_settlements (
+           request_id, operation, authored_artifact_id, authored_artifact_version,
+           authored_content_digest, input_digest, outcome, image_digest, failure_code,
+           native_environment_json, created_at, schema_version
+         ) VALUES (?, 'image.acquire', ?, 1, ?, ?, 'success', ?, NULL, NULL, ?, 1)`
+      ).run(
+        'e'.repeat(64),
+        freshResult.authoredCandidate.artifactId,
+        freshResult.authoredCandidate.contentDigest,
+        commandInputHash(
+          materializeRuntimeImage({
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: 'openkit/codex:v3',
+          })
+        ),
+        IMAGE_DIGEST,
+        new Date().toISOString()
+      );
+      nh.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      nh.close();
+    }
+
+    const activated = await activation.activate(
+      { actor, actorRef, caller },
+      {
+        affectedStorage: [],
+        configuration: { expectedRevision: revA2 },
+        confirmation: freshResult.activationConfirmation,
+        replaceNow: null,
+        requestId: randomUUID(),
+        resolvedCandidate: freshResult.resolvedCandidate,
+        target: { kind: 'agent', agentId: 'agent_codex_host' },
+      }
+    );
+    expect(activated.configuration).toEqual({
+      revision: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+    });
+    expect(activated.configuration?.revision).not.toBe(revA2);
+    expect(
+      runtimeConfig.current().agentManifests.find((a) => a.id === 'agent_codex_host')?.runtime.image
+    ).toEqual({
+      kind: 'reference',
+      pullPolicy: 'never',
+      ref: IMAGE_DIGEST,
+    });
+
+    // Verify real linked permission_decisions + audit_events committed in Core SQLite and survive fresh read.
+    const committedRow = fixture.core
+      .prepare(
+        `SELECT revision_id, predecessor_id, decision_id, audit_event_id
+         FROM config_revisions
+         WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'agent'
+           AND instance_id = 'agent_codex_host' AND revision_id = ?`
+      )
+      .get(activated.configuration!.revision) as
+      | {
+          readonly revision_id: string;
+          readonly predecessor_id: string | null;
+          readonly decision_id: string | null;
+          readonly audit_event_id: string | null;
+        }
+      | undefined;
+    expect(committedRow?.predecessor_id).toBe(revA2);
+    expect(committedRow?.decision_id).toBeTruthy();
+    expect(committedRow?.audit_event_id).toBeTruthy();
+    const afterRestart = await readSelectedAgentConfigurationOffMain(
+      fixture.dataRoot,
+      'agent_codex_host'
+    );
+    expect(afterRestart?.revisionId).toBe(activated.configuration!.revision);
+    expect(afterRestart?.document.runtime.image).toEqual({
+      kind: 'reference',
+      pullPolicy: 'never',
+      ref: IMAGE_DIGEST,
+    });
     shutdown.abort();
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
