@@ -3,7 +3,7 @@ import { OPERATION_DEFINITIONS, type SubmitConversationResponse } from '@openkit
 import type { Turn } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import { uuidv5 } from '../generative-kernel/uuid.js';
-import type { GoalCoordinator } from '../goals/goal-coordinator.js';
+import type { GoalCoordinator } from '../goals/index.js';
 import type { ConversationPlace } from '../history/conversation-turn-operations.js';
 import { isConversationTurnSubmitted } from '../history/conversation-turns.js';
 import {

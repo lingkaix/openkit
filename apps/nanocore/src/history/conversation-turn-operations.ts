@@ -2,7 +2,7 @@ import type { Item, Thread, Turn, UserMessageItemSchema } from '@openkit/protoco
 import { deriveEntityId } from '@openkit/protocol';
 import type { z } from 'zod';
 import { QUICK_CHAT_AGENT_ID } from '../conversation/quick-chat-agent.js';
-import { visibleGoal } from '../goals/goal-owner.js';
+import { readConversationGoalLinkInTx } from '../goals/goal-task-state.js';
 import {
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
@@ -10,7 +10,6 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import { isOpenGoal } from '../storage/lifecycle-bindings-agents.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 import {
@@ -459,42 +458,16 @@ export const conversationTurnOperations = defineOwnerStorageOperations('History'
     handler: ({ tx }: StorageReadContext, input: ReadPlaceInput): ConversationPlace => {
       const { owner, caller } = input;
       const { thread } = visibleThread(tx, input, input.threadId);
-      const directGoal =
+      const goal =
         owner.kind === 'workspace'
-          ? visibleGoal(tx, { workspaceId: owner.workspaceId, threadId: thread.id }, caller)
+          ? readConversationGoalLinkInTx(tx, owner.workspaceId, thread, caller)
           : null;
-      const linkedGoal =
-        !directGoal &&
-        owner.kind === 'workspace' &&
-        thread.threadSource === 'conversation' &&
-        thread.parentThreadId
-          ? (() => {
-              try {
-                return visibleGoal(
-                  tx,
-                  { workspaceId: owner.workspaceId, threadId: thread.parentThreadId },
-                  caller
-                );
-              } catch {
-                return null;
-              }
-            })()
-          : null;
-      const goal = directGoal ?? linkedGoal;
       return {
         thread,
         assistantAnswered: hasAssistantAnswer(tx, listThreadTurnRows(tx, owner, thread.id)),
         activeTurn: readActiveTurnRow(tx, owner, thread.id)?.turn ?? null,
         workerTurn: lastWorkerTurn(tx, owner, thread.id),
-        goal:
-          goal && isOpenGoal(goal)
-            ? {
-                goalId: goal.goal.goalId,
-                intentRevision: goal.goal.intentRevision,
-                goalThreadId: goal.goal.threadId,
-                isLinkedConversation: directGoal === null,
-              }
-            : null,
+        goal,
       };
     },
   },

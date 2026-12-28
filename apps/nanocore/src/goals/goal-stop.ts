@@ -4,12 +4,14 @@ import {
   type HistoryWriter,
   refuseHistoryConflict,
 } from '../history/history-events.js';
+import { readThreadRow } from '../history/history-records.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
   type AgentRow,
   type GoalFact,
   type GoalRow,
   goalState,
+  isOpenGoal,
   readAgent,
   readGoal,
 } from '../storage/lifecycle-bindings-agents.js';
@@ -18,7 +20,9 @@ import {
   runLifecycleTransition,
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
-import { changeCard, type GoalCard, readCard, readCards } from './goal-cards.js';
+import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import { changeCard, type GoalCard, readCard, readCards, readTaskLink } from './goal-cards.js';
+import { readGoalItemFile } from './goal-evidence.js';
 import { openTasks } from './goal-task-state.js';
 import { settleTask, settleTaskEffects, stopTask, stopTaskEffects } from './goal-tasks.js';
 
@@ -260,4 +264,112 @@ function moveGoal(
       },
     }),
   });
+}
+
+/** Internal cascade planner lookup for an open Goal target by goalId or threadId. */
+export function readGoalCascadeTargetInTx(
+  tx: HistoryReader['tx'],
+  input: {
+    readonly workspaceId: string;
+    readonly threadId?: string | undefined;
+    readonly goalId?: string | undefined;
+  }
+): GoalRow | null {
+  if (input.goalId) {
+    const row = readGoal(tx, { workspaceId: input.workspaceId, goalId: input.goalId });
+    if (!row || !isOpenGoal(row)) return null;
+    if (input.threadId && row.goal.threadId !== input.threadId) return null;
+    return row;
+  }
+  if (!input.threadId) return null;
+  const found = tx.get<{ readonly goalId: string }>(
+    'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
+    input.threadId
+  );
+  if (!found) return null;
+  const row = readGoal(tx, { workspaceId: input.workspaceId, goalId: found.goalId });
+  return row && isOpenGoal(row) ? row : null;
+}
+
+/** Internal cascade planner summary for one Goal and its non-cancelled cards. */
+export function readGoalCascadeSummaryInTx(
+  tx: HistoryReader['tx'],
+  workspaceId: string,
+  goalId: string
+): {
+  readonly goalId: string;
+  readonly threadId: string;
+  readonly intent: string;
+  readonly cards: readonly { readonly cardId: string; readonly description: string }[];
+} | null {
+  const row = readGoal(tx, { workspaceId, goalId });
+  if (!row || !isOpenGoal(row)) return null;
+  return {
+    goalId: row.goal.goalId,
+    threadId: row.goal.threadId,
+    intent: row.goal.intent,
+    cards: readCards(tx, row.goal.goalId)
+      .filter((card) => !card.cancelled)
+      .map((card) => ({ cardId: card.cardId, description: card.description })),
+  };
+}
+
+/** Internal cascade planner lookup for one card targeted by `goal.card.cancel`. */
+export function readGoalCascadeCardInTx(
+  tx: HistoryReader['tx'],
+  goalId: string,
+  cardId: string
+): {
+  readonly cardId: string;
+  readonly description: string;
+  readonly active: boolean;
+} {
+  const card = readCard(tx, goalId, cardId).record;
+  return {
+    cardId: card.cardId,
+    description: card.description,
+    active: !card.cancelled && !card.stopping,
+  };
+}
+
+/** Internal cascade planner lookup for the card ID linked to a Task Thread. */
+export function readGoalTaskLinkCardIdInTx(
+  tx: HistoryReader['tx'],
+  threadId: string
+): string | null {
+  return readTaskLink(tx, threadId)?.cardId ?? null;
+}
+
+/** True when `address` resolves to a Goal whose Thread is visible to `caller`. */
+export function hasVisibleGoalInTx(
+  tx: HistoryReader['tx'],
+  address: {
+    readonly workspaceId: string;
+    readonly threadId: string;
+    readonly goalId?: string | undefined;
+  },
+  caller: StorageCaller
+): boolean {
+  const { workspaceId, threadId } = address;
+  const thread = readThreadRow(tx, { kind: 'workspace', workspaceId }, threadId)?.thread;
+  if (!thread || !mayReadThreadRecord(thread, caller))
+    throw new StorageOperationRefusalError('not_found');
+  const goalId =
+    address.goalId ??
+    tx.get<{ readonly id: string }>('SELECT goal_id AS id FROM goals WHERE thread_id=?', threadId)
+      ?.id;
+  if (!goalId) return false;
+  const row = readGoal(tx, { workspaceId, goalId });
+  if (!row || row.goal.threadId !== threadId) throw new StorageOperationRefusalError('not_found');
+  return true;
+}
+
+/** Reads an externalized Goal item file during Workspace backup/copy verification. */
+export function readGoalBackupItemFileInTx(
+  tx: HistoryReader['tx'],
+  workspaceId: string,
+  itemId: string,
+  contentRoot: string | null
+) {
+  return readGoalItemFile(tx, workspaceId, itemId, contentRoot);
 }

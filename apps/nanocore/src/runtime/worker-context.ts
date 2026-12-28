@@ -19,7 +19,7 @@ import {
   type QueuedThreadMaterial,
   readQueuedThreadMaterial,
 } from '../files/workspace-materials.js';
-import { type GoalTaskContextView, goalTaskOperations } from '../goals/goal-task-operations.js';
+import { type GoalTaskContextView, readProjectedGoalTaskContext } from '../goals/index.js';
 import {
   closedThreadsOf,
   mayPersonUseThread,
@@ -55,7 +55,6 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerMeasureFiles, fileWorkerWriteAtomic } from '../storage/file-worker-client.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import { readWorkerInput, type WorkerInput } from '../turns/turn-commands.js';
 import {
   contextPathRef,
@@ -155,7 +154,7 @@ const tooLarge = (what: string) =>
 const unavailable = (message: string, cause?: unknown) =>
   new OperationError('source_unavailable', message, 409, { cause });
 
-/** Prepares what a Worker reads. It writes nothing that a reader takes for a delivered package. */
+/** Prepares what a Worker reads through the single Goal reader. It writes nothing that a reader takes for a delivered package. */
 export async function readGoalTaskContext(
   scope: WorkspaceHistoryScope,
   threadId: string,
@@ -167,12 +166,10 @@ export async function readGoalTaskContext(
     caller,
     signal,
   } = scope;
-  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-  return getCoreStorageClient(dataRoot).read(
-    target,
-    goalTaskOperations.ops.context,
-    { workspaceId, threadId, turnId, caller },
-    { signal }
+  return readProjectedGoalTaskContext(
+    dataRoot,
+    { workspaceId, threadId, turnId },
+    { caller, signal }
   );
 }
 
@@ -220,12 +217,14 @@ export async function prepareWorkerContext(
   // with their message files. Unreadable, missing, or changed inputs refuse start explicitly.
   if (goalCtx) {
     for (const pin of goalCtx.upstreamInputs) {
+      if (pin.kind === 'unavailable') {
+        throw unavailable(
+          pin.sourceKind === 'artifact'
+            ? 'A pinned Artifact input on this card is missing, changed, or not readable by this Worker. Replace it, share it, or remove it from the card.'
+            : 'A pinned Item input on this card is missing, changed, or not readable by this Worker. Replace it, share it, or remove it from the card.'
+        );
+      }
       if (pin.kind === 'artifact') {
-        if (!pin.readable || !pin.exists || !pin.digestMatches) {
-          throw unavailable(
-            'A pinned Artifact input on this card is missing, changed, or not readable by this Worker. Replace it, share it, or remove it from the card.'
-          );
-        }
         const key = `${pin.artifactId}/${pin.artifactVersion}`;
         if (!includedArtifactKeys.has(key)) {
           const source = await artifactSource(scope, pin.artifactId, pin.artifactVersion);
@@ -241,7 +240,7 @@ export async function prepareWorkerContext(
         }
         continue;
       }
-      if (!pin.readable || !pin.exists || !pin.digestMatches || pin.text === null || !pin.turn) {
+      if (!pin.turn) {
         throw unavailable(
           'A pinned Item input on this card is missing, changed, or not readable by this Worker. Replace it, share it, or remove it from the card.'
         );

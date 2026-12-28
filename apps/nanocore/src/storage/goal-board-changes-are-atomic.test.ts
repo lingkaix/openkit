@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { z } from 'zod';
 import { goalOperations } from '../goals/goal-commands.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
+import { readProjectedGoalGraph } from '../goals/index.js';
 import { listThreadItems, workspaceHistory } from '../history/work-history.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
@@ -61,7 +62,11 @@ async function board() {
     expect(await read()).toEqual(before);
   };
   const graph = (cardId: string) =>
-    client.read(target, goalOperations.ops.graph, { ...address, cardId });
+    readProjectedGoalGraph(
+      dataRoot,
+      { workspaceId, threadId, goalId, cardId },
+      { caller, outputThreadId: null, toModel: false }
+    );
   const entries = async () =>
     (await listThreadItems(workspaceHistory(dataRoot, workspaceId, caller), threadId)).flatMap(
       (item) =>

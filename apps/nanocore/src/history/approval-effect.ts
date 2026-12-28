@@ -5,17 +5,24 @@ import {
   type McpToolDefinitionAdmission,
   readMcpToolSchemaSnapshotOffMain,
 } from '../capability/gateway-storage.js';
+import { projectGoalGateForReader } from '../goals/index.js';
 import { OperationError } from '../operation-error.js';
 import { readToolDefinitions } from '../runtime/team-tools.js';
 import { type DefinitionReview, readDefinitionReview } from '../runtime/tool-definition-review.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import type { GateRecord } from './gate.js';
 
 const DETAIL_BYTES = 524_288;
 const unavailable = (reason: string): ApprovalEffectPreview => ({ status: 'unavailable', reason });
 
 /** Refuses a grant whose complete effect cannot be shown. A denial needs no effect. */
-export async function requireExactEffect(dataRoot: string, gate: GateRecord): Promise<void> {
-  const effect = await approvalEffect(dataRoot, gate);
+export async function requireExactEffect(
+  dataRoot: string,
+  gate: GateRecord,
+  caller: StorageCaller,
+  signal?: AbortSignal
+): Promise<void> {
+  const effect = await approvalEffect(dataRoot, gate, caller, signal);
   if (effect.status === 'unavailable')
     throw new OperationError('approval_preview_unavailable', effect.reason, 409);
 }
@@ -65,8 +72,19 @@ async function reviewedTools(
  */
 export async function approvalEffect(
   dataRoot: string,
-  gate: GateRecord
+  gate: GateRecord,
+  caller: StorageCaller,
+  signal?: AbortSignal
 ): Promise<ApprovalEffectPreview> {
+  const goalProjection = await projectGoalGateForReader(dataRoot, gate, {
+    caller,
+    outputThreadId: null,
+    toModel: false,
+    signal,
+  });
+  if (goalProjection.isGoalGate && !goalProjection.visible) {
+    return unavailable('This request names details that cannot be shown here.');
+  }
   const { governedIntent, serverId, toolName, argumentsDigest, canonicalArgumentsJson } = gate;
   const review = serverId ? null : readDefinitionReview(governedIntent);
   const reviewed = review && (await reviewedTools(dataRoot, gate, review));

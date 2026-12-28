@@ -536,19 +536,12 @@ it('Blocker B: withholds a sensitive unsuppressed Knowledge page from Worker rea
     })) as Record<string, unknown>;
     expect(workerNote).not.toHaveProperty('code');
     expect(JSON.stringify(workerNote)).not.toContain('sensitive-ledger');
-    expect(workerNote).toMatchObject({ detailsWithheld: true });
-    expect(
-      (
-        workerNote.cards as {
-          cardId: string;
-          designatedKnowledgePages: string[];
-          detailsWithheld?: boolean;
-        }[]
-      ).find((c) => c.cardId === card.cardId)
-    ).toMatchObject({
-      designatedKnowledgePages: ['open-manual'],
-      detailsWithheld: true,
+    expect(workerNote).toMatchObject({
+      recorded: true,
+      goalId: goal.address.goalId,
+      cardId: card.cardId,
     });
+    expect(workerNote).not.toHaveProperty('cards');
 
     const workerProposal = (await useTool(worker, 'work_goal_card_propose', {
       requestId: randomUUID(),
@@ -556,19 +549,12 @@ it('Blocker B: withholds a sensitive unsuppressed Knowledge page from Worker rea
     })) as Record<string, unknown>;
     expect(workerProposal).not.toHaveProperty('code');
     expect(JSON.stringify(workerProposal)).not.toContain('sensitive-ledger');
-    expect(workerProposal).toMatchObject({ detailsWithheld: true });
-    expect(
-      (
-        workerProposal.cards as {
-          cardId: string;
-          designatedKnowledgePages: string[];
-          detailsWithheld?: boolean;
-        }[]
-      ).find((c) => c.cardId === card.cardId)
-    ).toMatchObject({
-      designatedKnowledgePages: ['open-manual'],
-      detailsWithheld: true,
+    expect(workerProposal).toMatchObject({
+      recorded: true,
+      goalId: goal.address.goalId,
+      disposition: 'proposed',
     });
+    expect(workerProposal).not.toHaveProperty('cards');
 
     const workerGraph = (await useTool(worker, 'work_goal_graph', {})) as Record<string, unknown>;
     expect(workerGraph).not.toHaveProperty('code');
@@ -607,6 +593,136 @@ it('Blocker B: withholds a sensitive unsuppressed Knowledge page from Worker rea
       );
       expect(JSON.stringify(itemBody)).not.toContain('sensitive-ledger');
     }
+
+    // Verdict B (pending & settled previews + attention + approval refusal):
+    // Create page 'masked-ledger', settle one board-change proposal naming it, leave a second
+    // pending proposal naming it, then mask 'masked-ledger' without changing the card.
+    ok(
+      await nb.create(
+        'masked-ledger',
+        normalKnowledgePage(workspaceId, 'Masked ledger', 'Will be masked after proposals.')
+      )
+    );
+    const settledProposalView = ok(
+      await goal.call('goal.change.propose', {
+        ...goal.address,
+        summary: 'Attach masked ledger to card',
+        applyDirectly: false,
+        operations: [
+          {
+            op: 'card.create',
+            description: 'Settled masked page card',
+            disposition: 'backlog',
+            designatedKnowledgePages: ['masked-ledger'],
+          },
+        ],
+      })
+    );
+    const settledReq = settledProposalView.requests.find(
+      (req: { operation: string; state: string }) =>
+        req.operation === 'goal.change.propose' && req.state === 'pending'
+    );
+    expect(settledReq).toBeDefined();
+    ok(
+      await goal.call('goal.change.propose', {
+        ...goal.address,
+        pendingRequestId: settledReq.requestId,
+        decision: 'granted',
+      })
+    );
+
+    const pendingProposalView = ok(
+      await goal.call('goal.change.propose', {
+        ...goal.address,
+        summary: 'Second proposal naming masked ledger',
+        applyDirectly: false,
+        operations: [
+          {
+            op: 'card.create',
+            description: 'Pending masked page card',
+            disposition: 'backlog',
+            designatedKnowledgePages: ['masked-ledger'],
+          },
+        ],
+      })
+    );
+    const pendingReq = pendingProposalView.requests.find(
+      (req: { operation: string; state: string; requestId: string }) =>
+        req.operation === 'goal.change.propose' &&
+        req.state === 'pending' &&
+        req.requestId !== settledReq.requestId
+    );
+    expect(pendingReq).toBeDefined();
+
+    // Mask 'masked-ledger' as administrator.
+    const asAdmin = goal.as(seed.team.administrator);
+    const { notebookRevision: baseRevision } = ok(
+      await asAdmin('knowledge.notebook.list', { workspaceId })
+    );
+    const maskPreview = await asAdmin('knowledge.notebook.mask', {
+      workspaceId,
+      pageId: 'masked-ledger',
+      baseRevision,
+      reason: 'Mask confidential page.',
+    });
+    expect(maskPreview.status, maskPreview.raw).toBe(409);
+    ok(
+      await asAdmin('knowledge.notebook.mask', {
+        workspaceId,
+        pageId: 'masked-ledger',
+        baseRevision,
+        reason: 'Mask confidential page.',
+        confirmationDigest: maskPreview.body.details.confirmationDigest,
+      })
+    );
+
+    // 1. goal.read omits BOTH pending and settled masked requests and sets detailsWithheld.
+    const afterMaskView = await goal.read();
+    expect(afterMaskView.detailsWithheld).toBe(true);
+    expect(
+      afterMaskView.requests.find(
+        (req: { requestId: string }) =>
+          req.requestId === pendingReq.requestId || req.requestId === settledReq.requestId
+      )
+    ).toBeUndefined();
+    expect(JSON.stringify(afterMaskView)).not.toContain('masked-ledger');
+
+    // 2. thread.dashboard marks BOTH pending and settled Goal approvalEffects unavailable without leaking page ID.
+    const dashboard = ok(
+      await goal.call('thread.dashboard', {
+        workspaceId,
+        threadId: goal.address.threadId,
+      })
+    );
+    expect(JSON.stringify(dashboard)).not.toContain('masked-ledger');
+    const dashPending = dashboard.pendingRequests.find(
+      (req: { requestId: string }) => req.requestId === pendingReq.requestId
+    );
+    expect(dashPending).toMatchObject({
+      canRespond: false,
+      approvalEffect: { status: 'unavailable' },
+    });
+    const dashSettled = dashboard.pendingRequests.find(
+      (req: { requestId: string }) => req.requestId === settledReq.requestId
+    );
+    if (dashSettled) {
+      expect(dashSettled.approvalEffect).toMatchObject({ status: 'unavailable' });
+    }
+
+    // 3. attention.list omits the incomplete Goal approval completely.
+    const attention = ok(await goal.call('attention.list', { workspaceId }));
+    expect(JSON.stringify(attention)).not.toContain(pendingReq.requestId);
+    expect(JSON.stringify(attention)).not.toContain('masked-ledger');
+
+    // 4. Granting the masked Goal proposal via approval.respond is refused with 409 before any write.
+    const refusedGrant = await goal.call('approval.respond', {
+      workspaceId,
+      threadId: goal.address.threadId,
+      turnId: pendingReq.turnId,
+      approvalRequestId: pendingReq.requestId,
+      decision: 'granted',
+    });
+    expect(refusedGrant.status).toBe(409);
   } finally {
     await workerProvider.close();
   }

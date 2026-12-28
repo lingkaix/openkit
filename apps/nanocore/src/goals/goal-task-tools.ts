@@ -289,6 +289,7 @@ export function createGoalTaskTools(
             actor,
             delivery: 'model',
             signal,
+            queryContext: { threadId, turnId },
           });
           if (id === 'artifact.read') {
             const { origin } = z

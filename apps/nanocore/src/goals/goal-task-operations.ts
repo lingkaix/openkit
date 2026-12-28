@@ -7,7 +7,6 @@ import {
   PolicyResourceV1Schema,
   RequestIdSchema,
   ThreadIdSchema,
-  type Turn,
   TurnIdSchema,
   TurnStatusSchema,
   WorkspaceIdSchema,
@@ -60,12 +59,7 @@ import {
   rebindQueuedAgentDeliveryInTx,
   recordAgentDeliveryInTx,
 } from '../turns/agent-delivery-operations.js';
-import {
-  activeGoalDecisionsInTx,
-  assertDispatchAllowedByBoard,
-  latestCardSummaryInTx,
-  verifiedCardPath,
-} from './goal-board-check.js';
+import { assertDispatchAllowedByBoard, verifiedCardPath } from './goal-board-check.js';
 import {
   isCardArchived,
   isCardClosed,
@@ -74,11 +68,10 @@ import {
   readCards,
   readTaskLink,
   readTaskLinks,
-  tryReadCard,
   writeTaskLink,
 } from './goal-cards.js';
 import { approvedDomain } from './goal-decisions.js';
-import { goalContentRoot, verifyUpstreamInputInTx } from './goal-evidence.js';
+import { verifyUpstreamInputInTx } from './goal-evidence.js';
 import { goalResults, listGoalEntryItemsInTx } from './goal-results.js';
 import { requireTaskGrant } from './goal-task-admission.js';
 import { requireTaskTakesWork, taskKey } from './goal-task-state.js';
@@ -412,74 +405,6 @@ const admission = z.looseObject({
   hasRoom: z.boolean(),
 });
 
-/** Layered context package projection for a Worker running on one Goal Task Thread. */
-export interface GoalTaskContextView {
-  readonly goalId: string;
-  readonly goalThreadId: string;
-  readonly intent: string;
-  readonly intentRevision: number;
-  readonly card: {
-    readonly cardId: string;
-    readonly description: string;
-    readonly acceptanceCriteria: readonly string[];
-    readonly disposition: string;
-    readonly line: string | null;
-    readonly wave: string | null;
-    readonly labels: readonly string[];
-    readonly parentCardId: string | null;
-    readonly parentIntent: string | null;
-    readonly dependsOn: readonly string[];
-    readonly designatedKnowledgePages: readonly string[];
-    readonly revision: number;
-    readonly requirementRevision: number;
-  };
-  readonly reviewTarget: { readonly itemId: string; readonly digest: string } | null;
-  readonly latestSummary: {
-    readonly itemId: string;
-    readonly body: string;
-    readonly cardRevision: number;
-    readonly requirementRevision: number;
-  } | null;
-  readonly activeDecisions: readonly {
-    readonly itemId: string;
-    readonly scope: string;
-    readonly body: string;
-  }[];
-  readonly upstreamInputs: readonly (
-    | {
-        readonly kind: 'artifact';
-        readonly artifactId: string;
-        readonly artifactVersion: number;
-        readonly digest: string;
-        readonly sourceCardId: string | null;
-        readonly sourceDeliveryItemId: string | null;
-        readonly readable: boolean;
-        readonly exists: boolean;
-        readonly digestMatches: boolean;
-      }
-    | {
-        readonly kind: 'item';
-        readonly threadId: string;
-        readonly turnId: string;
-        readonly itemId: string;
-        readonly digest: string;
-        readonly readable: boolean;
-        readonly exists: boolean;
-        readonly digestMatches: boolean;
-        readonly text: string | null;
-        readonly turn: Pick<Turn, 'id' | 'threadId' | 'fileInputs'> | null;
-      }
-  )[];
-}
-
-const contextInput = z.strictObject({
-  workspaceId: WorkspaceIdSchema,
-  threadId: ThreadIdSchema,
-  turnId: TurnIdSchema,
-  caller,
-});
-type ContextInput = z.output<typeof contextInput>;
-
 export const goalTaskOperations = defineOwnerStorageOperations('History', {
   /** Reads what the Goal's current delegation gives, and whether this call has given its Task already. */
   plan: {
@@ -812,162 +737,5 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         threadId: input.threadId,
         turnId: input.turnId,
       }),
-  },
-  /**
-   * Layered Goal context for a Worker Thread (own header, parent intent, latest readable summary,
-   * active non-superseded decisions, waiting mentions/reports, and resolved upstream inputs).
-   * Never includes sibling card entry streams. Returns null for non-Goal Threads.
-   */
-  context: {
-    kind: 'read',
-    op: 'history.goal.task.context',
-    families: ['workspace'],
-    bindSubject: dbKeyOf,
-    validateInput: (payload: unknown): ContextInput => contextInput.parse(payload),
-    validateOutput: (value: unknown): GoalTaskContextView | null =>
-      value as GoalTaskContextView | null,
-    authorize: (ctx: StorageReadContext, input: ContextInput) =>
-      input.caller.kind === 'core'
-        ? { allowed: true as const, grant: input.caller }
-        : authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (
-      { tx, dataRoot }: StorageReadContext,
-      input: ContextInput
-    ): GoalTaskContextView | null => {
-      const link = readTaskLink(tx, input.threadId);
-      if (!link) return null;
-      const row = readGoal(tx, { workspaceId: input.workspaceId, goalId: link.goalId });
-      if (!row) return null;
-      const card = tryReadCard(tx, link.goalId, link.cardId)?.record;
-      if (!card) return null;
-      const { goal } = row;
-      const owner = ownerOf(input);
-      const taskThread = readThreadRow(tx, owner, input.threadId)?.thread;
-      if (
-        !taskThread ||
-        !mayReadThreadRecord(taskThread, input.caller) ||
-        link.turnId !== input.turnId
-      )
-        throw new StorageOperationRefusalError('not_found');
-      const canReadThread = (tid: string): boolean => {
-        const thread = readThreadRow(tx, owner, tid)?.thread;
-        return !!thread && mayUseThreadForDestination(thread, input.caller, { output: taskThread });
-      };
-      if (!canReadThread(goal.threadId)) throw new StorageOperationRefusalError('not_found');
-      const parent = card.parentCardId
-        ? (tryReadCard(tx, link.goalId, card.parentCardId)?.record ?? null)
-        : null;
-      // Recheck at packaging as well for links admitted before relation validation.
-      const parentCard = parent?.disposition === 'proposed' ? null : parent;
-      const cardTaskThreads = readTaskLinks(tx, link.goalId)
-        .filter((item) => item.cardId === card.cardId)
-        .map((item) => item.threadId);
-      const readableOwnThreads = [goal.threadId, ...cardTaskThreads].filter(canReadThread);
-      const summaryItem = latestCardSummaryInTx(
-        tx,
-        input.workspaceId,
-        link.goalId,
-        card,
-        readableOwnThreads
-      );
-      const decisionItems = activeGoalDecisionsInTx(
-        tx,
-        input.workspaceId,
-        link.goalId,
-        readableOwnThreads,
-        { line: card.line, cardId: card.cardId }
-      );
-      const allCardsById = new Map(readCards(tx, link.goalId).map((c) => [c.cardId, c]));
-      const contentRoot = goalContentRoot(dataRoot, input.workspaceId);
-      const results = goalResults(
-        tx,
-        goal,
-        [...allCardsById.values()],
-        undefined,
-        undefined,
-        contentRoot
-      );
-      const upstreamInputs: GoalTaskContextView['upstreamInputs'] = results
-        .inputs(card, link)
-        .map((pin) => {
-          const verified = verifyUpstreamInputInTx(tx, input.workspaceId, pin, input.caller, {
-            contentRoot,
-            cardsById: allCardsById,
-            destination: { output: taskThread, isForEveryMember: false },
-          });
-          if (pin.kind === 'artifact') {
-            return {
-              kind: 'artifact' as const,
-              artifactId: pin.artifactId,
-              artifactVersion: pin.artifactVersion,
-              digest: pin.digest,
-              sourceCardId: pin.sourceCardId,
-              sourceDeliveryItemId: pin.sourceDeliveryItemId,
-              readable: verified.readable,
-              exists: verified.exists,
-              digestMatches: verified.digestMatches,
-            };
-          }
-          return {
-            kind: 'item' as const,
-            threadId: pin.threadId,
-            turnId: pin.turnId,
-            itemId: pin.itemId,
-            digest: pin.digest,
-            readable: verified.readable,
-            exists: verified.exists,
-            digestMatches: verified.digestMatches,
-            text: verified.text,
-            turn: verified.turn,
-          };
-        });
-      return {
-        goalId: goal.goalId,
-        goalThreadId: goal.threadId,
-        intent: goal.intent,
-        intentRevision: goal.intentRevision,
-        card: {
-          cardId: card.cardId,
-          description: card.description,
-          acceptanceCriteria: card.acceptanceCriteria,
-          disposition: card.disposition,
-          line: card.line,
-          wave: card.wave,
-          labels: card.labels,
-          parentCardId: parentCard?.cardId ?? null,
-          parentIntent: parentCard?.description ?? null,
-          dependsOn: card.dependsOn,
-          designatedKnowledgePages: card.designatedKnowledgePages,
-          revision: card.revision,
-          requirementRevision: card.requirementRevision,
-        },
-        reviewTarget:
-          link.role === 'reviewer'
-            ? (upstreamInputs.flatMap((pin) =>
-                pin.kind === 'item' &&
-                pin.itemId === link.deliveryItemId &&
-                pin.readable &&
-                pin.exists &&
-                pin.digestMatches
-                  ? [{ itemId: pin.itemId, digest: pin.digest }]
-                  : []
-              )[0] ?? null)
-            : null,
-        latestSummary: summaryItem
-          ? {
-              itemId: summaryItem.item.id,
-              body: summaryItem.entry.body,
-              cardRevision: summaryItem.entry.cardRevision,
-              requirementRevision: summaryItem.entry.requirementRevision,
-            }
-          : null,
-        activeDecisions: decisionItems.flatMap((item) =>
-          item.goalEntry?.kind === 'decision'
-            ? [{ itemId: item.id, scope: item.goalEntry.scope, body: item.goalEntry.body }]
-            : []
-        ),
-        upstreamInputs,
-      };
-    },
   },
 });

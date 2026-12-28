@@ -1,6 +1,5 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
 import { sha256Hex } from '@openkit/protocol/digest';
-import type { GoalView } from '@openkit/protocol/retained';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -31,13 +30,12 @@ import { CORE_CALLER, mayReadLess, type StorageCaller } from '../storage/storage
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import { agentDeliveryOperations } from '../turns/agent-delivery-operations.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
-import { queryCardGraph } from './goal-board-check.js';
 import { goalOperations } from './goal-commands.js';
-import { projectGoalKnowledgePages } from './goal-knowledge-projection.js';
-import { goalActor } from './goal-owner.js';
+import { goalActor } from './goal-delegation.js';
 import { goalSettleOperations } from './goal-settle-operations.js';
 import { createGoalTaskTools, type GoalTurn } from './goal-task-tools.js';
 import { type DueGoal, type GoalScanHit, goalWakeOperations } from './goal-wake-operations.js';
+import { readProjectedGoal, readProjectedGoalDecisions } from './index.js';
 
 /** The role under which people and administrators choose the model of the Coordinator. */
 const COORDINATOR_ROLE_ID = 'goal-orchestrator';
@@ -368,11 +366,10 @@ export function createGoalCoordinator(
       content,
       contentDigest,
     }));
-    const activeDecisions = await getCoreStorageClient(dataRoot).read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
-      goalOperations.ops.decisions,
-      { workspaceId, threadId, goalId, outputThreadId, caller },
-      { signal }
+    const activeDecisions = await readProjectedGoalDecisions(
+      dataRoot,
+      { workspaceId, threadId, goalId },
+      { caller, outputThreadId, signal }
     );
     return {
       input: { activeDecisions, rules },
@@ -394,12 +391,7 @@ export function createGoalCoordinator(
     };
   }
 
-  function coordinatorTools(
-    goal: GoalTurn,
-    actor: Actor,
-    outputThreadId: string,
-    readCaller: (end: AbortSignal) => Promise<StorageCaller>
-  ) {
+  function coordinatorTools(goal: GoalTurn, actor: Actor, outputThreadId: string) {
     const { workspaceId, turnId } = goal;
     const requestId = (id: string, occurrence: number) =>
       uuidv5(JSON.stringify(['goal-coordinator-tool', turnId, id, occurrence]));
@@ -409,7 +401,14 @@ export function createGoalCoordinator(
       request: string,
       end: AbortSignal
     ) =>
-      invoke(id, value, { kind: 'coordinator', actor, ...goal, requestId: request, signal: end });
+      invoke(id, value, {
+        kind: 'coordinator',
+        actor,
+        ...goal,
+        requestId: request,
+        signal: end,
+        queryContext: { threadId: outputThreadId, turnId },
+      });
 
     const goalTool = (id: JsonOperationId): AgentTool =>
       createOperationTool(id, {
@@ -427,54 +426,8 @@ export function createGoalCoordinator(
         values: (_id, occurrence) => ({ requestId: requestId(id, occurrence) }),
         invoke: async (_id, value, end) => {
           const { requestId: request } = value as { requestId?: string };
-          if (id === 'goal.read') {
-            const caller = await readCaller(end);
-            const rawView =
-              outputThreadId === goal.threadId
-                ? ((await asCoordinator(id, value, request ?? requestId(id, 0), end)) as GoalView)
-                : await getCoreStorageClient(dataRoot).read(
-                    await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal: end }),
-                    goalOperations.ops.read,
-                    {
-                      workspaceId,
-                      threadId: goal.threadId,
-                      goalId: goal.goalId,
-                      caller,
-                      outputThreadId,
-                    },
-                    { signal: end }
-                  );
-            return await projectGoalKnowledgePages(dataRoot, rawView, caller, {
-              outputThreadId,
-              toModel: true,
-              signal: end,
-            });
-          }
-          if (id === 'goal.graph' && outputThreadId !== goal.threadId) {
-            const { cardId } = value as { cardId: string };
-            const caller = await readCaller(end);
-            const rawView = await getCoreStorageClient(dataRoot).read(
-              await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal: end }),
-              goalOperations.ops.read,
-              {
-                workspaceId,
-                threadId: goal.threadId,
-                goalId: goal.goalId,
-                caller,
-                outputThreadId,
-              },
-              { signal: end }
-            );
-            return queryCardGraph(rawView.cards, cardId);
-          }
-          // A read has no request of its own.
-          const result = await asCoordinator(id, value, request ?? requestId(id, 0), end);
-          if (id === 'goal.graph' || outputThreadId === goal.threadId) return result;
-          return projectGoalKnowledgePages(dataRoot, result as GoalView, await readCaller(end), {
-            outputThreadId,
-            toModel: true,
-            signal: end,
-          });
+          // Every Goal read, graph, and write routes through the single destination-aware Goal reader.
+          return asCoordinator(id, value, request ?? requestId(id, 0), end);
         },
       });
     const knowledgeTool = (id: 'knowledge.ask' | 'knowledge.tell'): AgentTool =>
@@ -521,25 +474,18 @@ export function createGoalCoordinator(
     const { requestId, asCoordinator, goalTool, knowledgeTool } = coordinatorTools(
       goal,
       actor,
-      threadId,
-      () => requireAuthority(actor, workspaceId)
+      threadId
     );
     const reader = await requireAuthority(actor, workspaceId);
     const [rights, liveDelegation] = await Promise.all([
       knowledgeRights(actor, workspaceId, [threadId], signal),
       hasLiveDelegation(goal, reader, signal),
     ]);
-    const rawView = (await asCoordinator(
-      'goal.read',
-      {},
-      requestId('goal.read', 0),
-      signal
-    )) as GoalView;
-    const view = await projectGoalKnowledgePages(dataRoot, rawView, reader, {
-      outputThreadId: threadId,
-      toModel: true,
-      signal,
-    });
+    const view = await readProjectedGoal(
+      dataRoot,
+      { workspaceId, threadId, goalId: goal.goalId },
+      { caller: reader, outputThreadId: threadId, toModel: true, signal }
+    );
     const client = getCoreStorageClient(dataRoot);
     const recipient = { workspaceId, recipientThreadId: threadId, recipientTurnId: turnId };
     const queued = await client.read(
@@ -811,17 +757,11 @@ export function createGoalCoordinator(
     const liveDelegation = canWriteKnowledge
       ? await hasLiveDelegation({ workspaceId, threadId: goalThreadId, goalId }, caller, signal)
       : false;
-    const rawView = await getCoreStorageClient(dataRoot).read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
-      goalOperations.ops.read,
-      { workspaceId, threadId: goalThreadId, goalId, caller, outputThreadId: conversationThreadId },
-      { signal }
+    const view = await readProjectedGoal(
+      dataRoot,
+      { workspaceId, threadId: goalThreadId, goalId },
+      { caller, outputThreadId: conversationThreadId, toModel: true, signal }
     );
-    const view = await projectGoalKnowledgePages(dataRoot, rawView, caller, {
-      outputThreadId: conversationThreadId,
-      toModel: true,
-      signal,
-    });
     const context = await guidance(
       { workspaceId, threadId: goalThreadId, goalId },
       conversationThreadId,
@@ -831,17 +771,7 @@ export function createGoalCoordinator(
     const { goalTool, knowledgeTool } = coordinatorTools(
       { workspaceId, threadId: goalThreadId, goalId, turnId },
       actor,
-      conversationThreadId,
-      (end) =>
-        currentConversationReader(
-          actor,
-          workspaceId,
-          conversationThreadId,
-          goalThreadId,
-          caller,
-          canWrite,
-          end
-        )
+      conversationThreadId
     );
     const promptPayload = JSON.stringify({
       ...context.input,

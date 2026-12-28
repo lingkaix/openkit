@@ -2,6 +2,7 @@ import { operationsWorkOperations } from '../administration/operations-work-oper
 import { evaluationStorageOperations } from '../evaluation/evaluation-storage.js';
 import { presentationWrites } from '../generative-ui/presentations.js';
 import { goalOperations } from '../goals/goal-commands.js';
+import { goalReaderOperations } from '../goals/goal-reader.js';
 import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
@@ -56,6 +57,7 @@ export const historyStorageBundles: readonly SealedStorageOperationBundle[] = [
   gateDeliveryOperations,
   gateStorageOperations,
   goalOperations,
+  goalReaderOperations,
   goalSettleOperations,
   goalTaskOperations,
   goalWakeOperations,

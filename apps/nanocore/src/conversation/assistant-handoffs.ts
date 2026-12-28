@@ -4,7 +4,7 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { createdGoalIds, goalOperations } from '../goals/goal-commands.js';
+import { confirmedGoalIds, verifyConfirmedGoalHandoff } from '../goals/index.js';
 import { handoffIds } from '../history/assistant-handoff.js';
 import type { ConfirmedHandoff, HandoffOutcome } from '../history/assistant-handoff-operations.js';
 import {
@@ -18,7 +18,7 @@ import {
   type SettledThread,
 } from '../history/gate-delivery.js';
 import type { WorkerTurnFacts } from '../history/turn-command-operations.js';
-import { getThread, getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { NameNewThread } from '../llm/title-generation.js';
 import { admitRequest } from '../operation-admission.js';
@@ -27,7 +27,6 @@ import {
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
@@ -142,15 +141,18 @@ export function createAssistantHandoffs(
       throw error;
     }
     if (handoff.kind === 'goal') {
-      const { goalId, threadId } = createdGoalIds(ids.goalRequestId);
-      if (!(await known(() => getThread(receiving, threadId)))) return 'absent';
-      const view = await known(() => readGoalAsCore(handoff.targetWorkspaceId, threadId, goalId));
-      const goal = view?.goal;
-      return goal &&
-        goal.responsibleUserId === actor.userId &&
-        goal.intentHistory[0]?.intent === handoff.intent
-        ? 'ours'
-        : 'other';
+      const { goalId, threadId } = confirmedGoalIds(ids.goalRequestId);
+      return (
+        (await known(() =>
+          verifyConfirmedGoalHandoff(dataRoot, {
+            workspaceId: handoff.targetWorkspaceId,
+            threadId,
+            goalId,
+            expectedUserId: actor.userId,
+            expectedIntent: handoff.intent,
+          })
+        )) ?? 'absent'
+      );
     }
     const turn = await known(() => getTurn(receiving, ids.taskTurnId));
     if (!turn) return 'absent';
@@ -162,17 +164,6 @@ export function createAssistantHandoffs(
       words.text === handoff.input
       ? 'ours'
       : 'other';
-  }
-
-  /** Reads a Goal as Core, to compare it with the work that a person confirmed. */
-  async function readGoalAsCore(workspaceId: string, threadId: string, goalId: string) {
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-    return getCoreStorageClient(dataRoot).read(target, goalOperations.ops.read, {
-      workspaceId,
-      threadId,
-      goalId,
-      caller: CORE_CALLER,
-    });
   }
 
   /**
@@ -209,7 +200,7 @@ export function createAssistantHandoffs(
       return { kind: 'refused', summary };
     }
     const { goalRequestId, taskThreadId, taskTurnId } = handoffIds(requestId);
-    const goal = createdGoalIds(goalRequestId);
+    const goal = confirmedGoalIds(goalRequestId);
     const receivingThreadId = handoff.kind === 'task' ? taskThreadId : goal.threadId;
     const place =
       targetWorkspaceId === thread.workspaceId

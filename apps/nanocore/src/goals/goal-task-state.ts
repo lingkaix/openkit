@@ -1,14 +1,23 @@
+import type { Thread } from '@openkit/protocol';
+import { readThreadRow } from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
 } from '../storage/core-write-operation-table.js';
-import { type GoalFact, goalState, readGoal } from '../storage/lifecycle-bindings-agents.js';
+import {
+  type GoalFact,
+  goalState,
+  isOpenGoal,
+  readGoal,
+  readGoalOfThread,
+} from '../storage/lifecycle-bindings-agents.js';
 import {
   isTaskEnded,
   readTask,
   type TaskRow,
   taskAgent,
 } from '../storage/lifecycle-bindings-tasks.js';
+import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { readTaskLink, readTaskLinks } from './goal-cards.js';
 
 /*
@@ -76,4 +85,101 @@ export function whyNoTaskWork(
 /** The Agent slot of a Worker Turn in a Task Thread, or null for any other Thread. */
 export function taskAgentKey(tx: StorageReadTx, workspaceId: string, threadId: string) {
   return readTaskLink(tx, threadId) ? taskAgent(requireTask(tx, workspaceId, threadId)) : null;
+}
+
+/** Resolves the Goal ID owned by `threadId`, or undefined when `threadId` is not a Goal Thread. */
+export function goalIdOfThreadInTx(tx: StorageReadTx, threadId: string): string | undefined {
+  return tx.get<{ readonly id: string }>(
+    'SELECT goal_id AS id FROM goals WHERE thread_id=?',
+    threadId
+  )?.id;
+}
+
+/** True when `userId` is the responsible person of the Goal owning `threadId` or its Task link. */
+export function isViewerResponsibleForGoalThreadInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  userId: string
+): boolean {
+  const goalRow =
+    tx.get<{ readonly goalId: string }>(
+      'SELECT goal_id AS goalId FROM goals WHERE thread_id = ?',
+      threadId
+    ) ??
+    (() => {
+      const link = readTaskLink(tx, threadId);
+      return link ? { goalId: link.goalId } : null;
+    })();
+  if (!goalRow) return false;
+  const loaded = readGoal(tx, { workspaceId, goalId: goalRow.goalId });
+  return loaded?.goal.responsibleUserId === userId;
+}
+
+/** Caller-filtered Goal summary for dashboard and conversation-activity reads inside a tx. */
+export function readGoalThreadSummaryInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  threadId: string,
+  caller: StorageCaller
+): {
+  readonly open: boolean;
+  readonly updatedAt: string;
+  readonly taskThreadIds: readonly string[];
+} | null {
+  const work = readGoalOfThread(tx, { workspaceId, threadId });
+  if (!work) return null;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const taskThreadIds = work.taskThreadIds.filter((tid) => {
+    const taskThread = readThreadRow(tx, owner, tid)?.thread;
+    return !!taskThread && mayReadThreadRecord(taskThread, caller);
+  });
+  return {
+    open: work.goal.disposition === null,
+    updatedAt: work.goal.updatedAt,
+    taskThreadIds,
+  };
+}
+
+/** Caller-checked link from a conversation Thread to its open Goal inside a tx. */
+export function readConversationGoalLinkInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  thread: Pick<Thread, 'id' | 'threadSource' | 'parentThreadId'>,
+  caller: StorageCaller
+): {
+  readonly goalId: string;
+  readonly intentRevision: number;
+  readonly goalThreadId: string;
+  readonly isLinkedConversation: boolean;
+} | null {
+  const readVisible = (tid: string) => {
+    const rowThread = readThreadRow(tx, { kind: 'workspace', workspaceId }, tid)?.thread;
+    if (!rowThread || !mayReadThreadRecord(rowThread, caller))
+      throw new StorageOperationRefusalError('not_found');
+    const goalId = goalIdOfThreadInTx(tx, tid);
+    if (!goalId) return null;
+    const row = readGoal(tx, { workspaceId, goalId });
+    if (!row || row.goal.threadId !== tid) throw new StorageOperationRefusalError('not_found');
+    return row;
+  };
+  const directGoal = readVisible(thread.id);
+  const linkedGoal =
+    !directGoal && thread.threadSource === 'conversation' && thread.parentThreadId
+      ? (() => {
+          try {
+            return readVisible(thread.parentThreadId);
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+  const row = directGoal ?? linkedGoal;
+  if (!row || !isOpenGoal(row)) return null;
+  return {
+    goalId: row.goal.goalId,
+    intentRevision: row.goal.intentRevision,
+    goalThreadId: row.goal.threadId,
+    isLinkedConversation: directGoal === null,
+  };
 }

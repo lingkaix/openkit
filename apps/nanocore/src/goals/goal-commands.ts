@@ -71,10 +71,8 @@ import {
 import { recordAgentDeliveryInTx } from '../turns/agent-delivery-operations.js';
 import {
   activeGoalDecisionsInTx,
-  checkGoalBoard,
   hasCardRelationViolation,
   nextCardSummaryOrderInTx,
-  queryCardGraph,
   validateCardRelations,
   verifiedCardPath,
 } from './goal-board-check.js';
@@ -102,7 +100,6 @@ import {
   endGoalEffects,
   endGoalRequests,
   goalIntentOf,
-  requireApprovableGoalRequest,
 } from './goal-decisions.js';
 import {
   buildCommittedGoalDelegation,
@@ -116,7 +113,7 @@ import {
   goalContentRoot,
   sanitizeAuditOperationsForGoalThread,
 } from './goal-evidence.js';
-import { projectGoal, visibleGoal } from './goal-owner.js';
+import { projectGoalInTx, visibleGoalInTx } from './goal-reader.js';
 import { goalResults } from './goal-results.js';
 import { returnAllowance, StoredGoalCardV1Schema } from './goal-retained-v1.js';
 import { cancelCard, stopCardEffects, stopGoal } from './goal-stop.js';
@@ -160,8 +157,6 @@ const goalRead = lookup.extend({
   coordinatorTurnId: TurnIdSchema.optional(),
   inputAt: z.strictObject({ cardId: id, revision }).optional(),
 });
-const decisionLookup = lookup.extend({ goalId: id, outputThreadId: ThreadIdSchema });
-const decisionView = z.array(GoalEntryPayloadSchema.options[1].extend({ itemId: id }));
 const requestLookup = z.strictObject({
   ...scope,
   threadId: ThreadIdSchema,
@@ -170,8 +165,6 @@ const requestLookup = z.strictObject({
   operation: z.enum([BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE]),
 });
 type RequestLookup = z.output<typeof requestLookup>;
-const approvalCheck = z.strictObject({ ...scope, pendingRequestId: id });
-type ApprovalCheck = z.output<typeof approvalCheck>;
 const coordinatorCheck = z.strictObject({
   ...scope,
   threadId: ThreadIdSchema,
@@ -348,7 +341,7 @@ function original(input: Change) {
   return JSON.stringify([input.operation, input.actor.userId, input.requestId]);
 }
 function current(tx: StorageReadTx, input: Change) {
-  const row = visibleGoal(tx, addressOf(input), input.caller);
+  const row = visibleGoalInTx(tx, addressOf(input), input.caller);
   if (!row) throw new StorageOperationRefusalError('not_found');
   return row;
 }
@@ -2239,25 +2232,28 @@ function write<K extends GoalCommand>(operation: K) {
       requested: (_ctx: StorageReadContext, input: Change) => addressOf(input).goalId,
       key: (view: GoalCommandResult) => view.goal?.goalId ?? '',
       ...(isCascading ? { freshWriteField: 'affected' as const } : {}),
-      project: (tx: StorageReadTx, input: Change): GoalCommandResult =>
-        projectGoal(
-          tx,
-          current(tx, input),
-          input.caller,
-          input.contentRoot,
-          undefined,
-          coordinatorTurnOf(input)
-            ? requireRunningCoordinator(
-                tx,
-                current(tx, input),
-                coordinatorTurnOf(input)!,
-                input.caller,
-                true
-              )
-            : 'workerTurnId' in input && input.workerTurnId
-              ? input.targetThreadId
-              : undefined
-        ),
+      project: (tx: StorageReadTx, input: Change): GoalCommandResult => {
+        const outputThreadId = coordinatorTurnOf(input)
+          ? requireRunningCoordinator(
+              tx,
+              current(tx, input),
+              coordinatorTurnOf(input)!,
+              input.caller,
+              true
+            )
+          : 'workerTurnId' in input && input.workerTurnId
+            ? (input.targetThreadId ?? null)
+            : null;
+        return projectGoalInTx(tx, current(tx, input), {
+          caller: input.caller,
+          contentRoot: input.contentRoot,
+          outputThreadId,
+          toModel: Boolean(
+            coordinatorTurnOf(input) || ('workerTurnId' in input && input.workerTurnId)
+          ),
+          readableKnowledgePages: null,
+        });
+      },
     },
     receipt: {
       mode: 'required' as const,
@@ -2335,77 +2331,19 @@ export const goalOperations = defineOwnerStorageOperations('History', {
     authorize: (ctx: StorageReadContext, input: Lookup) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     handler: (ctx: StorageReadContext, input: z.output<typeof goalRead>) => {
-      const row = visibleGoal(ctx.tx, input, input.caller);
+      const row = visibleGoalInTx(ctx.tx, input, input.caller);
       const output =
         row && input.coordinatorTurnId
           ? requireRunningCoordinator(ctx.tx, row, input.coordinatorTurnId, input.caller)
-          : input.outputThreadId;
-      return projectGoal(
-        ctx.tx,
-        row,
-        input.caller,
-        goalContentRoot(ctx.dataRoot, input.workspaceId),
-        input.inputAt,
-        output
-      );
-    },
-  },
-  decisions: {
-    kind: 'read',
-    op: 'history.goal.decisions',
-    families: ['workspace'],
-    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => decisionLookup.parse(payload),
-    validateOutput: (value: unknown) => decisionView.parse(value),
-    authorize: (ctx: StorageReadContext, input: Lookup) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: ({ tx }: StorageReadContext, input: z.output<typeof decisionLookup>) => {
-      const { workspaceId, goalId, threadId, caller, outputThreadId } = input;
-      const owner = { kind: 'workspace' as const, workspaceId };
-      const output = readThreadRow(tx, owner, outputThreadId)?.thread;
-      if (
-        !visibleGoal(tx, input, caller) ||
-        !output ||
-        !mayReadThreadRecord(output, caller) ||
-        (output.id !== threadId &&
-          (output.threadSource !== 'conversation' || output.parentThreadId !== threadId))
-      )
-        throw new StorageOperationRefusalError('not_found');
-      const visible = [threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)].filter(
-        (id) => {
-          const source = readThreadRow(tx, owner, id)?.thread;
-          return source && mayUseThreadForDestination(source, caller, { output });
-        }
-      );
-      if (!visible.includes(threadId)) throw new StorageOperationRefusalError('not_found');
-      // Goal Thread entries are ordered by admission. Put new directions before Task decisions.
-      return activeGoalDecisionsInTx(tx, workspaceId, goalId, visible)
-        .reverse()
-        .sort((a, b) => Number(b.threadId === threadId) - Number(a.threadId === threadId))
-        .flatMap(({ id, goalEntry }) =>
-          goalEntry?.kind === 'decision' ? [{ ...goalEntry, itemId: id }] : []
-        );
-    },
-  },
-  check: {
-    kind: 'read',
-    op: 'history.goal.check',
-    families: ['workspace'],
-    bindSubject: (input: Lookup) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => lookup.parse(payload),
-    validateOutput: (value: unknown) => GoalViewSchema.shape.board.unwrap().parse(value),
-    authorize: (ctx: StorageReadContext, input: Lookup) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: Lookup) => {
-      const row = visibleGoal(ctx.tx, input, input.caller);
-      if (!row) throw new StorageOperationRefusalError('not_found');
-      return checkGoalBoard(
-        ctx.tx,
-        row,
-        Date.now(),
-        input.caller,
-        goalContentRoot(ctx.dataRoot, input.workspaceId)
-      );
+          : (input.outputThreadId ?? null);
+      return projectGoalInTx(ctx.tx, row, {
+        caller: input.caller,
+        contentRoot: goalContentRoot(ctx.dataRoot, input.workspaceId),
+        inputAt: input.inputAt,
+        outputThreadId: output,
+        toModel: Boolean(input.coordinatorTurnId),
+        readableKnowledgePages: null,
+      });
     },
   },
   'goal.create': write('goal.create'),
@@ -2421,33 +2359,6 @@ export const goalOperations = defineOwnerStorageOperations('History', {
   'goal.conversation.link': write('goal.conversation.link'),
   'goal.completion.accept': write('goal.completion.accept'),
   'goal.cancel': write('goal.cancel'),
-  graph: {
-    kind: 'read',
-    op: 'history.goal.graph',
-    families: ['workspace'],
-    bindSubject: (input: Lookup & { readonly cardId: string }) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => lookup.extend({ cardId: id }).parse(payload),
-    validateOutput: (value: unknown) =>
-      z
-        .strictObject({
-          blockers: z.array(id),
-          ancestors: z.array(id),
-          descendants: z.array(id),
-          replacedChain: z.array(id),
-        })
-        .parse(value),
-    authorize: (ctx: StorageReadContext, input: Lookup & { readonly cardId: string }) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    handler: (ctx: StorageReadContext, input: Lookup & { readonly cardId: string }) => {
-      const row = visibleGoal(ctx.tx, input, input.caller);
-      if (!row) throw new StorageOperationRefusalError('not_found');
-      return queryCardGraph(
-        projectGoal(ctx.tx, row, input.caller, goalContentRoot(ctx.dataRoot, input.workspaceId))
-          .cards,
-        input.cardId
-      );
-    },
-  },
   request: {
     kind: 'read',
     op: 'history.goal.request',
@@ -2459,7 +2370,7 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     /** Finds one request of a Goal and the Turn that raised it. */
     handler: (ctx: StorageReadContext, input: RequestLookup) => {
-      const row = visibleGoal(ctx.tx, input, input.caller);
+      const row = visibleGoalInTx(ctx.tx, input, input.caller);
       const gate = selectGateRow(ctx.tx, input.pendingRequestId);
       const intent = gate && goalIntentOf(gate);
       if (
@@ -2485,28 +2396,10 @@ export const goalOperations = defineOwnerStorageOperations('History', {
     authorize: (ctx: StorageReadContext, input: CoordinatorCheck) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     handler: (ctx: StorageReadContext, input: CoordinatorCheck) => {
-      const row = visibleGoal(ctx.tx, input, input.caller);
+      const row = visibleGoalInTx(ctx.tx, input, input.caller);
       if (!row) throw new StorageOperationRefusalError('not_found');
       if (!isOpenGoal(row)) throw new StorageOperationRefusalError('goal_closed');
       requireRunningCoordinator(ctx.tx, row, input.turnId, input.caller);
-      return null;
-    },
-  },
-  approvable: {
-    kind: 'read',
-    op: 'history.goal.approvable',
-    families: ['workspace'],
-    bindSubject: (input: ApprovalCheck) => `workspace:${input.workspaceId}`,
-    validateInput: (payload: unknown) => approvalCheck.parse(payload),
-    validateOutput: (value: unknown) => z.null().parse(value),
-    authorize: (ctx: StorageReadContext, input: ApprovalCheck) =>
-      authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
-    /** Answers nothing when an open request can be approved now, and refuses otherwise. */
-    handler: (ctx: StorageReadContext, input: ApprovalCheck) => {
-      const gate = selectGateRow(ctx.tx, input.pendingRequestId);
-      const intent = gate && gate.workspace_id === input.workspaceId ? goalIntentOf(gate) : null;
-      if (!gate || !intent) throw new StorageOperationRefusalError('not_found');
-      requireApprovableGoalRequest(ctx.tx, gate, intent, input.caller, ctx.dataRoot);
       return null;
     },
   },
@@ -2522,7 +2415,7 @@ export const goalOperations = defineOwnerStorageOperations('History', {
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     handler: (ctx: StorageReadContext, input: Lookup) => {
       if (input.caller.kind !== 'user') return false;
-      const row = visibleGoal(ctx.tx, input, input.caller);
+      const row = visibleGoalInTx(ctx.tx, input, input.caller);
       if (!row) return false;
       const grant = resolveCurrentGoalDelegation(row, Date.now());
       return grant !== null && grant.grantorUserId === input.caller.userId;

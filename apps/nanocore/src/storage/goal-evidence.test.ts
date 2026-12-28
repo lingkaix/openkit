@@ -7,6 +7,7 @@ import { FileStorageAdmission } from '../files/file-admission.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
+import { readProjectedGoalTaskContext } from '../goals/index.js';
 import { workerInputId } from '../history/core-run-turns.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
@@ -323,12 +324,15 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
       },
       hasRoom: true,
     });
-    const reviewerContext = await client.read(target, goalTaskOperations.ops.context, {
-      workspaceId: address.workspaceId,
-      caller: address.caller,
-      threadId: reviewerTask.threadId,
-      turnId: reviewerTask.turnId,
-    });
+    const reviewerContext = await readProjectedGoalTaskContext(
+      fixture.dataRoot,
+      {
+        workspaceId: address.workspaceId,
+        threadId: reviewerTask.threadId,
+        turnId: reviewerTask.turnId,
+      },
+      { caller: address.caller }
+    );
     expect(reviewerContext?.upstreamInputs).toContainEqual(
       expect.objectContaining({
         kind: 'artifact',

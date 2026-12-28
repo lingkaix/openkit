@@ -7,8 +7,8 @@ import {
   evidenceBundleFromRow,
 } from '../files/evidence-bundle-records.js';
 import { artifactFilePayloadPath, verifyArtifactFileDigest } from '../files/file-records.js';
-import { readGoalItemFile } from '../goals/goal-evidence.js';
 import { StoredGoalCardTaskV1Schema, StoredGoalCardV1Schema } from '../goals/goal-retained-v1.js';
+import { readGoalBackupItemFileInTx } from '../goals/goal-stop.js';
 import { expectWorkerFile } from '../runtime/kept-worker-files.js';
 import { type RuntimeEvidenceRow, runtimeEvidenceFromRow } from '../runtime/runtime-evidence-v1.js';
 import { readGoal } from '../storage/lifecycle-bindings-agents.js';
@@ -341,7 +341,7 @@ const goals: WorkspaceRecords = {
             item &&
             ('value' in item.entry
               ? item.entry.value
-              : readGoalItemFile(
+              : readGoalBackupItemFileInTx(
                   copy.tx,
                   workspaceId,
                   pin.deliveryItemId,

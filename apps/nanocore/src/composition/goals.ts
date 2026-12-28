@@ -1,18 +1,16 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { goalOperations } from '../goals/goal-commands.js';
 import { createGoalCoordinator } from '../goals/goal-coordinator.js';
 import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from '../goals/goal-decisions.js';
 import { createGoalOperationImplementations } from '../goals/goal-operation-implementations.js';
+import { isGoalGateApprovable } from '../goals/index.js';
 import { onThreadSettled } from '../history/gate-delivery.js';
 import type { CommandIntentCheck } from '../history/pending-request-operations.js';
 import { closedThreadsOf } from '../history/thread-access.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { isCurrentDeploymentAdministrator } from '../policy/operation-authorizer.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 import type { GatewayModule } from './gateway.js';
@@ -31,7 +29,10 @@ export function createGoalsModule(
   const coordinator = createGoalCoordinator(services, gateway, turns, admission);
   let stopListening = () => {};
   // `approval.respond` has admitted the person; only the Goal decides whether the request still fits.
-  const approvable: CommandIntentCheck = async ({ workspaceId, requestId }, actor) => {
+  const approvable: CommandIntentCheck = async (
+    { workspaceId, threadId, requestId, governedIntent },
+    actor
+  ) => {
     const caller = await withWorkerWorkspaceMembership(
       operationAdmission,
       workspaceAuthority(operationAdmission, actor, workspaceId),
@@ -47,10 +48,11 @@ export function createGoalsModule(
         };
       }
     );
-    await getCoreStorageClient(dataRoot).read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-      goalOperations.ops.approvable,
-      { workspaceId, pendingRequestId: requestId, caller }
+    const goalId = typeof governedIntent?.goalId === 'string' ? governedIntent.goalId : null;
+    await isGoalGateApprovable(
+      dataRoot,
+      { workspaceId, threadId, goalId, pendingRequestId: requestId },
+      caller
     );
   };
   return {

@@ -1,7 +1,7 @@
 import { createAssistantHandoffs } from '../conversation/assistant-handoffs.js';
 import { createConversationOperations } from '../conversation/conversation-operations.js';
 import type { AttentionSource } from '../entry/attention.js';
-import type { GoalCoordinator } from '../goals/goal-coordinator.js';
+import type { GoalCoordinator } from '../goals/index.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';

@@ -16,7 +16,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Change, goalOperations } from './goal-commands.js';
 import type { GoalCoordinator } from './goal-coordinator.js';
 import { BOARD_CHANGE_APPROVAL, COMPLETION_ACCEPTANCE } from './goal-decisions.js';
-import { projectGoalKnowledgePages } from './goal-knowledge-projection.js';
+import { readProjectedGoal, readProjectedGoalGraph } from './index.js';
 
 type OmitAuthority<T> = T extends Change
   ? Omit<T, 'caller' | 'actor' | 'coordinatorTurnId'>
@@ -38,6 +38,20 @@ export function createGoalOperationImplementations(
   coordinator: GoalCoordinator,
   nameNewThread: NameNewThread
 ) {
+  const readContextOf = (context: AdmittedOperationContext, goalThreadId: string) => {
+    const toModel = context.kind === 'coordinator' || context.delivery === 'model';
+    const outputThreadId = toModel
+      ? (context.queryContext?.threadId ??
+        (context.kind === 'coordinator' ? context.threadId : goalThreadId))
+      : null;
+    return {
+      caller: context.caller,
+      outputThreadId,
+      toModel,
+      signal: context.signal,
+    };
+  };
+
   async function commandWithReplay(
     context: AdmittedOperationContext,
     input: OmitAuthority<Change>
@@ -87,10 +101,21 @@ export function createGoalOperationImplementations(
           write
         )
       : await write(context.caller);
-    const projectedValue = await projectGoalKnowledgePages(dataRoot, result.value, context.caller, {
-      toModel: byCoordinator,
-      signal: context.signal,
-    });
+    const writtenGoal = result.value.goal;
+    const projectedValue = writtenGoal
+      ? {
+          ...(await readProjectedGoal(
+            dataRoot,
+            {
+              workspaceId: writtenGoal.workspaceId,
+              threadId: writtenGoal.threadId,
+              goalId: writtenGoal.goalId,
+            },
+            readContextOf(context, writtenGoal.threadId)
+          )),
+          ...(result.value.affected !== undefined ? { affected: result.value.affected } : {}),
+        }
+      : result.value;
     const projectedResult = { ...result, value: projectedValue };
     const { goal } = projectedValue;
     if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
@@ -173,28 +198,12 @@ export function createGoalOperationImplementations(
       inputAt?: { cardId: string; revision: number } | undefined;
     }
   ) {
-    const target = await workspaceTarget(dataRoot, workspaceId, {
-      access: 'read',
-      signal: context.signal,
-    });
     await context.recheckAdmission?.();
-    const readView = await getCoreStorageClient(dataRoot).read(
-      target,
-      goalOperations.ops.read,
-      {
-        workspaceId,
-        threadId,
-        goalId,
-        inputAt,
-        ...(context.kind === 'coordinator' ? { coordinatorTurnId: context.turnId } : {}),
-        caller: context.caller,
-      },
-      { signal: context.signal }
+    return readProjectedGoal(
+      dataRoot,
+      { workspaceId, threadId, goalId, inputAt },
+      readContextOf(context, threadId)
     );
-    return projectGoalKnowledgePages(dataRoot, readView, context.caller, {
-      toModel: context.kind === 'coordinator',
-      signal: context.signal,
-    });
   }
   /** The same decision as `approval.respond`, answered with the Goal that it changed. */
   async function decide(
@@ -293,29 +302,17 @@ export function createGoalOperationImplementations(
     'goal.cancel': (input, context) => runCascadingGoalCommand(context, 'goal.cancel', input),
     'goal.read': (input, context) => view(context, input),
     'goal.graph': async (input, context) => {
-      const target = await workspaceTarget(dataRoot, input.workspaceId, {
-        access: 'read',
-        signal: context.signal,
-      });
       await context.recheckAdmission?.();
-      const graph = await getCoreStorageClient(dataRoot).read(
-        target,
-        goalOperations.ops.graph,
+      return readProjectedGoalGraph(
+        dataRoot,
         {
           workspaceId: input.workspaceId,
           threadId: input.threadId,
           goalId: input.goalId,
           cardId: input.cardId,
-          caller: context.caller,
         },
-        { signal: context.signal }
+        readContextOf(context, input.threadId)
       );
-      return {
-        blockers: [...graph.blockers],
-        ancestors: [...graph.ancestors],
-        descendants: [...graph.descendants],
-        replacedChain: [...graph.replacedChain],
-      };
     },
   } satisfies FamilyImplementations<typeof GOAL_OPERATION_DEFINITIONS>;
 }

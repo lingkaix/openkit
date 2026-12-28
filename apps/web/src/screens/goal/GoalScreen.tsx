@@ -284,7 +284,11 @@ function CardEditor({
       {card.acceptedDelivery ? <p>Accepted delivery recorded.</p> : null}
 
       {linked.length === 0 ? (
-        <p>No Task linked</p>
+        <p>
+          {card.detailsWithheld || waitingRestricted
+            ? 'Waiting (details withheld)'
+            : 'No Task linked'}
+        </p>
       ) : (
         <ul className="space-y-1">
           {linked.map((task) => (

@@ -3,7 +3,9 @@ import {
   PolicyResourceV1Schema,
   PolicyScopeV1Schema,
 } from '@openkit/protocol';
+import type { GoalRecord } from '@openkit/protocol/retained';
 import { z } from 'zod';
+import type { Actor } from '../auth/identity.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { readThreadRow, readTurnRow } from '../history/history-records.js';
 import { validGoalDomain } from '../policy/workspace-access.js';
@@ -178,5 +180,18 @@ export function resolveCurrentGoalDelegation(
     delegation,
     grantorUserId: entry.actorId,
     grantIntentRevision: entry.revision,
+  };
+}
+
+/** Restores a stored non-secret credential identity without undefined optional properties. */
+export function goalActor(goal: Pick<GoalRecord, 'responsibleActorContext'>): Actor {
+  const value = goal.responsibleActorContext;
+  return {
+    userId: value.userId,
+    kind: value.kind,
+    ...(value.tokenId ? { tokenId: value.tokenId } : {}),
+    ...(value.tokenScope ? { tokenScope: value.tokenScope } : {}),
+    ...(value.tokenWorkspaceIds ? { tokenWorkspaceIds: value.tokenWorkspaceIds } : {}),
+    ...(value.adminTokenId ? { adminTokenId: value.adminTokenId } : {}),
   };
 }

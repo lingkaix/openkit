@@ -8,7 +8,7 @@ import type { Turn } from '@openkit/protocol';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import type { AttentionSource } from '../entry/attention.js';
-import type { GoalCoordinator } from '../goals/goal-coordinator.js';
+import type { GoalCoordinator } from '../goals/index.js';
 import { readConversationPlace } from '../history/conversation-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import {
