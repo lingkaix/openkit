@@ -254,6 +254,13 @@ const ReadGenerationPayloadSchema = z
   })
   .strict();
 
+const ExpectedWorkerStorageBindingSchema = z
+  .object({
+    storageRef: z.string().min(1),
+    expectedRevision: z.number().int().min(0),
+  })
+  .strict();
+
 const ApplyPayloadRawSchema = z
   .object({
     actor: StoragePolicyActorSchema,
@@ -269,6 +276,7 @@ const ApplyPayloadRawSchema = z
     targetGeneration: z.string().min(1),
     rollbackSourceRevisionId: z.string().min(1).nullable().optional(),
     approvedCandidateId: z.string().min(1).nullable().optional(),
+    expectedWorkerStorage: z.array(ExpectedWorkerStorageBindingSchema).optional(),
   })
   .strict();
 
@@ -520,6 +528,15 @@ function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
     targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
     approvedCandidateId: input.approvedCandidateId ?? null,
+    ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+      ? {
+          expectedWorkerStorage: [...input.expectedWorkerStorage]
+            .map(({ storageRef, expectedRevision }) => ({ storageRef, expectedRevision }))
+            .sort((a, b) =>
+              a.storageRef < b.storageRef ? -1 : a.storageRef > b.storageRef ? 1 : 0
+            ),
+        }
+      : {}),
   };
 }
 
@@ -1350,6 +1367,49 @@ function readTrustedGenerationDigestInTx(
   return generation.generationDigest;
 }
 
+function assertExpectedWorkerStorageInTx(
+  ownerTx: StorageReadTx | undefined,
+  expected: readonly { readonly storageRef: string; readonly expectedRevision: number }[]
+): void {
+  if (!ownerTx) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-expected-worker-storage-unavailable',
+      stage: 'validate',
+    });
+  }
+  const hasTable =
+    ownerTx.get<{ readonly ok: number }>(
+      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'worker_storage_bindings'`
+    )?.ok === 1;
+  if (!hasTable) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: 'config-expected-worker-storage-unavailable',
+      stage: 'validate',
+    });
+  }
+  for (const item of expected) {
+    const row = ownerTx.get<{ readonly revision: number; readonly state: string }>(
+      `SELECT revision, state FROM worker_storage_bindings WHERE storage_ref = ?`,
+      item.storageRef
+    );
+    if (
+      !row ||
+      row.revision !== item.expectedRevision ||
+      row.state === 'deleting' ||
+      row.state === 'purged' ||
+      row.state === 'unknown'
+    ) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-worker-storage-stale',
+        stage: 'validate',
+      });
+    }
+  }
+}
+
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
   input: OrderedSingleApplyInput,
@@ -1395,6 +1455,10 @@ function executeOrderedSingleApply(
       check: 'config-expected-revision-stale',
       stage: 'validate',
     });
+  }
+
+  if (input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0) {
+    assertExpectedWorkerStorageInTx(ctx.ownerTx, input.expectedWorkerStorage);
   }
 
   const rollbackSourceRevisionId = input.rollbackSourceRevisionId ?? null;
@@ -1869,12 +1933,27 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
     op: `config.spine.apply.${family}`,
     families: [family] as readonly [TFamily],
     ...(readsCore ? { readsCore: true as const } : {}),
+    ...(family === 'core'
+      ? {
+          readsOwnerOf: (input: ApplyPayload) =>
+            input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+              ? ({ scope: 'nanohost' } as const)
+              : null,
+        }
+      : {}),
     validateInput: (payload: unknown): ApplyPayload => {
       const parsed = ApplyPayloadRawSchema.parse(payload);
       if (parsed.key.scopeKind !== expectedScope) {
         throw new StorageOperationRefusalError('invalid_request', {
           owner: 'Entry',
           check: 'config-apply-scope-family-mismatch',
+          stage: 'validate',
+        });
+      }
+      if (family !== 'core' && parsed.expectedWorkerStorage !== undefined) {
+        throw new StorageOperationRefusalError('invalid_request', {
+          owner: 'Entry',
+          check: 'config-expected-worker-storage-scope-unsupported',
           stage: 'validate',
         });
       }

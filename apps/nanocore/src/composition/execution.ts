@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { TurnSandboxDrain } from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, type TurnSandboxDrain } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -20,13 +20,14 @@ import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
+import type { ExpectedAgentConfigPredicate } from '../history/turn-command-operations.js';
 import type { ReadTurnExecutionFacts } from '../history/turn-operations.js';
 import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createHostFenceOperations } from '../hosts/host-fence.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
-import { workspaceAuthority } from '../operation-admission.js';
-import { publicOperationActor } from '../operation-contract.js';
+import { prepareOperation, workspaceAuthority } from '../operation-admission.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   authorizeWorkspace,
@@ -151,6 +152,21 @@ export interface ExecutionCoreModule extends CoreModule {
   bindKnowledgeScan(scan: (() => void) | null): void;
   /** The existing scan wakes the Goal timed-check pass (startAt, dueAt, review cadence). Null removes it. */
   bindGoalScan(scan: (() => void) | null): void;
+  /** Binds the Turn interrupt admission owner so resident replacement enforces its predicate in the admitting tx. */
+  bindTurnInterruptAdmission(
+    admitInterrupt:
+      | ((
+          input: {
+            readonly workspaceId: string;
+            readonly threadId: string;
+            readonly turnId: string;
+            readonly requestId: string;
+          },
+          context: AdmittedOperationContext,
+          options?: { readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined }
+        ) => Promise<void>)
+      | null
+  ): void;
 }
 
 /** When Core looks at the time limits of the Volume deletions again after a look failed. */
@@ -484,6 +500,18 @@ export function createExecutionModule(
   });
 
   let turnRunnerRef: WorkerTurnRunner | null = null;
+  let turnInterruptAdmissionRef:
+    | ((
+        input: {
+          readonly workspaceId: string;
+          readonly threadId: string;
+          readonly turnId: string;
+          readonly requestId: string;
+        },
+        context: AdmittedOperationContext,
+        options?: { readonly expectedAgentConfig?: ExpectedAgentConfigPredicate | undefined }
+      ) => Promise<void>)
+    | null = null;
 
   const replaceResidentWork: ReplaceWorkerEnvironmentResidentWork = async (input) => {
     const runner = turnRunnerRef;
@@ -661,22 +689,59 @@ export function createExecutionModule(
       ];
     }
 
+    const expectedAgentConfig: ExpectedAgentConfigPredicate = {
+      agentId: target.agentId,
+      expectedRevisionId: input.configuration.revision,
+      targetGeneration: input.targetGeneration,
+    };
+    const interruptRequest = {
+      workspaceId: replaceNow.workspaceId,
+      threadId: namedMember.threadId,
+      turnId: namedTurnId,
+      requestId: deterministicUuid([
+        'worker_environment.activate.interrupt',
+        requestId,
+        namedMember.threadId,
+        namedTurnId,
+      ]),
+    };
     try {
-      await services.invoke(
-        'turn.interrupt',
-        {
-          workspaceId: replaceNow.workspaceId,
-          threadId: namedMember.threadId,
-          turnId: namedTurnId,
-          requestId: deterministicUuid([
-            'worker_environment.activate.interrupt',
-            requestId,
-            namedMember.threadId,
-            namedTurnId,
-          ]),
-        },
-        { kind: 'public', actor }
-      );
+      if (turnInterruptAdmissionRef) {
+        const admitInterrupt = turnInterruptAdmissionRef;
+        const prepared = await prepareOperation(
+          admission,
+          OPERATION_DEFINITIONS['turn.interrupt'],
+          interruptRequest,
+          { kind: 'public', actor }
+        );
+        await prepared.run(async ({ input: admittedInput, context }) => {
+          if (context.kind === 'bootstrap') {
+            throw new OperationError('core.auth.unauthenticated', 'Authentication required.', 401);
+          }
+          await admitInterrupt(
+            admittedInput as {
+              readonly workspaceId: string;
+              readonly threadId: string;
+              readonly turnId: string;
+              readonly requestId: string;
+            },
+            context,
+            { expectedAgentConfig }
+          );
+        });
+      } else {
+        try {
+          await requireAuthority();
+        } catch {
+          return [
+            {
+              ...expected,
+              disposition: await observeBindingDisposition(before, candidate.resolved.image.digest),
+            },
+          ];
+        }
+        await services.invoke('turn.interrupt', interruptRequest, { kind: 'public', actor });
+      }
     } catch (error) {
       const provedInterruptRefusal =
         error instanceof OperationError &&
@@ -858,6 +923,7 @@ export function createExecutionModule(
         threadId: replaceNow.threadId,
         actor: { kind: 'user', id: actor.userId },
         authentication: auditAuthenticationFromActor(actor),
+        expectedAgentConfig,
         choices: {
           agentId: target.agentId,
           workerStorageChoice,
@@ -1332,6 +1398,9 @@ export function createExecutionModule(
     },
     bindGoalScan: (scan) => {
       goalScan = scan;
+    },
+    bindTurnInterruptAdmission: (admitInterrupt) => {
+      turnInterruptAdmissionRef = admitInterrupt;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
     replaceSecretFile: turnRunner.replaceSecretFile,

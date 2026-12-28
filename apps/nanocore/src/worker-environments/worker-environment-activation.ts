@@ -82,6 +82,7 @@ export interface PublishSelectedAgentConfigInput {
   readonly targetGeneration: string;
   readonly text: string;
   readonly reason: string;
+  readonly expectedWorkerStorage?: readonly WorkerEnvironmentAffectedStorage[] | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
@@ -139,6 +140,9 @@ export async function publishSelectedAgentConfigurationOffMain(
       targetGeneration: input.targetGeneration,
       rollbackSourceRevisionId: null,
       approvedCandidateId: null,
+      ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
+        ? { expectedWorkerStorage: canonicalWorkerEnvAffectedStorage(input.expectedWorkerStorage) }
+        : {}),
     },
     { signal: input.signal }
   );
@@ -422,6 +426,9 @@ export function createWorkerEnvironmentActivation(
             targetGeneration: request.configuration.targetGeneration,
             text: recheckedUpdate.text,
             reason: `Activate Worker environment image ${inspection.imageDigest} for Agent ${request.target.agentId}`,
+            ...(request.replaceNow && request.affectedStorage.length > 0
+              ? { expectedWorkerStorage: request.affectedStorage }
+              : {}),
             signal: context.signal,
           });
           if (!Sha256RevisionPattern.test(written.revisionId)) {
