@@ -158,6 +158,7 @@ function CardEditor({
   goal,
   command,
   disabled,
+  isResponsible,
   tasks,
   workspaceId,
 }: {
@@ -167,6 +168,7 @@ function CardEditor({
   goal: GoalRecord;
   command: GoalCommand;
   disabled: boolean;
+  isResponsible: boolean;
   tasks: readonly GoalTask[];
   workspaceId: string;
 }) {
@@ -257,7 +259,8 @@ function CardEditor({
       {boardStatus && boardStatus.returnCount > 0 ? (
         <p>Formal returns: {boardStatus.returnCount}</p>
       ) : null}
-      {boardStatus?.blockedReasons.some((reason) => reason.startsWith('stagnation_limit:')) ? (
+      {isResponsible &&
+      boardStatus?.blockedReasons.some((reason) => reason.startsWith('stagnation_limit:')) ? (
         <div className="space-y-2">
           <p>
             Continuing resets the formal return count for this card only. Editing the card does not
@@ -311,7 +314,7 @@ function CardEditor({
 
       {expanded ? (
         <div className="space-y-3 border-t border-separator pt-3">
-          {!closed && !archived ? (
+          {isResponsible && !closed && !archived ? (
             <>
               <TextField
                 label="Card description"
@@ -397,7 +400,7 @@ function CardEditor({
               <span>Entry kind</span>
               <select
                 className="block w-full rounded-ok border border-border bg-field px-2 py-1"
-                value={entryKind}
+                value={isResponsible ? entryKind : 'note'}
                 disabled={disabled || sendingEntry}
                 onChange={(event) => {
                   setEntryError(null);
@@ -408,9 +411,9 @@ function CardEditor({
                 }}
               >
                 <option value="note">Note</option>
-                <option value="decision">Decision</option>
-                <option value="summary">Summary</option>
-                {delivery || entryKind === 'request-changes' ? (
+                {isResponsible ? <option value="decision">Decision</option> : null}
+                {isResponsible ? <option value="summary">Summary</option> : null}
+                {isResponsible && (delivery || entryKind === 'request-changes') ? (
                   <option value="request-changes">Send back (request changes)</option>
                 ) : null}
               </select>
@@ -430,7 +433,8 @@ function CardEditor({
               isDisabled={disabled || sendingEntry || !entryBody.trim()}
               onPress={() => {
                 const body = entryBody.trim();
-                if (entryKind === 'request-changes') {
+                const selectedKind = isResponsible ? entryKind : 'note';
+                if (selectedKind === 'request-changes') {
                   if (
                     !delivery ||
                     delivery.itemId !== reviewTarget?.itemId ||
@@ -472,7 +476,7 @@ function CardEditor({
                   return;
                 }
                 const entry =
-                  entryKind === 'note'
+                  selectedKind === 'note'
                     ? {
                         goalId: goal.goalId,
                         cardId: card.cardId,
@@ -480,7 +484,7 @@ function CardEditor({
                         kind: 'note' as const,
                         body,
                       }
-                    : entryKind === 'decision'
+                    : selectedKind === 'decision'
                       ? {
                           goalId: goal.goalId,
                           cardId: card.cardId,
@@ -512,60 +516,62 @@ function CardEditor({
             </Button>
           </div>
 
-          <div className="flex flex-wrap gap-2 border-t border-separator pt-3">
-            {archived ? (
-              <Button
-                variant="secondary"
-                isDisabled={disabled}
-                onPress={() =>
-                  command.mutate({
-                    operation: 'goal.change.propose',
-                    input: {
-                      ...scope,
-                      summary: `Restore card ${card.cardId}`,
-                      applyDirectly: true,
-                      operations: [
-                        {
-                          op: 'card.restore',
-                          cardId: card.cardId,
-                          expectedRevision: card.revision,
-                        },
-                      ],
-                    },
-                  })
-                }
-              >
-                Restore card
-              </Button>
-            ) : (
-              <Button
-                variant="secondary"
-                isDisabled={disabled || boardStatus?.status === 'running'}
-                onPress={() =>
-                  command.mutate({
-                    operation: 'goal.change.propose',
-                    input: {
-                      ...scope,
-                      summary: `Archive card ${card.cardId}`,
-                      applyDirectly: true,
-                      operations: [
-                        {
-                          op: 'card.archive',
-                          cardId: card.cardId,
-                          expectedRevision: card.revision,
-                          reason: 'Archived from Goal board.',
-                        },
-                      ],
-                    },
-                  })
-                }
-              >
-                Archive card
-              </Button>
-            )}
-          </div>
+          {isResponsible ? (
+            <div className="flex flex-wrap gap-2 border-t border-separator pt-3">
+              {archived ? (
+                <Button
+                  variant="secondary"
+                  isDisabled={disabled}
+                  onPress={() =>
+                    command.mutate({
+                      operation: 'goal.change.propose',
+                      input: {
+                        ...scope,
+                        summary: `Restore card ${card.cardId}`,
+                        applyDirectly: true,
+                        operations: [
+                          {
+                            op: 'card.restore',
+                            cardId: card.cardId,
+                            expectedRevision: card.revision,
+                          },
+                        ],
+                      },
+                    })
+                  }
+                >
+                  Restore card
+                </Button>
+              ) : (
+                <Button
+                  variant="secondary"
+                  isDisabled={disabled || boardStatus?.status === 'running'}
+                  onPress={() =>
+                    command.mutate({
+                      operation: 'goal.change.propose',
+                      input: {
+                        ...scope,
+                        summary: `Archive card ${card.cardId}`,
+                        applyDirectly: true,
+                        operations: [
+                          {
+                            op: 'card.archive',
+                            cardId: card.cardId,
+                            expectedRevision: card.revision,
+                            reason: 'Archived from Goal board.',
+                          },
+                        ],
+                      },
+                    })
+                  }
+                >
+                  Archive card
+                </Button>
+              )}
+            </div>
+          ) : null}
 
-          {!closed ? (
+          {isResponsible && !closed ? (
             <div className="space-y-2 border-t border-separator pt-3">
               <TextField
                 label="Card cancellation reason"
@@ -931,10 +937,12 @@ export function GoalScreen() {
           >
             {timelineCopy.inspectRun}
           </ActionButton>
-          <ActionButton isQuiet onPress={() => setSettingsOpen((open) => !open)}>
-            {settingsOpen ? 'Hide settings' : 'Goal settings'}
-          </ActionButton>
-          {!closed ? (
+          {isResponsible ? (
+            <ActionButton isQuiet onPress={() => setSettingsOpen((open) => !open)}>
+              {settingsOpen ? 'Hide settings' : 'Goal settings'}
+            </ActionButton>
+          ) : null}
+          {isResponsible && !closed ? (
             <ActionButton
               isQuiet
               isDisabled={writesDisabled}
@@ -1011,73 +1019,77 @@ export function GoalScreen() {
         <section aria-label="Current intent" className="space-y-3">
           <h2>Current intent</h2>
           <p>{goal.intent}</p>
-          <p id={EDIT_CONSEQUENCE}>{timelineCopy.goalEditConsequence}</p>
-          <TextField
-            label="Revised intent"
-            value={intent}
-            onChange={setIntent}
-            isDisabled={writesDisabled}
-          />
-          <div className="flex flex-wrap gap-2">
-            <Button
-              aria-describedby={EDIT_CONSEQUENCE}
-              isDisabled={writesDisabled || !intent.trim()}
-              onPress={() =>
-                command.mutate({
-                  operation: 'goal.intent.revise',
-                  input: { ...scope, expectedRevision: goal.intentRevision, intent },
-                })
-              }
-            >
-              Save intent
-            </Button>
-            {!closed && goal.paused !== null ? (
-              <Button
-                variant="secondary"
-                isDisabled={writesDisabled}
-                onPress={() =>
-                  command.mutate({
-                    operation: 'goal.resume',
-                    input: { ...scope, expectedRevision: goal.changeRevision },
-                  })
-                }
-              >
-                Resume Goal
-              </Button>
-            ) : null}
-          </div>
-          {!closed && goal.paused === null ? (
-            <div className="flex flex-wrap items-end gap-2">
+          {isResponsible ? (
+            <>
+              <p id={EDIT_CONSEQUENCE}>{timelineCopy.goalEditConsequence}</p>
               <TextField
-                label="Pause reason"
-                value={pauseReason}
-                onChange={setPauseReason}
+                label="Revised intent"
+                value={intent}
+                onChange={setIntent}
                 isDisabled={writesDisabled}
               />
-              <Button
-                variant="secondary"
-                isDisabled={writesDisabled || !pauseReason.trim()}
-                onPress={() =>
-                  command.mutate(
-                    {
-                      operation: 'goal.pause',
-                      input: {
-                        ...scope,
-                        expectedRevision: goal.changeRevision,
-                        reason: pauseReason.trim(),
-                      },
-                    },
-                    { onSuccess: () => setPauseReason('') }
-                  )
-                }
-              >
-                Pause Goal
-              </Button>
-            </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  aria-describedby={EDIT_CONSEQUENCE}
+                  isDisabled={writesDisabled || !intent.trim()}
+                  onPress={() =>
+                    command.mutate({
+                      operation: 'goal.intent.revise',
+                      input: { ...scope, expectedRevision: goal.intentRevision, intent },
+                    })
+                  }
+                >
+                  Save intent
+                </Button>
+                {!closed && goal.paused !== null ? (
+                  <Button
+                    variant="secondary"
+                    isDisabled={writesDisabled}
+                    onPress={() =>
+                      command.mutate({
+                        operation: 'goal.resume',
+                        input: { ...scope, expectedRevision: goal.changeRevision },
+                      })
+                    }
+                  >
+                    Resume Goal
+                  </Button>
+                ) : null}
+              </div>
+              {!closed && goal.paused === null ? (
+                <div className="flex flex-wrap items-end gap-2">
+                  <TextField
+                    label="Pause reason"
+                    value={pauseReason}
+                    onChange={setPauseReason}
+                    isDisabled={writesDisabled}
+                  />
+                  <Button
+                    variant="secondary"
+                    isDisabled={writesDisabled || !pauseReason.trim()}
+                    onPress={() =>
+                      command.mutate(
+                        {
+                          operation: 'goal.pause',
+                          input: {
+                            ...scope,
+                            expectedRevision: goal.changeRevision,
+                            reason: pauseReason.trim(),
+                          },
+                        },
+                        { onSuccess: () => setPauseReason('') }
+                      )
+                    }
+                  >
+                    Pause Goal
+                  </Button>
+                </div>
+              ) : null}
+            </>
           ) : null}
         </section>
 
-        {settingsOpen ? (
+        {isResponsible && settingsOpen ? (
           <section
             aria-label="Goal settings"
             className="space-y-3 rounded-ok border border-border p-4"
@@ -1261,7 +1273,9 @@ export function GoalScreen() {
               ) : null}
             </div>
           ) : null}
-          <p id={CANCEL_CARD_CONSEQUENCE}>{timelineCopy.cancelCardConsequence}</p>
+          {isResponsible ? (
+            <p id={CANCEL_CARD_CONSEQUENCE}>{timelineCopy.cancelCardConsequence}</p>
+          ) : null}
           {linesMap.size === 0 ? (
             filterActive ? (
               <p>
@@ -1300,6 +1314,7 @@ export function GoalScreen() {
                           goal={goal}
                           command={command}
                           disabled={writesDisabled}
+                          isResponsible={isResponsible}
                           tasks={data.tasks}
                           workspaceId={workspaceId}
                         />
@@ -1312,7 +1327,7 @@ export function GoalScreen() {
           )}
           {data.tasks.length === 0 ? <p>No Tasks yet.</p> : null}
           <div className="space-y-2 rounded-ok border border-border p-4">
-            <h3>Add card</h3>
+            <h3>{isResponsible ? 'Add card' : 'Propose card'}</h3>
             <TextField
               label="New card description"
               value={description}
@@ -1332,7 +1347,7 @@ export function GoalScreen() {
               isDisabled={writesDisabled}
             />
             <Button
-              aria-describedby={EDIT_CONSEQUENCE}
+              aria-describedby={isResponsible ? EDIT_CONSEQUENCE : undefined}
               isDisabled={writesDisabled || !description.trim()}
               onPress={() => {
                 const labels = newLabels
@@ -1345,6 +1360,7 @@ export function GoalScreen() {
                     input: {
                       ...scope,
                       description,
+                      ...(isResponsible ? {} : { disposition: 'proposed' as const }),
                       ...(newLine.trim() ? { line: newLine.trim() } : {}),
                       ...(labels.length > 0 ? { labels } : {}),
                     },
@@ -1359,7 +1375,7 @@ export function GoalScreen() {
                 );
               }}
             >
-              Add card
+              {isResponsible ? 'Add card' : 'Propose card'}
             </Button>
           </div>
         </section>
@@ -1419,7 +1435,7 @@ export function GoalScreen() {
                 ) : parsedCompletion ? (
                   <CompletionAcceptanceDetails parsed={parsedCompletion} cards={data.cards} />
                 ) : null}
-                {request.state === 'pending' && (
+                {isResponsible && request.state === 'pending' && (
                   <>
                     <p id={isBoardChange ? APPROVE_CONSEQUENCE : ACCEPT_CONSEQUENCE}>
                       {isBoardChange
@@ -1495,7 +1511,7 @@ export function GoalScreen() {
           })}
         </section>
 
-        {!closed && (
+        {isResponsible && !closed && (
           <section className="space-y-3">
             <h2>Cancel Goal</h2>
             <p id={CANCEL_CONSEQUENCE}>{timelineCopy.cancelGoalConsequence}</p>

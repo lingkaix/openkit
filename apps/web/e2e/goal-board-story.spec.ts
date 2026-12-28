@@ -9,7 +9,13 @@ import {
 } from '../../nanocore/src/test-support/model-provider-stub.js';
 import { accepted, WORKER_AGENT } from '../../nanocore/src/test-support/outside-host.js';
 import { ownerOperations } from './_lib/person-operations.js';
-import { type IsolatedWebStack, signInStandInOwner, startWorkerWebStack } from './_lib/servers.js';
+import {
+  completeServerBootstrap,
+  type IsolatedWebStack,
+  signInStandInOwner,
+  startIsolatedWebStack,
+  startWorkerWebStack,
+} from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
 test.afterEach(async () => {
@@ -588,4 +594,153 @@ test('A-FLT-57/A-WRK-16: the board supports a parallel question, an exact edit a
     path: test.info().outputPath('goal-board-story-final.png'),
     fullPage: true,
   });
+});
+
+test('non-responsible Workspace member proposes a card and posts a note; responsible owner selects it', async ({
+  browser,
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const PASSWORD = 'OpenKit-goal-member-2026!';
+  const OWNER = { email: 'goal-owner@example.test', name: 'Goal Owner' };
+  const MEMBER = { email: 'goal-member@example.test', name: 'Goal Teammate' };
+  stack = await startIsolatedWebStack({ mode: 'server', openRegistration: true });
+
+  // 1. Bootstrap owner, sign in, and create a team Workspace.
+  await completeServerBootstrap(stack, { ...OWNER, password: PASSWORD });
+  await page.goto(`${stack.webUrl}/`);
+  await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible({
+    timeout: 20_000,
+  });
+  await page.getByRole('textbox', { name: 'Email' }).fill(OWNER.email);
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Sign in' }).last().click();
+  await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible({ timeout: 20_000 });
+  await page.goto(`${stack.webUrl}/settings/workspaces/new`);
+  await page.getByRole('textbox', { name: 'Name' }).fill('Trail Team');
+  const wsResponse = page.waitForResponse(
+    (candidate) =>
+      new URL(candidate.url()).pathname === '/api/app/operations/workspace.create' &&
+      candidate.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Create workspace' }).click();
+  const { id: workspaceId } = (await (await wsResponse).json()) as { id: string };
+  await expect(page.getByRole('heading', { name: 'Needs you' })).toBeVisible({ timeout: 20_000 });
+
+  // 2. Owner creates a Goal through the real Web UI.
+  await page.getByRole('button', { name: 'Trail Team options' }).click();
+  await page.getByRole('menuitem', { name: 'New Goal' }).click();
+  const newGoalDialog = page.getByRole('dialog', { name: 'New Goal' });
+  await expect(newGoalDialog).toBeVisible({ timeout: 15_000 });
+  await newGoalDialog.getByLabel('Goal intent').fill('Prepare coastal trail maps');
+  await newGoalDialog.getByRole('button', { name: 'Create Goal' }).click();
+  await expect(
+    page.getByRole('heading', { level: 1, name: 'Prepare coastal trail maps' })
+  ).toBeVisible({ timeout: 20_000 });
+  const goalUrl = page.url();
+  const goalThreadMatch = /\/w\/[^/]+\/t\/([^/?#]+)/.exec(goalUrl);
+  if (!goalThreadMatch?.[1]) throw new Error(`Expected Goal URL, got: ${goalUrl}`);
+  const goalThreadId = goalThreadMatch[1];
+
+  // 3. Sign up a real second member in an isolated browser context and invite/accept into Trail Team.
+  const memberContext = await browser.newContext();
+  const memberPage = await memberContext.newPage();
+  try {
+    await memberPage.goto(`${stack.webUrl}/`);
+    await expect(memberPage.getByRole('heading', { name: 'Account access' })).toBeVisible({
+      timeout: 20_000,
+    });
+    await memberPage.getByRole('button', { name: 'Sign up' }).click();
+    await memberPage.getByRole('textbox', { name: 'Name' }).fill(MEMBER.name);
+    await memberPage.getByRole('textbox', { name: 'Email' }).fill(MEMBER.email);
+    await memberPage.getByLabel('Password').fill(PASSWORD);
+    await memberPage.getByRole('button', { name: 'Sign up' }).last().click();
+    await expect(memberPage.getByRole('main', { name: 'Workspace' })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    await page.goto(`${stack.webUrl}/settings/account`);
+    const invitations = page.getByRole('region', { name: 'Workspace invitations' });
+    await invitations.getByRole('textbox', { name: 'Invitee email' }).fill(MEMBER.email);
+    const inviteRes = page.waitForResponse(
+      (candidate) =>
+        new URL(candidate.url()).pathname === '/api/app/operations/workspace.invitation-create' &&
+        candidate.request().method() === 'POST'
+    );
+    await invitations.getByRole('button', { name: 'Create invitation' }).click();
+    expect((await inviteRes).ok()).toBe(true);
+
+    await memberPage.goto(`${stack.webUrl}/settings/account`);
+    const myInvites = memberPage.getByRole('region', { name: 'My invitations' });
+    const row = myInvites.getByRole('row', { name: /pending/i }).first();
+    await expect(row).toBeVisible({ timeout: 20_000 });
+    await row.getByRole('button', { name: 'Accept' }).click();
+    await memberPage
+      .getByRole('dialog', { name: 'Confirm acceptance' })
+      .getByRole('button', { name: 'Confirm', exact: true })
+      .click();
+    await expect(myInvites.getByRole('row', { name: /accepted/i })).toBeVisible({
+      timeout: 20_000,
+    });
+
+    // 4. Second member opens the Goal board: sees Propose card (not Add card), no responsible-only controls.
+    await memberPage.goto(goalUrl);
+    await expect(
+      memberPage.getByRole('heading', { level: 1, name: 'Prepare coastal trail maps' })
+    ).toBeVisible({ timeout: 20_000 });
+    await expect(memberPage.getByRole('heading', { level: 3, name: 'Propose card' })).toBeVisible();
+    await expect(memberPage.getByRole('button', { name: 'Add card' })).toHaveCount(0);
+    await expect(memberPage.getByRole('button', { name: 'Save intent' })).toHaveCount(0);
+    await expect(memberPage.getByRole('button', { name: 'Pause Goal' })).toHaveCount(0);
+    await expect(memberPage.getByRole('button', { name: 'Goal settings' })).toHaveCount(0);
+    await expect(memberPage.getByRole('button', { name: 'Cancel Goal' })).toHaveCount(0);
+
+    // Propose a card -> succeeds without refusal and appears as Proposed.
+    await memberPage.getByLabel('New card description').fill('Add tide chart notes');
+    await memberPage.getByRole('button', { name: 'Propose card', exact: true }).click();
+    const proposedItem = memberPage.getByRole('listitem', { name: 'Add tide chart notes' });
+    await expect(proposedItem).toBeVisible({ timeout: 20_000 });
+    await expect(proposedItem.getByText('Proposed', { exact: true })).toBeVisible();
+
+    // Open Details on the proposed card: only Note entry is offered; posting a Note succeeds.
+    await proposedItem.getByRole('button', { name: 'Details' }).click();
+    await expect(proposedItem.getByRole('button', { name: 'Save card' })).toHaveCount(0);
+    await expect(proposedItem.getByRole('button', { name: 'Cancel card' })).toHaveCount(0);
+    await expect(proposedItem.getByLabel('Entry kind').locator('option')).toHaveText(['Note']);
+    await proposedItem.getByLabel('Card entry').fill('Checked harbour soundings');
+    await proposedItem.getByRole('button', { name: 'Post entry' }).click();
+    await expect(proposedItem.getByLabel('Card entry')).toHaveValue('', { timeout: 15_000 });
+  } finally {
+    await memberContext.close();
+  }
+
+  // 5. Responsible owner opens the Goal board, sees the Proposed card, and selects it.
+  await page.goto(goalUrl);
+  const ownerCard = page.getByRole('listitem', { name: 'Add tide chart notes' });
+  await expect(ownerCard).toBeVisible({ timeout: 20_000 });
+  await expect(ownerCard.getByText('Proposed', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Add card', exact: true })).toBeVisible();
+  await ownerCard.getByRole('button', { name: 'Details' }).click();
+  await ownerCard.getByLabel('Disposition').selectOption('selected');
+  await ownerCard.getByRole('button', { name: 'Save card' }).click();
+  await expect(ownerCard.getByText('Selected', { exact: true })).toBeVisible({ timeout: 20_000 });
+
+  // Verify persisted card disposition in real Core via owner session cookie.
+  const cookies = await page.context().cookies(stack.coreUrl);
+  const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+  const readRes = await fetch(`${stack.coreUrl}/api/app/operations/goal.read`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', origin: stack.webUrl, cookie: cookieHeader },
+    body: JSON.stringify({ workspaceId, threadId: goalThreadId }),
+  });
+  expect(readRes.status).toBe(200);
+  const readView = GoalViewSchema.parse(await readRes.json());
+  expect(readView.cards).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        description: 'Add tide chart notes',
+        disposition: 'selected',
+      }),
+    ])
+  );
 });
