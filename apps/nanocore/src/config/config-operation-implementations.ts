@@ -21,6 +21,7 @@ import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
 } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
@@ -30,8 +31,12 @@ import {
   workspaceTarget,
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
+import {
+  type ConfigApplyTextResult,
+  configStorageOperations,
+} from '../storage-operations/config.js';
 import { assertS2ConfigWriteAdmitted, classifyDataRootConfigAuthority } from './boot-config.js';
+import type { ConfigBundleApplyResult } from './config-bundle.js';
 import type { ConfigStoredRevision } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
 import type { RuntimeConfigManager, RuntimeConfigSnapshot } from './runtime-config.js';
@@ -161,6 +166,96 @@ async function resolveScopeTarget(
   if (scopeKind === 'server') return coreTarget(dataRoot);
   if (scopeKind === 'user') return userTarget(dataRoot, ownerId);
   return await workspaceTarget(dataRoot, ownerId, { access, signal });
+}
+
+/**
+ * Reads the authoritative `readRevisionGenerationContextInTx` generation digest off-Main for one
+ * configuration scope (`server` -> Core installation, `workspace` -> Core + active Workspace
+ * generation, `user` -> Core installation).
+ */
+export async function readConfigScopeTargetGenerationOffMain(
+  dataRoot: string,
+  scopeKind: ConfigScopeKind,
+  ownerId: string,
+  signal?: AbortSignal
+): Promise<string> {
+  const client = getCoreStorageClient(dataRoot);
+  if (scopeKind === 'server') {
+    const result = await client.read(
+      coreTarget(dataRoot),
+      configStorageOperations.ops.readGenerationCore,
+      { scopeKind: 'server', ownerId },
+      { signal }
+    );
+    return result.targetGeneration;
+  }
+  if (scopeKind === 'user') {
+    const result = await client.read(
+      userTarget(dataRoot, ownerId),
+      configStorageOperations.ops.readGenerationUser,
+      { scopeKind: 'user', ownerId },
+      { signal }
+    );
+    return result.targetGeneration;
+  }
+  const wsTarget = await workspaceTarget(dataRoot, ownerId, { access: 'read', signal });
+  const result = await client.read(
+    wsTarget,
+    configStorageOperations.ops.readGenerationWorkspace,
+    { scopeKind: 'workspace', ownerId },
+    { signal }
+  );
+  return result.targetGeneration;
+}
+
+/**
+ * Reconciles `runtimeConfig` ONLY against the CURRENT committed SQLite head for `key` (never
+ * reinstalling a historical revision returned by a replayed command over a newer head).
+ */
+async function reconcileCurrentConfigHeadIntoRuntime(
+  dataRoot: string,
+  runtimeConfig: RuntimeConfigManager,
+  target: StorageDbTarget<'core' | 'workspace' | 'user'>,
+  key: ConfigEntityKey,
+  signal?: AbortSignal
+): Promise<void> {
+  const client = getCoreStorageClient(dataRoot);
+  const currentHead = await client.read(
+    target,
+    configStorageOperations.ops.readHeadOrRevision,
+    { key },
+    { signal }
+  );
+  if (!currentHead.selected) return;
+
+  let workspaceName: string | undefined;
+  if (key.kind === 'workspace.settings' && !currentHead.selected.removed) {
+    const identity = await client.read(
+      target as StorageDbTarget<'workspace'>,
+      configStorageOperations.ops.readWorkspaceIdentity,
+      { workspaceId: key.ownerId },
+      { signal }
+    );
+    if (!identity) {
+      throw new OperationError(
+        'recovery_required',
+        `Workspace ${key.ownerId} is missing its authoritative control_workspaces record.`,
+        409
+      );
+    }
+    workspaceName = identity.name;
+  }
+
+  runtimeConfig.publishCommittedConfigRevision(
+    key,
+    currentHead.selected.document,
+    currentHead.selected.removed,
+    {
+      revisionId: currentHead.selected.revisionId,
+      documentDigest: currentHead.selected.documentDigest,
+      ...(workspaceName !== undefined ? { workspaceName } : {}),
+    }
+  );
 }
 
 /**
@@ -328,73 +423,70 @@ export function createConfigOperationImplementations(
 
     'config.apply': async (input, context) => {
       const actor = publicOperationActor(context);
-      const { allowChannelRefusalRemoval } = await authorizeConfigScope(
-        services,
-        actor,
-        input.key.scopeKind,
-        input.key.ownerId,
-        true
-      );
       assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.key.scopeKind,
-        input.key.ownerId,
-        'write',
-        context.signal
-      );
-      const decisionId = allocateEntityId('pd');
-      const auditEventId = allocateEntityId('aud');
-      const requestKey = `config.apply:${input.key.scopeKind}:${input.key.ownerId}:${input.key.kind}:${input.key.instanceId}:${input.requestId}`;
-      const writeResult = await getCoreStorageClient(dataRoot).write(
-        target,
-        configStorageOperations.ops.applyText,
-        {
-          key: input.key,
-          expectedRevisionId: input.expectedRevisionId,
-          text: input.text,
-          remove: input.remove,
-          proposer: context.actorRef,
-          reason: input.reason,
-          requestKey,
-          decisionId,
-          auditEventId,
-          targetGeneration: input.targetGeneration,
-          rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
-          allowChannelRefusalRemoval,
-        },
-        { signal: context.signal }
-      );
-      const applied = writeResult.value;
-
-      // Immediately project the committed SQLite revision into the live runtime snapshot at its
-      // exact activation horizon without writing any configuration file or calling runtime.reload.
-      let workspaceName: string | undefined;
-      if (input.key.kind === 'workspace.settings' && !applied.revision.removed) {
-        const identity = await getCoreStorageClient(dataRoot).read(
-          target as StorageDbTarget<'workspace'>,
-          configStorageOperations.ops.readWorkspaceIdentity,
-          { workspaceId: input.key.ownerId },
+      const client = getCoreStorageClient(dataRoot);
+      const applyPayload = {
+        actor: toStoragePolicyActor(actor),
+        actorRef: context.actorRef,
+        caller: context.caller,
+        serverMode: services.mode === 'server',
+        requestId: input.requestId,
+        key: input.key,
+        expectedRevisionId: input.expectedRevisionId,
+        text: input.text,
+        remove: input.remove,
+        reason: input.reason,
+        targetGeneration: input.targetGeneration,
+        rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
+        approvedCandidateId: input.approvedCandidateId ?? null,
+      };
+      let target: StorageDbTarget<'core' | 'workspace' | 'user'>;
+      let writeResult: { readonly replayed: boolean; readonly value: ConfigApplyTextResult };
+      if (input.key.scopeKind === 'server') {
+        target = coreTarget(dataRoot);
+        writeResult = await client.write(
+          target,
+          configStorageOperations.ops.applyTextCore,
+          applyPayload,
           { signal: context.signal }
         );
-        if (!identity) {
-          throw new OperationError(
-            'recovery_required',
-            `Workspace ${input.key.ownerId} is missing its authoritative control_workspaces record.`,
-            409
-          );
-        }
-        workspaceName = identity.name;
+      } else if (input.key.scopeKind === 'user') {
+        target = userTarget(dataRoot, input.key.ownerId);
+        writeResult = await client.write(
+          target,
+          configStorageOperations.ops.applyTextUser,
+          applyPayload,
+          { signal: context.signal }
+        );
+      } else {
+        target = await workspaceTarget(dataRoot, input.key.ownerId, {
+          access: 'write',
+          signal: context.signal,
+        });
+        writeResult = await client.write(
+          target,
+          configStorageOperations.ops.applyTextWorkspace,
+          applyPayload,
+          { signal: context.signal }
+        );
       }
-      runtimeConfig.publishCommittedConfigRevision(
+      const applied = writeResult.value;
+      if (!applied.revision.decisionId) {
+        throw new OperationError(
+          'recovery_required',
+          'Committed configuration revision is missing its linked permission decision.',
+          409
+        );
+      }
+
+      // Reconcile the live runtime snapshot ONLY against the current committed SQLite head so a
+      // replayed earlier command can never overwrite a newer committed head (S2 §4.8).
+      await reconcileCurrentConfigHeadIntoRuntime(
+        dataRoot,
+        runtimeConfig,
+        target,
         input.key,
-        applied.revision.document,
-        applied.revision.removed,
-        {
-          revisionId: applied.revision.revisionId,
-          documentDigest: applied.revision.documentDigest,
-          ...(workspaceName !== undefined ? { workspaceName } : {}),
-        }
+        context.signal
       );
 
       return {
@@ -404,12 +496,12 @@ export function createConfigOperationImplementations(
         predecessorId: applied.revision.predecessorId,
         documentDigest: applied.revision.documentDigest,
         removed: applied.revision.removed,
-        decisionId: applied.revision.decisionId ?? decisionId,
+        decisionId: applied.revision.decisionId,
         auditEventId: applied.revision.auditEventId,
         publishedAt: applied.revision.publishedAt,
         horizons: [...applied.horizons],
         warnings: [...applied.warnings],
-        replayed: applied.replayed,
+        replayed: writeResult.replayed,
       };
     },
 
@@ -442,18 +534,55 @@ export function createConfigOperationImplementations(
 
     'config.bundle-apply': async (input, context) => {
       const actor = publicOperationActor(context);
-      await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, !input.dryRun);
       assertS2ConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
-      const target = await resolveScopeTarget(
-        dataRoot,
-        input.scopeKind,
-        input.ownerId,
-        input.dryRun ? 'read' : 'write',
-        context.signal
-      );
-      const decisionIdPrefix = allocateEntityId('pd');
-      const auditEventIdPrefix = allocateEntityId('aud');
-      const payload = {
+      const client = getCoreStorageClient(dataRoot);
+
+      if (input.dryRun) {
+        await authorizeConfigScope(services, actor, input.scopeKind, input.ownerId, false);
+        const target = await resolveScopeTarget(
+          dataRoot,
+          input.scopeKind,
+          input.ownerId,
+          'read',
+          context.signal
+        );
+        const preview = await client.read(
+          target,
+          configStorageOperations.ops.bundleApplyDryRun,
+          {
+            scopeKind: input.scopeKind,
+            ownerId: input.ownerId,
+            targetGeneration: input.targetGeneration,
+            expectedRevisions: input.expectedRevisions,
+            manifest: input.manifest,
+            files: input.files,
+            bindings: input.bindings,
+            proposer: context.actorRef,
+            reason: input.reason,
+            requestId: input.requestId,
+          },
+          { signal: context.signal }
+        );
+        return {
+          dryRun: preview.dryRun,
+          scopeKind: preview.scopeKind,
+          ownerId: preview.ownerId,
+          missingBindings: [...preview.missingBindings],
+          results: preview.results.map((r) => ({
+            key: r.key,
+            revisionId: r.revisionId,
+            documentDigest: r.documentDigest,
+            horizons: [...r.horizons],
+            warnings: [...r.warnings],
+          })),
+        };
+      }
+
+      const bundlePayload = {
+        actor: toStoragePolicyActor(actor),
+        actorRef: context.actorRef,
+        caller: context.caller,
+        serverMode: services.mode === 'server',
         scopeKind: input.scopeKind,
         ownerId: input.ownerId,
         targetGeneration: input.targetGeneration,
@@ -461,72 +590,52 @@ export function createConfigOperationImplementations(
         manifest: input.manifest,
         files: input.files,
         bindings: input.bindings,
-        dryRun: input.dryRun,
-        proposer: context.actorRef,
         reason: input.reason,
         requestId: input.requestId,
-        decisionIdPrefix,
-        auditEventIdPrefix,
       };
-      const applied = input.dryRun
-        ? await getCoreStorageClient(dataRoot).read(
+
+      let target: StorageDbTarget<'core' | 'workspace' | 'user'>;
+      let applied: ConfigBundleApplyResult;
+      if (input.scopeKind === 'server') {
+        target = coreTarget(dataRoot);
+        applied = (
+          await client.write(target, configStorageOperations.ops.bundleApplyCore, bundlePayload, {
+            signal: context.signal,
+          })
+        ).value;
+      } else if (input.scopeKind === 'user') {
+        target = userTarget(dataRoot, input.ownerId);
+        applied = (
+          await client.write(target, configStorageOperations.ops.bundleApplyUser, bundlePayload, {
+            signal: context.signal,
+          })
+        ).value;
+      } else {
+        target = await workspaceTarget(dataRoot, input.ownerId, {
+          access: 'write',
+          signal: context.signal,
+        });
+        applied = (
+          await client.write(
             target,
-            configStorageOperations.ops.bundleApplyDryRun,
-            payload,
+            configStorageOperations.ops.bundleApplyWorkspace,
+            bundlePayload,
             { signal: context.signal }
           )
-        : (
-            await getCoreStorageClient(dataRoot).write(
-              target,
-              configStorageOperations.ops.bundleApply,
-              payload,
-              { signal: context.signal }
-            )
-          ).value;
+        ).value;
+      }
 
-      if (!input.dryRun && applied.missingBindings.length === 0) {
-        let workspaceName: string | undefined;
-        if (
-          input.scopeKind === 'workspace' &&
-          applied.results.some((member) => member.key.kind === 'workspace.settings')
-        ) {
-          const identity = await getCoreStorageClient(dataRoot).read(
-            target as StorageDbTarget<'workspace'>,
-            configStorageOperations.ops.readWorkspaceIdentity,
-            { workspaceId: input.ownerId },
-            { signal: context.signal }
-          );
-          if (!identity) {
-            throw new OperationError(
-              'recovery_required',
-              `Workspace ${input.ownerId} is missing its authoritative control_workspaces record.`,
-              409
-            );
-          }
-          workspaceName = identity.name;
-        }
-        // Re-read each applied member from SQLite and install into the live runtime view.
+      if (applied.missingBindings.length === 0) {
+        // Reconcile each affected key ONLY against its current committed SQLite head so a replayed
+        // earlier bundle can never overwrite newer heads.
         for (const member of applied.results) {
-          const read = await getCoreStorageClient(dataRoot).read(
+          await reconcileCurrentConfigHeadIntoRuntime(
+            dataRoot,
+            runtimeConfig,
             target,
-            configStorageOperations.ops.readHeadOrRevision,
-            { key: member.key },
-            { signal: context.signal }
+            member.key as ConfigEntityKey,
+            context.signal
           );
-          if (read.selected) {
-            runtimeConfig.publishCommittedConfigRevision(
-              member.key as ConfigEntityKey,
-              read.selected.document,
-              read.selected.removed,
-              {
-                revisionId: read.selected.revisionId,
-                documentDigest: read.selected.documentDigest,
-                ...(member.key.kind === 'workspace.settings' && workspaceName !== undefined
-                  ? { workspaceName }
-                  : {}),
-              }
-            );
-          }
         }
       }
 

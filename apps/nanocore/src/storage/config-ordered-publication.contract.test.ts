@@ -1,0 +1,940 @@
+// openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ConfigEntityKey, ConfigKindId, ConfigScopeKind } from '@openkit/config-schema';
+import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import type { Actor } from '../auth/identity.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  revokeOpenKitAccessTokenRecordInTx,
+} from '../auth/identity-tx.js';
+import type { CoreServices } from '../composition/core-module.js';
+import {
+  createConfigOperationImplementations,
+  readConfigScopeTargetGenerationOffMain,
+} from '../config/config-operation-implementations.js';
+import { createRuntimeConfigManager } from '../config/runtime-config.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { configStorageOperations } from '../storage-operations/config.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { writeInstallationAuditIdInTx } from './installation-audit.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
+import { coreTarget } from './workspace-target.js';
+
+const fixtures: StorageFixture[] = [];
+
+afterEach(async () => {
+  for (const fixture of fixtures.splice(0)) {
+    await fixture.close();
+  }
+  await shutdownAllCoreStorageClients();
+});
+
+interface OrderedPubHarness {
+  readonly fixture: StorageFixture;
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly adminTokenId: string;
+  readonly actor: Actor;
+  readonly runtimeConfig: ReturnType<typeof createRuntimeConfigManager>;
+  readonly ops: ReturnType<typeof createConfigOperationImplementations>;
+  readonly makeContext: (
+    scope: AdmittedOperationContext['scope'],
+    overrideActor?: Actor
+  ) => AdmittedOperationContext;
+}
+
+function createOrderedPubHarness(mode: 'server' | 'local' = 'server'): OrderedPubHarness {
+  const userId = allocateEntityId('usr');
+  const sessionId = allocateEntityId('auth');
+  const adminTokenId = allocateEntityId('tok');
+  const fixture = createStorageFixture([userId]);
+  fixtures.push(fixture);
+  const { dataRoot, core, workspace, workspaceId } = fixture;
+
+  // Mark root as an admitted S2 root so assertS2ConfigWriteAdmitted passes without legacy files.
+  mkdirSync(join(dataRoot, 'config'), { recursive: true });
+  writeFileSync(
+    join(dataRoot, 'config', 'boot.jsonc'),
+    JSON.stringify({ schemaVersion: 1, mode }, null, 2)
+  );
+
+  const now = new Date();
+  const expiresMs = now.getTime() + 60 * 60 * 1000;
+  core
+    .prepare(
+      `INSERT INTO users(id, display_name, email, status, kind, personal_workspace_id)
+       VALUES (?, 'Admin', 'admin@example.test', 'active', ?, ?)`
+    )
+    .run(userId, mode === 'local' ? 'local' : 'human', workspaceId);
+  if (mode === 'server') {
+    core
+      .prepare(
+        `INSERT INTO session(id, user_id, expires_at, token, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(sessionId, userId, expiresMs, randomUUID(), now.getTime(), now.getTime());
+  }
+
+  controlStoreFor(core).write((tx) => {
+    if (mode === 'server') {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId: adminTokenId,
+        ownerUserId: userId,
+        tokenHash: 'a'.repeat(64),
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: now.toISOString(),
+        expiresAt: new Date(expiresMs + 60_000).toISOString(),
+      });
+    }
+    const initAuditId = allocateEntityId('aud');
+    appendAuditEvent(
+      tx,
+      prepareAuditEvent({
+        auditEventId: initAuditId,
+        action: 'core.initialize',
+        actor: null,
+        summary: 'Initialized Core for ordered config publication tests.',
+        now,
+        outcome: 'succeeded',
+      })
+    );
+    writeInstallationAuditIdInTx(tx, { auditEventId: initAuditId, now: now.toISOString() });
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+  });
+
+  // Authoritative retained control_workspaces row with name so workspace.settings runtime projection succeeds.
+  const storedWorkspace = StoredWorkspaceV1Schema.parse({
+    schemaVersion: 1,
+    id: workspaceId,
+    kind: 'general',
+    name: 'Ordered Publication WS',
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+  });
+  workspace
+    .prepare(`UPDATE control_workspaces SET record_json = ? WHERE id = ?`)
+    .run(JSON.stringify(writeRetainedV1(storedWorkspace)), workspaceId);
+
+  controlStoreFor(workspace).write((tx) => {
+    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId });
+  });
+
+  addUserDatabase(fixture, userId);
+
+  const actor: Actor =
+    mode === 'server'
+      ? {
+          kind: 'session',
+          userId,
+          sessionId,
+          adminTokenId,
+        }
+      : {
+          kind: 'local',
+          userId,
+        };
+
+  const runtimeConfig = createRuntimeConfigManager({ dataRoot, s2ConfigActive: true });
+  const admission = {
+    getWorkspaceMembership: () => ({ role: 'owner', status: 'active' }),
+    isWorkspaceActive: () => true,
+  } as unknown as CoreServices['admission'];
+  const services = {
+    dataRoot,
+    mode,
+    runtimeConfig,
+    admission,
+  } as unknown as CoreServices;
+
+  const ops = createConfigOperationImplementations(services);
+
+  const makeContext = (
+    scope: AdmittedOperationContext['scope'],
+    overrideActor: Actor = actor
+  ): AdmittedOperationContext => ({
+    kind: 'public',
+    actor: overrideActor,
+    actorRef: { kind: 'user', id: overrideActor.userId },
+    caller: {
+      kind: 'user',
+      userId: overrideActor.userId,
+      isDeploymentAdministrator: true,
+    },
+    modelRole: null,
+    scope,
+  });
+
+  return {
+    fixture,
+    dataRoot,
+    workspaceId,
+    userId,
+    adminTokenId,
+    actor,
+    runtimeConfig,
+    ops,
+    makeContext,
+  };
+}
+
+function sampleAgentText(instanceId: string, displayName: string): string {
+  return JSON.stringify(
+    {
+      schemaVersion: 2,
+      id: instanceId,
+      displayName,
+      models: {
+        preferredLogicalModelId: 'direct-core',
+        allowedLogicalModelIds: ['direct-core'],
+      },
+      runtime: {
+        adapter: 'codex',
+        kind: 'codex',
+        binaries: [
+          { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+          { id: 'node', path: '/usr/local/bin/node' },
+        ],
+        image: {
+          kind: 'reference',
+          ref: 'openkit/worker-runtimes:dev',
+          pullPolicy: 'if-not-present',
+        },
+      },
+      workspace: { root: '.' },
+    },
+    null,
+    2
+  );
+}
+
+function buildBundle(
+  scopeKind: ConfigScopeKind,
+  members: readonly {
+    readonly kind: ConfigKindId;
+    readonly instanceId: string;
+    readonly documentVersion?: number | undefined;
+    readonly text: string;
+  }[]
+) {
+  const files: Record<string, string> = {};
+  const documents = members.map((m) => {
+    const path = `documents/${m.kind}/${m.instanceId}.json`;
+    files[path] = m.text;
+    return {
+      kind: m.kind,
+      instanceId: m.instanceId,
+      path,
+      documentVersion: m.documentVersion ?? 2,
+      byteLength: Buffer.byteLength(m.text, 'utf8'),
+      digest: `sha256:${sha256Hex(m.text)}`,
+    };
+  });
+  return {
+    manifest: {
+      schemaVersion: 1 as const,
+      requiredFeatures: [] as string[],
+      scopeKind,
+      documents,
+    },
+    files,
+  };
+}
+
+describe('Ordered configuration publication with real authority, reciprocal evidence, and runner receipts (A-EVD-7..9, S2 §4.8)', () => {
+  it('commits real Server, Workspace, and User single applies with reciprocal permission_decisions + audit_events + runner receipt in each owner DB', async () => {
+    const h = createOrderedPubHarness('server');
+
+    // 1. Server scope (`agent`)
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+    const serverReqId = randomUUID();
+    const agentKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_ordered',
+    };
+    const serverApplied = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: null,
+        text: sampleAgentText('agent_ordered', 'Ordered Agent'),
+        remove: false,
+        reason: 'Create ordered server agent',
+        requestId: serverReqId,
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(serverApplied.replayed).toBe(false);
+    expect(serverApplied.decisionId).toMatch(/^pd_/);
+    expect(serverApplied.auditEventId).toMatch(/^aud_/);
+
+    const coreEvidence = h.fixture.core
+      .prepare(
+        `SELECT r.revision_id, r.decision_id, r.audit_event_id, d.owner_scope, d.result,
+                a.request_id, a.action, a.outcome
+         FROM config_revisions r
+         JOIN permission_decisions d ON d.decision_id = r.decision_id
+         JOIN audit_events a ON a.audit_event_id = r.audit_event_id
+           AND a.permission_decision_id = d.decision_id
+           AND d.audit_event_id = a.audit_event_id
+         WHERE r.revision_id = ?`
+      )
+      .all(serverApplied.revisionId);
+    expect(coreEvidence).toEqual([
+      {
+        revision_id: serverApplied.revisionId,
+        decision_id: serverApplied.decisionId,
+        audit_event_id: serverApplied.auditEventId,
+        owner_scope: 'server',
+        result: 'allow',
+        request_id: serverReqId,
+        action: 'config.apply',
+        outcome: 'succeeded',
+      },
+    ]);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT command_name, request_id FROM idempotency_requests WHERE request_id = ?`)
+        .all(serverReqId)
+    ).toEqual([{ command_name: 'config.apply.core', request_id: serverReqId }]);
+
+    // 2. Workspace scope (`workspace.settings`)
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const wsReqId = randomUUID();
+    const wsKey: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: h.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+    const wsApplied = await h.ops['config.apply'](
+      {
+        key: wsKey,
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent_ordered' }),
+        remove: false,
+        reason: 'Seed workspace settings',
+        requestId: wsReqId,
+        targetGeneration: wsGen,
+      },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(wsApplied.replayed).toBe(false);
+    expect(
+      h.fixture.workspace
+        .prepare(
+          `SELECT d.owner_scope, d.workspace_id, a.request_id
+           FROM config_revisions r
+           JOIN permission_decisions d ON d.decision_id = r.decision_id
+           JOIN audit_events a ON a.audit_event_id = r.audit_event_id
+             AND a.permission_decision_id = d.decision_id
+             AND d.audit_event_id = a.audit_event_id
+           WHERE r.revision_id = ?`
+        )
+        .all(wsApplied.revisionId)
+    ).toEqual([{ owner_scope: 'workspace', workspace_id: h.workspaceId, request_id: wsReqId }]);
+    // Workspace write must NOT write Workspace decision/audit into Core.
+    expect(
+      h.fixture.core.prepare(`SELECT 1 FROM audit_events WHERE request_id = ?`).all(wsReqId)
+    ).toEqual([]);
+
+    // 3. User scope (`user.preferences`)
+    const userGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'user', h.userId);
+    const userReqId = randomUUID();
+    const userKey: ConfigEntityKey = {
+      scopeKind: 'user',
+      ownerId: h.userId,
+      kind: 'user.preferences',
+      instanceId: 'default',
+    };
+    const userApplied = await h.ops['config.apply'](
+      {
+        key: userKey,
+        expectedRevisionId: null,
+        text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
+        remove: false,
+        reason: 'Save user preferences',
+        requestId: userReqId,
+        targetGeneration: userGen,
+      },
+      h.makeContext({ kind: 'user' })
+    );
+    expect(userApplied.replayed).toBe(false);
+    const userDb = new Database(userDbPath(h.dataRoot, h.userId), { readonly: true });
+    try {
+      expect(
+        userDb
+          .prepare(
+            `SELECT d.owner_scope, a.request_id
+             FROM config_revisions r
+             JOIN permission_decisions d ON d.decision_id = r.decision_id
+             JOIN audit_events a ON a.audit_event_id = r.audit_event_id
+               AND a.permission_decision_id = d.decision_id
+               AND d.audit_event_id = a.audit_event_id
+             WHERE r.revision_id = ?`
+          )
+          .all(userApplied.revisionId)
+      ).toEqual([{ owner_scope: 'user', request_id: userReqId }]);
+      expect(
+        userDb
+          .prepare(`SELECT command_name FROM idempotency_requests WHERE request_id = ?`)
+          .all(userReqId)
+      ).toEqual([{ command_name: 'config.apply.user' }]);
+    } finally {
+      userDb.close();
+    }
+  });
+
+  it('commits a two-member bundle with two distinct reciprocal decision/audit pairs + one receipt, and rolls back member #1 completely when member #2 fails', async () => {
+    const h = createOrderedPubHarness('server');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+
+    const bundle = buildBundle('server', [
+      {
+        kind: 'gateway',
+        instanceId: 'default',
+        documentVersion: 1,
+        text: JSON.stringify(
+          {
+            schemaVersion: 1,
+            requiredFeatures: ['gateway.routing.v1'],
+            enabled: true,
+            logicalModels: [],
+          },
+          null,
+          2
+        ),
+      },
+      {
+        kind: 'agent',
+        instanceId: 'agent_bundle_a',
+        text: sampleAgentText('agent_bundle_a', 'Bundle Agent A'),
+      },
+    ]);
+
+    // Dry-run produces preview with zero DB effects.
+    const dryRunReqId = randomUUID();
+    const preview = await h.ops['config.bundle-apply'](
+      {
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: serverGen,
+        expectedRevisions: {
+          'gateway/default': null,
+          'agent/agent_bundle_a': null,
+        },
+        manifest: bundle.manifest,
+        files: bundle.files,
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        dryRun: true,
+        reason: 'Preview two-member bundle',
+        requestId: dryRunReqId,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(preview.dryRun).toBe(true);
+    expect(preview.results).toHaveLength(2);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toEqual([]);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
+        .all(dryRunReqId)
+    ).toEqual([]);
+
+    // Failure at member #2 (stale expectedRevisionId) rolls back member #1 completely.
+    const failedReqId = randomUUID();
+    await expect(
+      h.ops['config.bundle-apply'](
+        {
+          scopeKind: 'server',
+          ownerId: 'server',
+          targetGeneration: serverGen,
+          expectedRevisions: {
+            'gateway/default': null,
+            'agent/agent_bundle_a': 'rev_nonexistent',
+          },
+          manifest: bundle.manifest,
+          files: bundle.files,
+          bindings: { credentials: {}, principals: {}, resources: {} },
+          dryRun: false,
+          reason: 'Should roll back completely',
+          requestId: failedReqId,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toEqual([]);
+    expect(
+      h.fixture.core.prepare(`SELECT 1 FROM audit_events WHERE request_id = ?`).all(failedReqId)
+    ).toEqual([]);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
+        .all(failedReqId)
+    ).toEqual([]);
+
+    // Valid live apply commits both members with 2 distinct (decisionId, auditEventId) pairs + 1 receipt.
+    const liveReqId = randomUUID();
+    const applied = await h.ops['config.bundle-apply'](
+      {
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: serverGen,
+        expectedRevisions: {
+          'gateway/default': null,
+          'agent/agent_bundle_a': null,
+        },
+        manifest: bundle.manifest,
+        files: bundle.files,
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        dryRun: false,
+        reason: 'Apply two-member bundle',
+        requestId: liveReqId,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(applied.dryRun).toBe(false);
+    expect(applied.results).toHaveLength(2);
+    const linkedRows = h.fixture.core
+      .prepare(
+        `SELECT r.kind, r.decision_id, r.audit_event_id, a.request_id
+         FROM config_revisions r
+         JOIN permission_decisions d ON d.decision_id = r.decision_id
+         JOIN audit_events a ON a.audit_event_id = r.audit_event_id
+           AND a.permission_decision_id = d.decision_id
+           AND d.audit_event_id = a.audit_event_id
+         WHERE a.request_id = ?
+         ORDER BY r.kind ASC`
+      )
+      .all(liveReqId) as Array<{
+      kind: string;
+      decision_id: string;
+      audit_event_id: string;
+      request_id: string;
+    }>;
+    expect(linkedRows).toHaveLength(2);
+    expect(new Set(linkedRows.map((r) => r.decision_id)).size).toBe(2);
+    expect(new Set(linkedRows.map((r) => r.audit_event_id)).size).toBe(2);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT command_name FROM idempotency_requests WHERE request_id = ?`)
+        .all(liveReqId)
+    ).toEqual([{ command_name: 'config.bundle-apply.core' }]);
+
+    // Replaying the same bundle returns the exact committed revision IDs without writing extra rows.
+    const replayed = await h.ops['config.bundle-apply'](
+      {
+        scopeKind: 'server',
+        ownerId: 'server',
+        targetGeneration: serverGen,
+        expectedRevisions: {
+          'gateway/default': null,
+          'agent/agent_bundle_a': null,
+        },
+        manifest: bundle.manifest,
+        files: bundle.files,
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        dryRun: false,
+        reason: 'Apply two-member bundle',
+        requestId: liveReqId,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(replayed.results.map((r) => r.revisionId)).toEqual(
+      applied.results.map((r) => r.revisionId)
+    );
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(2);
+  });
+
+  it('replays historical R1 after R2 committed without reinstalling R1 over R2 in live runtimeConfig, and survives 7-day receipt expiry/pruning while failing closed on tampered evidence', async () => {
+    const h = createOrderedPubHarness('server');
+    const wsGen = await readConfigScopeTargetGenerationOffMain(
+      h.dataRoot,
+      'workspace',
+      h.workspaceId
+    );
+    const wsKey: ConfigEntityKey = {
+      scopeKind: 'workspace',
+      ownerId: h.workspaceId,
+      kind: 'workspace.settings',
+      instanceId: 'default',
+    };
+
+    const req1 = randomUUID();
+    const r1Input = {
+      key: wsKey,
+      expectedRevisionId: null as string | null,
+      text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r1' }),
+      remove: false,
+      reason: 'Publish R1',
+      requestId: req1,
+      targetGeneration: wsGen,
+    };
+    const r1 = await h.ops['config.apply'](
+      r1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(r1.replayed).toBe(false);
+
+    const req2 = randomUUID();
+    const r2 = await h.ops['config.apply'](
+      {
+        key: wsKey,
+        expectedRevisionId: r1.revisionId,
+        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r2', channels: 'off' }),
+        remove: false,
+        reason: 'Publish R2 with channels off',
+        requestId: req2,
+        targetGeneration: wsGen,
+      },
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(r2.replayed).toBe(false);
+
+    // Live runtime view holds R2.
+    const liveBeforeReplay = h.runtimeConfig
+      .current()
+      .workspaceConfigs.find((w) => w.workspaceId === h.workspaceId)?.config.workspace;
+    expect(liveBeforeReplay?.defaultAgentId).toBe('agent-r2');
+    expect(liveBeforeReplay?.channels).toBe('off');
+
+    // 1. Replay R1 while live receipt exists: returns R1 result, replayed=true, zero new rows,
+    // AND live runtimeConfig MUST remain at R2 (channels: 'off', defaultAgentId: 'agent-r2')!
+    const r1ReplayLive = await h.ops['config.apply'](
+      r1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(r1ReplayLive.replayed).toBe(true);
+    expect(r1ReplayLive.revisionId).toBe(r1.revisionId);
+    expect(r1ReplayLive.decisionId).toBe(r1.decisionId);
+    expect(r1ReplayLive.auditEventId).toBe(r1.auditEventId);
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(2);
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM permission_decisions`).all()).toHaveLength(2);
+
+    const liveAfterReplay = h.runtimeConfig
+      .current()
+      .workspaceConfigs.find((w) => w.workspaceId === h.workspaceId)?.config.workspace;
+    expect(liveAfterReplay?.defaultAgentId).toBe('agent-r2');
+    expect(liveAfterReplay?.channels).toBe('off');
+
+    // 2. Age receipt past 7-day expiry: checkPriorEffectOnMiss recovers exact R1 without double write.
+    const wsDbPath = workspaceGenerationPath(
+      join(h.dataRoot, 'workspaces', h.workspaceId),
+      h.workspaceId,
+      1
+    );
+    const runRawWsArrange = (fn: (db: Database.Database) => void): void => {
+      const arrangeDb = new Database(wsDbPath, { fileMustExist: true });
+      try {
+        fn(arrangeDb);
+      } finally {
+        arrangeDb.close();
+      }
+    };
+    runRawWsArrange((db) => {
+      db.prepare(
+        `UPDATE idempotency_requests
+         SET created_at = '2019-12-25T00:00:00.000Z',
+             expires_at = '2020-01-01T00:00:00.000Z'
+         WHERE request_id = ?`
+      ).run(req1);
+    });
+    const r1ReplayExpired = await h.ops['config.apply'](
+      r1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(r1ReplayExpired.replayed).toBe(true);
+    expect(r1ReplayExpired.revisionId).toBe(r1.revisionId);
+    expect(r1ReplayExpired.decisionId).toBe(r1.decisionId);
+    expect(r1ReplayExpired.auditEventId).toBe(r1.auditEventId);
+
+    // 3. Prune receipt completely (simulates post-7-day prune or lost receipt): still recovers exact R1!
+    runRawWsArrange((db) => {
+      db.prepare(`DELETE FROM idempotency_requests WHERE request_id = ?`).run(req1);
+    });
+    const r1ReplayPruned = await h.ops['config.apply'](
+      r1Input,
+      h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+    );
+    expect(r1ReplayPruned.replayed).toBe(true);
+    expect(r1ReplayPruned.revisionId).toBe(r1.revisionId);
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(2);
+
+    // 4. Reusing req1 after pruning with different input refuses idempotency_key_conflict.
+    await expect(
+      h.ops['config.apply'](
+        { ...r1Input, reason: 'Changed reason after prune' },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // 5. Corrupting/deleting linked permission_decisions row turns replay into fail-closed recovery_required
+    // (never re-executes or fabricates).
+    runRawWsArrange((db) => {
+      db.prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`).run(r1.decisionId);
+    });
+    await expect(
+      h.ops['config.apply'](
+        r1Input,
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    // Also verify tampered evidence with a LIVE receipt fails closed on projection.
+    runRawWsArrange((db) => {
+      db.prepare(`DELETE FROM permission_decisions WHERE decision_id = ?`).run(r2.decisionId);
+    });
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: wsKey,
+          expectedRevisionId: r1.revisionId,
+          text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r2', channels: 'off' }),
+          remove: false,
+          reason: 'Publish R2 with channels off',
+          requestId: req2,
+          targetGeneration: wsGen,
+        },
+        h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
+      )
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(h.fixture.workspace.prepare(`SELECT 1 FROM config_revisions`).all()).toHaveLength(2);
+  });
+
+  it('enforces idempotency conflicts, credential revocation on fresh and replay, stale targetGeneration, approvedCandidateId refusal, and verified rollback', async () => {
+    const h = createOrderedPubHarness('server');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+    const agentKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_ctrl',
+    };
+
+    // Stale targetGeneration with valid document refuses with conflict and zero writes.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: agentKey,
+          expectedRevisionId: null,
+          text: sampleAgentText('agent_ctrl', 'Stale Gen'),
+          remove: false,
+          reason: 'Stale gen',
+          requestId: randomUUID(),
+          targetGeneration: policyDigest('stale-generation'),
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+
+    // Non-null approvedCandidateId refused cleanly.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: agentKey,
+          expectedRevisionId: null,
+          text: sampleAgentText('agent_ctrl', 'Candidate Rejected'),
+          remove: false,
+          reason: 'Try candidate',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+          approvedCandidateId: 'cand_unsupported',
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+
+    // Publish R1, then R2.
+    const r1ReqId = randomUUID();
+    const r1Text = sampleAgentText('agent_ctrl', 'Version One');
+    const r1 = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: null,
+        text: r1Text,
+        remove: false,
+        reason: 'Create v1',
+        requestId: r1ReqId,
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+
+    // Live receipt idempotency conflict on changed reason or text.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: agentKey,
+          expectedRevisionId: null,
+          text: r1Text,
+          remove: false,
+          reason: 'Different reason',
+          requestId: r1ReqId,
+          targetGeneration: serverGen,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    const r2 = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: r1.revisionId,
+        text: sampleAgentText('agent_ctrl', 'Version Two'),
+        remove: false,
+        reason: 'Update to v2',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+
+    // Rollback with mismatched candidate text fails closed.
+    await expect(
+      h.ops['config.apply'](
+        {
+          key: agentKey,
+          expectedRevisionId: r2.revisionId,
+          text: sampleAgentText('agent_ctrl', 'Not Version One'),
+          remove: false,
+          reason: 'Mismatched rollback',
+          requestId: randomUUID(),
+          targetGeneration: serverGen,
+          rollbackSourceRevisionId: r1.revisionId,
+        },
+        h.makeContext({ kind: 'server' })
+      )
+    ).rejects.toMatchObject({ code: 'conflict' });
+
+    // Valid rollback to R1 succeeds and records action:'rollback' + rollbackSourceRevisionId in permission_decisions.
+    const r3 = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: r2.revisionId,
+        text: r1Text,
+        remove: false,
+        reason: 'Rollback to v1',
+        requestId: randomUUID(),
+        targetGeneration: serverGen,
+        rollbackSourceRevisionId: r1.revisionId,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    const rollbackDecision = h.fixture.core
+      .prepare(`SELECT resource_summary_json FROM permission_decisions WHERE decision_id = ?`)
+      .get(r3.decisionId) as { resource_summary_json: string };
+    expect(JSON.parse(rollbackDecision.resource_summary_json)).toMatchObject({
+      action: 'rollback',
+      rollbackSourceRevisionId: r1.revisionId,
+    });
+
+    // Revoke admin token: BOTH fresh write AND replay of r1ReqId fail closed (403 forbidden)
+    // inside Storage Worker before conflict or data disclosure!
+    controlStoreFor(h.fixture.core).write((tx) => {
+      revokeOpenKitAccessTokenRecordInTx(tx, h.adminTokenId, new Date());
+    });
+    const client = getCoreStorageClient(h.dataRoot);
+    await expect(
+      client.write(coreTarget(h.dataRoot), configStorageOperations.ops.applyTextCore, {
+        actor: {
+          kind: 'session',
+          userId: h.userId,
+          sessionId: h.actor.kind === 'session' ? h.actor.sessionId : '',
+          adminTokenId: h.adminTokenId,
+        },
+        actorRef: { kind: 'user', id: h.userId },
+        caller: { kind: 'user', userId: h.userId, isDeploymentAdministrator: true },
+        serverMode: true,
+        requestId: r1ReqId,
+        key: agentKey,
+        expectedRevisionId: null,
+        text: r1Text,
+        remove: false,
+        reason: 'Different reason to verify auth precedes conflict',
+        targetGeneration: serverGen,
+      })
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(
+      client.write(coreTarget(h.dataRoot), configStorageOperations.ops.applyTextCore, {
+        actor: {
+          kind: 'session',
+          userId: h.userId,
+          sessionId: h.actor.kind === 'session' ? h.actor.sessionId : '',
+          adminTokenId: h.adminTokenId,
+        },
+        actorRef: { kind: 'user', id: h.userId },
+        caller: { kind: 'user', userId: h.userId, isDeploymentAdministrator: true },
+        serverMode: true,
+        requestId: randomUUID(),
+        key: agentKey,
+        expectedRevisionId: r3.revisionId,
+        text: sampleAgentText('agent_ctrl', 'After Revoke'),
+        remove: false,
+        reason: 'After revoke',
+        targetGeneration: serverGen,
+      })
+    ).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('admits local-mode actor (serverMode: false) for ordered Server configuration publication', async () => {
+    const h = createOrderedPubHarness('local');
+    const serverGen = await readConfigScopeTargetGenerationOffMain(h.dataRoot, 'server', 'server');
+    const reqId = randomUUID();
+    const agentKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_local',
+    };
+    const applied = await h.ops['config.apply'](
+      {
+        key: agentKey,
+        expectedRevisionId: null,
+        text: sampleAgentText('agent_local', 'Local Agent'),
+        remove: false,
+        reason: 'Local mode agent create',
+        requestId: reqId,
+        targetGeneration: serverGen,
+      },
+      h.makeContext({ kind: 'server' })
+    );
+    expect(applied.replayed).toBe(false);
+    expect(
+      h.fixture.core
+        .prepare(
+          `SELECT d.result, a.request_id
+           FROM config_revisions r
+           JOIN permission_decisions d ON d.decision_id = r.decision_id
+           JOIN audit_events a ON a.audit_event_id = r.audit_event_id
+             AND a.permission_decision_id = d.decision_id
+             AND d.audit_event_id = a.audit_event_id
+           WHERE r.revision_id = ?`
+        )
+        .all(applied.revisionId)
+    ).toEqual([{ result: 'allow', request_id: reqId }]);
+  });
+});

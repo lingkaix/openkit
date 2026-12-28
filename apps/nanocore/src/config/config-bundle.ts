@@ -26,7 +26,11 @@ import {
   type ConfigSqlHandle,
   parseStrictConfigJsonc,
 } from './config-spine-contract.js';
-import { listConfigHeadsInTx, readConfigHeadInTx } from './config-spine-sql.js';
+import {
+  listConfigHeadsInTx,
+  publishConfigRevisionInTx,
+  readConfigHeadInTx,
+} from './config-spine-sql.js';
 
 const RAW_SECRET_PATTERN =
   /(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)/;
@@ -256,6 +260,17 @@ export function exportConfigBundleInTx(args: {
  * - Pre-change Policy authorization for EVERY member before committing ANY member (all-or-none).
  * - Expected head revision check per member against one pre-state.
  */
+export interface ConfigBundlePreparedCheckMember {
+  readonly key: ConfigEntityKey;
+  readonly keyString: string;
+  readonly action: 'create' | 'replace';
+  readonly expectedRevisionId: string | null;
+  readonly documentDigest: string;
+  readonly widening: boolean;
+  readonly removesChannelRefusal: boolean;
+  readonly unavailableDependents: readonly string[];
+}
+
 export function applyConfigBundleInTx(args: {
   readonly tx: ConfigSqlHandle;
   readonly scopeKind: ConfigScopeKind;
@@ -269,10 +284,19 @@ export function applyConfigBundleInTx(args: {
   readonly proposer: ActorRef;
   readonly reason: string;
   readonly requestId: string;
+  readonly requestKeyPrefix?: string | undefined;
+  readonly commandInputHash?: string | undefined;
   readonly decisionIdPrefix: string;
   readonly auditEventIdPrefix: string;
   readonly publishedAt: string;
   readonly authorizer: ConfigPolicyAuthorizer;
+  readonly checkMember?: ((member: ConfigBundlePreparedCheckMember) => void) | undefined;
+  readonly recordMember?:
+    | ((member: ConfigBundlePreparedCheckMember) => {
+        readonly decisionId: string;
+        readonly auditEventId: string;
+      })
+    | undefined;
   readonly descriptors?: ReadonlyMap<ConfigKindId, AnyConfigKindDescriptor> | undefined;
   readonly verifyDestinationContentDigest?: (path: string, expectedDigest: string) => boolean;
 }): ConfigBundleApplyResult {
@@ -324,15 +348,20 @@ export function applyConfigBundleInTx(args: {
     readonly key: ConfigEntityKey;
     readonly keyString: string;
     readonly descriptor: AnyConfigKindDescriptor;
+    readonly action: 'create' | 'replace';
     readonly expectedRevisionId: string | null;
     readonly reboundText: string;
     readonly parsedDoc: unknown;
     readonly documentDigest: string;
+    readonly widening: boolean;
+    readonly removesChannelRefusal: boolean;
+    readonly unavailableDependents: readonly string[];
     readonly horizons: readonly ConfigFieldHorizon[];
     readonly warnings: readonly ConfigExtensionWarning[];
   }
 
   const prepared: PreparedMember[] = [];
+  const seenKeys = new Set<string>();
 
   for (const entry of manifest.documents) {
     const meta = CONFIG_KIND_METADATA[entry.kind];
@@ -376,6 +405,14 @@ export function applyConfigBundleInTx(args: {
       instanceId: entry.instanceId,
     });
     const keyString = `${key.kind}/${key.instanceId}`;
+    if (seenKeys.has(keyString)) {
+      throw new OperationError(
+        'invalid_request',
+        `Duplicate Setup Bundle member key: ${keyString}.`,
+        400
+      );
+    }
+    seenKeys.add(keyString);
 
     const rawObj = parseStrictConfigJsonc(rawText, undefined, entry.path);
     assertNoRawSecretsInValue(rawObj, entry.path);
@@ -410,15 +447,17 @@ export function applyConfigBundleInTx(args: {
     }
 
     // Check PRE-CHANGE Policy authority for EVERY member before writing anything (ENG-NO-CEILING-FILE-1228).
+    const action: 'create' | 'replace' = currentHead === null ? 'create' : 'replace';
+    const removesChannelRefusal =
+      key.kind === 'workspace.settings' &&
+      (currentHead?.document as { channels?: string } | null)?.channels === 'off' &&
+      (parsed.document as { channels?: string }).channels !== 'off';
     const auth = args.authorizer({
       actor: args.proposer,
-      action: currentHead === null ? 'create' : 'replace',
+      action,
       key,
       widening: diff.widening,
-      removesChannelRefusal:
-        key.kind === 'workspace.settings' &&
-        (currentHead?.document as { channels?: string } | null)?.channels === 'off' &&
-        (parsed.document as { channels?: string }).channels !== 'off',
+      removesChannelRefusal,
     });
     if (!auth.allowed) {
       throw new OperationError(
@@ -449,10 +488,14 @@ export function applyConfigBundleInTx(args: {
       key,
       keyString,
       descriptor,
+      action,
       expectedRevisionId,
       reboundText: `${JSON.stringify(rebound, null, 2)}\n`,
       parsedDoc: parsed.document,
       documentDigest: descriptor.computeDocumentDigest(parsed.document),
+      widening: diff.widening,
+      removesChannelRefusal,
+      unavailableDependents: diff.unavailableDependents,
       horizons: diff.horizons,
       warnings: parsed.warnings,
     });
@@ -482,32 +525,90 @@ export function applyConfigBundleInTx(args: {
     );
   }
 
-  // All checks passed on the entire bundle — commit every member inside the caller's single transaction.
+  // Phase 1b: Authorize EVERY prepared member BEFORE any evidence or revision is written (all-or-none).
+  if (args.checkMember) {
+    for (const member of prepared) {
+      args.checkMember({
+        key: member.key,
+        keyString: member.keyString,
+        action: member.action,
+        expectedRevisionId: member.expectedRevisionId,
+        documentDigest: member.documentDigest,
+        widening: member.widening,
+        removesChannelRefusal: member.removesChannelRefusal,
+        unavailableDependents: member.unavailableDependents,
+      });
+    }
+  }
+
+  // Phase 2: All checks passed on the entire bundle — record real evidence and commit every member
+  // inside the caller's single transaction.
+  const requestKeyPrefix = args.requestKeyPrefix ?? args.requestId;
   const results: ConfigBundleMemberResult[] = [];
   for (const [idx, member] of prepared.entries()) {
-    const applied = applyTextConfigChangeInTx({
-      tx: args.tx,
-      descriptor: member.descriptor,
+    const checkInput: ConfigBundlePreparedCheckMember = {
       key: member.key,
+      keyString: member.keyString,
+      action: member.action,
       expectedRevisionId: member.expectedRevisionId,
-      text: member.reboundText,
-      remove: false,
-      proposer: args.proposer,
-      reason: args.reason,
-      decisionId: `${args.decisionIdPrefix}:${idx}`,
-      auditEventId: `${args.auditEventIdPrefix}:${idx}`,
-      publishedAt: args.publishedAt,
-      targetGeneration: args.targetGeneration,
-      requestKey: `${args.requestId}:${member.keyString}`,
-      authorizer: args.authorizer,
-    });
-    results.push({
-      key: member.key,
-      revisionId: applied.revision.revisionId,
-      documentDigest: applied.revision.documentDigest,
-      horizons: applied.diff.horizons,
-      warnings: applied.warnings,
-    });
+      documentDigest: member.documentDigest,
+      widening: member.widening,
+      removesChannelRefusal: member.removesChannelRefusal,
+      unavailableDependents: member.unavailableDependents,
+    };
+    const recordedIds = args.recordMember
+      ? args.recordMember(checkInput)
+      : {
+          decisionId: `${args.decisionIdPrefix}:${idx}`,
+          auditEventId: `${args.auditEventIdPrefix}:${idx}`,
+        };
+    const memberRequestKey = `${requestKeyPrefix}:${member.keyString}`;
+    if (args.commandInputHash) {
+      const published = publishConfigRevisionInTx(args.tx, member.descriptor, {
+        key: member.key,
+        expectedRevisionId: member.expectedRevisionId,
+        document: member.parsedDoc,
+        proposer: args.proposer,
+        reason: args.reason,
+        decisionId: recordedIds.decisionId,
+        auditEventId: recordedIds.auditEventId,
+        publishedAt: args.publishedAt,
+        targetGeneration: args.targetGeneration,
+        requestKey: memberRequestKey,
+        inputHash: args.commandInputHash,
+      });
+      results.push({
+        key: member.key,
+        revisionId: published.revision.revisionId,
+        documentDigest: published.revision.documentDigest,
+        horizons: member.horizons,
+        warnings: member.warnings,
+      });
+    } else {
+      const applied = applyTextConfigChangeInTx({
+        tx: args.tx,
+        descriptor: member.descriptor,
+        key: member.key,
+        expectedRevisionId: member.expectedRevisionId,
+        text: member.reboundText,
+        remove: false,
+        proposer: args.proposer,
+        reason: args.reason,
+        decisionId: recordedIds.decisionId,
+        auditEventId: recordedIds.auditEventId,
+        publishedAt: args.publishedAt,
+        targetGeneration: args.targetGeneration,
+        requestKey: memberRequestKey,
+        authorizer: args.authorizer,
+      });
+      results.push({
+        key: member.key,
+        revisionId: applied.revision.revisionId,
+        documentDigest: applied.revision.documentDigest,
+        horizons: applied.diff.horizons,
+        warnings: applied.warnings,
+      });
+    }
   }
 
   return {
