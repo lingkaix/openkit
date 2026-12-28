@@ -521,10 +521,10 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
     expect(callsFor(WRITE_TOOL, revokedMark)).toEqual([]);
   }, 180_000);
 
-  it('A-VLT-17, A-VLT-28, A-SBX-60: a Workspace MCP server receives two Workspace Vault headers, follows vault.secret-rotate without rebinding, and never exposes either value to the Worker', async () => {
+  it('A-VLT-17, A-VLT-28, A-SBX-60, SUP-MCP-WORKER-ASK-DEFAULT-1228: a Workspace MCP server shares two Workspace Vault secrets across Worker and person grants, follows vault.secret-rotate for both without rebinding, runs marked read unasked, asks on unmarked tool, and never exposes either value to the Worker', async () => {
     const wsReceived: ReceivedCall[] = [];
     const wsUpstream = await createMcpHttpStub({
-      toolNames: [READ_TOOL],
+      toolNames: [READ_TOOL, WRITE_TOOL],
       recordEffect: (call) => {
         wsReceived.push(call as ReceivedCall);
       },
@@ -576,19 +576,6 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
           administrator.session
         )
       );
-      const { grantId: apiKeyGrantId } = ok(
-        await core.call(
-          'vault.grant-create',
-          {
-            workspaceId,
-            referenceId: apiKeyRefId,
-            injectionPath: 'gateway-only',
-            destination,
-          },
-          administrator.session
-        )
-      );
-
       const { referenceId: sessionRefId } = ok(
         await core.call(
           'vault.secret-create',
@@ -600,7 +587,21 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
           administrator.session
         )
       );
-      const { grantId: sessionGrantId } = ok(
+
+      // Worker grants (gateway-only, exact destination) and person Action grants point to the same two stored secrets.
+      const { grantId: workerApiKeyGrantId } = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: apiKeyRefId,
+            injectionPath: 'gateway-only',
+            destination,
+          },
+          administrator.session
+        )
+      );
+      const { grantId: workerSessionGrantId } = ok(
         await core.call(
           'vault.grant-create',
           {
@@ -608,6 +609,36 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
             referenceId: sessionRefId,
             injectionPath: 'gateway-only',
             destination,
+          },
+          administrator.session
+        )
+      );
+      const { grantId: personApiKeyGrantId } = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: apiKeyRefId,
+            actionMcpTarget: {
+              serverId: WORKSPACE_SERVER,
+              endpoint: wsUpstream.url,
+              slot: 'api-key',
+            },
+          },
+          administrator.session
+        )
+      );
+      const { grantId: personSessionGrantId } = ok(
+        await core.call(
+          'vault.grant-create',
+          {
+            workspaceId,
+            referenceId: sessionRefId,
+            actionMcpTarget: {
+              serverId: WORKSPACE_SERVER,
+              endpoint: wsUpstream.url,
+              slot: 'login-session',
+            },
           },
           administrator.session
         )
@@ -621,28 +652,68 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
             mcpId: created.entry.id,
             expectedRevision: created.revision,
             bindingRevision: created.entry.bindingRevision,
-            allowedTools: [READ_TOOL],
+            allowedTools: [READ_TOOL, WRITE_TOOL],
             enabled: true,
             schemaPolicy: 'tracking',
             timeoutMs: 10_000,
             credentialBindings: [
               {
                 slot: 'api-key',
-                vaultGrantId: apiKeyGrantId,
+                vaultGrantId: workerApiKeyGrantId,
                 sink: { kind: 'header', name: 'X-Api-Key' },
                 presentation: 'raw',
               },
               {
                 slot: 'login-session',
-                vaultGrantId: sessionGrantId,
+                vaultGrantId: workerSessionGrantId,
                 sink: { kind: 'header', name: 'X-Login-Session' },
                 presentation: 'raw',
               },
             ],
+            personActions: {
+              tools: [
+                {
+                  name: READ_TOOL,
+                  effect: 'read',
+                  definition: { name: READ_TOOL, inputSchema: MESSAGE_SCHEMA },
+                },
+              ],
+              credentialBindings: [
+                {
+                  slot: 'api-key',
+                  vaultGrantId: personApiKeyGrantId,
+                  sink: { kind: 'header', name: 'X-Api-Key' },
+                  presentation: 'raw',
+                },
+                {
+                  slot: 'login-session',
+                  vaultGrantId: personSessionGrantId,
+                  sink: { kind: 'header', name: 'X-Login-Session' },
+                  presentation: 'raw',
+                },
+              ],
+            },
           },
           operator
         )
       );
+
+      const searched = ok(
+        await core.call('action.search', { workspaceId, query: '', limit: 100 }, member.session)
+      ) as {
+        items: Array<{
+          key: { origin: string; serverId?: string; toolName?: string };
+          version: string;
+          bindingRevision: number;
+        }>;
+      };
+      const personReadPin = searched.items.find(
+        (item) =>
+          item.key.origin === 'mcp' &&
+          item.key.serverId === WORKSPACE_SERVER &&
+          item.key.toolName === READ_TOOL
+      );
+      expect(personReadPin).toBeDefined();
 
       const schedule = await scheduleWork(
         core,
@@ -652,37 +723,65 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
       );
       const task = await firstRun(core, workspaceId, member, schedule);
       const turn = await workerTurn(host, task);
-      const headersBeforeFirst = wsUpstream.observedHeaders.length;
+      const headersBeforeWorkerFirst = wsUpstream.observedHeaders.length;
       const told = [await turn.tools(WORKSPACE_SERVER)];
 
       try {
         accepted(told[0]!);
 
-        // Before rotation: every request to the Workspace MCP server carries both current values.
-        const beforeMark = `ws-before-rotate-${randomUUID()}`;
+        // Before rotation: Worker marked read runs unasked and brings both current values.
+        const beforeWorkerMark = `ws-worker-before-${randomUUID()}`;
         const firstReply = await turn.tool(
           WORKSPACE_SERVER,
           READ_TOOL,
-          { message: beforeMark },
-          'ws-before-rotate'
+          { message: beforeWorkerMark },
+          'ws-worker-before'
         );
         told.push(firstReply);
         toolResult(firstReply);
-
+        expect(await requestsIn(core, task, member)).toEqual([]);
         expect(
           wsReceived.filter(
-            ({ name, arguments: { message } }) => name === READ_TOOL && message === beforeMark
+            ({ name, arguments: { message } }) => name === READ_TOOL && message === beforeWorkerMark
           )
-        ).toEqual([{ name: READ_TOOL, arguments: { message: beforeMark } }]);
+        ).toEqual([{ name: READ_TOOL, arguments: { message: beforeWorkerMark } }]);
 
-        const firstHeaders = wsUpstream.observedHeaders.slice(headersBeforeFirst);
-        expect(firstHeaders.length).toBeGreaterThan(0);
-        for (const headers of firstHeaders) {
+        const firstWorkerHeaders = wsUpstream.observedHeaders.slice(headersBeforeWorkerFirst);
+        expect(firstWorkerHeaders.length).toBeGreaterThan(0);
+        for (const headers of firstWorkerHeaders) {
           expect(headers.get('x-api-key')).toBe(WORKSPACE_API_KEY);
           expect(headers.get('x-login-session')).toBe(WORKSPACE_SESSION_V1);
         }
 
-        // Rotate the session secret in place: same reference, same grants, same binding.
+        // Before rotation: person read brings the same two current values.
+        const beforePersonMark = `ws-person-before-${randomUUID()}`;
+        const headersBeforePersonFirst = wsUpstream.observedHeaders.length;
+        ok(
+          await core.call(
+            'action.read',
+            {
+              workspaceId,
+              key: personReadPin!.key,
+              version: personReadPin!.version,
+              bindingRevision: personReadPin!.bindingRevision,
+              arguments: { message: beforePersonMark },
+            },
+            member.session
+          )
+        );
+        expect(
+          wsReceived.filter(
+            ({ name, arguments: { message } }) => name === READ_TOOL && message === beforePersonMark
+          )
+        ).toEqual([{ name: READ_TOOL, arguments: { message: beforePersonMark } }]);
+        const firstPersonHeaders = wsUpstream.observedHeaders.slice(headersBeforePersonFirst);
+        expect(firstPersonHeaders.length).toBeGreaterThan(0);
+        for (const headers of firstPersonHeaders) {
+          expect(headers.get('x-api-key')).toBe(WORKSPACE_API_KEY);
+          expect(headers.get('x-login-session')).toBe(WORKSPACE_SESSION_V1);
+        }
+
+        // Rotate the session secret once: same reference, same four grants, same binding.
         ok(
           await core.call(
             'vault.secret-rotate',
@@ -695,31 +794,84 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
           )
         );
 
-        // Next call brings the unchanged API key and the rotated session, never the old session.
-        const afterMark = `ws-after-rotate-${randomUUID()}`;
-        const headersBeforeSecond = wsUpstream.observedHeaders.length;
+        // After rotation: next Worker read brings the unchanged API key and rotated session, never the old one.
+        const afterWorkerMark = `ws-worker-after-${randomUUID()}`;
+        const headersBeforeWorkerSecond = wsUpstream.observedHeaders.length;
         const secondReply = await turn.tool(
           WORKSPACE_SERVER,
           READ_TOOL,
-          { message: afterMark },
-          'ws-after-rotate'
+          { message: afterWorkerMark },
+          'ws-worker-after'
         );
         told.push(secondReply);
         toolResult(secondReply);
-
+        expect(await requestsIn(core, task, member)).toEqual([]);
         expect(
           wsReceived.filter(
-            ({ name, arguments: { message } }) => name === READ_TOOL && message === afterMark
+            ({ name, arguments: { message } }) => name === READ_TOOL && message === afterWorkerMark
           )
-        ).toEqual([{ name: READ_TOOL, arguments: { message: afterMark } }]);
+        ).toEqual([{ name: READ_TOOL, arguments: { message: afterWorkerMark } }]);
 
-        const secondHeaders = wsUpstream.observedHeaders.slice(headersBeforeSecond);
-        expect(secondHeaders.length).toBeGreaterThan(0);
-        for (const headers of secondHeaders) {
+        const secondWorkerHeaders = wsUpstream.observedHeaders.slice(headersBeforeWorkerSecond);
+        expect(secondWorkerHeaders.length).toBeGreaterThan(0);
+        for (const headers of secondWorkerHeaders) {
           expect(headers.get('x-api-key')).toBe(WORKSPACE_API_KEY);
           expect(headers.get('x-login-session')).toBe(WORKSPACE_SESSION_V2);
           expect(headers.get('x-login-session')).not.toBe(WORKSPACE_SESSION_V1);
         }
+
+        // After rotation: next person read brings the unchanged API key and rotated session, never the old one.
+        const afterPersonMark = `ws-person-after-${randomUUID()}`;
+        const headersBeforePersonSecond = wsUpstream.observedHeaders.length;
+        ok(
+          await core.call(
+            'action.read',
+            {
+              workspaceId,
+              key: personReadPin!.key,
+              version: personReadPin!.version,
+              bindingRevision: personReadPin!.bindingRevision,
+              arguments: { message: afterPersonMark },
+            },
+            member.session
+          )
+        );
+        expect(
+          wsReceived.filter(
+            ({ name, arguments: { message } }) => name === READ_TOOL && message === afterPersonMark
+          )
+        ).toEqual([{ name: READ_TOOL, arguments: { message: afterPersonMark } }]);
+        const secondPersonHeaders = wsUpstream.observedHeaders.slice(headersBeforePersonSecond);
+        expect(secondPersonHeaders.length).toBeGreaterThan(0);
+        for (const headers of secondPersonHeaders) {
+          expect(headers.get('x-api-key')).toBe(WORKSPACE_API_KEY);
+          expect(headers.get('x-login-session')).toBe(WORKSPACE_SESSION_V2);
+          expect(headers.get('x-login-session')).not.toBe(WORKSPACE_SESSION_V1);
+        }
+
+        // Unmarked tool on the same server asks instead of running unasked.
+        const unmarkedMark = `ws-unmarked-${randomUUID()}`;
+        const unmarkedReply = await turn.tool(
+          WORKSPACE_SERVER,
+          WRITE_TOOL,
+          { message: unmarkedMark },
+          'ws-unmarked'
+        );
+        told.push(unmarkedReply);
+        accepted(unmarkedReply);
+        expect(
+          wsReceived.filter(
+            ({ name, arguments: { message } }) => name === WRITE_TOOL && message === unmarkedMark
+          )
+        ).toEqual([]);
+        const unmarkedRequests = await requestsIn(core, task, member);
+        expect(unmarkedRequests).toHaveLength(1);
+        ok(await decide(core, task, unmarkedRequests[0]!, member, 'denied'));
+        expect(
+          wsReceived.filter(
+            ({ name, arguments: { message } }) => name === WRITE_TOOL && message === unmarkedMark
+          )
+        ).toEqual([]);
       } finally {
         const finished = await turn.finish();
         told.push(finished);
