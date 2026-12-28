@@ -296,7 +296,11 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
         .get(queuedGoalId, queuedCardId) as { readonly payload_json: string } | undefined;
       expect(row).toBeDefined();
       const parsed = JSON.parse(row!.payload_json) as Record<string, unknown>;
-      parsed.disposition = 'cut';
+      parsed.stopping = {
+        reason: 'Card cancelled in control test.',
+        at: '2026-12-28T00:00:00.000Z',
+        actorId: adminUserId,
+      };
       sqlite
         .prepare(`UPDATE goal_cards SET payload_json = ? WHERE goal_id = ? AND card_id = ?`)
         .run(JSON.stringify(parsed), queuedGoalId, queuedCardId);
