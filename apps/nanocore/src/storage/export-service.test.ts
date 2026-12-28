@@ -488,27 +488,28 @@ describe('the record of an export', () => {
   });
 
   it('gives the same export under the same request, also after its receipt has ended', async () => {
-    const { inDatabase, exportAs, placed } = await openWorkspace();
-    const requestId = randomUUID();
-    const exported = await exportAs(requestId);
     const receipts = "idempotency_requests WHERE command_name = 'workspace.export'";
-    const days = inDatabase((database) =>
-      database
-        .prepare(`SELECT julianday(expires_at) - julianday(created_at) FROM ${receipts}`)
-        .pluck()
-        .all()
-    ) as number[];
-    expect(days.map(Math.round)).toEqual([7]);
+    // Replaying an expired receipt can remove it. Each ending starts with a fresh export.
     for (const end of [
       `UPDATE idempotency_requests
        SET created_at = '2020-01-01T00:00:00.000Z', expires_at = '2020-01-08T00:00:00.000Z'
        WHERE command_name = 'workspace.export'`,
       `DELETE FROM ${receipts}`,
     ]) {
+      const { inDatabase, exportAs, placed } = await openWorkspace();
+      const requestId = randomUUID();
+      const exported = await exportAs(requestId);
+      const days = inDatabase((database) =>
+        database
+          .prepare(`SELECT julianday(expires_at) - julianday(created_at) FROM ${receipts}`)
+          .pluck()
+          .all()
+      ) as number[];
+      expect(days.map(Math.round)).toEqual([7]);
       expect(inDatabase((database) => database.prepare(end).run().changes)).toBe(1);
       expect(await exportAs(requestId)).toEqual(exported);
+      expect(await placed()).toEqual([exported.exportId]);
     }
-    expect(await placed()).toEqual([exported.exportId]);
   });
 
   it('decides about a finished export when Core does not learn whether it was written', async () => {

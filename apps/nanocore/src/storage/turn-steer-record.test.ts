@@ -211,27 +211,67 @@ it('takes the answer and the report after the end of the Turn has sealed the ins
 it('answers a repeat only while the evidence about the first request is whole', async () => {
   // A-PRT-104, A-PRT-105, A-PRT-106
   const other = { text: 'Look at the docs' };
-  const { workspace } = fixture;
   const known = () => client().read(targetNow, find, { ...input, ...other });
   const targetNow = await target();
   expect(await known()).toMatchObject({ result: null, delivery: { operationId: 'op_1' } });
   await store(ACCEPTED, reportOf('took it'));
   await expect(repeat(other)).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
-  const [receipt] = workspace
-    .prepare("SELECT * FROM idempotency_requests WHERE command_name = 'task.steer'")
-    .all() as [Record<string, unknown>];
-  const now = Date.now();
-  const past = (ms: number) => new Date(now - ms).toISOString();
-  workspace
-    .prepare('UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_key = ?')
-    .run(past(DEFAULT_IDEMPOTENCY_TTL_MS), past(0), receipt.request_key);
-  // Its age ended the receipt, and the Item still tells what was asked and what became of it.
+  ageSteerEvidence('expired');
   expect(await repeat()).toMatchObject({ result: ACCEPTED });
   await expect(repeat(other)).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+});
 
-  // A receipt that is gone too early is lost evidence, whatever is asked now.
-  workspace.prepare("DELETE FROM idempotency_requests WHERE command_name = 'task.steer'").run();
+function ageSteerEvidence(state: 'expired' | 'pruned') {
+  const { workspace } = fixture;
+  const now = Date.now();
+  const created = new Date(now - DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+  const expires = new Date(now).toISOString();
+  // Once the receipt is gone, the retained Audit time proves ordinary expiry.
+  workspace.transaction(() => {
+    expect(
+      workspace
+        .prepare(
+          "UPDATE audit_events SET created_at = ?, occurred_at = ? WHERE action = 'task.steer' AND request_id = ?"
+        )
+        .run(created, created, input.requestId).changes
+    ).toBe(1);
+    expect(
+      workspace
+        .prepare(
+          "UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE command_name = 'task.steer' AND request_id = ?"
+        )
+        .run(created, expires, input.requestId).changes
+    ).toBe(1);
+    if (state === 'pruned') removeSteerReceipt();
+  })();
+}
+
+function removeSteerReceipt() {
+  expect(
+    fixture.workspace
+      .prepare(
+        "DELETE FROM idempotency_requests WHERE command_name = 'task.steer' AND request_id = ?"
+      )
+      .run(input.requestId).changes
+  ).toBe(1);
+}
+
+it('replays a proved instruction after its seven-day receipt has been removed', async () => {
+  // A-PRT-104, A-PRT-105
+  await store(ACCEPTED, reportOf('took it'));
+  ageSteerEvidence('pruned');
+  expect(await repeat()).toMatchObject({ result: ACCEPTED });
+  await expect(repeat({ text: 'Look at the docs' })).rejects.toMatchObject({
+    code: 'idempotency_key_conflict',
+  });
+});
+
+it('requires recovery for either input when a recent instruction loses its receipt', async () => {
+  // A-PRT-106
+  const other = { text: 'Look at the docs' };
+  await store(ACCEPTED, reportOf('took it'));
+  removeSteerReceipt();
   await expect(repeat()).rejects.toMatchObject({ code: 'recovery_required' });
   await expect(repeat(other)).rejects.toMatchObject({ code: 'recovery_required' });
 });
