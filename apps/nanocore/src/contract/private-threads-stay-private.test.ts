@@ -13,9 +13,9 @@ import {
 } from '../test-support/core-process.js';
 import {
   admitConversations,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from '../test-support/operation-inputs.js';
 
@@ -36,8 +36,8 @@ let privateThread: { readonly threadId: string; readonly turnId: string; readonl
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   await admitConversations(core, provider, team.administrator);
   const { workspaceId, owner } = team;
   const thread = ok(await core.call('thread.create', { workspaceId, name: NAME }, owner.session));

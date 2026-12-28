@@ -40,10 +40,10 @@ import {
   lastMessageTextOf,
 } from '../test-support/internal-agent-prompts.js';
 import {
+  configureModelProvider,
   type ModelProvider,
   type ModelRequest,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { downloadFile, importFile, page } from '../test-support/workspace-content.js';
@@ -62,8 +62,8 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   const { notebookRevision: baseRevision } = ok(
     await core.call(
       'knowledge.notebook.list',

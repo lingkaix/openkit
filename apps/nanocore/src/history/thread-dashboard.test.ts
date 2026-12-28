@@ -2,9 +2,9 @@
 import { afterAll, expect, it } from 'vitest';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
+  configureModelProvider,
   lastToolResult,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 const providers: Awaited<ReturnType<typeof startModelProvider>>[] = [];
@@ -33,8 +33,8 @@ async function arrangeGoalWithOpenChange() {
     };
   });
   providers.push(provider);
-  await useModelProvider(team.dataRoot, provider);
   const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(core, team.administrator.session, provider);
   const { workspaceId, owner } = team;
   const { goal } = ok(
     await core.call('goal.create', { workspaceId, intent: 'Publish one guide' }, owner.session)

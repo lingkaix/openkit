@@ -18,8 +18,8 @@ import {
 } from '../test-support/core-process.js';
 import {
   admitConversations,
+  configureModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { importFile } from '../test-support/workspace-content.js';
@@ -101,7 +101,9 @@ describe('M8 governed operations, optional Telemetry separation, evaluation/expo
     const failingOtlp = await startOtlpProbe(500);
 
     try {
-      await useModelProvider(baseTeam.dataRoot, provider);
+      const setupCore = await startCore({ dataRoot: baseTeam.dataRoot, mode: 'server' });
+      await configureModelProvider(setupCore, baseTeam.administrator.session, provider);
+      await setupCore.stop();
       const runMode = async (probe?: OtlpProbe) => {
         const dataRoot = await copyRoot(baseTeam.dataRoot);
         const core = await startCore({

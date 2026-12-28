@@ -11,9 +11,9 @@ import {
 } from '../test-support/core-process.js';
 import {
   admitConversations,
+  configureModelProvider,
   type ModelProvider,
   startModelProvider,
-  useModelProvider,
 } from '../test-support/model-provider-stub.js';
 
 const UPSTREAM = 'upstream-detail-7781';
@@ -31,8 +31,8 @@ let thread: { readonly workspaceId: string; readonly threadId: string };
 beforeAll(async () => {
   team = await seedTeam();
   provider = await startModelProvider();
-  await useModelProvider(team.dataRoot, provider);
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  await configureModelProvider(core, team.administrator.session, provider);
   await admitConversations(core, provider, team.administrator);
   const { workspaceId, owner } = team;
   const { id } = ok(await core.call('thread.create', { workspaceId, name: 'Q' }, owner.session));
