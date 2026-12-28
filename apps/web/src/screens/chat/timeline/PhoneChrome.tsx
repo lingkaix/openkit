@@ -16,7 +16,6 @@ import {
   sheetStackOf,
 } from './phone';
 import { RequestUnavailableNotice } from './request-anchor';
-import { useSandboxDrainNotice } from './sandbox-drain';
 
 export interface TimelineSheets {
   phone: boolean;
@@ -145,12 +144,8 @@ export function PhoneBar({
   /** The current timeline window kept its body after a missing request or Item anchor. */
   unavailable?: boolean;
 }) {
-  const drain = useSandboxDrainNotice();
-  const nowText = drain
-    ? drain
-    : now.kind === 'waiting-for-you' && needsCount
-      ? timelineCopy.workIsWaiting
-      : (now.text ?? null);
+  const nowText =
+    now.kind === 'waiting-for-you' && needsCount ? timelineCopy.workIsWaiting : (now.text ?? null);
   const label = phoneBarLabel(nowText, needsCount);
   const notice = <RequestUnavailableNotice unavailable={unavailable} />;
   const className = 'ok-meta flex min-h-control-md w-full items-center gap-2 text-left';

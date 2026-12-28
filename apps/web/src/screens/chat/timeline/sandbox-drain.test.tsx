@@ -6,6 +6,7 @@ import {
   dashboard as baseDashboard,
   client,
   Harness,
+  ITEM,
   page,
   queryOwner,
   THREAD,
@@ -17,6 +18,7 @@ import { timelineCopy } from './copy';
 
 const NOTICE = timelineCopy.sandboxDrainNotice;
 const NEXT_TURN = 'tu_00000000-0000-7000-8000-000000000099';
+const WAITING = 'Waiting for you · 1 decision';
 
 const owners: ReturnType<typeof queryOwner>[] = [];
 
@@ -80,13 +82,67 @@ function runningDashboard(
   };
 }
 
-function renderRun(currentDashboard: ReturnType<typeof runningDashboard>) {
+function waitingDashboard(sandboxDrain: {
+  readonly state: 'draining';
+  readonly cutoffAt: string | null;
+}) {
+  const base = runningDashboard(TURN, sandboxDrain);
+  return {
+    ...base,
+    turns: [
+      {
+        ...base.turns[0]!,
+        status: 'completed' as const,
+        completedAt: AT,
+      },
+    ],
+    now: {
+      ...base.now,
+      status: 'completed' as const,
+    },
+  };
+}
+
+function blockingAttention() {
+  return {
+    items: [
+      {
+        id: 'question:one',
+        kind: 'question',
+        workspaceId: WS,
+        threadId: THREAD,
+        turnId: TURN,
+        itemId: ITEM,
+        title: 'Choose a value',
+        summary: 'Waiting',
+        severity: 'needs_input',
+        createdAt: AT,
+        blocking: true,
+        source: {
+          type: 'protocol_item',
+          workspaceId: WS,
+          threadId: THREAD,
+          turnId: TURN,
+          itemId: ITEM,
+          itemType: 'user-input-request',
+        },
+        actions: [],
+      },
+    ],
+  };
+}
+
+function renderRun(
+  currentDashboard: ReturnType<typeof runningDashboard> | ReturnType<typeof waitingDashboard>,
+  attention: { items: unknown[] } = { items: [] }
+) {
   const cache = queryOwner();
   owners.push(cache);
   let dashboard = currentDashboard;
   const api = client({
     'thread.timeline': async () => page('Working', 'runs'),
     'thread.dashboard': async () => dashboard,
+    'attention.list': async () => attention,
   });
   render(
     <Harness api={api} cache={cache}>
@@ -95,7 +151,7 @@ function renderRun(currentDashboard: ReturnType<typeof runningDashboard>) {
   );
   return {
     cache,
-    setDashboard(next: ReturnType<typeof runningDashboard>) {
+    setDashboard(next: ReturnType<typeof runningDashboard> | ReturnType<typeof waitingDashboard>) {
       dashboard = next;
     },
   };
@@ -128,6 +184,12 @@ describe('sandbox drain notice on a run', () => {
     await act(async () => {
       await cache.refetchQueries({ type: 'active' });
     });
+    expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+
+  it('keeps Waiting for you visible while the Sandbox is draining', async () => {
+    renderRun(waitingDashboard({ state: 'draining', cutoffAt: AT }), blockingAttention());
+    await screen.findByText(WAITING);
     expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
   });
 });

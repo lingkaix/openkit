@@ -38,6 +38,11 @@ export interface NowStartWait {
   since?: string | null;
 }
 
+export interface NowSandboxDrain {
+  state: string;
+  cutoffAt?: string | null;
+}
+
 export interface NowFacts {
   now: number;
   readFailed: boolean;
@@ -55,6 +60,8 @@ export interface NowFacts {
   stepsReportedWhenFinished?: boolean;
   /** Live start-wait fact from `dashboard.now.startWait` while pending. */
   startWait?: NowStartWait | null;
+  /** Live drain fact from `dashboard.now.sandboxDrain` for the current run. */
+  sandboxDrain?: NowSandboxDrain | null;
   /** True when the current run already has a started answer item. */
   hasStartedAnswer?: boolean;
 }
@@ -67,6 +74,7 @@ export type NowModel =
   | { kind: 'quiet'; text: string; live: false }
   | { kind: 'waiting-for-you'; text: string; accent: true }
   | { kind: 'stopping'; text: string }
+  | { kind: 'sandbox-drain'; text: string }
   | { kind: 'ended'; text: string }
   | { kind: 'unavailable'; text: string; unknown: true };
 
@@ -173,18 +181,12 @@ const START_WAIT_LABELS: Readonly<Record<string, string>> = {
 
 /**
  * The live draining fact of the current run. The sentence is the same with or without a cutoff.
- * Absent when Core omitted `sandboxDrain`, or when the field is not the current run.
+ * Absent when Core omitted `sandboxDrain`.
  */
 export function sandboxDrainNotice(
-  now:
-    | {
-        readonly turnId?: string | null;
-        readonly sandboxDrain?: { readonly state: string } | null;
-      }
-    | null
-    | undefined
+  sandboxDrain: NowSandboxDrain | null | undefined
 ): string | null {
-  if (!now?.turnId || now.sandboxDrain?.state !== 'draining') return null;
+  if (sandboxDrain?.state !== 'draining') return null;
   return timelineCopy.sandboxDrainNotice;
 }
 
@@ -296,11 +298,15 @@ export function deriveNow(facts: NowFacts): NowModel {
     return { kind: 'stopping', text: timelineCopy.stopping };
   }
 
+  const drainText = running || pending ? sandboxDrainNotice(facts.sandboxDrain) : null;
+
   if ((running || pending) && open) {
+    if (drainText) return { kind: 'sandbox-drain', text: drainText };
     return { kind: 'step', text: stepText(open, facts.now), live: livePulse(facts) };
   }
 
   if (running) {
+    if (drainText) return { kind: 'sandbox-drain', text: drainText };
     const runElapsed = elapsed(turn?.startedAt, facts.now);
     const threshold = quietThreshold(facts);
     const sinceEvent = elapsed(facts.lastEventAt, facts.now);
@@ -330,6 +336,7 @@ export function deriveNow(facts: NowFacts): NowModel {
 
   if (pending) {
     if (facts.hasStartedAnswer) {
+      if (drainText) return { kind: 'sandbox-drain', text: drainText };
       const template =
         facts.stepsReportedWhenFinished === true
           ? timelineCopy.workingElapsed
@@ -417,6 +424,8 @@ export function nowFromThread(input: {
   liveStep?: NowStep | null;
   /** dashboard.now.startWait while the current run waits to start on an execution host. */
   startWait?: NowStartWait | null;
+  /** dashboard.now.sandboxDrain while the current run's shared Sandbox is closing. */
+  sandboxDrain?: NowSandboxDrain | null;
 }): NowModel {
   const turn =
     input.turns.findLast((candidate) => candidate.status === 'running') ??
@@ -450,6 +459,7 @@ export function nowFromThread(input: {
     lastKnown: input.lastKnown,
     stepsReportedWhenFinished: input.stepsReportedWhenFinished,
     startWait: input.startWait,
+    sandboxDrain: input.sandboxDrain,
     hasStartedAnswer,
   });
 }
