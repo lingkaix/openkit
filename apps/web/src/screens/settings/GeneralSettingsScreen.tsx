@@ -22,6 +22,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { CascadeImpactList, useCascadePreview } from '../chat/CascadeImpactList';
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
@@ -286,6 +287,7 @@ function DeleteWorkspaceDialog({
   const [typedName, setTypedName] = useState('');
   const submitInFlight = useRef(false);
   const refreshWorkspaceDiscovery = useRefreshWorkspaceDiscovery();
+  const authority = useServerAdministratorAuthority(open);
   const deletePreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.delete' },
     open
@@ -370,6 +372,7 @@ function DeleteWorkspaceDialog({
           isError={deletePreview.isError}
           onRetry={() => void deletePreview.refetch()}
         />
+        <PreDeleteBackupsNotice authority={authority} />
         <TextField
           label="Type the Workspace name"
           value={typedName}
@@ -408,6 +411,7 @@ function WorkspaceDeletionOutcome({
 }) {
   const blocked = deletion.status === 'active' && deletion.phase === 'blocked';
   const deleted = deletion.status === 'deleted';
+  const authority = useServerAdministratorAuthority(!blocked);
 
   const title = blocked
     ? 'Deletion blocked'
@@ -437,12 +441,179 @@ function WorkspaceDeletionOutcome({
             {deletion.phase}
           </p>
         </div>
+        {!blocked ? <PostDeleteBackupsOutcome deletion={deletion} authority={authority} /> : null}
         <div className="flex flex-wrap justify-end gap-2">
           <Button variant="secondary" onPress={onDone}>
             Done
           </Button>
         </div>
       </Card>
+    </section>
+  );
+}
+
+const BACKUP_OPERATOR_GUIDE_URL =
+  'https://github.com/lingkaix/openkit/blob/main/skills/openkit-ops/references/nanocore-operations.en.md#backup-and-restore';
+
+type ServerAdministratorAuthority = 'admin' | 'member' | 'unknown';
+
+/** Resolves current server-administrator authority for backup-removal guidance; fails closed when unverified. */
+function useServerAdministratorAuthority(enabled: boolean): ServerAdministratorAuthority {
+  const identity = useAccountIdentity();
+  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
+  const { current: credentials } = useAccountCredentials(
+    enabled && !!caller && caller.kind !== 'local'
+  );
+  if (!caller) return 'unknown';
+  if (caller.kind === 'local') return 'admin';
+  if (!credentials) return 'unknown';
+  return credentials.canManageServerCredentials ? 'admin' : 'member';
+}
+
+function BackupRemovalAuthorityLine({
+  authority,
+}: {
+  readonly authority: ServerAdministratorAuthority;
+}) {
+  if (authority !== 'admin') {
+    return <p>Only a server administrator can remove them.</p>;
+  }
+  return (
+    <p>
+      You can remove them afterwards.{' '}
+      <a
+        href={BACKUP_OPERATOR_GUIDE_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="font-bold text-accent underline underline-offset-2 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+      >
+        Operator guide
+      </a>
+    </p>
+  );
+}
+
+/** Discloses only what is known before confirmation about backups, saved secrets, and removal rights. */
+function PreDeleteBackupsNotice({
+  authority,
+}: {
+  readonly authority: ServerAdministratorAuthority;
+}) {
+  return (
+    <section
+      aria-label="Backups"
+      className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
+    >
+      <p>
+        Backups are not deleted. Earlier backups of this Workspace stay on this server and can still
+        contain its saved secrets in encrypted form. After deletion, OpenKit shows which backups
+        remain if it can check them.
+      </p>
+      <BackupRemovalAuthorityLine authority={authority} />
+    </section>
+  );
+}
+
+/** Shows the exact remaining backups reported after deletion, secret retention, and removal rights. */
+function PostDeleteBackupsOutcome({
+  deletion,
+  authority,
+}: {
+  readonly deletion: WorkspaceDeletionState;
+  readonly authority: ServerAdministratorAuthority;
+}) {
+  const wholeServerNote = (
+    <p className="text-[11px] text-fg-muted">
+      Backups of the whole server are kept separately and can also contain this Workspace.
+    </p>
+  );
+
+  if (deletion.status !== 'deleted') {
+    return (
+      <section
+        aria-label="Backups"
+        className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
+      >
+        <p>The deletion is not finished. No backup list is available yet.</p>
+        {wholeServerNote}
+      </section>
+    );
+  }
+
+  const remaining = deletion.remainingBackupIds;
+  const cleanupIncomplete = deletion.phase !== 'cleaned';
+
+  if (remaining === undefined) {
+    return (
+      <section
+        aria-label="Backups"
+        className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
+      >
+        <InlineAlert
+          variant="notice"
+          message="OpenKit could not check which backups are left. Some may still exist."
+        />
+        {deletion.recoveryBackupId ? (
+          <p>
+            A last copy was made at the deletion:{' '}
+            <span className="break-all font-mono text-fg-strong">{deletion.recoveryBackupId}</span>.
+            It contains no saved secrets.
+            {cleanupIncomplete ? ' Do not remove it yet; the deletion is not finished.' : ''}
+          </p>
+        ) : null}
+        <BackupRemovalAuthorityLine authority={authority} />
+        {wholeServerNote}
+      </section>
+    );
+  }
+
+  const earlierBackups = Array.from(
+    new Set(remaining.filter((backupId) => backupId !== deletion.recoveryBackupId))
+  );
+  const finalCopyRemaining =
+    deletion.recoveryBackupId !== null && remaining.includes(deletion.recoveryBackupId)
+      ? deletion.recoveryBackupId
+      : null;
+
+  return (
+    <section
+      aria-label="Backups"
+      className="flex flex-col gap-2 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
+    >
+      {earlierBackups.length > 0 ? (
+        <>
+          <p>
+            These backups are still on this server and can contain saved secrets in encrypted form:
+          </p>
+          <ul
+            aria-label="Earlier backups of this Workspace"
+            className="flex flex-col gap-1 font-mono text-xs text-fg-strong"
+          >
+            {earlierBackups.map((backupId) => (
+              <li key={backupId} className="break-all">
+                {backupId}
+              </li>
+            ))}
+          </ul>
+          <BackupRemovalAuthorityLine authority={authority} />
+        </>
+      ) : (
+        <p className="text-fg-strong">
+          No earlier backups of this Workspace are left on this server.
+        </p>
+      )}
+      {finalCopyRemaining ? (
+        <p>
+          A last copy was made at the deletion:{' '}
+          <span className="break-all font-mono text-fg-strong">{finalCopyRemaining}</span>. It
+          contains no saved secrets.
+          {cleanupIncomplete ? ' Do not remove it yet; the deletion is not finished.' : ''}
+        </p>
+      ) : null}
+      {earlierBackups.length === 0 && finalCopyRemaining ? (
+        <BackupRemovalAuthorityLine authority={authority} />
+      ) : null}
+      {wholeServerNote}
     </section>
   );
 }

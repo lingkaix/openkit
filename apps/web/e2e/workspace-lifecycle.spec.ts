@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
-/** Retains the confirmation and refusal through the existing Workspace settings action. */
-test('refuses direct deletion of an Active Workspace after exact confirmation', async ({
+const EARLIER_BACKUP_ID = 'wsbak_00000000-0000-7000-8000-000000000099';
+
+/** Retains the confirmation, refusal, and remaining-backup disclosure through Workspace settings. */
+test('refuses direct deletion of an Active Workspace after exact confirmation and names remaining backups after archived deletion', async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -32,6 +34,13 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
     await page.getByRole('button', { name: 'Delete Workspace' }).click();
     const dialog = page.getByRole('dialog', { name: 'Delete Workspace' });
     await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByText(
+        'Backups are not deleted. Earlier backups of this Workspace stay on this server and can still contain its saved secrets in encrypted form. After deletion, OpenKit shows which backups remain if it can check them.'
+      )
+    ).toBeVisible();
+    await expect(dialog.getByText(/You can remove them afterwards\./)).toBeVisible();
+    await expect(dialog.getByRole('link', { name: 'Operator guide' })).toBeVisible();
     const confirm = dialog.getByRole('button', { name: 'Permanently delete' });
     await expect(confirm).toBeDisabled();
     await dialog.getByLabel('Type the Workspace name').fill('Wrong name');
@@ -57,6 +66,20 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(displayName).toHaveValue(demo.workspaceName);
 
+    const backup = await fetch(`${stack.coreUrl}/api/app/operations/workspace.backup-capture`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-openkit-request-id': randomUUID(),
+      },
+      body: JSON.stringify({
+        workspaceId: demo.workspaceId,
+        backupId: EARLIER_BACKUP_ID,
+        purpose: 'backup',
+      }),
+    });
+    expect(backup.status, await backup.text()).toBe(200);
+
     const archived = await fetch(`${stack.coreUrl}/api/app/operations/workspace.archive`, {
       method: 'POST',
       headers: {
@@ -81,6 +104,33 @@ test('refuses direct deletion of an Active Workspace after exact confirmation', 
     await archivedDialog.getByRole('button', { name: 'Permanently delete' }).click();
     const archivedResponse = await archivedDelete;
     expect(archivedResponse.status(), await archivedResponse.text()).toBe(200);
+    const body = (await archivedResponse.json()) as {
+      deletion: { recoveryBackupId: string | null; remainingBackupIds?: string[] };
+    };
+    expect(body.deletion.remainingBackupIds).toContain(EARLIER_BACKUP_ID);
+
+    const backupsSection = page.getByRole('region', { name: 'Backups' });
+    await expect(backupsSection).toBeVisible();
+    await expect(
+      backupsSection.getByText(
+        'These backups are still on this server and can contain saved secrets in encrypted form:'
+      )
+    ).toBeVisible();
+    await expect(
+      backupsSection.getByRole('list', { name: 'Earlier backups of this Workspace' })
+    ).toContainText(EARLIER_BACKUP_ID);
+    if (body.deletion.recoveryBackupId) {
+      await expect(backupsSection.getByText(/A last copy was made at the deletion:/)).toContainText(
+        `${body.deletion.recoveryBackupId}. It contains no saved secrets.`
+      );
+    }
+    await expect(backupsSection.getByText(/You can remove them afterwards\./)).toBeVisible();
+    await expect(backupsSection.getByRole('link', { name: 'Operator guide' })).toBeVisible();
+    await expect(
+      backupsSection.getByText(
+        'Backups of the whole server are kept separately and can also contain this Workspace.'
+      )
+    ).toBeVisible();
   } finally {
     await stack?.stop();
   }
