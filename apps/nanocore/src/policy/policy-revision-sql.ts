@@ -1527,6 +1527,14 @@ function readRestoreProvenance(tx: StorageReadTx, row: PolicyRevisionRow): Resto
   return provenance;
 }
 
+export function workspacePolicyRestoreRequestKey(
+  workspaceId: string,
+  requestedBy: string,
+  requestId: string
+): string {
+  return `policy.restore:workspace:${workspaceId}:${requestedBy}:${requestId}`;
+}
+
 function restoreRequestKey(event: ReturnType<typeof readAuditEventRowV1>): string {
   if (
     event.subject?.kind === 'user' &&
@@ -1534,7 +1542,11 @@ function restoreRequestKey(event: ReturnType<typeof readAuditEventRowV1>): strin
     event.resourceRevision &&
     event.resource?.startsWith('workspace:')
   )
-    return `policy.restore:${event.resource}:${event.subject.id}:${event.requestId}`;
+    return workspacePolicyRestoreRequestKey(
+      event.resource.slice('workspace:'.length),
+      event.subject.id,
+      event.requestId
+    );
   if (
     event.subject === null &&
     event.requestId === null &&
@@ -1545,25 +1557,89 @@ function restoreRequestKey(event: ReturnType<typeof readAuditEventRowV1>): strin
   throw corruptPolicyError('policy-revision-restore-request');
 }
 
+interface WorkspacePolicyRestore {
+  readonly kind: 'workspace';
+  readonly workspaceId: string;
+  readonly generation: number;
+  readonly requestedBy: string;
+  readonly requestId: string;
+}
+
+interface PolicyRestoreInput {
+  readonly expectedHeadRevisionId: string;
+  readonly loss: PolicyRestoreLoss;
+  readonly plan: PolicyRestorePlan;
+  readonly restore: WorkspacePolicyRestore | { readonly kind: 'server'; readonly backupId: string };
+  readonly decisionId?: string | null;
+}
+
+export function policyRestoreInputHash(input: PolicyRestoreInput): string {
+  return policyDigest([
+    restoreOrigin,
+    input.restore,
+    input.expectedHeadRevisionId,
+    input.loss,
+    input.plan,
+    input.decisionId ?? null,
+  ]);
+}
+
+/** Verify the completed attempt, not today's head or a new evaluation of the loss. */
+export function verifyPolicyRestoreProofInTx(
+  tx: StorageReadTx,
+  input: {
+    readonly restore: WorkspacePolicyRestore;
+    readonly expectedHeadRevisionId: string;
+    readonly successorRevisionId: string | null;
+    readonly originalInputHash: string | null;
+  }
+): void {
+  const scope = { kind: 'server' } as const;
+  const { workspaceId, requestedBy, requestId, generation } = input.restore;
+  const key = workspacePolicyRestoreRequestKey(workspaceId, requestedBy, requestId);
+  if (!readPolicyRevisionInTx(tx, scope, input.expectedHeadRevisionId))
+    throw corruptPolicyError('policy-restore-predecessor-missing');
+  // The revision reader verifies the immutable content, restore provenance and linked system Audit.
+  const revision = findPolicyRevisionByRequestKeyInTx(tx, scope, key);
+  const audits = tx.all(
+    'SELECT * FROM audit_events WHERE request_id = ? AND action = ? AND resource = ?',
+    requestId,
+    restoreAction,
+    `workspace:${workspaceId}`
+  );
+  let auditId: string | null = null;
+  for (const row of audits) {
+    let event: ReturnType<typeof readAuditEventRowV1>;
+    try {
+      event = readAuditEventRowV1(row);
+    } catch (error) {
+      throw corruptPolicyError('policy-restore-audit-unreadable', error);
+    }
+    if (event.subject?.kind !== 'user') throw corruptPolicyError('policy-restore-audit-subject');
+    if (event.subject.id !== requestedBy) continue;
+    if (auditId !== null || event.resourceRevision !== generation)
+      throw corruptPolicyError('policy-restore-audit-attempt');
+    auditId = event.id;
+  }
+  if (input.successorRevisionId === null) {
+    if (revision || auditId !== null || input.originalInputHash !== null)
+      throw corruptPolicyError('policy-restore-unexpected-narrowing');
+    return;
+  }
+  if (
+    !revision?.restore ||
+    revision.revisionId !== input.successorRevisionId ||
+    revision.predecessorRevisionId !== input.expectedHeadRevisionId ||
+    revision.auditEventId !== auditId ||
+    revision.restore.originalInputHash !== input.originalInputHash
+  )
+    throw corruptPolicyError('policy-restore-successor-mismatch');
+}
+
 /** Only the ordered restore owner supplies loss facts. There is no replacement document input. */
 export function narrowPolicyOnRestoreInTx(
   tx: StorageWriteTx,
-  input: {
-    readonly expectedHeadRevisionId: string;
-    readonly loss: PolicyRestoreLoss;
-    readonly plan: PolicyRestorePlan;
-    readonly restore:
-      | {
-          readonly kind: 'workspace';
-          readonly workspaceId: string;
-          readonly generation: number;
-          readonly requestedBy: string;
-          readonly requestId: string;
-        }
-      | { readonly kind: 'server'; readonly backupId: string };
-    readonly now: string;
-    readonly decisionId?: string | null;
-  }
+  input: PolicyRestoreInput & { readonly now: string }
 ): string | null {
   const scope = { kind: 'server' } as const;
   const { restore, expectedHeadRevisionId, loss, plan } = input;
@@ -1592,14 +1668,7 @@ export function narrowPolicyOnRestoreInTx(
     summary: 'Restore removed Server Policy allowances with unproved continuity.',
   });
   const requestKey = restoreRequestKey(event);
-  const originalInputHash = policyDigest([
-    restoreOrigin,
-    restore,
-    expectedHeadRevisionId,
-    loss,
-    plan,
-    event.permissionDecisionId,
-  ]);
+  const originalInputHash = policyRestoreInputHash(input);
   const prior = findPolicyRevisionByRequestKeyInTx(tx, scope, requestKey);
   if (prior) {
     if (!prior.restore) throw corruptPolicyError('policy-revision-restore-prior');
