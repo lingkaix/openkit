@@ -1795,7 +1795,11 @@ export function createConfigurationRevisionService(
           target,
           op,
           { scope, input, caller, predecessorViews },
-          { signal: options?.signal, failOnFrozen: true }
+          {
+            signal: options?.signal,
+            // A user publishing to Core holds no Workspace freeze. Let dispatch wait for dependent views under its original deadline.
+            failOnFrozen: scope.kind !== 'server' || caller.kind !== 'user',
+          }
         );
         return {
           ...written.value,
