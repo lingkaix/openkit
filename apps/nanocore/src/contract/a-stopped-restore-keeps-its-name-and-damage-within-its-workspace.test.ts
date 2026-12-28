@@ -259,6 +259,52 @@ interface TreeEntrySnapshot {
   readonly bytesBase64: string | null;
 }
 
+type TreeSnapshotLabel = 'live' | 'restore';
+type TreeSnapshotDiffField = 'length' | 'path' | 'kind' | 'mode' | 'bytesBase64';
+
+interface TreeSnapshotMismatch {
+  readonly label: TreeSnapshotLabel;
+  readonly field: TreeSnapshotDiffField;
+  readonly index: number;
+}
+
+/**
+ * Compares two tree snapshots for exact index-by-index equality without passing snapshot payloads,
+ * paths, or raw bytes to any test matcher or failure output (S-3, A-FLT-64).
+ */
+function firstSnapshotMismatch(
+  label: TreeSnapshotLabel,
+  expected: readonly TreeEntrySnapshot[],
+  actual: readonly TreeEntrySnapshot[]
+): TreeSnapshotMismatch | null {
+  const sharedLength = Math.min(expected.length, actual.length);
+  for (let index = 0; index < sharedLength; index += 1) {
+    const left = expected[index]!;
+    const right = actual[index]!;
+    if (left.path !== right.path) return { label, field: 'path', index };
+    if (left.kind !== right.kind) return { label, field: 'kind', index };
+    if (left.mode !== right.mode) return { label, field: 'mode', index };
+    if (left.bytesBase64 !== right.bytesBase64) return { label, field: 'bytesBase64', index };
+  }
+  if (expected.length !== actual.length) {
+    return { label, field: 'length', index: sharedLength };
+  }
+  return null;
+}
+
+function assertSnapshotsEqual(
+  label: TreeSnapshotLabel,
+  expected: readonly TreeEntrySnapshot[],
+  actual: readonly TreeEntrySnapshot[]
+): void {
+  const mismatch = firstSnapshotMismatch(label, expected, actual);
+  if (mismatch !== null) {
+    expect.fail(
+      `snapshot mismatch label=${mismatch.label} field=${mismatch.field} index=${mismatch.index}`
+    );
+  }
+}
+
 /** Captures every entry, permission mode and file payload under `target` so any mutation is detected. */
 async function snapshotPath(target: string): Promise<readonly TreeEntrySnapshot[]> {
   const rootInfo = await lstat(target).catch(() => null);
@@ -681,8 +727,8 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
       if (damageKind === 'unreadable-workspace-restore-folder') {
         await chmod(wsRestoreA, 0o700);
       }
-      expect(await snapshotPath(livePathA)).toEqual(beforeLiveA);
-      expect(await snapshotPath(wsRestoreA)).toEqual(beforeRestoreA);
+      assertSnapshotsEqual('live', beforeLiveA, await snapshotPath(livePathA));
+      assertSnapshotsEqual('restore', beforeRestoreA, await snapshotPath(wsRestoreA));
     }
   );
 
@@ -728,8 +774,99 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
       expect(await threadNames(core, workspaceB)).toEqual(expect.arrayContaining([EARLIER, LATER]));
 
       await core.stop();
-      expect(await snapshotPath(livePathA)).toEqual(beforeLiveA);
-      expect(await snapshotPath(wsRestoreA)).toEqual(beforeRestoreA);
+      assertSnapshotsEqual('live', beforeLiveA, await snapshotPath(livePathA));
+      assertSnapshotsEqual('restore', beforeRestoreA, await snapshotPath(wsRestoreA));
     }
   );
+
+  it('compares tree snapshots with bounded non-sensitive mismatch facts', () => {
+    const dirEntry: TreeEntrySnapshot = {
+      path: '.',
+      kind: 'dir',
+      mode: 0o700,
+      bytesBase64: null,
+    };
+    const fileEntry: TreeEntrySnapshot = {
+      path: 'a.bin',
+      kind: 'file',
+      mode: 0o600,
+      bytesBase64: 'AA==',
+    };
+    const otherEntry: TreeEntrySnapshot = {
+      path: 'b.link',
+      kind: 'other',
+      mode: 0o777,
+      bytesBase64: null,
+    };
+
+    // Equal cases.
+    expect(firstSnapshotMismatch('live', [], [])).toBeNull();
+    expect(
+      firstSnapshotMismatch(
+        'restore',
+        [dirEntry, fileEntry, otherEntry],
+        [{ ...dirEntry }, { ...fileEntry }, { ...otherEntry }]
+      )
+    ).toBeNull();
+    assertSnapshotsEqual('live', [dirEntry, fileEntry], [{ ...dirEntry }, { ...fileEntry }]);
+
+    // Unequal length.
+    expect(firstSnapshotMismatch('live', [dirEntry], [dirEntry, fileEntry])).toEqual({
+      label: 'live',
+      field: 'length',
+      index: 1,
+    });
+    expect(firstSnapshotMismatch('restore', [dirEntry], [])).toEqual({
+      label: 'restore',
+      field: 'length',
+      index: 0,
+    });
+
+    // Unequal path, kind, mode, bytesBase64 (value and null vs string).
+    expect(
+      firstSnapshotMismatch('live', [dirEntry, fileEntry], [dirEntry, { ...fileEntry, path: 'z' }])
+    ).toEqual({ label: 'live', field: 'path', index: 1 });
+    expect(
+      firstSnapshotMismatch(
+        'restore',
+        [dirEntry, fileEntry],
+        [dirEntry, { ...fileEntry, kind: 'other' }]
+      )
+    ).toEqual({ label: 'restore', field: 'kind', index: 1 });
+    expect(
+      firstSnapshotMismatch(
+        'live',
+        [dirEntry, fileEntry],
+        [dirEntry, { ...fileEntry, mode: 0o644 }]
+      )
+    ).toEqual({ label: 'live', field: 'mode', index: 1 });
+    expect(
+      firstSnapshotMismatch(
+        'restore',
+        [dirEntry, fileEntry],
+        [dirEntry, { ...fileEntry, bytesBase64: 'AQ==' }]
+      )
+    ).toEqual({ label: 'restore', field: 'bytesBase64', index: 1 });
+    expect(firstSnapshotMismatch('live', [dirEntry], [{ ...dirEntry, bytesBase64: '' }])).toEqual({
+      label: 'live',
+      field: 'bytesBase64',
+      index: 0,
+    });
+
+    // Assertion failure emits ONLY fixed label, field enum, and numeric index (no path or payload).
+    let failureMessage = '';
+    try {
+      assertSnapshotsEqual(
+        'restore',
+        [dirEntry, fileEntry],
+        [dirEntry, { ...fileEntry, bytesBase64: 'AQ==' }]
+      );
+    } catch (error) {
+      failureMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(failureMessage).toBe('snapshot mismatch label=restore field=bytesBase64 index=1');
+    expect(failureMessage).not.toContain('a.bin');
+    expect(failureMessage).not.toContain('AA==');
+    expect(failureMessage).not.toContain('AQ==');
+  });
 });
