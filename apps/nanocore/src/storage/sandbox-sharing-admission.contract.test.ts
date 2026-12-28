@@ -107,6 +107,7 @@ interface AgentManifestStub {
   readonly id: string;
   readonly allowedLogicalModelIds?: 'all' | readonly string[];
   readonly preferredLogicalModelId?: string;
+  readonly connectors?: readonly string[];
   readonly mcp?: readonly { readonly id: string }[];
 }
 
@@ -166,6 +167,7 @@ function makeRuntimeConfig(
       preferredLogicalModelId: stub.preferredLogicalModelId ?? 'gpt-5',
       allowedLogicalModelIds: stub.allowedLogicalModelIds ?? 'all',
     },
+    connectors: stub.connectors,
     mcp: stub.mcp ?? [],
     profiles: [],
   }));
@@ -246,6 +248,7 @@ function makeAep(input: {
   readonly llmMode?: 'gateway' | 'harness' | undefined;
   readonly declarations?: AgentEnvironmentPackage['credentials']['declarations'] | undefined;
   readonly mcpServers?: AgentEnvironmentPackage['supply']['mcpServers'] | undefined;
+  readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
   readonly triggerActor?: AgentEnvironmentPackage['scope']['triggerActor'] | undefined;
 }): AgentEnvironmentPackage {
   const snapshotId = `aep_${input.turnId}`;
@@ -287,7 +290,12 @@ function makeAep(input: {
       session: { reuse: input.reuse ?? 'never', resumeHandleRef: null },
     },
     workspace: { root: '/workspace', inputs: [], generatedFiles: [], outputs: [] },
-    supply: { skills: [], mcpServers: input.mcpServers ?? [], services: [] },
+    supply: {
+      skills: [],
+      mcpServers: input.mcpServers ?? [],
+      ...(input.connectors ? { connectors: input.connectors } : {}),
+      services: [],
+    },
     control: {
       protocol: 'openkit-worker-control-v1',
       mode: 'sandbox-integration',
@@ -471,6 +479,7 @@ async function setupSharingFixture() {
     readonly llmMode?: 'gateway' | 'harness';
     readonly declarations?: AgentEnvironmentPackage['credentials']['declarations'];
     readonly mcpServers?: AgentEnvironmentPackage['supply']['mcpServers'];
+    readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
   }): OpenSharingWorkerContext => {
     participantSeq += 1;
     const participantId = opts.participantId ?? `sp_res_${participantSeq}`;
@@ -503,6 +512,7 @@ async function setupSharingFixture() {
       reuse: opts.reuse,
       llmMode: opts.llmMode,
       declarations: opts.declarations,
+      connectors: opts.connectors,
       ...(opts.mcpServers !== undefined ? { mcpServers: opts.mcpServers } : {}),
     });
     return {
@@ -776,6 +786,80 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         openResidents: [adminSess],
       })
     ).toMatchObject({ decision: 'separate-sandbox', reason: 'person-or-credential-mismatch' });
+  });
+
+  it('compares connector pins and current selection at join and call time regardless of order (A-SBX-18, A-SBX-27)', async () => {
+    const f = await setupSharingFixture();
+    const { workspaceId, dataRoot } = f.fixture;
+    const tickets = {
+      scope: 'server' as const,
+      entryId: 'tickets',
+      version: `sha256:${'a'.repeat(64)}`,
+      bindingRevision: 1,
+    };
+    const reports = { ...tickets, entryId: 'reports' };
+    const a = f.makeWorker({
+      threadId: f.threadA,
+      agentId: 'agent-a',
+      runtimeKind: 'codex',
+      connectors: [tickets, reports],
+    });
+    const sandbox = f.makeOpenSandbox(a);
+    const inspect = async (
+      connectors: AgentEnvironmentPackage['supply']['connectors'],
+      selected = connectors?.map((pin) => pin.entryId) ?? []
+    ) => {
+      const owner = {
+        dataRoot,
+        runtimeConfig: makeRuntimeConfig(workspaceId, {
+          agentManifests: [
+            { id: 'agent-a', connectors: ['tickets', 'reports'] },
+            { id: 'agent-b', connectors: selected },
+          ],
+        }),
+      };
+      const b = f.makeWorker({
+        threadId: f.threadB,
+        agentId: 'agent-b',
+        runtimeKind: 'pi',
+        connectors,
+      });
+      const join = await evaluateSandboxSharingAdmission({
+        owner,
+        candidate: b,
+        candidateManifest: f.manifest,
+        sandbox,
+        sandboxManifest: f.manifest,
+        openResidents: [a],
+      });
+      const call = await evaluateSharedSandboxCallParity({
+        owner,
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        storedState: { fenced: false, openParticipants: [storedRefOf(a), storedRefOf(b)] },
+        openWorkers: [a, b],
+      });
+      return { join, call };
+    };
+    const equal = await inspect([reports, tickets]);
+    expect(equal.join.decision).toBe('admit');
+    expect(equal.call.allowed).toBe(true);
+    for (const result of [
+      await inspect(undefined),
+      await inspect([{ ...tickets, entryId: 'issues' }, reports]),
+      await inspect([{ ...tickets, version: `sha256:${'b'.repeat(64)}` }, reports]),
+      await inspect([{ ...tickets, bindingRevision: 2 }, reports]),
+      await inspect([tickets, reports], ['reports']),
+    ]) {
+      expect(result.join).toMatchObject({
+        decision: 'separate-sandbox',
+        reason: 'live-reach-mismatch',
+      });
+      expect(result.call).toMatchObject({
+        allowed: false,
+        action: 'refuse-and-stop',
+        reason: 'live-reach-mismatch',
+      });
+    }
   });
 
   it('checks stable MCP restrictions on the supplied catalog and literal Tool at join and call time (A-POL-104)', async () => {
