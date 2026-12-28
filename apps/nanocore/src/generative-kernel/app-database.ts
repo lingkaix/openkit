@@ -364,10 +364,39 @@ export interface ConvertedLightAppSummary {
   readonly alreadyS3: boolean;
   readonly appId: string | null;
   readonly workspaceId: string | null;
+  readonly appRevision: number | null;
+  readonly schemaRevision: number | null;
   readonly schemaDigest: string | null;
+  readonly kernelFormatVersion: number | null;
   readonly convertedCollectionTables: number;
   readonly convertedRecordCount: number;
 }
+
+/** Shared input contract between S2 stopped conversion and S3 physical App DB conversion (`S3 §4.2`). */
+export interface ConvertLightAppSqliteInput {
+  readonly workspaceId: string;
+  readonly appId: string;
+  readonly sqlitePath: string;
+  readonly appRoot: string;
+  readonly role: 'live' | 'snapshot';
+  readonly snapshotId: string | null;
+  readonly definitionJson: string;
+  readonly expectedDefinitionVersion: string;
+  readonly targetKernelFormatVersion: number;
+}
+
+/** Shared result contract returned by `convertLightAppSqliteForA1` for S2 resealing and verification. */
+export interface ConvertLightAppSqliteResult {
+  readonly appRevision: number;
+  readonly schemaRevision: number;
+  readonly definitionVersion: string;
+  readonly kernelFormatVersion: number;
+}
+
+/** Function type for the shared S3 physical Light App SQLite converter (`live` and `snapshot`). */
+export type ConvertLightAppSqliteForA1Fn = (
+  input: ConvertLightAppSqliteInput
+) => ConvertLightAppSqliteResult;
 
 function conversionRefusal(check: string, cause?: unknown): never {
   throw new StorageOperationRefusalError('recovery_required', {
@@ -471,7 +500,10 @@ export function convertPreS3LightAppInPlace(input: {
           alreadyS3: true,
           appId: null,
           workspaceId: null,
+          appRevision: null,
+          schemaRevision: null,
           schemaDigest: null,
+          kernelFormatVersion: null,
           convertedCollectionTables: 0,
           convertedRecordCount: 0,
         };
@@ -491,7 +523,10 @@ export function convertPreS3LightAppInPlace(input: {
         alreadyS3: true,
         appId: raw.appId,
         workspaceId: raw.workspaceId,
+        appRevision: raw.appRevision,
+        schemaRevision: raw.schemaRevision,
         schemaDigest: raw.schemaDigest,
+        kernelFormatVersion: raw.kernelFormatVersion,
         convertedCollectionTables: 0,
         convertedRecordCount: 0,
       };
@@ -663,7 +698,10 @@ export function convertPreS3LightAppInPlace(input: {
       alreadyS3: true,
       appId: null,
       workspaceId: null,
+      appRevision: null,
+      schemaRevision: null,
       schemaDigest: null,
+      kernelFormatVersion: null,
       convertedCollectionTables: 0,
       convertedRecordCount: 0,
     };
@@ -820,7 +858,10 @@ export function convertPreS3LightAppInPlace(input: {
       alreadyS3: false,
       appId: legacyMeta?.app_id ?? null,
       workspaceId: legacyMeta?.workspace_id ?? null,
+      appRevision: legacyMeta?.app_revision ?? null,
+      schemaRevision: legacyMeta?.schema_revision ?? null,
       schemaDigest: legacyMeta?.schema_digest ?? null,
+      kernelFormatVersion: legacyMeta?.kernel_format_version ?? null,
       convertedCollectionTables: legacyCollectionNames.length,
       convertedRecordCount,
     };
@@ -831,34 +872,47 @@ export function convertPreS3LightAppInPlace(input: {
 }
 
 /**
- * S2 `ConvertA1DataRootOptions['convertLightAppSqlite']` adapter backed by the single S3 Light App
- * converter (`convertPreS3LightAppInPlace`), refusing unsupported kernel format versions or
- * mismatched definitions before modifying the staged SQLite file.
+ * Shared S3 physical Light App SQLite converter invoked by S2's stopped converter for BOTH live
+ * `data.sqlite` and every staged historical/pre-change snapshot (`S3 §4.2`, `DA-1`).
+ *
+ * Refuses unsupported kernel format versions, mismatched definitions, or damaged populated roots
+ * before modifying the staged SQLite file.
  */
-export function convertLightAppSqliteForA1(args: {
-  readonly sqlitePath: string;
-  readonly metadata: {
-    readonly workspaceId: string;
-    readonly appId: string;
-    readonly definitionDigest: string;
-    readonly schemaRevision: number;
-    readonly appRevision: number;
-  };
-  readonly definitionJson: string;
-  readonly targetKernelFormatVersion: number;
-}): ConvertedLightAppSummary {
-  if (args.targetKernelFormatVersion !== LIGHT_APP_KERNEL_FORMAT_VERSION) {
+export const convertLightAppSqliteForA1: ConvertLightAppSqliteForA1Fn = (
+  input: ConvertLightAppSqliteInput
+): ConvertLightAppSqliteResult => {
+  if (input.targetKernelFormatVersion !== LIGHT_APP_KERNEL_FORMAT_VERSION) {
     conversionRefusal('s3-convert-unsupported-kernel-version');
   }
-  const actualDigest = `sha256:${sha256Hex(args.definitionJson)}`;
-  if (actualDigest !== args.metadata.definitionDigest) {
+  if (input.role === 'snapshot' && (!input.snapshotId || input.snapshotId.length === 0)) {
+    conversionRefusal('s3-convert-missing-snapshot-id');
+  }
+  if (input.role === 'live' && input.snapshotId !== null) {
+    conversionRefusal('s3-convert-unexpected-snapshot-id');
+  }
+  const actualDigest = `sha256:${sha256Hex(input.definitionJson)}`;
+  if (actualDigest !== input.expectedDefinitionVersion) {
     conversionRefusal('s3-convert-definition-mismatch');
   }
-  return convertPreS3LightAppInPlace({
-    sqlitePath: args.sqlitePath,
-    appRoot: dirname(dirname(args.sqlitePath)),
-    workspaceId: args.metadata.workspaceId,
-    appId: args.metadata.appId,
-    expectedDefinitionJson: args.definitionJson,
+  const summary = convertPreS3LightAppInPlace({
+    sqlitePath: input.sqlitePath,
+    appRoot: input.appRoot,
+    workspaceId: input.workspaceId,
+    appId: input.appId,
+    expectedDefinitionJson: input.definitionJson,
   });
-}
+  if (
+    summary.appRevision === null ||
+    summary.schemaRevision === null ||
+    summary.schemaDigest === null ||
+    summary.kernelFormatVersion === null
+  ) {
+    conversionRefusal('s3-convert-empty-populated-source');
+  }
+  return {
+    appRevision: summary.appRevision,
+    schemaRevision: summary.schemaRevision,
+    definitionVersion: summary.schemaDigest,
+    kernelFormatVersion: summary.kernelFormatVersion,
+  };
+};

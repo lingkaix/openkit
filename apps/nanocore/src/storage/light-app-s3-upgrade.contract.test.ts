@@ -305,7 +305,10 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
       alreadyS3: false,
       appId: seeded.appId,
       workspaceId: seeded.workspaceId,
+      appRevision: 4,
+      schemaRevision: 2,
       schemaDigest: seeded.schemaDigest,
+      kernelFormatVersion: 1,
       convertedCollectionTables: 2,
       convertedRecordCount: 2,
     });
@@ -412,8 +415,44 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
         revision: 3,
         data: { title: 'Inspect sensor array', done: true, project: 'proj-001' },
       });
+
+      // Verify all 0002 audit owner triggers and app_metadata single-owner triggers survived 0004!
+      const triggers = db
+        .prepare<[], { name: string }>(
+          `SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name`
+        )
+        .all()
+        .map((t) => t.name);
+      expect(triggers).toEqual([
+        'app_metadata_owner_immutable',
+        'app_metadata_single_owner_insert',
+        'audit_events_app_owner_insert',
+        'audit_events_app_owner_update',
+      ]);
     } finally {
       db.close();
+    }
+
+    // Verify 0002 audit_events_app_owner_insert actively rejects a cross-Workspace audit insert after 0004.
+    const rwDb = new Database(seeded.sqlitePath);
+    try {
+      expect(() =>
+        rwDb
+          .prepare(
+            `INSERT INTO audit_events (
+               audit_event_id, workspace_id, category, action, outcome, severity, summary,
+               created_at, occurred_at, schema_version
+             ) VALUES (?, ?, 'system', 'app.test', 'succeeded', 'info', 'cross-ws', ?, ?, 1)`
+          )
+          .run(
+            allocateEntityId('aud'),
+            allocateEntityId('ws'),
+            '2026-12-28T07:00:00.000Z',
+            '2026-12-28T07:00:00.000Z'
+          )
+      ).toThrow(/owning Workspace/);
+    } finally {
+      rwDb.close();
     }
   });
 
@@ -534,7 +573,7 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
     expect(readFileSync(badRecord.sqlitePath)).toEqual(badRecordBefore);
   });
 
-  it('supports S2 ConvertA1DataRootOptions.convertLightAppSqlite hook and refuses mismatched definition or unsupported kernel version', () => {
+  it('supports shared S2 ConvertLightAppSqliteForA1Fn contract for live + snapshot and refuses mismatched definition or unsupported kernel version', () => {
     const seeded = seedPopulatedPre0004App();
     const snapDir = join(seeded.appRoot, 'snapshots');
     mkdirSync(snapDir, { recursive: true });
@@ -545,34 +584,55 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
     const before = readFileSync(snapPath);
     expect(() =>
       convertLightAppSqliteForA1({
+        workspaceId: seeded.workspaceId,
+        appId: seeded.appId,
         sqlitePath: snapPath,
-        metadata: {
-          workspaceId: seeded.workspaceId,
-          appId: seeded.appId,
-          definitionDigest: seeded.schemaDigest,
-          schemaRevision: 2,
-          appRevision: 4,
-        },
+        appRoot: seeded.appRoot,
+        role: 'snapshot',
+        snapshotId: 'snap_01',
         definitionJson: seeded.schemaJson,
+        expectedDefinitionVersion: seeded.schemaDigest,
         targetKernelFormatVersion: 99,
       })
     ).toThrow();
     expect(readFileSync(snapPath)).toEqual(before);
 
     // Converts staged snapshot cleanly when definition digest and kernel format match.
-    const converted = convertLightAppSqliteForA1({
+    const snapConverted = convertLightAppSqliteForA1({
+      workspaceId: seeded.workspaceId,
+      appId: seeded.appId,
       sqlitePath: snapPath,
-      metadata: {
-        workspaceId: seeded.workspaceId,
-        appId: seeded.appId,
-        definitionDigest: seeded.schemaDigest,
-        schemaRevision: 2,
-        appRevision: 4,
-      },
+      appRoot: seeded.appRoot,
+      role: 'snapshot',
+      snapshotId: 'snap_01',
       definitionJson: seeded.schemaJson,
+      expectedDefinitionVersion: seeded.schemaDigest,
       targetKernelFormatVersion: 1,
     });
-    expect(converted.converted).toBe(true);
-    expect(converted.convertedRecordCount).toBe(2);
+    expect(snapConverted).toEqual({
+      appRevision: 4,
+      schemaRevision: 2,
+      definitionVersion: seeded.schemaDigest,
+      kernelFormatVersion: 1,
+    });
+
+    // Converts live App data.sqlite through the same shared entry point.
+    const liveConverted = convertLightAppSqliteForA1({
+      workspaceId: seeded.workspaceId,
+      appId: seeded.appId,
+      sqlitePath: seeded.sqlitePath,
+      appRoot: seeded.appRoot,
+      role: 'live',
+      snapshotId: null,
+      definitionJson: seeded.schemaJson,
+      expectedDefinitionVersion: seeded.schemaDigest,
+      targetKernelFormatVersion: 1,
+    });
+    expect(liveConverted).toEqual({
+      appRevision: 4,
+      schemaRevision: 2,
+      definitionVersion: seeded.schemaDigest,
+      kernelFormatVersion: 1,
+    });
   });
 });
