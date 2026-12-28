@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import {
@@ -112,37 +112,67 @@ const testSqlRunner: StoppedRootSqlRunner = {
 };
 
 /**
- * Isolated test harness converter conforming directly to S3's frozen `convertLightAppSqliteForA1`
- * signature (`generative-kernel/app-database.ts` blob `a073c830b20a`), including the
- * `dirname(dirname(sqlitePath)) === appRoot` path invariant for both live and snapshot DBs.
+ * Isolated test harness converter conforming verbatim to S3's frozen `convertLightAppSqliteForA1`
+ * contract (`generative-kernel/app-database.ts` frozen at `0d12a07f2ddd`, integrated at
+ * `c647db4baf`, blob `f93b9819f680`).
  */
 const makeHarnessAppConverter = (options?: {
   readonly failOnCall?: number | undefined;
   readonly corruptMetadata?: boolean | undefined;
 }): {
   readonly fn: ConvertLightAppSqliteForA1Fn;
-  readonly calls: Array<{ readonly sqlitePath: string; readonly appRoot: string }>;
+  readonly calls: Array<{
+    readonly role: 'live' | 'snapshot';
+    readonly snapshotId: string | null;
+    readonly sqlitePath: string;
+    readonly appRoot: string;
+  }>;
 } => {
-  const calls: Array<{ readonly sqlitePath: string; readonly appRoot: string }> = [];
+  const calls: Array<{
+    readonly role: 'live' | 'snapshot';
+    readonly snapshotId: string | null;
+    readonly sqlitePath: string;
+    readonly appRoot: string;
+  }> = [];
   let count = 0;
   const fn: ConvertLightAppSqliteForA1Fn = (input) => {
     count += 1;
-    const appRoot = dirname(dirname(input.sqlitePath));
-    calls.push({ sqlitePath: input.sqlitePath, appRoot });
+    calls.push({
+      role: input.role,
+      snapshotId: input.snapshotId,
+      sqlitePath: input.sqlitePath,
+      appRoot: input.appRoot,
+    });
     if (options?.failOnCall === count) {
       throw new Error(`Simulated conversion interruption on call ${count}`);
     }
-    // Assert S3's frozen `dirname(dirname(sqlitePath))` path invariant resolves definitions/!
-    const defHex = input.metadata.definitionDigest.slice('sha256:'.length);
-    if (!existsSync(join(appRoot, 'definitions', `${defHex}.json`))) {
-      throw new Error(`Missing definitions/${defHex}.json under resolved appRoot ${appRoot}`);
+    if (input.targetKernelFormatVersion !== LIGHT_APP_KERNEL_FORMAT_VERSION) {
+      throw new Error(`Unsupported targetKernelFormatVersion ${input.targetKernelFormatVersion}`);
+    }
+    if (input.role === 'snapshot' && (!input.snapshotId || input.snapshotId.length === 0)) {
+      throw new Error('Snapshot conversion requires non-empty snapshotId');
+    }
+    if (input.role === 'live' && input.snapshotId !== null) {
+      throw new Error('Live conversion requires snapshotId === null');
+    }
+    const actualDigest = `sha256:${sha256Hex(input.definitionJson)}`;
+    if (actualDigest !== input.expectedDefinitionVersion) {
+      throw new Error('Definition JSON digest does not match expectedDefinitionVersion');
+    }
+    const defHex = input.expectedDefinitionVersion.slice('sha256:'.length);
+    if (!existsSync(join(input.appRoot, 'definitions', `${defHex}.json`))) {
+      throw new Error(`Missing definitions/${defHex}.json under appRoot ${input.appRoot}`);
     }
     const db = new Database(input.sqlitePath);
     try {
       const row = db.prepare<[], AppMetadataRow>(METADATA_SQL).get();
       if (!row) throw new Error('Missing app_metadata row in staged Light App DB');
-      if (row.schemaDigest !== input.metadata.definitionDigest) {
-        throw new Error('Definition digest mismatch inside staged Light App DB');
+      if (
+        row.workspaceId !== input.workspaceId ||
+        row.appId !== input.appId ||
+        row.schemaDigest !== input.expectedDefinitionVersion
+      ) {
+        throw new Error('Identity or definition digest mismatch inside staged Light App DB');
       }
       if (options?.corruptMetadata) {
         db.prepare(`UPDATE app_metadata SET schema_digest = ?`).run(`sha256:${'0'.repeat(64)}`);
@@ -152,13 +182,10 @@ const makeHarnessAppConverter = (options?: {
         );
       }
       return {
-        converted: true,
-        alreadyS3: false,
-        appId: row.appId,
-        workspaceId: row.workspaceId,
-        schemaDigest: row.schemaDigest,
-        convertedCollectionTables: 1,
-        convertedRecordCount: 1,
+        appRevision: row.appRevision,
+        schemaRevision: row.schemaRevision,
+        definitionVersion: row.schemaDigest,
+        kernelFormatVersion: input.targetKernelFormatVersion,
       };
     } finally {
       db.close();
@@ -475,10 +502,17 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     stagedDb.close();
   });
 
-  it('refuses pre-baseline roots and live-locked roots unchanged', () => {
+  it('refuses unmigrated/pre-baseline roots and live-locked roots unchanged', () => {
     const sourceRoot = makeDir('s2-prebase-');
     const recoveryRoot = makeDir('s2-prebase-rec-');
     const candRoot = makeDir('s2-prebase-cand-');
+    // Unmigrated root with legacy config/server.jsonc but missing admitted v0.2.0 baseline marker.
+    mkdirSync(join(sourceRoot, 'config'), { recursive: true });
+    writeFileSync(
+      join(sourceRoot, 'config', 'server.jsonc'),
+      JSON.stringify({ schemaVersion: 1, mode: 'local' })
+    );
+    const beforeMissingLayout = snapshotTreeDigests(sourceRoot);
     expect(() =>
       convertA1DataRootInStaging({
         sourceRoot,
@@ -489,6 +523,32 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
         convertedAt: '2026-12-28T05:00:00.000Z',
       })
     ).toThrow(/not an admitted v0\.2\.0 baseline/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(beforeMissingLayout);
+    expect(readdirSync(candRoot)).toEqual([]);
+
+    // Unsupported pre-baseline layoutVersion is also refused unchanged.
+    mkdirSync(join(sourceRoot, 'server'), { recursive: true });
+    writeFileSync(
+      join(sourceRoot, 'server', 'layout.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        layoutVersion: 0,
+        deploymentId: 'dep_0195f000-0000-7000-8000-000000000090',
+      })
+    );
+    const beforeWrongVersion = snapshotTreeDigests(sourceRoot);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot,
+        recoveryCopyRoot: recoveryRoot,
+        candidateRoot: candRoot,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_conv',
+        convertedAt: '2026-12-28T05:00:00.000Z',
+      })
+    ).toThrow(/does not prove an admitted v0\.2\.0 baseline/i);
+    expect(snapshotTreeDigests(sourceRoot)).toEqual(beforeWrongVersion);
+    expect(readdirSync(candRoot)).toEqual([]);
 
     mkdirSync(join(sourceRoot, 'server', 'runtime'), { recursive: true });
     writeFileSync(join(sourceRoot, 'server', 'runtime', 'nanocore.lock'), '{"pid":1234}\n');
@@ -635,6 +695,9 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     expect(snapshotTreeDigests(sourceRoot)).toEqual(sourceDigestsBefore);
     // Resume skipped re-converting the already-verified historic snapshot (only converted pre-change snap + live DB!).
     expect(resumeHarness.calls).toHaveLength(2);
+    expect(resumeHarness.calls.map((c) => c.role)).toEqual(['snapshot', 'live']);
+    expect(resumeHarness.calls[0]?.snapshotId).toBe(autoRecoverySnap?.snapshotId);
+    expect(resumeHarness.calls[1]?.snapshotId).toBeNull();
     expect(result.extractedBoot.retiredDiscordPresent).toBe(true);
     expect(result.warnings.join(' ')).not.toContain('retired_secret_never_logged');
     expect(result.convertedWorkspaceIds).toEqual([WS_TEAM_ID]);

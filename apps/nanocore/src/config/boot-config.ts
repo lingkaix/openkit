@@ -77,6 +77,70 @@ export function legacyMixedServerConfigPath(dataRoot: string): string {
   return join(dataRoot, 'config', 'server.jsonc');
 }
 
+/** Exclusive standing-configuration authority class of one Data Root (S2 §§4.6, 5.4). */
+export type DataRootConfigAuthority = 'unconverted-legacy' | 'unconverted-mixed' | 's2-sqlite';
+
+/**
+ * Classifies whether a Data Root holds an unconverted legacy file config, an unconverted mixed
+ * state, or an S2 SQLite standing-configuration root. Never creates or mutates files.
+ */
+export function classifyDataRootConfigAuthority(dataRoot: string): DataRootConfigAuthority {
+  const hasLegacyServer = existsSync(legacyMixedServerConfigPath(dataRoot));
+  const hasBootFile = existsSync(bootConfigPath(dataRoot));
+  if (hasLegacyServer && hasBootFile) return 'unconverted-mixed';
+  if (hasLegacyServer) return 'unconverted-legacy';
+  return 's2-sqlite';
+}
+
+/**
+ * Fails closed when a caller attempts an S2 SQLite configuration write (`config.apply` or
+ * `config.bundle-apply`) on an unconverted Data Root carrying `config/server.jsonc`, preventing
+ * competing active values between legacy files and SQLite `config_heads`.
+ */
+export function assertS2ConfigWriteAdmitted(dataRoot: string): void {
+  const authority = classifyDataRootConfigAuthority(dataRoot);
+  if (authority === 'unconverted-mixed') {
+    throw new OperationError(
+      'unconverted_mixed_root',
+      'Refusing S2 configuration write: unconverted mixed config/server.jsonc and config/boot.jsonc coexist. Complete stopped a1 conversion first.',
+      409
+    );
+  }
+  if (authority === 'unconverted-legacy') {
+    throw new OperationError(
+      'unconverted_root_requires_stopped_conversion',
+      'Refusing S2 configuration write on an unconverted Data Root carrying config/server.jsonc. Complete stopped a1 conversion before using config.apply or config.bundle-apply.',
+      409
+    );
+  }
+}
+
+/**
+ * Fails closed when a caller attempts legacy file config mutations or `runtime.reload` on an
+ * unconverted mixed root or on an S2 SQLite configuration root (`config/boot.jsonc` present or
+ * active S2 SQLite revisions committed), preventing competing file values from overriding SQLite.
+ */
+export function assertLegacyFileConfigWriteAdmitted(
+  dataRoot: string,
+  hasActiveS2Config: boolean
+): void {
+  const authority = classifyDataRootConfigAuthority(dataRoot);
+  if (authority === 'unconverted-mixed') {
+    throw new OperationError(
+      'unconverted_mixed_root',
+      'Refusing legacy file configuration mutation or reload: unconverted mixed config/server.jsonc and config/boot.jsonc coexist.',
+      409
+    );
+  }
+  if (authority === 's2-sqlite' && (existsSync(bootConfigPath(dataRoot)) || hasActiveS2Config)) {
+    throw new OperationError(
+      'legacy_config_retired_on_s2_root',
+      'Legacy configuration file mutations and runtime.reload are retired on S2 SQLite configuration roots. Use config.* operations or runtime.tls-renew instead.',
+      409
+    );
+  }
+}
+
 /** Strictly parses bounded JSONC text, rejecting duplicate decoded keys at every depth. */
 export function parseStrictBootJsonc(text: string, sourceName = 'config/boot.jsonc'): unknown {
   if (Buffer.byteLength(text, 'utf8') > MAX_BOOT_CONFIG_BYTES) {

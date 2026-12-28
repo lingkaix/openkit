@@ -8,7 +8,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   AgentConfigV2Schema,
   type BootV1,
@@ -54,7 +54,7 @@ import {
 } from '../llm/provider-subscription-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
-import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
+import { coreDbPath, serverStoragePath, userDbPath } from '../storage/fs-layout.js';
 import { LIGHT_APP_DB_BASENAME, snapshotSqliteToPortableCopy } from '../storage/migrate.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { bootConfigPath, loadBootConfig } from './boot-config.js';
@@ -104,28 +104,42 @@ export type RetainedLightAppSnapshotMetadata = z.output<typeof PriorLightAppSnap
  * Shared S2 <-> S3 stopped Light App SQLite conversion input (S2 §§5.4–5.5, A-GEN-20/21).
  *
  * Matches S3's frozen `convertLightAppSqliteForA1` export in `generative-kernel/app-database.ts`
- * (blob `a073c830b20a`) directly with zero adapter layer: both live DB staging
- * (`<appRoot>/.staging/data.sqlite`) and snapshot staging (`<appRoot>/snapshots/.<id>.staging.db`)
- * sit exactly two levels below `<appRoot>` so `dirname(dirname(sqlitePath)) === appRoot`.
+ * (frozen at `0d12a07f2ddd`, integrated at `c647db4baf`, blob `f93b9819f680`) directly with zero
+ * adapter layer. S2 invokes it strictly on private staged copies (live App DB and every
+ * historic/pre-change snapshot) after verifying original seals, definitions, and protecting
+ * originals in `recoveryCopyRoot`.
  */
 export interface ConvertLightAppSqliteInput {
+  readonly workspaceId: string;
+  readonly appId: string;
   /** Staged SQLite file path to convert in place (private candidate staging only). */
   readonly sqlitePath: string;
-  readonly metadata: {
-    readonly workspaceId: string;
-    readonly appId: string;
-    readonly definitionDigest: string;
-    readonly schemaRevision: number;
-    readonly appRevision: number;
-  };
-  /** Verified retained definition JSON bytes (`sha256:` matches `metadata.definitionDigest`). */
+  /** Directory of the staged Light App containing `definitions/<sha256>.json`. */
+  readonly appRoot: string;
+  /** Whether this staged file is the live app database or a retained snapshot copy. */
+  readonly role: 'live' | 'snapshot';
+  /** Snapshot UUID when `role === 'snapshot'`, otherwise `null`. */
+  readonly snapshotId: string | null;
+  /** Verified retained definition JSON bytes (`sha256:` matches `expectedDefinitionVersion`). */
   readonly definitionJson: string;
-  /** Target `kernel_format_version` (current `LIGHT_APP_KERNEL_FORMAT_VERSION`). */
+  /** Expected `sha256:<64hex>` definition digest from snapshot metadata or live `app_metadata`. */
+  readonly expectedDefinitionVersion: string;
+  /** Target `kernel_format_version` (current `LIGHT_APP_KERNEL_FORMAT_VERSION` = 1). */
   readonly targetKernelFormatVersion: number;
 }
 
+/** Shared result contract returned by S3's `convertLightAppSqliteForA1` for resealing and verification. */
+export interface ConvertLightAppSqliteResult {
+  readonly appRevision: number;
+  readonly schemaRevision: number;
+  readonly definitionVersion: string;
+  readonly kernelFormatVersion: number;
+}
+
 /** Shared S2 <-> S3 stopped Light App SQLite conversion callback signature. */
-export type ConvertLightAppSqliteForA1Fn = (input: ConvertLightAppSqliteInput) => unknown;
+export type ConvertLightAppSqliteForA1Fn = (
+  input: ConvertLightAppSqliteInput
+) => ConvertLightAppSqliteResult;
 
 /** Conversion evidence binding an original Light App snapshot digest to its resealed counterpart. */
 export interface ResealedLightAppSnapshotProof {
@@ -874,22 +888,32 @@ export function convertAndResealLightApp(args: {
     }
 
     // Build current-format counterpart ONLY in private staging, preserving original snapshot ID.
-    // Two levels below candidateAppDir (`snapshots/.<id>.staging.db`) so `dirname(dirname(sqlitePath)) === candidateAppDir`.
     const stagingSqlitePath = join(candidateSnapshotsDir, `.${snapshotId}.staging.db`);
     try {
       copyFileSync(sourceSqlitePath, stagingSqlitePath);
-      args.convertLightAppSqlite({
+      const converted = args.convertLightAppSqlite({
+        workspaceId: args.workspaceId,
+        appId: args.appId,
         sqlitePath: stagingSqlitePath,
-        metadata: {
-          workspaceId: args.workspaceId,
-          appId: args.appId,
-          definitionDigest: meta.definitionVersion,
-          schemaRevision: meta.schemaRevision,
-          appRevision: meta.appRevision,
-        },
+        appRoot: args.candidateAppDir,
+        role: 'snapshot',
+        snapshotId,
         definitionJson,
+        expectedDefinitionVersion: meta.definitionVersion,
         targetKernelFormatVersion: args.targetKernelFormatVersion,
       });
+      if (
+        converted.appRevision !== meta.appRevision ||
+        converted.schemaRevision !== meta.schemaRevision ||
+        converted.definitionVersion !== meta.definitionVersion ||
+        converted.kernelFormatVersion !== args.targetKernelFormatVersion
+      ) {
+        throw new OperationError(
+          'recovery_required',
+          `Light App snapshot "${snapshotId}" converter returned mismatched revision/definition/kernelFormatVersion.`,
+          409
+        );
+      }
 
       const convertedBytes = readFileSync(stagingSqlitePath);
       const newSqliteSha256 = `sha256:${sha256Hex(convertedBytes)}`;
@@ -897,10 +921,10 @@ export function convertAndResealLightApp(args: {
         snapshotId: meta.snapshotId,
         createdAt: meta.createdAt,
         reason: meta.reason,
-        appRevision: meta.appRevision,
-        schemaRevision: meta.schemaRevision,
-        definitionVersion: meta.definitionVersion,
-        kernelFormatVersion: args.targetKernelFormatVersion,
+        appRevision: converted.appRevision,
+        schemaRevision: converted.schemaRevision,
+        definitionVersion: converted.definitionVersion,
+        kernelFormatVersion: converted.kernelFormatVersion,
         digest: newSqliteSha256,
       });
 
@@ -945,8 +969,6 @@ export function convertAndResealLightApp(args: {
   }
 
   // Step 3: Convert and verify the live App database in private staging from the verified pre-change copy.
-  // Staged at `<candidateAppDir>/.staging/<LIGHT_APP_DB_BASENAME>` so `dirname(dirname(liveStagingPath)) === candidateAppDir`
-  // (matching S3's frozen `convertLightAppSqliteForA1` path invariant).
   const candLiveDbPath = join(args.candidateAppDir, LIGHT_APP_DB_BASENAME);
   const liveStagingDir = join(args.candidateAppDir, '.staging');
   const liveStagingPath = join(liveStagingDir, LIGHT_APP_DB_BASENAME);
@@ -954,18 +976,29 @@ export function convertAndResealLightApp(args: {
   let newLiveDigest: string;
   try {
     copyFileSync(preChange.snapshotSqlitePath, liveStagingPath);
-    args.convertLightAppSqlite({
+    const convertedLive = args.convertLightAppSqlite({
+      workspaceId: args.workspaceId,
+      appId: args.appId,
       sqlitePath: liveStagingPath,
-      metadata: {
-        workspaceId: args.workspaceId,
-        appId: args.appId,
-        definitionDigest: preChange.metadata.definitionVersion,
-        schemaRevision: preChange.metadata.schemaRevision,
-        appRevision: preChange.metadata.appRevision,
-      },
+      appRoot: args.candidateAppDir,
+      role: 'live',
+      snapshotId: null,
       definitionJson: preChange.definitionJson,
+      expectedDefinitionVersion: preChange.metadata.definitionVersion,
       targetKernelFormatVersion: args.targetKernelFormatVersion,
     });
+    if (
+      convertedLive.appRevision !== preChange.metadata.appRevision ||
+      convertedLive.schemaRevision !== preChange.metadata.schemaRevision ||
+      convertedLive.definitionVersion !== preChange.metadata.definitionVersion ||
+      convertedLive.kernelFormatVersion !== args.targetKernelFormatVersion
+    ) {
+      throw new OperationError(
+        'recovery_required',
+        `Light App "${args.appId}" live converter returned mismatched revision/definition/kernelFormatVersion.`,
+        409
+      );
+    }
     writeFileAtomic(candLiveDbPath, readFileSync(liveStagingPath));
     newLiveDigest = verifyConvertedLiveLightApp({
       workspaceId: args.workspaceId,
@@ -1009,6 +1042,25 @@ export function convertAndResealLightApp(args: {
     },
     snapshotProofs,
   };
+}
+
+/**
+ * Normalizes legacy a1 `"extensions": {}` (or non-empty legacy extensions without `schemaVersion`)
+ * onto S2's `ClosedAuthorityExtensionEnvelopeSchema` (omitting empty legacy `{}`).
+ */
+function normalizeLegacyExtensionsField(raw: Record<string, unknown>): Record<string, unknown> {
+  if (!('extensions' in raw)) return raw;
+  const ext = raw.extensions;
+  if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
+    const entries = Object.entries(ext as Record<string, unknown>);
+    if (entries.length === 0) {
+      const { extensions: _empty, ...rest } = raw;
+      return rest;
+    }
+    if ('schemaVersion' in ext) return raw;
+    return { ...raw, extensions: { schemaVersion: 1, ...(ext as Record<string, unknown>) } };
+  }
+  return raw;
 }
 
 /**
@@ -1301,11 +1353,19 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
     join(options.candidateRoot, 'server', 'layout.json')
   );
 
-  // Copy Core database into candidate if present (or create in staging for fixture tests).
+  // Copy Core, NanoHost, and Server Knowledge databases into candidate if present.
   const srcCoreDb = coreDbPath(options.sourceRoot);
   const candCoreDb = coreDbPath(options.candidateRoot);
   if (existsSync(srcCoreDb) && !existsSync(candCoreDb)) {
     copyFileSync(srcCoreDb, candCoreDb);
+  }
+  for (const scope of ['nanohost', 'server-knowledge'] as const) {
+    const srcDb = serverStoragePath(options.sourceRoot, scope);
+    const candDb = serverStoragePath(options.candidateRoot, scope);
+    if (existsSync(srcDb) && !existsSync(candDb)) {
+      mkdirSync(dirname(candDb), { recursive: true });
+      copyFileSync(srcDb, candDb);
+    }
   }
 
   // Step 2: Read frozen server.jsonc and split Boot vs server.runtime.
@@ -1373,7 +1433,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         instanceId: 'default',
       };
       if (!readConfigHeadIdInTx(tx, key)) {
-        const raw = readJsoncFileStrict(legacyGateway);
+        const raw = normalizeLegacyExtensionsField(readJsoncFileStrict(legacyGateway));
         initializeConfigRevisionInTx(tx, gatewayKindDescriptor, {
           key,
           origin: 'admitted-import',
@@ -1398,7 +1458,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         instanceId: 'default',
       };
       if (!readConfigHeadIdInTx(tx, key)) {
-        const raw = readJsoncFileStrict(legacyPresets);
+        const raw = normalizeLegacyExtensionsField(readJsoncFileStrict(legacyPresets));
         initializeConfigRevisionInTx(tx, modelPresetsKindDescriptor, {
           key,
           origin: 'admitted-import',
@@ -1423,7 +1483,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         instanceId: 'default',
       };
       if (!readConfigHeadIdInTx(tx, key)) {
-        const raw = readJsoncFileStrict(legacyCatalog);
+        const raw = normalizeLegacyExtensionsField(readJsoncFileStrict(legacyCatalog));
         initializeConfigRevisionInTx(tx, modelCatalogKindDescriptor, {
           key,
           origin: 'admitted-import',
@@ -1448,7 +1508,7 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         instanceId: 'default',
       };
       if (!readConfigHeadIdInTx(tx, key)) {
-        const raw = readJsoncFileStrict(legacyRoles);
+        const raw = normalizeLegacyExtensionsField(readJsoncFileStrict(legacyRoles));
         initializeConfigRevisionInTx(tx, internalRolesKindDescriptor, {
           key,
           origin: 'admitted-import',

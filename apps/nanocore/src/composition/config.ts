@@ -4,7 +4,11 @@ import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
-import { createConfigOperationImplementations } from '../config/config-operation-implementations.js';
+import { assertLegacyFileConfigWriteAdmitted } from '../config/boot-config.js';
+import {
+  createConfigOperationImplementations,
+  hydrateRuntimeConfigFromS2Storage,
+} from '../config/config-operation-implementations.js';
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
@@ -94,10 +98,25 @@ export function createConfigModule(services: CoreServices): CoreModule {
       );
   };
 
+  const guardLegacyFileWrite = <I, O>(
+    op: (
+      input: I,
+      context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]
+    ) => O | Promise<O>
+  ) => {
+    return (input: I, context: Parameters<(typeof runtimeOps)['runtime.file-list']>[1]) => {
+      assertLegacyFileConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
+      return op(input, context);
+    };
+  };
+
   const configOps = createConfigOperationImplementations(services);
 
   return {
     owner: 'Config',
+    recover: async () => {
+      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig, services.shutdown);
+    },
     operations: {
       ...configOps,
       'administration.configuration-apply': (request, context) =>
@@ -108,13 +127,22 @@ export function createConfigModule(services: CoreServices): CoreModule {
       'runtime.agent-environment-update': withAllWorkspaces(
         runtimeOps['runtime.agent-environment-update']
       ),
-      'runtime.reload': runtimeOps['runtime.reload'],
+      'runtime.reload': (input) => {
+        assertLegacyFileConfigWriteAdmitted(dataRoot, runtimeConfig.hasActiveS2Config());
+        return runtimeOps['runtime.reload'](input);
+      },
       'runtime.schemas': withAllWorkspaces(runtimeOps['runtime.schemas']),
       'runtime.file-list': withAllWorkspaces(runtimeOps['runtime.file-list']),
       'runtime.file-read': withAllWorkspaces(runtimeOps['runtime.file-read']),
-      'runtime.file-create': withAllWorkspaces(runtimeOps['runtime.file-create']),
-      'runtime.file-update': withAllWorkspaces(runtimeOps['runtime.file-update']),
-      'runtime.file-delete': withAllWorkspaces(runtimeOps['runtime.file-delete']),
+      'runtime.file-create': withAllWorkspaces(
+        guardLegacyFileWrite(runtimeOps['runtime.file-create'])
+      ),
+      'runtime.file-update': withAllWorkspaces(
+        guardLegacyFileWrite(runtimeOps['runtime.file-update'])
+      ),
+      'runtime.file-delete': withAllWorkspaces(
+        guardLegacyFileWrite(runtimeOps['runtime.file-delete'])
+      ),
       'runtime.validate': withAllWorkspaces(runtimeOps['runtime.validate']),
     },
   };
