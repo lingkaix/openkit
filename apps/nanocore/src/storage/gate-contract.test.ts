@@ -2293,7 +2293,9 @@ describe('a decision that is sent again after its receipt has gone', () => {
   const DAY_MS = 24 * 60 * 60 * 1000;
 
   /** Grants one request, changes its receipt, and sends the same and another decision again. */
-  async function decideAgainAfter(change: (db: Database.Database, requestId: string) => void) {
+  async function decideAgainAfter(
+    change: (db: Database.Database, requestId: string, approvalRequestId: string) => void
+  ) {
     const fixture = createPublicGateFixture();
     const approvalRequestId = allocateEntityId('ar');
     const requestId = randomUUID();
@@ -2329,18 +2331,38 @@ describe('a decision that is sent again after its receipt has gone', () => {
     await shutdownAllCoreStorageClients();
     const db = new Database(fixture.dbPath);
     try {
-      change(db, requestId);
+      change(db, requestId, approvalRequestId);
     } finally {
       db.close();
     }
     return [await send('granted'), await send('denied')];
   }
 
-  function expire(db: Database.Database, requestId: string) {
+  function expire(db: Database.Database, requestId: string, approvalRequestId: string) {
     const at = Date.now() - 8 * DAY_MS;
-    db.prepare(
-      'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
-    ).run(new Date(at).toISOString(), new Date(at + 7 * DAY_MS).toISOString(), requestId);
+    const decidedAt = new Date(at).toISOString();
+    // Once cleanup removes the receipt, the decision and its Audit must still prove its age.
+    db.transaction(() => {
+      expect(
+        db
+          .prepare(
+            'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+          )
+          .run(decidedAt, new Date(at + 7 * DAY_MS).toISOString(), requestId).changes
+      ).toBe(1);
+      expect(
+        db
+          .prepare('UPDATE pending_requests SET decided_at = ? WHERE request_id = ?')
+          .run(decidedAt, approvalRequestId).changes
+      ).toBe(1);
+      expect(
+        db
+          .prepare(
+            "UPDATE audit_events SET occurred_at = ? WHERE action = 'gate.respond' AND resource = ?"
+          )
+          .run(decidedAt, `gate:${approvalRequestId}`).changes
+      ).toBe(1);
+    })();
   }
 
   it('is answered from the records when the receipt has expired', async () => {
@@ -2357,8 +2379,8 @@ describe('a decision that is sent again after its receipt has gone', () => {
        WHERE json_extract(identity_json, '$.type') = 'approval-decision'`,
     ],
   ])('needs recovery when %s tells something else', async (_name, damage) => {
-    const answers = await decideAgainAfter((db, requestId) => {
-      expire(db, requestId);
+    const answers = await decideAgainAfter((db, requestId, approvalRequestId) => {
+      expire(db, requestId, approvalRequestId);
       expect(db.prepare(damage).run().changes).toBe(1);
     });
     expect(answers).toEqual(['recovery_required', 'recovery_required']);
