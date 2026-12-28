@@ -2300,8 +2300,13 @@ export function createVaultOperationImplementations(dependencies: {
       }
 
       let currentSecretRef: string | null;
+      let selectedRevisionId: string | undefined;
       let providerKeyBinding:
-        | { readonly providerId: string; readonly expectedSecretRef: string }
+        | {
+            readonly providerId: string;
+            readonly expectedRevisionId: string;
+            readonly expectedSecretRef: string;
+          }
         | undefined;
       if (authority === 's2-sqlite') {
         let head: Awaited<ReturnType<typeof readServerProviderKeyHeadOffMain>>;
@@ -2311,7 +2316,7 @@ export function createVaultOperationImplementations(dependencies: {
           if (
             error instanceof OperationError &&
             (error.storageCheck === 'provider-config-tables-missing' ||
-              error.storageCheck === 'provider-config-body-missing')
+              error.storageCheck === 'provider-config-body-invalid')
           ) {
             return providerApiKeyError(
               c,
@@ -2327,6 +2332,7 @@ export function createVaultOperationImplementations(dependencies: {
         if (!head) {
           return providerApiKeyError(c, 'Provider profile not found.', 'provider_not_found', 404);
         }
+        selectedRevisionId = head.revisionId;
         currentSecretRef = head.secretRef ?? null;
       } else {
         let loaded: ReturnType<typeof loadProviderProfiles>;
@@ -2385,8 +2391,12 @@ export function createVaultOperationImplementations(dependencies: {
           400
         );
       }
-      if (authority === 's2-sqlite') {
-        providerKeyBinding = { providerId, expectedSecretRef };
+      if (authority === 's2-sqlite' && selectedRevisionId) {
+        providerKeyBinding = {
+          providerId,
+          expectedRevisionId: selectedRevisionId,
+          expectedSecretRef,
+        };
       }
       const release = reserveProviderKeyWrite(dataRoot, expectedSecretRef);
       if (!release) {
@@ -2423,7 +2433,7 @@ export function createVaultOperationImplementations(dependencies: {
           }
           if (
             error.storageCheck === 'provider-config-tables-missing' ||
-            error.storageCheck === 'provider-config-body-missing'
+            error.storageCheck === 'provider-config-body-invalid'
           ) {
             return providerApiKeyError(
               c,

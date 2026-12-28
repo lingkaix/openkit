@@ -259,10 +259,11 @@ export function vaultReferencePeopleMaySee(
 }
 
 /** Input used to create one non-secret vault reference. */
-/** Private worker write guard proving an active S2 Provider head still points to `expectedSecretRef`. */
+/** Private worker write guard proving an active S2 Provider head revision still points to `expectedSecretRef`. */
 export const ServerProviderKeyWriteGuardSchema = z
   .object({
     providerId: z.string().min(1),
+    expectedRevisionId: z.string().min(1),
     expectedSecretRef: z.string().min(1),
   })
   .strict();

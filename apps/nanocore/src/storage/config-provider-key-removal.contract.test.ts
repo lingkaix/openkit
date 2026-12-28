@@ -19,6 +19,7 @@ import { createApp } from '../app.js';
 import { ensureLocalUserOffMain } from '../auth/identity-storage.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
+import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
@@ -792,7 +793,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
 
     // 2. Profile switches to secondKey: stale save for firstKey refuses at both public and write boundaries.
     const readBeforeSwitch = await boot.client.operations['config.read']({ key: providerKey });
-    await boot.client.operations['config.apply']({
+    const switched = await boot.client.operations['config.apply']({
       key: providerKey,
       expectedRevisionId: readBeforeSwitch.currentRevisionId,
       text: vaultKeyProviderText(
@@ -836,6 +837,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
               sealed,
               providerKeyBinding: {
                 providerId: 'prov_fileless',
+                expectedRevisionId: created.revisionId,
                 expectedSecretRef: firstKey.secretRef,
               },
             })
@@ -865,6 +867,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
             sealed,
             providerKeyBinding: {
               providerId: 'prov_fileless',
+              expectedRevisionId: switched.revisionId,
               expectedSecretRef: `vault://${staleCreateRefId}`,
             },
           });
@@ -925,6 +928,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
               sealed,
               providerKeyBinding: {
                 providerId: 'prov_fileless',
+                expectedRevisionId: switched.revisionId,
                 expectedSecretRef: secondKey.secretRef,
               },
             })
@@ -949,6 +953,337 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       })
     ).rejects.toMatchObject({ status: 409, code: 'unconverted_mixed_root' });
     expect(Boolean(created.revisionId)).toBe(true);
+  });
+
+  it('refuses stale selected revision across A->B->A replacement and tampered provider body identity or digest with zero Vault mutation', async () => {
+    const boot = await bootRealComposedCore('local');
+    const firstKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const secondKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const thirdKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+    const fourthKey = await storeServerKeyThroughOwner({
+      dataRoot: boot.dataRoot,
+      vault: boot.vault,
+      actorRef: boot.actorRef,
+    });
+
+    // 1. A -> B -> A replacement: same secretRef returns at rev3, but stale rev1 must refuse at the write boundary while current rev3 succeeds.
+    const abaKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_aba',
+    };
+    const abaInit = await boot.client.operations['config.read']({ key: abaKey });
+    const rev1 = await boot.client.operations['config.apply']({
+      key: abaKey,
+      expectedRevisionId: abaInit.currentRevisionId,
+      text: vaultKeyProviderText('prov_aba', 'ABA v1', firstKey.secretRef),
+      remove: false,
+      reason: 'Create ABA provider rev 1 (A)',
+      requestId: randomUUID(),
+      targetGeneration: abaInit.targetGeneration,
+    });
+    const rev2 = await boot.client.operations['config.apply']({
+      key: abaKey,
+      expectedRevisionId: rev1.revisionId,
+      text: vaultKeyProviderText('prov_aba', 'ABA v2', secondKey.secretRef),
+      remove: false,
+      reason: 'Replace ABA provider rev 2 (B)',
+      requestId: randomUUID(),
+      targetGeneration: abaInit.targetGeneration,
+    });
+    const rev3 = await boot.client.operations['config.apply']({
+      key: abaKey,
+      expectedRevisionId: rev2.revisionId,
+      text: vaultKeyProviderText('prov_aba', 'ABA v3', firstKey.secretRef),
+      remove: false,
+      reason: 'Replace ABA provider rev 3 (back to A)',
+      requestId: randomUUID(),
+      targetGeneration: abaInit.targetGeneration,
+    });
+
+    const firstBeforeStaleAba = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      firstKey.referenceId
+    );
+    await expect(
+      boot.vault
+        .backend()
+        .rotate(
+          { reference: firstBeforeStaleAba!.reference, material: randomBytes(48) },
+          (currentVersion, sealed) =>
+            advanceVaultReferenceOffMain(boot.dataRoot, {
+              referenceId: firstKey.referenceId,
+              owner: { ownerScope: 'server' },
+              actor: boot.actorRef,
+              currentVersion,
+              expectedWriterGeneration:
+                firstBeforeStaleAba!.reference.credentialWriter?.generation ?? 0,
+              sealed,
+              providerKeyBinding: {
+                providerId: 'prov_aba',
+                expectedRevisionId: rev1.revisionId,
+                expectedSecretRef: firstKey.secretRef,
+              },
+            })
+        )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'vault_reference_conflict',
+      storageCheck: 'provider-key-profile-changed',
+    });
+    expect(
+      (await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, firstKey.referenceId))
+        ?.reference.currentVersion
+    ).toBe(1);
+
+    // Current selected revision rev3 succeeds (v1 -> v2).
+    await boot.vault
+      .backend()
+      .rotate(
+        { reference: firstBeforeStaleAba!.reference, material: randomBytes(48) },
+        (currentVersion, sealed) =>
+          advanceVaultReferenceOffMain(boot.dataRoot, {
+            referenceId: firstKey.referenceId,
+            owner: { ownerScope: 'server' },
+            actor: boot.actorRef,
+            currentVersion,
+            expectedWriterGeneration:
+              firstBeforeStaleAba!.reference.credentialWriter?.generation ?? 0,
+            sealed,
+            providerKeyBinding: {
+              providerId: 'prov_aba',
+              expectedRevisionId: rev3.revisionId,
+              expectedSecretRef: firstKey.secretRef,
+            },
+          })
+      );
+    expect(
+      (await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, firstKey.referenceId))
+        ?.reference.currentVersion
+    ).toBe(2);
+
+    // 2. Tampered config_provider_bodies.provider_id (even with matching recomputed digest) refuses at both public and write boundaries.
+    const badIdKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_bad_id',
+    };
+    const badIdInit = await boot.client.operations['config.read']({ key: badIdKey });
+    const badIdRev = await boot.client.operations['config.apply']({
+      key: badIdKey,
+      expectedRevisionId: badIdInit.currentRevisionId,
+      text: vaultKeyProviderText('prov_bad_id', 'Bad ID Provider', thirdKey.secretRef),
+      remove: false,
+      reason: 'Create provider for provider_id mismatch check',
+      requestId: randomUUID(),
+      targetGeneration: badIdInit.targetGeneration,
+    });
+    const badIdDoc = providerKindDescriptor.parseDocument(
+      JSON.parse(vaultKeyProviderText('prov_other_id', 'Bad ID Provider', thirdKey.secretRef)),
+      { ...badIdKey, instanceId: 'prov_other_id' }
+    ).document;
+    const badIdMatchingDigest = providerKindDescriptor.computeDocumentDigest(badIdDoc);
+    const tamperConfigRevisionDigest = (
+      db: Database.Database,
+      revisionId: string,
+      newDigest: string
+    ): void => {
+      const updateTriggers = db
+        .prepare(
+          `SELECT name, sql FROM sqlite_master
+           WHERE type = 'trigger' AND tbl_name = 'config_revisions' AND sql IS NOT NULL`
+        )
+        .all() as { readonly name: string; readonly sql: string }[];
+      for (const trigger of updateTriggers) {
+        db.exec(`DROP TRIGGER "${trigger.name}"`);
+      }
+      try {
+        db.prepare(`UPDATE config_revisions SET document_digest = ? WHERE revision_id = ?`).run(
+          newDigest,
+          revisionId
+        );
+      } finally {
+        for (const trigger of updateTriggers) {
+          db.exec(trigger.sql);
+        }
+      }
+    };
+
+    const tamperIdDb = new Database(coreDbPath(boot.dataRoot));
+    try {
+      tamperIdDb
+        .prepare(`UPDATE config_provider_bodies SET provider_id = ? WHERE revision_id = ?`)
+        .run('prov_other_id', badIdRev.revisionId);
+      tamperConfigRevisionDigest(tamperIdDb, badIdRev.revisionId, badIdMatchingDigest);
+    } finally {
+      tamperIdDb.close();
+    }
+
+    await expect(
+      boot.client.operations['vault.provider-api-key-set']({
+        providerId: 'prov_bad_id',
+        expectedSecretRef: thirdKey.secretRef,
+        apiKey: 'fixture-nonsecret-bad-id',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'provider_configuration_invalid' });
+
+    const thirdBeforeTamper = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      thirdKey.referenceId
+    );
+    await expect(
+      boot.vault
+        .backend()
+        .rotate(
+          { reference: thirdBeforeTamper!.reference, material: randomBytes(48) },
+          (currentVersion, sealed) =>
+            advanceVaultReferenceOffMain(boot.dataRoot, {
+              referenceId: thirdKey.referenceId,
+              owner: { ownerScope: 'server' },
+              actor: boot.actorRef,
+              currentVersion,
+              expectedWriterGeneration:
+                thirdBeforeTamper!.reference.credentialWriter?.generation ?? 0,
+              sealed,
+              providerKeyBinding: {
+                providerId: 'prov_bad_id',
+                expectedRevisionId: badIdRev.revisionId,
+                expectedSecretRef: thirdKey.secretRef,
+              },
+            })
+        )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+      storageCheck: 'provider-config-body-invalid',
+    });
+    expect(
+      (await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, thirdKey.referenceId))
+        ?.reference.currentVersion
+    ).toBe(1);
+
+    // 3. Tampered config_revisions.document_digest (with intact provider_id) refuses at both public and write boundaries.
+    const badDigestKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_bad_digest',
+    };
+    const badDigestInit = await boot.client.operations['config.read']({ key: badDigestKey });
+    const badDigestRev = await boot.client.operations['config.apply']({
+      key: badDigestKey,
+      expectedRevisionId: badDigestInit.currentRevisionId,
+      text: vaultKeyProviderText('prov_bad_digest', 'Bad Digest Provider', fourthKey.secretRef),
+      remove: false,
+      reason: 'Create provider for digest mismatch check',
+      requestId: randomUUID(),
+      targetGeneration: badDigestInit.targetGeneration,
+    });
+    const tamperDigestDb = new Database(coreDbPath(boot.dataRoot));
+    try {
+      tamperConfigRevisionDigest(
+        tamperDigestDb,
+        badDigestRev.revisionId,
+        'sha256:0000000000000000000000000000000000000000000000000000000000000000'
+      );
+    } finally {
+      tamperDigestDb.close();
+    }
+
+    await expect(
+      boot.client.operations['vault.provider-api-key-set']({
+        providerId: 'prov_bad_digest',
+        expectedSecretRef: fourthKey.secretRef,
+        apiKey: 'fixture-nonsecret-bad-digest',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'provider_configuration_invalid' });
+
+    const fourthBeforeTamper = await readVaultItem(
+      boot.dataRoot,
+      { ownerScope: 'server' },
+      fourthKey.referenceId
+    );
+    await expect(
+      boot.vault
+        .backend()
+        .rotate(
+          { reference: fourthBeforeTamper!.reference, material: randomBytes(48) },
+          (currentVersion, sealed) =>
+            advanceVaultReferenceOffMain(boot.dataRoot, {
+              referenceId: fourthKey.referenceId,
+              owner: { ownerScope: 'server' },
+              actor: boot.actorRef,
+              currentVersion,
+              expectedWriterGeneration:
+                fourthBeforeTamper!.reference.credentialWriter?.generation ?? 0,
+              sealed,
+              providerKeyBinding: {
+                providerId: 'prov_bad_digest',
+                expectedRevisionId: badDigestRev.revisionId,
+                expectedSecretRef: fourthKey.secretRef,
+              },
+            })
+        )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+      storageCheck: 'provider-config-body-invalid',
+    });
+    expect(
+      (await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, fourthKey.referenceId))
+        ?.reference.currentVersion
+    ).toBe(1);
+
+    // Tampered digest also blocks uncreated createVaultReferenceOffMain at write boundary.
+    const tamperCreateRefId = allocateEntityId('vault');
+    await expect(
+      boot.vault.backend().store(
+        {
+          referenceId: tamperCreateRefId,
+          metadata: { ownerScope: 'server' },
+          material: randomBytes(48),
+        },
+        async (_version, sealed) => {
+          const createdRef = await createVaultReferenceOffMain(boot.dataRoot, {
+            referenceId: tamperCreateRefId,
+            actor: boot.actorRef,
+            ownerScope: 'server',
+            displayName: 'Provider API key',
+            secretKind: 'provider-api-key',
+            sealed,
+            providerKeyBinding: {
+              providerId: 'prov_bad_digest',
+              expectedRevisionId: badDigestRev.revisionId,
+              expectedSecretRef: `vault://${tamperCreateRefId}`,
+            },
+          });
+          return createdRef.reference;
+        }
+      )
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+      storageCheck: 'provider-config-body-invalid',
+    });
+    expect(
+      await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, tamperCreateRefId)
+    ).toBeUndefined();
   });
 
   it('binds config.read key version through real config.apply removal, refusing stale revision and completed rotation while withdrawing exact key once', async () => {

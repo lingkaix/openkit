@@ -17,6 +17,9 @@ import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
+import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
+import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { readThreadRow } from '../history/history-records.js';
 import {
   readSubscriptionAccountObservationInTx,
@@ -8083,44 +8086,40 @@ function readServerProviderKeyHeadInTx(
   if (!hasHeads || !hasRevisions || !hasBodies) {
     refuse('recovery_required', 'provider-config-tables-missing');
   }
-  const row = tx.get<{
-    readonly revision_id: string;
-    readonly removed: number | null;
-    readonly credential_source_kind: string | null;
-    readonly secret_ref: string | null;
-  }>(
-    `SELECT h.revision_id, r.removed, b.credential_source_kind, b.secret_ref
-     FROM config_heads h
-     LEFT JOIN config_revisions r
-       ON r.scope_kind = h.scope_kind
-      AND r.owner_id = h.owner_id
-      AND r.kind = h.kind
-      AND r.instance_id = h.instance_id
-      AND r.revision_id = h.revision_id
-     LEFT JOIN config_provider_bodies b
-       ON b.scope_kind = h.scope_kind
-      AND b.owner_id = h.owner_id
-      AND b.kind = h.kind
-      AND b.instance_id = h.instance_id
-      AND b.revision_id = h.revision_id
-     WHERE h.scope_kind = 'server'
-       AND h.owner_id = 'server'
-       AND h.kind = 'provider'
-       AND h.instance_id = ?`,
-    providerId
-  );
-  if (!row) return null;
-  if (row.removed === null) {
-    refuse('recovery_required', 'provider-config-body-missing');
+
+  const sql: ConfigSqlHandle = {
+    get: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+      tx.get<T>(query, ...params),
+    all: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+      tx.all<T>(query, ...params),
+    run: () => {
+      refuse('invalid_request', 'provider-config-readonly-tx', 'execute');
+    },
+  };
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider' as const,
+    instanceId: providerId,
+  };
+
+  let head: ReturnType<
+    typeof readConfigHeadInTx<import('@openkit/config-schema').ProviderConfigV2>
+  >;
+  try {
+    head = readConfigHeadInTx(sql, providerKindDescriptor, key);
+  } catch (cause) {
+    refuse('recovery_required', 'provider-config-body-invalid', 'execute', cause);
   }
-  if (row.removed === 1) return null;
-  if (row.credential_source_kind === null) {
-    refuse('recovery_required', 'provider-config-body-missing');
+  if (!head || head.removed) return null;
+  if (!head.document || head.document.id !== providerId) {
+    refuse('recovery_required', 'provider-config-body-invalid');
   }
+  const cs = head.document.credentialSource;
   return {
-    revisionId: row.revision_id,
-    credentialSourceKind: row.credential_source_kind,
-    secretRef: row.credential_source_kind === 'vault-key' ? row.secret_ref : null,
+    revisionId: head.revisionId,
+    credentialSourceKind: cs.kind,
+    secretRef: cs.kind === 'vault-key' ? cs.secretRef : null,
   };
 }
 
@@ -8140,7 +8139,7 @@ function assertServerProviderKeyBindingInTx(
   if (!head) {
     refuse('not_found', 'provider-key-profile-removed');
   }
-  if (head.secretRef !== guard.expectedSecretRef) {
+  if (head.revisionId !== guard.expectedRevisionId || head.secretRef !== guard.expectedSecretRef) {
     refuse('vault_reference_conflict', 'provider-key-profile-changed');
   }
 }
