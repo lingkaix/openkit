@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -283,7 +284,7 @@ async function pin(threadId: string, itemId: string) {
   };
 }
 
-it('A-POL-52/A-KNW-20: a wider child gets neither a restricted Goal input nor a private conversation', async () => {
+it('A-POL-52/A-POL-53/A-KNW-20: refuses restricted and private pins at write and excludes private conversations, restricted Rules, and later-narrowed pins from linked Coordinator input', async () => {
   const secret = await createGoal('Survey the inlet');
   const hidden = 'Land at the east jetty.';
   const hiddenRule = 'Keep clear of nesting birds.';
@@ -308,24 +309,54 @@ it('A-POL-52/A-KNW-20: a wider child gets neither a restricted Goal input nor a 
   const linked = await link(shared);
   const open = await decide(shared, 'Mark the ferry.');
   const publicInput = await pin(shared.threadId, open.id);
-  const upstreamInputs = [publicInput, limited, privateInput];
+
+  // Refused at write when linking restricted or private inputs onto an open Goal.
+  for (const narrower of [
+    [publicInput, limited, privateInput],
+    [publicInput, limited],
+    [publicInput, privateInput],
+  ]) {
+    expect(
+      await call('goal.card.create', {
+        ...shared,
+        description: 'Draw the chart',
+        disposition: 'selected',
+        upstreamInputs: narrower,
+      })
+    ).toMatchObject({
+      status: 409,
+      body: { code: 'goal_workspace_visibility_required' },
+    });
+  }
+
+  // Open pin later narrowed projects uniformly as unavailable and never leaks to linked Coordinator input.
+  const narrowedLater = await createGoal('Draft harbour notes');
+  const laterBody = 'Draft buoy count.';
+  const laterChoice = await decide(narrowedLater, laterBody);
+  const laterPin = await pin(narrowedLater.threadId, laterChoice.id);
   ok(
     await call('goal.card.create', {
       ...shared,
       description: 'Draw the chart',
       disposition: 'selected',
-      upstreamInputs,
+      upstreamInputs: [publicInput, laterPin],
     })
   );
+  await restrictGoal(narrowedLater);
+
+  const expectedProjected = [
+    publicInput,
+    { kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE },
+  ];
   const read = async (person: Person) =>
     ok(await call('goal.read', shared, person)).cards[0].upstreamInputs;
-  expect(await read(team.owner)).toEqual(upstreamInputs);
-  expect(await read(team.member)).toEqual([publicInput]);
+  expect(await read(team.owner)).toEqual(expectedProjected);
+  expect(await read(team.member)).toEqual(expectedProjected);
   expect(ok(await call('thread.read', { threadId: linked }, team.member))).toMatchObject({
     parentThreadId: shared.threadId,
   });
   const request = await ask(linked, 'What can be put on the chart?', 'Mark the ferry.');
-  expect(recordOf(request).cards[0].upstreamInputs).toEqual([publicInput]);
+  expect(recordOf(request).cards[0].upstreamInputs).toEqual(expectedProjected);
   for (const value of [
     secret.goalId,
     secret.threadId,
@@ -335,6 +366,10 @@ it('A-POL-52/A-KNW-20: a wider child gets neither a restricted Goal input nor a 
     personal,
     privateInput.itemId,
     note,
+    narrowedLater.goalId,
+    narrowedLater.threadId,
+    laterPin.itemId,
+    laterBody,
   ]) {
     expect(request.raw.includes(value)).toBe(false);
   }

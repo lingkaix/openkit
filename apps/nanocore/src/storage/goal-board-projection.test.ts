@@ -42,7 +42,7 @@ const MEMBER_ID = 'usr_00000000-0000-7000-8000-000000000302';
 const ADMIN_ID = 'usr_00000000-0000-7000-8000-000000000303';
 const WORKER_AGENT_ID = 'agent_codex_host';
 
-describe('Point 34: Uniform Goal board, Workspace-wide write boundary, and unavailable attachments', () => {
+describe('Uniform Goal board, Workspace-wide write boundary, and unavailable attachments', () => {
   let fixture: StorageFixture;
 
   beforeEach(() => {
@@ -329,7 +329,7 @@ describe('Point 34: Uniform Goal board, Workspace-wide write boundary, and unava
     );
     expect(JSON.stringify(restrictedOwnerView)).not.toContain(taskA1.threadId);
 
-    // Continuing the now-restricted Task is refused at write with the Point 34 reason.
+    // Continuing the now-restricted Task is refused at write with the Workspace visibility reason.
     await expect(dispatch(cardA, taskA1.threadId, ownerAfterRestriction)).rejects.toMatchObject({
       code: 'goal_workspace_visibility_required',
     });

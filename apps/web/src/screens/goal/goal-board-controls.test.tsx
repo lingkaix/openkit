@@ -1,7 +1,11 @@
 import { ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
-import type { GoalCard, GoalView } from '@openkit/protocol/retained';
+import {
+  GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE,
+  type GoalCard,
+  type GoalView,
+} from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -763,9 +767,15 @@ describe('Goal Web — Coordinator permission (#6)', () => {
   });
 });
 
-describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', () => {
-  it('distinguishes splits by exact replacementCardIds, group (wave), and changed inputs, and disables Approve when details are incomplete', async () => {
+describe('Goal Web — Full approval disclosure and unavailable attachments', () => {
+  it('distinguishes splits by exact replacementCardIds, group (wave), and changed inputs, renders unavailable attachments uniformly, and disables Approve when details are incomplete', async () => {
     const view = baseView({
+      cards: [
+        cardFixture('c_map', 'Draft trail map sheet', {
+          upstreamInputs: [{ kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE }],
+        }),
+        cardFixture('c_index', 'Proofread the index'),
+      ],
       requests: [
         {
           requestId: 'req_split',
@@ -811,7 +821,7 @@ describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', 
           },
         },
         {
-          requestId: 'req_withheld',
+          requestId: 'req_incomplete',
           turnId: TURN_1,
           operation: 'goal.change.propose',
           state: 'pending',
@@ -822,34 +832,50 @@ describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', 
           disposition: null,
           exactIntent: {},
         },
+        {
+          requestId: 'req_unavailable_input',
+          turnId: TURN_1,
+          operation: 'goal.change.propose',
+          state: 'pending',
+          resolution: null,
+          reason: null,
+          decidingActorId: null,
+          claim: 'unclaimed',
+          disposition: null,
+          exactIntent: {
+            operation: 'goal.change.propose',
+            goalId: 'g1',
+            intentRevision: 0,
+            summary: 'Attach later-withdrawn note',
+            operations: [
+              {
+                op: 'card.edit',
+                cardId: 'c_map',
+                expectedRevision: 1,
+                upstreamInputs: [
+                  { kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE },
+                ],
+              },
+            ],
+            affectedCardRevisions: [{ cardId: 'c_map', revision: 1 }],
+            proposalDigest: DIGEST_B,
+          },
+        },
       ],
     });
-    (view as GoalView & { detailsWithheld?: boolean }).detailsWithheld = true;
-    (view.cards[0] as GoalCard & { detailsWithheld?: boolean }).detailsWithheld = true;
     view.board!.cardStates.c_map = {
       status: 'blocked',
-      blockedReasons: ['waiting_restricted'],
+      blockedReasons: ['attachment_unavailable'],
       returnCount: 0,
       upstreamChanged: false,
     };
 
     const { container } = mountGoal(view);
-    expect(
-      await screen.findAllByText(
-        'Some details are not shown because you do not have access to them.'
-      )
-    ).toHaveLength(2);
+    await screen.findByText('Split trail map into north and south sheets');
     const mapCardItem = container.querySelector('#goal-card-c_map') as HTMLElement;
-    expect(
-      within(mapCardItem).getByText(
-        'Some details are not shown because you do not have access to them.'
-      )
-    ).toBeVisible();
-    expect(
-      within(mapCardItem).getByText('Waiting for something that is not shown to you.')
-    ).toBeVisible();
-    expect(mapCardItem.textContent).not.toContain('waiting_restricted');
-    expect(within(mapCardItem).queryByText(/^Blocked:/)).toBeNull();
+    expect(within(mapCardItem).getByText(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE)).toBeVisible();
+    expect(mapCardItem.textContent).not.toContain('attachment_unavailable');
+    expect(mapCardItem.textContent).not.toContain('Some details are not shown');
 
     const articles = screen.getAllByRole('article');
     const splitCard = articles[0]!;
@@ -864,12 +890,18 @@ describe('Goal Web — Full approval disclosure (#7) and detailsWithheld (#2)', 
     expect(within(splitCard).getByText(new RegExp(ARTIFACT_1))).toBeVisible();
     expect(within(splitCard).getByRole('button', { name: 'Approve' })).toBeEnabled();
 
-    const withheldCard = articles[1]!;
+    const incompleteCard = articles[1]!;
     expect(
-      within(withheldCard).getByText('Full details of this change are not available to review.')
+      within(incompleteCard).getByText('Full details of this change are not available to review.')
     ).toBeVisible();
-    expect(within(withheldCard).getByRole('button', { name: 'Approve' })).toBeDisabled();
-    expect(within(withheldCard).getByRole('button', { name: 'Reject' })).toBeEnabled();
+    expect(within(incompleteCard).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(within(incompleteCard).getByRole('button', { name: 'Reject' })).toBeEnabled();
+
+    const unavailableProposalCard = articles[2]!;
+    expect(
+      within(unavailableProposalCard).getByText(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE)
+    ).toBeVisible();
+    expect(within(unavailableProposalCard).getByRole('button', { name: 'Reject' })).toBeEnabled();
     expect(await axe(container)).toHaveNoViolations();
   });
 

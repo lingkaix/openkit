@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
@@ -16,6 +17,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -544,13 +546,13 @@ describe('the Knowledge Manager', () => {
     accepted(await worker.finish());
   }, 180_000);
 
-  it('A-POL-53: two private message pins leave no identities, kinds or counts in shared Goal history', async () => {
+  it('A-POL-53: refuses private message pins at write and leaves no narrowed identities or file names in shared Goal history or inputAt revisions', async () => {
     const { core, person, turnId } = await answeredQuestion();
-    const { workspaceId, member } = seed.team;
+    const { workspaceId, owner, member } = seed.team;
     const { call } = person;
-    const other = await writer(core);
-    ok(await other.send({ input: message.input }, [files[1]!]));
-    const [otherMessage] = await other.items();
+    const otherPrivate = await writer(core, 'private');
+    ok(await otherPrivate.send({ input: message.input }, [files[1]!]));
+    const [otherPrivateMsg] = await otherPrivate.items();
     const pin = async (threadId: string, id: string) => {
       const item = (await person.items(threadId)).find(
         (entry: { type: string; turnId: string }) =>
@@ -565,12 +567,54 @@ describe('the Knowledge Manager', () => {
         digest: `sha256:${sha256CanonicalJson(item)}`,
       };
     };
-    const pins = [
+    const privatePins = [
       await pin(person.threadId, turnId),
-      await pin(other.threadId, otherMessage.turnId),
+      await pin(otherPrivate.threadId, otherPrivateMsg.turnId),
     ];
     const { goal } = ok(await call('goal.create', { intent: 'Check the bird index' }));
     const address = { threadId: goal.threadId, goalId: goal.goalId };
+
+    // Private message pins are refused at write without mutating the board.
+    expect(
+      await call('goal.card.create', {
+        ...address,
+        description: 'Read private notes',
+        disposition: 'backlog',
+        upstreamInputs: privatePins,
+      })
+    ).toMatchObject({
+      status: 409,
+      body: { code: 'goal_workspace_visibility_required' },
+    });
+    expect(ok(await call('goal.read', address)).cards).toEqual([]);
+
+    // Open Workspace threads with files are admitted while open, edited through approval, then narrowed.
+    const openOne = await writer(core, 'workspace');
+    const openTwo = await writer(core, 'workspace');
+    const prevAnswer = provider.answer;
+    provider.answer = (request) => ({
+      toolCalls: [
+        lastToolResult(request) === undefined
+          ? { name: 'knowledge_retrieval', arguments: { query: 'heron' } }
+          : {
+              name: 'knowledge_result',
+              arguments: { answer: 'No page.', citationIds: [], uncertainty: 'All of it.' },
+            },
+      ],
+    });
+    try {
+      ok(await openOne.send(message, [files[0]!]));
+      ok(await openTwo.send(message, [files[1]!]));
+    } finally {
+      provider.answer = prevAnswer;
+    }
+    const [openOneMsg] = await openOne.items();
+    const [openTwoMsg] = await openTwo.items();
+    const pins = [
+      await pin(openOne.threadId, openOneMsg.turnId),
+      await pin(openTwo.threadId, openTwoMsg.turnId),
+    ];
+
     const {
       cards: [card],
     } = ok(
@@ -601,13 +645,6 @@ describe('the Knowledge Manager', () => {
     ]);
     const shared = async (name: string, input: object) =>
       ok(await core.call(name, { workspaceId, ...input }, member.session));
-    const view = await shared('goal.read', address);
-    expect(view.cards).toMatchObject([{ cardId: card.cardId, upstreamInputs: [] }]);
-    expect(view.requests).toMatchObject([
-      { requestId: proposal.requests[0].requestId, exactIntent: {} },
-    ]);
-    expect(card.revision).toBe(0);
-    expect(view).not.toHaveProperty('inputsAtRevision');
     const request = proposal.requests[0];
     ok(
       await call('approval.respond', {
@@ -617,23 +654,34 @@ describe('the Knowledge Manager', () => {
         decision: 'granted',
       })
     );
-    const current = ok(await call('goal.read', address));
-    expect(current.cards).toMatchObject([
-      { cardId: card.cardId, revision: 1, upstreamInputs: pins.slice(1) },
+    expect(card.revision).toBe(0);
+
+    // Narrow both source threads after acceptance; every member now sees the exact same unavailable state.
+    await restrictThread(core, workspaceId, owner, { target: openOne.threadId, readers: [owner] });
+    await restrictThread(core, workspaceId, owner, { target: openTwo.threadId, readers: [owner] });
+
+    const unavailable = { kind: 'unavailable', message: GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE };
+    const ownerView = ok(await call('goal.read', address));
+    const memberView = await shared('goal.read', address);
+    expect(memberView).toEqual(ownerView);
+    expect(ownerView.cards).toMatchObject([
+      { cardId: card.cardId, revision: 1, upstreamInputs: [unavailable] },
     ]);
-    expect(current).not.toHaveProperty('inputsAtRevision');
-    expect(current.cards[0]).not.toHaveProperty('inputRevisions');
+    expect(ownerView).not.toHaveProperty('inputsAtRevision');
+    expect(ownerView.cards[0]).not.toHaveProperty('inputRevisions');
+
     const restricted = [];
-    for (const [revision, upstreamInputs] of [pins, pins.slice(1)].entries()) {
+    for (const [revision, expectedCount] of [2, 1].entries()) {
       const inputAt = { cardId: card.cardId, revision };
       const query = { ...address, inputAt };
       const own = ok(await call('goal.read', query));
-      expect(own.inputsAtRevision).toEqual({ ...inputAt, upstreamInputs });
-      expect(own.cards).toEqual(current.cards);
       const hidden = await shared('goal.read', query);
-      expect(hidden.inputsAtRevision).toEqual({ ...inputAt, upstreamInputs: [] });
+      const expectedInputs = Array.from({ length: expectedCount }, () => unavailable);
+      expect(own.inputsAtRevision).toEqual({ ...inputAt, upstreamInputs: expectedInputs });
+      expect(hidden.inputsAtRevision).toEqual({ ...inputAt, upstreamInputs: expectedInputs });
+      expect(own.cards).toEqual(ownerView.cards);
       expect(hidden.cards[0]).not.toHaveProperty('inputRevisions');
-      restricted.push(hidden);
+      restricted.push(own, hidden);
     }
     const missing = { ...address, inputAt: { cardId: card.cardId, revision: 2 } };
     expect(await call('goal.read', missing)).toMatchObject({
@@ -650,8 +698,8 @@ describe('the Knowledge Manager', () => {
       expect.objectContaining({ op: 'card.edit', cardId: card.cardId, expectedRevision: 0 })
     );
     for (const audit of audits) expect(audit).not.toHaveProperty('upstreamInputs');
-    const exposed = JSON.stringify([view, ...restricted, items]);
-    for (const source of pins) {
+    const exposed = JSON.stringify([ownerView, memberView, ...restricted, items]);
+    for (const source of [...privatePins, ...pins]) {
       for (const value of [source.itemId, source.threadId, source.turnId, source.digest])
         expect(exposed).not.toContain(value);
     }

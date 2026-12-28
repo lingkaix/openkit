@@ -23,7 +23,9 @@ it('A-POL-53: goal.create publishes one handoff on the origin without copying it
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
   const call = (op: string, body: object, requestId = randomUUID()) =>
     core.call(op, { workspaceId, ...body }, owner.session, requestId);
-  const origin = ok(await call('thread.create', { name: 'Source conversation' }));
+  const origin = ok(
+    await call('thread.create', { name: 'Source conversation', visibility: 'workspace' })
+  );
   const requestId = randomUUID();
   const input = { originThreadId: origin.id, intent: 'Build an itinerary' };
   const created = ok(await call('goal.create', input, requestId));
@@ -321,8 +323,9 @@ it('A-PRT-54: a member can suggest work and leave a note but cannot select, appl
   );
   expect(recorded(await read())).toEqual(recorded(before));
   const submitted = ok(await suggest('goal.change.propose', { ...batch, applyDirectly: false }));
-  expect(submitted.requests).toMatchObject([{ state: 'pending' }]);
-  expect(submitted.requests[0].exactIntent).toEqual({});
+  expect(submitted.requests).toMatchObject([
+    { state: 'pending', exactIntent: { operations: batch.operations } },
+  ]);
   const pending = await read();
   expect(pending.cards).toEqual(before.cards);
   expect(pending.requests).toMatchObject([
@@ -419,13 +422,13 @@ it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what th
     })
   ).cards[0];
   const before = await read();
-  for (const invalid of [
-    named({ kind: 'goal', id: other.goalId, owner }),
-    named({ kind: 'thread', id: theirs.id, owner }),
-    { ...delegation, rootCardId: foreign.cardId },
-    { ...delegation, rootCardId: 'gc_missing' },
-    { ...delegation, notAfter: '2020-01-01T00:00:00Z' },
-  ]) {
+  for (const [invalid, expectedCode] of [
+    [named({ kind: 'goal', id: other.goalId, owner }), 'goal_domain_invalid'],
+    [named({ kind: 'thread', id: theirs.id, owner }), 'goal_workspace_visibility_required'],
+    [{ ...delegation, rootCardId: foreign.cardId }, 'goal_domain_invalid'],
+    [{ ...delegation, rootCardId: 'gc_missing' }, 'goal_domain_invalid'],
+    [{ ...delegation, notAfter: '2020-01-01T00:00:00Z' }, 'goal_domain_invalid'],
+  ] as const) {
     expect(
       (
         await call('goal.intent.revise', {
@@ -435,7 +438,7 @@ it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what th
           delegation: invalid,
         })
       ).body.code
-    ).toBe('goal_domain_invalid');
+    ).toBe(expectedCode);
     expect(recorded(await read())).toEqual(recorded(before));
   }
 });

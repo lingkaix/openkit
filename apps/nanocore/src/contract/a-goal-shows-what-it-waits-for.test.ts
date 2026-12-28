@@ -118,7 +118,7 @@ describe('a Goal whose Worker lacks a permission', () => {
     });
   }, 240_000);
 
-  it('says on the Thread of the Goal what its Task waits for, but not to a person who may not see that Task', async () => {
+  it('says on the Thread of the Goal what its open Task waits for, and stops showing a later-narrowed Task uniformly on the Goal while keeping the restricted Task readable only to its named reader', async () => {
     const { goal, worker, requestId } = await goalThatWaits();
     const { threadId: task } = worker.lineage;
     const { owner, administrator } = seed.team;
@@ -141,7 +141,16 @@ describe('a Goal whose Worker lacks a permission', () => {
     expect(await waitsFor(administrator)).toEqual(shown);
 
     await restrictThread(goal.core(), goal.workspaceId, owner, { target: task, readers: [owner] });
+    // On the Goal dashboard, a later-narrowed Task disappears uniformly for every member.
     expect(await waitsFor(administrator)).toEqual({ approvals: 0, rows: [], more: false });
-    expect(await waitsFor(owner)).toEqual(shown);
+    expect(await waitsFor(owner)).toEqual({ approvals: 0, rows: [], more: false });
+    // On the restricted Task's own dashboard, the named reader still sees its approval while unnamed readers get 404.
+    const ownTaskDashboard = ok(await goal.as(owner)('thread.dashboard', { threadId: task }));
+    expect(
+      ownTaskDashboard.pendingRequests.some(
+        (entry: { requestId: string }) => entry.requestId === requestId
+      )
+    ).toBe(true);
+    expect((await goal.as(administrator)('thread.dashboard', { threadId: task })).status).toBe(404);
   }, 240_000);
 });

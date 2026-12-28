@@ -105,7 +105,7 @@ async function createOpenGoal(intent: string) {
   return { threadId: view.goal.threadId as string, goalId: view.goal.goalId as string, view };
 }
 
-it('Point 34: refuses narrower links at write, serves one uniform board, and handles later-unavailable Knowledge attachments across goal.read, dashboard, attention, and approval.respond', async () => {
+it('refuses narrower links at write, serves one uniform board, and handles later-unavailable Knowledge attachments across goal.read, dashboard, attention, and approval.respond', async () => {
   const notebook = openNotebook(() => core, team.workspaceId, team.owner);
   ok(await notebook.create('open-guide', knowledgePage('Open guide', 'Shared Workspace guide.')));
   ok(
