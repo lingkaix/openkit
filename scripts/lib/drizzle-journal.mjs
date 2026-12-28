@@ -11,6 +11,27 @@ export const DRIZZLE_ROOT = 'apps/nanocore/drizzle';
 
 const JOURNAL_SUFFIX = '/meta/_journal.json';
 
+/** Check the relative folder spelling only. The two Git trees decide membership exactly. */
+export function isValidJournalScope(scope) {
+  if (
+    typeof scope !== 'string' ||
+    scope.length === 0 ||
+    scope.startsWith('.') ||
+    scope.includes('//')
+  )
+    return false;
+  return scope
+    .split('/')
+    .every(
+      (part) =>
+        part.length > 0 &&
+        part !== '.' &&
+        part !== '..' &&
+        part === part.trim() &&
+        !/[\\:\p{Cc}]/u.test(part)
+    );
+}
+
 /**
  * Extracts the journal scopes from repository-relative posix paths: a scope is the
  * relative path of a directory that holds `meta/_journal.json` under the drizzle root,
