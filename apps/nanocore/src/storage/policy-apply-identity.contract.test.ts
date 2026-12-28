@@ -32,7 +32,7 @@ let provider: ModelProvider;
 let workspaceId: string;
 let policy: Record<string, unknown>;
 let file: Record<string, unknown>;
-const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server' });
+const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server', identified: true });
 
 beforeAll(async () => {
   team = await seedTeam();

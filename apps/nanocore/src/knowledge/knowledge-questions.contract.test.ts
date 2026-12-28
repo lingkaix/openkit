@@ -301,35 +301,12 @@ it('Knowledge Manager: a question that a crash cut off ends, and its model is no
 
 it('Knowledge Manager: a question that takes too long fails with its own reason', async () => {
   await core.stop();
-  core = await start();
-  const gatewayKey = {
-    scopeKind: 'server' as const,
-    ownerId: 'server',
-    kind: 'gateway',
-    instanceId: 'default',
-  };
-  const gateway = await readStandingConfig(core, team.administrator.session, gatewayKey);
-  const profile = {
-    id: 'quick',
-    roleId: 'knowledge-manager',
-    preferredLogicalModelId: gateway.document?.defaultLogicalModelId ?? 'core',
-    limits: { maxModelTurns: 8, maxToolCalls: 24, deadlineMs: 2_000 },
-  };
-  const rolesKey = {
-    scopeKind: 'server' as const,
-    ownerId: 'server',
-    kind: 'internal-roles',
-    instanceId: 'default',
-  };
-  const roles = await readStandingConfig(core, team.administrator.session, rolesKey);
-  await applyStandingConfig(
-    core,
-    team.administrator.session,
-    rolesKey,
-    { schemaVersion: 1, profiles: [profile] },
-    roles,
-    'Set a short Knowledge Manager deadline for this case.'
-  );
+  core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    identified: true,
+    shorterWaits: { overMs: 240_000, by: 30 },
+  });
   provider.answer = () => ({ text: 'Thinking', hold: true });
   const failed = await call('knowledge.ask', { question: 'When does the ferry leave?' });
   expect(failed).toMatchObject({ status: 422, body: { code: 'knowledge_query_failed' } });
@@ -338,6 +315,8 @@ it('Knowledge Manager: a question that takes too long fails with its own reason'
     status: 'failed',
     error: { code: 'knowledge_manager_timeout' },
   });
+  await core.stop();
+  core = await start();
 });
 
 it.each([30_720, 40_960, undefined])(
