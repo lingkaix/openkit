@@ -172,7 +172,10 @@ type Introduce = z.output<typeof IntroduceInput>;
 export type ConfigurationOutcomeInput = z.input<typeof ConfigurationOutcomeInput>;
 type ConfigurationOutcome = z.output<typeof ConfigurationOutcomeInput>;
 /** A command of a person, and the Thread that shows what it did. */
-type Presentation = Commit | Introduce | ConfigurationOutcome;
+type Presentation = Pick<
+  ConfigurationOutcome,
+  'workspaceId' | 'caller' | 'actor' | 'threadId' | 'contentRoot' | 'requestId'
+>;
 
 /** Refuses with a code that a person can act on, and a check that tells an operator where. */
 export function refuseArtifact(
@@ -325,9 +328,13 @@ export function configurationOutcomeArtifactId(input: {
   return deriveEntityId('ar', [actor, workspaceId, CONFIGURATION_OUTCOME, requestId]);
 }
 
-function commandTurnId(
-  command: 'artifact.version-commit' | 'artifact.introduce' | typeof CONFIGURATION_OUTCOME,
-  input: Presentation
+export function commandTurnId(
+  command:
+    | 'artifact.version-commit'
+    | 'artifact.introduce'
+    | 'administration.configuration.propose'
+    | typeof CONFIGURATION_OUTCOME,
+  input: Pick<Presentation, 'actor' | 'workspaceId' | 'threadId' | 'requestId'>
 ): string {
   return deriveEntityId('tu', [
     input.actor,
@@ -379,7 +386,7 @@ export function artifactReference(
 }
 
 /** Ends one completed Turn that presents an Artifact version in a Thread that has no other work. */
-function presentInThread(
+export function presentInThread(
   ctx: StorageWriteContext,
   input: Presentation,
   turnId: string,
@@ -421,14 +428,14 @@ function presentInThread(
   endTurn(writer, turnId, { outcome: 'completed', completedAt: ctx.now, items: [reference] });
 }
 
-function presentingEffects(turnId: string, artifactId: string): LifecycleEffect[] {
+export function presentingEffects(turnId: string, artifactId: string): LifecycleEffect[] {
   return [
     { object: 'Turn', subjectKey: { id: turnId }, endsIn: ['Completed'] },
     referenceEffect(turnId, artifactId),
   ];
 }
 
-function referenceEffect(turnId: string, artifactId: string): LifecycleEffect {
+export function referenceEffect(turnId: string, artifactId: string): LifecycleEffect {
   const id = artifactReferenceItemId(artifactId, turnId);
   return { object: 'Item', subjectKey: { id }, endsIn: ['Complete'] };
 }
@@ -458,6 +465,8 @@ export interface FirstArtifactVersion {
   readonly payloadPath?: string | undefined;
   /** What the producing request asked for, when a repeat of it has to be recognized. */
   readonly inputHash?: string | undefined;
+  /** A private History command, never supplied by a generic Artifact operation. */
+  readonly commandKey?: string;
   readonly authentication?: AuditEvent['authentication'];
   readonly agentId?: string | null | undefined;
   readonly launchId?: string | null | undefined;
@@ -498,7 +507,7 @@ export function createArtifact(
   };
   acceptArtifactVersion(artifactStore(tx, request), {
     record: { artifact, version: { actor: input.producer, ...lineage } },
-    commandKey: `artifact:${artifact.id}:1:${origin.requestId}`,
+    commandKey: input.commandKey ?? `artifact:${artifact.id}:1:${origin.requestId}`,
     inputHash:
       input.inputHash ??
       sha256CanonicalJson({ artifactId: artifact.id, contentDigest: input.contentDigest }),

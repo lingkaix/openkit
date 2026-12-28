@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { createAdministrationConfigurationTools } from '../administration/configuration-tools.js';
+import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createPolicyModule } from '../composition/policy.js';
@@ -15,10 +16,14 @@ import {
   RuntimeConfigFileServiceError,
 } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { submitConversationTurn } from '../history/conversation-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
+import { controlStoreFor } from './control-store.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
@@ -284,11 +289,39 @@ describe('Serving configuration file operations execute off Main via the shared 
     fixtures.push(fixture);
     fixture.core
       .prepare(
-        `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-         VALUES (?, 'Admin', 'admin@example.test', 1, 'human', 'active', 1766361600000, 1766361600000)`
+        `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at, personal_workspace_id)
+         VALUES (?, 'Admin', 'admin@example.test', 1, 'local', 'active', 1766361600000, 1766361600000, ?)`
       )
-      .run(adminId);
+      .run(adminId, fixture.workspaceId);
     const { dataRoot, workspaceId } = fixture;
+    fixture.workspace
+      .prepare(`UPDATE control_workspaces SET record_json='{"kind":"personal"}' WHERE id=?`)
+      .run(workspaceId);
+    controlStoreFor(fixture.core).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+    );
+    controlStoreFor(fixture.workspace).write((tx) =>
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
+    );
+    const history = workspaceHistory(dataRoot, workspaceId, {
+      kind: 'user',
+      userId: adminId,
+      isDeploymentAdministrator: true,
+    });
+    const { turn } = await submitConversationTurn(history, {
+      actor: { kind: 'user', id: adminId },
+      authentication: { credentialKind: 'local', credentialId: null },
+      userId: adminId,
+      entryPath: 'administration',
+      threadId: null,
+      name: 'Administration',
+      agentId: ADMINISTRATION_AGENT_ID,
+      text: 'Review Policy',
+      logicalModelId: null,
+      targetRef: 'internal-role:administration',
+      requestId: randomUUID(),
+      captureCoverage: { scope: 'server', value: 'on' },
+    });
     mkdirSync(join(dataRoot, 'config', 'providers'), { recursive: true });
     mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
     mkdirSync(join(dataRoot, 'workspaces', workspaceId, 'config'), { recursive: true });
@@ -358,6 +391,12 @@ describe('Serving configuration file operations execute off Main via the shared 
     // 1. Administration configuration read and propose Tools execute strictly via asyncView off Main.
     const [readTool, , proposeTool] = createAdministrationConfigurationTools({
       dataRoot,
+      history,
+      threadId: turn.threadId,
+      turnId: turn.id,
+      assertCurrent: async () => {
+        requireAdministratorOperation({ dataRoot }, actor, 'turn.run');
+      },
       actor,
       mode: 'local',
       snapshot: manager.current(),
