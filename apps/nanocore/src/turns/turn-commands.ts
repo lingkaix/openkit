@@ -9,10 +9,14 @@ import {
   type StartTurnInput,
   turnCommandOperations,
 } from '../history/turn-command-operations.js';
-import { historyTarget, type WorkspaceHistoryScope } from '../history/work-history.js';
+import {
+  historyTarget,
+  listTurnItems,
+  type WorkspaceHistoryScope,
+} from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { submissionIdOf, withSubmissionMark } from '../runtime/submission-mark.js';
-import { outcomesDigest } from '../runtime/worker-outcomes.js';
+import { type DeliveredOutcomes, outcomesDigest } from '../runtime/worker-outcomes.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { formatQueuedAgentDeliveriesBlock } from './agent-delivery.js';
@@ -68,6 +72,52 @@ export interface WorkerInput {
   readonly queuedDeliveryOccurrenceIds?: readonly string[];
 }
 
+/** The scheduler binds the request, including earlier outcomes. Queued deliveries travel separately. */
+function workerRequest(
+  { id: turnId, items, fileInputs }: Pick<Turn, 'id' | 'items' | 'fileInputs'>,
+  outcomes: DeliveredOutcomes | null
+) {
+  const message = items.find(({ id }) => id === workerInputItemId(turnId));
+  const parts = [
+    message?.type === 'user-message' ? message.text.trim() && message.text : undefined,
+    message?.type === 'user-message' && !message.text.trim() && withoutWords(items, fileInputs),
+    outcomes &&
+      `What became of your earlier requests in this Thread, as JSON:\n${JSON.stringify(outcomes.outcomes)}`,
+  ];
+  const itemId = message?.id ?? outcomes?.requestItemId;
+  return itemId
+    ? {
+        itemId,
+        text: parts.filter(Boolean).join('\n\n'),
+      }
+    : null;
+}
+
+async function readOutcomes(
+  scope: WorkspaceHistoryScope,
+  target: StorageDbTarget<'workspace'>,
+  threadId: string,
+  turnId: string
+) {
+  return getCoreStorageClient(scope.dataRoot).read(
+    target,
+    turnCommandOperations.ops.outcomes,
+    { owner: scope.owner, caller: scope.caller, threadId, turnId },
+    { signal: scope.signal }
+  );
+}
+
+/** Only the identity of the committed request leaves History before launch permission is known. */
+export async function readWorkerInputIdentity(scope: WorkspaceHistoryScope, turn: TurnMetadata) {
+  const target = (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>;
+  const [items, outcomes] = await Promise.all([
+    listTurnItems(scope, turn.id),
+    readOutcomes(scope, target, turn.threadId, turn.id),
+  ]);
+  const request = workerRequest({ ...turn, items }, outcomes);
+  return request && { inputId: request.itemId, digest: sha256Hex(request.text) };
+}
+
 /**
  * Reads the input of a Worker Turn: the message of the person, what became of the requests that
  * the Worker made earlier, and any queued agent deliveries (kept outside the person's section).
@@ -81,12 +131,7 @@ export async function readWorkerInput(
   const target = (await historyTarget(scope, 'read')) as StorageDbTarget<'workspace'>;
   const client = getCoreStorageClient(scope.dataRoot);
   const [outcomes, rawQueued] = await Promise.all([
-    client.read(
-      target,
-      turnCommandOperations.ops.outcomes,
-      { owner: outcomesScope.owner, caller: outcomesScope.caller, threadId, turnId },
-      { signal: outcomesScope.signal }
-    ),
+    readOutcomes(outcomesScope, target, threadId, turnId),
     client.read(
       target,
       agentDeliveryOperations.ops.listQueued,
@@ -116,18 +161,10 @@ export async function readWorkerInput(
     }))
   );
   const queuedDeliveryOccurrenceIds = queued.map((entry) => entry.occurrenceId);
-  const message = items.find(({ id }) => id === workerInputItemId(turnId));
-  const parts = [
-    message?.type === 'user-message' ? message.text.trim() && message.text : undefined,
-    message?.type === 'user-message' && !message.text.trim() && withoutWords(items, fileInputs),
-    outcomes &&
-      `What became of your earlier requests in this Thread, as JSON:\n${JSON.stringify(outcomes.outcomes)}`,
-  ];
-  const itemId = message?.id ?? outcomes?.requestItemId;
-  return itemId
+  const request = workerRequest({ id: turnId, items, fileInputs }, outcomes);
+  return request
     ? {
-        itemId,
-        text: parts.filter(Boolean).join('\n\n'),
+        ...request,
         outcomesDigest: outcomes && outcomesDigest(outcomes.outcomes),
         ...(queuedDeliveriesBlock ? { queuedDeliveriesBlock, queuedDeliveryOccurrenceIds } : {}),
       }

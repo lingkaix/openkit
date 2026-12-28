@@ -72,6 +72,7 @@ import {
   selectPlacementTarget,
 } from '../hosts/target-placement.js';
 import { OperationError } from '../operation-error.js';
+import { isPolicyAdmissionUnavailable } from '../policy/admitted-document.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -92,7 +93,12 @@ import {
   startTurnQueueWaitTelemetry,
   withLifecycleStageTelemetry,
 } from '../telemetry.js';
-import { readWorkerInput, submittedInput, type WorkerInput } from '../turns/turn-commands.js';
+import {
+  readWorkerInput,
+  readWorkerInputIdentity,
+  submittedInput,
+  type WorkerInput,
+} from '../turns/turn-commands.js';
 import type { SteerResult } from '../turns/turn-steer-operations.js';
 import type { WorkerHolderPlace } from '../vault/program-place.js';
 import { VaultChangeUnknownError } from '../vault/vault-backend.js';
@@ -143,7 +149,11 @@ import {
   type WorkerTurnClaim,
   type WorkerTurnClaimResult,
 } from './execution-turn-storage-ops.js';
-import { checkLaunchPermission, type LaunchRefusal } from './launch-permission.js';
+import {
+  checkLaunchPermission,
+  type LaunchPermission,
+  type LaunchRefusal,
+} from './launch-permission.js';
 import { createReportedTurns } from './reported-turns.js';
 import {
   computeSandboxCompatibilityKeyV2,
@@ -160,6 +170,7 @@ import {
 import {
   findSchedulerAdmissionForOccurrenceOffMain,
   findSchedulerAdmissionForStartOffMain,
+  findSchedulerAdmissionForTurnOffMain,
   WAITING_TURN_LIMIT,
 } from './scheduler-storage-ops.js';
 import type { ReadToolGrant } from './team-tools.js';
@@ -424,16 +435,28 @@ function stopProofOf(
   return result.proofKind === 'never_started' ? { kind: 'never-admitted' } : null;
 }
 
-interface QueuedWorkerJob {
+interface ReadyWorkerInput {
+  readonly workerInput: WorkerInput;
+  readonly storedTurn: Turn;
+}
+
+type WorkerJob = {
   readonly turn: AdmittedTurn;
   readonly start: TurnStart;
-  readonly workerInput: WorkerInput;
   readonly claim: WorkerTurnClaim;
-  readonly storedTurn: Turn;
-  readonly queuedAt: string;
   readonly automationQueueEntryId?: string | undefined;
+} & (
+  | ReadyWorkerInput
+  | {
+      readonly storedTurn: Omit<Turn, 'items'>;
+      readonly inputRef: { readonly inputId: string; readonly digest: string };
+    }
+);
+
+type QueuedWorkerJob = WorkerJob & {
+  readonly queuedAt: string;
   readonly queueWait: QueueWaitTelemetryHandle;
-}
+};
 
 interface ActiveWorkerRun {
   readonly turn: AdmittedTurn;
@@ -968,10 +991,7 @@ export function createWorkerTurnRunner(deps: {
     return reason ? { reason, since: queued.queuedAt } : null;
   }
 
-  function enqueueJob(
-    job: Omit<QueuedWorkerJob, 'queueWait' | 'queuedAt'>,
-    initialQueuedAt?: string
-  ): void {
+  function enqueueJob(job: WorkerJob, initialQueuedAt?: string): void {
     const existing = waitStartedAt.get(job.turn.turnId);
     const parsedInitial =
       initialQueuedAt && Number.isFinite(Date.parse(initialQueuedAt))
@@ -3585,7 +3605,7 @@ export function createWorkerTurnRunner(deps: {
     job: QueuedWorkerJob,
     offline: boolean
   ): Promise<'waiting' | undefined> {
-    const { turn, start, workerInput, claim, storedTurn } = job;
+    const { turn, start, claim } = job;
     const { workspaceId, threadId, turnId } = turn;
     let { attemptId, launchId, packageSnapshotId } = claim;
     async function whileYieldingPlacement<T>(
@@ -3614,8 +3634,6 @@ export function createWorkerTurnRunner(deps: {
       placement: placementController,
       progress,
     });
-    const inputText = workerInput.text;
-    let deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
     const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     let workerKind = 'unknown';
     /** Records for an operator how long one stage of this Turn took and how it ended. */
@@ -3683,14 +3701,61 @@ export function createWorkerTurnRunner(deps: {
       return;
     }
 
-    const readLaunchPermission = () =>
-      checkLaunchPermission(
+    // A paused or offline Turn can wait through a restart. Keep only its admission until the
+    // current reader may see the request, including any outcomes from earlier Turns.
+    let ready: ReadyWorkerInput | undefined = 'workerInput' in job ? job : undefined;
+    const readLaunchPermission = async (): Promise<LaunchPermission> => {
+      const permission = await checkLaunchPermission(
         { dataRoot, runtimeConfig, automationStore },
         {
-          ...{ turn, storedTurn, start },
+          turn,
+          storedTurn: job.storedTurn,
+          start,
           queueEntryId: job.automationQueueEntryId ?? claim.queueEntryId,
         }
       );
+      if (permission.kind !== 'allowed' || ready || !('inputRef' in job)) return permission;
+      try {
+        const reader = await readerOf(
+          { dataRoot, runtimeConfig },
+          {
+            workspaceId,
+            turn: job.storedTurn,
+            agentId: job.storedTurn.agentId ?? 'agent_codex_host',
+            launchId,
+            packageSnapshotId,
+            requestId: start.requestId,
+            authority: {
+              workspaceId,
+              triggerActor: job.storedTurn.triggerActor,
+              credentialRef: start.credential,
+              serverAdminTokenId: start.serverAdminTokenId,
+            },
+          }
+        );
+        const scope = workspaceHistory(dataRoot, workspaceId, reader.caller);
+        const storedTurn = await getTurn(scope, turnId);
+        if (storedTurn.threadId !== threadId)
+          throw new OperationError('recovery_required', 'Worker Turn changed Thread.', 409);
+        const workerInput = await readWorkerInput(scope, storedTurn);
+        if (
+          !workerInput ||
+          workerInput.itemId !== job.inputRef.inputId ||
+          sha256HexText(workerInput.text) !== job.inputRef.digest
+        ) {
+          throw new OperationError(
+            'recovery_required',
+            'Worker input no longer matches its admission.',
+            409
+          );
+        }
+        ready = { storedTurn, workerInput };
+        return permission;
+      } catch (cause) {
+        if (isPolicyAdmissionUnavailable(cause)) return { kind: 'unavailable', cause };
+        throw cause;
+      }
+    };
 
     /**
      * Checks current launch authority. Facts that cannot be read keep the Turn waiting and are
@@ -3757,7 +3822,7 @@ export function createWorkerTurnRunner(deps: {
           kind: 'close',
           attemptId,
           terminalCause: 'authority_denied',
-          ...(storedTurn.triggerActor.kind === 'automation'
+          ...(job.storedTurn.triggerActor.kind === 'automation'
             ? {}
             : { admissionStatus: 'denied' as const, denialReason: 'authority-denied' as const }),
         });
@@ -3840,6 +3905,11 @@ export function createWorkerTurnRunner(deps: {
       throw error;
     }
     if (await closeIfRefused()) return;
+    if (!ready)
+      throw new OperationError('recovery_required', 'Worker input was not verified.', 409);
+    const { storedTurn, workerInput } = ready;
+    const inputText = workerInput.text;
+    let deliveredInputText = submittedInput(workerInput, { launchId, leaseId: attemptId });
 
     // 2. Resolve Agent setup and pinned/admitted Worker image environment.
     const snapshot = runtimeConfig.current();
@@ -7720,7 +7790,7 @@ export function createWorkerTurnRunner(deps: {
 
     async begin(turn, start) {
       const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
-      const storedTurn = await getTurn(history, turn.turnId);
+      const storedTurn = await getTurnMetadata(history, turn.turnId);
       if (storedTurn.threadId !== turn.threadId) {
         throw new OperationError(
           'recovery_required',
@@ -7731,29 +7801,7 @@ export function createWorkerTurnRunner(deps: {
       if (isTurnTerminalStatus(storedTurn.status)) {
         return;
       }
-      const reader = await readerOf(
-        { dataRoot, runtimeConfig },
-        {
-          workspaceId: turn.workspaceId,
-          turn: storedTurn,
-          agentId: storedTurn.agentId ?? 'agent_codex_host',
-          launchId: start.requestId,
-          packageSnapshotId: start.requestId,
-          requestId: start.requestId,
-          authority: {
-            workspaceId: turn.workspaceId,
-            triggerActor: storedTurn.triggerActor,
-            credentialRef: start.credential,
-            serverAdminTokenId: start.serverAdminTokenId,
-          },
-        }
-      );
-      const readerHistory = workspaceHistory(dataRoot, turn.workspaceId, reader.caller);
-      const input = await readWorkerInput(
-        readerHistory,
-        storedTurn,
-        reader.isOwnOpen ? readerHistory : history
-      );
+      const input = await readWorkerInputIdentity(history, storedTurn);
       if (!input) {
         throw new OperationError('recovery_required', 'Admitted Worker Turn has no input.', 409);
       }
@@ -7772,8 +7820,8 @@ export function createWorkerTurnRunner(deps: {
             workspaceId: turn.workspaceId,
             threadId: turn.threadId,
             turnId: turn.turnId,
-            inputId: input.itemId,
-            inputDigest: sha256HexText(input.text),
+            inputId: input.inputId,
+            inputDigest: input.digest,
             triggerActor: storedTurn.triggerActor,
             requestedAgentId: storedTurn.agentId ?? 'agent_codex_host',
             profileRef: storedTurn.agentProfileId ?? null,
@@ -7815,7 +7863,7 @@ export function createWorkerTurnRunner(deps: {
           enqueueJob({
             turn,
             start,
-            workerInput: input,
+            inputRef: input,
             claim,
             storedTurn,
           });
@@ -7828,7 +7876,7 @@ export function createWorkerTurnRunner(deps: {
       enqueueJob({
         turn,
         start,
-        workerInput: input,
+        inputRef: input,
         claim,
         storedTurn,
       });
@@ -8294,40 +8342,28 @@ export function createWorkerTurnRunner(deps: {
                   );
                 }
                 const history = workspaceHistory(dataRoot, row.workspaceId, CORE_CALLER);
-                const storedTurn = await getTurn(history, row.turnId);
+                const storedTurn = await getTurnMetadata(history, row.turnId);
                 const parsedCredential = attempt.credentialRefJson
                   ? (JSON.parse(attempt.credentialRefJson) as TurnStart['credential'])
                   : null;
                 const parsedStorageChoice = attempt.workerStorageChoiceJson
                   ? (JSON.parse(attempt.workerStorageChoiceJson) as TurnStart['storageChoice'])
                   : null;
-                const reader = await readerOf(
-                  { dataRoot, runtimeConfig },
-                  {
-                    workspaceId: row.workspaceId,
-                    turn: storedTurn,
-                    agentId: storedTurn.agentId ?? 'agent_codex_host',
-                    launchId: attempt.launchId,
-                    packageSnapshotId: attempt.inputRef,
-                    requestId: attempt.requestId,
-                    authority: {
-                      workspaceId: row.workspaceId,
-                      triggerActor: storedTurn.triggerActor,
-                      credentialRef: parsedCredential,
-                      serverAdminTokenId: attempt.serverAdminTokenId,
-                    },
-                  }
-                );
-                const readerHistory = workspaceHistory(dataRoot, row.workspaceId, reader.caller);
-                const input = await readWorkerInput(
-                  readerHistory,
-                  storedTurn,
-                  reader.isOwnOpen ? readerHistory : history
-                );
-                if (!input) {
+                const admission = await findSchedulerAdmissionForTurnOffMain(dataRoot, {
+                  workspaceId: row.workspaceId,
+                  threadId: row.threadId,
+                  turnId: row.turnId,
+                });
+                if (
+                  storedTurn.threadId !== row.threadId ||
+                  !admission ||
+                  admission.queueEntryId !== attempt.queueEntryId ||
+                  admission.status !== 'admitted' ||
+                  admission.requestId !== attempt.requestId
+                ) {
                   throw new OperationError(
                     'recovery_required',
-                    'Queued Worker Turn has no input after restart.',
+                    'Queued Worker Turn does not match its admission.',
                     409
                   );
                 }
@@ -8355,7 +8391,7 @@ export function createWorkerTurnRunner(deps: {
                       credential: parsedCredential,
                       serverAdminTokenId: attempt.serverAdminTokenId,
                     },
-                    workerInput: input,
+                    inputRef: admission.inputRef,
                     claim,
                     storedTurn,
                   },
