@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   applyStandingConfig,
   type Caller,
@@ -35,6 +36,8 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 const PI_LIVE_REPORT = {
   contract: 'openkit-worker-v2',
@@ -229,6 +232,7 @@ globalThis.fetch = (input, init) => {
 let upstream: Awaited<ReturnType<typeof startImitationOfficialUpstream>>;
 let seedRoot: string;
 let seedParent: string;
+let vaultKeyFilePath: string;
 let administrator: Person;
 let workspaceId: string;
 
@@ -270,7 +274,7 @@ beforeAll(async () => {
   await firstBoot.stop();
 
   // 3. Attach Vault key in config/boot.jsonc, leaving defaults, gateway, agents, and providers untouched.
-  await placeVaultKey(seedRoot);
+  vaultKeyFilePath = await placeVaultKey(seedRoot);
 }, 180_000);
 
 afterAll(async () => {
@@ -342,9 +346,26 @@ describe('fresh server defaults (Standard 9)', () => {
       expect(model.routes).toContainEqual(
         expect.objectContaining({ providerProfileId: 'openrouter', available: true })
       );
-    const beforeDelete = await readStandingConfig(core, operator, providerKey);
+    const beforeDelete = ok(await core.call('config.read', { key: providerKey }, operator)) as {
+      readonly targetGeneration: string;
+      readonly currentRevisionId: string;
+      readonly document: Record<string, unknown>;
+      readonly providerKeyBinding?: {
+        readonly secretRef: string;
+        readonly state: 'active';
+        readonly materialVersion: number;
+      };
+    };
+    const priorSecretRef = (
+      beforeDelete.document.credentialSource as { readonly secretRef: string }
+    ).secretRef;
+    expect(beforeDelete.providerKeyBinding).toEqual({
+      secretRef: priorSecretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
     const deleteRequestId = randomUUID();
-    ok(
+    const removed = ok(
       await core.call(
         'config.apply',
         {
@@ -354,12 +375,18 @@ describe('fresh server defaults (Standard 9)', () => {
           expectedRevisionId: beforeDelete.currentRevisionId,
           text: null,
           remove: true,
+          expectedProviderKey: beforeDelete.providerKeyBinding,
           reason: 'Delete supplied OpenRouter provider to verify absence across restart',
         },
         operator,
         deleteRequestId
       )
     );
+    expect(removed.removed).toBe(true);
+    expect(removed.externalErasure).toEqual({
+      status: 'confirmed',
+      referenceId: priorSecretRef.slice('vault://'.length),
+    });
     expect((await readStandingConfig(core, operator, providerKey)).document).toBeNull();
     await core.stop();
 
@@ -374,30 +401,72 @@ describe('fresh server defaults (Standard 9)', () => {
     const disconnected = await models(restarted);
     expect(disconnected).toHaveLength(4);
     for (const model of disconnected) expect(model.routes).toEqual([]);
+    await restarted.stop();
 
+    // Recreate setup step (Decision 9022): establish a new active server provider-api-key binding
+    // through the Vault owner before recreating the deleted provider profile.
+    const recreatedReferenceId = allocateEntityId('vault');
+    const recreatedSecretRef = `vault://${recreatedReferenceId}`;
+    const initialRecreatedKey = randomUUID();
+    neverInReplies(initialRecreatedKey, 'Recreated OpenRouter initial key');
+    const masterKey = await readFile(vaultKeyFilePath);
+    const vault = createVaultUnlockState({ dataRoot });
+    try {
+      await vault.unlock({ masterKey });
+      await vault.backend().store(
+        {
+          referenceId: recreatedReferenceId,
+          metadata: { ownerScope: 'server' },
+          material: Buffer.from(initialRecreatedKey, 'utf8'),
+        },
+        async (_version, sealed) => {
+          const created = await createVaultReferenceOffMain(dataRoot, {
+            referenceId: recreatedReferenceId,
+            actor: { kind: 'user', id: admin.userId },
+            ownerScope: 'server',
+            displayName: 'Provider API key',
+            secretKind: 'provider-api-key',
+            sealed,
+          });
+          return created.reference;
+        }
+      );
+    } finally {
+      vault.lock();
+      await shutdownCoreStorageClient(dataRoot, { drain: true });
+    }
+
+    const recreatedServer = await startCore({
+      dataRoot,
+      mode: 'server',
+      identified: true,
+      env: { NODE_OPTIONS: officialProviderRedirectImport(upstream.origin) },
+    });
+    const beforeRecreate = await readStandingConfig(recreatedServer, operator, providerKey);
+    expect(beforeRecreate.document).toBeNull();
     const recreated = {
       ...beforeDelete.document,
       credentialSource: {
         kind: 'vault-key',
-        secretRef: `vault://${allocateEntityId('vault')}`,
+        secretRef: recreatedSecretRef,
       },
     };
     await applyStandingConfig(
-      restarted,
+      recreatedServer,
       operator,
       providerKey,
       recreated,
-      afterRestart,
+      beforeRecreate,
       'Recreate OpenRouter provider after restart'
     );
-    await connect(restarted);
-    const reconnected = await models(restarted);
+    await connect(recreatedServer);
+    const reconnected = await models(recreatedServer);
     expect(reconnected).toHaveLength(4);
     for (const model of reconnected)
       expect(model.routes).toContainEqual(
         expect.objectContaining({ providerProfileId: 'openrouter', available: true })
       );
-    await restarted.stop();
+    await recreatedServer.stop();
   }, 120_000);
 
   it('starts clean from an empty Data Root and runs Assistant and Administration after connecting one API-key provider with zero hand edits', async () => {
