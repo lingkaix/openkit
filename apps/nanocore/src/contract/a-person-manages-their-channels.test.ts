@@ -932,6 +932,44 @@ describe('a Workspace that refuses Channels', () => {
     }
   );
 
+  it('restores a removed member without reviving the key of the earlier stay (A-COM-40, A-POL-35)', async () => {
+    const core = await start();
+    const { owner, member, administrator, workspaceId } = team;
+    await connect(core, owner, { kind: 'workspace', id: workspaceId });
+    await dailyBackupIsMade(core, team);
+    const backupId = allocateEntityId('wsbak');
+    ok(
+      await core.call(
+        'workspace.backup-capture',
+        { workspaceId, backupId, purpose: 'backup' },
+        administrator.session
+      )
+    );
+    const { items } = ok(await core.call('workspace.list', {}, administrator.session));
+    const { registryRevision } = items.find(
+      (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+    );
+    ok(
+      await core.call(
+        'workspace.ownership-transfer',
+        {
+          workspaceId,
+          targetUserId: member.userId,
+          expectedRegistryRevision: registryRevision,
+        },
+        owner.session
+      )
+    );
+    await removeMember(core, workspaceId, member, owner);
+    expect((await list(core, member)).connections).toMatchObject([{ problem: NEEDS_KEY }]);
+    ok(await core.call('workspace.archive', { workspaceId }, member.session));
+    await restoreBackup(core, backupId, false);
+    expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).ownerUserId).toBe(
+      member.userId
+    );
+    expect((await list(core, member)).connections).toMatchObject([{ problem: NEEDS_KEY }]);
+  });
+
   it.each([false, true])(
     'refuses them also after the restore of a backup that allowed them, and keeps only a proved key holder (damaged database: %s)',
     async (isDamaged) => {
