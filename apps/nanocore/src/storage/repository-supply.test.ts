@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
@@ -12,14 +13,19 @@ import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
+import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
 import { hasUnprovedWorkspaceSourcePolicy } from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  addWorkspace,
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 const REPO_URL = 'https://github.com/openkit-example/demo-repo.git';
 const COMMIT_1 = '1'.repeat(40);
@@ -48,20 +54,44 @@ function makeContext(
   };
 }
 
-function seedSupplyConfig(
+async function seedSupplyConfig(
   fixture: StorageFixture,
   ownerId: string,
-  options?: {
-    readonly serverPolicy?: PolicyDocumentV1;
-    readonly workspacePolicy?: PolicyDocumentV1;
-  }
-): void {
+  options?: { readonly serverPolicy?: PolicyDocumentV1 }
+): Promise<void> {
   const { dataRoot, workspaceId } = fixture;
   fixture.core
     .prepare(
       `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
     )
     .run(ownerId);
+  initializeFixturePolicy(fixture);
+  if (options?.serverPolicy) {
+    // Publishing needs a current administrator credential; a second administrator keeps the Policy changeable
+    // when a statement restricts the owner.
+    const backupId = allocateEntityId('usr');
+    fixture.core
+      .prepare(
+        `INSERT INTO users (id, display_name, email, status, kind, personal_workspace_id)
+         VALUES (?, 'Backup', 'backup@example.test', 'active', 'human', ?)`
+      )
+      .run(backupId, addWorkspace(fixture, [backupId]));
+    for (const userId of [ownerId, backupId]) {
+      fixture.core
+        .prepare(
+          `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, status, issued_at, expires_at)
+           VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?)`
+        )
+        .run(
+          allocateEntityId('tok'),
+          randomUUID().replaceAll('-', '').padEnd(64, '0'),
+          userId,
+          new Date().toISOString(),
+          new Date(Date.now() + 86_400_000).toISOString()
+        );
+    }
+    await publishServerPolicy(dataRoot, ownerId, options.serverPolicy);
+  }
   mkdirSync(join(dataRoot, 'config', 'agents'), { recursive: true });
   mkdirSync(join(dataRoot, 'workspaces', workspaceId, 'config'), { recursive: true });
   writeFileSync(
@@ -69,7 +99,6 @@ function seedSupplyConfig(
     `${JSON.stringify(
       {
         schemaVersion: 1,
-        ...(options?.serverPolicy ? { policy: { mediation: options.serverPolicy } } : {}),
       },
       null,
       2
@@ -136,7 +165,6 @@ function seedSupplyConfig(
         workspace: {
           name: 'Supply Workspace',
           roots: [],
-          ...(options?.workspacePolicy ? { policy: { mediation: options.workspacePolicy } } : {}),
         },
       },
       null,
@@ -191,7 +219,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    seedSupplyConfig(fixture, ownerId);
+    await seedSupplyConfig(fixture, ownerId);
     const runtimeConfig = createRuntimeConfigManager({ dataRoot: fixture.dataRoot });
     const supply = createWorkspaceRepositoryOperations({
       dataRoot: fixture.dataRoot,
@@ -322,7 +350,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);
     fixtures.push(fixture);
-    seedSupplyConfig(fixture, ownerId);
+    await seedSupplyConfig(fixture, ownerId);
     // Close direct workspace SQLite handle so real withWorkspaceFreeze can acquire clean hold.
     fixture.workspace.close();
 
@@ -400,8 +428,12 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
 
   it('B1: shares one pure source Policy decision between attachment and Worker admission for unrelated Workspaces and future Threads', async () => {
     const ownerId = allocateEntityId('usr');
-    const unrelatedWsId = allocateEntityId('ws');
     const threadId = allocateEntityId('th');
+    // 1. An active Server Policy statement about an unrelated Workspace does NOT block attachment or Worker admission.
+    const fixtureAllowed = createStorageFixture([ownerId]);
+    fixtures.push(fixtureAllowed);
+    // The owner admits a Policy only about Workspaces that the registry knows.
+    const unrelatedWsId = addWorkspace(fixtureAllowed, [ownerId]);
 
     const unrelatedWorkspacePolicy = PolicyDocumentV1Schema.parse({
       schemaVersion: 1,
@@ -440,25 +472,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       ],
     });
 
-    // 1. Unrelated Workspace Policy statement in server.jsonc does NOT block attachment or Worker admission.
-    const fixtureAllowed = createStorageFixture([ownerId]);
-    fixtures.push(fixtureAllowed);
-    seedSupplyConfig(fixtureAllowed, ownerId, { serverPolicy: unrelatedWorkspacePolicy });
-    const admittedRevision = policyDigest(unrelatedWorkspacePolicy);
-    await recordProductPermissionDecision({
-      coreDb: { dataRoot: fixtureAllowed.dataRoot },
-      decisionId: allocateEntityId('pd'),
-      ownerScope: 'server',
-      policyEngineVersion: 'openkit-policy-kernel:v1',
-      policySnapshotId: admittedRevision,
-      subjectSummary: { kind: 'human', id: ownerId },
-      action: 'workspace.configure',
-      resourceSummary: { kind: 'policy-document', policyRevision: admittedRevision },
-      contextSummary: { operation: 'policy.write' },
-      result: 'allow',
-      reasonCode: 'policy_write_admitted',
-      enforcementPoint: 'administration.configuration.apply',
-    });
+    await seedSupplyConfig(fixtureAllowed, ownerId, { serverPolicy: unrelatedWorkspacePolicy });
     const configAllowed = createRuntimeConfigManager({ dataRoot: fixtureAllowed.dataRoot });
     expect(
       hasUnprovedWorkspaceSourcePolicy(unrelatedWorkspacePolicy, fixtureAllowed.workspaceId)
@@ -585,22 +599,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         },
       ],
     });
-    seedSupplyConfig(fixtureBlocked, ownerId, { serverPolicy: sameWorkspaceAdmittedPolicy });
-    const blockedRevision = policyDigest(sameWorkspaceAdmittedPolicy);
-    await recordProductPermissionDecision({
-      coreDb: { dataRoot: fixtureBlocked.dataRoot },
-      decisionId: allocateEntityId('pd'),
-      ownerScope: 'server',
-      policyEngineVersion: 'openkit-policy-kernel:v1',
-      policySnapshotId: blockedRevision,
-      subjectSummary: { kind: 'human', id: ownerId },
-      action: 'workspace.configure',
-      resourceSummary: { kind: 'policy-document', policyRevision: blockedRevision },
-      contextSummary: { operation: 'policy.write' },
-      result: 'allow',
-      reasonCode: 'policy_write_admitted',
-      enforcementPoint: 'administration.configuration.apply',
-    });
+    await seedSupplyConfig(fixtureBlocked, ownerId, { serverPolicy: sameWorkspaceAdmittedPolicy });
     const configBlocked = createRuntimeConfigManager({ dataRoot: fixtureBlocked.dataRoot });
 
     const supplyBlocked = createWorkspaceRepositoryOperations({

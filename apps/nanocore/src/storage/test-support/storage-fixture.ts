@@ -58,12 +58,13 @@ export function addUserDatabase({ dataRoot }: StorageFixture, userId: string): v
   openBaseline(userDbPath(dataRoot, userId), 'user').close();
 }
 
-/** Creates a data root on the current baselines. The first member owns the Workspace. */
-export function createStorageFixture(memberIds: readonly string[]): StorageFixture {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-storage-'));
-  const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
-  const workspaceId = allocateEntityId('ws');
-  const core = openBaseline(coreDbPath(dataRoot), 'core');
+/** Registers one active Workspace on generation 1 and opens its database. The first member owns it. */
+function openWorkspace(
+  dataRoot: string,
+  core: Database.Database,
+  workspaceId: string,
+  memberIds: readonly string[]
+): Database.Database {
   core
     .prepare(
       `INSERT INTO workspace_registry
@@ -88,6 +89,23 @@ export function createStorageFixture(memberIds: readonly string[]): StorageFixtu
       )
       .run(workspaceId, userId, TIME, TIME, TIME);
   }
+  return workspace;
+}
+
+/** Adds another active Workspace to the fixture's data root and returns its ID. */
+export function addWorkspace(fixture: StorageFixture, memberIds: readonly string[]): string {
+  const workspaceId = allocateEntityId('ws');
+  openWorkspace(fixture.dataRoot, fixture.core, workspaceId, memberIds).close();
+  return workspaceId;
+}
+
+/** Creates a data root on the current baselines. The first member owns the Workspace. */
+export function createStorageFixture(memberIds: readonly string[]): StorageFixture {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-storage-'));
+  const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
+  const workspaceId = allocateEntityId('ws');
+  const core = openBaseline(coreDbPath(dataRoot), 'core');
+  const workspace = openWorkspace(dataRoot, core, workspaceId, memberIds);
   return {
     dataRoot,
     workspaceId,

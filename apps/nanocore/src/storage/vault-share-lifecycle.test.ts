@@ -34,7 +34,11 @@ import {
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
 import { snapshotSqliteToPortableCopy } from './migrate.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from './workspace-copy.js';
 
 const workerPlace = {
@@ -56,6 +60,7 @@ async function setup(expiresAt?: string) {
   fixture.core
     .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
     .run(userId, 'Member', randomUUID(), 'active');
+  initializeFixturePolicy(fixture);
   const vault = createVaultUnlockState({ dataRoot });
   const backend = await vault.unlock({ masterKey: randomBytes(32) });
   const owner = { ownerScope: 'user' as const, userId };
