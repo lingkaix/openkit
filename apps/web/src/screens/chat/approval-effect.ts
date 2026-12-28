@@ -125,13 +125,55 @@ const MAX_STRUCTURE_DEPTH = 512;
 
 class EffectDepthExceeded extends Error {}
 
+type ActionConditionalWrite =
+  | { kind: 'header'; name: string; inputField: string }
+  | { kind: 'body-field'; field: string };
+
+type ActionConstant = {
+  place: string;
+  name: string;
+  value: string | number | boolean;
+};
+
+type TypedActionPreview = {
+  requestId: string;
+  turnId: string;
+  actor: { kind: string; id: string };
+  representedPerson: string;
+  requiredApprover: { kind: 'responsible-person-or-admin'; responsibleUserId: string };
+  key: { origin: 'connector'; entryId: string; actionId: string };
+  version: string;
+  bindingRevision: number;
+  effect: 'read' | 'write';
+  accountId: string;
+  endpoint: string;
+  url: string;
+  method: string;
+  targets: Record<string, unknown>;
+  constants: readonly ActionConstant[];
+  arguments: Record<string, unknown>;
+  conditionalWrite: ActionConditionalWrite | null;
+  consequence: string;
+};
+
+type ApprovalEffectWithOptionalAction = ApprovalEffectPreview & { action?: unknown };
+
 /** Projects only the authorized effect. Invalid or excessively nested detail cannot support a grant. */
 export function plainApprovalEffect(
   effect: ApprovalEffectPreview | null | undefined
 ): PlainApprovalEffect | null {
   if (effect?.status !== 'available') return null;
+  const typedActionRaw = (effect as ApprovalEffectWithOptionalAction).action;
+  if (typedActionRaw !== undefined) {
+    const typed = parseTypedActionPreview(typedActionRaw);
+    if (!typed) return null;
+    return buildActionApprovalEffect(effect.summary, typed);
+  }
   const value = parseJson(effect.detail);
   if (!isRecord(value)) return null;
+  if (isLiveConnectorActionDetail(value)) {
+    return buildLiveConnectorApprovalEffect(effect.summary, value);
+  }
   const fields: ApprovalField[] = [];
   try {
     collectFields(value, 0, fields, value.operation === 'goal.plan.approve');
@@ -143,6 +185,14 @@ export function plainApprovalEffect(
   const notice = isRecord(value.goalDomain)
     ? 'This approval includes a scoped grant. Review who may act, the actions, the resources, and when the grant ends.'
     : null;
+  return finalizeApprovalEffect(summary, notice, fields);
+}
+
+function finalizeApprovalEffect(
+  summary: string,
+  notice: string | null,
+  fields: ApprovalField[]
+): PlainApprovalEffect {
   const lines = fields.map(({ depth, label, value, itemCount }) => {
     const key = /^[\w .-]+$/.test(label) && label.trim() === label ? label : JSON.stringify(label);
     const scalar = value === undefined ? '' : ` ${JSON.stringify(value)}`;
@@ -150,6 +200,300 @@ export function plainApprovalEffect(
     return line.replaceAll('\u2028', '\\u2028').replaceAll('\u2029', '\\u2029');
   });
   return { summary, notice, fields, text: [summary, notice, ...lines].filter(Boolean).join('\n') };
+}
+
+function pushScalarField(
+  fields: ApprovalField[],
+  label: string,
+  value: string | number | boolean | null
+) {
+  fields.push({ position: fields.length, label, depth: 0, value });
+}
+
+function pushNestedField(
+  fields: ApprovalField[],
+  label: string,
+  value: Record<string, unknown> | unknown[]
+) {
+  fields.push({
+    position: fields.length,
+    label,
+    depth: 0,
+    value: undefined,
+    itemCount: Array.isArray(value) ? value.length : undefined,
+  });
+  collectFields(value, 1, fields);
+}
+
+function formatConditionalWrite(value: ActionConditionalWrite): string {
+  return value.kind === 'header'
+    ? `Header ${value.name} (from ${value.inputField})`
+    : `Body field ${value.field}`;
+}
+
+function parseConditionalWrite(raw: unknown): ActionConditionalWrite | null | undefined {
+  if (raw === null) return null;
+  if (!isRecord(raw)) return undefined;
+  if (
+    raw.kind === 'header' &&
+    typeof raw.name === 'string' &&
+    raw.name.length > 0 &&
+    typeof raw.inputField === 'string' &&
+    raw.inputField.length > 0
+  ) {
+    return { kind: 'header', name: raw.name, inputField: raw.inputField };
+  }
+  if (raw.kind === 'body-field' && typeof raw.field === 'string' && raw.field.length > 0) {
+    return { kind: 'body-field', field: raw.field };
+  }
+  return undefined;
+}
+
+function parseTypedActionPreview(raw: unknown): TypedActionPreview | null {
+  if (!isRecord(raw)) return null;
+  if (
+    typeof raw.requestId !== 'string' ||
+    !raw.requestId ||
+    typeof raw.turnId !== 'string' ||
+    !raw.turnId ||
+    !isRecord(raw.actor) ||
+    typeof raw.actor.kind !== 'string' ||
+    !raw.actor.kind ||
+    typeof raw.actor.id !== 'string' ||
+    !raw.actor.id ||
+    typeof raw.representedPerson !== 'string' ||
+    !raw.representedPerson ||
+    !isRecord(raw.requiredApprover) ||
+    raw.requiredApprover.kind !== 'responsible-person-or-admin' ||
+    typeof raw.requiredApprover.responsibleUserId !== 'string' ||
+    !raw.requiredApprover.responsibleUserId ||
+    !isRecord(raw.key) ||
+    raw.key.origin !== 'connector' ||
+    typeof raw.key.entryId !== 'string' ||
+    !raw.key.entryId ||
+    typeof raw.key.actionId !== 'string' ||
+    !raw.key.actionId ||
+    typeof raw.version !== 'string' ||
+    !raw.version ||
+    typeof raw.bindingRevision !== 'number' ||
+    !Number.isSafeInteger(raw.bindingRevision) ||
+    raw.bindingRevision < 0 ||
+    (raw.effect !== 'read' && raw.effect !== 'write') ||
+    typeof raw.accountId !== 'string' ||
+    typeof raw.endpoint !== 'string' ||
+    !raw.endpoint ||
+    typeof raw.url !== 'string' ||
+    !raw.url ||
+    typeof raw.method !== 'string' ||
+    !raw.method ||
+    !isRecord(raw.targets) ||
+    !Array.isArray(raw.constants) ||
+    !isRecord(raw.arguments) ||
+    typeof raw.consequence !== 'string'
+  ) {
+    return null;
+  }
+  const conditionalWrite = parseConditionalWrite(raw.conditionalWrite);
+  if (conditionalWrite === undefined) return null;
+  const constants: ActionConstant[] = [];
+  for (const item of raw.constants) {
+    if (
+      !isRecord(item) ||
+      typeof item.place !== 'string' ||
+      !item.place ||
+      typeof item.name !== 'string' ||
+      !item.name ||
+      !['string', 'number', 'boolean'].includes(typeof item.value)
+    ) {
+      return null;
+    }
+    constants.push({
+      place: item.place,
+      name: item.name,
+      value: item.value as string | number | boolean,
+    });
+  }
+  return {
+    requestId: raw.requestId,
+    turnId: raw.turnId,
+    actor: { kind: raw.actor.kind, id: raw.actor.id },
+    representedPerson: raw.representedPerson,
+    requiredApprover: {
+      kind: 'responsible-person-or-admin',
+      responsibleUserId: raw.requiredApprover.responsibleUserId,
+    },
+    key: { origin: 'connector', entryId: raw.key.entryId, actionId: raw.key.actionId },
+    version: raw.version,
+    bindingRevision: raw.bindingRevision,
+    effect: raw.effect,
+    accountId: raw.accountId,
+    endpoint: raw.endpoint,
+    url: raw.url,
+    method: raw.method,
+    targets: raw.targets,
+    constants,
+    arguments: raw.arguments,
+    conditionalWrite,
+    consequence: raw.consequence,
+  };
+}
+
+function buildActionApprovalEffect(
+  rawSummary: string,
+  action: TypedActionPreview
+): PlainApprovalEffect | null {
+  const fields: ApprovalField[] = [];
+  try {
+    pushScalarField(fields, 'Initiator', `${action.actor.kind} · ${action.actor.id}`);
+    pushScalarField(fields, 'Represented person', action.representedPerson);
+    pushScalarField(
+      fields,
+      'Eligible responders',
+      `${action.requiredApprover.responsibleUserId} or an eligible Server administrator`
+    );
+    pushScalarField(fields, 'Action', `${action.key.entryId} · ${action.key.actionId}`);
+    pushScalarField(fields, 'Effect', action.effect === 'write' ? 'Write' : 'Read');
+    pushScalarField(fields, 'Account', action.accountId);
+    pushScalarField(fields, 'Destination', `${action.method} ${action.url}`);
+    pushScalarField(fields, 'Endpoint', action.endpoint);
+    pushNestedField(
+      fields,
+      action.effect === 'write' ? 'What will change' : 'What will be read',
+      action.targets
+    );
+    if (action.constants.length > 0) {
+      pushNestedField(
+        fields,
+        'Fixed constants',
+        action.constants.map((entry) => ({
+          place: entry.place,
+          name: entry.name,
+          value: entry.value,
+        }))
+      );
+    }
+    pushNestedField(fields, 'Values to send', action.arguments);
+    if (action.conditionalWrite) {
+      pushScalarField(fields, 'Only if', formatConditionalWrite(action.conditionalWrite));
+    }
+    pushScalarField(fields, 'Request ID', action.requestId);
+    pushScalarField(fields, 'Version', action.version);
+    pushScalarField(fields, 'Binding revision', action.bindingRevision);
+  } catch (error) {
+    if (error instanceof EffectDepthExceeded) return null;
+    throw error;
+  }
+  const notice =
+    action.effect === 'write'
+      ? 'OpenKit can’t undo this change.'
+      : action.consequence.trim() || null;
+  return finalizeApprovalEffect(rawSummary.trim(), notice, fields);
+}
+
+function isLiveConnectorActionDetail(value: Record<string, unknown>): boolean {
+  return (
+    isRecord(value.destination) &&
+    (value.effect === 'read' || value.effect === 'write') &&
+    typeof value.representedPerson === 'string' &&
+    value.representedPerson.length > 0
+  );
+}
+
+function formatActorLabel(actor: unknown): string | null {
+  if (!isRecord(actor)) return null;
+  if (typeof actor.kind === 'string' && actor.kind && typeof actor.id === 'string' && actor.id) {
+    return `${actor.kind} · ${actor.id}`;
+  }
+  if (typeof actor.agentId === 'string' && actor.agentId) {
+    return `agent · ${actor.agentId}`;
+  }
+  return null;
+}
+
+function buildLiveConnectorApprovalEffect(
+  rawSummary: string,
+  value: Record<string, unknown>
+): PlainApprovalEffect | null {
+  const destination = value.destination;
+  const effect = value.effect;
+  const representedPerson = value.representedPerson;
+  const initiator = formatActorLabel(value.actor);
+  if (
+    !isRecord(destination) ||
+    (effect !== 'read' && effect !== 'write') ||
+    typeof representedPerson !== 'string' ||
+    !representedPerson ||
+    !initiator ||
+    typeof destination.endpoint !== 'string' ||
+    !destination.endpoint ||
+    typeof destination.accountId !== 'string' ||
+    typeof destination.url !== 'string' ||
+    !destination.url ||
+    typeof destination.method !== 'string' ||
+    !destination.method ||
+    !isRecord(destination.targets)
+  ) {
+    return null;
+  }
+  const captured = isRecord(value.arguments) ? value.arguments : null;
+  const keyRecord = captured && isRecord(captured.key) ? captured.key : null;
+  const actionLabel =
+    keyRecord && typeof keyRecord.entryId === 'string' && typeof keyRecord.actionId === 'string'
+      ? `${keyRecord.entryId} · ${keyRecord.actionId}`
+      : typeof value.toolName === 'string'
+        ? value.toolName
+        : null;
+  const callArgs = captured && isRecord(captured.arguments) ? captured.arguments : (captured ?? {});
+  const conditionalWrite =
+    destination.conditionalWrite !== undefined
+      ? parseConditionalWrite(destination.conditionalWrite)
+      : null;
+  if (conditionalWrite === undefined) return null;
+  const fields: ApprovalField[] = [];
+  try {
+    pushScalarField(fields, 'Initiator', initiator);
+    pushScalarField(fields, 'Represented person', representedPerson);
+    pushScalarField(
+      fields,
+      'Eligible responders',
+      `${representedPerson} or an eligible Server administrator`
+    );
+    if (actionLabel) pushScalarField(fields, 'Action', actionLabel);
+    pushScalarField(fields, 'Effect', effect === 'write' ? 'Write' : 'Read');
+    pushScalarField(fields, 'Account', destination.accountId);
+    pushScalarField(fields, 'Destination', `${destination.method} ${destination.url}`);
+    pushScalarField(fields, 'Endpoint', destination.endpoint);
+    pushNestedField(
+      fields,
+      effect === 'write' ? 'What will change' : 'What will be read',
+      destination.targets
+    );
+    if (isRecord(destination.headers) && Object.keys(destination.headers).length > 0) {
+      pushNestedField(fields, 'Fixed headers', destination.headers);
+    }
+    pushNestedField(fields, 'Values to send', callArgs);
+    if (typeof destination.body === 'string' && destination.body.length > 0) {
+      pushScalarField(fields, 'Request body', destination.body);
+    }
+    if (conditionalWrite) {
+      pushScalarField(fields, 'Only if', formatConditionalWrite(conditionalWrite));
+    }
+    if (captured && typeof captured.requestId === 'string' && captured.requestId) {
+      pushScalarField(fields, 'Request ID', captured.requestId);
+    }
+    if (captured && typeof captured.version === 'string' && captured.version) {
+      pushScalarField(fields, 'Version', captured.version);
+    }
+    if (captured && typeof captured.bindingRevision === 'number') {
+      pushScalarField(fields, 'Binding revision', captured.bindingRevision);
+    }
+  } catch (error) {
+    if (error instanceof EffectDepthExceeded) return null;
+    throw error;
+  }
+  const consequence = typeof value.consequence === 'string' ? value.consequence.trim() : '';
+  const notice = effect === 'write' ? 'OpenKit can’t undo this change.' : consequence || null;
+  return finalizeApprovalEffect(rawSummary.trim(), notice, fields);
 }
 
 function parseJson(text: string): unknown {

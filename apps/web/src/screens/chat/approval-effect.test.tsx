@@ -171,4 +171,108 @@ describe('approval preview fields', () => {
     ).toBeNull();
     expect(plainApprovalEffect({ status: 'unavailable', reason: 'No access.' })).toBeNull();
   });
+
+  it('projects live outside-system write and read approval details with destination, targets, values, and irreversible notice', () => {
+    const region = preview(
+      JSON.stringify({
+        serverId: 'openkit-generative',
+        toolName: 'action_call',
+        argumentsDigest: 'sha256:def',
+        actor: { agentId: 'worker_ops', turnId: 'tu_1', launchId: 'ln_1' },
+        representedPerson: 'usr_alex',
+        effect: 'write',
+        arguments: {
+          workspaceId: 'ws_ops',
+          requestId: 'req_write_1',
+          key: {
+            origin: 'connector',
+            scope: { kind: 'server' },
+            entryId: 'tracker',
+            actionId: 'submit_ticket',
+          },
+          version: 'sha256:111',
+          bindingRevision: 2,
+          arguments: { projectId: 'proj-9', title: 'Approve quarterly export' },
+        },
+        destination: {
+          endpoint: 'https://api.example.test',
+          accountId: 'team-ops',
+          url: 'https://api.example.test/projects/proj-9/tickets',
+          method: 'POST',
+          headers: { 'X-Api-Version': '2026-01', 'X-Tenant': 'north' },
+          targets: { projectId: 'proj-9', title: 'Approve quarterly export' },
+          body: '{"mode":"send","title":"Approve quarterly export"}',
+        },
+        consequence: 'OpenKit cannot undo this change.',
+      }),
+      'Submit ticket to tracker.'
+    );
+    expect(region).toHaveTextContent('OpenKit can’t undo this change.');
+    expect(fieldValue(region, 'Initiator')).toHaveTextContent('agent · worker_ops');
+    expect(fieldValue(region, 'Represented person')).toHaveTextContent('usr_alex');
+    expect(fieldValue(region, 'Eligible responders')).toHaveTextContent(
+      'usr_alex or an eligible Server administrator'
+    );
+    expect(fieldValue(region, 'Account')).toHaveTextContent('team-ops');
+    expect(fieldValue(region, 'Destination')).toHaveTextContent(
+      'POST https://api.example.test/projects/proj-9/tickets'
+    );
+    expect(fieldValue(region, 'What will change')).toBeTruthy();
+    expect(fieldValue(region, 'Values to send')).toBeTruthy();
+    expect(fieldValue(region, 'Request ID')).toHaveTextContent('req_write_1');
+  });
+
+  it('projects typed M3 action approval previews including constants and conditional writes, and fails closed if malformed', () => {
+    const typedEffect = plainApprovalEffect({
+      status: 'available',
+      summary: 'Submit ticket once.',
+      detail: '{}',
+      action: {
+        requestId: 'req_typed_1',
+        turnId: 'tu_2',
+        actor: { kind: 'agent', id: 'worker_ops' },
+        representedPerson: 'usr_alex',
+        requiredApprover: { kind: 'responsible-person-or-admin', responsibleUserId: 'usr_alex' },
+        key: {
+          origin: 'connector',
+          scope: { kind: 'server' },
+          entryId: 'tracker',
+          actionId: 'submit_ticket',
+        },
+        version: 'sha256:222',
+        bindingRevision: 3,
+        effect: 'write',
+        accountId: 'team-ops',
+        endpoint: 'https://api.example.test',
+        url: 'https://api.example.test/projects/proj-9/tickets',
+        method: 'POST',
+        targets: { projectId: 'proj-9', tenant: 'north' },
+        constants: [{ place: 'header', name: 'X-Api-Version', value: '2026-01' }],
+        arguments: { projectId: 'proj-9', title: 'Update record', ifMatch: '"etag-1"' },
+        conditionalWrite: { kind: 'header', name: 'If-Match', inputField: 'ifMatch' },
+        consequence: 'OpenKit cannot undo this change.',
+      },
+    } as Parameters<typeof plainApprovalEffect>[0]);
+    expect(typedEffect).not.toBeNull();
+    render(<ApprovalDetails effect={typedEffect!} />);
+    const region = screen.getByRole('region', { name: 'Complete exact effect' });
+    expect(region).toHaveTextContent('OpenKit can’t undo this change.');
+    expect(fieldValue(region, 'Account')).toHaveTextContent('team-ops');
+    expect(fieldValue(region, 'Destination')).toHaveTextContent(
+      'POST https://api.example.test/projects/proj-9/tickets'
+    );
+    expect(fieldValue(region, 'Fixed constants')).toHaveTextContent('1 item');
+    expect(fieldValue(region, 'Only if')).toHaveTextContent('Header If-Match (from ifMatch)');
+    expect(fieldValue(region, 'Request ID')).toHaveTextContent('req_typed_1');
+
+    // Malformed typed action arm must fail closed so Approve stays disabled.
+    expect(
+      plainApprovalEffect({
+        status: 'available',
+        summary: 'Broken',
+        detail: '{}',
+        action: { requestId: 'req_bad', effect: 'write' },
+      } as Parameters<typeof plainApprovalEffect>[0])
+    ).toBeNull();
+  });
 });

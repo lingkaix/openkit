@@ -242,4 +242,135 @@ describe('Usage & audit summaries and long lists (P8)', () => {
     await user.type(search, 'launch');
     expect(await within(main).findByText(/loaded records/i)).toBeVisible();
   });
+
+  it('projects whitelisted Workspace actionLinks with separate decision and outside outcomes while stripping extra private fields', async () => {
+    const user = userEvent.setup();
+    const actionEventId = 'aud_019a0000-0000-7000-8000-000000000041';
+    const malformedEventId = 'aud_019a0000-0000-7000-8000-000000000042';
+    const client = makeClient({
+      operations: {
+        'audit.workspace-list': vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ID,
+          nextCursor: null,
+          auditEvents: [
+            {
+              ...DENIED_AUDIT_EVENT,
+              id: actionEventId,
+              action: 'capability.finish',
+              outcome: 'succeeded',
+              summary: 'Action finished',
+              requestId: 'req_action_202',
+              capabilityCallId: 'cc_action_202',
+            },
+            {
+              ...DENIED_AUDIT_EVENT,
+              id: malformedEventId,
+              action: 'capability.finish',
+              outcome: 'succeeded',
+              summary: 'Second action finished',
+              requestId: 'req_action_bad_obs',
+              capabilityCallId: 'cc_action_bad_obs',
+            },
+          ],
+          actionLinks: [
+            {
+              eventId: actionEventId,
+              requestId: 'req_action_202',
+              operation: 'action.call',
+              threadId: THREAD_ID,
+              turnId: 'tu_action_1',
+              actor: { kind: 'agent', id: 'worker_ops' },
+              representedPerson: 'usr_alex',
+              pin: {
+                key: {
+                  origin: 'connector',
+                  scope: { kind: 'server' },
+                  entryId: 'tracker',
+                  actionId: 'submit_ticket',
+                },
+                version: 'sha256:abc',
+                bindingRevision: 2,
+              },
+              targetKeys: ['projectId', 'title'],
+              gate: {
+                approvalRequestId: 'apr_1',
+                state: 'resolved',
+                resolution: 'granted',
+                ending: null,
+                disposition: 'approved-executed',
+                answer: {
+                  eventId: 'aud_answer_1',
+                  actor: { kind: 'user', id: 'usr_approver' },
+                },
+              },
+              call: {
+                capabilityCallId: 'cc_action_202',
+                admitEventId: 'aud_admit_1',
+                finishEventId: actionEventId,
+                status: 'succeeded',
+                errorCode: null,
+                resultOmittedReason: 'result_too_large',
+                destinationObservation: 'http-202-accepted',
+                rawPayload: 'PRIVATE_PAYLOAD_DO_NOT_SHOW',
+              },
+              endpoint: 'https://private-endpoint.example.test',
+              extraPrivateField: 'PRIVATE_EXTRA_DO_NOT_SHOW',
+            },
+            {
+              eventId: malformedEventId,
+              requestId: 'req_action_bad_obs',
+              operation: 'action.call',
+              threadId: THREAD_ID,
+              turnId: 'tu_action_2',
+              actor: { kind: 'user', id: 'usr_alex' },
+              representedPerson: 'usr_alex',
+              call: {
+                capabilityCallId: 'cc_action_bad_obs',
+                admitEventId: 'aud_admit_2',
+                status: 'succeeded',
+                errorCode: null,
+                destinationObservation: 'fabricated-completed',
+              },
+            },
+            {
+              eventId: 'aud_not_in_page',
+              requestId: 'req_orphan',
+              operation: 'action.read',
+              threadId: null,
+              turnId: null,
+              actor: { kind: 'user', id: 'usr_hidden' },
+              representedPerson: 'usr_hidden',
+            },
+          ],
+        }),
+      },
+    });
+    renderApp('/workspace/usage', client);
+
+    await screen.findByRole('heading', { level: 1, name: 'Usage & audit' });
+    const main = screen.getByRole('main');
+    await user.click(await within(main).findByRole('button', { name: /^Records$/i }));
+
+    expect(await within(main).findByText(/Action: tracker · submit_ticket/i)).toBeVisible();
+    expect(within(main).getByText(/Target fields: projectId, title/i)).toBeVisible();
+    expect(within(main).getByText(/Decision: Approved by user · usr_approver\./i)).toBeVisible();
+    expect(
+      within(main).getByText(
+        /Outcome: Accepted by the outside system\. Completion hasn’t been confirmed\./i
+      )
+    ).toBeVisible();
+    expect(within(main).getByText('The result was too large to keep.')).toBeVisible();
+    expect(within(main).getByText(/Call: cc_action_202/i)).toBeVisible();
+    expect(
+      within(main).getByText(
+        /Outcome: Finished in OpenKit\. Outside system observation is unavailable\./i
+      )
+    ).toBeVisible();
+
+    // Extra private fields and orphan links must never appear in the rendered output.
+    expect(main).not.toHaveTextContent('PRIVATE_PAYLOAD_DO_NOT_SHOW');
+    expect(main).not.toHaveTextContent('PRIVATE_EXTRA_DO_NOT_SHOW');
+    expect(main).not.toHaveTextContent('private-endpoint.example.test');
+    expect(main).not.toHaveTextContent('req_orphan');
+  });
 });
