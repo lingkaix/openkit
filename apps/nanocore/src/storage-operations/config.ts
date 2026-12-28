@@ -593,34 +593,56 @@ interface ResolvedDependencyRecord {
   readonly detail?: string | undefined;
 }
 
-function extractGatewayConcreteRoutes(gateway: GatewayConfigV1 | null): readonly {
-  readonly routePath: string;
+interface GatewayConcreteRouteOccurrence {
+  readonly family: 'logicalModels' | 'transcription';
+  readonly logicalModelId: string | null;
+  readonly memberId: string;
   readonly providerProfileId: string;
   readonly providerModel: string;
-}[] {
+  /** Collision-free canonical occurrence identity across arbitrary nonempty Gateway IDs. */
+  readonly occurrenceKey: string;
+}
+
+function extractGatewayConcreteRoutes(
+  gateway: GatewayConfigV1 | null
+): readonly GatewayConcreteRouteOccurrence[] {
   if (!gateway) return [];
-  const routes: {
-    readonly routePath: string;
-    readonly providerProfileId: string;
-    readonly providerModel: string;
-  }[] = [];
+  const routes: GatewayConcreteRouteOccurrence[] = [];
   for (const model of gateway.logicalModels) {
     if (!Array.isArray(model.routes)) continue;
     for (const member of model.routes) {
       if (!isGatewayLogicalRouteMember(member)) {
         routes.push({
-          routePath: `gateway.logicalModels.${model.id}.routes.${member.id}`,
+          family: 'logicalModels',
+          logicalModelId: model.id,
+          memberId: member.id,
           providerProfileId: member.providerProfileId,
           providerModel: member.providerModel,
+          occurrenceKey: JSON.stringify([
+            'logicalModels',
+            model.id,
+            member.id,
+            member.providerProfileId,
+            member.providerModel,
+          ]),
         });
       }
     }
   }
   for (const member of gateway.transcription?.routes ?? []) {
     routes.push({
-      routePath: `gateway.transcription.routes.${member.id}`,
+      family: 'transcription',
+      logicalModelId: null,
+      memberId: member.id,
       providerProfileId: member.providerProfileId,
       providerModel: member.providerModel,
+      occurrenceKey: JSON.stringify([
+        'transcription',
+        null,
+        member.id,
+        member.providerProfileId,
+        member.providerModel,
+      ]),
     });
   }
   return routes;
@@ -678,9 +700,9 @@ function resolveAndValidateDependenciesInTx(args: {
   const unavailableDependents: string[] = [];
 
   if (key.kind === 'gateway' && !remove && nextDoc) {
-    const prevRoutes = new Set(
+    const prevRouteOccurrences = new Set(
       extractGatewayConcreteRoutes(previousDoc as GatewayConfigV1 | null).map(
-        (r) => `${r.providerProfileId}::${r.providerModel}`
+        (r) => r.occurrenceKey
       )
     );
     for (const route of extractGatewayConcreteRoutes(nextDoc as GatewayConfigV1)) {
@@ -699,27 +721,27 @@ function resolveAndValidateDependenciesInTx(args: {
       if (resultingProvider && resultingProvider.document.models.includes(route.providerModel)) {
         resolved.push({
           kind: 'gateway-provider-route',
-          target: `${route.routePath}->${route.providerProfileId}/${route.providerModel}`,
+          target: route.occurrenceKey,
           status: 'resolved',
           revisionId: resultingProvider.revisionId,
           digest: resultingProvider.documentDigest,
         });
         continue;
       }
-      // Permit an unchanged reference that was ALREADY broken in the pre-change DB (made
-      // unavailable by an earlier Provider removal, S2 §4.8); refuse any newly introduced or
-      // newly broken Gateway -> Provider reference before writing.
-      const pairKey = `${route.providerProfileId}::${route.providerModel}`;
+      // Permit ONLY the exact retained route occurrence (family, logical model, member,
+      // providerProfileId, providerModel) that was already broken in the pre-change DB by an
+      // earlier Provider removal (S2 §4.8); refuse any newly introduced occurrence even if it
+      // targets the same unavailable Provider/model pair.
       const preExistingProvider = readConfigHeadInTx(sql, providerKindDescriptor, provKey);
       const alreadyUnavailableBefore =
-        prevRoutes.has(pairKey) &&
+        prevRouteOccurrences.has(route.occurrenceKey) &&
         (!preExistingProvider ||
           preExistingProvider.removed ||
           !preExistingProvider.document?.models.includes(route.providerModel));
       if (alreadyUnavailableBefore) {
         resolved.push({
           kind: 'gateway-provider-route',
-          target: `${route.routePath}->${route.providerProfileId}/${route.providerModel}`,
+          target: route.occurrenceKey,
           status: 'retained-unavailable',
         });
         continue;
@@ -881,7 +903,7 @@ function resolveAndValidateDependenciesInTx(args: {
           if (nextModels.has(route.providerModel)) {
             resolved.push({
               kind: 'provider-gateway-route-bound',
-              target: `${route.routePath}->${route.providerModel}`,
+              target: route.occurrenceKey,
               status: 'resolved',
               revisionId: resultingGateway.revisionId,
               digest: resultingGateway.documentDigest,
@@ -1005,12 +1027,14 @@ function verifyConfigPublicationEvidenceInTx(
     readonly commandInputHash: string;
     readonly expectedSingleKey?: ConfigEntityKey | undefined;
     readonly expectedBundleKeys?: readonly string[] | null | undefined;
-    readonly mode: 'live-receipt' | 'miss';
+    readonly mode: 'live-receipt-proof' | 'live-receipt' | 'miss';
     readonly nowMs: number;
     readonly expiredReceipt: StoredIdempotencyReceipt | null;
   }
 ): EarlierRequest {
-  if (!hasConfigTables(tx)) return 'never-happened';
+  if (!hasConfigTables(tx)) {
+    return args.mode === 'miss' ? 'never-happened' : 'unknown';
+  }
   const expectedWorkspaceId = args.scopeKind === 'workspace' ? args.ownerId : null;
   const rows =
     args.operation === 'config.apply'
@@ -1060,14 +1084,15 @@ function verifyConfigPublicationEvidenceInTx(
   );
 
   if (rows.length === 0) {
-    // Surviving Audit or expired receipt with missing revision is uncertain -> recovery_required.
-    if (requestAudits.length > 0 || args.expiredReceipt !== null) {
+    // Surviving live receipt, Audit, or expired receipt with missing revision is uncertain -> recovery_required.
+    if (args.mode !== 'miss' || requestAudits.length > 0 || args.expiredReceipt !== null) {
       return 'unknown';
     }
     return 'never-happened';
   }
 
-  // 1. Verify full reciprocal proof & decision summary binding FIRST (before comparing input_hash!).
+  // 1. Verify full reciprocal proof, uniform publication instant, & decision summary binding FIRST
+  // (before age or input comparison!).
   if (args.operation === 'config.apply' && rows.length !== 1) {
     return 'unknown';
   }
@@ -1078,22 +1103,23 @@ function verifyConfigPublicationEvidenceInTx(
   const storedInputHash = rows[0]!.input_hash;
   if (!storedInputHash) return 'unknown';
 
-  let earliestPublishedMs = Number.POSITIVE_INFINITY;
+  // All members committed in one bundle share the exact original publication instant (`ctx.now`).
+  // Any mismatch across members is a durable contradiction -> fail closed as recovery_required.
+  const canonicalPublishedAt = rows[0]!.published_at;
+  const canonicalPublishedMs = Date.parse(canonicalPublishedAt);
+  if (!canonicalPublishedAt || !Number.isFinite(canonicalPublishedMs)) {
+    return 'unknown';
+  }
+
   for (const row of rows) {
     if (
       !row.decision_id ||
       !row.audit_event_id ||
       !row.input_hash ||
-      row.input_hash !== storedInputHash
+      row.input_hash !== storedInputHash ||
+      row.published_at !== canonicalPublishedAt
     ) {
       return 'unknown';
-    }
-    const publishedMs = Date.parse(row.published_at);
-    if (!Number.isFinite(publishedMs)) {
-      return 'unknown';
-    }
-    if (publishedMs < earliestPublishedMs) {
-      earliestPublishedMs = publishedMs;
     }
 
     const decision = tx.get<{
@@ -1177,9 +1203,15 @@ function verifyConfigPublicationEvidenceInTx(
     }
   }
 
+  // For live-receipt pre-conflict verification (inside `authorizeReplay`), durable proof
+  // completeness is now confirmed; leave receipt input-hash conflict checking in its own domain.
+  if (args.mode === 'live-receipt-proof') {
+    return { repeats: args.commandRequestKey };
+  }
+
   // 2. On receipt miss (expired or absent), verify publication age & receipt lifetime (A-PRT-106/109).
   if (args.mode === 'miss') {
-    const ttlExpiredByPublishedAt = args.nowMs >= earliestPublishedMs + DEFAULT_IDEMPOTENCY_TTL_MS;
+    const ttlExpiredByPublishedAt = args.nowMs >= canonicalPublishedMs + DEFAULT_IDEMPOTENCY_TTL_MS;
     if (args.expiredReceipt !== null) {
       const createdAtMs = Date.parse(args.expiredReceipt.createdAt);
       const expiresAtMs = args.expiredReceipt.expiresAt
@@ -1830,7 +1862,11 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
         responseKind: 'config-apply',
         responseId: singleCommandRequestKey(input),
       }),
-      authorizeReplay: (ctx: StorageReadContext, input: ApplyPayload) => {
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: ApplyPayload,
+        existingReceipt: StoredIdempotencyReceipt | null
+      ) => {
         const grant = authorizeConfigPublicationInTx(ctx, {
           actor: input.actor,
           actorRef: input.actorRef as ActorRef,
@@ -1842,6 +1878,28 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
           key: input.key,
           requestId: input.requestId,
         });
+        // On a live receipt, verify complete durable proof AFTER current authorization and BEFORE
+        // generic receipt input-hash conflict disclosure (A-PRT-106, R:1665-1674).
+        if (existingReceipt !== null) {
+          const proof = verifyConfigPublicationEvidenceInTx(ctx.tx, {
+            operation: 'config.apply',
+            scopeKind: input.key.scopeKind,
+            ownerId: input.key.ownerId,
+            requestId: input.requestId,
+            commandRequestKey: singleCommandRequestKey(input),
+            commandInputHash: '',
+            mode: 'live-receipt-proof',
+            nowMs: Date.now(),
+            expiredReceipt: null,
+          });
+          if (typeof proof !== 'object') {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Entry',
+              check: 'config-live-receipt-proof-incomplete',
+              stage: 'replay',
+            });
+          }
+        }
         return { allowed: true as const, grant };
       },
       checkPriorEffectOnMiss: (
@@ -1943,7 +2001,11 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
         responseKind: 'config-bundle-apply',
         responseId: bundleCommandRequestKey(input),
       }),
-      authorizeReplay: (ctx: StorageReadContext, input: BundleApplyPayload) => {
+      authorizeReplay: (
+        ctx: StorageReadContext,
+        input: BundleApplyPayload,
+        existingReceipt: StoredIdempotencyReceipt | null
+      ) => {
         const grant = authorizeConfigPublicationInTx(ctx, {
           actor: input.actor,
           actorRef: input.actorRef as ActorRef,
@@ -1955,6 +2017,28 @@ function makeOrderedBundleApplySpec<TFamily extends 'core' | 'workspace' | 'user
           key: null,
           requestId: input.requestId,
         });
+        // On a live receipt, verify complete durable proof AFTER current authorization and BEFORE
+        // generic receipt input-hash conflict disclosure (A-PRT-106, R:1665-1674).
+        if (existingReceipt !== null) {
+          const proof = verifyConfigPublicationEvidenceInTx(ctx.tx, {
+            operation: 'config.bundle-apply',
+            scopeKind: input.scopeKind,
+            ownerId: input.ownerId,
+            requestId: input.requestId,
+            commandRequestKey: bundleCommandRequestKey(input),
+            commandInputHash: '',
+            mode: 'live-receipt-proof',
+            nowMs: Date.now(),
+            expiredReceipt: null,
+          });
+          if (typeof proof !== 'object') {
+            throw new StorageOperationRefusalError('recovery_required', {
+              owner: 'Entry',
+              check: 'config-live-receipt-proof-incomplete',
+              stage: 'replay',
+            });
+          }
+        }
         return { allowed: true as const, grant };
       },
       checkPriorEffectOnMiss: (
