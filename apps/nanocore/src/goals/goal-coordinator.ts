@@ -1,5 +1,6 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
 import { sha256Hex } from '@openkit/protocol/digest';
+import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -721,9 +722,13 @@ export function createGoalCoordinator(
             console.warn('Timed Goal scan failed for Workspace.', workspaceId, error);
         }
       }
-    })().finally(() => {
-      scanInFlight = null;
-    });
+    })()
+      .catch((error) => {
+        if (!shutdown.aborted) logRedactedErrorCause('goal_timed_scan_failed', error, {});
+      })
+      .finally(() => {
+        scanInFlight = null;
+      });
   };
 
   /**
