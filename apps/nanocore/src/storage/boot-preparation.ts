@@ -2,6 +2,11 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
+import { legacyMixedServerConfigPath } from '../config/boot-config.js';
+import {
+  initializeFreshCoreShippedDefaultsInTx,
+  loadVerifiedShippedCoreDefaults,
+} from '../config/fresh-core-defaults.js';
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
@@ -21,7 +26,15 @@ import {
   openUserDb,
   verifyExistingCoreBaseline,
 } from './db.js';
-import { serverStoragePath, userDbPath, workspaceDbPath, workspaceLiveDir } from './fs-layout.js';
+import {
+  ensureLayout,
+  readDataRootLayoutMarker,
+  serverStoragePath,
+  userDbPath,
+  workspaceDbPath,
+  workspaceLiveDir,
+} from './fs-layout.js';
+import { requireInstallationAuditIdInTx } from './installation-audit.js';
 import {
   applyMigrations,
   applyNativeScopeMigrations,
@@ -59,18 +72,48 @@ export async function prepareDatabases(
   options: {
     readonly freshInitialization: boolean;
     readonly releaseWorkerImage: ReleaseWorkerImageResolution;
+    /**
+     * When `true`, initializes verified shipped Server S2 configuration defaults inside the fresh
+     * Core initialization transaction without creating legacy `config/*.jsonc` files. When omitted,
+     * initializes them on fresh roots that have no legacy `config/server.jsonc`.
+     */
+    readonly initializeShippedConfigDefaults?: boolean | undefined;
   }
 ): Promise<{ readonly migrationIds: string[] }> {
   reapInterruptedWorkspaceCopies(dataRoot);
   removeInterruptedUploads(dataRoot);
   if (!options.freshInitialization) await verifyExistingCoreBaseline(dataRoot);
+  if (options.freshInitialization && options.initializeShippedConfigDefaults === true) {
+    ensureLayout(dataRoot, {
+      releaseWorkerImage: options.releaseWorkerImage,
+      seedLegacyConfigTemplates: false,
+    });
+  }
   const core = openCoreDbWithIntegrityCheck(dataRoot, options);
   try {
     applyMigrations(core);
     assertCurrentCoreSchema(core.sqlite, () => new Database(':memory:'));
     if (options.freshInitialization) {
+      const initializeShippedDefaults =
+        options.initializeShippedConfigDefaults ??
+        !existsSync(legacyMixedServerConfigPath(dataRoot));
+      const shippedDefaults = initializeShippedDefaults
+        ? loadVerifiedShippedCoreDefaults(options.releaseWorkerImage)
+        : null;
+      const deploymentId = initializeShippedDefaults
+        ? readDataRootLayoutMarker(dataRoot).deploymentId
+        : null;
+      const initializedAt = new Date().toISOString();
       controlStoreFor(core.sqlite).write((tx) => {
         ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+        if (shippedDefaults && deploymentId) {
+          initializeFreshCoreShippedDefaultsInTx(tx, {
+            deploymentId,
+            auditEventId: requireInstallationAuditIdInTx(tx),
+            publishedAt: initializedAt,
+            defaults: shippedDefaults,
+          });
+        }
       });
     } else if (
       !controlStoreFor(core.sqlite).read((tx) => readPolicyHeadIdInTx(tx, { kind: 'server' }))
