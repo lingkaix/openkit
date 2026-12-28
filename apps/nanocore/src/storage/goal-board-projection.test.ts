@@ -16,8 +16,10 @@ import { decodeStoredItem, readStoredItem } from '../history/history-events.js';
 import { readThreadTimeline } from '../history/thread-timeline.js';
 import {
   getItem,
+  getTurn,
   getTurnEvents,
   listThreadItems,
+  mayReadItem,
   workspaceHistory,
 } from '../history/work-history.js';
 import { endTurn, recordTurn } from '../history/work-history-writes.js';
@@ -161,35 +163,38 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
         escalationConditions: [],
         reviewContext: null,
       });
-      const { value: task } = await client.write(target, goalTaskOperations.ops.dispatch, {
-        ...address,
-        caller,
-        coordinatorTurnId: coordTurnId,
-        taskThreadId,
-        agentId: WORKER_AGENT_ID,
-        text,
-        cardId: card.cardId,
-        cardRevision: card.revision,
-        intentRevision: created.goal!.intentRevision,
-        requestId: randomUUID(),
-        contentRoot,
-        name: `Task ${card.cardId}`,
-        hasRoom: true,
-        role: 'worker',
-        deliveryItemId: null,
-        cadenceTickAt: null,
-        facts: {
-          text,
+      try {
+        const { value: task } = await client.write(target, goalTaskOperations.ops.dispatch, {
+          ...address,
+          caller,
+          coordinatorTurnId: coordTurnId,
+          taskThreadId,
           agentId: WORKER_AGENT_ID,
-          agentProfileId: null,
-          configVersion: null,
-          captureCoverage,
-        },
-      });
-      await endTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), coordTurnId, {
-        outcome: 'completed',
-      });
-      return task;
+          text,
+          cardId: card.cardId,
+          cardRevision: card.revision,
+          intentRevision: created.goal!.intentRevision,
+          requestId: randomUUID(),
+          contentRoot,
+          name: `Task ${card.cardId}`,
+          hasRoom: true,
+          role: 'worker',
+          deliveryItemId: null,
+          cadenceTickAt: null,
+          facts: {
+            text,
+            agentId: WORKER_AGENT_ID,
+            agentProfileId: null,
+            configVersion: null,
+            captureCoverage,
+          },
+        });
+        return task;
+      } finally {
+        await endTurn(workspaceHistory(dataRoot, workspaceId, CORE_CALLER), coordTurnId, {
+          outcome: 'completed',
+        });
+      }
     };
 
     const completeAndAccept = async (
@@ -259,12 +264,27 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
     const { address, cardA, cardB, dispatch, completeAndAccept } = await setupGoalWithCards();
 
     const taskA1 = await dispatch(cardA);
-    await completeAndAccept(cardA, taskA1, 'Result A1');
+    const { deliveryItemId: deliveryA1Id } = await completeAndAccept(cardA, taskA1, 'Result A1');
 
     // Before restriction: owner, member, and admin all receive the exact same GoalView.
     const openOwner = userCaller(OWNER_ID, false);
     const openMember = userCaller(MEMBER_ID, false);
     const openAdmin = userCaller(ADMIN_ID, true);
+    const openHistoryItems = await listThreadItems(
+      workspaceHistory(dataRoot, fixture.workspaceId, openMember),
+      address.threadId
+    );
+    const handoffItem = openHistoryItems.find(
+      (item) => item.type === 'agent-handoff' && item.goalHandoff?.turnId === taskA1.turnId
+    );
+    const reviewItem = openHistoryItems.find(
+      (item) =>
+        item.type === 'status' &&
+        item.goalEntry?.kind === 'review' &&
+        item.goalEntry.deliveryItemId === deliveryA1Id
+    );
+    expect(handoffItem).toBeDefined();
+    expect(reviewItem).toBeDefined();
     const ownerView = await readProjectedGoal(dataRoot, address, {
       caller: openOwner,
       outputThreadId: null,
@@ -324,6 +344,39 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
     expect(restrictedOwnerView.board?.cardStates[cardB.cardId]?.blockedReasons).toContain(
       `waiting_dependency:${cardA.cardId}`
     );
+
+    // Public Goal history agrees uniformly with goal.read across thread.items, turn.read,
+    // thread.timeline, and thread.item-body (hiding both narrowed review and handoff items).
+    for (const reader of [ownerAfterRestriction, memberAfterRestriction, adminAfterRestriction]) {
+      const historyScope = workspaceHistory(dataRoot, fixture.workspaceId, reader);
+      const itemsAfter = await listThreadItems(historyScope, address.threadId);
+      expect(JSON.stringify(itemsAfter)).not.toContain(deliveryA1Id);
+      expect(JSON.stringify(itemsAfter)).not.toContain(taskA1.turnId);
+
+      const reviewTurn = await getTurn(historyScope, reviewItem!.turnId);
+      expect(JSON.stringify(reviewTurn.items)).not.toContain(deliveryA1Id);
+      const handoffTurn = await getTurn(historyScope, handoffItem!.turnId);
+      expect(JSON.stringify(handoffTurn.items)).not.toContain(taskA1.turnId);
+
+      await expect(getItem(historyScope, reviewItem!.id)).rejects.toThrow();
+      await expect(getItem(historyScope, handoffItem!.id)).rejects.toThrow();
+      expect(await mayReadItem(historyScope, reviewItem!.id)).toBe(false);
+      expect(await mayReadItem(historyScope, handoffItem!.id)).toBe(false);
+
+      const timeline = await readThreadTimeline(
+        historyScope,
+        { workspaceId: fixture.workspaceId, threadId: address.threadId },
+        {
+          seenItemIds: [],
+          decisions: [],
+          mayReadArtifacts: true,
+          mayReadAudit: true,
+          itemsOnTheirWay: { asOf: new Date().toISOString(), itemIds: [] },
+        }
+      );
+      expect(JSON.stringify(timeline)).not.toContain(deliveryA1Id);
+      expect(JSON.stringify(timeline)).not.toContain(taskA1.turnId);
+    }
     expect(restrictedOwnerView.board?.cardStates[cardB.cardId]?.blockedReasons).not.toContain(
       'waiting_restricted'
     );
@@ -337,8 +390,18 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
 
   it('refuses linking narrower material at write and projects later-narrowed attachments and requests uniformly', async () => {
     const { dataRoot, workspaceId } = fixture;
-    const { client, target, owner, contentRoot, ownerCaller, ownerActor, address, goalId, cardA } =
-      await setupGoalWithCards();
+    const {
+      client,
+      target,
+      owner,
+      contentRoot,
+      ownerCaller,
+      ownerActor,
+      address,
+      goalId,
+      cardA,
+      dispatch,
+    } = await setupGoalWithCards();
 
     // Create an ordinary Workspace note on a second open Goal, then restrict that Thread.
     const { value: secondGoal } = await client.write(target, goalOperations.ops['goal.create'], {
@@ -535,6 +598,11 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
         },
         ownerCanReadRestricted
       )
+    ).rejects.toMatchObject({ code: 'goal_attachment_unavailable' });
+
+    // Dispatching a card whose already-attached input was later narrowed fails with goal_attachment_unavailable.
+    await expect(
+      dispatch({ cardId: cardA.cardId, revision: 1 }, null, ownerCanReadRestricted)
     ).rejects.toMatchObject({ code: 'goal_attachment_unavailable' });
 
     // Removing the unavailable pin from cardA still works and unblocks the card.
