@@ -586,7 +586,26 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
   await bind(unavailable.core, { enabled: true });
   const unavailableCalls = await callsOf(unavailable.core, unavailable.owner.session);
   expect(unavailableCalls).toHaveLength(1);
+  const unavailableId = idOf(unavailable.worker, 'server-off', 'off');
+  expect(unavailableCalls[0]).toMatchObject({
+    id: unavailableId,
+    status: 'failed',
+    errorCode: 'mcp-server-unavailable',
+  });
+  expect(received).not.toContain('off');
+  expect(await listed(unavailable.core, unavailable.owner.session, unavailableId)).toEqual([]);
   await stopCores();
+  const { dataRoot } = unavailable.core;
+  try {
+    expect(
+      await readCapabilityAdmissionProofOffMain(
+        { scope: 'workspace', dataRoot, workspaceId: seed.team.workspaceId },
+        unavailableId
+      )
+    ).toMatchObject({ kind: 'missing', callId: unavailableId, reason: 'no-proof' });
+  } finally {
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+  }
 
   const refusingSeed = await restrictTool(seed, 'echo', 'prohibit', SERVER);
   const refusing = await running(refusingSeed);
