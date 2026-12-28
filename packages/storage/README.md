@@ -22,10 +22,10 @@
 
 `byte-store.ts` exposes the portable `ByteStore` contract from the package entry point (`index.ts`) using the existing `ContentReference` shape with no new persisted format:
 
-- `createLocalByteStore` wraps the verified file helpers in `local.ts` under an explicit mount table, enforcing scope/mount confinement, SHA-256 digest checks, and tamper/substitution refusal.
+- `createLocalByteStore` binds a local root to one mount scope. It opens each path component without following links, checks the byte limit before allocation and verifies the file binding and SHA-256 digest before returning the bytes.
 - `createMemoryByteStore` provides a second in-memory implementation of the same `ByteStore` contract for deterministic portability and backup-replication proofs.
 - `ByteStoreLeaseManager` issues read leases for one owner, Knowledge Base, mount and path prefix. The manager checks its own clock and emits `lease.issued` and one terminal event, `lease.expired` or `lease.revoked`, even if nobody reads.
-- `store.verify` checks a replica against a `ContentReference`. `replicateVerifiedBackup` copies and verifies the target bytes. `cleanupExecutorStoreAfterCanonicalProof` requires independent canonical custody, then calls `store.delete(reference)` on the executor. A changed path stays intact. The report lists each unsuccessful removal and its reason.
+- `store.verify` checks a replica against a `ContentReference`. `replicateVerifiedBackup` copies and verifies the target bytes. Verification alone cannot prove independent custody: two stores can name the same entry. `ByteStore` does not remove executor files.
 
 ## Verification
 

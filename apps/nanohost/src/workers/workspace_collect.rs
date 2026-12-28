@@ -81,7 +81,8 @@ pub fn execute_collect_direct_with_ctx(
     ctx: &ExecCtx,
 ) -> WorkspaceCollectDelivery {
     let started = Instant::now();
-    if ctx.check().is_err() {
+    let scan = CollectCancelCtx::for_scan(ctx);
+    if scan.check().is_err() {
         return effect_failed(request_id, "collection allowance ended");
     }
     let mut command = match CollectCommand::validate_value(input) {
@@ -96,7 +97,7 @@ pub fn execute_collect_direct_with_ctx(
         Ok(resolved) => resolved,
         Err(reason) => return effect_failed(request_id, reason),
     };
-    if ctx.check().is_err() {
+    if scan.check().is_err() {
         return effect_failed(request_id, "collection allowance ended");
     }
     for view in native_provider_views {
@@ -121,12 +122,11 @@ pub fn execute_collect_direct_with_ctx(
             &store,
             resolved.worktree,
             started,
-            Some(CollectCancelCtx::Exec(ctx.as_deadline().clone())),
+            Some(scan),
         ) {
             Ok(collector) => collector,
             Err(()) => return effect_failed(request_id, "collection store unavailable"),
         };
-        collector.started = started;
         collector.collect(&command)
     })();
     for value in &mut command.native_provider_values {
@@ -882,6 +882,14 @@ pub(super) enum CollectCancelCtx {
 }
 
 impl CollectCancelCtx {
+    fn for_scan(transfer: &ExecCtx) -> Self {
+        Self::Exec(
+            transfer
+                .as_deadline()
+                .with_capped_duration(COLLECT_DEADLINE),
+        )
+    }
+
     fn deadline_at(&self) -> Instant {
         match self {
             Self::Exec(d) => d.deadline_at(),
@@ -2217,9 +2225,8 @@ impl WorkspaceCollector {
                 return Err(ScanFault::Failed);
             }
             let observed_oid = parse_oid(&outcome.stdout)?;
-            if (candidate_oid.as_ref() == Some(&observed_oid)
-                || staged.as_ref() == Some(&observed_oid))
-                && self.object_type(&observed_oid)? == "blob"
+            if candidate_oid.as_ref() == Some(&observed_oid)
+                || staged.as_ref() == Some(&observed_oid)
             {
                 self.note_scanned_blob(&observed_oid);
                 return Ok(observed_oid);
@@ -3254,17 +3261,35 @@ fn read_regular_at(dir: &OwnedFd, name: &str, cap: usize) -> Result<Option<Vec<u
     }
     let fd = openat_file(dir, name).map_err(|_| ScanFault::MetadataUnavailable)?;
     let opened = fstat(&fd).map_err(|_| ScanFault::MetadataUnavailable)?;
-    if entry_kind(opened.st_mode) != EntryKind::File || !same_file(&stat, &opened) {
+    if entry_kind(opened.st_mode) != EntryKind::File
+        || !same_file(&stat, &opened)
+        || stat.st_size != opened.st_size
+    {
         return Err(ScanFault::Failed);
     }
-    let mut file = File::from(fd).take(cap as u64 + 1);
+    read_regular_contents(&File::from(fd), &opened).map(Some)
+}
+
+fn read_regular_contents(file: &File, opened: &libc::stat) -> Result<Vec<u8>, ScanFault> {
+    // An EOF probe on a growing ignore file would spend one byte beyond the scan allowance.
+    let size = opened.st_size as u64;
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
+    file.take(size)
+        .read_to_end(&mut buf)
         .map_err(|_| ScanFault::MetadataUnavailable)?;
-    if buf.len() > cap {
+    let after = file
+        .metadata()
+        .map_err(|_| ScanFault::MetadataUnavailable)?;
+    if buf.len() as u64 != size
+        || after.len() != size
+        || after.mtime() != opened.st_mtime
+        || after.mtime_nsec() != opened.st_mtime_nsec
+        || after.ctime() != opened.st_ctime
+        || after.ctime_nsec() != opened.st_ctime_nsec
+    {
         return Err(ScanFault::Failed);
     }
-    Ok(Some(buf))
+    Ok(buf)
 }
 
 fn same_file(left: &libc::stat, right: &libc::stat) -> bool {
@@ -8029,6 +8054,79 @@ mod tests {
         assert_outcome(&mode_too_large, &recovery("candidate_too_large"));
         assert_eq!(mode_collector.state.as_ref().unwrap().head, mode_base);
         mode_collector.verify_pair(&mode_base).unwrap();
+    }
+
+    fn transfer_context(clock: Arc<dyn crate::exec_core::Clock>, ms: u64) -> ExecCtx {
+        ExecCtx::bind(
+            crate::exec_core::AttemptId::for_test(503),
+            OwnerBudget::new(ms, None, None),
+            clock.now(),
+            clock,
+            crate::exec_core::AttemptCancelHandle::new(),
+            EpochCancelToken::new(),
+        )
+    }
+
+    #[test]
+    fn m7_scan_expires_while_the_transfer_is_still_live() {
+        let fixture = Fixture::new();
+        let base = fixture.open().retain_worktree_as_base();
+        write_file(&fixture.worktree().join("changed"), b"new", 0o644);
+        let clock = Arc::new(crate::exec_core::ManualClock::new(0));
+        let transfer = transfer_context(clock.clone(), 300_000);
+        let scan = CollectCancelCtx::for_scan(&transfer);
+        let mut collector = WorkspaceCollector::open_with_fd_started_ctx(
+            Path::new(HOST_GIT),
+            &fixture.store(),
+            open_nofollow_dir(&fixture.worktree()).unwrap(),
+            Instant::now(),
+            Some(scan),
+        )
+        .unwrap();
+        let delivery = collector.collect_between(&command_for(&base, &base), || {
+            clock.advance_ms(121_000);
+        });
+        assert_eq!(
+            serde_json::from_slice::<Value>(&delivery.body()).unwrap()["outcome"],
+            "effect_failed"
+        );
+        assert!(transfer.check().is_ok());
+        assert_eq!(transfer.remaining(), Duration::from_secs(179));
+        let shorter = transfer_context(clock, 10_000);
+        assert_eq!(
+            CollectCancelCtx::for_scan(&shorter).deadline_at(),
+            shorter.deadline_at()
+        );
+    }
+
+    #[test]
+    fn m7_growing_ignore_file_never_reads_past_the_remaining_bytes() {
+        use std::io::Seek;
+        let fixture = Fixture::new();
+        let path = fixture.worktree().join("nested/.gitignore");
+        write_file(&path, &[b'x'; 32], 0o644);
+        let dir = open_nofollow_dir(path.parent().unwrap()).unwrap();
+        let mut collector = fixture.open();
+        collector.begin_attempt().unwrap();
+        collector.scanned_bytes = collector.limits.scan_bytes - 32;
+        collector
+            .load_ignore(&dir, b"nested", &mut WalkBudget::default())
+            .unwrap();
+        assert_eq!(collector.scanned_bytes, collector.limits.scan_bytes);
+        let fd = openat_file(&dir, ".gitignore").unwrap();
+        let opened = fstat(&fd).unwrap();
+        let mut file = File::from(fd);
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"y")
+            .unwrap();
+        assert!(matches!(
+            read_regular_contents(&file, &opened),
+            Err(ScanFault::Failed)
+        ));
+        assert_eq!(file.stream_position().unwrap(), 32);
     }
 
     #[test]
