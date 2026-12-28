@@ -11,7 +11,11 @@ import {
   CatalogIntegrityError,
   CatalogNotFoundError,
 } from '../catalog/resource-catalog.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
+import { OperationError } from '../operation-error-core.js';
+import {
+  StorageOperationRefusalError,
+  type StorageReadTx,
+} from '../storage/core-write-operation-table.js';
 import { resolveWorkspaceLightAppDefinition } from './light-app-catalog.js';
 import { assertSafeSchemaEvolution } from './schema.js';
 
@@ -26,6 +30,10 @@ export function catalogCall<T>(read: () => T): T {
   } catch (error) {
     if (error instanceof CatalogConflictError)
       throw new StorageOperationRefusalError('revision_conflict', undefined, { cause: error });
+    if (error instanceof OperationError && error.code === 'config_revision_conflict')
+      throw new StorageOperationRefusalError('revision_conflict', undefined, { cause: error });
+    if (error instanceof OperationError && error.code === 'recovery_required')
+      throw new StorageOperationRefusalError('recovery_required', undefined, { cause: error });
     if (error instanceof CatalogNotFoundError)
       throw new StorageOperationRefusalError('not_found', undefined, { cause: error });
     if (error instanceof CatalogInputError)
@@ -42,7 +50,8 @@ export function selectedSchema(
   input: { workspaceId: string; entryId: string; digest?: string | undefined },
   appId: string,
   schemaRevision: number,
-  previous?: LightAppAdmittedSchema
+  previous?: LightAppAdmittedSchema,
+  workspaceTx?: StorageReadTx
 ): { schema: LightAppAdmittedSchema; source: LightAppDefinitionSource } {
   const { entryId, workspaceId, digest } = input;
   const selected = catalogCall(() =>
@@ -51,6 +60,7 @@ export function selectedSchema(
       workspaceId,
       entryId,
       ...(digest === undefined ? {} : { digest }),
+      ...(workspaceTx === undefined ? {} : { tx: workspaceTx }),
     })
   );
   const schema = LightAppAdmittedSchemaSchema.parse({
