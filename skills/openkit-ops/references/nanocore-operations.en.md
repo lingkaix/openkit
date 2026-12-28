@@ -554,7 +554,7 @@ Use an administrator credential authorized for the target Workspace. Keep Worksp
 Because the Worker grant and person-Action grant may reference the same active Vault secret, one rotation of an active secret keeps both grants active and updates subsequent calls on both sides without changing bindings.
 
 1. Before replacing a Server-shared secret, [review its version and the accounts that keep permission](outside-systems.en.md#replace-a-saved-server-secret), then rotate it with `vault.server-mcp-secret-rotate` (`requestId`, `referenceId`, `expectedVersion`, and new `material` on stdin; include an approved future `expiresAt` if the secret has expired). For a Workspace secret, rotate it with `vault.secret-rotate` (`workspaceId`, `referenceId`, and new `material` on stdin; include an approved future `expiresAt` if the secret has expired).
-2. Verify the incremented `currentVersion` (and updated `expiresAt`, if replaced after expiry) with `vault.server-mcp-reference-list` or `vault.reference-list`, and confirm both grants remain active with `vault.server-mcp-grant-list` or `vault.grant-list`.
+2. Verify the incremented `currentVersion` with `vault.server-mcp-reference-list` or `vault.reference-list`. If the secret was still active, confirm that both grants remain active with `vault.server-mcp-grant-list` or `vault.grant-list`. If the secret had expired, its grants have ended: follow **Expired secrets** below to issue fresh grants and save the updated binding.
 
 What happens to calls during replacement:
 
