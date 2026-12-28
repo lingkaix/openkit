@@ -381,6 +381,8 @@ describe('Restore authority projection and activation parity (P0, A-IDN-22, A-PO
         root: '/nowhere',
         files: new Set(),
         replaced: null,
+        liveRoot: '/nowhere-live',
+        channelsBlocked: false,
         ownerUserId: absentOwner,
         now: NOW,
         restoredBy: { userId: ownerA, requestId: 'req-1' },

@@ -265,6 +265,8 @@ it('ends the old grant without treating unreadable later membership as a departu
     root: fixture.dataRoot,
     files: new Set(),
     replaced: null,
+    liveRoot: fixture.dataRoot,
+    channelsBlocked: false,
     ownerUserId,
     now,
     restoredBy: { userId: ownerUserId, requestId: randomUUID() },

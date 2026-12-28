@@ -132,7 +132,7 @@ beforeEach(async () => {
       predecessorTokenId: null,
       rotationOverlapExpiresAt: null,
       lastUsedAt: null,
-      lastUsedChannel: null,
+      lastUsedEntry: null,
       lastUsedSource: null,
     };
     const admitted = await completeAdmittedTransportAllocation(
