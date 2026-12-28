@@ -154,8 +154,17 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): boolean {
-    const validated = PolicyInterception.checkExposureOpen(input);
-    if (validated.open) return true;
+    const { exposure } = input;
+    if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
+    if (exposure.kind === 'independent') return true;
+    if (exposure.kind !== 'switchable' || !exposure.group.trim())
+      throw new Error('Operation exposure group is unavailable.');
+    const document = input.coreDb
+      ? readAdmittedPolicyDocument(input.coreDb, input.policy)
+      : validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT);
+    if (!compiledPolicyDocument(document).closedExposureGroups.has(exposure.group)) {
+      return true;
+    }
     // A control's author identifies its native admission, not the evaluated caller.
     // Losing that author's current authority never restores shared availability.
     if (!input.coreDb) {
@@ -165,26 +174,7 @@ export class PolicyInterception {
         503
       );
     }
-    readAdmittedPolicyDocument(input.coreDb, validated.document);
     return false;
-  }
-
-  /** Whether the configured Policy has no control for this group, which needs no stored decision. */
-  private static checkExposureOpen({
-    exposure,
-    policy: configured,
-  }: Pick<Parameters<typeof PolicyInterception.isExposureAvailable>[0], 'exposure' | 'policy'>):
-    | { readonly open: true }
-    | { readonly open: false; readonly document: PolicyDocumentV1 } {
-    if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
-    if (exposure.kind === 'independent') return { open: true };
-    if (exposure.kind !== 'switchable' || !exposure.group.trim())
-      throw new Error('Operation exposure group is unavailable.');
-    const document = validatePolicyDocument(configured ?? EMPTY_POLICY_DOCUMENT);
-    if (!compiledPolicyDocument(document).closedExposureGroups.has(exposure.group)) {
-      return { open: true };
-    }
-    return { open: false, document };
   }
 
   /** Async off-Main convenience wrapper for `isExposureAvailable` outside an active authority snapshot. */
@@ -196,11 +186,13 @@ export class PolicyInterception {
       | { readonly kind: 'independent'; readonly owner: string }
       | undefined;
   }): Promise<boolean> {
-    const validated = PolicyInterception.checkExposureOpen(input);
-    if (validated.open) return true;
+    if (!input.exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
+    if (input.exposure.kind === 'independent') return true;
+    if (input.exposure.kind !== 'switchable' || !input.exposure.group.trim())
+      throw new Error('Operation exposure group is unavailable.');
     if (!input.coreDb) return PolicyInterception.isExposureAvailable(input);
     return withAdmittedPolicySnapshot(input.coreDb.dataRoot, () =>
-      PolicyInterception.isExposureAvailable({ ...input, policy: validated.document })
+      PolicyInterception.isExposureAvailable(input)
     );
   }
 
@@ -218,7 +210,7 @@ export class PolicyInterception {
     if (!input.coreDb) return false;
     const thread = input.store.getThread(input.workspaceId, input.threadId);
     if (thread.visibility !== 'private' && thread.visibility !== 'workspace') return false;
-    const document = validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT);
+    const document = readAdmittedPolicyDocument(input.coreDb, input.policy);
     const now = new Date();
     const decision = evaluateProductAuthorization(
       input.coreDb,
@@ -237,10 +229,7 @@ export class PolicyInterception {
         authorCurrent: (id) => isCurrentServerPolicyAuthor(input.coreDb!, id),
       }
     );
-    if (decision.effect !== 'allow') return false;
-    // File presence is not human admission. Only the original confirmed native change enables it.
-    readAdmittedPolicyDocument(input.coreDb, document);
-    return true;
+    return decision.effect === 'allow';
   }
 
   /** Repeats the existing whole-volume audience meaning using actual native SQL readers. */

@@ -71,6 +71,13 @@
       "when": 1798400002000,
       "tag": "0009_vault_creation_request",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798400004000,
+      "tag": "0010_policy_revisions",
+      "breakpoints": true
     }
   ]
 }

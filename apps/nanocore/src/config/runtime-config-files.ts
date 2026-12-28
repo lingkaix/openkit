@@ -226,7 +226,6 @@ export interface AsyncRuntimeConfigFileService {
   readonly updateFile: (
     input: RuntimeConfigFileWriteInput,
     admission?: {
-      readonly policyWrite?: true;
       readonly requireUnchangedWorkspacePolicy?: true;
     }
   ) => Promise<RuntimeConfigFileWriteResponse>;
@@ -454,7 +453,6 @@ export class RuntimeConfigFileService {
   public async updateFile(
     input: RuntimeConfigFileWriteInput,
     admission?: {
-      readonly policyWrite?: true;
       readonly requireUnchangedWorkspacePolicy?: true;
     }
   ): Promise<RuntimeConfigFileWriteResponse> {
@@ -506,7 +504,6 @@ export class RuntimeConfigFileService {
       kind: input.kind,
       content: input.content,
       change: { kind: 'update', expectedRevision: input.expectedRevision },
-      allowPolicyWrite: admission?.policyWrite,
       requireUnchangedWorkspacePolicy: admission?.requireUnchangedWorkspacePolicy,
     });
 
@@ -821,7 +818,6 @@ export class RuntimeConfigFileService {
     readonly change:
       | { readonly kind: 'create' }
       | { readonly kind: 'update'; readonly expectedRevision: string | null | undefined };
-    readonly allowPolicyWrite?: boolean | undefined;
     readonly requireUnchangedWorkspacePolicy?: boolean | undefined;
   }): Promise<{
     readonly file: RuntimeConfigFileSummary;
@@ -835,7 +831,6 @@ export class RuntimeConfigFileService {
       kind: input.kind,
       content: input.content,
       change: input.change,
-      allowPolicyWrite: input.allowPolicyWrite,
       requireUnchangedWorkspacePolicy: input.requireUnchangedWorkspacePolicy,
     });
     switch (result.kind) {

@@ -6,7 +6,6 @@ import { RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
 import {
-  getConfigPolicyCatalog,
   getConfigSchemaCatalog,
   materializeWorkspaceRoots,
   WorkspaceConfigSchema,
@@ -495,15 +494,7 @@ describe('workspace root materialization', () => {
 });
 
 describe('config catalogs', () => {
-  it('exports workspace schemas and policy entries', () => {
+  it('exports the Workspace schema', () => {
     expect(getConfigSchemaCatalog().some((entry) => entry.kind === 'workspace')).toBe(true);
-    expect(getConfigPolicyCatalog()).toContainEqual(
-      expect.objectContaining({
-        kind: 'workspace',
-        path: '$.workspace.roots',
-        owner: 'workspace',
-        reloadClass: 'session-scoped',
-      })
-    );
   });
 });

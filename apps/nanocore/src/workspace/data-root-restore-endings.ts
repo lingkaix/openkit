@@ -2,7 +2,6 @@ import { lstatSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   type CatalogTargetKey,
-  checkWorkspacePolicyDocument,
   isUnavailableWorkspaceOperation,
   OpenKitConfigSchema,
   parseWorkspacePolicyDocument,
@@ -12,7 +11,6 @@ import {
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
 import { compareCodeUnits, type PolicyDocumentV1 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
 import { readCanonicalTextFileAsync, readLayoutDirectory } from '@openkit/storage';
 import { applyEdits, modify, type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
@@ -54,16 +52,6 @@ import {
   reconcileNanoHostCredentialsOnRestoreInTx,
 } from '../hosts/nanohost-transport-storage-ops.js';
 import { isPolicyRestriction } from '../policy/default-policy.js';
-import {
-  inspectServerPolicyAdmissionsInTx,
-  type RestoreServerPolicyAdmissionsSnapshot,
-  reconcileServerPolicyAdmissionsOnRestoreInTx,
-} from '../policy/policy-storage.js';
-import {
-  checkPolicyDocument,
-  UnavailablePolicyFeature,
-  validatePolicyDocument,
-} from '../policy/statements.js';
 import { pauseRestoredAutomations } from '../runtime/automation-storage-ops.js';
 import { settleRestoredSchedulerClaimsInTx } from '../runtime/execution-turn-storage-ops.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
@@ -76,6 +64,7 @@ import {
   workspaceGenerationPath,
   workspaceLiveDir,
 } from '../storage/fs-layout.js';
+import { writeInstallationAuditIdInTx } from '../storage/installation-audit.js';
 import { runObjectFactWrite } from '../storage/lifecycle-commit-p03.js';
 import {
   restoreFileStat,
@@ -84,7 +73,7 @@ import {
   withStagedDatabaseWrite,
 } from '../storage/migrate.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
-import { checkRestoreVersion, RestoreSourceUnreadableError } from './data-root-restore-record.js';
+import { RestoreSourceUnreadableError } from './data-root-restore-record.js';
 import { settleRestoredWork } from './workspace-drain.js';
 
 const REPLACED_ROOT_NAME_RE = /^(.+)\.replaced-(\d{8}T\d{6}Z-[0-9a-f]{8})$/;
@@ -172,20 +161,8 @@ interface ReplacedCoreInspection {
   readonly accessTokens: RestoreAccessTokenSnapshot;
   readonly channelBindings: RestoreChannelBindingsSnapshot;
   readonly workspaceRegistry: ReadonlyMap<string, WorkspaceRegistryRestoreRow>;
-  readonly serverPolicyAdmissions: RestoreServerPolicyAdmissionsSnapshot;
   readonly hasRecordedNanoHostOwner: boolean;
   readonly confirmedServerSupplyDigests: ReadonlyMap<CatalogTargetKey, string> | null;
-}
-
-interface ValidatedServerPolicy {
-  readonly rawMediation: unknown;
-  readonly hasActiveStatements: boolean;
-  readonly admissions: RestoreServerPolicyAdmissionsSnapshot;
-}
-
-interface ValidatedWorkspacePolicy {
-  readonly rawMediation: unknown;
-  readonly hasStatements: boolean;
 }
 
 /** Parses `<base>.replaced-<YYYYMMDDTHHMMSSZ>-<8hex>` or `<base>.restore-previous`. */
@@ -470,183 +447,6 @@ function parseStrictJsonc(text: string): unknown {
   return parsed;
 }
 
-function checkDocumentVersion(subject: string, document: unknown) {
-  if (document && typeof document === 'object' && 'schemaVersion' in document)
-    checkRestoreVersion(subject, document.schemaVersion);
-}
-
-async function readReplacedConfig(path: string, subject: string) {
-  const stat = await restoreFileStat(path);
-  if (!stat) throw new RestoreSourceUnreadableError(`${subject}: file is missing`);
-  if (!stat.isFile()) throw new RestoreSourceUnreadableError(`${subject}: expected a regular file`);
-  const raw = parseStrictJsonc(await readCanonicalTextFileAsync(path));
-  checkDocumentVersion(subject, raw);
-  return raw;
-}
-
-function checkReplacedConfig(
-  subject: string,
-  raw: unknown,
-  schema: typeof OpenKitConfigSchema | typeof WorkspaceConfigSchema
-) {
-  // A required feature can change the meaning of the rest of the document.
-  // Check each name independently, even when a sibling is malformed.
-  const features = (raw as { requiredFeatures?: unknown }).requiredFeatures;
-  if (Array.isArray(features)) {
-    const unavailable = features.filter(
-      (name) =>
-        typeof name === 'string' &&
-        name.length > 0 &&
-        !schema.shape.requiredFeatures.safeParse([name]).success
-    );
-    if (unavailable.length)
-      throw new Error(
-        `Required features unavailable in this release: ${JSON.stringify(unavailable)}`
-      );
-  }
-  const result = schema.safeParse(raw);
-  if (result.success) return;
-  if (result.error.issues.every(isUnavailableWorkspaceOperation))
-    throw new Error('Workspace Policy operation is unavailable in this release.');
-  throw new RestoreSourceUnreadableError(`${subject}: invalid configuration or policy schema`);
-}
-
-/** Reads and validates the replaced Server Policy together with its Core admission records. */
-async function inspectReplacedServerPolicy(
-  replacedPath: string,
-  admissions: RestoreServerPolicyAdmissionsSnapshot
-): Promise<ValidatedServerPolicy> {
-  const configPath = resolveDataRootPath(replacedPath, 'config', 'server.jsonc');
-  const raw = await readReplacedConfig(configPath, 'config/server.jsonc');
-  const rawMediation = (raw as { policy?: { mediation?: unknown } }).policy?.mediation;
-  checkDocumentVersion('Server Policy', rawMediation);
-  checkReplacedConfig('config/server.jsonc', raw, OpenKitConfigSchema);
-  if (rawMediation === undefined) {
-    if (admissions.policyWriteEffect === 'unknown') {
-      throw new RestoreSourceUnreadableError('last Server Policy write outcome is unknown');
-    }
-    return { rawMediation: undefined, hasActiveStatements: false, admissions };
-  }
-  const document = checkPolicyDocument(rawMediation);
-  if (document instanceof UnavailablePolicyFeature) throw document;
-  if (document instanceof Error)
-    throw new RestoreSourceUnreadableError('Server Policy is invalid', { cause: document });
-  const hasActiveStatements = document.statements.some(
-    (statement) => statement.state !== 'inactive'
-  );
-  if (hasActiveStatements) {
-    const digest = policyDigest(document);
-    if (!admissions.admittedRevisions.has(digest)) {
-      throw new RestoreSourceUnreadableError(
-        'Server Policy revision has no admitted policy.write decision'
-      );
-    }
-  } else if (admissions.policyWriteEffect === 'unknown') {
-    throw new RestoreSourceUnreadableError('last Server Policy write outcome is unknown');
-  }
-  return { rawMediation, hasActiveStatements, admissions };
-}
-
-/** Reads and validates one replaced Workspace's Policy from `config/workspace.jsonc`. */
-async function inspectReplacedWorkspacePolicy(
-  replacedPath: string,
-  workspaceId: string
-): Promise<ValidatedWorkspacePolicy> {
-  const configPath = resolveDataRootPath(
-    replacedPath,
-    'workspaces',
-    workspaceId,
-    'config',
-    'workspace.jsonc'
-  );
-  const raw = await readReplacedConfig(
-    configPath,
-    `Workspace ${workspaceId} config/workspace.jsonc`
-  );
-  const rawMediation = (raw as { workspace?: { policy?: { mediation?: unknown } } }).workspace
-    ?.policy?.mediation;
-  checkDocumentVersion('Workspace Policy', rawMediation);
-  checkReplacedConfig(`Workspace ${workspaceId} config`, raw, WorkspaceConfigSchema);
-  if (rawMediation === undefined) {
-    return { rawMediation: undefined, hasStatements: false };
-  }
-  const document = checkWorkspacePolicyDocument(workspaceId, rawMediation);
-  if (document instanceof Error)
-    throw new RestoreSourceUnreadableError(`Workspace ${workspaceId} Policy is invalid`, {
-      cause: document,
-    });
-  return { rawMediation, hasStatements: document.statements.length > 0 };
-}
-
-/** Splices only `policy.mediation` into `stagingRoot/config/server.jsonc` and validates the result. */
-async function applyServerPolicyToStagedConfig(
-  stagingRoot: string,
-  rawMediation: unknown
-): Promise<boolean> {
-  const configPath = resolveDataRootPath(stagingRoot, 'config', 'server.jsonc');
-  const beforeText = await readCanonicalTextFileAsync(configPath);
-  const beforeParsed = parseStrictJsonc(beforeText) as {
-    readonly policy?: { readonly mediation?: unknown };
-  };
-  if (rawMediation === undefined && beforeParsed.policy?.mediation === undefined) {
-    return false;
-  }
-  const edits = modify(beforeText, ['policy', 'mediation'], rawMediation, JSONC_FORMATTING);
-  const afterText = applyEdits(beforeText, edits);
-  const afterParsed = parseStrictJsonc(afterText) as {
-    readonly policy?: { readonly mediation?: unknown };
-  };
-  OpenKitConfigSchema.parse(afterParsed);
-  if (afterParsed.policy?.mediation !== undefined) {
-    validatePolicyDocument(afterParsed.policy.mediation);
-  }
-  if (afterText !== beforeText) {
-    writeFileAtomic(configPath, afterText);
-    return true;
-  }
-  return beforeParsed.policy?.mediation !== undefined || rawMediation !== undefined;
-}
-
-/** Splices only `workspace.policy.mediation` (and required feature when needed) into staged `workspace.jsonc`. */
-async function applyWorkspacePolicyToStagedConfig(
-  stagingRoot: string,
-  workspaceId: string,
-  policy: ValidatedWorkspacePolicy
-): Promise<boolean> {
-  const configPath = resolveDataRootPath(
-    stagingRoot,
-    'workspaces',
-    workspaceId,
-    'config',
-    'workspace.jsonc'
-  );
-  const beforeText = await readCanonicalTextFileAsync(configPath);
-  const beforeParsed = WorkspaceConfigSchema.parse(parseStrictJsonc(beforeText));
-  if (policy.rawMediation === undefined && beforeParsed.workspace.policy?.mediation === undefined) {
-    return false;
-  }
-  let afterText = applyEdits(
-    beforeText,
-    modify(beforeText, ['workspace', 'policy', 'mediation'], policy.rawMediation, JSONC_FORMATTING)
-  );
-  if (policy.hasStatements) {
-    const requiredFeatures = [
-      ...new Set([...(beforeParsed.requiredFeatures ?? []), WORKSPACE_RESOURCE_POLICY_FEATURE]),
-    ];
-    afterText = applyEdits(
-      afterText,
-      modify(afterText, ['requiredFeatures'], requiredFeatures, JSONC_FORMATTING)
-    );
-  }
-  const afterParsed = WorkspaceConfigSchema.parse(parseStrictJsonc(afterText));
-  if (afterParsed.workspace.policy?.mediation !== undefined) {
-    parseWorkspacePolicyDocument(workspaceId, afterParsed.workspace.policy.mediation);
-  }
-  if (afterText === beforeText) return false;
-  writeFileAtomic(configPath, afterText);
-  return true;
-}
-
 /** Reads the Workspace's display name from the staged backup config, if readable. */
 async function readStagedWorkspaceName(
   stagingRoot: string,
@@ -772,10 +572,8 @@ export async function reconcileStagedRestoreEndings(input: {
     const unreadableOwners = new Map<string, string>();
     let replacedCore: ReplacedCoreInspection | null = null;
     let replacedNanoHost: RestoreNanoHostCredentialsSnapshot | null = null;
-    let presentServerPolicy: ValidatedServerPolicy | null = null;
     const workspaceMemberships = new Map<string, RestoreWorkspaceMembershipSnapshot>();
     const workspaceSupplyDigests = new Map<string, ReadonlyMap<CatalogTargetKey, string> | null>();
-    const workspacePolicies = new Map<string, ValidatedWorkspacePolicy>();
     const deletedWorkspaces = new Set<string>();
 
     if (input.replacesSource.mode !== 'none' && input.replacesSource.replacedPath) {
@@ -803,7 +601,6 @@ export async function reconcileStagedRestoreEndings(input: {
               `SELECT workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision
              FROM workspace_registry`
             );
-            const serverPolicyAdmissions = inspectServerPolicyAdmissionsInTx(tx);
             const hasRecordedNanoHostOwner = Boolean(
               tx.get('SELECT 1 FROM server_settings WHERE key = ?', 'storage.server-owner:nanohost')
             );
@@ -817,7 +614,6 @@ export async function reconcileStagedRestoreEndings(input: {
               accessTokens,
               channelBindings,
               workspaceRegistry: new Map(registryRows.map((row) => [row.workspace_id, row])),
-              serverPolicyAdmissions,
               hasRecordedNanoHostOwner,
               confirmedServerSupplyDigests,
             };
@@ -831,10 +627,6 @@ export async function reconcileStagedRestoreEndings(input: {
         unreadableOwners.set(
           'core',
           `Core database (users, passwords, Tokens, channel pairings, Workspace ownership) could not be read (${error.reason}); backup time is ${input.backupCreatedAt}.`
-        );
-        unreadableOwners.set(
-          'server-policy',
-          `Server Policy cannot be verified because the replaced Core database could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
         );
       }
 
@@ -876,24 +668,7 @@ export async function reconcileStagedRestoreEndings(input: {
         }
       }
 
-      // 3. Server Policy owner (file + Core admission together)
-      if (replacedCore) {
-        try {
-          presentServerPolicy = await inspectReplacedServerPolicy(
-            replacedPath,
-            replacedCore.serverPolicyAdmissions
-          );
-        } catch (error) {
-          if (!(error instanceof RestoreSourceUnreadableError))
-            throw new Error(inspectionMessage('Server Policy', error), { cause: error });
-          unreadableOwners.set(
-            'server-policy',
-            `Server Policy (config/server.jsonc and its admitted write) could not be read or verified (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
-          );
-        }
-      }
-
-      // 4. Per-Workspace DB and Policy owners
+      // 3. Per-Workspace DB owners (Server and Workspace Policies return to capture under A-FLT-98).
       for (const stagedWs of stagedWorkspaces) {
         const wsId = stagedWs.workspace_id;
         const replacedWsRow = replacedCore?.workspaceRegistry.get(wsId);
@@ -906,19 +681,6 @@ export async function reconcileStagedRestoreEndings(input: {
         if (isDeletedInReplaced) {
           deletedWorkspaces.add(wsId);
           continue;
-        }
-
-        // Workspace Policy (file) can be checked even if Core DB is unreadable.
-        try {
-          const wsPolicy = await inspectReplacedWorkspacePolicy(replacedPath, wsId);
-          workspacePolicies.set(wsId, wsPolicy);
-        } catch (error) {
-          if (!(error instanceof RestoreSourceUnreadableError))
-            throw new Error(inspectionMessage(`Workspace ${wsId} Policy`, error), { cause: error });
-          unreadableOwners.set(
-            `workspace-policy:${wsId}`,
-            `Workspace Policy for ${wsId} (config/workspace.jsonc) could not be read (${error.reason}); restrictions made after ${input.backupCreatedAt} would be lost.`
-          );
         }
 
         // Workspace DB (memberships & invitations) needs active_db_generation from Core.
@@ -1000,11 +762,6 @@ export async function reconcileStagedRestoreEndings(input: {
       );
       notices.push(passwordBackupNotice(input.backupCreatedAt));
     }
-    if (!presentServerPolicy) {
-      notices.push(
-        `Server Policy could not be compared: restrictions made for the server after ${input.backupCreatedAt} are lost.`
-      );
-    }
 
     // Compute required post-backup Workspace owners so users FK stays satisfied when updating owner_user_id.
     const requiredOwnerUserIds: string[] = [];
@@ -1067,10 +824,6 @@ export async function reconcileStagedRestoreEndings(input: {
         now
       );
 
-      if (presentServerPolicy) {
-        reconcileServerPolicyAdmissionsOnRestoreInTx(tx, presentServerPolicy.admissions);
-      }
-
       const schedulerResult = settleRestoredSchedulerClaimsInTx(tx, now);
       const disabledServerTargets = disableCatalogToolsOnRestore({
         tx,
@@ -1124,10 +877,8 @@ export async function reconcileStagedRestoreEndings(input: {
       );
     }
 
-    // 2. Reconcile staged Server Policy config file (policy.mediation only).
-    const serverPolicyApplied = presentServerPolicy
-      ? await applyServerPolicyToStagedConfig(input.stagingRoot, presentServerPolicy.rawMediation)
-      : false;
+    // 2. Whole-deployment restore keeps captured Server and Workspace SQLite Policies under A-FLT-98.
+    const serverPolicyApplied = false;
 
     // 3. Reconcile staged NanoHost database (enrolments and transport tokens).
     const nanoHostResult = stagedHasNanoHost
@@ -1139,7 +890,7 @@ export async function reconcileStagedRestoreEndings(input: {
     // 4. Reconcile each non-deleted staged Workspace (memberships, invitations, waiting work, schedules, tools/connectors, Policy).
     let removedWorkspaceMembers = 0;
     let revokedWorkspaceInvitations = 0;
-    let updatedWorkspacePolicies = 0;
+    const updatedWorkspacePolicies = 0;
     let restrictedDeletedWorkspacePolicies = 0;
     let settledRestoredTurns = 0;
     let pausedAutomations = 0;
@@ -1269,17 +1020,6 @@ export async function reconcileStagedRestoreEndings(input: {
         if (await restrictDeletedWorkspacePolicyInStagedConfig(input.stagingRoot, wsId)) {
           restrictedDeletedWorkspacePolicies += 1;
         }
-      } else {
-        const wsPolicy = workspacePolicies.get(wsId);
-        if (wsPolicy) {
-          if (await applyWorkspacePolicyToStagedConfig(input.stagingRoot, wsId, wsPolicy)) {
-            updatedWorkspacePolicies += 1;
-          }
-        } else {
-          notices.push(
-            `Workspace Policy for ${wsLabel} could not be compared: restrictions made for ${wsLabel} after ${input.backupCreatedAt} are lost.`
-          );
-        }
       }
     }
 
@@ -1312,7 +1052,8 @@ export async function reconcileStagedRestoreEndings(input: {
       disabledSupplyTargets: disabledSupplyTargets.length,
     };
 
-    // 5. Record one Audit event in the restored Core database with backup ID, counts, and operator statement.
+    // 5. Record one fresh Audit event in the restored Core database and advance the Storage-only
+    //    installation audit reference before atomic root publication (R1 repeated-restore freshness).
     const auditEventId = withStagedDatabaseWrite(coreDbPath(input.stagingRoot), 'core', (tx) => {
       const event = prepareAuditEvent({
         workspaceId: null,
@@ -1334,6 +1075,11 @@ export async function reconcileStagedRestoreEndings(input: {
         }),
       });
       appendAuditEvent(tx, event);
+      writeInstallationAuditIdInTx(tx, {
+        auditEventId: event.id,
+        now: nowIso,
+        allowReplace: true,
+      });
       return event.id;
     });
 

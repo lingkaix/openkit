@@ -65,7 +65,7 @@ import {
   type StoredPermissionDecisionRecord,
   toStoragePolicyActor,
 } from './permission-decisions.js';
-import { readPolicyWriteEffectOffMain } from './policy-storage.js';
+import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import {
   EMPTY_POLICY_DOCUMENT,
   groupWithoutSwitch,
@@ -224,15 +224,11 @@ export async function describeShippedDefaults(
   userId: string
 ) {
   if (document.statements.length > 0) return null;
-  const effect = await readPolicyWriteEffectOffMain(dataRoot, CORE_CALLER);
-  if (effect === 'took-effect') return null;
+  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+  if (active.initialized && !active.shippedDefaultsApply) return null;
   return {
-    state: effect === 'none' ? ('active' as const) : ('unknown' as const),
-    note: `${
-      effect === 'none'
-        ? 'Nobody has written a Policy, so OpenKit answers in private conversations and in conversations that all members of a Workspace see. The first applied Policy ends these defaults.'
-        : 'It is not known whether the last Policy change took effect, so OpenKit answers in no conversation until a Policy is applied.'
-    } The applied Policy keeps a default only when it includes the statement for it. Such a statement then belongs to the person who applies it, and ends when that person is no longer an administrator.`,
+    state: 'active' as const,
+    note: 'Nobody has written a Policy, so OpenKit answers in private conversations and in conversations that all members of a Workspace see. The first applied Policy ends these defaults. The applied Policy keeps a default only when it includes the statement for it. Such a statement then belongs to the person who applies it, and ends when that person is no longer an administrator.',
     statements: SHIPPED_CONTEXT_PRESETS.map((id) =>
       contextPresetStatement(id, userId, new Date().toISOString())
     ),
@@ -267,32 +263,44 @@ export async function preparePolicyConfiguration(input: {
   readonly shadowEvidenceByWorkspace?: Readonly<Record<string, PolicyShadowEvidence>> | undefined;
 }) {
   requireAdministratorOperation(input.coreDb, input.actor, 'workspace.configure');
+  const active = await readActiveServerPolicyOffMain(input.coreDb.dataRoot, CORE_CALLER);
   const read = await input.files.readFile('server.jsonc');
-  if (read.file.revision !== input.request.expectedRevision)
-    throw new RuntimeConfigFileServiceError(
-      'config_revision_conflict',
-      'Policy configuration base revision changed.',
-      409
-    );
   const raw = parseJsoncObject(read.content, 'server.jsonc');
-  const config = OpenKitConfigSchema.parse(raw);
-  const currentDocument = validatePolicyDocument(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT);
-  if (
-    compiledPolicyDigest(currentDocument) !==
-    compiledPolicyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
-  )
-    throw new RuntimeConfigFileServiceError(
-      'policy_reload_required',
-      'Policy file and loaded revision differ.',
-      409
-    );
+  let currentDocument: PolicyDocumentV1;
+  if (active.initialized && active.headRevisionId && active.document) {
+    if (active.headRevisionId !== input.request.expectedRevision) {
+      throw new RuntimeConfigFileServiceError(
+        'config_revision_conflict',
+        'Policy configuration base revision changed.',
+        409
+      );
+    }
+    currentDocument = validatePolicyDocument(active.document);
+  } else {
+    if (read.file.revision !== input.request.expectedRevision)
+      throw new RuntimeConfigFileServiceError(
+        'config_revision_conflict',
+        'Policy configuration base revision changed.',
+        409
+      );
+    const config = OpenKitConfigSchema.parse(raw);
+    currentDocument = validatePolicyDocument(config.policy?.mediation ?? EMPTY_POLICY_DOCUMENT);
+    if (
+      compiledPolicyDigest(currentDocument) !==
+      compiledPolicyDigest(validatePolicyDocument(input.loadedPolicy ?? EMPTY_POLICY_DOCUMENT))
+    )
+      throw new RuntimeConfigFileServiceError(
+        'policy_reload_required',
+        'Policy file and loaded revision differ.',
+        409
+      );
+  }
   const proposed = PolicyDocumentV1Schema.parse(input.request.changes.proposed);
   // The investigation agent needs a responsible person, so it starts with the first Policy that a
   // person writes. After a write took effect it is not added again, also when somebody removed it.
-  const effect = await readPolicyWriteEffectOffMain(input.coreDb.dataRoot, CORE_CALLER);
   const isEmpty = currentDocument.statements.length === 0;
-  const reviewed = effect === 'took-effect' || (effect === 'unknown' && !isEmpty);
-  const shipped = effect !== 'took-effect' && isEmpty;
+  const shipped = active.initialized ? active.shippedDefaultsApply && isEmpty : isEmpty;
+  const reviewed = !shipped;
   if (
     !reviewed &&
     !proposed.statements.some(
@@ -755,6 +763,31 @@ export async function preparePolicyConfiguration(input: {
     mediation: prepared.document,
   };
   const content = `${JSON.stringify({ ...raw, policy: nextPolicy }, null, 2)}\n`;
+  if (active.initialized && active.headRevisionId) {
+    const plan = {
+      status: 'valid' as const,
+      changes: [],
+      warnings: [...warnings.map(({ code, message }) => ({ code, message })), ...planWarnings],
+    };
+    return {
+      warnings,
+      ...(shippedDefaults ? { shippedDefaults } : {}),
+      plan,
+      current: {
+        read: {
+          ...read,
+          file: { ...read.file, revision: active.headRevisionId },
+        },
+        value: currentDocument,
+      },
+      changes: { proposed: prepared.document, rationale: input.request.changes.rationale },
+      before: currentDocument,
+      after: prepared.document,
+      content,
+      policyProposal: proposal,
+      restartRequired: false,
+    };
+  }
   const validation = await input.files.validate({
     files: [{ id: 'server.jsonc', content }],
     mode: 'safe',

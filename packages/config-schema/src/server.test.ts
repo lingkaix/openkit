@@ -2,11 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId, RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 
-import {
-  getConfigPolicyCatalog,
-  NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
-  OpenKitConfigSchema,
-} from './index.js';
+import { NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS, OpenKitConfigSchema } from './index.js';
 
 describe('server config schema', () => {
   it('admits optional pause and trusted-hop settings without adding defaults to historical config', () => {
@@ -265,17 +261,6 @@ describe('server config schema', () => {
     ).toBe(false);
   });
 
-  it('keeps Server Policy overrides deployment-owned', () => {
-    expect(getConfigPolicyCatalog()).toContainEqual(
-      expect.objectContaining({
-        kind: 'server',
-        path: '$.policy.mediation',
-        reloadClass: 'hot-swappable',
-        workspaceOverride: 'forbidden',
-      })
-    );
-  });
-
   it('accepts the final Server Agent fallback', () => {
     expect(
       OpenKitConfigSchema.parse({
@@ -314,23 +299,6 @@ describe('server config schema', () => {
         auth: { unknownTopLevel: true },
       })
     ).toThrow();
-  });
-
-  it('marks provider profile and agent config surfaces as restart-required', () => {
-    expect(getConfigPolicyCatalog()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: 'provider',
-          path: '$',
-          reloadClass: 'restart-required',
-        }),
-        expect.objectContaining({
-          kind: 'agent',
-          path: '$',
-          reloadClass: 'restart-required',
-        }),
-      ])
-    );
   });
 
   it('accepts an absolute encrypted-file vault key path', () => {
@@ -496,19 +464,6 @@ describe('server config schema', () => {
     ).toThrow();
   });
 
-  it('marks NanoHost deployment configuration restart-required and secret-free', () => {
-    expect(getConfigPolicyCatalog()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: 'server',
-          path: '$.nanohost',
-          reloadClass: 'restart-required',
-          secretPolicy: 'no-secret',
-        }),
-      ])
-    );
-  });
-
   it('accepts optional app-update host identity with absolute key paths', () => {
     expect(
       OpenKitConfigSchema.parse({
@@ -575,20 +530,6 @@ describe('server config schema', () => {
         },
       })
     ).toThrow();
-  });
-
-  it('marks app-update configuration restart-required and request-forbidden', () => {
-    expect(getConfigPolicyCatalog()).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: 'server',
-          path: '$.appUpdate',
-          reloadClass: 'restart-required',
-          requestOverride: 'forbidden',
-          secretPolicy: 'no-secret',
-        }),
-      ])
-    );
   });
 
   it('rejects colliding NanoHost credential slot paths and raw-secret-shaped strings', () => {

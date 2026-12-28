@@ -6,23 +6,19 @@ import { OperationError } from '../operation-error-core.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { compiledPolicyDigest, compiledPolicyDocument } from './compiled-policy.js';
 import type { AuthorityDataRoot } from './operation-authorizer.js';
-import {
-  listServerPermissionDecisionsOffMain,
-  type PolicyWriteEffect,
-  readPolicyWriteEffectOffMain,
-} from './policy-storage.js';
+import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from './statements.js';
 
-/** Server Policy parsed and digested once per loaded configuration snapshot. */
+/** Server Policy parsed and digested once per active revision snapshot. */
 export interface CompiledServerPolicy {
   readonly document: PolicyDocumentV1;
-  /** Canonical digest of `document`, computed once on load when active statements exist. */
+  /** Canonical digest of `document`, computed once when active statements exist. */
   readonly revision: string;
-  /** Whether any statement has `state !== 'inactive'` and must match an admitted Policy write. */
+  /** Whether any statement has `state !== 'inactive'`. */
   readonly hasActiveStatements: boolean;
   /** Whether any active statement is a Server-anchored human ordinary user prohibition. */
   readonly hasUserProhibitions: boolean;
-  /** Exact raw `policy.mediation` object reference compiled into this snapshot, for fail-closed invalid-snapshot hits. */
+  /** Exact raw input object reference when compiled from a fallback test fixture. */
   readonly rawInput?: unknown;
   /** Captured validation/parse failure so serving authorization fails closed instead of ignoring Policy. */
   readonly invalidError?: Error | undefined;
@@ -38,7 +34,7 @@ export const EMPTY_COMPILED_SERVER_POLICY: CompiledServerPolicy = {
   hasUserProhibitions: false,
 };
 
-/** Parses and hashes Server Policy once when a configuration snapshot is loaded or reloaded. */
+/** Parses and hashes Server Policy once per loaded revision snapshot. */
 export function compileServerPolicy(input: unknown): CompiledServerPolicy {
   if (input === undefined || input === null) {
     return EMPTY_COMPILED_SERVER_POLICY;
@@ -65,68 +61,114 @@ export function compileServerPolicy(input: unknown): CompiledServerPolicy {
   }
 }
 
-/** Off-Main snapshot of admitted server `policy.write` revisions and loaded Server Policy for one `dataRoot`. */
+/** Off-Main snapshot of the authoritative active Server Policy revision for one `dataRoot`. */
 export interface PolicyAdmissionSnapshot {
   readonly dataRoot: string;
+  /** Active Server Policy revision ID from Core SQLite (`policy_heads`) when initialized. */
+  readonly headRevisionId?: string | null | undefined;
+  /** Active Server Policy content digest set (sole active revision). */
   readonly admittedRevisions: ReadonlySet<string>;
-  /** How many Policy writes are recorded. It only grows, also when a write brings old content back. */
+  /** Number of committed Server Policy publications in `policy_revisions`. */
   readonly writes: number;
-  /**
-   * Server Policy loaded with this admission snapshot.
+  /** Active Server Policy loaded with this snapshot.
    * `undefined` means Server Policy was not loaded and must fail closed with 503.
    */
   readonly serverPolicy?: CompiledServerPolicy | undefined;
-  /** Whether a Policy write ever took effect. Read only for an empty Policy, which cannot say it. */
-  readonly policyWriteEffect?: PolicyWriteEffect | undefined;
+  /** Active Workspace Policies read from Workspace SQLite (`policy_heads`) in this request snapshot. */
+  readonly workspacePolicies?: ReadonlyMap<string, PolicyDocumentV1> | undefined;
+  /** Whether shipped defaults apply (initial `'shipped-defaults'` origin with empty statements). */
+  readonly shippedDefaultsApply?: boolean | undefined;
+  /** Derived Policy write-effect posture (`'none'` when untouched shipped defaults apply). */
+  readonly policyWriteEffect?: 'none' | 'took-effect' | 'unknown' | undefined;
+  /** True when loaded directly from Core SQLite `policy_heads` / `policy_revisions`. */
+  readonly fromRevisionStore?: boolean | undefined;
 }
 
-/** Runtime configuration surface providing the one pre-compiled Server Policy for this process. */
+/** Runtime configuration surface carrying optional fallback Server Policy for test fixtures. */
 export interface CompiledServerPolicyRuntimeConfig {
   readonly current: () => { readonly compiledServerPolicy: CompiledServerPolicy };
 }
 
-/** Minimal owner shape carrying `dataRoot` and optional live `runtimeConfig` for O(1) Server Policy reads. */
+/** Minimal owner shape carrying `dataRoot` and optional `runtimeConfig`. */
 export interface PolicySnapshotOwner {
   readonly dataRoot: string;
   readonly runtimeConfig?: CompiledServerPolicyRuntimeConfig | undefined;
 }
 
 const policyAdmissionStorage = new AsyncLocalStorage<PolicyAdmissionSnapshot>();
-const loadedServerPolicies = new Map<string, () => CompiledServerPolicy>();
+const fallbackTestPolicies = new Map<string, () => CompiledServerPolicy>();
 
 /**
- * Registers the serving process's loaded Server Policy reader for one canonical `dataRoot`.
- * Every serving authorization path for that root reads this one loaded snapshot instead of disk.
+ * Registers a fallback compiled Server Policy reader for test fixtures that do not initialize
+ * Core `policy_heads`. Whenever Core SQLite has an initialized Policy head, the database revision
+ * always wins over any fallback reader.
  */
 export function registerLoadedServerPolicy(
   dataRoot: string,
   read: () => CompiledServerPolicy
 ): () => void {
   const key = resolve(dataRoot);
-  loadedServerPolicies.set(key, read);
+  fallbackTestPolicies.set(key, read);
   return () => {
-    if (loadedServerPolicies.get(key) === read) loadedServerPolicies.delete(key);
+    if (fallbackTestPolicies.get(key) === read) fallbackTestPolicies.delete(key);
   };
 }
 
-/** Reads the serving process's loaded Server Policy for `dataRoot`, or `undefined` when unloaded. */
+/** Reads the fallback test-fixture Server Policy for `dataRoot`, or `undefined` when absent. */
 export function resolveLoadedServerPolicy(dataRoot: string): CompiledServerPolicy | undefined {
-  return loadedServerPolicies.get(resolve(dataRoot))?.();
+  return fallbackTestPolicies.get(resolve(dataRoot))?.();
 }
 
-/** Extracts the pre-compiled Server Policy from a live `RuntimeConfigManager`. */
+/** Extracts fallback compiled Server Policy from `RuntimeConfigManager` when present. */
 export function compiledServerPolicyFromRuntimeConfig(
   runtimeConfig: CompiledServerPolicyRuntimeConfig | undefined
 ): CompiledServerPolicy | undefined {
   return runtimeConfig?.current().compiledServerPolicy;
 }
 
-/** Whether a decision failed because admitted Policy revisions or Server Policy were not loaded. */
+/** Builds a `PolicyAdmissionSnapshot` directly from the ordered Core authority read result. */
+export function buildPolicySnapshotFromActiveServerPolicy(
+  dataRoot: string,
+  active: {
+    readonly headRevisionId: string;
+    readonly contentDigest: string;
+    readonly document: PolicyDocumentV1;
+    readonly shippedDefaultsApply: boolean;
+    readonly writes: number;
+  },
+  workspacePolicies?: ReadonlyMap<string, PolicyDocumentV1>
+): PolicyAdmissionSnapshot {
+  const compiled = compileServerPolicy(active.document);
+  return {
+    dataRoot,
+    headRevisionId: active.headRevisionId,
+    admittedRevisions: new Set([active.contentDigest, compiled.revision]),
+    writes: active.writes,
+    serverPolicy: compiled,
+    ...(workspacePolicies && workspacePolicies.size > 0 ? { workspacePolicies } : {}),
+    shippedDefaultsApply: active.shippedDefaultsApply,
+    policyWriteEffect: active.shippedDefaultsApply ? 'none' : 'took-effect',
+    fromRevisionStore: true,
+  };
+}
+
+/**
+ * Returns the active Workspace Policy read from Workspace SQLite (`policy_heads`) in the bound
+ * request snapshot, or `undefined` when this Workspace has no SQLite head in the snapshot.
+ */
+export function readAdmittedWorkspacePolicy(
+  owner: AuthorityDataRoot,
+  workspaceId: string
+): PolicyDocumentV1 | undefined {
+  return resolveAdmittedPolicySnapshot(owner.dataRoot)?.workspacePolicies?.get(workspaceId);
+}
+
+/** Whether a decision failed because active Policy revision state was unavailable. */
 export function isPolicyAdmissionUnavailable(error: unknown): boolean {
   return error instanceof OperationError && error.code === 'policy_admission_unavailable';
 }
 
-/** Returns the active off-Main Policy admission snapshot when bound for `dataRoot`. */
+/** Returns the active off-Main Policy snapshot when bound for `dataRoot`. */
 export function resolveAdmittedPolicySnapshot(
   dataRoot: string
 ): PolicyAdmissionSnapshot | undefined {
@@ -134,7 +176,7 @@ export function resolveAdmittedPolicySnapshot(
   return active && active.dataRoot === dataRoot ? active : undefined;
 }
 
-/** Runs `fn` with a pre-loaded off-Main Policy admission snapshot bound for `snapshot.dataRoot`. */
+/** Runs `fn` with a pre-loaded off-Main Policy snapshot bound for `snapshot.dataRoot`. */
 export function runWithAdmittedPolicySnapshot<T>(
   snapshot: PolicyAdmissionSnapshot,
   fn: () => T
@@ -142,100 +184,94 @@ export function runWithAdmittedPolicySnapshot<T>(
   return policyAdmissionStorage.run(snapshot, fn);
 }
 
-/** Loads all admitted server `policy.write` revisions and Server Policy off Main. */
+/**
+ * Loads the active Server Policy revision off-Main directly from Core SQLite (`policy_heads`).
+ * Never scans `permission_decisions` history to decide live authorization.
+ */
 export async function readAdmittedPolicyRevisionsOffMain(
   dataRoot: string,
-  precompiledServerPolicy?: CompiledServerPolicy | undefined
+  fallbackPrecompiled?: CompiledServerPolicy | undefined
 ): Promise<PolicyAdmissionSnapshot> {
-  const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER, {
-    kind: 'policy-write',
-  });
-  const admittedRevisions = new Set<string>();
-  for (const decision of decisions) {
-    const summary = decision.resourceSummary;
-    const revision =
-      summary && typeof summary === 'object' && 'policyRevision' in summary
-        ? (summary as { policyRevision?: unknown }).policyRevision
-        : undefined;
-    if (typeof revision === 'string' && revision.length > 0) {
-      admittedRevisions.add(revision);
-    }
+  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+  if (active.initialized && active.headRevisionId && active.contentDigest && active.document) {
+    return buildPolicySnapshotFromActiveServerPolicy(dataRoot, {
+      headRevisionId: active.headRevisionId,
+      contentDigest: active.contentDigest,
+      document: active.document,
+      shippedDefaultsApply: active.shippedDefaultsApply,
+      writes: active.writes,
+    });
   }
-  const serverPolicy = precompiledServerPolicy ?? resolveLoadedServerPolicy(dataRoot);
+  const serverPolicy = fallbackPrecompiled ?? resolveLoadedServerPolicy(dataRoot);
   return {
     dataRoot,
-    admittedRevisions,
-    writes: decisions.length,
-    ...(serverPolicy === undefined || serverPolicy.document.statements.length === 0
-      ? {
-          policyWriteEffect:
-            decisions.length === 0
-              ? ('none' as const)
-              : await readPolicyWriteEffectOffMain(dataRoot, CORE_CALLER),
-        }
-      : {}),
+    headRevisionId: null,
+    admittedRevisions: new Set(),
+    writes: 0,
+    shippedDefaultsApply:
+      serverPolicy === undefined || serverPolicy.document.statements.length === 0,
+    fromRevisionStore: false,
     ...(serverPolicy !== undefined ? { serverPolicy } : {}),
   };
 }
 
-/** Loads admitted server Policy revisions and Server Policy off Main and runs `fn` with that snapshot bound. */
+/** Loads active Server Policy revision off-Main and runs `fn` with that snapshot bound. */
 export async function withAdmittedPolicySnapshot<T>(
   ownerOrDataRoot: string | PolicySnapshotOwner,
   fn: () => T | Promise<T>
 ): Promise<T> {
   const dataRoot = typeof ownerOrDataRoot === 'string' ? ownerOrDataRoot : ownerOrDataRoot.dataRoot;
-  const compiled =
+  const fallback =
     typeof ownerOrDataRoot === 'string'
       ? undefined
       : compiledServerPolicyFromRuntimeConfig(ownerOrDataRoot.runtimeConfig);
-  const snapshot = await readAdmittedPolicyRevisionsOffMain(dataRoot, compiled);
+  const snapshot = await readAdmittedPolicyRevisionsOffMain(dataRoot, fallback);
   return policyAdmissionStorage.run(snapshot, fn);
 }
 
-/** @throws OperationError when the caller runs outside an admission, where nothing was loaded. */
 function requireSnapshot({ dataRoot }: AuthorityDataRoot): PolicyAdmissionSnapshot {
   const snapshot = resolveAdmittedPolicySnapshot(dataRoot);
-  if (!snapshot)
+  if (!snapshot) {
     throw new OperationError(
       'policy_admission_unavailable',
-      'Admitted Policy revision snapshot is unavailable.',
+      'Active Policy revision snapshot is unavailable.',
       503
     );
+  }
   return snapshot;
 }
 
-/** Counts the recorded Policy writes, as the current admission loaded them. */
+/** Counts committed Server Policy publications in the bound snapshot. */
 export const admittedPolicyWrites = (owner: AuthorityDataRoot): number =>
   requireSnapshot(owner).writes;
 
 /**
- * Whether the shipped defaults decide, because the Policy is empty and no Policy write ever took
- * effect. A person who emptied the Policy has decided, so the defaults do not come back.
- *
- * @throws OperationError when that is not known; not knowing is never a default.
+ * Whether shipped defaults apply (initial `'shipped-defaults'` revision with empty statements).
+ * An explicitly emptied Policy (`admitted-import` or `publication`) returns `false`.
  */
 export function shippedPolicyApplies(
   owner: AuthorityDataRoot,
   document: PolicyDocumentV1
 ): boolean {
   if (document.statements.length > 0) return false;
-  const effect = requireSnapshot(owner).policyWriteEffect;
-  if (effect === undefined || effect === 'unknown')
+  const snapshot = requireSnapshot(owner);
+  if (snapshot.shippedDefaultsApply === undefined) {
     throw new OperationError(
       'policy_admission_unavailable',
-      'It is not known whether the last Policy change took effect. An administrator has to apply a Policy.',
+      'It is not known whether shipped Policy defaults apply. Inspect or publish a Policy revision.',
       503
     );
-  return effect === 'none';
+  }
+  return snapshot.shippedDefaultsApply;
 }
 
 const UNREADABLE_POLICY_MESSAGE =
-  'Loaded Policy configuration cannot be read as a valid Policy. Repair config/server.jsonc and reload.';
+  'Active Policy revision cannot be read as a valid Policy. Inspect and publish a valid Policy revision.';
 
 function unadmittedPolicyError(): OperationError {
   return new OperationError(
     'policy_admission_unavailable',
-    'Loaded Policy revision has no admitted native Policy change. Repair or reload config/server.jsonc through a native Policy change.',
+    'Policy revision does not match the active committed Policy head.',
     503
   );
 }
@@ -250,26 +286,26 @@ function verifyCompiledPolicy(
     });
   }
   if (!compiled.hasActiveStatements) return compiled.document;
-  if (snapshot.admittedRevisions.has(compiled.revision)) {
+  if (snapshot.fromRevisionStore || snapshot.admittedRevisions.has(compiled.revision)) {
     return compiled.document;
   }
   throw unadmittedPolicyError();
 }
 
 /**
- * Verifies loaded Policy bytes against the bound off-Main Policy admission snapshot.
- *
- * Accepts a single owner shape (`AuthorityDataRoot` = `{ dataRoot }`), never touches synchronous
- * SQLite on Main, reuses pre-compiled Server Policy when the exact loaded object matches, and fails
- * closed with typed 503 when no admission snapshot is bound or Policy is unreadable/unadmitted.
+ * Returns the active Server Policy document from the bound off-Main revision snapshot.
+ * When Core SQLite has an active revision head, it is the sole source of truth regardless of
+ * any legacy file-supplied `input`.
  */
 export function readAdmittedPolicyDocument(
   owner: AuthorityDataRoot,
   input: unknown
 ): PolicyDocumentV1 {
   const snapshot = resolveAdmittedPolicySnapshot(owner.dataRoot);
+  if (snapshot?.fromRevisionStore && snapshot.serverPolicy) {
+    return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
+  }
   if (snapshot?.serverPolicy && input !== undefined && input !== null) {
-    // Only deep-frozen compiled documents hit the O(1) cache; mutable caller objects always re-validate.
     if (input === snapshot.serverPolicy.document) {
       return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
     }
@@ -295,7 +331,7 @@ export function readAdmittedPolicyDocument(
 }
 
 /**
- * Returns the admitted Server Policy when it contains active user prohibitions, or null when loaded
+ * Returns the active Server Policy when it contains active user prohibitions, or null when loaded
  * with no active user prohibitions. Throws typed 503 when Server Policy was not loaded.
  */
 export function readAdmittedServerPolicy(owner: AuthorityDataRoot): PolicyDocumentV1 | null {
@@ -312,53 +348,34 @@ export function readAdmittedServerPolicy(owner: AuthorityDataRoot): PolicyDocume
   return compiled.hasUserProhibitions ? document : null;
 }
 
-/** Async off-Main version of `readAdmittedPolicyDocument` for serving paths without a bound snapshot. */
+/** Async off-Main read of the active Server Policy revision from Core SQLite. */
 export async function readAdmittedPolicyDocumentOffMain(
   dataRoot: string,
-  input: unknown,
-  precompiledServerPolicy?: CompiledServerPolicy | undefined
+  input?: unknown,
+  fallbackPrecompiled?: CompiledServerPolicy | undefined
 ): Promise<PolicyDocumentV1> {
-  const compiled = precompiledServerPolicy ?? resolveLoadedServerPolicy(dataRoot);
-  let document: PolicyDocumentV1;
-  let revision: string;
+  const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
+  if (active.initialized && active.document) {
+    return active.document;
+  }
+  const compiled = fallbackPrecompiled ?? resolveLoadedServerPolicy(dataRoot);
   if (compiled && input !== undefined && input !== null && input === compiled.document) {
-    // Only deep-frozen compiled documents hit the O(1) cache; mutable caller objects always re-validate.
     if (compiled.invalidError) {
       throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
         cause: compiled.invalidError,
       });
     }
     if (!compiled.hasActiveStatements) return compiled.document;
-    document = compiled.document;
-    revision = compiled.revision;
-  } else if (
-    compiled &&
-    compiled.invalidError &&
-    input !== undefined &&
-    input !== null &&
-    input === compiled.rawInput
-  ) {
+  }
+  let document: PolicyDocumentV1;
+  try {
+    document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
+  } catch (error) {
     throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
-      cause: compiled.invalidError,
+      cause: error,
     });
-  } else {
-    try {
-      document = validatePolicyDocument(input ?? EMPTY_POLICY_DOCUMENT);
-    } catch (error) {
-      throw new OperationError('policy_admission_unavailable', UNREADABLE_POLICY_MESSAGE, 503, {
-        cause: error,
-      });
-    }
-    const parsed = compiledPolicyDocument(document);
-    if (!parsed.hasActiveStatements) return document;
-    revision = compiledPolicyDigest(document);
   }
-  const decisions = await listServerPermissionDecisionsOffMain(dataRoot, CORE_CALLER, {
-    kind: 'policy-write',
-    policyRevision: revision,
-  });
-  if (decisions.length > 0) {
-    return document;
-  }
+  const parsed = compiledPolicyDocument(document);
+  if (!parsed.hasActiveStatements) return document;
   throw unadmittedPolicyError();
 }

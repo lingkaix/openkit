@@ -8,10 +8,9 @@ import {
   ConfigurationCandidateArtifactSchema,
 } from '@openkit/app-api-schemas';
 import { type ActorRef, PolicyWriteOutcomeV1Schema } from '@openkit/protocol';
-import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
+import { sha256Hex } from '@openkit/protocol/digest';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
-import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../files/artifacts.js';
@@ -26,28 +25,26 @@ import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import {
-  readAdmittedPolicyDocumentOffMain,
-  withAdmittedPolicySnapshot,
-} from '../policy/admitted-document.js';
-import { recordPolicyWriteDecision } from '../policy/configuration.js';
-import {
-  isServerUserProhibitionStatement,
-  POLICY_ADMIN_LOCKOUT_REFUSAL,
-} from '../policy/default-policy.js';
+import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import {
-  beginPolicyWrite,
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
+  toStoragePolicyActor,
 } from '../policy/policy-storage.js';
-import { canPersonChangePolicy } from '../policy/workspace-access.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { prepareConfigurationCandidate } from './configuration-candidate.js';
+import {
+  type ConfigurationRevisionService,
+  createConfigurationRevisionRegistry,
+  createConfigurationRevisionService,
+} from './index.js';
 import {
   RuntimeConfigFileService,
   RuntimeConfigFileServiceError,
@@ -105,7 +102,8 @@ export interface ConfigurationApplier {
 export async function applyAdministrationConfiguration(
   services: ApplyServices,
   request: ApplyAdministrationConfigurationRequest,
-  context: AdmittedOperationContext
+  context: AdmittedOperationContext,
+  configurationRevisions?: ConfigurationRevisionService
 ): Promise<ApplyAdministrationConfigurationResponse> {
   if (context.scope.kind !== 'workspace') fail('configuration_target_not_found');
   const { actorRef, authentication, caller, scope, signal } = context;
@@ -120,7 +118,8 @@ export async function applyAdministrationConfiguration(
       workspaceId: scope.workspaceId,
       signal,
     },
-    null
+    null,
+    configurationRevisions
   );
 }
 
@@ -134,28 +133,45 @@ export function applyDelegatedConfiguration(
   services: ApplyServices,
   request: unknown,
   applier: ConfigurationApplier,
-  running: { readonly threadId: string; readonly turnId: string }
+  running: { readonly threadId: string; readonly turnId: string },
+  configurationRevisions?: ConfigurationRevisionService
 ): Promise<ApplyAdministrationConfigurationResponse> {
   return applyCandidate(
     services,
     ApplyDelegatedAdministrationConfigurationRequestSchema.parse(request),
     applier,
-    running
+    running,
+    configurationRevisions
   );
+}
+
+let defaultRevisionService: ConfigurationRevisionService | null = null;
+function resolveRevisionService(
+  provided?: ConfigurationRevisionService
+): ConfigurationRevisionService {
+  if (provided) return provided;
+  if (!defaultRevisionService) {
+    defaultRevisionService = createConfigurationRevisionService(
+      createConfigurationRevisionRegistry([policyRevisionKind])
+    );
+  }
+  return defaultRevisionService;
 }
 
 /**
  * Applies one stored candidate.
  *
- * It checks the candidate again against the configuration of this moment, records on Core that the
- * application starts, writes the file, loads the configuration, and keeps the outcome. When Core stops
- * in between, that record refuses a repeat: whether the file was written has to be looked up.
+ * For Server Policy, publication runs atomically through the registered Configuration revision
+ * owner in Core SQLite (no file mutation, no runtime reload, and no persisted-but-inactive split).
+ * For file-backed configuration families, it checks the candidate against the current file,
+ * records the start fence on Core, writes the file, reloads configuration, and keeps the outcome.
  */
 async function applyCandidate(
   services: ApplyServices,
   request: Pick<ApplyAdministrationConfigurationRequest, 'candidate' | 'requestId'>,
   applier: ConfigurationApplier,
-  running: { readonly threadId: string; readonly turnId: string } | null
+  running: { readonly threadId: string; readonly turnId: string } | null,
+  configurationRevisions?: ConfigurationRevisionService
 ): Promise<ApplyAdministrationConfigurationResponse> {
   const { admission, dataRoot, invoke, runtimeConfig } = services;
   const { actor, actorRef, caller, signal, workspaceId } = applier;
@@ -259,7 +275,6 @@ async function applyCandidate(
     return result;
   };
 
-  let endPolicyWrite: (() => void) | undefined;
   try {
     return await withWorkerWorkspaceMembership(
       admission,
@@ -371,24 +386,93 @@ async function applyCandidate(
           fail('configuration_candidate_conflict');
         }
 
-        let permissionDecisionId: string | null = null;
-        const policyAdmission =
-          body.targetFamily === 'policy' && 'policyProposal' in prepared
-            ? await recordPolicyWriteDecision({
-                coreDb: { dataRoot },
-                actor,
-                candidate: request.candidate,
-                proposal: prepared.policyProposal,
-                requestId: request.requestId,
-                threadId,
-                turnId,
-              })
-            : null;
-        if (policyAdmission) {
-          permissionDecisionId = policyAdmission.decisionId;
-          endPolicyWrite = beginPolicyWrite(dataRoot, permissionDecisionId);
+        if (body.targetFamily === 'policy' && 'policyProposal' in prepared) {
+          await requireHome(threadId, turnId);
+          const revisions = resolveRevisionService(configurationRevisions);
+          const published = await revisions.publish(
+            dataRoot,
+            'policy',
+            { kind: 'server' },
+            {
+              requestId: request.requestId,
+              expectedHeadRevisionId: body.expectedRevision,
+              proposed: prepared.policyProposal.proposed,
+              rationale: body.changes.rationale,
+              proposer: { kind: 'human', id: actor.userId },
+              actor: toStoragePolicyActor(actor),
+              serverMode: services.mode === 'server',
+              candidate: request.candidate,
+              threadId,
+              turnId,
+              historyWorkspaceId: workspaceId,
+            },
+            caller,
+            { signal }
+          );
+
+          const result = ApplyAdministrationConfigurationResponseSchema.parse({
+            candidate: request.candidate,
+            persisted: true,
+            revision: published.revisionId,
+            reload: 'applied',
+            restartRequired: false,
+          });
+          const { artifactId: outcomeArtifactId } = await keepConfigurationOutcome(settling, {
+            actor: actorRef,
+            authentication,
+            requestId: request.requestId,
+            threadId,
+            title: 'Configuration candidate and outcome',
+            body: JSON.stringify(result),
+          });
+          const policyWriteOutcome = PolicyWriteOutcomeV1Schema.parse({
+            candidate: {
+              artifactId: request.candidate.artifactId,
+              version: request.candidate.artifactVersion,
+              digest: request.candidate.contentDigest,
+            },
+            decider: { kind: 'human', id: actor.userId },
+            decidedAt: published.publishedAt,
+            approval: {
+              proposalDigest: request.candidate.contentDigest,
+              policyRevision: prepared.policyProposal.baseRevision,
+              authorizationRevision: published.targetGenerationDigest,
+            },
+            validation: 'valid',
+            persistedRevision: published.contentDigest,
+            activeRevision: published.contentDigest,
+            outcome: 'active',
+          });
+          const { startAuditEventId } = await recordConfigApplyStartOffMain(dataRoot, {
+            caller: caller,
+            sender,
+            requestId: request.requestId,
+            scope,
+            semanticInput,
+            resource,
+            summary: `Request ${request.requestId} published Server Policy revision ${published.revisionId}.`,
+            signal,
+          });
+          await finishConfigApplyOffMain(dataRoot, {
+            caller: caller,
+            sender,
+            startAuditEventId,
+            requestId: request.requestId,
+            scope,
+            semanticInput,
+            outcomeArtifactId,
+            action,
+            resource,
+            outcome: 'succeeded',
+            summary: `Candidate ${request.candidate.contentDigest}; revision ${published.revisionId}; active in Core SQLite.`,
+            permissionDecisionId: published.decisionId,
+            policyWriteOutcome,
+          });
+          await withAdmittedPolicySnapshot(admission, () => requireHome(threadId, turnId));
+          return result;
         }
 
+        let permissionDecisionId: string | null = null;
         await requireHome(threadId, turnId);
         const currentPrepared = await prepareConfigurationCandidate(candidateOwner, body);
         if (JSON.stringify(currentPrepared.after) !== JSON.stringify(prepared.after)) {
@@ -426,36 +510,13 @@ async function applyCandidate(
         let restartRequired = body.restartRequired;
         try {
           requireAdmin();
-          if (
-            policyAdmission &&
-            'policyProposal' in prepared &&
-            prepared.policyProposal.proposed.statements.some(isServerUserProhibitionStatement)
-          ) {
-            const usableAdmins = await listUsableDeploymentAdminsOffMain(dataRoot, {
-              serverMode: services.mode === 'server',
-            });
-            const serverPolicy = {
-              document: prepared.policyProposal.proposed,
-              now: Date.now(),
-            };
-            if (!usableAdmins.some((admin) => canPersonChangePolicy({ ...admin, serverPolicy }))) {
-              throw new RuntimeConfigFileServiceError(
-                'policy_no_administrator_left',
-                POLICY_ADMIN_LOCKOUT_REFUSAL,
-                409
-              );
-            }
-          }
           writing = true;
-          const written = await files.updateFile(
-            {
-              id: prepared.current.read.file.id,
-              kind: prepared.current.read.file.kind,
-              content: prepared.content,
-              expectedRevision: body.expectedRevision,
-            },
-            policyAdmission ? { policyWrite: true } : undefined
-          );
+          const written = await files.updateFile({
+            id: prepared.current.read.file.id,
+            kind: prepared.current.read.file.kind,
+            content: prepared.content,
+            expectedRevision: body.expectedRevision,
+          });
           persisted = true;
           revision = written.file.revision;
           reload = 'failed';
@@ -482,45 +543,6 @@ async function applyCandidate(
           restartRequired,
         });
 
-        let activePolicyRevision: string | null = null;
-        let policyInspectionUnknown = false;
-        if (policyAdmission) {
-          try {
-            activePolicyRevision = policyDigest(
-              await readAdmittedPolicyDocumentOffMain(
-                dataRoot,
-                runtimeConfig.current().openKitConfig.policy?.mediation
-              )
-            );
-          } catch {
-            policyInspectionUnknown = true;
-          }
-        }
-        const expectedPolicyRevision =
-          'policyProposal' in prepared ? policyDigest(prepared.policyProposal.proposed) : null;
-        const policyWriteOutcome = policyAdmission
-          ? PolicyWriteOutcomeV1Schema.parse({
-              candidate: {
-                artifactId: request.candidate.artifactId,
-                version: request.candidate.artifactVersion,
-                digest: request.candidate.contentDigest,
-              },
-              decider: { kind: 'human', id: actor.userId },
-              decidedAt: new Date().toISOString(),
-              approval: policyAdmission.approval,
-              validation: 'valid',
-              persistedRevision: persisted ? expectedPolicyRevision : null,
-              activeRevision: activePolicyRevision,
-              outcome: policyInspectionUnknown
-                ? 'unknown'
-                : persisted && activePolicyRevision === expectedPolicyRevision
-                  ? 'active'
-                  : persisted
-                    ? 'persisted'
-                    : 'failed',
-            })
-          : undefined;
-
         const { artifactId: outcomeArtifactId } = await keepConfigurationOutcome(settling, {
           actor: actorRef,
           authentication,
@@ -530,15 +552,8 @@ async function applyCandidate(
           body: JSON.stringify(result),
         });
 
-        const auditOutcome = policyWriteOutcome
-          ? policyWriteOutcome.outcome === 'unknown'
-            ? ('unknown' as const)
-            : policyWriteOutcome.outcome === 'active'
-              ? ('succeeded' as const)
-              : ('failed' as const)
-          : persisted && reload === 'applied'
-            ? ('succeeded' as const)
-            : ('failed' as const);
+        const auditOutcome =
+          persisted && reload === 'applied' ? ('succeeded' as const) : ('failed' as const);
 
         await finishConfigApplyOffMain(dataRoot, {
           caller: caller,
@@ -553,7 +568,6 @@ async function applyCandidate(
           outcome: auditOutcome,
           summary: `Candidate ${request.candidate.contentDigest}; base ${body.expectedRevision}; persisted ${persisted}; reload ${reload}; restart required ${restartRequired}.`,
           ...(permissionDecisionId ? { permissionDecisionId } : {}),
-          ...(policyWriteOutcome ? { policyWriteOutcome } : {}),
         });
         if (refusal !== null) throw refusal;
 
@@ -566,8 +580,9 @@ async function applyCandidate(
     if (error instanceof RuntimeConfigFileServiceError) {
       throw new OperationError(error.code, error.message, error.status, { cause: error });
     }
+    if (error instanceof StorageOperationRefusalError) {
+      throw new OperationError(error.code, error.message, error.status, { cause: error });
+    }
     throw error;
-  } finally {
-    endPolicyWrite?.();
   }
 }

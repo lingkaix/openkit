@@ -5,6 +5,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createAgentNativeEnvironmentService } from '../config/agent-native-environment.js';
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
+import type { ConfigurationRevisionService } from '../config/index.js';
 import { RuntimeConfigFileService } from '../config/runtime-config-files.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
 import { workspaceAuthority } from '../operation-admission.js';
@@ -14,7 +15,10 @@ import { revokeVaultProviderCredential } from '../providers/vault-credential-res
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Configuration: runtime file administration, safe reload, and confirmed configuration apply. */
-export function createConfigModule(services: CoreServices): CoreModule {
+export function createConfigModule(
+  services: CoreServices,
+  configurationRevisions?: ConfigurationRevisionService
+): CoreModule {
   const { admission, dataRoot, runtimeConfig, vault } = services;
   const filesForActor = (actor: Actor, removalActor?: ActorRef) => {
     const workspaceIds = authorizedWorkspaceSet({ dataRoot }, actor, {
@@ -97,7 +101,7 @@ export function createConfigModule(services: CoreServices): CoreModule {
     owner: 'Config',
     operations: {
       'administration.configuration-apply': (request, context) =>
-        applyAdministrationConfiguration(services, request, context),
+        applyAdministrationConfiguration(services, request, context, configurationRevisions),
       'runtime.agent-environment-read': withAllWorkspaces(
         runtimeOps['runtime.agent-environment-read']
       ),

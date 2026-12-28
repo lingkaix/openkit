@@ -10,10 +10,10 @@ A registered write can request read views of affected Workspaces through `readsW
 
 | Records | Home in the Data Root |
 | --- | --- |
-| Accounts, sessions, Tokens, the registry of Workspaces, server settings, scheduling and Automations, conversations without a Workspace, Channels, notifications, orders to a Host, server audit | `server/db/core.sqlite` |
+| Accounts, sessions, Tokens, the registry of Workspaces, server settings (including `storage.installation-audit-id`), immutable Server Policy revisions and head (`policy_*`), scheduling and Automations, conversations without a Workspace, Channels, notifications, orders to a Host, server audit | `server/db/core.sqlite` |
 | Server Knowledge published head, Proposals, decisions, masks, receipts and audit | `server/knowledge/knowledge.sqlite` |
 | What belongs to one person: personal Memory, read marks of Threads, personal Vault references, receipts and audit | `users/<userId>/db/user.sqlite` |
-| Work in a Workspace: Threads, Turns, Goals, Materials, Reviews, model and tool calls, usage, evidence records, memberships, the accepted versions of Artifacts and Knowledge, audit | `workspaces/<workspaceId>/db/ws_<workspaceId>.gen_<generation>.sqlite` |
+| Work in a Workspace: Threads, Turns, Goals, Materials, Reviews, model and tool calls, usage, evidence records, memberships, immutable Workspace Policy revisions and head (`policy_*`), the accepted versions of Artifacts and Knowledge, audit | `workspaces/<workspaceId>/db/ws_<workspaceId>.gen_<generation>.sqlite` |
 | Data, receipts and audit of one Light App | `workspaces/<workspaceId>/light-apps/<appId>/data.sqlite` |
 | Host identities, Worker sessions and persistent storage | `server/extensions/nanohost/state.sqlite` |
 | Configuration that a person writes | `config/`, and `config/` of each User and Workspace |
