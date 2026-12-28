@@ -269,6 +269,29 @@ export interface CoreAuthorityReadResult {
   readonly serverPolicy?: ActiveServerPolicyAuthorityFact | undefined;
 }
 
+/** Keep verified identity facts separate from a rejected revision. Never turn a broken document into an empty one. */
+function readAuthorityRevisionInTx(
+  tx: StorageReadTx,
+  scope: Parameters<typeof readPolicyRevisionInTx>[1],
+  head: string,
+  allowUnavailable: boolean
+) {
+  try {
+    return readPolicyRevisionInTx(tx, scope, head);
+  } catch (error) {
+    if (
+      allowUnavailable &&
+      error instanceof StorageOperationRefusalError &&
+      error.code === 'recovery_required' &&
+      error.diagnostic?.owner === 'Policy' &&
+      error.diagnostic.stage === 'validate' &&
+      error.diagnostic.check?.startsWith('policy-revision-')
+    )
+      return undefined;
+    throw error;
+  }
+}
+
 function readCoreAuthorityInTx(
   tx: StorageReadTx,
   input: CoreAuthorityReadInput
@@ -478,42 +501,49 @@ function readCoreAuthorityInTx(
   let serverPolicy: ActiveServerPolicyAuthorityFact | undefined;
   const serverHeadId = readPolicyHeadIdInTx(tx, { kind: 'server' });
   if (serverHeadId) {
-    const revision = readPolicyRevisionInTx(tx, { kind: 'server' }, serverHeadId);
-    if (!revision) {
+    const revision = readAuthorityRevisionInTx(
+      tx,
+      { kind: 'server' },
+      serverHeadId,
+      input.selfProtection === true
+    );
+    if (revision === null) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Policy',
         check: 'core-authority-server-policy-missing',
         stage: 'load',
       });
     }
-    const compiled = getCachedCompiledPolicyDocument(
-      'server',
-      revision.documentSchemaVersion,
-      revision.contentDigest,
-      revision.document
-    );
-    for (const id of compiled.referencedHumanIds) {
-      collectCoreUserFactInTx(
-        tx,
-        userMap,
-        id,
-        compiled.authorIds.includes(id),
-        tokensById,
-        collectTokenLineage
+    if (revision) {
+      const compiled = getCachedCompiledPolicyDocument(
+        'server',
+        revision.documentSchemaVersion,
+        revision.contentDigest,
+        revision.document
       );
+      for (const id of compiled.referencedHumanIds) {
+        collectCoreUserFactInTx(
+          tx,
+          userMap,
+          id,
+          compiled.authorIds.includes(id),
+          tokensById,
+          collectTokenLineage
+        );
+      }
+      const writes = countPublishedPolicyRevisionsInTx(tx, { kind: 'server' });
+      const installationAuditId = readInstallationAuditIdInTx(tx);
+      serverPolicy = {
+        headRevisionId: revision.revisionId,
+        contentDigest: revision.contentDigest,
+        origin: revision.origin,
+        document: revision.document,
+        shippedDefaultsApply:
+          revision.origin === 'shipped-defaults' && revision.document.statements.length === 0,
+        writes,
+        installationAuditId,
+      };
     }
-    const writes = countPublishedPolicyRevisionsInTx(tx, { kind: 'server' });
-    const installationAuditId = readInstallationAuditIdInTx(tx);
-    serverPolicy = {
-      headRevisionId: revision.revisionId,
-      contentDigest: revision.contentDigest,
-      origin: revision.origin,
-      document: revision.document,
-      shippedDefaultsApply:
-        revision.origin === 'shipped-defaults' && revision.document.statements.length === 0,
-      writes,
-      installationAuditId,
-    };
   }
 
   return {
@@ -549,28 +579,31 @@ function readWorkspaceMembershipInTx(
   const workspacePolicyAuthorIds: string[] = [];
   const wsPolicyHeadId = readPolicyHeadIdInTx(tx, { kind: 'workspace', workspaceId });
   if (wsPolicyHeadId) {
-    const wsRevision = readPolicyRevisionInTx(
+    const wsRevision = readAuthorityRevisionInTx(
       tx,
       { kind: 'workspace', workspaceId },
-      wsPolicyHeadId
+      wsPolicyHeadId,
+      input.compareDecision === true
     );
-    if (!wsRevision) {
+    if (wsRevision === null) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Policy',
         check: 'workspace-membership-policy-missing',
         stage: 'load',
       });
     }
-    getCachedCompiledPolicyDocument(
-      'workspace',
-      wsRevision.documentSchemaVersion,
-      wsRevision.contentDigest,
-      wsRevision.document
-    );
-    workspacePolicy = wsRevision.document;
-    for (const statement of wsRevision.document.statements) {
-      if (statement.state !== 'inactive' && statement.author.kind === 'human') {
-        workspacePolicyAuthorIds.push(statement.author.id);
+    if (wsRevision) {
+      getCachedCompiledPolicyDocument(
+        'workspace',
+        wsRevision.documentSchemaVersion,
+        wsRevision.contentDigest,
+        wsRevision.document
+      );
+      workspacePolicy = wsRevision.document;
+      for (const statement of wsRevision.document.statements) {
+        if (statement.state !== 'inactive' && statement.author.kind === 'human') {
+          workspacePolicyAuthorIds.push(statement.author.id);
+        }
       }
     }
   }
@@ -819,6 +852,7 @@ const CoreAuthorityReadInputSchema = z
     dataRoot: z.string().min(1),
     mode: z.enum(['none', 'workspace', 'all']),
     targetWorkspaceId: WorkspaceIdSchema.optional(),
+    selfProtection: z.literal(true).optional(),
     actor: WorkspaceAuthorityActorSchema.optional(),
     extraUserIds: z.array(z.string().min(1)).readonly().optional(),
     extraTokenIds: z.array(z.string().min(1)).readonly().optional(),
@@ -892,6 +926,7 @@ const WorkspaceMembershipReadInputSchema = z
     workspaceId: WorkspaceIdSchema,
     generation: z.number().int().positive(),
     selection: WorkspaceMembershipSelectionSchema,
+    compareDecision: z.literal(true).optional(),
   })
   .strict();
 type WorkspaceMembershipReadInput = z.infer<typeof WorkspaceMembershipReadInputSchema>;
@@ -2168,6 +2203,7 @@ export async function readCoreAuthorityOffMain(
     readonly dataRoot: string;
     readonly mode: 'none' | 'workspace' | 'all';
     readonly targetWorkspaceId?: string | undefined;
+    readonly selfProtection?: true | undefined;
     readonly actor?: WorkspaceAuthorityActorInput | undefined;
     readonly extraUserIds?: readonly string[] | undefined;
     readonly extraTokenIds?: readonly string[] | undefined;
@@ -2188,6 +2224,7 @@ export async function readWorkspaceMembershipOffMain(
     readonly workspaceId: string;
     readonly generation: number;
     readonly selection: WorkspaceMembershipSelection;
+    readonly compareDecision?: true | undefined;
   }
 ): Promise<WorkspaceMembershipSnapshot> {
   return getCoreStorageClient(dataRoot).read(
