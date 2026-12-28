@@ -59,6 +59,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
 import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { policyWritesInTx } from '../policy/permission-decisions.js';
@@ -935,6 +936,35 @@ function normalizeTree(
     ...(entry.contentBase64 !== undefined ? { contentBase64: entry.contentBase64 } : {}),
     ...(entry.executable !== undefined ? { executable: entry.executable } : {}),
   }));
+}
+
+function hasAnyConfigHeadInTx(tx: StorageReadTx): boolean {
+  const row = tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1');
+  return row?.ok === 1;
+}
+
+function assertSupplyRootWriteAdmitted(
+  tx: StorageReadTx,
+  dataRoot: string,
+  check: string,
+  stage: 'admit' | 'handler'
+): void {
+  try {
+    assertS2ConfigWriteAdmitted(dataRoot, hasAnyConfigHeadInTx(tx));
+  } catch (error) {
+    if (
+      error instanceof OperationError &&
+      (error.code === 'unconverted_mixed_root' ||
+        error.code === 'unconverted_root_requires_stopped_conversion')
+    ) {
+      throw new StorageOperationRefusalError(
+        error.code,
+        { owner: 'Supply', check, stage },
+        { cause: error }
+      );
+    }
+    throw error;
+  }
 }
 
 function runSupplyCatalog<T>(check: string, fn: () => T): T {
@@ -2331,6 +2361,13 @@ function commitStandingSupplyPublicationInTx(
   readonly revision: number;
   readonly auditEventId: string;
 } {
+  const dataRoot = requireDataRoot(ctx);
+  assertSupplyRootWriteAdmitted(
+    ctx.readTx,
+    dataRoot,
+    `${input.commandName}-root-authority`,
+    'handler'
+  );
   const workspaceId = input.owner.kind === 'workspace' ? input.owner.workspaceId : null;
   const completion = prepareAuditEvent({
     ...supplyAuditFields(input.sender),
@@ -2834,6 +2871,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         });
       }
 
+      assertSupplyRootWriteAdmitted(ctx.readTx, dataRoot, 'command-admit-root-authority', 'admit');
       const preflight = inspectSupplyAdmission(ctx, dataRoot, payload);
       appendAuditEvent(
         ctx.tx,
@@ -2966,6 +3004,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     },
     handler: (ctx: StorageWriteContext, payload: SkillImportPayload) => {
       const dataRoot = requireDataRoot(ctx);
+      assertSupplyRootWriteAdmitted(ctx.readTx, dataRoot, 'skill-import-root-authority', 'handler');
       const { publicInput, sender } = payload;
       const producerUserId = requireProducerUserId(sender, 'skill-import-producer');
       if (!payload.tree) {
@@ -3579,6 +3618,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     },
     handler: (ctx: StorageWriteContext, payload: SkillCandidateSubmitPayload) => {
       const dataRoot = requireDataRoot(ctx);
+      assertSupplyRootWriteAdmitted(
+        ctx.readTx,
+        dataRoot,
+        'skill-candidate-submit-root-authority',
+        'handler'
+      );
       const { input, sender } = payload;
       const submitterUserId = requireProducerUserId(sender, 'skill-candidate-submitter');
       if (!payload.tree || !payload.producer) {
@@ -3745,6 +3790,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     },
     handler: (ctx: StorageWriteContext, payload: SkillCandidateDecidePayload) => {
       const dataRoot = requireDataRoot(ctx);
+      assertSupplyRootWriteAdmitted(
+        ctx.readTx,
+        dataRoot,
+        'skill-candidate-decide-root-authority',
+        'handler'
+      );
       const { input, sender } = payload;
       const human = requireHumanSender(sender, 'skill-candidate-decide-human');
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
@@ -4737,6 +4788,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     },
     handler: (ctx: StorageWriteContext, payload: PluginImportPayload) => {
       const dataRoot = requireDataRoot(ctx);
+      assertSupplyRootWriteAdmitted(
+        ctx.readTx,
+        dataRoot,
+        'plugin-import-root-authority',
+        'handler'
+      );
       const { input, sender } = payload;
       const producerUserId = requireProducerUserId(sender, 'plugin-import-producer');
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
@@ -5047,6 +5104,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         });
       }
 
+      assertSupplyRootWriteAdmitted(
+        ctx.readTx,
+        dataRoot,
+        'server-command-admit-root-authority',
+        'admit'
+      );
       const preflight = inspectServerSupplyAdmission(ctx, dataRoot, payload);
       appendAuditEvent(
         ctx.tx,

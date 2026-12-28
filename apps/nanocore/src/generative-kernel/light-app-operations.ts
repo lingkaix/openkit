@@ -16,6 +16,8 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
 } from '../catalog/supply-catalog-sql.js';
+import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
+import { OperationError } from '../operation-error-core.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -62,6 +64,32 @@ type Command = Scope & { requestId: string; expectedRevision: number };
 function root(ctx: StorageReadContext | StorageWriteContext) {
   if (!ctx.dataRoot) throw new StorageOperationRefusalError('unavailable');
   return ctx.dataRoot;
+}
+
+function assertLightAppRootWriteAdmitted(
+  tx: StorageReadTx,
+  dataRoot: string,
+  check: string,
+  stage: 'authorize' | 'handler'
+): void {
+  const hasAnyHead =
+    tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1')?.ok === 1;
+  try {
+    assertS2ConfigWriteAdmitted(dataRoot, hasAnyHead);
+  } catch (error) {
+    if (
+      error instanceof OperationError &&
+      (error.code === 'unconverted_mixed_root' ||
+        error.code === 'unconverted_root_requires_stopped_conversion')
+    ) {
+      throw new StorageOperationRefusalError(
+        error.code,
+        { owner: 'Light Apps', check, stage },
+        { cause: error }
+      );
+    }
+    throw error;
+  }
 }
 function read<I extends Scope, O>(
   op: string,
@@ -184,6 +212,7 @@ function mutation<I extends Command>(
     },
     handler: (ctx: StorageWriteContext, { input, sender }: Write<I>) => {
       const dataRoot = root(ctx);
+      assertLightAppRootWriteAdmitted(ctx.readTx, dataRoot, `${op}-root-authority`, 'handler');
       const { workspaceId, requestId, expectedRevision } = input;
       const owner = { kind: 'workspace' as const, workspaceId };
       const current = catalogCall(() => readSupplyCatalogDocumentInTx(ctx.readTx, owner));

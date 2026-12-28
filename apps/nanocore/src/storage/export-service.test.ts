@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,7 @@ import {
   skillPayloadExportPath,
 } from '../catalog/catalog-portability.js';
 import { createMcpOffMain, importSkillOffMain } from '../catalog/supply-storage.js';
+import { legacyMixedServerConfigPath } from '../config/boot-config.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
@@ -44,7 +45,12 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
-import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import {
+  type EnsureLayoutOptions,
+  ensureLayout,
+  workspaceGenerationPath,
+  workspaceLiveDir,
+} from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
@@ -97,10 +103,10 @@ function parseTarArchive(zstdBytes: Uint8Array): Map<string, Buffer> {
 }
 
 /** A Workspace with its owner and two administrators of the deployment. */
-async function openWorkspace() {
+async function openWorkspace(options?: Pick<EnsureLayoutOptions, 'seedLegacyConfigTemplates'>) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-export-'));
   roots.push(dataRoot);
-  ensureLayout(dataRoot);
+  ensureLayout(dataRoot, options);
   const [ownerId, adminId, otherAdminId] = [
     allocateEntityId('usr'),
     allocateEntityId('usr'),
@@ -302,7 +308,10 @@ describe('what an export of a Workspace holds', () => {
   });
 
   it('holds the catalog and the kept bytes of its Skills', async () => {
-    const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace();
+    const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace({
+      seedLegacyConfigTemplates: false,
+    });
+    expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
     const sender = { actor: { kind: 'user' as const, id: owner.userId } };
     const { value: catalog } = await createMcpOffMain(dataRoot, {
       caller: owner,
