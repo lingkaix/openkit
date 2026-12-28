@@ -46,7 +46,11 @@ import {
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  ensureConfigSpineSchema,
+  initializeConfigRevisionInTx,
+  readConfigHeadInTx,
+} from '../config/config-spine-sql.js';
 import { convertLightAppSqliteForA1 } from '../generative-kernel/app-database.js';
 import { openAppDbReadOnly } from '../generative-kernel/app-db.js';
 import {
@@ -65,6 +69,7 @@ import {
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { readSubscriptionAccountObservationInTx } from '../llm/provider-subscription-sql.js';
+import { setControlWorkspaceNameForConversionInTx } from '../storage-operations/workspace.js';
 import { sealKeyCheck, sealMaterial } from '../vault/vault-material.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
@@ -2431,5 +2436,254 @@ describe('S2 stopped a1 conversion, Channel refusal shutdown fence (R1 #1), and 
     ).toThrow(/control_workspaces row is missing or mismatched/i);
     expect(snapshotTreeDigests(sourceRoot)).toEqual(missingRowBefore);
     expect(snapshotTreeDigests(recoveryRoot)).toEqual(recoveryBefore);
+  });
+
+  it('validates registry and directory Workspace IDs before path resolution, refuses pre-existing conflicting settings/name without overwriting, and retains matching interrupted candidates (47813dcf)', () => {
+    const deploymentId = 'dep_0195f000-0000-7000-8000-000000000023';
+
+    // 1. Invalid Workspace ID in workspace_registry refuses before any candidate Workspace dir is created.
+    const regBadSrc = makeDir('s2-4781-regbad-src-');
+    const regBadRec = makeDir('s2-4781-regbad-rec-');
+    const regBadCand = makeDir('s2-4781-regbad-cand-');
+    seedBaselineRoots(regBadSrc, regBadRec, deploymentId);
+    const badRegCore = new Database(join(regBadSrc, 'server', 'db', 'core.sqlite'));
+    try {
+      badRegCore.exec(`
+        CREATE TABLE workspace_registry (
+          workspace_id TEXT PRIMARY KEY NOT NULL,
+          owner_user_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          lifecycle_state TEXT NOT NULL,
+          active_db_generation INTEGER DEFAULT 1,
+          delete_after INTEGER DEFAULT 0 NOT NULL,
+          revision INTEGER DEFAULT 1 NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      badRegCore
+        .prepare(
+          `INSERT INTO workspace_registry (
+            workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
+            delete_after, revision, created_at, updated_at
+          ) VALUES ('ws_../escape', ?, 'active', 'active', 1, 0, 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`
+        )
+        .run(USR_ALICE_ID);
+    } finally {
+      badRegCore.close();
+    }
+    const regSrcBefore = snapshotTreeDigests(regBadSrc);
+    const regRecBefore = snapshotTreeDigests(regBadRec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: regBadSrc,
+        recoveryCopyRoot: regBadRec,
+        candidateRoot: regBadCand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_4781_regbad',
+        convertedAt: '2026-12-28T14:10:00.000Z',
+      })
+    ).toThrow(/invalid Workspace ID/i);
+    expect(snapshotTreeDigests(regBadSrc)).toEqual(regSrcBefore);
+    expect(snapshotTreeDigests(regBadRec)).toEqual(regRecBefore);
+    expect(existsSync(join(regBadCand, 'workspaces'))).toBe(false);
+
+    // 2. Invalid ws_* directory name under workspaces/ refuses before path resolution or candidate writes.
+    const dirBadSrc = makeDir('s2-4781-dirbad-src-');
+    const dirBadRec = makeDir('s2-4781-dirbad-rec-');
+    const dirBadCand = makeDir('s2-4781-dirbad-cand-');
+    seedBaselineRoots(dirBadSrc, dirBadRec, deploymentId);
+    mkdirSync(join(dirBadSrc, 'workspaces', 'ws_not-a-uuid'), { recursive: true });
+    const dirSrcBefore = snapshotTreeDigests(dirBadSrc);
+    const dirRecBefore = snapshotTreeDigests(dirBadRec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: dirBadSrc,
+        recoveryCopyRoot: dirBadRec,
+        candidateRoot: dirBadCand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_4781_dirbad',
+        convertedAt: '2026-12-28T14:11:00.000Z',
+      })
+    ).toThrow(/invalid Workspace ID entry/i);
+    expect(snapshotTreeDigests(dirBadSrc)).toEqual(dirSrcBefore);
+    expect(snapshotTreeDigests(dirBadRec)).toEqual(dirRecBefore);
+    expect(existsSync(join(dirBadCand, 'workspaces'))).toBe(false);
+
+    // 3. Pre-existing conflicting workspace.settings/default head refuses WITHOUT overwriting it.
+    const conflictSrc = makeDir('s2-4781-conflict-src-');
+    const conflictRec = makeDir('s2-4781-conflict-rec-');
+    const conflictCand = makeDir('s2-4781-conflict-cand-');
+    seedBaselineRoots(conflictSrc, conflictRec, deploymentId);
+    const wsKey = {
+      scopeKind: 'workspace' as const,
+      ownerId: WS_TEAM_ID,
+      kind: 'workspace.settings' as const,
+      instanceId: 'default',
+    };
+    const candWsConflictDbPath = testSqlRunner.resolveWorkspaceDbPath(conflictCand, WS_TEAM_ID);
+    mkdirSync(join(conflictCand, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+    copyFileSync(
+      testSqlRunner.resolveWorkspaceDbPath(conflictSrc, WS_TEAM_ID),
+      candWsConflictDbPath
+    );
+    const conflictingDoc = workspaceSettingsKindDescriptor.parseDocument(
+      {
+        schemaVersion: 2,
+        defaultAgentId: 'different-agent',
+        agents: [],
+        internalRoles: [],
+        roots: [],
+      },
+      wsKey
+    ).document;
+    let preExistingRevId = '';
+    const prepConflictDb = new Database(candWsConflictDbPath);
+    try {
+      ensureConfigSpineSchema(wrapDb(prepConflictDb), 'workspace');
+      preExistingRevId = initializeConfigRevisionInTx(
+        wrapDb(prepConflictDb),
+        workspaceSettingsKindDescriptor,
+        {
+          key: wsKey,
+          origin: 'admitted-import',
+          document: conflictingDoc,
+          auditEventId: 'aud_preexisting',
+          publishedAt: '2026-12-27T00:00:00.000Z',
+          targetGeneration: deploymentId,
+          reason: 'Pre-existing conflicting head',
+        }
+      ).revisionId;
+    } finally {
+      prepConflictDb.close();
+    }
+    const conflictSrcBefore = snapshotTreeDigests(conflictSrc);
+    const conflictRecBefore = snapshotTreeDigests(conflictRec);
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: conflictSrc,
+        recoveryCopyRoot: conflictRec,
+        candidateRoot: conflictCand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_4781_conflict',
+        convertedAt: '2026-12-28T14:12:00.000Z',
+      })
+    ).toThrow(/pre-existing conflicting workspace\.settings\/default/i);
+    expect(snapshotTreeDigests(conflictSrc)).toEqual(conflictSrcBefore);
+    expect(snapshotTreeDigests(conflictRec)).toEqual(conflictRecBefore);
+    // Pre-existing conflicting head & control_workspaces row remain untouched!
+    const verifyConflictDb = new Database(candWsConflictDbPath, { readonly: true });
+    try {
+      const stillHead = readConfigHeadInTx(
+        wrapDb(verifyConflictDb),
+        workspaceSettingsKindDescriptor,
+        wsKey
+      );
+      expect(stillHead?.revisionId).toBe(preExistingRevId);
+      const rawControl = verifyConflictDb
+        .prepare(`SELECT record_json FROM control_workspaces WHERE id = ?`)
+        .get(WS_TEAM_ID) as { record_json: string };
+      expect(JSON.parse(rawControl.record_json).name).toBeUndefined();
+    } finally {
+      verifyConflictDb.close();
+    }
+
+    // 4. Pre-existing matching settings head with conflicting control_workspaces name refuses WITHOUT overwriting!
+    const nameConflictCand = makeDir('s2-4781-nameconflict-cand-');
+    const candWsNameConflictDbPath = testSqlRunner.resolveWorkspaceDbPath(
+      nameConflictCand,
+      WS_TEAM_ID
+    );
+    mkdirSync(join(nameConflictCand, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+    copyFileSync(
+      testSqlRunner.resolveWorkspaceDbPath(conflictSrc, WS_TEAM_ID),
+      candWsNameConflictDbPath
+    );
+    const matchingSettingsDoc = workspaceSettingsKindDescriptor.parseDocument(
+      { schemaVersion: 2, channels: 'off', agents: [], internalRoles: [], roots: [] },
+      wsKey
+    ).document;
+    const prepNameConflictDb = new Database(candWsNameConflictDbPath);
+    try {
+      ensureConfigSpineSchema(wrapDb(prepNameConflictDb), 'workspace');
+      initializeConfigRevisionInTx(wrapDb(prepNameConflictDb), workspaceSettingsKindDescriptor, {
+        key: wsKey,
+        origin: 'admitted-import',
+        document: matchingSettingsDoc,
+        auditEventId: 'aud_matching_settings',
+        publishedAt: '2026-12-27T00:00:00.000Z',
+        targetGeneration: deploymentId,
+        reason: 'Interrupted candidate',
+      });
+      setControlWorkspaceNameForConversionInTx(
+        wrapDb(prepNameConflictDb),
+        WS_TEAM_ID,
+        'Conflicting Existing Name'
+      );
+    } finally {
+      prepNameConflictDb.close();
+    }
+    expect(() =>
+      convertA1DataRootInStaging({
+        sourceRoot: conflictSrc,
+        recoveryCopyRoot: conflictRec,
+        candidateRoot: nameConflictCand,
+        sqlRunner: testSqlRunner,
+        conversionAuditEventId: 'aud_4781_nameconflict',
+        convertedAt: '2026-12-28T14:13:00.000Z',
+      })
+    ).toThrow(/conflicting pre-existing control_workspaces name/i);
+    const verifyNameConflictDb = new Database(candWsNameConflictDbPath, { readonly: true });
+    try {
+      const identity = readWorkspaceIdentityInTx(wrapDb(verifyNameConflictDb), WS_TEAM_ID);
+      expect(identity?.name).toBe('Conflicting Existing Name');
+    } finally {
+      verifyNameConflictDb.close();
+    }
+
+    // 5. Exact matching interrupted candidate (matching settings digest + admitted-import origin + absent/matching name)
+    // resumes cleanly without rewriting the revision!
+    const resumeCand = makeDir('s2-4781-resume-cand-');
+    const candWsResumeDbPath = testSqlRunner.resolveWorkspaceDbPath(resumeCand, WS_TEAM_ID);
+    mkdirSync(join(resumeCand, 'workspaces', WS_TEAM_ID, 'db'), { recursive: true });
+    copyFileSync(testSqlRunner.resolveWorkspaceDbPath(conflictSrc, WS_TEAM_ID), candWsResumeDbPath);
+    let interruptedRevId = '';
+    const prepResumeDb = new Database(candWsResumeDbPath);
+    try {
+      ensureConfigSpineSchema(wrapDb(prepResumeDb), 'workspace');
+      interruptedRevId = initializeConfigRevisionInTx(
+        wrapDb(prepResumeDb),
+        workspaceSettingsKindDescriptor,
+        {
+          key: wsKey,
+          origin: 'admitted-import',
+          document: matchingSettingsDoc,
+          auditEventId: 'aud_interrupted_prior',
+          publishedAt: '2026-12-27T00:00:00.000Z',
+          targetGeneration: deploymentId,
+          reason: 'Interrupted prior candidate',
+        }
+      ).revisionId;
+    } finally {
+      prepResumeDb.close();
+    }
+    const resumed = convertA1DataRootInStaging({
+      sourceRoot: conflictSrc,
+      recoveryCopyRoot: conflictRec,
+      candidateRoot: resumeCand,
+      sqlRunner: testSqlRunner,
+      conversionAuditEventId: 'aud_4781_resume',
+      convertedAt: '2026-12-28T14:14:00.000Z',
+    });
+    expect(resumed.convertedWorkspaceIds).toEqual([WS_TEAM_ID]);
+    const verifyResumeDb = new Database(candWsResumeDbPath, { readonly: true });
+    try {
+      const identity = readWorkspaceIdentityInTx(wrapDb(verifyResumeDb), WS_TEAM_ID);
+      expect(identity?.storageOwner).toBe('s2-sqlite');
+      expect(identity?.name).toBe('Team WS');
+      expect(identity?.settingsHead?.revisionId).toBe(interruptedRevId);
+    } finally {
+      verifyResumeDb.close();
+    }
   });
 });

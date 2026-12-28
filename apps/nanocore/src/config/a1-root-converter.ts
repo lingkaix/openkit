@@ -29,7 +29,12 @@ import {
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
-import { readRetainedV1, TimestampSchema, writeRetainedV1 } from '@openkit/protocol';
+import {
+  readRetainedV1,
+  TimestampSchema,
+  WorkspaceIdSchema,
+  writeRetainedV1,
+} from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { LIGHT_APP_KERNEL_FORMAT_VERSION } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -65,6 +70,7 @@ import {
   StoredLightAppSnapshotV1Schema,
   snapshotFile,
 } from '../generative-kernel/snapshots.js';
+import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import {
   ProviderSubscriptionAccountRecordError,
   readProviderSubscriptionAccountRecordFromDisk,
@@ -102,6 +108,7 @@ import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
   readConfigHeadIdInTx,
+  readConfigHeadInTx,
 } from './config-spine-sql.js';
 
 /** Required baseline layout marker proving an admitted v0.2.0 a1 Data Root (not pre-baseline). */
@@ -2161,8 +2168,8 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
   });
 
   // Step 4 & 6 (Workspaces W + Light App Snapshots A):
-  // Collect all retained Workspaces across directories AND core.sqlite workspace_registry
-  // (covering active, archived, personal, and pending-deletion states so none is skipped).
+  // Collect and validate all retained Workspace IDs across Core storage workspace_registry and
+  // workspaces/ directories BEFORE any path resolution or candidate writes (S2 §5.4).
   const registeredWorkspaceIds = new Set<string>();
   options.sqlRunner.runInTransaction(candCoreDb, (tx) => {
     const hasRegistry =
@@ -2173,21 +2180,46 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
     for (const row of tx.all<{ readonly workspace_id: string }>(
       `SELECT workspace_id FROM workspace_registry WHERE status <> 'deleted' AND lifecycle_state <> 'deleted'`
     )) {
-      registeredWorkspaceIds.add(row.workspace_id);
+      const parsedId = WorkspaceIdSchema.safeParse(row.workspace_id);
+      if (!parsedId.success) {
+        throw new OperationError(
+          'recovery_required',
+          `Core storage workspace_registry contains an invalid Workspace ID (${JSON.stringify(row.workspace_id)}).`,
+          409
+        );
+      }
+      registeredWorkspaceIds.add(parsedId.data);
     }
   });
   const workspacesDir = join(options.sourceRoot, 'workspaces');
   const workspaceIds = new Set<string>(registeredWorkspaceIds);
   if (existsSync(workspacesDir)) {
     for (const entry of readdirSync(workspacesDir).filter((id) => id.startsWith('ws_'))) {
-      if (statSync(join(workspacesDir, entry)).isDirectory()) {
-        workspaceIds.add(entry);
+      const parsedId = WorkspaceIdSchema.safeParse(entry);
+      if (!parsedId.success) {
+        throw new OperationError(
+          'recovery_required',
+          `Source workspaces directory contains an invalid Workspace ID entry (${JSON.stringify(entry)}).`,
+          409
+        );
+      }
+      const entryPath = join(workspacesDir, parsedId.data);
+      const entryStat = lstatSync(entryPath);
+      if (entryStat.isSymbolicLink()) {
+        throw new OperationError(
+          'recovery_required',
+          `Source workspaces directory contains a symbolic link Workspace entry (${parsedId.data}).`,
+          409
+        );
+      }
+      if (entryStat.isDirectory()) {
+        workspaceIds.add(parsedId.data);
       }
     }
   }
   for (const workspaceId of [...workspaceIds].sort()) {
     const srcWsDir = join(workspacesDir, workspaceId);
-    if (!existsSync(srcWsDir) || !statSync(srcWsDir).isDirectory()) {
+    if (!existsSync(srcWsDir) || !lstatSync(srcWsDir).isDirectory()) {
       throw new OperationError(
         'recovery_required',
         `Retained Workspace ${workspaceId} is registered in Core storage but missing its source directory.`,
@@ -2202,9 +2234,12 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         409
       );
     }
+    // Single frozen read of config/workspace.jsonc for BOTH schema validation and projection (S2 §5.4 step 2).
+    let rawWsConfig: Record<string, unknown>;
     let parsedWsConfig: ReturnType<typeof WorkspaceConfigSchema.parse>;
     try {
-      parsedWsConfig = WorkspaceConfigSchema.parse(readJsoncFileStrict(legacyWsConfig));
+      rawWsConfig = readJsoncFileStrict(legacyWsConfig);
+      parsedWsConfig = WorkspaceConfigSchema.parse(rawWsConfig);
     } catch (cause) {
       throw new OperationError(
         'recovery_required',
@@ -2243,9 +2278,8 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
       ensureSupplyCatalogSchema(tx, 'workspace');
 
       // W/config/workspace.jsonc -> workspace.settings/default + validated name in control_workspaces
-      // atomically inside the SAME candidate Workspace transaction (One Workspace name, S2 §§4.6, 5.4).
-      const raw = readJsoncFileStrict(legacyWsConfig);
-      const wsObj = (raw.workspace ?? {}) as Record<string, unknown>;
+      // atomically inside the SAME candidate Workspace transaction using the single frozen read.
+      const wsObj = (rawWsConfig.workspace ?? {}) as Record<string, unknown>;
       const wsPolicy = (wsObj.policy ?? {}) as Record<string, unknown>;
       const settingsDoc = WorkspaceSettingsConfigV2Schema.parse({
         schemaVersion: 2,
@@ -2263,13 +2297,73 @@ export function convertA1DataRootInStaging(options: ConvertA1DataRootOptions): A
         ...(wsObj.assistant !== undefined ? { assistant: wsObj.assistant } : {}),
         roots: Array.isArray(wsObj.roots) ? wsObj.roots : [],
       });
+      const expectedSettingsDigest =
+        workspaceSettingsKindDescriptor.computeDocumentDigest(settingsDoc);
       const key = {
         scopeKind: 'workspace' as const,
         ownerId: workspaceId,
         kind: 'workspace.settings' as const,
         instanceId: 'default',
       };
-      if (!readConfigHeadIdInTx(tx, key)) {
+
+      // Guard BEFORE writing: refuse pre-existing conflicting settings head, revision history, or
+      // name without overwriting; retain only an exact matching interrupted admitted-import candidate.
+      const existingSettingsHead = readConfigHeadInTx(tx, workspaceSettingsKindDescriptor, key);
+      const existingSettingsRevCount =
+        tx.get<{ readonly count: number }>(
+          `SELECT COUNT(*) AS count FROM config_revisions
+           WHERE scope_kind = 'workspace' AND owner_id = ? AND kind = 'workspace.settings' AND instance_id = 'default'`,
+          workspaceId
+        )?.count ?? 0;
+
+      if (existingSettingsHead !== null || existingSettingsRevCount > 0) {
+        if (
+          !existingSettingsHead ||
+          existingSettingsHead.removed ||
+          existingSettingsHead.origin !== 'admitted-import' ||
+          existingSettingsHead.documentDigest !== expectedSettingsDigest
+        ) {
+          throw new OperationError(
+            'recovery_required',
+            `Retained Workspace ${workspaceId} has pre-existing conflicting workspace.settings/default state; refusing to overwrite.`,
+            409
+          );
+        }
+        const controlRow = tx.get<{ readonly record_json: string }>(
+          `SELECT record_json FROM control_workspaces WHERE id = ?`,
+          workspaceId
+        );
+        if (!controlRow) {
+          throw new OperationError(
+            'recovery_required',
+            `Retained Workspace ${workspaceId} is missing control_workspaces alongside existing workspace.settings/default.`,
+            409
+          );
+        }
+        let parsedExistingControl: ReturnType<typeof StoredWorkspaceV1Schema.parse>;
+        try {
+          parsedExistingControl = readRetainedV1(JSON.parse(controlRow.record_json), (raw) =>
+            StoredWorkspaceV1Schema.parse(raw)
+          );
+        } catch (cause) {
+          throw new OperationError(
+            'recovery_required',
+            `Retained Workspace ${workspaceId} has corrupt control_workspaces alongside existing workspace.settings/default.`,
+            409,
+            { cause }
+          );
+        }
+        if (
+          parsedExistingControl.name !== undefined &&
+          parsedExistingControl.name.trim() !== sourceWorkspaceName
+        ) {
+          throw new OperationError(
+            'recovery_required',
+            `Retained Workspace ${workspaceId} has conflicting pre-existing control_workspaces name alongside workspace.settings/default; refusing to overwrite.`,
+            409
+          );
+        }
+      } else {
         initializeConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
           key,
           origin: 'admitted-import',
