@@ -1,10 +1,19 @@
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { vaultStorageOperations } from '../vault/vault-storage.js';
 import { controlStoreFor, executeRunnerStatement, type StorageWriteTx } from './control-store.js';
-import { executeRunnerIdempotencyReceiptDelete } from './core-write-operation-table.js';
+import {
+  createStorageOperationRegistry,
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  executeRegisteredStorageWrite,
+  executeRunnerIdempotencyReceiptDelete,
+  storageIdempotencyKey,
+} from './core-write-operation-table.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 import { pruneExpiredReceiptsInTx, RECEIPT_PRUNE_BATCH_LIMIT } from './receipt-pruning.js';
+import { CORE_CALLER } from './storage-caller.js';
 
 function insertReceiptViaRunner(
   tx: StorageWriteTx,
@@ -399,6 +408,19 @@ describe('Receipt pruning proof preservation contracts (A-PRT-102..107, A-PRT-10
           createdAt: 'not-a-timestamp',
           expiresAt: '2026-01-09T00:00:00.000Z',
         });
+        // Contradictory positive non-7-day lifetime (1 day instead of DEFAULT_IDEMPOTENCY_TTL_MS):
+        // replay refuses this interval at core-write-operation-table.ts:1361-1373, so pruning must
+        // keep it pinned rather than deleting it as ordinary expiry (Finding 1, A-PRT-106/109).
+        insertReceiptViaRunner(tx, {
+          requestKey: 'key_one_day_ttl',
+          commandName: 'turn.interrupt',
+          requestId: 'req-one-day',
+          inputHash: 'e'.repeat(64),
+          responseKind: 'turn',
+          responseId: allocateEntityId('tu'),
+          createdAt: '2026-12-20T00:00:00.000Z',
+          expiresAt: '2026-12-21T00:00:00.000Z',
+        });
         // 260 ordinary expired receipts after the malformed rows to prove bounded selection works.
         for (let i = 0; i < 260; i += 1) {
           insertReceiptViaRunner(tx, {
@@ -422,7 +444,7 @@ describe('Receipt pruning proof preservation contracts (A-PRT-102..107, A-PRT-10
             executeRunnerIdempotencyReceiptDelete(tx, deleteNowIso, keys).changes,
         })
       );
-      expect(firstPass.skippedPinnedCount).toBe(3);
+      expect(firstPass.skippedPinnedCount).toBe(4);
       expect(firstPass.deletedKeys).toHaveLength(RECEIPT_PRUNE_BATCH_LIMIT);
       expect(firstPass.hasMoreEligible).toBe(true);
 
@@ -434,19 +456,235 @@ describe('Receipt pruning proof preservation contracts (A-PRT-102..107, A-PRT-10
             executeRunnerIdempotencyReceiptDelete(tx, deleteNowIso, keys).changes,
         })
       );
-      expect(secondPass.skippedPinnedCount).toBe(3);
+      expect(secondPass.skippedPinnedCount).toBe(4);
       expect(secondPass.deletedKeys).toHaveLength(4);
       expect(secondPass.hasMoreEligible).toBe(false);
 
-      // All 3 malformed/contradictory receipts remain untouched for replay refusal (A-PRT-106).
+      // All 4 malformed/contradictory receipts remain untouched for replay refusal (A-PRT-106).
       const remaining = (
         db
           .prepare('SELECT request_key FROM idempotency_requests ORDER BY request_key ASC')
           .all() as Array<{ request_key: string }>
       ).map((r) => r.request_key);
-      expect(remaining).toEqual(['key_inverted', 'key_nan_date', 'key_zero_ttl']);
+      expect(remaining).toEqual([
+        'key_inverted',
+        'key_nan_date',
+        'key_one_day_ttl',
+        'key_zero_ttl',
+      ]);
     } finally {
       db.close();
+    }
+  });
+
+  it('prunes ordinarily expired Core connector grant receipts while preserving Core vault.reference.create pinning and post-cleanup replay refusal (Finding 2, vault-storage.ts:4069-4082,4140)', () => {
+    const coreDb = new Database(':memory:');
+    try {
+      applyNativeScopeMigrations(coreDb, 'core');
+      const coreStore = controlStoreFor(coreDb);
+      const nowIso = '2026-12-28T12:00:00.000Z';
+      const createdMs = Date.parse('2026-12-19T00:00:00.000Z');
+      const createdIso = new Date(createdMs).toISOString();
+      const expiredIso = new Date(createdMs + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+      const adminId = allocateEntityId('usr');
+      const actorJson = JSON.stringify({ kind: 'user', id: adminId });
+      const coreRefId = allocateEntityId('vault');
+      const coreUnprovedRefId = allocateEntityId('vault');
+      const coreGrantId = allocateEntityId('grant');
+      const grantReqId = '01944c50-0000-7000-8000-000000000101';
+      const grantScope = {
+        commandName: 'vault.server-mcp-grant-create',
+        owner: 'core',
+        actorId: adminId,
+      };
+      const keyCoreGrant = storageIdempotencyKey('vault.grant.create', grantReqId, grantScope);
+      const keyCoreRefUnproved = 'c'.repeat(64);
+      const oneDayReqId = '01944c50-0000-7000-8000-000000000102';
+      const keyCoreGrantOneDay = storageIdempotencyKey(
+        'vault.grant.create',
+        oneDayReqId,
+        grantScope
+      );
+
+      coreStore.write((tx) => {
+        tx.run(
+          `INSERT INTO vault_references (
+             reference_id, display_name, secret_kind, fields_json, workers_may_hold,
+             people_may_see, current_version, status, created_at, updated_at,
+             created_by_json, creation_request_json
+           ) VALUES (?, 'Core Secret', 'api-key', '[]', 0, 0, 1, 'active', ?, ?, ?, NULL)`,
+          coreRefId,
+          createdIso,
+          createdIso,
+          actorJson
+        );
+        tx.run(
+          `INSERT INTO vault_references (
+             reference_id, display_name, secret_kind, fields_json, workers_may_hold,
+             people_may_see, current_version, status, created_at, updated_at,
+             created_by_json, creation_request_json
+           ) VALUES (?, 'Core Unproved Secret', 'api-key', '[]', 0, 0, 1, 'active', ?, ?, ?, NULL)`,
+          coreUnprovedRefId,
+          createdIso,
+          createdIso,
+          actorJson
+        );
+        // Core vault_grants has no creation_request_json column (vault.server-mcp-grant-create).
+        tx.run(
+          `INSERT INTO vault_grants (
+             grant_id, issuance, vault_reference_id, reference_scope, reference_owner_id,
+             reference_generation, owner_scope, subject_summary, target_capability_id,
+             allowed_injection_paths, lifetime, status, created_at, schema_version
+           ) VALUES (
+             ?, 'target', ?, 'server', 'server',
+             1, 'server', 'Server MCP', 'mcp:server:demo',
+             '["gateway-only"]', 'persistent', 'active', ?, 1
+           )`,
+          coreGrantId,
+          coreRefId,
+          createdIso
+        );
+        appendAuditEvent(
+          tx,
+          prepareAuditEvent({
+            workspaceId: null,
+            action: 'vault.server-mcp-grant-create',
+            category: 'command',
+            actor: { kind: 'user', id: adminId },
+            requestId: grantReqId,
+            vaultGrantId: coreGrantId,
+            outcome: 'succeeded',
+            resource: `vault_grant:${coreGrantId}`,
+            severity: 'info',
+            summary: 'Server MCP grant created.',
+            now: new Date(createdMs),
+            occurredAt: new Date(createdMs),
+          })
+        );
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'vault.grant.create', ?, ?, ?, 'vault-grant', ?, ?, ?)`,
+          [
+            keyCoreGrant,
+            grantReqId,
+            JSON.stringify(grantScope),
+            'a'.repeat(64),
+            coreGrantId,
+            createdIso,
+            expiredIso,
+          ]
+        );
+        // Unproved Core vault.reference.create MUST stay pinned.
+        insertReceiptViaRunner(tx, {
+          requestKey: keyCoreRefUnproved,
+          commandName: 'vault.reference.create',
+          requestId: 'req-core-ref-unproved',
+          inputHash: 'b'.repeat(64),
+          responseKind: 'vault-reference',
+          responseId: coreUnprovedRefId,
+          createdAt: createdIso,
+          expiresAt: expiredIso,
+        });
+        // Positive 1-day interval on Core grant receipt MUST stay pinned (Finding 1) so replay
+        // continues to refuse the malformed interval at core-write-operation-table.ts:1361-1373.
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'vault.grant.create', ?, ?, ?, 'vault-grant', ?, ?, ?)`,
+          [
+            keyCoreGrantOneDay,
+            oneDayReqId,
+            JSON.stringify(grantScope),
+            'f'.repeat(64),
+            coreGrantId,
+            '2026-12-20T00:00:00.000Z',
+            '2026-12-21T00:00:00.000Z',
+          ]
+        );
+      });
+
+      const pass = coreStore.write((tx) =>
+        pruneExpiredReceiptsInTx(tx, {
+          scope: 'core',
+          nowIso,
+          executePrivateDelete: (deleteNowIso, keys) =>
+            executeRunnerIdempotencyReceiptDelete(tx, deleteNowIso, keys).changes,
+        })
+      );
+
+      // The valid 7-day expired Core connector grant receipt is pruned; the unproved Core
+      // reference receipt and the 1-day malformed interval receipt remain pinned.
+      expect(pass.deletedKeys).toEqual([keyCoreGrant]);
+      expect(pass.skippedPinnedCount).toBe(2);
+      expect(pass.hasMoreEligible).toBe(false);
+
+      const grantRegistry = createStorageOperationRegistry([vaultStorageOperations]);
+
+      // Repeating the 1-day malformed interval request after cleanup still hits the pinned receipt
+      // and refuses with recovery_required at core-write-operation-table.ts:1361-1373.
+      expect(() =>
+        executeRegisteredStorageWrite(
+          grantRegistry,
+          coreDb,
+          'core',
+          'core',
+          undefined,
+          vaultStorageOperations.ops.grantCreateCommand.op,
+          {
+            ownerScope: 'server',
+            caller: CORE_CALLER,
+            actor: { kind: 'user', id: adminId },
+            commandName: 'vault.server-mcp-grant-create',
+            requestId: oneDayReqId,
+            grantId: allocateEntityId('grant'),
+            vaultReferenceId: coreRefId,
+            subjectSummary: 'Server MCP',
+            targetCapabilityId: 'mcp:server:demo',
+            allowedInjectionPaths: ['gateway-only'],
+            lifetime: 'server',
+            destination: 'https://mcp.example.test',
+          }
+        )
+      ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+
+      // Repeating the Core connector grant creation after receipt cleanup still refuses with
+      // recovery_required via vault-storage.ts:4069-4082 without creating a duplicate grant.
+      expect(() =>
+        executeRegisteredStorageWrite(
+          grantRegistry,
+          coreDb,
+          'core',
+          'core',
+          undefined,
+          vaultStorageOperations.ops.grantCreateCommand.op,
+          {
+            ownerScope: 'server',
+            caller: CORE_CALLER,
+            actor: { kind: 'user', id: adminId },
+            commandName: 'vault.server-mcp-grant-create',
+            requestId: grantReqId,
+            grantId: allocateEntityId('grant'),
+            vaultReferenceId: coreRefId,
+            subjectSummary: 'Server MCP',
+            targetCapabilityId: 'mcp:server:demo',
+            allowedInjectionPaths: ['gateway-only'],
+            lifetime: 'server',
+            destination: 'https://mcp.example.test',
+          }
+        )
+      ).toThrow(expect.objectContaining({ code: 'recovery_required' }));
+      expect(
+        coreDb.prepare('SELECT count(*) AS count FROM vault_grants').get() as { count: number }
+      ).toEqual({ count: 1 });
+    } finally {
+      coreDb.close();
     }
   });
 });

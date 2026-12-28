@@ -3,6 +3,7 @@ import {
   pruneExpiredWorkGrantsInTx,
 } from '../policy/work-policy-grants.js';
 import type { StorageReadTx, StorageScope } from './control-store.js';
+import { DEFAULT_IDEMPOTENCY_TTL_MS } from './core-write-operation-table.js';
 import { assertAggregateSchemaVersion } from './retained-format-codec.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 
@@ -63,8 +64,9 @@ const VAULT_CREATION_FAMILIES: Readonly<
 
 /**
  * Distinguishes a malformed or contradictory receipt time interval from ordinary expiry
- * (A-PRT-106, S3 §4.5). Contradictory rows must never be deleted by pruning before replay checks
- * can refuse them with `recovery_required`.
+ * (A-PRT-106, A-PRT-109, S3 §4.5). Replay refuses every interval whose lifetime differs from
+ * `DEFAULT_IDEMPOTENCY_TTL_MS` (7 days), so pruning keeps those rows pinned instead of deleting
+ * them as ordinary expiry.
  */
 function hasMalformedReceiptInterval(
   candidate: Pick<DueReceiptCandidateRow, 'createdAt' | 'expiresAt'>,
@@ -73,7 +75,7 @@ function hasMalformedReceiptInterval(
   const createdAtMs = Date.parse(candidate.createdAt);
   const expiresAtMs = Date.parse(candidate.expiresAt);
   if (!Number.isFinite(createdAtMs) || !Number.isFinite(expiresAtMs)) return true;
-  if (expiresAtMs <= createdAtMs) return true;
+  if (expiresAtMs - createdAtMs !== DEFAULT_IDEMPOTENCY_TTL_MS) return true;
   if (expiresAtMs > nowMs) return true;
   return false;
 }
@@ -114,18 +116,19 @@ function parseVaultCreationProof(
  */
 function isVaultCreationReceiptPinnedInTx(
   tx: StorageReadTx,
+  scope: StorageScope,
   candidate: DueReceiptCandidateRow
 ): boolean {
   const family = VAULT_CREATION_FAMILIES[candidate.commandName];
   if (!family) return false;
+  // Core `vault.server-mcp-grant-create` shares `vault.grant.create` without `creation_request_json`
+  // and enforces post-expiry refusal via its Audit and grant rows (`vault-storage.ts:4063-4082`).
+  // Only Workspace `vault.grant-create` carries `vault_grants.creation_request_json`.
+  if (candidate.commandName === 'vault.grant.create' && scope !== 'workspace') return false;
+  if (candidate.commandName === 'vault.share-create' && scope !== 'user') return false;
   if (candidate.responseKind !== family.responseKind || candidate.inputHash === null) {
     return true;
   }
-  const hasProofColumn =
-    tx.get(
-      `SELECT 1 FROM pragma_table_info('${family.table}') WHERE name = 'creation_request_json'`
-    ) !== undefined;
-  if (!hasProofColumn) return true;
 
   const ownerRow = tx.get<{
     readonly createdAt: string;
@@ -189,39 +192,18 @@ export function hasActiveLegalHoldInTx(tx: StorageReadTx, scope: StorageScope): 
   );
   if (heldBundle) return true;
   if (scope === 'workspace') {
-    const hasQuarantineTable =
-      tx.get(
-        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_quarantine_records'`
-      ) !== undefined;
-    if (hasQuarantineTable) {
-      const hasPayloadJson =
-        tx.get(
-          `SELECT 1 FROM pragma_table_info('workspace_quarantine_records') WHERE name = 'payload_json'`
-        ) !== undefined;
-      if (hasPayloadJson) {
-        const qRows = tx.all<{ readonly payloadJson: string }>(
-          `SELECT payload_json AS payloadJson
-           FROM workspace_quarantine_records
-           WHERE resolved_at IS NULL`
-        );
-        for (const row of qRows) {
-          try {
-            const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
-            if (parsed.retentionClass === 'legal-hold') return true;
-          } catch {
-            // Fail closed: damaged quarantine proof blocks physical deletion.
-            return true;
-          }
-        }
-      } else {
-        const heldQuarantine = tx.get<{ readonly present: number }>(
-          `SELECT 1 AS present
-           FROM workspace_quarantine_records
-           WHERE resolved_at IS NULL
-             AND retention_class = 'legal-hold'
-           LIMIT 1`
-        );
-        if (heldQuarantine) return true;
+    const qRows = tx.all<{ readonly payloadJson: string }>(
+      `SELECT payload_json AS payloadJson
+       FROM workspace_quarantine_records
+       WHERE resolved_at IS NULL`
+    );
+    for (const row of qRows) {
+      try {
+        const parsed = JSON.parse(row.payloadJson) as { readonly retentionClass?: unknown };
+        if (parsed.retentionClass === 'legal-hold') return true;
+      } catch {
+        // Fail closed: damaged quarantine proof blocks physical deletion.
+        return true;
       }
     }
   }
@@ -294,11 +276,6 @@ export function selectEligibleExpiredReceiptKeysInTx(
     return { eligibleKeys: [], skippedPinnedCount: 0, hasMoreEligible: false };
   }
 
-  const hasInputHashColumn =
-    tx.get(`SELECT 1 FROM pragma_table_info('idempotency_requests') WHERE name = 'input_hash'`) !==
-    undefined;
-  const inputHashSelect = hasInputHashColumn ? 'input_hash AS inputHash' : 'NULL AS inputHash';
-
   const eligibleKeys: string[] = [];
   let skippedPinnedCount = 0;
   let hasMoreEligible = false;
@@ -315,7 +292,7 @@ export function selectEligibleExpiredReceiptKeysInTx(
                command_name AS commandName,
                response_kind AS responseKind,
                response_id AS responseId,
-               ${inputHashSelect},
+               input_hash AS inputHash,
                created_at AS createdAt,
                expires_at AS expiresAt,
                schema_version AS schemaVersion
@@ -332,7 +309,7 @@ export function selectEligibleExpiredReceiptKeysInTx(
                command_name AS commandName,
                response_kind AS responseKind,
                response_id AS responseId,
-               ${inputHashSelect},
+               input_hash AS inputHash,
                created_at AS createdAt,
                expires_at AS expiresAt,
                schema_version AS schemaVersion
@@ -355,7 +332,7 @@ export function selectEligibleExpiredReceiptKeysInTx(
       const pinned =
         hasMalformedReceiptInterval(row, nowMs) ||
         isPreparationReceiptPinnedInTx(tx, input.scope, row) ||
-        isVaultCreationReceiptPinnedInTx(tx, row) ||
+        isVaultCreationReceiptPinnedInTx(tx, input.scope, row) ||
         (input.isPinned ? input.isPinned(row) : false);
       if (pinned) {
         skippedPinnedCount += 1;
