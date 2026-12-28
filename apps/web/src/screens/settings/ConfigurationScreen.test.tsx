@@ -111,6 +111,151 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+// A-EVO-17, A-SUP-4. Editing a name is not a decision to supply a connector.
+it.each([false, true])(
+  'keeps the original Agent selection on an unrelated edit (confirmed=%s)',
+  async (confirmed) => {
+    const path = 'agents/reports.agent.jsonc';
+    const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+    const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+    const source = JSON.stringify(
+      {
+        schemaVersion: 1,
+        id: 'reports',
+        displayName: 'Reports',
+        models: { preferredLogicalModelId: 'main', allowedLogicalModelIds: ['main'] },
+        runtime: {
+          kind: 'future',
+          adapter: 'future',
+          image: { kind: 'reference', ref: 'fixture:1', pullPolicy: 'if-not-present' },
+          binaries: [{ id: 'node', path: '/usr/local/bin/node' }],
+        },
+        ...(confirmed ? { requiredFeatures: ['openkit.agent-connectors.v1'] } : {}),
+      },
+      null,
+      2
+    ).replace(/^\{/, '{\n  // Keep this list.\n  "connectors": ["ledger"],');
+    vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+    const update = vi.mocked(client.operations['runtime.file-update']);
+    update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+    renderScreen({
+      ...client,
+      operations: {
+        ...client.operations,
+        'administration.connector-list': vi.fn().mockResolvedValue({ entries: [], revision: 2 }),
+      },
+    });
+    const editor = await screen.findByRole('textbox', { name: `${path} source` });
+    const warning = screen.queryByText(/listed but not in use/i);
+    expect(update).not.toHaveBeenCalled();
+    const content = source.replace('Reports', 'Daily reports');
+    fireEvent.change(editor, { target: { value: content } });
+    await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]?.[0]).toMatchObject({
+      id: path,
+      expectedRevision: file.revision,
+      content,
+    });
+    if (confirmed) expect(warning).toBeNull();
+    else expect(warning).not.toBeNull();
+  }
+);
+
+it('confirms Agent outside systems with requiredFeatures while preserving JSONC comments and flags unavailable selections', async () => {
+  const path = 'agents/ops.agent.jsonc';
+  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+  const source =
+    '{\n  // Preserve operator comment\n  "schemaVersion": 1,\n  "id": "ops",\n  "displayName": "Ops Worker",\n  "connectors": ["stale-system"]\n}\n';
+  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const update = vi.mocked(client.operations['runtime.file-update']);
+  update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+  renderScreen({
+    ...client,
+    operations: {
+      ...client.operations,
+      'administration.connector-list': vi.fn().mockResolvedValue({
+        revision: 4,
+        entries: [
+          {
+            id: 'orders',
+            currentDigest: `sha256:${'a'.repeat(64)}`,
+            removed: false,
+            binding: {
+              enabled: true,
+              revision: 1,
+              connection: {
+                kind: 'http-openapi',
+                connectionId: 'orders-main',
+                endpoint: 'https://orders.example.test',
+                accountId: 'team',
+                connectionValues: {},
+                workspaceIds: ['ws_00000000-0000-7000-8000-000000000001'],
+                audiences: { people: true, workers: true },
+                grants: {},
+              },
+            },
+          },
+        ],
+      }),
+    },
+  });
+
+  await screen.findByText('Outside systems for Ops Worker');
+  expect(await screen.findByText(/stale-system is unavailable to Workers/i)).toBeVisible();
+  expect(screen.getByText(/These systems are listed but not in use/i)).toBeVisible();
+
+  await userEvent.click(screen.getByRole('switch', { name: 'stale-system' }));
+  await userEvent.click(screen.getByRole('switch', { name: 'orders' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Confirm these systems' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  const saved = update.mock.calls[0]?.[0]?.content ?? '';
+  expect(saved).toContain('// Preserve operator comment');
+  expect(saved).toContain('"orders"');
+  expect(saved).not.toContain('"stale-system"');
+  expect(saved).toContain('"openkit.agent-connectors.v1"');
+});
+
+it('allows confirming an explicit empty outside-systems list and keeps selection unchanged if connector listing fails', async () => {
+  const path = 'agents/empty.agent.jsonc';
+  const file = { ...FILES.files[0], kind: 'agent' as const, id: path, path };
+  const client = makeClient(vi.fn().mockResolvedValue({ files: [file] }));
+  const source = '{\n  "schemaVersion": 1,\n  "id": "empty",\n  "displayName": "Empty Agent"\n}\n';
+  vi.mocked(client.operations['runtime.file-read']).mockResolvedValue({ file, content: source });
+  const listConnectors = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
+    .mockResolvedValue({ revision: 2, entries: [] });
+  const update = vi.mocked(client.operations['runtime.file-update']);
+  update.mockResolvedValue({ file: { ...file, revision: 'next-revision' }, diagnostics: [] });
+  renderScreen({
+    ...client,
+    operations: {
+      ...client.operations,
+      'administration.connector-list': listConnectors,
+    },
+  });
+
+  expect(
+    await screen.findByText(
+      /We couldn’t check which systems are available\. Your selection hasn’t changed\./i
+    )
+  ).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Confirm no systems' })).not.toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm no systems' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Save file' }));
+
+  await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+  const saved = update.mock.calls[0]?.[0]?.content ?? '';
+  expect(saved).toContain('"connectors": []');
+  expect(saved).toContain('"openkit.agent-connectors.v1"');
+});
+
 describe('Configuration settings', () => {
   it('preserves edits made after a save without replacing them from a background file read', async () => {
     const client = makeClient(vi.fn().mockResolvedValue(FILES));

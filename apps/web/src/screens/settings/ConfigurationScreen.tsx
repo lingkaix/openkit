@@ -16,7 +16,13 @@ import {
   PageHeader,
   Skeleton,
   StatusLight,
+  Switch,
 } from '../../primitives';
+import {
+  applyConfirmedAgentConnectors,
+  isConnectorAvailableForWorkers,
+  parseAgentConnectorSelection,
+} from './agent-connectors';
 import { useFileDraft } from './file-draft';
 
 type RuntimeConfigFileList = Awaited<ReturnType<CoreClient['operations']['runtime.file-list']>>;
@@ -284,6 +290,17 @@ export function ConfigurationScreen() {
                   </div>
                 </Card>
               ) : null}
+              {selectedFile?.kind === 'agent' && current && !isAdminDenied(file.error) ? (
+                <AgentConnectorsCard
+                  fileId={selectedFile.id}
+                  draft={draft}
+                  disabled={editor.blocked || saveFile.isPending}
+                  onConfirm={(nextContent) => {
+                    editor.edit(nextContent);
+                    validateDraft.reset();
+                  }}
+                />
+              ) : null}
               {selectedFile ? <SchemaReference kind={selectedFile.kind} /> : null}
             </div>
           </div>
@@ -296,6 +313,157 @@ export function ConfigurationScreen() {
         runtime owner.
       </p>
     </Page>
+  );
+}
+
+/** Explicit outside-system setup for one Base Agent document without silently rewriting unmarked lists. */
+function AgentConnectorsCard({
+  fileId,
+  draft,
+  disabled,
+  onConfirm,
+}: {
+  fileId: string;
+  draft: string;
+  disabled: boolean;
+  onConfirm: (nextContent: string) => void;
+}) {
+  const client = useCoreClient();
+  const parsed = useMemo(() => parseAgentConnectorSelection(draft), [draft]);
+  const parsedKey = `${fileId}:${parsed.connectors.join(',')}:${parsed.confirmed}`;
+  const [selectionState, setSelectionState] = useState<{
+    key: string;
+    ids: readonly string[];
+  }>(() => ({ key: parsedKey, ids: parsed.connectors }));
+  const chosenIds = selectionState.key === parsedKey ? selectionState.ids : parsed.connectors;
+
+  const connectorsQuery = useQuery({
+    queryKey: ['settings', 'configuration', 'server-connectors'],
+    queryFn: async () => {
+      const listConnectors = client.operations['administration.connector-list'];
+      if (typeof listConnectors !== 'function') {
+        throw new Error('Server connector list is unavailable.');
+      }
+      return listConnectors({});
+    },
+    gcTime: 0,
+    retry: false,
+  });
+
+  const agentName = parsed.agentLabel ?? fileId;
+  const catalogEntries = connectorsQuery.data?.entries ?? [];
+  const availableForWorkers = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of catalogEntries) {
+      if (isConnectorAvailableForWorkers(entry)) ids.add(entry.id);
+    }
+    return ids;
+  }, [catalogEntries]);
+
+  const selectableIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of catalogEntries) {
+      if (!entry.removed) ids.add(entry.id);
+    }
+    for (const id of chosenIds) ids.add(id);
+    return [...ids];
+  }, [catalogEntries, chosenIds]);
+
+  const unavailableChosen = connectorsQuery.isSuccess
+    ? chosenIds.filter((id) => !availableForWorkers.has(id))
+    : [];
+
+  function toggleConnector(id: string, selected: boolean) {
+    const next = selected
+      ? [...new Set([...chosenIds, id])]
+      : chosenIds.filter((item) => item !== id);
+    setSelectionState({ key: parsedKey, ids: next });
+  }
+
+  function confirmSelection() {
+    const nextContent = applyConfirmedAgentConnectors(draft, chosenIds);
+    if (nextContent !== null) onConfirm(nextContent);
+  }
+
+  return (
+    <Card className="flex min-w-0 flex-col gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="text-sm font-bold text-fg-strong">Outside systems for {agentName}</h2>
+          <p className="text-xs text-fg-muted">
+            This choice doesn’t give access. OpenKit checks the Worker and the person it runs for
+            each time.
+          </p>
+        </div>
+        <StatusLight tone={parsed.unmarked ? 'notice' : parsed.confirmed ? 'positive' : 'neutral'}>
+          {parsed.unmarked ? 'Not in use' : parsed.confirmed ? 'Confirmed' : 'Not set'}
+        </StatusLight>
+      </div>
+
+      {parsed.unmarked ? (
+        <InlineAlert
+          variant="notice"
+          message="These systems are listed but not in use. Review the list before using it."
+        />
+      ) : null}
+
+      {!parsed.parseable ? (
+        <InlineAlert message="Fix JSONC syntax errors in this Agent file before confirming outside systems." />
+      ) : connectorsQuery.isLoading ? (
+        <Skeleton lines={3} />
+      ) : connectorsQuery.isError ? (
+        <InlineAlert
+          message="We couldn’t check which systems are available. Your selection hasn’t changed."
+          onRetry={() => void connectorsQuery.refetch()}
+        />
+      ) : (
+        <>
+          {selectableIds.length === 0 ? (
+            <p className="text-xs text-fg-muted">No systems selected.</p>
+          ) : (
+            <fieldset className="flex flex-col gap-1.5 border-0 p-0">
+              <legend className="text-xs font-bold text-fg-strong">Choose systems</legend>
+              {selectableIds.map((id) => {
+                const selected = chosenIds.includes(id);
+                const workerReady = availableForWorkers.has(id);
+                return (
+                  <div key={id} className="flex flex-wrap items-center justify-between gap-2">
+                    <Switch
+                      isSelected={selected}
+                      isDisabled={disabled}
+                      onChange={(next) => toggleConnector(id, next)}
+                    >
+                      {id}
+                    </Switch>
+                    <StatusLight tone={workerReady ? 'positive' : 'notice'} size="sm">
+                      {workerReady ? 'Available to Workers' : 'Unavailable to Workers'}
+                    </StatusLight>
+                  </div>
+                );
+              })}
+            </fieldset>
+          )}
+
+          {chosenIds.length === 0 && selectableIds.length > 0 ? (
+            <p className="text-xs text-fg-muted">No systems selected.</p>
+          ) : null}
+
+          {unavailableChosen.map((id) => (
+            <InlineAlert
+              key={id}
+              variant="notice"
+              message={`${id} is unavailable to Workers. Choose another system or remove it before starting ${agentName}.`}
+            />
+          ))}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" isDisabled={disabled} onPress={confirmSelection}>
+              {chosenIds.length > 0 ? 'Confirm these systems' : 'Confirm no systems'}
+            </Button>
+          </div>
+        </>
+      )}
+    </Card>
   );
 }
 
