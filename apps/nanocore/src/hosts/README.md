@@ -4,7 +4,7 @@ This directory owns which Hosts may take part, per-target transport readiness an
 
 ## Entry files
 
-- `nanohost-transport-admission.ts` admits one or more configured Host transport sessions (`allowedIdentityIds` for multi-target deployments while keeping single-host `other_host_configured` refusal).
+- `nanohost-transport-admission.ts` admits the verified owner of a current credential for this deployment. It uses the same startup identities as `host-fence.ts`. The default owns the configured credential slots. Each additional Host needs separate enrollment.
 - `nanohost-transport-readiness.ts` tracks live per-target readiness, physical Epochs, connection generations, and independent per-target H1 leases (`readTargetReadiness`, `listReadyTargets`).
 - `nanohost-object-exchange.ts` reconciles desired objects per target, tracks per-target Sync session readiness and pressure tokens (`host:memory`, `host:disk`), and enforces `transportRevision: 6`.
 - `target-placement.ts` owns pure deterministic target selection (`selectPlacementTarget`) by pinned storage affinity, capability, health/pressure, warm shared Sandbox or settled image residence, and load ratio.

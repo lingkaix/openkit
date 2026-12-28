@@ -105,7 +105,7 @@ export function createHostFenceOperations(deps: {
   ): Promise<FenceRead['refusal']> {
     if (state === 'Fenced')
       return { code: 'nanohost_fenced', message: 'This NanoHost is fenced already.' };
-    if (state === 'Online' && configured?.identityId === hostId)
+    if (state === 'Online' && configured?.identities.has(hostId))
       return {
         code: 'nanohost_online',
         message: `This NanoHost works with NanoCore. ${WAY_OUT}`,
@@ -227,7 +227,7 @@ export function createHostFenceOperations(deps: {
     const shown = {
       hostId,
       state: STATES[state],
-      isConfigured: configured?.identityId === hostId,
+      isConfigured: configured?.identities.has(hostId) ?? false,
       lastContactAt:
         heardAt
           .filter((at) => at !== null)

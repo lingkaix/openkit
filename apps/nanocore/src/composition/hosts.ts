@@ -68,8 +68,12 @@ export interface HostsCoreModule extends CoreModule {
   readonly publicationBarrier: TargetPublicationBarrierController;
   readonly nativeStorage: StorageResult<'nanohost', AdmittedNanoHostTransportStorage>;
   readonly objectExchange: NanoHostObjectExchange;
-  /** The Host that this process works with. A change of the configuration counts after a restart. */
-  readonly configured: ReturnType<typeof configuredHost>;
+  /** Startup membership and credential slots stay fixed until restart. */
+  readonly configured:
+    | (NonNullable<ReturnType<typeof configuredHost>> & {
+        readonly identities: ReadonlySet<string>;
+      })
+    | undefined;
   /** What this process heard of its Hosts. */
   readonly calls: NanoHostCalls;
   readonly readCurrentReadiness: (targetId?: string) => NanoHostLiveReadiness | null;
@@ -126,12 +130,30 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     }) => void | Promise<void>
   >();
   const nanoHostConfig = configuredHost(services);
+  const configured = nanoHostConfig && {
+    ...nanoHostConfig,
+    identities: new Set([
+      nanoHostConfig.identityId,
+      ...(nanoHostConfig.additionalIdentityIds ?? []),
+    ]),
+  };
+  const canAdmit = (identityId: string, deploymentId: string) =>
+    !!configured &&
+    configured.identities.has(identityId) &&
+    deploymentId === services.deploymentId &&
+    deploymentId === configured.deploymentId &&
+    !nanoHostRestartRequired();
   sessionAuthority.bindPublicationBarrier?.(publicationBarrier);
 
   const owner: AdmittedNanoHostTransportStorage['owner'] = {
     allocateTransportConnection: async (_kernel, request, connection, _allocationId, options) => {
       const closed = () => connection.destroyed || connection.closed;
-      if (!hasConsumedNanoHostPhysicalAdmission(connection) || closed()) {
+      if (
+        !hasConsumedNanoHostPhysicalAdmission(connection) ||
+        closed() ||
+        request.targetId !== request.identityId ||
+        !canAdmit(request.identityId, request.deploymentId)
+      ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
       }
       const timeoutMs = options?.deadline
@@ -215,14 +237,22 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
   };
 
   const nanoHostRestartRequired = runtimeConfig.bindNanoHostTransportFence(async () => {
-    const identityId = nanoHostConfig?.identityId;
-    if (!identityId) return;
-    await fenceNanoHostTransportAuthority(
-      nativeStorage.value,
-      sessionAuthority,
-      identityId,
-      new Date().toISOString()
+    if (!configured) return;
+    // Fence every live connection before waiting for any durable close acknowledgement.
+    const observedAt = new Date().toISOString();
+    const outcomes = await Promise.allSettled(
+      Array.from(configured.identities, (identityId) =>
+        fenceNanoHostTransportAuthority(
+          nativeStorage.value,
+          sessionAuthority,
+          identityId,
+          observedAt
+        )
+      )
     );
+    for (const outcome of outcomes) {
+      if (outcome.status === 'rejected') throw outcome.reason;
+    }
   });
   const admitNanoHostSession = sessionAuthority.admit.bind(sessionAuthority);
   sessionAuthority.admit = (input) =>
@@ -543,7 +573,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     publicationBarrier,
     nativeStorage,
     objectExchange,
-    configured: nanoHostConfig,
+    configured,
     calls,
     readCurrentReadiness,
     listReadyTargets,
@@ -592,6 +622,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
       const readConfiguredMaxSandboxes = () =>
         runtimeConfig.current().openKitConfig.nanohost?.maxSandboxes;
       registerNanoHostTransportAdmissionRoutes({
+        canAdmit,
         app,
         nativeStorage,
         ...(nanoHostConfig ? { nanoHostConfig } : {}),

@@ -66,7 +66,7 @@ async function takeFreePlace(
   verified: NanoHostTransportTokenRecord,
   physicalConnection: object,
   connection: Http2Session,
-  request: { readonly targetId?: string | undefined; readonly now?: Date | undefined }
+  request: { readonly now?: Date | undefined }
 ): Promise<
   | {
       readonly ok: true;
@@ -82,7 +82,7 @@ async function takeFreePlace(
     return { ok: false, reason: 'host_connected' };
   }
   if (connectionClosed()) return { ok: false, reason: 'rejected' };
-  const targetId = request.targetId?.trim() || verified.ownerNanoHostIdentityId;
+  const targetId = verified.ownerNanoHostIdentityId;
   const observedAt = (request.now ?? new Date()).toISOString();
   const { target, allocationId, closeDisconnected, finishAllocationPublication } =
     await storage.allocate(
