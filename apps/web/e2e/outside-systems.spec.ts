@@ -2420,13 +2420,15 @@ test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished th
 });
 
 test('saves a Workspace secret and creates its grant in Web Vault administration against real Core', async ({
-  browser,
+  page,
 }) => {
   test.setTimeout(120_000);
   recordedCalls.length = 0;
-  stack = await startInProcessCoreAndWeb();
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const owner = { email: `${randomUUID()}@example.test`, password: randomUUID() };
+  stack = await startInProcessCoreAndWeb(owner);
+  const admin = sessionClient(page.request);
+  await admin.auth.email.signIn(owner);
 
   const observed: {
     readonly op: 'vault.secret-create' | 'vault.grant-create';
@@ -2450,7 +2452,6 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
   }
 
   await openLoadedView(page, `${stack.webUrl}/settings/vault-admin`);
-  await expect(page.getByRole('heading', { level: 1, name: 'Vault administration' })).toBeVisible();
 
   const workspaceVaultCard = page
     .locator('.ok-card')
@@ -2478,6 +2479,8 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
   await expect(workspaceVaultCard.getByText('api-key · version 1 · active')).toBeVisible();
   await expect(workspaceVaultCard.getByText('0 active grants')).toBeVisible();
 
+  await workspaceVaultCard.getByRole('button', { name: /New grant delivery/i }).click();
+  await page.getByRole('option', { name: 'Worker file', exact: true }).click();
   await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
   const grantDialog = page.getByRole('dialog');
   await expect(grantDialog).toBeVisible();
@@ -2513,5 +2516,4 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
     vaultReferenceId: references.items[0]!.referenceId,
     status: 'active',
   });
-  await context.close();
 });

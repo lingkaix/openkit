@@ -5521,5 +5521,123 @@ for (const [label, executable] of [
       executable
     );
     assert.equal(readWithId.code, 2, `${readWithId.stdout}\n${readWithId.stderr}`);
+
+    // 7. Short non-secret field (secretKind 'a') must not corrupt envelope.requestId or error.code
+    //    on success, HTTP error, or dropped POST, while actual material remains masked.
+    const shortKindId = '019a0000-0000-7000-8000-0000000000a1';
+    const shortKindPayload = {
+      workspaceId,
+      secretKind: 'a',
+      material: secretValue,
+      destinations: ['https://tools.example.test'],
+    };
+    const shortKindResponse = { ...secretResponse, secretKind: 'a', displayName: 'a' };
+    const shortKindOk = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...shortKindPayload, requestId: shortKindId }),
+      [
+        commandModule(`
+        globalThis.fetch = async (url, options) => {
+          if (new Headers(options.headers).get('x-openkit-request-id') !== ${JSON.stringify(shortKindId)}) {
+            throw new Error('wrong requestId for short secretKind');
+          }
+          return new Response(${JSON.stringify(JSON.stringify(shortKindResponse))}, {
+            status: 201,
+            headers: { 'content-type': 'application/json' },
+          });
+        };
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(shortKindOk.code, 0, `${shortKindOk.stdout}\n${shortKindOk.stderr}`);
+    const shortKindOkEnv = JSON.parse(shortKindOk.stdout);
+    assert.equal(shortKindOkEnv.requestId, shortKindId);
+    assert.equal(shortKindOkEnv.data.secretKind, 'a');
+    assert.doesNotMatch(`${shortKindOk.stdout}${shortKindOk.stderr}`, new RegExp(secretValue));
+
+    const shortKindHttpErr = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...shortKindPayload, requestId: shortKindId }),
+      [
+        commandModule(`
+        globalThis.fetch = async () => new Response(JSON.stringify({
+          protocolVersion: ${JSON.stringify(protocol.PROTOCOL_VERSION)},
+          code: 'vault_mutation_failed',
+          message: ${JSON.stringify(`echo:${secretValue}`)},
+        }), { status: 409, headers: { 'content-type': 'application/json' } });
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(
+      shortKindHttpErr.code,
+      4,
+      `${shortKindHttpErr.stdout}\n${shortKindHttpErr.stderr}`
+    );
+    const shortKindHttpErrEnv = JSON.parse(shortKindHttpErr.stdout);
+    assert.equal(shortKindHttpErrEnv.requestId, shortKindId);
+    assert.equal(shortKindHttpErrEnv.error.code, 'vault_mutation_failed');
+    assert.equal(shortKindHttpErrEnv.error.message, 'echo:[redacted]');
+    assert.doesNotMatch(
+      `${shortKindHttpErr.stdout}${shortKindHttpErr.stderr}`,
+      new RegExp(secretValue)
+    );
+
+    const shortKindDrop = await runCli(
+      ['ops', 'call', 'vault.secret-create', '--input', '-'],
+      env,
+      JSON.stringify({ ...shortKindPayload, requestId: shortKindId }),
+      [
+        commandModule(`
+        globalThis.fetch = async (url, options) => {
+          if (new Headers(options.headers).get('x-openkit-request-id') !== ${JSON.stringify(shortKindId)}) {
+            throw new Error('wrong requestId on short-kind drop');
+          }
+          const err = new TypeError('fetch failed');
+          err.name = 'TypeError';
+          throw err;
+        };
+      `),
+      ],
+      undefined,
+      executable
+    );
+    assert.equal(shortKindDrop.code, 3, `${shortKindDrop.stdout}\n${shortKindDrop.stderr}`);
+    const shortKindDropEnv = JSON.parse(shortKindDrop.stdout);
+    assert.equal(shortKindDropEnv.requestId, shortKindId);
+    assert.equal(shortKindDropEnv.error.code, 'connection_failed');
+    assert.doesNotMatch(`${shortKindDrop.stdout}${shortKindDrop.stderr}`, new RegExp(secretValue));
+
+    // 8. Real requestId/material collisions are refused before transport without leaking material or requestId.
+    for (const collidingInput of [
+      { ...secretPayload, material: shortKindId, requestId: shortKindId },
+      { ...secretPayload, material: `prefix-${shortKindId}-suffix`, requestId: shortKindId },
+      { ...secretPayload, material: '019a0000', requestId: shortKindId },
+      {
+        workspaceId,
+        secretKind: 'a',
+        fields: [{ id: 'a', type: 'concealed', value: shortKindId }],
+        requestId: shortKindId,
+      },
+    ]) {
+      const collision = await runCli(
+        ['ops', 'call', 'vault.secret-create', '--input', '-'],
+        env,
+        JSON.stringify(collidingInput),
+        [noNetwork],
+        undefined,
+        executable
+      );
+      assert.equal(collision.code, 2, `${collision.stdout}\n${collision.stderr}`);
+      const collisionEnv = JSON.parse(collision.stdout);
+      assert.equal(collisionEnv.requestId, undefined);
+      assert.equal(collisionEnv.error.code, 'invalid_input');
+      assert.doesNotMatch(`${collision.stdout}${collision.stderr}`, new RegExp(shortKindId, 'i'));
+    }
   });
 }
