@@ -82,6 +82,7 @@ import {
   keepChannelRefusalInSql,
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
+import type { StorageStatementRunResult, StorageWriteTx } from './control-store.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { applyNativeScopeMigrations, LIGHT_APP_DB_BASENAME } from './migrate.js';
 import { WorkspaceCopy } from './workspace-copy.js';
@@ -104,15 +105,16 @@ afterEach(async () => {
   }
 });
 
-function wrapDb(db: Database.Database): ConfigSqlHandle {
+function wrapDb(db: Database.Database): ConfigSqlHandle & Pick<StorageWriteTx, 'run'> {
   return {
     get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
       db.prepare(sql).get(...params) as T | undefined,
     all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
       db.prepare(sql).all(...params) as T[],
-    run: (sql: string, ...params: unknown[]) => ({
-      changes: db.prepare(sql).run(...params).changes,
-    }),
+    run: (sql: string, ...params: unknown[]): StorageStatementRunResult => {
+      const result = db.prepare(sql).run(...params);
+      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
+    },
   };
 }
 
