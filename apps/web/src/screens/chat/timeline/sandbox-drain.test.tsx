@@ -82,23 +82,22 @@ function runningDashboard(
   };
 }
 
-function waitingDashboard(sandboxDrain: {
+function pendingDashboard(sandboxDrain: {
   readonly state: 'draining';
   readonly cutoffAt: string | null;
 }) {
   const base = runningDashboard(TURN, sandboxDrain);
   return {
     ...base,
-    turns: [
-      {
-        ...base.turns[0]!,
-        status: 'completed' as const,
-        completedAt: AT,
-      },
-    ],
+    turns: [{ ...base.turns[0]!, status: 'pending' as const, startedAt: null }],
     now: {
       ...base.now,
-      status: 'completed' as const,
+      status: 'pending' as const,
+      lastEventAt: null,
+    },
+    workStatus: {
+      ...base.workStatus,
+      activeTurnStatus: 'pending',
     },
   };
 }
@@ -133,7 +132,7 @@ function blockingAttention() {
 }
 
 function renderRun(
-  currentDashboard: ReturnType<typeof runningDashboard> | ReturnType<typeof waitingDashboard>,
+  currentDashboard: ReturnType<typeof runningDashboard> | ReturnType<typeof pendingDashboard>,
   attention: { items: unknown[] } = { items: [] }
 ) {
   const cache = queryOwner();
@@ -151,7 +150,7 @@ function renderRun(
   );
   return {
     cache,
-    setDashboard(next: ReturnType<typeof runningDashboard> | ReturnType<typeof waitingDashboard>) {
+    setDashboard(next: ReturnType<typeof runningDashboard> | ReturnType<typeof pendingDashboard>) {
       dashboard = next;
     },
   };
@@ -188,8 +187,14 @@ describe('sandbox drain notice on a run', () => {
   });
 
   it('keeps Waiting for you visible while the Sandbox is draining', async () => {
-    renderRun(waitingDashboard({ state: 'draining', cutoffAt: AT }), blockingAttention());
+    renderRun(runningDashboard(TURN, { state: 'draining', cutoffAt: AT }), blockingAttention());
     await screen.findByText(WAITING);
     expect(screen.queryByText(NOTICE)).not.toBeInTheDocument();
+  });
+
+  it('shows the closing sentence on a pending run that is already placed', async () => {
+    renderRun(pendingDashboard({ state: 'draining', cutoffAt: null }));
+    await screen.findByText(NOTICE);
+    expect(screen.queryByText('Waiting for a free worker')).not.toBeInTheDocument();
   });
 });

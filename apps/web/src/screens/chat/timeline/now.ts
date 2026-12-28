@@ -298,15 +298,22 @@ export function deriveNow(facts: NowFacts): NowModel {
     return { kind: 'stopping', text: timelineCopy.stopping };
   }
 
+  if (facts.blockingCount > 0) {
+    return {
+      kind: 'waiting-for-you',
+      text: fillCopy(timelineCopy.waitingForYou, { decisions: decisionLabel(facts.blockingCount) }),
+      accent: true,
+    };
+  }
+
   const drainText = running || pending ? sandboxDrainNotice(facts.sandboxDrain) : null;
+  if (drainText) return { kind: 'sandbox-drain', text: drainText };
 
   if ((running || pending) && open) {
-    if (drainText) return { kind: 'sandbox-drain', text: drainText };
     return { kind: 'step', text: stepText(open, facts.now), live: livePulse(facts) };
   }
 
   if (running) {
-    if (drainText) return { kind: 'sandbox-drain', text: drainText };
     const runElapsed = elapsed(turn?.startedAt, facts.now);
     const threshold = quietThreshold(facts);
     const sinceEvent = elapsed(facts.lastEventAt, facts.now);
@@ -336,7 +343,6 @@ export function deriveNow(facts: NowFacts): NowModel {
 
   if (pending) {
     if (facts.hasStartedAnswer) {
-      if (drainText) return { kind: 'sandbox-drain', text: drainText };
       const template =
         facts.stepsReportedWhenFinished === true
           ? timelineCopy.workingElapsed
@@ -350,14 +356,6 @@ export function deriveNow(facts: NowFacts): NowModel {
     return {
       kind: 'waiting-to-start',
       text: formatStartWaitText(facts.startWait, facts.now),
-    };
-  }
-
-  if (facts.blockingCount > 0) {
-    return {
-      kind: 'waiting-for-you',
-      text: fillCopy(timelineCopy.waitingForYou, { decisions: decisionLabel(facts.blockingCount) }),
-      accent: true,
     };
   }
 
