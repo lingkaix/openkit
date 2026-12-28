@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import {
@@ -16,13 +16,17 @@ import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.j
 import { recordProductPermissionDecision } from '../policy/permission-decisions.js';
 import { readWorkspacePolicyHeadForResourceRequest } from '../policy/resource-policy-requests.js';
 import {
+  copyRoot,
   disposeCores,
   joinWorkspace,
   ok,
   openSession,
+  type Person,
+  seedTeam,
   startCore,
   stopCores,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import {
   type ModelProvider,
   proposePolicy,
@@ -38,6 +42,7 @@ import {
 } from '../test-support/outside-host.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { workspaceDbPath } from './db.js';
+import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { coreTarget } from './workspace-target.js';
 
 // A-POL-21/22/33/39/75. Only a stopped copy can have a foreign Workspace revision or a Server head with inconsistent group rows.
@@ -569,5 +574,87 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     );
     expect(interruptOther.status, interruptOther.raw).toBe(503);
     expect(interruptOther.body.code).toBe('policy_admission_unavailable');
+  });
+});
+
+/** Drops the write guards of the stored Policy so that a stopped copy can be damaged as a disk fault would. */
+function dropPolicyGuards(db: Database.Database): string {
+  const triggers = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name LIKE 'policy_%'`)
+    .all() as { name: string }[];
+  for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
+  const head = db
+    .prepare(`SELECT revision_id FROM policy_heads WHERE scope_kind = 'workspace'`)
+    .get() as { revision_id: string };
+  return head.revision_id;
+}
+
+// A-EVO-88, A-FLT-62, A-POL-31: unknown content in the selected Workspace Policy fails closed inside its Workspace.
+describe('a selected Workspace Policy with unknown content', () => {
+  let team: Awaited<ReturnType<typeof seedTeam>>;
+  let otherId: string;
+  let restrictedId: string;
+
+  beforeAll(async () => {
+    team = await seedTeam();
+    const { workspaceId, owner } = team;
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+    otherId = ok(await core.call('workspace.create', { name: 'Other' }, owner.session)).id;
+    restrictedId = await restrictThread(core, workspaceId, owner);
+    await core.stop();
+  });
+
+  it.each([
+    [
+      'has an unknown authority key',
+      (db: Database.Database) => {
+        const head = dropPolicyGuards(db);
+        db.prepare(
+          `UPDATE policy_revisions SET extensions_json = ? WHERE scope_kind = 'workspace' AND revision_id = ?`
+        ).run(JSON.stringify({ onlyDuring: 'working hours' }), head);
+      },
+    ],
+    [
+      'has a restriction of an unknown kind',
+      (db: Database.Database) => {
+        const head = dropPolicyGuards(db);
+        db.pragma('ignore_check_constraints = ON');
+        const changed = db
+          .prepare(
+            `UPDATE policy_revision_statements SET kind = 'working-hours-boundary'
+             WHERE scope_kind = 'workspace' AND revision_id = ? AND kind = 'managed-boundary'`
+          )
+          .run(head).changes;
+        expect(changed).toBeGreaterThan(0);
+      },
+    ],
+  ])('never opens a restricted Thread when it %s', async (_what, damage) => {
+    const { workspaceId, owner, member } = team;
+    const dataRoot = await copyRoot(team.dataRoot);
+    const path = workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1);
+    const original = await readFile(path);
+    const db = new Database(path);
+    try {
+      db.pragma('foreign_keys = OFF');
+      damage(db);
+    } finally {
+      db.close();
+    }
+    let core = await startCore({ dataRoot, mode: 'server' });
+    const read = async ({ session }: Person) =>
+      (await core.call('thread.read', { workspaceId, threadId: restrictedId }, session)).status;
+    expect(await read(member)).toBeGreaterThanOrEqual(400);
+    const listed = await core.call('thread.list', { workspaceId }, member.session);
+    expect(listed.raw).not.toContain(restrictedId);
+    // The other Workspace of the owner does not depend on this Workspace's Policy.
+    ok(await core.call('thread.create', { workspaceId: otherId, name: 'Healthy' }, owner.session));
+
+    await core.stop();
+    await rm(`${path}-wal`, { force: true });
+    await rm(`${path}-shm`, { force: true });
+    await writeFile(path, original);
+    core = await startCore({ dataRoot, mode: 'server' });
+    ok(await core.call('thread.list', { workspaceId }, member.session));
+    expect(await read(member)).toBeGreaterThanOrEqual(400);
   });
 });
