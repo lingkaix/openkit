@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ActorRef, PolicyDelegationV1Schema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import type { z } from 'zod';
@@ -1090,6 +1091,144 @@ export function inspectWorkPolicyStatementHistoryInTx(
   return { statement, closure, useCount };
 }
 
+const AUDIT_IMMUTABLE_SCALAR_COLUMNS = [
+  'schema_version',
+  'workspace_id',
+  'protocol_version',
+  'thread_id',
+  'turn_id',
+  'item_id',
+  'capability_call_id',
+  'permission_decision_id',
+  'vault_grant_id',
+  'request_id',
+  'agent_id',
+  'launch_id',
+  'category',
+  'action',
+  'resource',
+  'resource_revision',
+  'outcome',
+  'severity',
+  'error_code',
+  'created_at',
+  'occurred_at',
+  'purge_input_hash',
+  'purge_outcome',
+  'purge_state',
+  'purge_revision',
+  'purge_decided_at',
+] as const;
+
+const AUDIT_IMMUTABLE_JSON_COLUMNS = [
+  'actor_json',
+  'delegated_by_json',
+  'subject_json',
+  'authentication_json',
+  'policy_invocation_json',
+  'policy_write_outcome_json',
+  'notebook_admission_json',
+  'kernel_evidence_json',
+  'supply_publication_json',
+] as const;
+
+const DECISION_IMMUTABLE_SCALAR_COLUMNS = [
+  'schema_version',
+  'owner_scope',
+  'workspace_id',
+  'policy_engine_version',
+  'policy_snapshot_id',
+  'action',
+  'result',
+  'reason_code',
+  'enforcement_point',
+  'required_approval_kind',
+  'approval_id',
+  'audit_event_id',
+  'created_at',
+  'consumption_count',
+] as const;
+
+const DECISION_IMMUTABLE_JSON_COLUMNS = [
+  'subject_summary_json',
+  'resource_summary_json',
+  'context_summary_json',
+  'mediation_json',
+] as const;
+
+const WORK_STATEMENT_IMMUTABLE_SCALAR_COLUMNS = [
+  'schema_version',
+  'statement_id',
+  'statement_digest',
+  'anchor_kind',
+  'anchor_id',
+  'parent_grant_id',
+  'author_kind',
+  'author_id',
+  'responsible_user_id',
+  'effect',
+  'not_after_ms',
+  'max_uses',
+  'founding_decision_id',
+  'membership_id',
+  'authority_revision',
+  'credential_id',
+  'created_at',
+] as const;
+
+const WORK_STATEMENT_IMMUTABLE_JSON_COLUMNS = ['extensions_json'] as const;
+
+const WORK_CLOSURE_IMMUTABLE_SCALAR_COLUMNS = [
+  'audit_event_id',
+  'cause',
+  'actor_kind',
+  'actor_id',
+  'responsible_user_id',
+  'effective_at',
+  'recorded_at',
+] as const;
+
+function immutableColumnMatches(left: unknown, right: unknown, isJson: boolean): boolean {
+  const a = left ?? null;
+  const b = right ?? null;
+  if (Object.is(a, b)) return true;
+  if (isJson && typeof a === 'string' && typeof b === 'string') {
+    try {
+      return isDeepStrictEqual(JSON.parse(a), JSON.parse(b));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function overlappingRowsMatch(
+  left: Record<string, unknown>,
+  right: Record<string, unknown>,
+  scalarColumns: readonly string[],
+  jsonColumns: readonly string[] = []
+): boolean {
+  for (const col of scalarColumns) {
+    if (
+      Object.hasOwn(left, col) &&
+      Object.hasOwn(right, col) &&
+      !immutableColumnMatches(left[col], right[col], false)
+    ) {
+      return false;
+    }
+  }
+  for (const col of jsonColumns) {
+    if (
+      Object.hasOwn(left, col) &&
+      Object.hasOwn(right, col) &&
+      !immutableColumnMatches(left[col], right[col], true)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function extractPurgeAuditColumns(row: Record<string, unknown>): PurgeAuditColumns | undefined {
   const inputHash = row.purge_input_hash;
   const outcome = row.purge_outcome;
@@ -1179,15 +1318,12 @@ export function restorePolicyHistoryInTx(
       }
     }
 
-    // 1. Index captured rows and check exact equality on ALL overlapping `audit_events` and
-    //    `permission_decisions` before inserting any later rows.
-    const copyAuditIds = new Map<string, { readonly action: string; readonly outcome: string }>();
-    for (const row of copyTx.all<{
-      readonly audit_event_id: string;
-      readonly action: string;
-      readonly outcome: string;
-    }>('SELECT audit_event_id, action, outcome FROM audit_events')) {
-      copyAuditIds.set(row.audit_event_id, { action: row.action, outcome: row.outcome });
+    // 1. Index captured rows and check exact immutable-column equality on ALL overlapping
+    //    `audit_events` (excluding non-authority display `summary`) and `permission_decisions`
+    //    before inserting any later rows.
+    const copyAuditIds = new Map<string, Record<string, unknown>>();
+    for (const row of copyTx.all<Record<string, unknown>>('SELECT * FROM audit_events')) {
+      copyAuditIds.set(String(row.audit_event_id), row);
     }
     const replacedAuditRows = replacedTx.all<Record<string, unknown>>('SELECT * FROM audit_events');
     const replacedAuditById = new Map<string, Record<string, unknown>>();
@@ -1195,27 +1331,22 @@ export function restorePolicyHistoryInTx(
       const id = String(row.audit_event_id);
       replacedAuditById.set(id, row);
       const existing = copyAuditIds.get(id);
-      if (existing && (existing.action !== row.action || existing.outcome !== row.outcome)) {
+      if (
+        existing &&
+        !overlappingRowsMatch(
+          existing,
+          row,
+          AUDIT_IMMUTABLE_SCALAR_COLUMNS,
+          AUDIT_IMMUTABLE_JSON_COLUMNS
+        )
+      ) {
         policyIntegrityError('restore-audit-contradiction');
       }
     }
 
-    const copyDecisions = new Map<
-      string,
-      { readonly action: string; readonly result: string; readonly consumption_count?: number }
-    >();
-    const hasConsumptionCountCol = hasColumn(copyTx, 'permission_decisions', 'consumption_count');
-    for (const row of copyTx.all<{
-      readonly decision_id: string;
-      readonly action: string;
-      readonly result: string;
-      readonly consumption_count?: number;
-    }>(
-      hasConsumptionCountCol
-        ? 'SELECT decision_id, action, result, consumption_count FROM permission_decisions'
-        : 'SELECT decision_id, action, result FROM permission_decisions'
-    )) {
-      copyDecisions.set(row.decision_id, row);
+    const copyDecisions = new Map<string, Record<string, unknown>>();
+    for (const row of copyTx.all<Record<string, unknown>>('SELECT * FROM permission_decisions')) {
+      copyDecisions.set(String(row.decision_id), row);
     }
     const replacedDecisionRows = replacedTx.all<Record<string, unknown>>(
       'SELECT * FROM permission_decisions'
@@ -1227,9 +1358,12 @@ export function restorePolicyHistoryInTx(
       const existing = copyDecisions.get(id);
       if (
         existing &&
-        (existing.action !== row.action ||
-          existing.result !== row.result ||
-          (hasConsumptionCountCol && existing.consumption_count !== row.consumption_count))
+        !overlappingRowsMatch(
+          existing,
+          row,
+          DECISION_IMMUTABLE_SCALAR_COLUMNS,
+          DECISION_IMMUTABLE_JSON_COLUMNS
+        )
       ) {
         policyIntegrityError('restore-decision-contradiction');
       }
@@ -1327,19 +1461,18 @@ export function restorePolicyHistoryInTx(
           replacedStatementRows.push(stmtRow);
           replacedStatementById.set(grantId, stmtRow);
           if (copyStatementIds.has(grantId)) {
-            const existing = copyTx.get<{
-              readonly statement_id: string;
-              readonly statement_digest: string;
-              readonly effect: string;
-            }>(
-              `SELECT statement_id, statement_digest, effect FROM work_policy_statements WHERE grant_id = ?`,
+            const existing = copyTx.get<Record<string, unknown>>(
+              'SELECT * FROM work_policy_statements WHERE grant_id = ?',
               grantId
             );
             if (
               !existing ||
-              existing.statement_id !== stmtRow.statement_id ||
-              existing.statement_digest !== stmtRow.statement_digest ||
-              existing.effect !== stmtRow.effect
+              !overlappingRowsMatch(
+                existing,
+                stmtRow,
+                WORK_STATEMENT_IMMUTABLE_SCALAR_COLUMNS,
+                WORK_STATEMENT_IMMUTABLE_JSON_COLUMNS
+              )
             ) {
               policyIntegrityError('restore-work-statement-contradiction');
             }
@@ -1352,14 +1485,13 @@ export function restorePolicyHistoryInTx(
           const grantId = String(closureRow.grant_id);
           replacedClosureRows.push(closureRow);
           requiredWorkGrantIds.add(grantId);
-          const existing = copyTx.get<{ readonly audit_event_id: string; readonly cause: string }>(
-            `SELECT audit_event_id, cause FROM work_policy_grant_closures WHERE grant_id = ?`,
+          const existing = copyTx.get<Record<string, unknown>>(
+            'SELECT * FROM work_policy_grant_closures WHERE grant_id = ?',
             grantId
           );
           if (existing) {
             if (
-              existing.audit_event_id !== closureRow.audit_event_id ||
-              existing.cause !== closureRow.cause
+              !overlappingRowsMatch(existing, closureRow, WORK_CLOSURE_IMMUTABLE_SCALAR_COLUMNS)
             ) {
               policyIntegrityError('restore-closure-contradiction');
             }
@@ -1413,9 +1545,15 @@ export function restorePolicyHistoryInTx(
       if (!stmt) {
         policyIntegrityError('restore-missing-required-work-statement');
       }
-      if (typeof stmt.founding_decision_id === 'string' && stmt.founding_decision_id.length > 0) {
-        strictRequiredDecisionIds.add(stmt.founding_decision_id);
-        requiredDecisionIds.add(stmt.founding_decision_id);
+      const hasFoundingDecision =
+        typeof stmt.founding_decision_id === 'string' && stmt.founding_decision_id.length > 0;
+      if (hasFoundingDecision) {
+        strictRequiredDecisionIds.add(stmt.founding_decision_id as string);
+        requiredDecisionIds.add(stmt.founding_decision_id as string);
+      } else if (stmt.anchor_kind === 'goal') {
+        // Goal command-anchored grants use the founding command Audit ID as `grant_id` (S3 §4.3).
+        strictRequiredAuditIds.add(grantId);
+        requiredAuditIds.add(grantId);
       }
       if (replacedAuditById.has(grantId)) {
         requiredAuditIds.add(grantId);
@@ -1585,7 +1723,7 @@ export function restorePolicyHistoryInTx(
           purgeDecision ? { purgeDecision } : undefined
         );
       }
-      copyAuditIds.set(id, { action: String(row.action), outcome: String(row.outcome) });
+      copyAuditIds.set(id, row);
     }
 
     // 5. Carry forward ONLY positively linked later `permission_decisions` through the single
@@ -1596,13 +1734,7 @@ export function restorePolicyHistoryInTx(
       if (options.copyDecisionRow) {
         options.copyDecisionRow(copyTx, row);
       }
-      copyDecisions.set(id, {
-        action: String(row.action),
-        result: String(row.result),
-        ...(hasConsumptionCountCol
-          ? { consumption_count: Number(row.consumption_count ?? 0) }
-          : {}),
-      });
+      copyDecisions.set(id, row);
     }
 
     // 6. Carry forward linked `work_policy_statements` (+ selector children), later

@@ -598,9 +598,9 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
         anchorChain: [{ kind: 'goal', id: goalId }],
         nowMs: Date.parse('2026-12-28T06:00:00.000Z'),
         continuity: {
-          isAnchorLive: () => true,
-          isMembershipUninterrupted: () => true,
-          isAuthorityCurrent: () => true,
+          isAnchorOpen: () => true,
+          hasUninterruptedMembership: () => true,
+          hasUninterruptedAuthority: () => true,
         },
       });
       expect(applicable.permits).toHaveLength(0);
@@ -796,6 +796,338 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
     } finally {
       conflictBackup.db.close();
       conflictReplaced.db.close();
+    }
+  });
+
+  it('refuses overlapping immutable attribution, target, or link contradictions before swap, allows exact matches, and requires founding Audit for carried Goal grants (restore-overlap-1228)', () => {
+    const beforeIso = '2026-12-28T04:00:00.000Z';
+    const afterIso = '2026-12-28T05:00:00.000Z';
+
+    // 1. Overlapping Audit with identical action & outcome but different actor attribution refuses before mutating copyTx.
+    {
+      const backup = openMigratedDb('core');
+      const replaced = openMigratedDb('core');
+      try {
+        const sharedAuditId = allocateEntityId('aud');
+        const actorA = allocateEntityId('usr');
+        const actorB = allocateEntityId('usr');
+        insertAudit(backup.tx, {
+          id: sharedAuditId,
+          action: 'server.config.update',
+          resource: 'config:server.jsonc',
+          summary: 'Actor A update',
+          outcome: 'succeeded',
+          actorId: actorA,
+          occurredAt: beforeIso,
+        });
+        insertAudit(replaced.tx, {
+          id: sharedAuditId,
+          action: 'server.config.update',
+          resource: 'config:server.jsonc',
+          summary: 'Actor A update',
+          outcome: 'succeeded',
+          actorId: actorB,
+          occurredAt: beforeIso,
+        });
+        const lateDecisionId = allocateEntityId('pd');
+        const lateAuditId = insertAudit(replaced.tx, {
+          action: 'permission.decision',
+          resource: 'server:gateway',
+          summary: 'Later linked spend that must not leak on refusal',
+          actorId: actorB,
+          occurredAt: afterIso,
+          permissionDecisionId: lateDecisionId,
+        });
+        insertDecision(replaced.tx, {
+          decisionId: lateDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: actorB,
+          action: 'model.call',
+          auditEventId: lateAuditId,
+          createdAt: afterIso,
+          consumptionCount: 1,
+        });
+        commitPolicyConsumptionEdgesInTx(replaced.tx, {
+          decisionId: lateDecisionId,
+          edges: [
+            {
+              statementId: 'overlap-actor-standing',
+              statementDigest: `sha256:${'1'.repeat(64)}`,
+              grantId: null,
+              limit: 1,
+            },
+          ],
+          nowMs: Date.parse(afterIso),
+          auditEventId: lateAuditId,
+        });
+
+        expect(() =>
+          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          })
+        ).toThrow();
+        expect(
+          backup.tx.get('SELECT 1 FROM permission_decisions WHERE decision_id = ?', lateDecisionId)
+        ).toBeUndefined();
+      } finally {
+        backup.db.close();
+        replaced.db.close();
+      }
+    }
+
+    // 2. Overlapping Audit with identical action & outcome but different target resource refuses before swap.
+    {
+      const backup = openMigratedDb('core');
+      const replaced = openMigratedDb('core');
+      try {
+        const sharedAuditId = allocateEntityId('aud');
+        const adminId = allocateEntityId('usr');
+        insertAudit(backup.tx, {
+          id: sharedAuditId,
+          action: 'server.config.update',
+          resource: 'config:server.jsonc',
+          summary: 'Target A',
+          outcome: 'succeeded',
+          actorId: adminId,
+          occurredAt: beforeIso,
+        });
+        insertAudit(replaced.tx, {
+          id: sharedAuditId,
+          action: 'server.config.update',
+          resource: 'config:other.jsonc',
+          summary: 'Target A',
+          outcome: 'succeeded',
+          actorId: adminId,
+          occurredAt: beforeIso,
+        });
+        expect(() =>
+          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          })
+        ).toThrow();
+      } finally {
+        backup.db.close();
+        replaced.db.close();
+      }
+    }
+
+    // 3. Overlapping Decision with identical action, result & consumption_count but different audit_event_id link refuses.
+    {
+      const backup = openMigratedDb('core');
+      const replaced = openMigratedDb('core');
+      try {
+        const adminId = allocateEntityId('usr');
+        const sharedDecisionId = allocateEntityId('pd');
+        const auditA = allocateEntityId('aud');
+        const auditB = allocateEntityId('aud');
+        insertAudit(backup.tx, {
+          id: auditA,
+          action: 'permission.decision',
+          resource: 'server:gateway',
+          summary: 'Audit A',
+          actorId: adminId,
+          occurredAt: beforeIso,
+        });
+        insertAudit(replaced.tx, {
+          id: auditB,
+          action: 'permission.decision',
+          resource: 'server:gateway',
+          summary: 'Audit B',
+          actorId: adminId,
+          occurredAt: beforeIso,
+        });
+        insertDecision(backup.tx, {
+          decisionId: sharedDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: adminId,
+          action: 'model.call',
+          auditEventId: auditA,
+          createdAt: beforeIso,
+          consumptionCount: 0,
+        });
+        insertDecision(replaced.tx, {
+          decisionId: sharedDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: adminId,
+          action: 'model.call',
+          auditEventId: auditB,
+          createdAt: beforeIso,
+          consumptionCount: 0,
+        });
+        expect(() =>
+          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          })
+        ).toThrow();
+      } finally {
+        backup.db.close();
+        replaced.db.close();
+      }
+    }
+
+    // 4. Overlapping Decision with identical action, result & consumption_count but different subject attribution refuses.
+    {
+      const backup = openMigratedDb('core');
+      const replaced = openMigratedDb('core');
+      try {
+        const actorA = allocateEntityId('usr');
+        const actorB = allocateEntityId('usr');
+        const sharedDecisionId = allocateEntityId('pd');
+        const sharedAuditId = allocateEntityId('aud');
+        for (const { tx } of [backup, replaced]) {
+          insertAudit(tx, {
+            id: sharedAuditId,
+            action: 'permission.decision',
+            resource: 'server:gateway',
+            summary: 'Shared audit',
+            actorId: actorA,
+            occurredAt: beforeIso,
+          });
+        }
+        insertDecision(backup.tx, {
+          decisionId: sharedDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: actorA,
+          action: 'model.call',
+          auditEventId: sharedAuditId,
+          createdAt: beforeIso,
+          consumptionCount: 0,
+        });
+        insertDecision(replaced.tx, {
+          decisionId: sharedDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: actorB,
+          action: 'model.call',
+          auditEventId: sharedAuditId,
+          createdAt: beforeIso,
+          consumptionCount: 0,
+        });
+        expect(() =>
+          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          })
+        ).toThrow();
+      } finally {
+        backup.db.close();
+        replaced.db.close();
+      }
+    }
+
+    // 5. Exact immutable match (even with distinct non-authority display summary text or JSON key order) succeeds.
+    {
+      const backup = openMigratedDb('core');
+      const replaced = openMigratedDb('core');
+      try {
+        const adminId = allocateEntityId('usr');
+        const sharedAuditId = allocateEntityId('aud');
+        const sharedDecisionId = allocateEntityId('pd');
+        insertAudit(backup.tx, {
+          id: sharedAuditId,
+          action: 'permission.decision',
+          resource: 'server:gateway',
+          summary: 'Original display summary',
+          actorId: adminId,
+          occurredAt: beforeIso,
+          permissionDecisionId: sharedDecisionId,
+        });
+        insertAudit(replaced.tx, {
+          id: sharedAuditId,
+          action: 'permission.decision',
+          resource: 'server:gateway',
+          summary: 'Redacted display summary',
+          actorId: adminId,
+          occurredAt: beforeIso,
+          permissionDecisionId: sharedDecisionId,
+        });
+        insertDecision(backup.tx, {
+          decisionId: sharedDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: adminId,
+          action: 'model.call',
+          auditEventId: sharedAuditId,
+          createdAt: beforeIso,
+          consumptionCount: 0,
+        });
+        insertDecision(replaced.tx, {
+          decisionId: sharedDecisionId,
+          ownerScope: 'server',
+          workspaceId: null,
+          actorId: adminId,
+          action: 'model.call',
+          auditEventId: sharedAuditId,
+          createdAt: beforeIso,
+          consumptionCount: 0,
+        });
+        // Reorder JSON keys in replaced subject_summary_json to verify canonical JSON equality.
+        replaced.tx.run(
+          'UPDATE permission_decisions SET subject_summary_json = ? WHERE decision_id = ?',
+          JSON.stringify({ id: adminId, kind: 'user' }),
+          sharedDecisionId
+        );
+        expect(() =>
+          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          })
+        ).not.toThrow();
+      } finally {
+        backup.db.close();
+        replaced.db.close();
+      }
+    }
+
+    // 6. Carried Goal command-anchored grant (founding_decision_id IS NULL) lacking its founding command Audit refuses before swap.
+    {
+      const wsId = allocateEntityId('ws');
+      const backup = openMigratedDb('workspace', wsId);
+      const replaced = openMigratedDb('workspace', wsId);
+      try {
+        const userId = allocateEntityId('usr');
+        const goalId = allocateEntityId('th');
+        const orphanGoalGrantId = allocateEntityId('aud');
+        // Insert live restriction Goal grant in replacedTx WITHOUT its founding command Audit row.
+        activateWorkPolicyStatementInTx(replaced.tx, {
+          grantId: orphanGoalGrantId,
+          statementId: 'orphan-goal-ban',
+          statementDigest: `sha256:${'e'.repeat(64)}`,
+          anchorKind: 'goal',
+          anchorId: goalId,
+          author: { kind: 'user', id: userId },
+          responsibleUserId: userId,
+          effect: 'prohibit',
+          membershipId: 'mem-1',
+          authorityRevision: 'rev-1',
+          createdAt: afterIso,
+          subjects: [{ kind: 'agent', id: 'worker-1' }],
+          actions: ['tool.delete'],
+          resources: [{ kind: 'mcp_tool', id: 'ext.delete' }],
+        });
+        expect(() =>
+          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+            mode: 'restore',
+            copyDecisionRow: copyPermissionDecisionRowInTx,
+          })
+        ).toThrow();
+        expect(
+          backup.tx.get(
+            'SELECT 1 FROM work_policy_statements WHERE grant_id = ?',
+            orphanGoalGrantId
+          )
+        ).toBeUndefined();
+      } finally {
+        backup.db.close();
+        replaced.db.close();
+      }
     }
   });
 });
