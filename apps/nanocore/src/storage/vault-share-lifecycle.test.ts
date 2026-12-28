@@ -34,7 +34,11 @@ import {
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
 import { snapshotSqliteToPortableCopy } from './migrate.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from './workspace-copy.js';
 
 const workerPlace = {
@@ -506,6 +510,7 @@ it.each(['workspace', 'user'] as const)(
     // A-VLT-9, A-VLT-13, A-VLT-34
     const { owner, workspace, dataRoot, workspaceId, share, referenceId, add, vault } =
       await setup();
+    initializeFixturePolicy(fixture);
     const personal = scope === 'user';
     const item = personal ? referenceId : await add(workspace);
     const issue = (shareId?: string) =>
