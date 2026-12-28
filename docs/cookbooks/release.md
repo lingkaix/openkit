@@ -24,7 +24,7 @@ For the v0.2.0 reset, follow the [storage cutover gate](legacy:docs/specs/202608
 
 Before first reinstall, record both kernel fitness results, the NanoHost nonce file and transcript with restart read-back and release proof, the pinned external shape probes, current-authority restore/MOVE results, and a paired rollback rehearsal. Verify exact release provenance, image and archive digests. Record the fresh-root requirement and affected deployment scope. The in-platform helper refuses the 0.1.x to v0.2.0 transition.
 
-Use the cold-archive and reinstall steps in the [serial host procedure](persistent-live-acceptance.md#v020-storage-reinstall). Keep the predecessor cold archive and image together for rollback and keep production intake closed until dev, a1 and a2 all pass. After cutover, a service-only change uses the normal in-platform update path under the existing deployment eligibility and recovery checks when the four compared journals are unchanged. Verify normal readiness, configured NanoHost, and current credentials.
+Use the cold-archive and reinstall steps in the [serial host procedure](persistent-live-acceptance.md#v020-storage-reinstall). Keep the predecessor cold archive and image together for rollback and keep production intake closed until dev, a1 and a2 all pass. After cutover, a service-only change uses the normal in-platform update path under the existing deployment eligibility and recovery checks when every shipped journal is unchanged, including nested service and extension journals. An installed v0.2.0-rc.8 upgrade to this RC9 candidate uses the stopped-App forward migration; the in-platform helper refuses that pair before change. Verify normal readiness, configured NanoHost, and current credentials.
 
 ## Release Bundle
 

@@ -42,8 +42,16 @@ _STATX_BTIME = 0x00000800
 _AT_FDCWD = -100
 # Current default: ~1.15 GB uncompressed App plus pull/extraction headroom and receipts.
 RELEASE_MIN_FREE_BYTES = 3 * 1024 ** 3
-# Match the four shipped journals checked by release preflight.
-MIGRATION_SCOPES = ("app", "core", "user", "workspace")
+# Every shipped journal, including nested scopes. Keep the original four first so a
+# differing App/Core/User/Workspace journal still refuses before nested scopes.
+MIGRATION_SCOPES = (
+    "app",
+    "core",
+    "user",
+    "workspace",
+    "extensions/nanohost",
+    "services/server-knowledge",
+)
 MIGRATION_JOURNAL_LIMIT_BYTES = 64 * 1024
 # Shipped App images embed this file. It is not an image ENV or a mutable tag.
 RELEASE_IDENTITY_PATH = "/usr/local/lib/openkit/release-identity.json"
@@ -56,6 +64,10 @@ AD1_TARGET_SERIES = (0, 2)
 FRESH_ROOT_RELEASE_MESSAGE = (
     "A 0.1.x to 0.2.x App update requires a fresh Data Root installation."
 )
+FRESH_ROOT_RC7_MESSAGE = (
+    "A v0.2.0 release candidate up to rc.7 requires a fresh Data Root installation."
+)
+RESTORE_PROBE_LINE = "Missing required restore flag: --backup-root"
 LOCAL_DIGEST_MISMATCH_MESSAGE = (
     "Local image RepoDigests do not contain the published release digest."
 )
@@ -598,6 +610,14 @@ def _release_series(tag: Any) -> Optional[Tuple[int, int]]:
     return (int(match.group(1)), int(match.group(2)))
 
 
+def _needs_fresh_root_install(tag: Any) -> bool:
+    """True when retained data of this release cannot use a stopped-App forward migration."""
+    if not isinstance(tag, str):
+        return False
+    match = re.fullmatch(r"v0\.2\.0-rc\.(\d+)", tag)
+    return match is not None and int(match.group(1)) <= 7
+
+
 def _crossing_held(
     running: Optional[Tuple[int, int]], target: Optional[Tuple[int, int]]
 ) -> bool:
@@ -636,6 +656,50 @@ def _series_from_identity_file(path: str) -> Optional[Tuple[int, int]]:
     if not isinstance(commit, str) or COMMIT_RE.match(commit) is None:
         return None
     return _release_series(data.get("releaseTag"))
+
+
+def _tag_from_identity_file(path: str) -> Optional[str]:
+    """Return the release tag embedded in one image, or None when the file does not prove it."""
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        return None
+    if not 0 < metadata.st_size <= RELEASE_IDENTITY_LIMIT_BYTES:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(RELEASE_IDENTITY_LIMIT_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > RELEASE_IDENTITY_LIMIT_BYTES:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    commit = data.get("sourceCommit")
+    tag = data.get("releaseTag")
+    if not isinstance(commit, str) or COMMIT_RE.match(commit) is None:
+        return None
+    if not isinstance(tag, str) or TAG_RE.match(tag) is None:
+        return None
+    return tag
+
+
+def _smoke_failure_message(stderr: Optional[str]) -> str:
+    """Drop the expected restore-flag probe so a real target smoke failure stays visible."""
+    lines = []
+    for line in (stderr or "").splitlines():
+        text = line.strip()
+        if not text or text == RESTORE_PROBE_LINE:
+            continue
+        lines.append(line.rstrip())
+    message = "\n".join(lines).strip()
+    return message or "Candidate image smoke failed."
 
 
 def _require_digest(value: Any) -> str:
@@ -1115,6 +1179,11 @@ class AppUpdateHelper:
 
     def _read_release_identity(self, image_id: str) -> Optional[Tuple[int, int]]:
         """Read one stopped image's embedded release series. Unreadable means unproved."""
+        tag = self._read_release_tag(image_id)
+        return _release_series(tag)
+
+    def _read_release_tag(self, image_id: str) -> Optional[str]:
+        """Read one stopped image's embedded release tag. Unreadable means unproved."""
         if DIGEST_RE.match(image_id) is None:
             return None
         code, output, _ = self.effects.run(
@@ -1124,7 +1193,7 @@ class AppUpdateHelper:
         container_id = (output or "").strip()
         if code != 0 or CONTAINER_ID_RE.fullmatch(container_id) is None:
             return None
-        series = None
+        tag = None
         try:
             with tempfile.TemporaryDirectory(prefix="openkit-release-identity-") as directory:
                 path = os.path.join(directory, "release-identity.json")
@@ -1133,7 +1202,7 @@ class AppUpdateHelper:
                     timeout=15,
                 )
                 if copy_code == 0:
-                    series = _series_from_identity_file(path)
+                    tag = _tag_from_identity_file(path)
         finally:
             remove_code, _, _ = self.effects.run(["docker", "rm", "-v", container_id], timeout=15)
         if remove_code != 0:
@@ -1141,7 +1210,7 @@ class AppUpdateHelper:
                 "app_update_unavailable",
                 "Could not remove the release identity inspection container.",
             )
-        return series
+        return tag
 
     def start(self, request_id: str) -> Dict[str, Any]:
         receipt = self._load_receipt(request_id, missing_code="app_update_recovery_required")
@@ -1409,6 +1478,8 @@ class AppUpdateHelper:
         current_id = str(current.get("Id") or "")
         if not CONTAINER_ID_RE.fullmatch(current_id) or (current.get("State") or {}).get("Running") is not True:
             raise HelperError("app_update_unavailable", "Cannot identify the running App for the migration journal check.")
+        running_image_id = self._running_image_id()
+        running_tag = self._read_release_tag(running_image_id) if running_image_id else None
         code, output, _ = self.effects.run(
             ["docker", "create", "--pull", "never", "--network", "none", candidate_image_id], timeout=15,
         )
@@ -1418,13 +1489,16 @@ class AppUpdateHelper:
         try:
             with tempfile.TemporaryDirectory(prefix="openkit-app-journals-") as directory:
                 for scope in MIGRATION_SCOPES:
+                    safe_scope = scope.replace("/", "-")
                     running = self._copy_migration_journal(
-                        current_id, scope, os.path.join(directory, scope + "-running"),
+                        current_id, scope, os.path.join(directory, safe_scope + "-running"),
                     )
                     target = self._copy_migration_journal(
-                        candidate_id, scope, os.path.join(directory, scope + "-target"),
+                        candidate_id, scope, os.path.join(directory, safe_scope + "-target"),
                     )
                     if target != running:
+                        if _needs_fresh_root_install(running_tag):
+                            raise HelperError("app_update_invalid_request", FRESH_ROOT_RC7_MESSAGE)
                         raise HelperError(
                             "app_update_invalid_request",
                             "Target %s migration journal differs from the running App. Use the stopped-App forward migration procedure. Make a verified cold Data Root backup before starting the target." % scope,
@@ -1570,11 +1644,11 @@ class AppUpdateHelper:
                 "inspect",
                 reference,
                 "--format",
-                "{{.Manifest.Digest}}",
+                "{{json .Manifest.Digest}}",
             ],
             timeout=60,
         )
-        digest = (stdout or "").strip()
+        digest = (stdout or "").strip().strip('"')
         if code != 0 or not DIGEST_RE.match(digest):
             raise HelperError(
                 "app_update_unavailable",
@@ -1979,13 +2053,17 @@ class AppUpdateHelper:
             timeout=300,
         )
         if code != 0:
-            raise HelperError("app_update_unavailable", stderr or "Candidate image smoke failed.")
+            raise HelperError("app_update_unavailable", _smoke_failure_message(stderr))
 
     def _live_applied_migrations(self) -> List[str]:
-        status, body = self._authorized_json("/api/diagnostics")
+        """Read the live Core ledger. Image journals cannot prove the Data Root applied set."""
+        status, body = self._authorized_json(
+            "/api/app/operations/storage.layout-report", method="POST", body={},
+        )
         if status != 200 or not isinstance(body, dict):
             raise HelperError("app_update_unavailable", "Live applied migrations could not be read.")
-        applied = ((body.get("migrations") or {}) if isinstance(body.get("migrations"), dict) else {}).get("applied")
+        server_db = body.get("serverDb") if isinstance(body.get("serverDb"), dict) else {}
+        applied = server_db.get("appliedMigrations")
         if not isinstance(applied, list) or any(not isinstance(item, str) or not item for item in applied):
             raise HelperError("app_update_unavailable", "Live applied migrations are not a string list.")
         return [str(item) for item in applied]
