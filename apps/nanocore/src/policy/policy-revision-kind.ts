@@ -84,10 +84,13 @@ import {
   writePublishedPolicyRevisionInTx,
 } from './policy-revision-sql.js';
 import {
+  assertConfigurationApplyIdentityInTx,
+  hasPolicyPublicationDecisionInTx,
   PolicyWorkspaceRequirementSchema,
   recordProductPermissionDecisionInTx,
   type StoragePolicyActor,
   StoragePolicyActorSchema,
+  serverPolicyPublicationKey,
   toRuntimeActor,
 } from './policy-storage.js';
 import { verifyResourcePolicyGrantInTx } from './resource-policy-edit.js';
@@ -1009,8 +1012,10 @@ function createPolicyRevisionKindDefinition(
 
       canonicalPublishInput: (scope, input) => {
         const proposed = resolveProposedDocument(scope, input.proposed);
-        const scopeTag = scope.kind === 'server' ? 'server' : `workspace:${scope.workspaceId}`;
-        const requestKey = `policy.publish:${scopeTag}:${input.requestId}`;
+        const requestKey =
+          scope.kind === 'server'
+            ? serverPolicyPublicationKey(input.requestId)
+            : `policy.publish:workspace:${scope.workspaceId}:${input.requestId}`;
         const canonicalInput = canonicalPolicyReviewInput(
           scope,
           input.expectedHeadRevisionId,
@@ -1206,6 +1211,14 @@ function createPolicyRevisionKindDefinition(
               check: 'policy-server-non-lockout',
               stage: 'authorize',
             });
+          }
+          if (input.candidate && input.historyWorkspaceId) {
+            assertConfigurationApplyIdentityInTx(
+              ctx,
+              { actorId: input.actor.userId, workspaceId: input.historyWorkspaceId },
+              input.requestId,
+              'policy.write'
+            );
           }
           const adminTokenId =
             runtimeActor.kind === 'local'
@@ -1522,17 +1535,7 @@ function createPolicyRevisionKindDefinition(
             : 'key-used';
         }
         // Check if an orphaned permission_decisions row names this requestKey without a committed revision -> uncertain effect!
-        const orphanDecision = tx.get<{ readonly decision_id: string }>(
-          `SELECT decision_id FROM permission_decisions
-         WHERE owner_scope = ?
-           AND action = 'workspace.configure'
-           AND json_valid(context_summary_json)
-           AND json_extract(context_summary_json, '$.requestKey') = ?
-         LIMIT 1`,
-          scope.kind === 'server' ? 'server' : 'workspace',
-          requestKey
-        );
-        if (orphanDecision) return 'unknown';
+        if (hasPolicyPublicationDecisionInTx(tx, scope.kind, requestKey)) return 'unknown';
         return 'never-happened';
       },
 
