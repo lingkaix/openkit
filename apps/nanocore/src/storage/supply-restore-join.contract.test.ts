@@ -126,6 +126,26 @@ async function createFilelessS2WorkspaceFixture() {
     requestId: randomUUID(),
     name: 'Fileless S2 Garden',
   });
+  // Persist the Workspace name in control_workspaces.record_json (simulating S2 conversion / B5
+  // creation while storage-operations/workspace.ts remains with S3 for NC5).
+  await shutdownAllCoreStorageClients({ drain: true });
+  const initWsDb = new Database(
+    workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1)
+  );
+  try {
+    const row = initWsDb
+      .prepare('SELECT record_json FROM control_workspaces WHERE id = ?')
+      .get(workspaceId) as { readonly record_json: string };
+    const updated = {
+      ...(JSON.parse(row.record_json) as Record<string, unknown>),
+      name: 'Fileless S2 Garden',
+    };
+    initWsDb
+      .prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?')
+      .run(JSON.stringify(updated), workspaceId);
+  } finally {
+    initWsDb.close();
+  }
   const actor = seedRestoreActor(dataRoot, caller1);
 
   const thread = await openThread(workspaceHistory(dataRoot, workspaceId, caller1), {
@@ -546,6 +566,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       initialSnapshot: startup.initialSnapshot,
       s2ConfigActive: true,
     });
+    let refreshedWorkspaceName: string | null = null;
     const restored = await restoreWorkspaceWithChoice(dataRoot, {
       ...fx.restore1,
       workspaceId,
@@ -553,9 +574,11 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       requestId: randomUUID(),
       confirmedChoice: cmp.canonicalChoice!,
       reloadRecoveredWorkspace: (id, loaded) => {
+        refreshedWorkspaceName = loaded.workspaceName;
         runtimeConfig.reloadRecoveredWorkspaceFromSql(id, loaded, () => undefined);
       },
     });
+    expect(refreshedWorkspaceName).toBe('Fileless S2 Garden');
     expect(restored.report.disposition).toBe('restored');
     expect(existsSync(join(wsDir, 'config', 'workspace.jsonc'))).toBe(false);
     expect(existsSync(join(wsDir, 'catalog', 'catalog.json'))).toBe(false);

@@ -23,10 +23,7 @@ import {
 } from '../auth/membership-copy.js';
 import { supplyCatalogKindDescriptor } from '../catalog/supply-catalog-sql.js';
 import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
-import {
-  workspaceDataSourcesKindDescriptor,
-  workspaceSettingsKindDescriptor,
-} from '../config/config-kind-descriptors.js';
+import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
@@ -37,6 +34,7 @@ import {
   readPolicyRevisionInTx,
   WORKSPACE_POLICY_REVISION_TABLES,
 } from '../policy/policy-revision-sql.js';
+import { listCapturedLiveWorkAllowGrantIdsInTx } from '../policy/work-policy-grants.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
@@ -51,6 +49,7 @@ import {
   readWorkspaceCopyDatabase,
 } from '../storage/migrate.js';
 import { mayReadThreadRecord, type UserStorageCaller } from '../storage/storage-caller.js';
+import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
 import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
 import {
   projectWorkspaceGrantEndCount,
@@ -146,6 +145,7 @@ export const WorkspaceInventorySnapshotSchema = z.strictObject({
     })
   ),
   settings: z.strictObject({
+    workspaceName: z.string().min(1).nullable(),
     workspaceConfigDigest: SealedBackupDigestSchema.nullable(),
     dataSourcesDigest: SealedBackupDigestSchema.nullable(),
     policyStatementsDigest: SealedBackupDigestSchema.nullable(),
@@ -204,6 +204,7 @@ export const WorkspaceInventorySnapshotSchema = z.strictObject({
     unfinishedTurnIds: z.array(z.string().min(1)),
     unknownEffectTurnIds: z.array(z.string().min(1)),
   }),
+  capturedLiveWorkAllowGrantIds: z.array(z.string().min(1)).nullable(),
   legalHoldRecordIds: z.array(z.string().min(1)).nullable(),
 });
 export type WorkspaceInventorySnapshot = z.infer<typeof WorkspaceInventorySnapshotSchema>;
@@ -244,6 +245,7 @@ function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
     },
     appData: [],
     settings: {
+      workspaceName: null,
       workspaceConfigDigest: null,
       dataSourcesDigest: null,
       policyStatementsDigest: null,
@@ -255,6 +257,7 @@ function emptyUnreadableInventory(reason: string): WorkspaceInventorySnapshot {
     membership: { members: [], invitations: [] },
     vaultMetadata: { references: [], activeGrantIds: [] },
     inFlightWork: { unfinishedCount: null, unfinishedTurnIds: [], unknownEffectTurnIds: [] },
+    capturedLiveWorkAllowGrantIds: null,
     legalHoldRecordIds: null,
   };
 }
@@ -572,6 +575,7 @@ function extractWorkspaceInventoryFromTx(
       throw new Error('Workspace restore inventory configuration read is read-only.');
     },
   };
+  let workspaceName: string | null = null;
   let workspaceConfigDigest: string | null = null;
   let dataSourcesDigest: string | null = null;
   let policyStatementsDigest: string | null = null;
@@ -582,14 +586,10 @@ function extractWorkspaceInventoryFromTx(
   const externalLinks: WorkspaceInventorySnapshot['externalLinks'] = [];
   const enabledSupplyTargets: WorkspaceInventorySnapshot['settings']['enabledSupplyTargets'] = [];
   try {
-    const settingsHead = readConfigHeadInTx(configReadSql, workspaceSettingsKindDescriptor, {
-      scopeKind: 'workspace',
-      ownerId: workspaceId,
-      kind: 'workspace.settings',
-      instanceId: 'default',
-    });
-    if (settingsHead && !settingsHead.removed && settingsHead.document) {
-      workspaceConfigDigest = settingsHead.documentDigest;
+    const identity = readWorkspaceIdentityInTx(tx, workspaceId);
+    if (identity && identity.settingsHead) {
+      workspaceName = identity.name;
+      workspaceConfigDigest = identity.settingsHead.documentDigest;
     } else {
       unreadableFamilies.push('settings');
     }
@@ -775,6 +775,14 @@ function extractWorkspaceInventoryFromTx(
     unreadableFamilies.push('in-flight work');
   }
 
+  // 9b. Captured live work-scoped allow grants for continuity narrowing parity (S3 §4.5, 9000)
+  let capturedLiveWorkAllowGrantIds: string[] | null = null;
+  try {
+    capturedLiveWorkAllowGrantIds = [...listCapturedLiveWorkAllowGrantIdsInTx(tx)];
+  } catch {
+    unreadableFamilies.push('permission and audit history');
+  }
+
   // 10. Legal holds
   let legalHoldRecordIds: string[] | null = null;
   try {
@@ -824,6 +832,7 @@ function extractWorkspaceInventoryFromTx(
     },
     appData,
     settings: {
+      workspaceName,
       workspaceConfigDigest,
       dataSourcesDigest,
       policyStatementsDigest,
@@ -835,6 +844,7 @@ function extractWorkspaceInventoryFromTx(
     membership: { members, invitations },
     vaultMetadata: { references, activeGrantIds },
     inFlightWork,
+    capturedLiveWorkAllowGrantIds,
     legalHoldRecordIds,
   };
   const liveAuthority = { members: membership?.members ?? null, policy };

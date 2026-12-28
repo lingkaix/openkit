@@ -1,17 +1,13 @@
 import { WORKSPACE_RESOURCE_POLICY_FEATURE } from '@openkit/config-schema';
-import { readRetainedV1 } from '@openkit/protocol';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import {
-  workspaceDataSourcesKindDescriptor,
-  workspaceSettingsKindDescriptor,
-} from '../config/config-kind-descriptors.js';
+import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
-import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { decisions } from '../policy/policy-copy.js';
 import { readPolicyHeadIdInTx, readPolicyRevisionInTx } from '../policy/policy-revision-sql.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
+import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
 import {
   hasOpenChannelRefusal,
   keepChannelRefusalInSql,
@@ -96,27 +92,12 @@ const settings: WorkspaceRecords = {
   tables: ['control_workspaces'],
   paths: ['config'],
   verify: (copy) => {
-    const rows = [
-      ...copy.rows<{ readonly schemaVersion: unknown; readonly record_json: string }>(
-        'control_workspaces',
-        'schema_version AS schemaVersion, record_json'
-      ),
-    ].map((row) =>
-      StoredWorkspaceV1Schema.parse(readRetainedV1(row, () => JSON.parse(row.record_json)))
-    );
-    if (rows.length !== 1 || rows[0]!.id !== copy.workspaceId)
-      throw new Error('A copy holds the record of exactly one Workspace.');
-    const readSql = toConfigReadHandle(copy.tx);
-    const settingsHead = readConfigHeadInTx(readSql, workspaceSettingsKindDescriptor, {
-      scopeKind: 'workspace',
-      ownerId: copy.workspaceId,
-      kind: 'workspace.settings',
-      instanceId: 'default',
-    });
-    if (!settingsHead || settingsHead.removed || !settingsHead.document)
+    const identity = readWorkspaceIdentityInTx(copy.tx, copy.workspaceId);
+    if (!identity || !identity.settingsHead)
       throw new Error(
-        'A Workspace copy requires an active SQLite workspace.settings/default head.'
+        'A Workspace copy requires a valid control_workspaces record with name and an active SQLite workspace.settings/default head.'
       );
+    const readSql = toConfigReadHandle(copy.tx);
     readConfigHeadInTx(readSql, workspaceDataSourcesKindDescriptor, {
       scopeKind: 'workspace',
       ownerId: copy.workspaceId,
@@ -135,7 +116,7 @@ const settings: WorkspaceRecords = {
           readonly record_json: string;
         }>('control_workspaces', 'id, revision, record_json'),
       ];
-      const { name, defaultAgentId, defaults, ...record } = JSON.parse(row!.record_json);
+      const { defaultAgentId, defaults, ...record } = JSON.parse(row!.record_json);
       const { id, revision } = row!;
       await out.json('records/workspace-record.json', { id, revision, ...out.workspace, record });
       for (const path of copy.filesBelow('config')) await out.file(`workspace-files/${path}`, path);

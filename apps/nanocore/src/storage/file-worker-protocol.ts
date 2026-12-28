@@ -40,6 +40,7 @@ import type {
   KnowledgeValidationError,
   OkfDocument,
 } from '../knowledge/okf.js';
+import type { PolicyRestoreLoss, PolicyRestorePlan } from '../policy/policy-revision-sql.js';
 import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
 import type { ReadTranscriptInput } from '../runtime/worker-transcript-reading.js';
 import type { VaultStep } from '../vault/vault-steps.js';
@@ -774,6 +775,14 @@ export interface FileWorkerStageWorkspaceRestoreResult {
   readonly interruptedTurnIds: readonly string[];
   readonly vault: WorkspaceRestoreVault;
   readonly knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+  readonly closedWorkAllowGrantIds?: readonly string[] | undefined;
+  readonly workAllowClosureAuditEventId?: string | null | undefined;
+  readonly serverPolicyNarrowing?:
+    | {
+        readonly loss: PolicyRestoreLoss;
+        readonly plan: PolicyRestorePlan;
+      }
+    | undefined;
 }
 
 /** Result of atomic whole-root swap (`L -> P`, `S -> L`). */
@@ -857,6 +866,7 @@ export type FileWorkerSyncWorkspaceConfigResult =
  */
 export interface FileWorkerRestoredWorkspaceSqlConfigResult {
   readonly workspaceId: string;
+  readonly workspaceName: string;
   readonly generation: number;
   readonly workspaceSettings: {
     readonly revisionId: string;

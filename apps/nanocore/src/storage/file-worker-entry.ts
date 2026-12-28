@@ -62,10 +62,8 @@ import {
   supplyCatalogKindDescriptor,
 } from '../catalog/supply-catalog-sql.js';
 import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
-import {
-  workspaceDataSourcesKindDescriptor,
-  workspaceSettingsKindDescriptor,
-} from '../config/config-kind-descriptors.js';
+import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { parseJsoncObject } from '../config/jsonc.js';
@@ -209,6 +207,7 @@ import {
 import { readImmutableContentBytes } from './immutable-content-read.js';
 import { withPrivateReadOnlyDatabase } from './migrate.js';
 import { atomicWrite, syncInstalledFile } from './stored-trees.js';
+import { readWorkspaceIdentityInTx } from './workspace-identity-read.js';
 import {
   editWorkspaceSettings,
   readWorkspaceSettings,
@@ -681,18 +680,14 @@ async function readRestoredWorkspaceSqlConfigAsync(input: {
           );
         },
       };
-      const settingsHead = readConfigHeadInTx(readSql, workspaceSettingsKindDescriptor, {
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
-      });
-      if (!settingsHead || settingsHead.removed || !settingsHead.document) {
+      const identity = readWorkspaceIdentityInTx(tx, workspaceId);
+      if (!identity || !identity.settingsHead) {
         throw new WorkerTaskError(
           'recovery_required',
-          `Restored Workspace ${workspaceId} is missing an active SQLite workspace.settings/default head.`
+          `Restored Workspace ${workspaceId} is missing an active SQLite identity or workspace.settings/default head.`
         );
       }
+      const settingsHead = identity.settingsHead;
       const dataSourcesHead = readConfigHeadInTx(readSql, workspaceDataSourcesKindDescriptor, {
         scopeKind: 'workspace',
         ownerId: workspaceId,
@@ -752,6 +747,7 @@ async function readRestoredWorkspaceSqlConfigAsync(input: {
       }
       return {
         workspaceId,
+        workspaceName: identity.name,
         generation: input.generation,
         workspaceSettings: {
           revisionId: settingsHead.revisionId,
@@ -1228,11 +1224,22 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
       const { workspaceRoot, workspaceId, preferredKnowledgeBaseId } = request;
       const configPath = join(workspaceRoot, 'config', 'workspace.jsonc');
       const repoPath = join(workspaceRoot, 'knowledge', 'notebook.git');
+      const dataRoot = dirname(dirname(workspaceRoot));
+      const rootAuthority = classifyDataRootConfigAuthority(dataRoot);
+      if (rootAuthority === 'unconverted-mixed') {
+        throw new WorkerTaskError(
+          'recovery_required',
+          'Refusing Workspace Knowledge configuration update on an unconverted mixed Data Root.'
+        );
+      }
       if (!existsSync(configPath)) {
         const kbId =
           preferredKnowledgeBaseId !== undefined
             ? KnowledgeBaseIdSchema.parse(preferredKnowledgeBaseId)
             : allocateEntityId('kb');
+        if (rootAuthority === 's2-sqlite') {
+          return { knowledgeBaseId: kbId };
+        }
         const configDir = dirname(configPath);
         mkdirSync(configDir, { recursive: true, mode: 0o700 });
         const document = writeRetainedV1({

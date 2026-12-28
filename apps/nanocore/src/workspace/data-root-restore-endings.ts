@@ -30,6 +30,9 @@ import {
   reconcileNanoHostCredentialsOnRestoreInTx,
 } from '../hosts/nanohost-transport-storage-ops.js';
 import {
+  narrowPolicyOnRestoreInTx,
+  type PolicyRestoreLoss,
+  planPolicyRestoreNarrowing,
   readPolicyHeadIdInTx,
   readPolicyRevisionInTx,
   WORKSPACE_POLICY_REVISION_TABLES,
@@ -886,6 +889,16 @@ export async function reconcileStagedRestoreEndings(input: {
       id: 'openkit-restore',
       responsibleUserId: null,
     };
+    const unknownContinuityFor = (workspaceId: string | null) => ({
+      cause: 'authority_lost' as const,
+      actor: restoreSystemActor,
+      requestId: null,
+      now: nowIso,
+      workspaceId,
+      standingFiniteNarrowing: { planned: true as const, blockedCount: 0 as const },
+    });
+    const serverPolicyLossFinite: PolicyRestoreLoss['finite'][number][] = [];
+    const serverPolicyLossWrites: PolicyRestoreLoss['writes'][number][] = [];
     const disabledSupplyTargets: DisabledSupplyTarget[] = [];
     const reconcileStagedCore = (replacedCoreTx: StorageReadTx | null) =>
       withStagedDatabaseWrite(coreDbPath(input.stagingRoot), 'core', (tx) => {
@@ -901,6 +914,7 @@ export async function reconcileStagedRestoreEndings(input: {
         restorePolicyHistoryInTx(tx, replacedCoreTx, {
           mode: 'restore',
           copyDecisionRow: copyPermissionDecisionRowInTx,
+          ...(replacedCoreTx === null ? { unknownContinuity: unknownContinuityFor(null) } : {}),
         });
         if (replacedCoreTx) {
           restoreGatewayHistoryInTx(tx, replacedCoreTx, { server: true });
@@ -936,6 +950,9 @@ export async function reconcileStagedRestoreEndings(input: {
             'core'
           )
         : reconcileStagedCore(null);
+    if (!replacedRoot || !replacedCore) {
+      serverPolicyLossFinite.push({ kind: 'server' });
+    }
 
     // Reconcile per-User Policy decisions, standing uses, and work grant closures (S3 §§4.3, 4.5).
     for (const userId of stagedUserIds) {
@@ -962,13 +979,17 @@ export async function reconcileStagedRestoreEndings(input: {
           scratchParentDir,
           'user'
         );
-      } else if (hasStagedUserDb) {
-        withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
-          restorePolicyHistoryInTx(tx, null, {
-            mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
+      } else {
+        serverPolicyLossFinite.push({ kind: 'user', userId });
+        if (hasStagedUserDb) {
+          withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
+            restorePolicyHistoryInTx(tx, null, {
+              mode: 'restore',
+              copyDecisionRow: copyPermissionDecisionRowInTx,
+              unknownContinuity: unknownContinuityFor(null),
+            });
           });
-        });
+        }
       }
     }
 
@@ -1064,9 +1085,10 @@ export async function reconcileStagedRestoreEndings(input: {
             now,
           });
           restoreWorkspaceVault(vault, tx, current, deleted);
-          restorePolicyHistoryInTx(tx, current, {
+          const policyHistoryResult = restorePolicyHistoryInTx(tx, current, {
             mode: 'restore',
             copyDecisionRow: copyPermissionDecisionRowInTx,
+            ...(current === null ? { unknownContinuity: unknownContinuityFor(wsId) } : {}),
           });
           if (current) {
             restoreGatewayHistoryInTx(tx, current);
@@ -1081,11 +1103,27 @@ export async function reconcileStagedRestoreEndings(input: {
             requestId: `backup-restore:${input.backupId}:${wsId}`,
             actionPrefix: 'backup.restore.supply-deactivate',
           });
-          return { wsName, paused, disabledWsTargets, ...membership };
+          return {
+            wsName,
+            paused,
+            disabledWsTargets,
+            lostContinuity: current === null,
+            closedWorkAllowGrantIds: policyHistoryResult.closedAllowGrantIds,
+            ...membership,
+          };
         })
       );
+      if (wsResult.lostContinuity) {
+        serverPolicyLossFinite.push({ kind: 'workspace', workspaceId: wsId });
+        serverPolicyLossWrites.push({ workspaceId: wsId });
+      }
       const wsName = wsResult.wsName;
       const wsLabel = wsName ? `Workspace "${wsName}" (${wsId})` : `Workspace ${wsId}`;
+      if (wsResult.closedWorkAllowGrantIds.length > 0) {
+        notices.push(
+          `Closed ${wsResult.closedWorkAllowGrantIds.length} captured work-scoped allow grant(s) in ${wsLabel} because replaced permission history could not be verified.`
+        );
+      }
       if (unreadableOwners.has(`workspace:${wsId}`)) {
         notices.push(
           `Workspace members removed from ${wsLabel} after ${input.backupCreatedAt} return to their captured state. The replaced Workspace database could not be compared.`
@@ -1188,6 +1226,29 @@ export async function reconcileStagedRestoreEndings(input: {
         now: nowIso,
         allowReplace: true,
       });
+      if (serverPolicyLossFinite.length > 0 || serverPolicyLossWrites.length > 0) {
+        const headId = readPolicyHeadIdInTx(tx, { kind: 'server' });
+        const headRevision = headId ? readPolicyRevisionInTx(tx, { kind: 'server' }, headId) : null;
+        if (headId && headRevision) {
+          const loss: PolicyRestoreLoss = {
+            finite: serverPolicyLossFinite,
+            writes: serverPolicyLossWrites,
+          };
+          const plan = planPolicyRestoreNarrowing(headRevision.document, loss, null);
+          if (plan.removed.length > 0) {
+            narrowPolicyOnRestoreInTx(tx, {
+              expectedHeadRevisionId: headId,
+              loss,
+              plan,
+              restore: { kind: 'server', backupId: input.backupId },
+              now: nowIso,
+            });
+            notices.push(
+              `Removed Server Policy allowance(s) whose continuity could not be verified across restore: ${plan.removed.map((s) => s.id).join(', ')}.`
+            );
+          }
+        }
+      }
       return event.id;
     });
 

@@ -22,6 +22,16 @@ import {
   enforceWorkspaceRestoreAuthorityInTx,
   readWorkspaceMembershipForRestoreInTx,
 } from '../auth/membership-copy.js';
+import {
+  gatewayCopy,
+  type WorkspaceRestoreWithGatewayNarrowing,
+} from '../capability/gateway-copy.js';
+import { decisions, type WorkspaceRestoreWithPolicyNarrowing } from '../policy/policy-copy.js';
+import {
+  type PolicyRestoreLoss,
+  type PolicyRestorePlan,
+  planPolicyRestoreNarrowing,
+} from '../policy/policy-revision-sql.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import type {
   FileWorkerRetireRestoreSlotInput,
@@ -188,6 +198,8 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   const restoreState: {
     unboundReferences?: string[] | undefined;
     knowledgeSchemaChange?: WorkspaceRestoreKnowledgeSchemaChange | undefined;
+    closedWorkAllowGrantIds?: readonly string[] | undefined;
+    workAllowClosureAuditEventId?: string | null | undefined;
   } = {};
   const failed = new Set(input.failedChecks);
   if (!Number.isInteger(input.nextGeneration) || input.nextGeneration <= 0) {
@@ -197,10 +209,39 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
     );
   }
   const targetGeneration = String(input.nextGeneration);
+  const lostPolicyHistory = failed.has(DATABASE_CHECK) || failed.has(decisions.name);
+  const gatewayHistoryFamilyName = gatewayCopy[0]!.name;
+  const lostGatewayHistory = failed.has(DATABASE_CHECK) || failed.has(gatewayHistoryFamilyName);
+  let serverPolicyNarrowing:
+    | { readonly loss: PolicyRestoreLoss; readonly plan: PolicyRestorePlan }
+    | undefined;
+  if (lostPolicyHistory || lostGatewayHistory) {
+    const serverPolicy = input.server.currentServerPolicy;
+    if (!serverPolicy || 'unreadable' in serverPolicy) {
+      throw new WorkerTaskError(
+        'conflict',
+        'Current Server Policy is unreadable; cannot verify continuity narrowing before swap.'
+      );
+    }
+    const loss: PolicyRestoreLoss = {
+      finite: lostPolicyHistory ? [{ kind: 'workspace', workspaceId: input.workspaceId }] : [],
+      writes: lostGatewayHistory ? [{ workspaceId: input.workspaceId }] : [],
+    };
+    const plan = planPolicyRestoreNarrowing(serverPolicy, loss, input.workspaceId);
+    if (plan.blocked.length > 0) {
+      throw new WorkerTaskError(
+        'conflict',
+        `Server Policy rules affecting this Workspace also cover another Workspace or the Server and cannot be narrowed by a single-Workspace restore (${plan.blocked.map((s) => s.id).join(', ')}). A Server administrator must change those rules first or run a whole-deployment restore.`
+      );
+    }
+    serverPolicyNarrowing = { loss, plan };
+  }
   const liveDir = workspaceLiveDir(input.dataRoot, input.workspaceId);
   const restore = (replaced: ReplacedWorkspace | null) =>
     finishRestoredWorkspaceGeneration(databasePath, (write) => {
-      const params = {
+      const params: Parameters<typeof restoreWorkspaceRecords>[2] &
+        Pick<WorkspaceRestoreWithPolicyNarrowing, 'policyRestoreNarrowing'> &
+        Pick<WorkspaceRestoreWithGatewayNarrowing, 'gatewayRestoreNarrowing'> = {
         workspaceId: input.workspaceId,
         targetGeneration,
         root: stageDir,
@@ -214,6 +255,23 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
         interruptedTurnIds,
         unboundReferences: undefined as string[] | undefined,
         knowledgeSchemaChange: undefined as WorkspaceRestoreKnowledgeSchemaChange | undefined,
+        ...(lostPolicyHistory
+          ? {
+              policyRestoreNarrowing: {
+                finiteLossWorkspaceIds: [input.workspaceId],
+                blockedCount: 0,
+                systemActorId: 'openkit-restore',
+              },
+            }
+          : {}),
+        ...(lostGatewayHistory
+          ? {
+              gatewayRestoreNarrowing: {
+                writeLossWorkspaceIds: [input.workspaceId],
+                blockedCount: 0,
+              },
+            }
+          : {}),
       };
       write((tx) => {
         const vault = {
@@ -267,6 +325,31 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
       restoreWorkspaceRecords(WORKSPACE_RECORDS, write, params);
       restoreState.unboundReferences = params.unboundReferences;
       restoreState.knowledgeSchemaChange = params.knowledgeSchemaChange;
+      if (lostPolicyHistory) {
+        write((tx) => {
+          const closureAudit = tx.get<{ readonly auditEventId: string }>(
+            `SELECT audit_event_id AS auditEventId
+             FROM audit_events
+             WHERE action = 'policy.work-grant.restore-close'
+             ORDER BY rowid DESC
+             LIMIT 1`
+          );
+          if (closureAudit) {
+            const closedRows = tx.all<{ readonly grantId: string }>(
+              `SELECT grant_id AS grantId
+               FROM work_policy_grant_closures
+               WHERE audit_event_id = ? AND cause = 'authority_lost'
+               ORDER BY grant_id ASC`,
+              closureAudit.auditEventId
+            );
+            restoreState.closedWorkAllowGrantIds = closedRows.map((row) => row.grantId);
+            restoreState.workAllowClosureAuditEventId = closureAudit.auditEventId;
+          } else {
+            restoreState.closedWorkAllowGrantIds = [];
+            restoreState.workAllowClosureAuditEventId = null;
+          }
+        });
+      }
     });
   if (!failed.has(DATABASE_CHECK)) {
     withReadOnlyTxInWorker(
@@ -317,6 +400,13 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
     ...(restoreState.knowledgeSchemaChange !== undefined
       ? { knowledgeSchemaChange: restoreState.knowledgeSchemaChange }
       : {}),
+    ...(restoreState.closedWorkAllowGrantIds !== undefined
+      ? { closedWorkAllowGrantIds: restoreState.closedWorkAllowGrantIds }
+      : {}),
+    ...(restoreState.workAllowClosureAuditEventId !== undefined
+      ? { workAllowClosureAuditEventId: restoreState.workAllowClosureAuditEventId }
+      : {}),
+    ...(serverPolicyNarrowing !== undefined ? { serverPolicyNarrowing } : {}),
   };
 }
 

@@ -287,22 +287,134 @@ describe('One Workspace name Step 1: StoredWorkspaceV1Schema and readWorkspaceId
     }
   });
 
-  it('returns null when control_workspaces has no row for workspaceId', () => {
+  it('returns null when control_workspaces is empty and refuses row or owner mismatches', () => {
     const fx = createWorkspaceDb({
       seedLegacyTemplates: false,
       rowName: 'Existing',
       seedSettingsHead: {},
     });
     try {
-      const absentId = allocateEntityId('ws');
+      // Requesting a different Workspace ID against another Workspace's DB must fail closed.
+      const otherId = allocateEntityId('ws');
+      expect(() =>
+        readWorkspaceIdentityInTx(toSql(fx.db), otherId, {
+          dataRoot: fx.dataRoot,
+          workspaceRoot: fx.wsDir,
+        })
+      ).toThrow(/does not match the expected Workspace owner/i);
+
+      // Foreign owner row in config_heads / config_revisions must be refused even for the matching Workspace.
+      const foreignRev = initializeConfigRevisionInTx(
+        toSql(fx.db),
+        workspaceSettingsKindDescriptor,
+        {
+          key: {
+            scopeKind: 'workspace',
+            ownerId: otherId,
+            kind: 'workspace.settings',
+            instanceId: 'default',
+          },
+          origin: 'shipped-defaults',
+          document: WorkspaceSettingsConfigV2Schema.parse({
+            schemaVersion: 2,
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          }),
+          auditEventId: allocateEntityId('aud'),
+          publishedAt: '2026-12-28T12:00:00.000Z',
+          targetGeneration: '1',
+          reason: 'Foreign owner config head for mismatch test',
+        }
+      );
+      expect(() =>
+        readWorkspaceIdentityInTx(toSql(fx.db), fx.workspaceId, {
+          dataRoot: fx.dataRoot,
+          workspaceRoot: fx.wsDir,
+        })
+      ).toThrow(/config_heads holds a row for another owner/i);
+      fx.db.exec('DROP TRIGGER IF EXISTS config_heads_no_delete;');
+      fx.db.prepare('DELETE FROM config_heads WHERE owner_id = ?').run(otherId);
+      expect(() =>
+        readWorkspaceIdentityInTx(toSql(fx.db), fx.workspaceId, {
+          dataRoot: fx.dataRoot,
+          workspaceRoot: fx.wsDir,
+        })
+      ).toThrow(/config_revisions holds a row for another owner/i);
+      fx.db.exec('DROP TRIGGER IF EXISTS config_revisions_no_delete;');
+      fx.db
+        .prepare('DELETE FROM config_revisions WHERE revision_id = ?')
+        .run(foreignRev.revisionId);
+
+      // record_json.id mismatching control_workspaces.id must be refused.
+      const mismatchedRecord = writeRetainedV1({
+        id: otherId,
+        kind: 'general' as const,
+        name: 'Spoofed Name',
+        createdAt: '2026-12-28T12:00:00.000Z',
+        updatedAt: '2026-12-28T12:00:00.000Z',
+      });
+      fx.db
+        .prepare(`UPDATE control_workspaces SET record_json = ? WHERE id = ?`)
+        .run(JSON.stringify(mismatchedRecord), fx.workspaceId);
+      expect(() =>
+        readWorkspaceIdentityInTx(toSql(fx.db), fx.workspaceId, {
+          dataRoot: fx.dataRoot,
+          workspaceRoot: fx.wsDir,
+        })
+      ).toThrow(/does not match the expected Workspace owner/i);
+
+      // Empty control_workspaces returns null.
+      fx.db.prepare(`DELETE FROM control_workspaces`).run();
       expect(
-        readWorkspaceIdentityInTx(toSql(fx.db), absentId, {
+        readWorkspaceIdentityInTx(toSql(fx.db), fx.workspaceId, {
           dataRoot: fx.dataRoot,
           workspaceRoot: fx.wsDir,
         })
       ).toBeNull();
     } finally {
       fx.db.close();
+    }
+  });
+
+  it('never selects a legacy file when config_heads is missing or config_revisions history survives on a current or mixed root', () => {
+    // 1. Current S2 root with dropped config_heads and config_revisions tables + decoy workspace.jsonc.
+    const currentMissingTables = createWorkspaceDb({
+      seedLegacyTemplates: false,
+      rowName: 'Current Missing Spine',
+      seedSettingsHead: null,
+      writeLegacyWorkspaceJsonc: { name: 'Decoy File' },
+    });
+    try {
+      currentMissingTables.db.exec('DROP TABLE config_heads; DROP TABLE config_revisions;');
+      expect(() =>
+        readWorkspaceIdentityInTx(
+          toSql(currentMissingTables.db),
+          currentMissingTables.workspaceId,
+          { dataRoot: currentMissingTables.dataRoot, workspaceRoot: currentMissingTables.wsDir }
+        )
+      ).toThrow(/missing the S2 configuration spine/i);
+    } finally {
+      currentMissingTables.db.close();
+    }
+
+    // 2. Root with legacy server.jsonc + dropped config_heads table + surviving config_revisions history.
+    const survivingHistory = createWorkspaceDb({
+      seedLegacyTemplates: true,
+      rowName: 'Surviving History',
+      seedSettingsHead: {},
+      writeLegacyWorkspaceJsonc: { name: 'Decoy Legacy File' },
+    });
+    try {
+      survivingHistory.db.exec('DROP TABLE config_heads;');
+      expect(() =>
+        readWorkspaceIdentityInTx(toSql(survivingHistory.db), survivingHistory.workspaceId, {
+          dataRoot: survivingHistory.dataRoot,
+          workspaceRoot: survivingHistory.wsDir,
+        })
+      ).toThrow(/mixed legacy and S2 Data Root/i);
+    } finally {
+      survivingHistory.db.close();
     }
   });
 });
