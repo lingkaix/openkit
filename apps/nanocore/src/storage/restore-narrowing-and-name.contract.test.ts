@@ -34,6 +34,10 @@ import {
   activateWorkPolicyStatementInTx,
   listCapturedLiveWorkAllowGrantIdsInTx,
 } from '../policy/work-policy-grants.js';
+import {
+  setControlWorkspaceNameForConversionInTx,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
 import { compare as buildRestorePreview } from '../workspace/restore-report.js';
 import { DATABASE_CHECK } from '../workspace/workspace-backup-bundle.js';
@@ -48,7 +52,7 @@ import { readRestoreServerAuthority } from '../workspace/workspace-restore-steps
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor, type StorageWriteTx } from './control-store.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { listDataRootEntitiesReadOnly, openCoreDb } from './db.js';
 import {
   fileWorkerEnsureWorkspaceKnowledgeConfig,
@@ -65,6 +69,7 @@ import { applyNativeScopeMigrations, createStagingReadTx } from './migrate.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { exportWorkspaceRecords, WorkspaceCopy } from './workspace-copy.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -286,9 +291,9 @@ async function createConvertedFixture(initialName = 'Original Harbor') {
     requestId: randomUUID(),
     name: initialName,
   });
-  await shutdownAllCoreStorageClients({ drain: true });
-  setWorkspaceRowName(dataRoot, workspaceId, 1, initialName);
-  rmSync(join(workspaceLiveDir(dataRoot, workspaceId), 'config'), { recursive: true, force: true });
+  expect(
+    existsSync(join(workspaceLiveDir(dataRoot, workspaceId), 'config', 'workspace.jsonc'))
+  ).toBe(false);
 
   const actor = seedRestoreActor(dataRoot, caller);
   return {
@@ -470,6 +475,143 @@ describe('One Workspace name disjoint paths (stopped listing, B7, B8, B9, B10)',
       },
     });
     expect(reloadedName).toBe('Original Harbor');
+  });
+
+  it('creates S2 Workspaces without workspace.jsonc, projects metadata/channels via SQLite (B3, B5), and commits combined rename + channels atomically (B4)', async () => {
+    const fx = await createConvertedFixture('Created S2 Harbor');
+    const wsDir = workspaceLiveDir(fx.dataRoot, fx.workspaceId);
+    const configPath = join(wsDir, 'config', 'workspace.jsonc');
+    expect(existsSync(configPath)).toBe(false);
+
+    const client = getCoreStorageClient(fx.dataRoot);
+    const target = await workspaceTarget(fx.dataRoot, fx.workspaceId, { access: 'write' });
+
+    // B3: productProjection metadata reads name + channels directly from SQLite with zero workspace.jsonc.
+    const metaBefore = await client.read(target, workspaceStorageOperations.ops.productProjection, {
+      dataRoot: fx.dataRoot,
+      caller: fx.caller,
+      projection: { workspaceId: fx.workspaceId, mode: 'metadata', lifecycleState: 'active' },
+    });
+    expect(metaBefore.kind).toBe('ready');
+    if (metaBefore.kind === 'ready') {
+      expect(metaBefore.metadata.name).toBe('Created S2 Harbor');
+      expect(metaBefore.metadata.channels).toBeUndefined();
+    }
+
+    // B4: combined rename + channels='off' commits both atomically in SQLite with zero workspace.jsonc.
+    const combined = await client.write(target, workspaceStorageOperations.ops.recordUpdate, {
+      caller: fx.caller,
+      update: {
+        dataRoot: fx.dataRoot,
+        workspaceId: fx.workspaceId,
+        requestId: randomUUID(),
+        updatedAt: '2026-12-28T11:00:00.000Z',
+        name: '  Atomic Beacon  ',
+        channels: 'off',
+        targetGeneration: '1',
+      },
+    });
+    expect(combined.value.configSyncCompleted).toBe(true);
+    expect(combined.value.settingsRevision?.document.channels).toBe('off');
+    expect(existsSync(configPath)).toBe(false);
+
+    const metaAfter = await client.read(target, workspaceStorageOperations.ops.productProjection, {
+      dataRoot: fx.dataRoot,
+      caller: fx.caller,
+      projection: { workspaceId: fx.workspaceId, mode: 'metadata', lifecycleState: 'active' },
+    });
+    expect(metaAfter.kind).toBe('ready');
+    if (metaAfter.kind === 'ready') {
+      expect(metaAfter.metadata.name).toBe('Atomic Beacon');
+      expect(metaAfter.metadata.channels).toBe('off');
+    }
+
+    // Combined rename + channels with invalid blank name must roll back BOTH (neither commits).
+    await expect(
+      client.write(target, workspaceStorageOperations.ops.recordUpdate, {
+        caller: fx.caller,
+        update: {
+          dataRoot: fx.dataRoot,
+          workspaceId: fx.workspaceId,
+          requestId: randomUUID(),
+          updatedAt: '2026-12-28T11:05:00.000Z',
+          name: '   ',
+          channels: 'on',
+          targetGeneration: '1',
+        },
+      })
+    ).rejects.toThrow();
+
+    const metaAfterFailed = await client.read(
+      target,
+      workspaceStorageOperations.ops.productProjection,
+      {
+        dataRoot: fx.dataRoot,
+        caller: fx.caller,
+        projection: { workspaceId: fx.workspaceId, mode: 'metadata', lifecycleState: 'active' },
+      }
+    );
+    expect(metaAfterFailed.kind).toBe('ready');
+    if (metaAfterFailed.kind === 'ready') {
+      expect(metaAfterFailed.metadata.name).toBe('Atomic Beacon');
+      expect(metaAfterFailed.metadata.channels).toBe('off');
+    }
+    expect(existsSync(configPath)).toBe(false);
+  });
+
+  it('writes validated Workspace name in control_workspaces via setControlWorkspaceNameForConversionInTx and fails closed on mismatch or damage', async () => {
+    const fx = await createConvertedFixture('Stale Name');
+    await shutdownAllCoreStorageClients({ drain: true });
+    const dbPath = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    const db = new Database(dbPath);
+    try {
+      const sql = {
+        get: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
+          db.prepare(query).get(...params) as T | undefined,
+        run: (query: string, ...params: unknown[]) => ({
+          changes: db.prepare(query).run(...params).changes,
+        }),
+      };
+      const beforeRow = db
+        .prepare('SELECT revision, record_json FROM control_workspaces WHERE id = ?')
+        .get(fx.workspaceId) as { readonly revision: number; readonly record_json: string };
+      const beforeRecord = JSON.parse(beforeRow.record_json) as Record<string, unknown>;
+
+      setControlWorkspaceNameForConversionInTx(sql, fx.workspaceId, '  Converted Harbor  ');
+
+      const afterRow = db
+        .prepare('SELECT revision, record_json FROM control_workspaces WHERE id = ?')
+        .get(fx.workspaceId) as { readonly revision: number; readonly record_json: string };
+      const afterRecord = JSON.parse(afterRow.record_json) as Record<string, unknown>;
+      expect(afterRow.revision).toBe(beforeRow.revision);
+      expect(afterRecord.name).toBe('Converted Harbor');
+      expect(afterRecord.id).toBe(beforeRecord.id);
+      expect(afterRecord.kind).toBe(beforeRecord.kind);
+      expect(afterRecord.createdAt).toBe(beforeRecord.createdAt);
+      expect(afterRecord.updatedAt).toBe(beforeRecord.updatedAt);
+
+      // Blank name refuses 409 recovery_required.
+      expect(() => setControlWorkspaceNameForConversionInTx(sql, fx.workspaceId, '   ')).toThrow(
+        /non-empty Workspace name/i
+      );
+
+      // Owner mismatch refuses 409 recovery_required.
+      expect(() =>
+        setControlWorkspaceNameForConversionInTx(sql, allocateEntityId('ws'), 'Other')
+      ).toThrow(/missing or mismatched/i);
+
+      // Missing table refuses 409 recovery_required.
+      db.exec('DROP TABLE control_workspaces');
+      expect(() =>
+        setControlWorkspaceNameForConversionInTx(sql, fx.workspaceId, 'Converted Harbor')
+      ).toThrow(/missing or unreadable/i);
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -864,6 +1006,202 @@ describe('C+S3 continuity-narrowing parity across single-Workspace preview/stagi
       expect(closure?.cause).toBe('authority_lost');
     } finally {
       stagedWs.close();
+    }
+  });
+
+  it('commits Server Policy narrowing atomically inside restoreActivateCommit on damaged single-Workspace restore (dcd83e52, 9003)', async () => {
+    const fx = await createConvertedFixture('Damaged Commit Harbor');
+    const nowIso = '2026-12-28T10:00:00.000Z';
+    const human = { kind: 'human', id: fx.adminId } as const;
+    const serverAnchor = { owner: { kind: 'server' }, kind: 'server', id: 'server' } as const;
+    const wsAnchor = {
+      owner: { kind: 'workspace', workspaceId: fx.workspaceId },
+      kind: 'workspace',
+      id: fx.workspaceId,
+    } as const;
+    const wsGoalAnchor = {
+      owner: { kind: 'workspace', workspaceId: fx.workspaceId },
+      kind: 'goal',
+      id: 'goal_2',
+    } as const;
+    const wsContainer = {
+      kind: 'container',
+      container: {
+        owner: { kind: 'workspace', workspaceId: fx.workspaceId },
+        kind: 'workspace',
+        id: fx.workspaceId,
+      },
+    } as const;
+    const serverContainer = {
+      kind: 'container',
+      container: {
+        owner: { kind: 'server' },
+        kind: 'server',
+        id: 'server',
+      },
+    } as const;
+
+    // Seed captured live work allow grant before backup.
+    await shutdownAllCoreStorageClients({ drain: true });
+    let capturedGrantId = '';
+    const gen1Path = workspaceGenerationPath(
+      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
+      fx.workspaceId,
+      1
+    );
+    const gen1Db = new Database(gen1Path);
+    try {
+      capturedGrantId = controlStoreFor(gen1Db).write((tx) =>
+        seedCapturedLiveWorkAllowGrant(tx, fx.workspaceId, fx.adminId, nowIso)
+      );
+    } finally {
+      gen1Db.close();
+    }
+
+    const backupId = await fx.backupNow();
+    await fx.archiveNow();
+
+    // Publish Workspace-isolated finite allow + write exception + unrelated Server prohibition.
+    await shutdownAllCoreStorageClients({ drain: true });
+    publishServerPolicyDocument(
+      fx.dataRoot,
+      fx.adminId,
+      PolicyDocumentV1Schema.parse({
+        schemaVersion: 1,
+        groups: [],
+        statements: [
+          {
+            id: 'ws-finite-allow',
+            kind: 'permission',
+            state: 'active',
+            effect: 'allow',
+            grant: { kind: 'ordinary' },
+            author: { kind: 'agent', id: 'goal-coordinator' },
+            authority: {
+              kind: 'delegation',
+              statement: { id: 'goal-root', digest: policyDigest('goal-root') },
+            },
+            authoredAt: nowIso,
+            scope: {
+              subjects: [{ kind: 'agent', id: 'goal-worker-1' }],
+              actions: ['thread.read'],
+              resources: [wsContainer],
+            },
+            lifetime: { anchor: wsGoalAnchor, uses: 1 },
+          },
+          {
+            id: 'ws-write-exc',
+            kind: 'permission',
+            state: 'active',
+            effect: 'allow',
+            grant: { kind: 'ordinary' },
+            author: human,
+            authority: { kind: 'human', userId: fx.adminId },
+            authoredAt: nowIso,
+            scope: {
+              subjects: [human],
+              actions: ['action.execute'],
+              resources: [
+                {
+                  kind: 'external-action',
+                  workspaceId: fx.workspaceId,
+                  actionOrigin: 'connector',
+                  connectionId: policyDigest('school'),
+                  actionId: 'update',
+                  actionVersion: policyDigest('v1'),
+                },
+              ],
+            },
+            lifetime: { anchor: wsAnchor },
+          },
+          {
+            id: 'srv-keep-prohibit',
+            kind: 'permission',
+            state: 'active',
+            effect: 'prohibit',
+            grant: { kind: 'ordinary' },
+            author: human,
+            authority: { kind: 'human', userId: fx.adminId },
+            authoredAt: nowIso,
+            scope: { subjects: [human], actions: ['thread.read'], resources: [serverContainer] },
+            lifetime: { anchor: serverAnchor },
+          },
+        ],
+      })
+    );
+
+    // Destroy the archived live Workspace DB so the real damage probe finds DATABASE_CHECK failed!
+    writeFileSync(gen1Path, 'not-a-valid-sqlite-database', 'utf8');
+
+    const cmp = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+    });
+    expect(cmp.coverage.liveDamage.damaged).toBe(true);
+    const damageDigest = cmp.coverage.liveDamage.damageDigest!;
+    expect(damageDigest).toBeTruthy();
+
+    const acceptedCmp = await inspectWorkspaceRestoreComparison(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      acceptDamagedState: damageDigest,
+    });
+    expect(acceptedCmp.canRestore).toBe(true);
+    expect(acceptedCmp.resets.authorityNarrowing?.closedWorkAllowGrantIds).toEqual([
+      capturedGrantId,
+    ]);
+    expect(
+      acceptedCmp.resets.authorityNarrowing?.removedServerPolicyStatements.map((s) => s.id)
+    ).toEqual(['ws-finite-allow', 'ws-write-exc']);
+
+    const restored = await restoreWorkspaceWithChoice(fx.dataRoot, {
+      ...fx.restore,
+      workspaceId: fx.workspaceId,
+      backupId,
+      requestId: randomUUID(),
+      acceptDamagedState: damageDigest,
+      confirmedChoice: acceptedCmp.canonicalChoice!,
+    });
+    expect(restored.report.disposition).toBe('restored');
+
+    // Verify Core Policy head narrowed atomically with W1 (decision_id = NULL, responsibleUserId = adminId).
+    await shutdownAllCoreStorageClients({ drain: true });
+    const coreDb = new Database(coreDbPath(fx.dataRoot), { readonly: true });
+    try {
+      const tx = createStagingReadTx(coreDb);
+      const headId = readPolicyHeadIdInTx(tx, { kind: 'server' });
+      expect(headId).toBeTruthy();
+      const revision = readPolicyRevisionInTx(tx, { kind: 'server' }, headId!);
+      expect(revision?.origin).toBe('restore-authority-narrowing');
+      expect(revision?.restore?.decidingActor).toEqual({
+        kind: 'system',
+        id: 'openkit-restore',
+        responsibleUserId: fx.adminId,
+      });
+      expect(revision?.document.statements.map((s) => s.id)).toEqual(['srv-keep-prohibit']);
+      const revRow = coreDb
+        .prepare('SELECT decision_id FROM policy_revisions WHERE revision_id = ?')
+        .get(headId!) as { readonly decision_id: string | null };
+      expect(revRow.decision_id).toBeNull();
+    } finally {
+      coreDb.close();
+    }
+
+    // Verify placed gen-2 Workspace DB closed the captured live work allow grant via authority_lost.
+    const gen2Db = new Database(
+      workspaceGenerationPath(workspaceLiveDir(fx.dataRoot, fx.workspaceId), fx.workspaceId, 2),
+      { readonly: true }
+    );
+    try {
+      expect(listCapturedLiveWorkAllowGrantIdsInTx(createStagingReadTx(gen2Db))).toEqual([]);
+      const closure = gen2Db
+        .prepare('SELECT cause FROM work_policy_grant_closures WHERE grant_id = ?')
+        .get(capturedGrantId) as { readonly cause: string } | undefined;
+      expect(closure?.cause).toBe('authority_lost');
+    } finally {
+      gen2Db.close();
     }
   });
 });

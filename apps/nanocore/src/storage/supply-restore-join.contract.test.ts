@@ -126,26 +126,9 @@ async function createFilelessS2WorkspaceFixture() {
     requestId: randomUUID(),
     name: 'Fileless S2 Garden',
   });
-  // Persist the Workspace name in control_workspaces.record_json (simulating S2 conversion / B5
-  // creation while storage-operations/workspace.ts remains with S3 for NC5).
-  await shutdownAllCoreStorageClients({ drain: true });
-  const initWsDb = new Database(
-    workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1)
-  );
-  try {
-    const row = initWsDb
-      .prepare('SELECT record_json FROM control_workspaces WHERE id = ?')
-      .get(workspaceId) as { readonly record_json: string };
-    const updated = {
-      ...(JSON.parse(row.record_json) as Record<string, unknown>),
-      name: 'Fileless S2 Garden',
-    };
-    initWsDb
-      .prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?')
-      .run(JSON.stringify(updated), workspaceId);
-  } finally {
-    initWsDb.close();
-  }
+  expect(
+    existsSync(join(workspaceLiveDir(dataRoot, workspaceId), 'config', 'workspace.jsonc'))
+  ).toBe(false);
   const actor = seedRestoreActor(dataRoot, caller1);
 
   const thread = await openThread(workspaceHistory(dataRoot, workspaceId, caller1), {

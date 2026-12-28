@@ -17,6 +17,7 @@ import {
   readAdmittedPolicyDocumentOffMain,
   resolveLoadedServerPolicy,
 } from '../policy/admitted-document.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindUnsupportedWorkspaceRecord,
@@ -80,21 +81,36 @@ export async function recheckRestore(
   );
 }
 
+async function admittedServerPolicyWithHead(
+  dataRoot: string,
+  signal?: AbortSignal
+): Promise<{
+  readonly document: RestoreServerAuthority['currentServerPolicy'];
+  readonly headRevisionId: string | null;
+}> {
+  try {
+    signal?.throwIfAborted();
+    const loaded = resolveLoadedServerPolicy(dataRoot);
+    if (loaded?.invalidError) return { document: { unreadable: true }, headRevisionId: null };
+    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER).catch(() => null);
+    signal?.throwIfAborted();
+    if (active?.initialized && active.headRevisionId && active.document) {
+      return { document: active.document, headRevisionId: active.headRevisionId };
+    }
+    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
+    signal?.throwIfAborted();
+    return { document, headRevisionId: null };
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return { document: { unreadable: true }, headRevisionId: null };
+  }
+}
+
 async function admittedServerPolicy(
   dataRoot: string,
   signal?: AbortSignal
 ): Promise<RestoreServerAuthority['currentServerPolicy']> {
-  try {
-    signal?.throwIfAborted();
-    const loaded = resolveLoadedServerPolicy(dataRoot);
-    if (loaded?.invalidError) return { unreadable: true };
-    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
-    signal?.throwIfAborted();
-    return document;
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    return { unreadable: true };
-  }
+  return (await admittedServerPolicyWithHead(dataRoot, signal)).document;
 }
 
 export async function readRestoreServerAuthority(
@@ -215,13 +231,13 @@ export async function placeRestore(
     throw new OperationError('conflict', 'Workspace authority changed before staging.', 409, {
       details: { reason: 'restore_choice_changed' },
     });
-  const server = await readRestoreServerAuthority(
-    dataRoot,
-    input.caller,
-    replaced.ownerUserId,
-    serverUsers,
-    budget.signal()
-  );
+  const serverPolicyAtStage = await admittedServerPolicyWithHead(dataRoot, budget.signal());
+  const server: RestoreServerAuthority = {
+    currentRegistryOwnerUserId: replaced.ownerUserId,
+    currentServerUsers: new Map(serverUsers.map((user) => [user.userId, user.status])),
+    currentServerPolicy: serverPolicyAtStage.document,
+    nowIso: new Date().toISOString(),
+  };
 
   // The restore needs room for the backup and for the changes that its owners make.
   budget.check();
@@ -280,15 +296,25 @@ export async function placeRestore(
     },
     budget.signal()
   );
-  const currentPolicy = await admittedServerPolicy(dataRoot, budget.signal());
+  const currentPolicyState = await admittedServerPolicyWithHead(dataRoot, budget.signal());
+  const currentPolicy = currentPolicyState.document;
   if (
     !currentPolicy ||
     'unreadable' in currentPolicy ||
-    !isDeepStrictEqual(currentPolicy, server.currentServerPolicy)
+    !isDeepStrictEqual(currentPolicy, server.currentServerPolicy) ||
+    currentPolicyState.headRevisionId !== serverPolicyAtStage.headRevisionId
   )
     throw new OperationError('conflict', 'Server Policy changed before activation.', 409, {
       details: { reason: 'restore_choice_changed' },
     });
+  if (staged.serverPolicyNarrowing && !serverPolicyAtStage.headRevisionId) {
+    throw new OperationError(
+      'conflict',
+      'Server Policy revision head is required to commit restore continuity narrowing.',
+      409,
+      { details: { reason: 'restore_choice_changed' } }
+    );
+  }
   budget.check();
   await input.recheck();
   budget.check();
@@ -316,6 +342,21 @@ export async function placeRestore(
         vault: staged.vault,
         ...(staged.knowledgeSchemaChange !== undefined
           ? { knowledgeSchemaChange: staged.knowledgeSchemaChange }
+          : {}),
+        ...(staged.serverPolicyNarrowing && serverPolicyAtStage.headRevisionId
+          ? {
+              serverPolicyNarrowing: {
+                expectedHeadRevisionId: serverPolicyAtStage.headRevisionId,
+                loss: {
+                  finite: [...staged.serverPolicyNarrowing.loss.finite],
+                  writes: [...staged.serverPolicyNarrowing.loss.writes],
+                },
+                plan: {
+                  removed: [...staged.serverPolicyNarrowing.plan.removed],
+                  blocked: [...staged.serverPolicyNarrowing.plan.blocked],
+                },
+              },
+            }
           : {}),
       },
     }
