@@ -176,9 +176,9 @@ export function configureOwnedSqlite(sqlite: Database.Database): void {
   const pageCountRow = orm.get<{ readonly page_count: number }>(sql`PRAGMA page_count`);
   if ((pageCountRow?.page_count ?? 0) === 0) {
     orm.run(sql`PRAGMA auto_vacuum = INCREMENTAL`);
+    orm.run(sql`PRAGMA journal_mode = WAL`);
   }
   orm.run(sql`PRAGMA secure_delete = ON`);
-  orm.run(sql`PRAGMA journal_mode = WAL`);
   orm.run(sql`PRAGMA synchronous = FULL`);
   orm.run(sql`PRAGMA foreign_keys = ON`);
 }

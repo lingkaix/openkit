@@ -1115,11 +1115,18 @@ export async function hydrateRuntimeConfigFromS2Storage(
         { signal }
       );
       if (!identity) {
-        throw new OperationError(
-          'recovery_required',
-          `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
-          409
-        );
+        refuseScope(dataRoot, {
+          scope: 'workspace',
+          id: ws.workspaceId,
+          check: 'database',
+          reasonCategory: 'missing',
+          cause: new OperationError(
+            'recovery_required',
+            `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
+            409
+          ),
+        });
+        continue;
       }
       await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
     } catch (error) {

@@ -1074,7 +1074,7 @@ export function createRuntimeConfigManager(
   let lastReload: RuntimeConfigReloadSummary | null = null;
   let lastFailedReload: RuntimeConfigReloadSummary | null = null;
   let pendingRestart: RuntimeConfigChange[] = [];
-  let s2ConfigActive = Boolean(options.s2ConfigActive);
+  const s2ConfigActive = Boolean(options.s2ConfigActive);
   const authUrlOverridden = Boolean(process.env.BETTER_AUTH_URL);
   const bindOverrides = [
     process.env.OPENKIT_BIND_HOST ? 'OPENKIT_BIND_HOST' : undefined,
@@ -1315,9 +1315,6 @@ export function createRuntimeConfigManager(
       });
     },
     publishCommittedConfigRevision: (key, document, removed, meta) => {
-      if (key.kind !== 'supply.catalog') {
-        s2ConfigActive = true;
-      }
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       const nextRefs = new Map(current.committedConfigRefs);
@@ -1819,7 +1816,7 @@ export function createRuntimeConfigManager(
     getDataRoot: () => options.dataRoot,
     hasActiveS2Config: () => s2ConfigActive,
     markS2ConfigActive: () => {
-      s2ConfigActive = true;
+      // Authority is the boot decision. A later call cannot change it.
     },
     reloadRecoveredWorkspace: (workspaceId, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
@@ -1910,7 +1907,6 @@ export function createRuntimeConfigManager(
     reloadRecoveredWorkspaceFromSql: (workspaceId, loaded, assertCurrent) => {
       WorkspaceIdSchema.parse(workspaceId);
       const dataRoot = requireDataRoot(options.dataRoot);
-      s2ConfigActive = true;
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
       const previous = findWorkspaceConfig(current, workspaceId);

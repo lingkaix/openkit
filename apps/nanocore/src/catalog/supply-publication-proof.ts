@@ -553,11 +553,6 @@ export function assertCatalogTargetsConfirmed(
   }
 }
 
-/**
- * Verifies legacy `catalog.json` publication markers against historical Audit lineage.
- */
-export const verifyLegacyCatalogPublicationMarkersInTx = assertCatalogTargetsConfirmed;
-
 /** Reads the command digest only from the validated publication evidence. */
 export function extractSupplyAuditInputHash(
   row: {

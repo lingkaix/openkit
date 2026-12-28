@@ -820,13 +820,28 @@ function checkSqliteIntegrity(path: string): { ok: true } | { ok: false; detail:
  * Proves a fresh owned deployment before layout creation. Existing markers, databases or owned data
  * exclude first User allocation even if an initialized User table is later empty.
  */
+function directoryHasOnlyNames(path: string, allowed: ReadonlySet<string>): boolean {
+  if (!existsSync(path)) return true;
+  return readdirSync(path).every((name) => allowed.has(name));
+}
+
+/** Lock acquisition creates `server/runtime` before fresh-scope admission. */
+function serverDirectoryIsUninitialized(dataRoot: string): boolean {
+  const server = join(dataRoot, 'server');
+  if (!existsSync(server)) return true;
+  if (!directoryHasOnlyNames(server, new Set(['runtime']))) return false;
+  return directoryHasOnlyNames(join(server, 'runtime'), new Set(['nanocore.lock']));
+}
+
 export function isFreshCoreInitializationScope(dataRoot: string): boolean {
   if (existsSync(coreDbPath(dataRoot)) || existsSync(join(dataRoot, 'server', 'layout.json')))
     return false;
-  const emptyOwnedDirectories = ['server', 'users', 'workspaces', 'local', 'logs'].every((name) => {
-    const path = join(dataRoot, name);
-    return !existsSync(path) || readdirSync(path).length === 0;
-  });
+  const emptyOwnedDirectories =
+    serverDirectoryIsUninitialized(dataRoot) &&
+    ['users', 'workspaces', 'local', 'logs'].every((name) => {
+      const path = join(dataRoot, name);
+      return !existsSync(path) || readdirSync(path).length === 0;
+    });
   return (
     emptyOwnedDirectories &&
     !readLayoutDirectory(dataRoot).some((entry) => entry.name === 'core.sqlite')

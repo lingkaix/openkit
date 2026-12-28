@@ -4,7 +4,7 @@ This directory keeps what can be installed for the Agents of a server or of a Wo
 
 ## Records
 
-Standing Supply configuration lives in SQLite under the unified `supply.catalog/default` configuration kind (`core.sqlite` for the server scope and `workspace.sqlite` for each Workspace), owned by `supply-catalog-sql.ts`. Immutable Skill and Plugin payload trees live under `catalog/skill-snapshots/` and `catalog/plugin-snapshots/`. Operational Skill candidate review rows (`skill_candidates` + `skill_candidate_evidence`) and Skill payload retention state (`supply_payload_state`) live in SQLite outside `config_revisions`. `resource-catalog.ts` holds catalog validation, snapshot verification, and stopped-conversion predecessor reading (`readResourceCatalogAt`). A publication names the revision that it read.
+Standing Supply configuration lives in SQLite under the unified `supply.catalog/default` configuration kind (`core.sqlite` for the server scope and `workspace.sqlite` for each Workspace), owned by `supply-catalog-sql.ts`. Immutable Skill and Plugin payload trees live under `catalog/skill-snapshots/` and `catalog/plugin-snapshots/`. Operational Skill candidate review rows (`skill_candidates` + `skill_candidate_evidence`) and Skill payload retention state (`supply_payload_state`) live in SQLite outside `config_revisions`. `resource-catalog.ts` holds catalog validation and snapshot verification. A publication names the revision that it read.
 
 - The same bytes imported again give the first version with its first origin.
 - A default and a pin choose a version. A pin wins over the default. Removing an entry ends its choices and keeps its history, and its ID cannot be used again.
@@ -13,7 +13,7 @@ Standing Supply configuration lives in SQLite under the unified `supply.catalog/
 
 ## Changes
 
-`catalog-operations.ts` holds the public operations, and `supply-storage.ts` runs them in the storage worker. Every live Supply mutation commits its `supply.catalog/default` head advance (or operational `skill_candidates` / `supply_payload_state` update), Audit event, and command receipt in one C or W SQLite transaction with no live `catalog.json` read or write. `supply-publication-proof.ts` retains only the stopped-conversion historical Audit verifier (`assertCatalogTargetsConfirmed` / `verifyLegacyCatalogPublicationMarkersInTx`) used to prove pre-S2 predecessor roots before conversion. A repeat of a completed request gets its first result and contacts no source.
+`catalog-operations.ts` holds the public operations, and `supply-storage.ts` runs them in the storage worker. Every live Supply mutation commits its `supply.catalog/default` head advance (or operational `skill_candidates` / `supply_payload_state` update), Audit event, and command receipt in one C or W SQLite transaction with no live `catalog.json` read or write. `supply-publication-proof.ts` confirms published catalog targets against Audit lineage. A repeat of a completed request gets its first result and contacts no source.
 
 The admission summary and completion summary carry the command input digest.
 
